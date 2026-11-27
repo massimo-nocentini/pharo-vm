@@ -63,8 +63,10 @@ Matrix2x3Plugin >> loadArgumentPoint: point [
 
 { #category : 'transforming' }
 Matrix2x3Plugin >> matrix2x3ComposeMatrix: m1 with: m2 into: m3 [
-	"Multiply matrix m1 with m2 and store the result into m3."
-	| a11 a12 a13 a21 a22 a23 |
+	"Multiply matrix m1 with m2 and store the result into m3.
+	 In doubles and in the order of MatrixTransform2x3>>#composedWithLocal:into:,
+	 the code that runs when this primitive fails, so that both give the same floats."
+	| a11 a12 a13 a21 a22 a23 b11 b12 b13 b21 b22 b23 |
 	<var: #m1 type: #'const float *'>
 	<var: #m2 type: #'const float *'>
 	<var: #m3 type: #'float *'>
@@ -74,25 +76,30 @@ Matrix2x3Plugin >> matrix2x3ComposeMatrix: m1 with: m2 into: m3 [
 	<var: #a21 type: #double>
 	<var: #a22 type: #double>
 	<var: #a23 type: #double>
+	<var: #b11 type: #double>
+	<var: #b12 type: #double>
+	<var: #b13 type: #double>
+	<var: #b21 type: #double>
+	<var: #b22 type: #double>
+	<var: #b23 type: #double>
 
-	a11 := ((m1 at: 0) * (m2 at: 0)) + ((m1 at: 1) * (m2 at: 3)).
-	a12 := ((m1 at: 0) * (m2 at: 1)) + ((m1 at: 1) * (m2 at: 4)).
-	a13 := ((m1 at: 0) * (m2 at: 2)) + ((m1 at: 1) * (m2 at: 5)) + (m1 at: 2).
-	a21 := ((m1 at: 3) * (m2 at: 0)) + ((m1 at: 4) * (m2 at: 3)).
-	a22 := ((m1 at: 3) * (m2 at: 1)) + ((m1 at: 4) * (m2 at: 4)).
-	a23 := ((m1 at: 3) * (m2 at: 2)) + ((m1 at: 4) * (m2 at: 5)) + (m1 at: 5).
+	a11 := m1 at: 0. a12 := m1 at: 1. a13 := m1 at: 2.
+	a21 := m1 at: 3. a22 := m1 at: 4. a23 := m1 at: 5.
+	b11 := m2 at: 0. b12 := m2 at: 1. b13 := m2 at: 2.
+	b21 := m2 at: 3. b22 := m2 at: 4. b23 := m2 at: 5.
 
-	m3 at: 0 put: (self cCoerce: a11 to: #float).
-	m3 at: 1 put: (self cCoerce: a12 to: #float).
-	m3 at: 2 put: (self cCoerce: a13 to: #float).
-	m3 at: 3 put: (self cCoerce: a21 to: #float).
-	m3 at: 4 put: (self cCoerce: a22 to: #float).
-	m3 at: 5 put: (self cCoerce: a23 to: #float)
+	m3 at: 0 put: (self cCoerce: (a11 * b11) + (a12 * b21) to: #float).
+	m3 at: 1 put: (self cCoerce: (a11 * b12) + (a12 * b22) to: #float).
+	m3 at: 2 put: (self cCoerce: a13 + (a11 * b13) + (a12 * b23) to: #float).
+	m3 at: 3 put: (self cCoerce: (a21 * b11) + (a22 * b21) to: #float).
+	m3 at: 4 put: (self cCoerce: (a21 * b12) + (a22 * b22) to: #float).
+	m3 at: 5 put: (self cCoerce: a23 + (a21 * b13) + (a22 * b23) to: #float)
 ]
 
 { #category : 'transforming' }
 Matrix2x3Plugin >> matrix2x3InvertPoint: m [
-	"Invert the pre-loaded argument point by the given matrix"
+	"Invert the pre-loaded argument point by the given matrix.
+	 In doubles, as MatrixTransform2x3>>#invertPoint:."
 	| x y det detX detY |
 	<var: #m type: 'float *'>
 	<var: #x type: 'double '>
@@ -103,7 +110,7 @@ Matrix2x3Plugin >> matrix2x3InvertPoint: m [
 
 	x := m23ArgX - (m at: 2).
 	y := m23ArgY - (m at: 5).
-	det := ((m at: 0) * (m at: 4)) - ((m at: 1) * (m at: 3)).
+	det := ((self cCoerce: (m at: 0) to: #double) * (m at: 4)) - ((self cCoerce: (m at: 1) to: #double) * (m at: 3)).
 	det = 0.0 ifTrue:[^interpreterProxy primitiveFail]."Matrix is singular."
 	det := 1.0 / det.
 	detX := (x * (m at: 4)) - ((m at: 1) * y).
@@ -122,8 +129,13 @@ Matrix2x3Plugin >> matrix2x3TransformPoint: m [
 
 { #category : 'private' }
 Matrix2x3Plugin >> okayIntValue: value [
+	"Whether value, a whole double, is a SmallInteger.  maxSmallInteger asFloat
+	 is rounded up to a power of two, which is not one: hence the < (with <=,
+	 2^60 on a 64-bit VM became a Point of the wrong integer, where the code that
+	 runs when the primitive fails answers a LargePositiveInteger)."
+	<var: #value type: #double>
 	^(value >= interpreterProxy minSmallInteger asFloat
-	  and: [value <= interpreterProxy maxSmallInteger asFloat])
+	  and: [value < interpreterProxy maxSmallInteger asFloat])
 ]
 
 { #category : 'primitives' }
@@ -136,6 +148,9 @@ Matrix2x3Plugin >> primitiveComposeMatrix [
 	m3 := self loadArgumentMatrix: (result := interpreterProxy stackValue: 0).
 	m2 := self loadArgumentMatrix: (interpreterProxy stackValue: 1).
 	m1 := self loadArgumentMatrix: (interpreterProxy stackValue: 2).
+	interpreterProxy failed ifTrue: [^nil].
+	(interpreterProxy isOopImmutable: result) ifTrue:
+		[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 	interpreterProxy failed ifFalse:
 		[self matrix2x3ComposeMatrix: m1 with: m2 into: m3.
 		 interpreterProxy pop: 3 thenPush: result]
@@ -176,6 +191,8 @@ Matrix2x3Plugin >> primitiveInvertRectInto [
 	and: [(interpreterProxy isPointers: srcOop)
 	and: [(interpreterProxy slotSizeOf: srcOop) = 2]]]) ifFalse:
 		[^interpreterProxy primitiveFail].
+	(interpreterProxy isOopImmutable: dstOop) ifTrue:
+		[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 
 	"Load top-left point"
 	self loadArgumentPoint: (interpreterProxy fetchPointer: 0 ofObject: srcOop).
@@ -285,6 +302,8 @@ Matrix2x3Plugin >> primitiveTransformRectInto [
 	 and: [(interpreterProxy isPointers: srcOop)
 	 and: [(interpreterProxy slotSizeOf: srcOop) = 2]]]) ifFalse:
 		[^interpreterProxy primitiveFail].
+	(interpreterProxy isOopImmutable: dstOop) ifTrue:
+		[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 
 	"Load top-left point"
 	self loadArgumentPoint: (interpreterProxy fetchPointer: 0 ofObject: srcOop).
@@ -333,9 +352,11 @@ Matrix2x3Plugin >> primitiveTransformRectInto [
 { #category : 'private' }
 Matrix2x3Plugin >> roundAndStoreResultPoint: nItemsToPop [
 	"Store the result of a previous operation.
-	Fail if we cannot represent the result as SmallInteger"
-	m23ResultX := m23ResultX + 0.5.
-	m23ResultY := m23ResultY + 0.5.
+	Fail if we cannot represent the result as SmallInteger.
+	Rounded half away from zero, as Float>>#rounded rounds in the code that runs when
+	the primitive fails (adding 0.5 and truncating, as before, answered 0 for -1.2)."
+	m23ResultX := self cCode: [self round: m23ResultX] inSmalltalk: [m23ResultX rounded asFloat].
+	m23ResultY := self cCode: [self round: m23ResultY] inSmalltalk: [m23ResultY rounded asFloat].
 	((self okayIntValue: m23ResultX)
 	 and: [self okayIntValue: m23ResultY]) ifFalse:
 		[^interpreterProxy primitiveFail].
@@ -359,10 +380,15 @@ Matrix2x3Plugin >> roundAndStoreResultRect: dstOop x0: x0 y0: y0 x1: x1 y1: y1 [
 	<var: #minY type: #double>
 	<var: #maxY type: #double>
 
-	((self okayIntValue: (minX := x0 + 0.5))
-	and: [(self okayIntValue: (maxX := x1 + 0.5))
-	and: [(self okayIntValue: (minY := y0 + 0.5))
-	and: [self okayIntValue: (maxY := y1 + 0.5)]]]) ifFalse:
+	"Rounded half away from zero, as in roundAndStoreResultPoint:"
+	minX := self cCode: [self round: x0] inSmalltalk: [x0 rounded asFloat].
+	maxX := self cCode: [self round: x1] inSmalltalk: [x1 rounded asFloat].
+	minY := self cCode: [self round: y0] inSmalltalk: [y0 rounded asFloat].
+	maxY := self cCode: [self round: y1] inSmalltalk: [y1 rounded asFloat].
+	((self okayIntValue: minX)
+	and: [(self okayIntValue: maxX)
+	and: [(self okayIntValue: minY)
+	and: [self okayIntValue: maxY]]]) ifFalse:
 		[^interpreterProxy primitiveFail].
 
 	self remapOop: dstOop in:

@@ -32,8 +32,11 @@ BMPReadWriterPlugin >> primitiveRead24BmpLine [
 	formBits := interpreterProxy firstIndexableField: formBitsOop.
 	pixelLineSize := interpreterProxy slotSizeOf: pixelLineOop.
 	pixelLine := interpreterProxy firstIndexableField: pixelLineOop.
-	(formBitsIndex + width <= formBitsSize and:[width*3 <= pixelLineSize])
+	"formBitsIndex is one-based: the line is formBits at: formBitsIndex to: formBitsIndex + width - 1"
+	(formBitsIndex >= 1 and: [formBitsIndex - 1 + width <= formBitsSize and: [width * 3 <= pixelLineSize]])
 		ifFalse:[^interpreterProxy primitiveFail].
+	(interpreterProxy isOopImmutable: formBitsOop)
+		ifTrue:[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 
 	"do the actual work"
 	self cCode:'
@@ -76,8 +79,11 @@ BMPReadWriterPlugin >> primitiveWrite24BmpLine [
 	pixelLineSize := interpreterProxy slotSizeOf: pixelLineOop.
 	pixelLine := interpreterProxy firstIndexableField: pixelLineOop.
 
-	(formBitsIndex + width <= formBitsSize and:[width*3 <= pixelLineSize])
+	"formBitsIndex is one-based: the line is formBits at: formBitsIndex to: formBitsIndex + width - 1"
+	(formBitsIndex >= 1 and: [formBitsIndex - 1 + width <= formBitsSize and: [width * 3 <= pixelLineSize]])
 		ifFalse:[^interpreterProxy primitiveFail].
+	(interpreterProxy isOopImmutable: pixelLineOop)
+		ifTrue:[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 
 	"do the actual work. Read 32 bit at a time from formBits, and store the low order 24 bits 
 	or each word into pixelLine in little endian order."

@@ -72,6 +72,50 @@ add_vm_plugin(DSAPrims FALSE FALSE)
 add_vm_plugin(BitBltPlugin FALSE FALSE)
 add_vm_plugin(B2DPlugin FALSE FALSE)
 
+# Matrix2x3Plugin and BMPReadWriterPlugin: the primitives of
+# MatrixTransform2x3 (the transforms of Morphic's canvases, balloon drawing
+# and rotated morphs: localPointToGlobal:, globalPointToLocal:, their
+# rectangle forms, composedWithLocal:into:, isIdentity, isPureTranslation)
+# and of BMPReadWriter's 24-bit lines, which the stock image calls and runs
+# in Smalltalk without them.  Their C is translated from
+# smalltalksrc/VMMaker by scripts/plugins/regen.sh; it computes in doubles,
+# in the order of the Smalltalk code, and rounds as Float>>#rounded, so that
+# the answers are those of that code.  ON on Emscripten, whose interpreter
+# has no JIT to make that code fast; OFF elsewhere, where they are not
+# built by the release and have not been tested (docs/WebAssembly.md).
+if(EMSCRIPTEN)
+    set(pharo_classic_plugins_default ON)
+else()
+    set(pharo_classic_plugins_default OFF)
+endif()
+option(FEATURE_PLUGIN_MATRIX2X3 "Build the Matrix2x3Plugin (MatrixTransform2x3)" ${pharo_classic_plugins_default})
+option(FEATURE_PLUGIN_BMPREADWRITER "Build the BMPReadWriterPlugin (24-bit lines of BMPReadWriter)" ${pharo_classic_plugins_default})
+if(FEATURE_PLUGIN_MATRIX2X3)
+    add_vm_plugin(Matrix2x3Plugin FALSE FALSE)          # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    # the arithmetic must stay that of the Smalltalk code: no fused multiply-add
+    target_compile_options(Matrix2x3Plugin PRIVATE -ffp-contract=off)
+    if(UNIX AND NOT EMSCRIPTEN)
+        target_link_libraries(Matrix2x3Plugin PRIVATE m)    # round
+    endif()
+endif()
+if(FEATURE_PLUGIN_BMPREADWRITER)
+    add_vm_plugin(BMPReadWriterPlugin FALSE FALSE)      # globs src/common/*.c; a builtin STATIC lib on Emscripten
+endif()
+
+# MD5Plugin: the block transform of MD5 (plugins/MD5Plugin, written for this
+# tree; the C of 2019 was taken out in 7c96a0c4b, "The MD5 plugin only works
+# in 32-bits").  OFF everywhere: with it, MD5 class>>#new answers an MD5
+# instead of an MD5NonPrimitive, and the MD5 of Pharo 15 keeps its state in
+# a literal ByteArray (MD5>>#initialize), read-only and shared by every
+# instance, which the plugin refuses to change: MD5 hashMessage: then fails
+# (instead of changing the literal, which would make every later hash
+# wrong).  Turn it on only for an image whose MD5>>#initialize copies its
+# literal (docs/WebAssembly.md).
+option(FEATURE_PLUGIN_MD5 "Build the MD5Plugin (needs an image whose MD5>>#initialize copies its literal state)" OFF)
+if(FEATURE_PLUGIN_MD5)
+    add_vm_plugin(MD5Plugin FALSE FALSE)                # globs src/common/*.c; a builtin STATIC lib on Emscripten
+endif()
+
 add_vm_plugin(LocalePlugin FALSE TRUE)
 if(OSX)
 	target_link_libraries(LocalePlugin PRIVATE "-framework CoreFoundation")
