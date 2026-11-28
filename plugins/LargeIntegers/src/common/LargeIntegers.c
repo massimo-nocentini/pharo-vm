@@ -62,6 +62,7 @@ EXPORT(const char*) getModuleName(void);
 static sqInt isNormalizedLarge(sqInt aLargeInteger);
 static sqInt isNormalized(sqInt aLargeInteger);
 static sqInt largeIntgrowTo(sqInt aBytesObject, sqInt newByteLen);
+static sqInt largePositivehasDigitslen(sqInt anInteger, unsigned int *pDigits, sqInt digitLen);
 static sqInt normalizedIntegerFromlennegative(unsigned int *pDigits, sqInt len, sqInt neg);
 static sqInt normalizeNegative(sqInt aLargeNegativeInteger);
 static sqInt normalizePositive(sqInt aLargePositiveInteger);
@@ -800,6 +801,33 @@ largeIntgrowTo(sqInt aBytesObject, sqInt newByteLen)
 		pTo[i] = (pFrom[i]);
 	}
 	return newBytes;
+}
+
+
+/*	Answer whether anInteger, a SmallInteger or a normalized LargeInteger, is
+	a LargePositiveInteger whose value is that of the digitLen 32-bit digits
+	at pDigits, the top one nonzero: the same digits, as many. */
+
+	/* LargeIntegersPlugin>>#largePositive:hasDigits:len: */
+static sqInt
+largePositivehasDigitslen(sqInt anInteger, unsigned int *pDigits, sqInt digitLen)
+{
+	sqInt i;
+	unsigned int *pInt;
+
+	if (!(isLargePositiveIntegerObject(anInteger))) {
+		return 0;
+	}
+	if (!((((slotSizeOf(anInteger)) + 3) / 4) == digitLen)) {
+		return 0;
+	}
+	pInt = ((unsigned int *) (firstIndexableField(anInteger)));
+	for (i = 0; i < digitLen; i += 1) {
+		if (!((SQ_SWAP_4_BYTES_IF_BIGENDIAN(pInt[i])) == (SQ_SWAP_4_BYTES_IF_BIGENDIAN(pDigits[i])))) {
+			return 0;
+		}
+	}
+	return 1;
 }
 
 
@@ -1877,6 +1905,14 @@ primDigitGcd(void)
 	}
 	if (!(failed())) {
 		/* begin digitGcdLarge:with: */
+		if ((secondInteger == (integerObjectOf(0))) && (isLargePositiveIntegerObject(firstInteger))) {
+			_return_value = firstInteger;
+			goto l4;
+		}
+		if ((firstInteger == (integerObjectOf(0))) && (isLargePositiveIntegerObject(secondInteger))) {
+			_return_value = secondInteger;
+			goto l4;
+		}
 		pFirst = pointerToDigitsOfsmallbyteSizeInto(firstInteger, firstSmall, &firstLen);
 		pSecond = pointerToDigitsOfsmallbyteSizeInto(secondInteger, secondSmall, &secondLen);
 		resDigitLen = ((((firstLen < secondLen) ? secondLen : firstLen)) + 3) / 4;
@@ -1895,7 +1931,14 @@ primDigitGcd(void)
 			result = 0;
 		}
 		else {
-			result = normalizedIntegerFromlennegative(pRes, gcdDigitLen, 0);
+			if (largePositivehasDigitslen(secondInteger, pRes, gcdDigitLen)) {
+				result = secondInteger;
+			}
+			else {
+				result = ((largePositivehasDigitslen(firstInteger, pRes, gcdDigitLen))
+					 ? firstInteger
+					 : normalizedIntegerFromlennegative(pRes, gcdDigitLen, 0));
+			}
 		}
 		/* begin freeDigitBuffer:stack: */
 		if (pRes != resBuffer) {

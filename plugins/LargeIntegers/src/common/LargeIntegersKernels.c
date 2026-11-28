@@ -37,8 +37,11 @@
  *   one digit higher.
  * - greatest common divisor: Lehmer's algorithm (Knuth's Algorithm L, as Integer>>gcd:
  *   runs it in the image) over limbs: Euclid's steps on the 62 leading bits, then one pass
- *   of the cofactor matrix over the limbs, or a division step for a large quotient; Stein's
- *   binary algorithm once both fit 64 bits.
+ *   of the cofactor matrix over the limbs, or a division step for a large quotient (by
+ *   Burnikel & Ziegler's division where a division would take it); Stein's binary
+ *   algorithm once both fit 64 bits.  Equal operands and a zero one need no scratch; a
+ *   first step that is a division (a multiple, a large quotient) reads the operands from
+ *   their digits, and a multiple ends there, its gcd copied from the smaller operand.
  * The operands are copied into limbs in scratch memory (on the stack up to
  * LI_STACK_LIMBS limbs, else malloc'ed) and the results copied back as digits, so a
  * kernel reads and writes exactly the digits it is given.
@@ -93,6 +96,14 @@ typedef unsigned long long liDLimb;
 # define LI_NOINLINE __declspec(noinline)
 #else
 # define LI_NOINLINE
+#endif
+/* Puts a small function called from two places into both, as when it was one loop. */
+#if defined(__GNUC__)
+# define LI_ALWAYS_INLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+# define LI_ALWAYS_INLINE __forceinline
+#else
+# define LI_ALWAYS_INLINE
 #endif
 
 /* The thresholds were measured on an Intel Xeon Gold 6238R (x86_64) with clang 18 -O2;
@@ -1307,6 +1318,16 @@ liDivRemBZ(liLimb *q, liLimb *u, sqInt un, const liLimb *v, sqInt vn, liLimb *sc
 	}
 }
 
+/* Whether u of un limbs divided by v of vn limbs goes through Burnikel & Ziegler: when both
+   the divisor and the quotient have liBZLimbs limbs, or the divisor liBZLimbs and the
+   quotient liBZQuotientLimbs, with the divisor at least liBZQuotientLimbs longer */
+static int
+liUseBZ(sqInt un, sqInt vn)
+{
+	return vn >= liBZLimbs
+		&& (un - vn >= liBZLimbs || (un - vn >= liBZQuotientLimbs && vn - (un - vn) >= liBZQuotientLimbs));
+}
+
 void
 liDigitDiv(unsigned int *pDiv, sqInt divLen, unsigned int *pRem, sqInt remLen, unsigned int *pQuo, sqInt quoLen)
 {
@@ -1335,11 +1356,7 @@ liDigitDiv(unsigned int *pDiv, sqInt divLen, unsigned int *pRem, sqInt remLen, u
 	vn = liLimbsFor(dl + skip);
 	un = liLimbsFor(remLen + skip);
 	need = vn + un + (un - vn);
-	/* Burnikel & Ziegler when both the divisor and the quotient have liBZLimbs limbs, or the
-	   divisor liBZLimbs and the quotient liBZQuotientLimbs, with the divisor at least
-	   liBZQuotientLimbs longer */
-	bz = vn >= liBZLimbs
-		&& (un - vn >= liBZLimbs || (un - vn >= liBZQuotientLimbs && vn - (un - vn) >= liBZQuotientLimbs));
+	bz = liUseBZ(un, vn);
 	if (bz) {
 		need += liDivRemBZScratch(un - vn, vn);
 	}
@@ -1715,9 +1732,63 @@ liGcdMatrix(liLimb *t, liLimb *w, const liLimb *x, const liLimb *y, sqInt n,
 	}
 }
 
+#if defined(LI_TUNABLE)
+/* For the tests: the division steps of the gcd that went through Burnikel & Ziegler, the
+   first steps that were divisions from the digits, and those that left no remainder */
+long liGcdBZSteps, liGcdFirstDivisions, liGcdFirstExact;
+# define LI_GCD_COUNT(counter) ((counter) += 1)
+#else
+# define LI_GCD_COUNT(counter) ((void) 0)
+#endif
+
+/* q, us := the quotient and the remainder of us (un limbs) by vs (vn < un limbs, its top
+   bit set), with the top vn limbs of us below vs (liDivRem's contract): Burnikel &
+   Ziegler's division where liDigitDiv would take it (liUseBZ), with its scratch on the C
+   stack or malloc'ed, else (and when that malloc fails) algorithm D.  A zero top limb of
+   us is left out when the vn limbs below it are still below vs: a quotient limb fewer
+   (one row of algorithm D instead of two for a quotient below the base). */
+static void
+liGcdDivide(liLimb *q, liLimb *us, sqInt un, const liLimb *vs, sqInt vn)
+{
+	liLimb stackLimbs[LI_STACK_LIMBS], *scratch = 0;
+
+	if (us[un - 1] == 0 && un - 1 > vn && liCmp(us + (un - 1 - vn), vs, vn) < 0) {
+		un -= 1;
+	}
+	if (liUseBZ(un, vn)) {
+		scratch = liScratch(liDivRemBZScratch(un - vn, vn), stackLimbs);
+	}
+	if (scratch != 0) {
+		LI_GCD_COUNT(liGcdBZSteps);
+		liDivRemBZ(q, us, un, vs, vn, scratch);
+		if (scratch != stackLimbs) {
+			LI_FREE(scratch);
+		}
+	}
+	else {
+		liDivRem(q, us, un, vs, vn);
+	}
+}
+
+/* u[0 .. vn) := us[0 .. vn) shifted right by s (0 <= s < LI_LB) */
+static void
+liGcdUnshift(liLimb *u, const liLimb *us, sqInt vn, sqInt s)
+{
+	sqInt i;
+
+	if (s == 0) {
+		memcpy(u, us, vn * sizeof(liLimb));
+		return;
+	}
+	for (i = 0; i < vn - 1; i += 1) {
+		u[i] = (us[i] >> s) | (us[i + 1] << (LI_LB - s));
+	}
+	u[vn - 1] = us[vn - 1] >> s;
+}
+
 /* u[0 .. un) := u mod v; v has vn >= 1 limbs, its top one nonzero, vn <= un.  Answer the
    remainder's significant limbs.  us (un + 1 limbs), vs (vn) and q (un + 1 - vn) are
-   scratch: the operands shifted until the top bit of v is set, for Knuth's algorithm D. */
+   scratch: the operands shifted until the top bit of v is set, for the division. */
 static sqInt
 liGcdMod(liLimb *u, sqInt un, const liLimb *v, sqInt vn, liLimb *us, liLimb *vs, liLimb *q)
 {
@@ -1740,17 +1811,75 @@ liGcdMod(liLimb *u, sqInt un, const liLimb *v, sqInt vn, liLimb *us, liLimb *vs,
 		us[0] = u[0] << s;
 	}
 	/* us[un] < 2^s <= vs[vn - 1]: the top vn limbs of us are below vs */
-	liDivRem(q, us, un + 1, vs, vn);
-	if (s == 0) {
-		memcpy(u, us, vn * sizeof(liLimb));
-	}
-	else {
-		for (i = 0; i < vn - 1; i += 1) {
-			u[i] = (us[i] >> s) | (us[i + 1] << (LI_LB - s));
-		}
-		u[vn - 1] = us[vn - 1] >> s;
-	}
+	liGcdDivide(q, us, un + 1, vs, vn);
+	liGcdUnshift(u, us, vn, s);
 	return liTrim(u, vn);
+}
+
+/* Limb i of the n digits at x (zeros past their end) */
+static liLimb
+liDigitsLimb(const unsigned int *x, sqInt n, sqInt i)
+{
+#if LI_LIMB_BITS == 64
+	liLimb lo = 2 * i < n ? (liLimb) DIGIT(x[2 * i]) : 0;
+	liLimb hi = 2 * i + 1 < n ? (liLimb) DIGIT(x[2 * i + 1]) : 0;
+
+	return lo | (hi << 32);
+#else
+	return i < n ? (liLimb) DIGIT(x[i]) : 0;
+#endif
+}
+
+/* dst[0 .. limbs) := the n digits at x shifted left by s (0 <= s < LI_LB), as limbs
+   (limbs >= liLimbsFor(n)); one pass, the limbs below the last full one read without
+   bounds checks */
+static void
+liLoadShifted(liLimb *dst, const unsigned int *x, sqInt n, sqInt limbs, sqInt s)
+{
+	sqInt i, full = n / LI_DIGITS_PER_LIMB;
+
+	if (s == 0) {
+		liLoad(dst, x, n, 0);
+		for (i = liLimbsFor(n); i < limbs; i += 1) {
+			dst[i] = 0;
+		}
+		return;
+	}
+#if LI_LIMB_BITS == 64
+# define LI_FULL_LIMB(k) ((liLimb) DIGIT(x[2 * (k)]) | ((liLimb) DIGIT(x[2 * (k) + 1]) << 32))
+#else
+# define LI_FULL_LIMB(k) ((liLimb) DIGIT(x[k]))
+#endif
+	if (full > 0) {
+		dst[0] = LI_FULL_LIMB(0) << s;
+	}
+	for (i = 1; i < full; i += 1) {
+		dst[i] = (LI_FULL_LIMB(i) << s) | (LI_FULL_LIMB(i - 1) >> (LI_LB - s));
+	}
+#undef LI_FULL_LIMB
+	for (i = full; i < limbs; i += 1) {
+		dst[i] = (liDigitsLimb(x, n, i) << s) | (i > 0 ? liDigitsLimb(x, n, i - 1) >> (LI_LB - s) : 0);
+	}
+}
+
+/* The bits lo .. lo + LI_GCD_HAT_BITS - 1 of the n digits at x (zeros past their end), lo >= 0:
+   liGcdHat of their limbs */
+static unsigned long long
+liGcdHatDigits(const unsigned int *x, sqInt n, sqInt lo)
+{
+	sqInt i = lo / 32, off = lo % 32, got;
+	unsigned long long r;
+
+	if (i >= n) {
+		return 0;
+	}
+	r = (unsigned long long) (DIGIT(x[i]) >> off);
+	got = 32 - off;
+	for (i += 1; got < 64 && i < n; i += 1) {
+		r |= (unsigned long long) DIGIT(x[i]) << got;
+		got += 32;
+	}
+	return r & ((1ULL << LI_GCD_HAT_BITS) - 1);
 }
 
 /* The number of trailing zero bits of x != 0 */
@@ -1805,6 +1934,63 @@ liValue64(const liLimb *x, sqInt n)
 	return r;
 }
 
+/* Euclid's steps on the hats uh >= vh (Knuth's test, small quotients by subtraction, the
+   cofactors below liGcdCofactorMax): store the cofactors A, B, C, D at m[0 .. 4).  B = 0
+   when no step agreed: then the step on the full numbers is a division. */
+static LI_ALWAYS_INLINE void
+liGcdHatSteps(long long uh, long long vh, long long *m)
+{
+	long long A, B, C, D, T, qq, ua, ub2, vc, vd, r1, r2, k;
+	unsigned long long mc, md;
+
+	A = 1; B = 0; C = 0; D = 1;
+	for (;;) {
+		vc = vh + C;
+		vd = vh + D;
+		ua = uh + A;
+		ub2 = uh + B;
+		if (vc <= 0 || vd <= 0 || ua < 0 || ub2 < 0) {
+			break;
+		}
+		/* qq := ua // vc, by subtraction when it is small (most quotients are 1, 2 or
+		   3, and a 64-bit division costs tens of cycles), then the test that
+		   ub2 // vd = qq */
+		r1 = ua - vc;
+		for (qq = 1; qq < liGcdSmallQuotient && r1 >= vc; qq += 1) {
+			r1 -= vc;
+		}
+		if (r1 < 0) {
+			/* ua < vc: a zero quotient, which full numbers u >= v never have */
+			break;
+		}
+		if (r1 >= vc) {
+			qq = ua / vc;
+			if (qq != ub2 / vd || (unsigned long long) qq > liGcdCofactorMax) {
+				break;
+			}
+		}
+		else {
+			r2 = ub2;
+			for (k = 0; k < qq && r2 >= vd; k += 1) {
+				r2 -= vd;
+			}
+			if (k < qq || r2 >= vd) {
+				break;
+			}
+		}
+		/* the signs of A, C (and of B, D) differ, or one is 0 */
+		mc = (unsigned long long) (A < 0 ? -A : A) + (unsigned long long) qq * (unsigned long long) (C < 0 ? -C : C);
+		md = (unsigned long long) (B < 0 ? -B : B) + (unsigned long long) qq * (unsigned long long) (D < 0 ? -D : D);
+		if (mc > liGcdCofactorMax || md > liGcdCofactorMax) {
+			break;
+		}
+		T = A - qq * C; A = C; C = T;
+		T = B - qq * D; B = D; D = T;
+		T = uh - qq * vh; uh = vh; vh = T;
+	}
+	m[0] = A; m[1] = B; m[2] = C; m[3] = D;
+}
+
 /* The scratch limbs of liGcdLimbs for operands of at most n limbs */
 static sqInt
 liGcdScratch(sqInt n)
@@ -1814,67 +2000,30 @@ liGcdScratch(sqInt n)
 
 /* gcd of u[0 .. un) and v[0 .. vn), un >= vn, u >= v > 0 as numbers, both copied into
    scratch (liGcdScratch(un) limbs, the copies included).  Leaves the gcd in g's first
-   limbs and answers how many it has. */
-static sqInt
-liGcdLimbs(liLimb **pg, liLimb *scratch, sqInt n)
+   limbs and answers how many it has.  first, when not 0, holds the cofactors of the
+   steps on the hats of these u and v (liGcdHatSteps), already computed.  Out of line: in
+   liDigitGcd its loop ran 6% slower (x86_64, clang 18, 20,000-bit operands). */
+static LI_NOINLINE sqInt
+liGcdLimbs(liLimb **pg, liLimb *scratch, sqInt n, const long long *first)
 {
 	liLimb *u = scratch, *v = u + (n + 1), *t = v + (n + 1), *w = t + (n + 1);
 	liLimb *us = w + (n + 1), *vs = us + (n + 1), *q = vs + (n + 1), *x;
 	sqInt un = liTrim(u, n), vn = liTrim(v, n), ub, lo, k;
-	long long A, B, C, D, T, qq, uh, vh, ua, ub2, vc, vd, r1, r2;
-	unsigned long long r, mc, md;
+	long long A, B, C, D, uh, vh, m[4];
+	unsigned long long r;
 
 	while (vn > 64 / LI_LB) {
 		/* u >= v >= 2^64 */
-		ub = (un - 1) * LI_LB + liLimbBits(u[un - 1]);
-		lo = ub - LI_GCD_HAT_BITS;
-		uh = (long long) liGcdHat(u, un, lo);
-		vh = (long long) liGcdHat(v, vn, lo);
-		A = 1; B = 0; C = 0; D = 1;
-		for (;;) {
-			vc = vh + C;
-			vd = vh + D;
-			ua = uh + A;
-			ub2 = uh + B;
-			if (vc <= 0 || vd <= 0 || ua < 0 || ub2 < 0) {
-				break;
-			}
-			/* qq := ua // vc, by subtraction when it is small (most quotients are 1, 2 or
-			   3, and a 64-bit division costs tens of cycles), then the test that
-			   ub2 // vd = qq */
-			r1 = ua - vc;
-			for (qq = 1; qq < liGcdSmallQuotient && r1 >= vc; qq += 1) {
-				r1 -= vc;
-			}
-			if (r1 < 0) {
-				/* ua < vc: a zero quotient, which full numbers u >= v never have */
-				break;
-			}
-			if (r1 >= vc) {
-				qq = ua / vc;
-				if (qq != ub2 / vd || (unsigned long long) qq > liGcdCofactorMax) {
-					break;
-				}
-			}
-			else {
-				r2 = ub2;
-				for (k = 0; k < qq && r2 >= vd; k += 1) {
-					r2 -= vd;
-				}
-				if (k < qq || r2 >= vd) {
-					break;
-				}
-			}
-			/* the signs of A, C (and of B, D) differ, or one is 0 */
-			mc = (unsigned long long) (A < 0 ? -A : A) + (unsigned long long) qq * (unsigned long long) (C < 0 ? -C : C);
-			md = (unsigned long long) (B < 0 ? -B : B) + (unsigned long long) qq * (unsigned long long) (D < 0 ? -D : D);
-			if (mc > liGcdCofactorMax || md > liGcdCofactorMax) {
-				break;
-			}
-			T = A - qq * C; A = C; C = T;
-			T = B - qq * D; B = D; D = T;
-			T = uh - qq * vh; uh = vh; vh = T;
+		if (first == 0) {
+			ub = (un - 1) * LI_LB + liLimbBits(u[un - 1]);
+			lo = ub - LI_GCD_HAT_BITS;
+			uh = (long long) liGcdHat(u, un, lo);
+			vh = (long long) liGcdHat(v, vn, lo);
+			liGcdHatSteps(uh, vh, m);
+			first = m;
 		}
+		A = first[0]; B = first[1]; C = first[2]; D = first[3];
+		first = 0;
 		if (B == 0) {
 			/* u, v := v, u mod v */
 			un = liGcdMod(u, un, v, vn, us, vs, q);
@@ -1903,8 +2052,13 @@ liGcdLimbs(liLimb **pg, liLimb *scratch, sqInt n)
 		*pg = u;
 		return un;
 	}
-	/* v < 2^64 */
+	/* v < 2^64; gcd(u, 1) = 1 needs no division of u */
 	r = liValue64(v, vn);
+	if (r == 1) {
+		u[0] = 1;
+		*pg = u;
+		return 1;
+	}
 	if (un > 64 / LI_LB) {
 		un = liGcdMod(u, un, v, vn, us, vs, q);
 	}
@@ -1922,8 +2076,10 @@ liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt se
 		unsigned int *pRes, sqInt resLen)
 {
 	liLimb stackLimbs[LI_STACK_LIMBS];
-	liLimb *limbs, *g;
-	sqInt fn, sn, n, gn, i, cmp;
+	liLimb *limbs, *g, *us, *vs;
+	unsigned int *pA, *pB;
+	sqInt fn, sn, n, gn, i, cmp, an, bn, un, vn, s, lo;
+	long long m[4];
 
 	while (firstLen > 0 && DIGIT(pFirst[firstLen - 1]) == 0) {
 		firstLen -= 1;
@@ -1942,6 +2098,17 @@ liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt se
 		}
 		return firstLen;
 	}
+	cmp = firstLen - secondLen;
+	for (i = firstLen - 1; cmp == 0 && i >= 0; i -= 1) {
+		cmp = DIGIT(pFirst[i]) == DIGIT(pSecond[i]) ? 0 : DIGIT(pFirst[i]) > DIGIT(pSecond[i]) ? 1 : -1;
+	}
+	/* gcd(x, x) = x */
+	if (cmp == 0) {
+		for (i = 0; i < resLen; i += 1) {
+			pRes[i] = i < firstLen ? pFirst[i] : 0;
+		}
+		return firstLen;
+	}
 	fn = liLimbsFor(firstLen);
 	sn = liLimbsFor(secondLen);
 	n = fn > sn ? fn : sn;
@@ -1949,26 +2116,57 @@ liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt se
 	if (limbs == 0) {
 		return -1;
 	}
-	/* the larger operand into u, the other into v, both zero up to n limbs */
-	cmp = firstLen - secondLen;
-	for (i = firstLen - 1; cmp == 0 && i >= 0; i -= 1) {
-		cmp = DIGIT(pFirst[i]) == DIGIT(pSecond[i]) ? 0 : DIGIT(pFirst[i]) > DIGIT(pSecond[i]) ? 1 : -1;
-	}
-	if (cmp >= 0) {
-		liLoad(limbs, pFirst, firstLen, 0);
-		liLoad(limbs + (n + 1), pSecond, secondLen, 0);
+	/* A, the larger operand, into u, B into v, both zero up to n limbs */
+	if (cmp > 0) {
+		pA = pFirst; an = firstLen; pB = pSecond; bn = secondLen;
 	}
 	else {
-		liLoad(limbs, pSecond, secondLen, 0);
-		liLoad(limbs + (n + 1), pFirst, firstLen, 0);
+		pA = pSecond; an = secondLen; pB = pFirst; bn = firstLen;
 	}
-	for (i = liLimbsFor(firstLen > secondLen ? firstLen : secondLen); i <= n; i += 1) {
+	un = liLimbsFor(an);
+	vn = liLimbsFor(bn);
+	/* When the first step is a division (B >= 2^64 and no step on the hats agreed, as for
+	   a multiple of B), it starts from the digits: A and B shifted into the division's
+	   scratch (us, vs) at once; a zero remainder makes B the gcd, copied from its digits */
+	m[0] = 1; m[1] = 1;
+	if (bn > 2) {
+		lo = (an - 1) * 32 + liLimbBits(DIGIT(pA[an - 1])) - LI_GCD_HAT_BITS;
+		liGcdHatSteps((long long) liGcdHatDigits(pA, an, lo), (long long) liGcdHatDigits(pB, bn, lo), m);
+	}
+	if (m[1] == 0) {
+		us = limbs + 4 * (n + 1);
+		vs = us + (n + 1);
+		s = LI_LB - liLimbBits(liDigitsLimb(pB, bn, vn - 1));
+		liLoadShifted(vs, pB, bn, vn, s);
+		liLoadShifted(us, pA, an, un + 1, s);
+		liGcdDivide(vs + (n + 1), us, un + 1, vs, vn);
+		LI_GCD_COUNT(liGcdFirstDivisions);
+		if (liTrim(us, vn) == 0) {
+			LI_GCD_COUNT(liGcdFirstExact);
+			if (limbs != stackLimbs) {
+				LI_FREE(limbs);
+			}
+			for (i = 0; i < resLen; i += 1) {
+				pRes[i] = i < bn ? pB[i] : 0;
+			}
+			return bn;
+		}
+		/* u, v := B, A mod B */
+		liLoad(limbs, pB, bn, 0);
+		liGcdUnshift(limbs + (n + 1), us, vn, s);
+		un = vn;
+	}
+	else {
+		liLoad(limbs, pA, an, 0);
+		liLoad(limbs + (n + 1), pB, bn, 0);
+	}
+	for (i = un; i <= n; i += 1) {
 		limbs[i] = 0;
 	}
-	for (i = liLimbsFor(firstLen > secondLen ? secondLen : firstLen); i <= n; i += 1) {
+	for (i = vn; i <= n; i += 1) {
 		limbs[(n + 1) + i] = 0;
 	}
-	gn = liGcdLimbs(&g, limbs, n);
+	gn = liGcdLimbs(&g, limbs, n, m[1] == 0 || bn <= 2 ? 0 : m);
 	liStore(pRes, resLen, g, gn, 0);
 	if (limbs != stackLimbs) {
 		LI_FREE(limbs);

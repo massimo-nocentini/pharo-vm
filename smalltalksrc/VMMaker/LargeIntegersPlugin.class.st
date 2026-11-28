@@ -51,7 +51,7 @@ v2.1
 - results of up to LIStackDigits digits are computed on the stack and allocated once, at their normalized size, or not at all when they fit a SmallInteger (>>normalized:digits:len:negative:, >>normalizedIntegerFrom:len:negative:); larger ones are computed into a LargeInteger and normalized as before. The deliberately unnormalized answers (the carry case of >>digitAddLarge:with:, the left shift, both halves of a division) keep their sizes
 - multiplication and division run C kernels, hand-written in LargeIntegersKernels.c (>>cDigitMultiply:len:with:len:into:len:, >>cDigitDiv:len:rem:len:quo:len:): over 64-bit limbs where the C compiler has 128-bit arithmetic, Karatsuba's algorithm for long products, Knuth's algorithm D with a precomputed reciprocal of the top divisor limb. They answer the digits of the 32-bit loops they replace (>>liDigitMultiply:len:with:len:into:len:, >>liDigitDiv:len:rem:len:quo:len:, kept for simulation)
 - so does Montgomery multiplication (>>cDigitMontgomery:len:times:len:modulo:len:mInvModB:into:), over 64-bit limbs where it can, interleaving the product and the reduction (CIOS), or for long operands multiplying (Karatsuba, squaring) and then reducing (REDC). For an mInv that is -1/m mod 2^32, as the image computes it, the answer is the one Montgomery product, and the same digits as the loop's (>>liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:, kept for simulation); for any other mInv, which makes the loop's answer depend on its steps, the kernel runs that loop
-- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers
+- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers. A gcd that is the value of a LargePositiveInteger operand is that operand (>>largePositive:hasDigits:len:), as in Integer>>gcd:
 (the version string is unchanged: no answer of a primitive changes for valid input)
 
 v2.0
@@ -945,7 +945,7 @@ LargeIntegersPlugin >> digitDivLarge: firstInteger with: secondInteger negative:
 
 { #category : 'oop functions' }
 LargeIntegersPlugin >> digitGcdLarge: firstInteger with: secondInteger [
-	"Answer the greatest common divisor of the magnitudes of firstInteger and secondInteger, SmallIntegers or LargeIntegers (normalized or not): 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits). It is computed into C memory, on the stack up to LIStackDigits digits, and allocated once, at its normalized size, or not at all when it fits a SmallInteger."
+	"Answer the greatest common divisor of the magnitudes of firstInteger and secondInteger, SmallIntegers or LargeIntegers (normalized or not): 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits). When it is the value of an operand that is a LargePositiveInteger (gcd: 0, of an equal Integer, of a multiple), answer that operand, secondInteger when both are, as Integer>>gcd: answers that object then (its last step answers u abs; of equal magnitudes it keeps the argument's): at once for gcd: 0. Else it is computed into C memory, on the stack up to LIStackDigits digits, and allocated once, at its normalized size, or not at all when it fits a SmallInteger."
 	| firstLen secondLen pFirst pSecond resDigitLen pRes gcdDigitLen result firstSmall secondSmall resBuffer |
 	<var: #pFirst type: #'unsigned int *'>
 	<var: #pSecond type: #'unsigned int *'>
@@ -958,6 +958,12 @@ LargeIntegersPlugin >> digitGcdLarge: firstInteger with: secondInteger [
 		[firstSmall := CArrayAccessor on: (WordArray new: 2).
 		 secondSmall := CArrayAccessor on: (WordArray new: 2).
 		 resBuffer := CArrayAccessor on: (WordArray new: LIStackDigits)].
+	(secondInteger = (interpreterProxy integerObjectOf: 0)
+	 and: [interpreterProxy isLargePositiveIntegerObject: firstInteger]) ifTrue:
+		[^ firstInteger].
+	(firstInteger = (interpreterProxy integerObjectOf: 0)
+	 and: [interpreterProxy isLargePositiveIntegerObject: secondInteger]) ifTrue:
+		[^ secondInteger].
 	pFirst := self pointerToDigitsOf: firstInteger small: firstSmall byteSizeInto: (self addressOf: firstLen put: [:v | firstLen := v]).
 	pSecond := self pointerToDigitsOf: secondInteger small: secondSmall byteSizeInto: (self addressOf: secondLen put: [:v | secondLen := v]).
 	resDigitLen := (firstLen max: secondLen) + 3 // 4.
@@ -974,7 +980,13 @@ LargeIntegersPlugin >> digitGcdLarge: firstInteger with: secondInteger [
 		ifTrue:
 			[interpreterProxy primitiveFailFor: PrimErrNoMemory.
 			 result := 0]
-		ifFalse: [result := self normalizedIntegerFrom: pRes len: gcdDigitLen negative: false].
+		ifFalse:
+			[result := (self largePositive: secondInteger hasDigits: pRes len: gcdDigitLen)
+						ifTrue: [secondInteger]
+						ifFalse:
+							[(self largePositive: firstInteger hasDigits: pRes len: gcdDigitLen)
+								ifTrue: [firstInteger]
+								ifFalse: [self normalizedIntegerFrom: pRes len: gcdDigitLen negative: false]]].
 	self freeDigitBuffer: pRes stack: resBuffer.
 	^ result
 ]
@@ -1304,6 +1316,20 @@ LargeIntegersPlugin >> largeInt: aBytesObject growTo: newByteLen [
 		to: (self pointerToFirstDigitOfLargeInt: newBytes)
 		len: copyLen.
 	^newBytes
+]
+
+{ #category : 'oop functions' }
+LargeIntegersPlugin >> largePositive: anInteger hasDigits: pDigits len: digitLen [
+	"Answer whether anInteger, a SmallInteger or a normalized LargeInteger, is a LargePositiveInteger whose value is that of the digitLen 32-bit digits at pDigits, the top one nonzero: the same digits, as many."
+	| pInt |
+	<var: #pDigits type: #'unsigned int *'>
+	<var: #pInt type: #'unsigned int *'>
+	(interpreterProxy isLargePositiveIntegerObject: anInteger) ifFalse: [^ false].
+	(self digitSizeOfLargeInt: anInteger) = digitLen ifFalse: [^ false].
+	pInt := self pointerToFirstDigitOfLargeInt: anInteger.
+	0 to: digitLen - 1 do:
+		[:i | (self cDigitOf: pInt at: i) = (self cDigitOf: pDigits at: i) ifFalse: [^ false]].
+	^ true
 ]
 
 { #category : 'C core' }

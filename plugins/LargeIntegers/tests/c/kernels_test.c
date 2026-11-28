@@ -41,7 +41,17 @@
 
 static int mallocFails;
 static long mallocCalls;
-static void *testMalloc(size_t n) { mallocCalls++; return mallocFails ? NULL : malloc(n); }
+/* >= 0: that many more mallocs succeed, then every one fails (-1: no limit) */
+static long mallocsLeft = -1;
+static void *testMalloc(size_t n)
+{
+	mallocCalls++;
+	if (mallocsLeft >= 0) {
+		if (mallocsLeft == 0) return NULL;
+		mallocsLeft--;
+	}
+	return mallocFails ? NULL : malloc(n);
+}
 #define LI_MALLOC testMalloc
 #define LI_FREE free
 #define LI_TUNABLE 1
@@ -1469,6 +1479,24 @@ static void testGcdFibonacci(long maxK)
 	free(a); free(b); free(w);
 }
 
+/* a = q b + r with b of bn digits (top one nonzero), q of qn and r of rn <= bn, against
+   ref_gcd; r = 0 for rn = 0, and then against b */
+static void gcdQbr(long bn, long qn, long rn, const char *what)
+{
+	u32 *b = dalloc(bn), *q = dalloc(qn), *a = dalloc(bn + qn + 1), *r = dalloc(bn + 1);
+	fill(b, bn, (int) rnd()); fill(q, qn, (int) rnd()); fill(r, rn, (int) rnd());
+	normalizeTop(b, bn);
+	ref_mul(q, qn, b, bn, a);
+	/* + r (r < b when rn < bn; else whatever it is) */
+	u64 cy = 0;
+	for (long i = 0; i < bn + qn; i++) { u64 s = (u64) GET(a, i) + (i < rn ? GET(r, i) : 0) + cy; PUT(a, i, (u32) s); cy = s >> 32; }
+	PUT(a, bn + qn, (u32) cy);
+	/* r = 0: the gcd is b, no need of ref_gcd */
+	if (rnd() & 1) gcdCase(a, bn + qn + 1, b, bn, bn + qn + 1, rn ? NULL : b, bn, what);
+	else gcdCase(b, bn, a, bn + qn + 1, bn + qn + 1, rn ? NULL : b, bn, what);
+	free(b); free(q); free(a); free(r);
+}
+
 /* special shapes: around 2^64 (where the hats end and machine words take over), powers
    of two, all-ones digits, b much shorter than a (a division step), a = q b + r with
    large quotients, gcd 0, 1 and 2^k */
@@ -1503,18 +1531,95 @@ static void testGcdShapes(void)
 	}
 	/* a = q b + r: large quotients (the hats' run stops at once: a division step) */
 	for (int c = 0; c < 400; c++) {
-		long bn = 1 + rndBelow(12), qn = 1 + rndBelow(40), rn = rndBelow(bn + 1);
-		u32 *b = dalloc(bn), *q = dalloc(qn), *a = dalloc(bn + qn + 1), *r = dalloc(bn + 1);
-		fill(b, bn, (int) rnd()); fill(q, qn, (int) rnd()); fill(r, rn, (int) rnd());
-		normalizeTop(b, bn);
-		ref_mul(q, qn, b, bn, a);
-		/* + r (r < b when rn < bn; else whatever it is) */
-		u64 cy = 0;
-		for (long i = 0; i < bn + qn; i++) { u64 s = (u64) GET(a, i) + (i < rn ? GET(r, i) : 0) + cy; PUT(a, i, (u32) s); cy = s >> 32; }
-		PUT(a, bn + qn, (u32) cy);
-		gcdCase(a, bn + qn + 1, b, bn, bn + qn + 1, NULL, 0, "q b + r");
-		free(b); free(q); free(a); free(r);
+		long bn = 1 + rndBelow(12);
+		gcdQbr(bn, 1 + rndBelow(40), rndBelow(bn + 1), "q b + r");
 	}
+}
+
+/* A first step that is a division starts from the digits (liGcdFirstDivisions), and an
+   exact multiple ends there with no copy into limbs (liGcdFirstExact): small and large
+   quotients, 3 to 60 digits (a quotient of 3 digits or more, at least 2^64, is beyond
+   the hats: a division for sure); and a first step that is a matrix pass does not */
+static void testGcdFirstDivision(long count)
+{
+	long first0 = liGcdFirstDivisions, exact0 = liGcdFirstExact, n0 = nGcd, exact = 0, first = 0, i;
+	for (long c = 0; c < count; c++) {
+		long bn = 3 + rndBelow(58), qn = 1 + rndBelow(40);
+		gcdQbr(bn, qn, c % 2 ? 0 : 1 + rndBelow(bn), "first division");
+		first += qn >= 3;
+		exact += qn >= 3 && c % 2;
+	}
+	/* 3 b and b: the quotient 3, where Knuth's test fails at once */
+	for (long bn = 3; bn < 40; bn++) {
+		u32 *b = dalloc(bn), *a = dalloc(bn + 1), three = 3;
+		fill(b, bn, (int) bn); normalizeTop(b, bn);
+		PUT(&three, 0, 3);
+		ref_mul(b, bn, &three, 1, a);
+		gcdCase(a, bn + 1, b, bn, bn + 1, b, bn, "3 b, b");
+		free(a); free(b);
+		exact++;
+		first++;
+	}
+	CHECK(liGcdFirstExact - exact0 >= exact, "gcd: %ld exact multiples ended at the first division, want %ld", liGcdFirstExact - exact0, exact);
+	CHECK(liGcdFirstDivisions - first0 >= first, "gcd: %ld first steps were divisions from the digits, want %ld", liGcdFirstDivisions - first0, first);
+	/* Fibonacci neighbours: the first step is a matrix pass */
+	first0 = liGcdFirstDivisions;
+	{
+		long n = 40;
+		u32 *a = dalloc(n), *b = dalloc(n), one = 0;
+		PUT(&one, 0, 1);
+		fibCached(1000, a, n); fibCached(1001, b, n);
+		gcdCase(a, sigLen(a, n), b, sigLen(b, n), n, &one, 1, "Fibonacci, no first division");
+		free(a); free(b);
+	}
+	CHECK(liGcdFirstDivisions == first0, "gcd: Fibonacci neighbours took a first division");
+	(void) i;
+	printf("gcd first division: %ld cases\n", nGcd - n0);
+}
+
+/* The division step of a large quotient takes Burnikel & Ziegler's division where
+   liDigitDiv takes it (liUseBZ), not algorithm D, which is quadratic in the quotient: at
+   the production thresholds, exact multiples (r = 0, as in the reduction of an exact
+   quotient of Integers, 6000 factorial / 3000 factorial) and with a remainder; at forced
+   small thresholds, on every shape; and when the malloc of its scratch fails, algorithm D
+   (the same answer). */
+static void testGcdBZ(long count)
+{
+	static const long thr[] = { 2, 3, 4, 8 };
+	long D = LI_DIGITS_PER_LIMB, thr0 = liBZLimbs, qthr0 = liBZQuotientLimbs, before, calls, n0 = nGcd;
+	before = liGcdBZSteps;
+	gcdQbr(LI_BZ_LIMBS * D, LI_BZ_LIMBS * D + 1, 0, "BZ exact");
+	gcdQbr(LI_BZ_LIMBS * D + 3, 3 * LI_BZ_LIMBS * D, 0, "BZ exact");
+	gcdQbr(2 * LI_BZ_LIMBS * D + 1, 2 * LI_BZ_LIMBS * D, LI_BZ_LIMBS * D, "BZ q b + r");
+	gcdQbr(LI_BZ_LIMBS * D + 5, (LI_BZ_QUOTIENT_LIMBS + 1) * D, 0, "BZ short quotient");
+	CHECK(liGcdBZSteps - before >= 4, "gcd: %ld division steps through Burnikel & Ziegler at the production thresholds, want 4", liGcdBZSteps - before);
+	before = liGcdBZSteps;
+	for (long c = 0; c < count; c++) {
+		liBZLimbs = thr[rnd() % 4];
+		liBZQuotientLimbs = 1 + rndBelow(liBZLimbs);
+		if (c % 2) {
+			long bn = 1 + rndBelow(24 * D);
+			gcdQbr(bn, 1 + rndBelow(48 * D), rnd() % 3 ? rndBelow(bn + 1) : 0, "BZ forced q b + r");
+		}
+		else {
+			gcdRandomCase(c % 10 ? 24 : 100);
+		}
+	}
+	liBZLimbs = thr0;
+	liBZQuotientLimbs = qthr0;
+	CHECK(liGcdBZSteps - before >= count / 4, "gcd: %ld division steps through Burnikel & Ziegler at forced thresholds in %ld cases", liGcdBZSteps - before, count);
+	/* the gcd's scratch (heap, more than LI_STACK_LIMBS limbs) granted, the BZ scratch refused */
+	before = liGcdBZSteps;
+	calls = mallocCalls;
+	{
+		long bn = LI_STACK_LIMBS * D + LI_BZ_LIMBS * D, qn = bn + 7;
+		mallocsLeft = 1;
+		gcdQbr(bn, qn, 0, "BZ scratch refused");
+		mallocsLeft = -1;
+	}
+	CHECK(liGcdBZSteps == before, "gcd: a refused BZ scratch still went through Burnikel & Ziegler");
+	CHECK(mallocCalls - calls >= 2, "gcd: the BZ step did not ask for scratch memory (%ld mallocs)", mallocCalls - calls);
+	printf("gcd BZ division steps: %ld cases\n", nGcd - n0);
 }
 
 /* the run of steps on the hats ended by tight cofactor bounds and quotient limits, so that
@@ -1586,6 +1691,12 @@ static void testGcdNoMemory(void)
 		gcdCase(a, 20, b, 20, 20, NULL, 0, "small, failing malloc");
 		mallocFails = 0;
 	}
+	/* equal operands and a zero one need no scratch: their answer is an operand */
+	mallocFails = 1;
+	gcdCase(a, n, a, n, n, a, n, "equal, failing malloc");
+	PUT(r2, 0, 0);
+	gcdCase(a, n, r2, 1, n, a, n, "zero, failing malloc");
+	mallocFails = 0;
 	free(a); free(b); free(r); free(r2);
 }
 
@@ -1805,6 +1916,8 @@ int main(int argc, char **argv)
 	testGcdForced(20000 * scale);
 	testGcdLarge();
 	testGcdNoMemory();
+	testGcdBZ(2000 * scale);
+	testGcdFirstDivision(2000 * scale);
 	printf("gcd: %ld cases (%ld against the binary gcd)\n", nGcd, nGcdRef);
 	testScratchLimit();
 	printf("totals: %ld multiplies (%ld squares), %ld divisions (%ld + %ld through a failing malloc), %ld Montgomery (%ld squares, %ld with a wrong inverse or an even modulus), %ld gcds\n",

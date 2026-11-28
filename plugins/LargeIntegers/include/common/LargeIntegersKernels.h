@@ -66,7 +66,8 @@ LI_KERNEL void liDigitMontgomery(unsigned int *pFirst, sqInt firstLen, unsigned 
    zero, else at most the significant digit count of the smaller nonzero operand, and so
    at most resLen when resLen is at least that count.  pRes overlaps neither operand.
    Lehmer's algorithm over limbs, as Integer>>gcd: runs it on LargeIntegers.  Answers -1,
-   storing nothing, when scratch memory cannot be allocated. */
+   storing nothing, when scratch memory cannot be allocated (never for equal operands or
+   a zero one, which need none). */
 LI_KERNEL sqInt liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt secondLen,
 				unsigned int *pRes, sqInt resLen);
 

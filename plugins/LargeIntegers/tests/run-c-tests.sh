@@ -23,7 +23,7 @@
 #            recorded from the plugin as it was before the kernels;
 #   ub       the shapes that made that plugin write past an object or read
 #            outside one: right answers, no ASan report;
-#   oom      every allocation of 29 calls failed in turn: PrimErrNoMemory,
+#   oom      every allocation of 36 calls failed in turn: PrimErrNoMemory,
 #            stack untouched, no crash;
 #   arity    every primitive at every wrong argument count: PrimErrBadNumArgs
 #            without touching the caller's frame;

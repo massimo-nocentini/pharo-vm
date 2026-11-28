@@ -111,12 +111,25 @@ of the 64-bit Spur `interp.h`).
   that the matrix pass, the division step and their alternation meet every shape.
   Operands of 200 to 2000 digits with a known common factor: the answer divides both and
   is a multiple of that factor (the frozen division).  A failing malloc: -1 and nothing
-  stored.  Mutations of the kernel that the suite was checked to catch, with both limb
-  sizes: the sign pattern of the cofactors taken from A instead of B, the second
+  stored; equal operands and a zero one still answered (they need no scratch).  A first
+  step that is a division (`liGcdFirstDivisions`, counted with `LI_TUNABLE`): 2000 pairs
+  a = q b + r of 3 to 60 digits, half of them exact multiples, which must end at that
+  division (`liGcdFirstExact`), and 3 b and b, whose quotient Knuth's test cannot take;
+  Fibonacci neighbours, whose first step must not be a division.  Division steps by
+  Burnikel & Ziegler's division (`liGcdBZSteps`), as `liDigitDiv` takes it: four exact
+  multiples and quotients with a remainder at the production thresholds, 2000 cases at
+  forced thresholds (2 to 8 limbs), and a refused malloc of its scratch (algorithm D,
+  the same answer).  Mutations of the kernel that the suite was checked to catch, with
+  both limb sizes: the sign pattern of the cofactors taken from A instead of B, the second
   quotient of Knuth's test not compared (both make the kernel loop with 64-bit limbs:
   `LI_TIMEOUT` fails the run), the top limb of the shifted dividend dropped in the
   division step, the common power of two of the machine-word gcd dropped, the operands
-  not ordered.  Three changes give the same answers, and the suite passes them: no
+  not ordered; and in the second round: no Burnikel & Ziegler in the division step, the
+  wrong dividend length given to it, the zero top limb of the dividend dropped without
+  the comparison, a remainder of one limb taken as zero, the remainder of the first
+  division not shifted back, a shifted load reading the wrong limb, the first cofactors
+  passed on changed, gcd(u, 1) = 1 taken for u < 3, and no first division (the counters
+  fail).  Three changes give the same answers, and the suite passes them: no
   cofactor bound (2^32 - 1 is never reached with 62-bit leading bits), 61 leading bits
   instead of 62 (Lehmer's algorithm is exact with any number), and no zero padding of the
   shorter operand before the matrix pass (its limbs above its length are already zero).
@@ -153,18 +166,24 @@ of the 64-bit Spur `interp.h`).
 - **ub**: the shapes that made that plugin write past an object (left shift of an
   unnormalized receiver), read the word below two empty operands (subtract) and read slot 0
   of an empty operand (Montgomery): right answers, no ASan report.
-- **oom**: every allocation of 33 calls fails in turn (68 injections, each in a forked
+- **oom**: every allocation of 36 calls fails in turn (72 injections, each in a forked
   child): PrimErrNoMemory, the stack untouched, no crash.  One of them a Montgomery
-  product of 700 digits, whose kernel scratch is malloc'ed; four of them gcds (a
-  SmallInteger answer allocates nothing).
+  product of 700 digits, whose kernel scratch is malloc'ed; seven of them gcds (a
+  SmallInteger answer allocates nothing, nor does a gcd that is a LargePositiveInteger
+  operand: that operand is the answer).
 - **arity**: every primitive at every wrong argument count 0..4, the caller's frame filled
   with a word that is not an oop: PrimErrBadNumArgs, the stack untouched, that word never
   dereferenced (192 calls).
-- **gcd** (`c/plugin_harness.c gcd`): `primDigitGcd` through the same mock VM, 11,983
+- **gcd** (`c/plugin_harness.c gcd`): `primDigitGcd` through the same mock VM, 12,343
   calls: every pair of the call set's pool, both orders, with LargeIntegers of 2^60 and
   2^61, SmallInteger minVal and maxVal held in (unnormalized) LargeIntegers, and a
   ByteArray; operands x g and y g of 1 to 2000 bytes each, of both signs; random
-  operands of 4000 to 40,000 bytes, and a SmallInteger with them.  Each line gives the
+  operands of 4000 to 40,000 bytes, and a SmallInteger with them; g of 8 to 3000 bytes
+  with q g (q of 1 to 6000 bytes, Burnikel & Ziegler's division for the long ones), 0,
+  -g and a copy of g, both orders.  A line ends with `same rcv` or `same arg` when the
+  answer is that very object, which oracle.py requires exactly when that operand is a
+  LargePositiveInteger of the gcd's value (the argument first, as Integer>>gcd: answers
+  the argument of equal magnitudes).  Each line gives the
   receiver, the argument and the answer in full, and `c/oracle.py` (kind P) checks it
   with Python's integers: the gcd of the magnitudes, a SmallInteger when it fits, else a
   LargePositiveInteger of its significant bytes; PrimErrBadArgument for an argument that

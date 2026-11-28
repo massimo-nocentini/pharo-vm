@@ -9,7 +9,10 @@ P rcv | arg => answer : primDigitGcd through the mock VM (plugin_harness gcd): t
                    LargePositiveInteger of its significant bytes; FAIL 3 for an
                    argument that is no Integer and for a LargeInteger that is not
                    normalized (a zero top byte, or a SmallInteger's value), FAIL 1
-                   for a receiver that is no Integer
+                   for a receiver that is no Integer; 'same rcv' ('same arg') after
+                   the answer when it is the receiver (argument) itself, which it
+                   must be when that is a LargePositiveInteger of the gcd's value
+                   (the argument first), and only then
 usage: plugin_harness gcd plugin.so | python3 -I oracle.py
 usage: ./kernels_fast dump 2000 | python3 -I oracle.py"""
 import math
@@ -41,7 +44,8 @@ def expectedGcd(rcv, arg):
         return ['SI', str(g)]
     h = '%x' % g
     h = '0' * (len(h) % 2) + h
-    return ['LPI', str(len(h) // 2), h]
+    same = ['same', 'arg'] if arg[2] == g else ['same', 'rcv'] if rcv[2] == g else []
+    return ['LPI', str(len(h) // 2), h] + same
 
 
 n = bad = 0
