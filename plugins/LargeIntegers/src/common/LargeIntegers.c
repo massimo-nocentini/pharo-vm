@@ -6,7 +6,7 @@
    that this file was first generated with; some functions the class has not
    changed since keep that output's text. Keep it equivalent to the class when
    changing either: see the class comment (C source).
-   The multiply, divide and Montgomery kernels are hand-written in
+   The multiply, divide, Montgomery and gcd kernels are hand-written in
    LargeIntegersKernels.c.
  */
 static char __buildInfo[] = "LargeIntegersPlugin (Pharo Slang, adapted to VMMaker.oscog-eem.2495 conventions)";
@@ -41,6 +41,8 @@ static char __buildInfo[] = "LargeIntegersPlugin (Pharo Slang, adapted to VMMake
 
 
 /*** Constants ***/
+#define LIGcdFirst -2
+#define LIGcdSecond -3
 #define LIStackDigits 128
 #define PrimErrBadArgument 3
 #define PrimErrBadNumArgs 5
@@ -59,8 +61,10 @@ static sqInt cDigitSublenwithleninto(unsigned int *pWordSmall, sqInt smallLen, u
 static sqInt cHighBit32(unsigned int anUnsignedInt32);
 static sqInt digitBitLogicwithopIndex(sqInt firstInteger, sqInt secondInteger, sqInt opIx);
 EXPORT(const char*) getModuleName(void);
+static sqInt isNormalizedLarge(sqInt aLargeInteger);
 static sqInt isNormalized(sqInt aLargeInteger);
 static sqInt largeIntgrowTo(sqInt aBytesObject, sqInt newByteLen);
+static sqInt largePositivehasDigitslen(sqInt anInteger, unsigned int *pDigits, sqInt digitLen);
 static sqInt normalizedIntegerFromlennegative(unsigned int *pDigits, sqInt len, sqInt neg);
 static sqInt normalizeNegative(sqInt aLargeNegativeInteger);
 static sqInt normalizePositive(sqInt aLargePositiveInteger);
@@ -73,6 +77,7 @@ EXPORT(sqInt) primDigitBitShiftMagnitude(void);
 EXPORT(sqInt) primDigitBitXor(void);
 EXPORT(sqInt) primDigitCompare(void);
 EXPORT(sqInt) primDigitDivNegative(void);
+EXPORT(sqInt) primDigitGcd(void);
 EXPORT(sqInt) primDigitMultiplyNegative(void);
 EXPORT(sqInt) primDigitSubtract(void);
 EXPORT(sqInt) primGetModuleName(void);
@@ -704,6 +709,44 @@ getModuleName(void)
 	return moduleName;
 }
 
+
+/*	Answer whether aLargeInteger, a LargeInteger, is one the image's
+	arithmetic answers: no zero byte on top (#isNormalized:), and a magnitude
+	out of the range of SmallIntegers of its sign. */
+
+	/* LargeIntegersPlugin>>#isNormalizedLarge: */
+static sqInt
+isNormalizedLarge(sqInt aLargeInteger)
+{
+	sqInt digitLen;
+	usqInt limit;
+	unsigned int *pDigits;
+	int sLen;
+	usqInt val;
+
+	if (!(isNormalized(aLargeInteger))) {
+		return 0;
+	}
+	/* begin digitSizeOfLargeInt: */
+	digitLen = ((slotSizeOf(aLargeInteger)) + 3) / 4;
+	sLen = ((MaxSmallInteger > 0x3FFFFFFF)
+		 ? 2
+		 : 1);
+	if (digitLen > sLen) {
+		return 1;
+	}
+	pDigits = ((unsigned int *) (firstIndexableField(aLargeInteger)));
+	/* begin cDigitOf:at: */
+	val = SQ_SWAP_4_BYTES_IF_BIGENDIAN(pDigits[digitLen - 1]);
+	if (digitLen > 1) {
+		val = (((unsigned long long) val) << 32) + (SQ_SWAP_4_BYTES_IF_BIGENDIAN(pDigits[0]));
+	}
+	limit = (((fetchClassOf(aLargeInteger)) == (classLargeNegativeInteger()))
+		 ? 0 - MinSmallInteger
+		 : MaxSmallInteger);
+	return val > limit;
+}
+
 /*	Check for leading zero of LargeInteger */
 
 	/* LargeIntegersPlugin>>#isNormalized: */
@@ -760,6 +803,33 @@ largeIntgrowTo(sqInt aBytesObject, sqInt newByteLen)
 		pTo[i] = (pFrom[i]);
 	}
 	return newBytes;
+}
+
+
+/*	Answer whether anInteger, a SmallInteger or a normalized LargeInteger, is
+	a LargePositiveInteger whose value is that of the digitLen 32-bit digits
+	at pDigits, the top one nonzero: the same digits, as many. */
+
+	/* LargeIntegersPlugin>>#largePositive:hasDigits:len: */
+static sqInt
+largePositivehasDigitslen(sqInt anInteger, unsigned int *pDigits, sqInt digitLen)
+{
+	sqInt i;
+	unsigned int *pInt;
+
+	if (!(isLargePositiveIntegerObject(anInteger))) {
+		return 0;
+	}
+	if (!((((slotSizeOf(anInteger)) + 3) / 4) == digitLen)) {
+		return 0;
+	}
+	pInt = ((unsigned int *) (firstIndexableField(anInteger)));
+	for (i = 0; i < digitLen; i += 1) {
+		if (!((SQ_SWAP_4_BYTES_IF_BIGENDIAN(pInt[i])) == (SQ_SWAP_4_BYTES_IF_BIGENDIAN(pDigits[i])))) {
+			return 0;
+		}
+	}
+	return 1;
 }
 
 
@@ -1785,6 +1855,134 @@ primDigitDivNegative(void)
 	return null;
 }
 
+
+/*	Answer the greatest common divisor of the magnitudes of the receiver and
+	secondInteger, SmallIntegers or LargeIntegers: 0 when both are zero, else
+	a positive Integer, normalized (a SmallInteger when it fits), as
+	Integer>>gcd: answers for Integers. Fails with PrimErrBadArgument when
+	secondInteger is not an Integer or when either is a LargeInteger that is
+	not normalized (#isNormalizedLarge:), and with PrimErrNoMemory. */
+
+	/* LargeIntegersPlugin>>#primDigitGcd: */
+EXPORT(sqInt)
+primDigitGcd(void)
+{
+	sqInt firstInteger;
+	sqInt firstLen;
+	unsigned int firstSmall[2];
+	sqInt gcdDigitLen;
+	sqInt gcdValue;
+	unsigned int *pFirst;
+	unsigned int *pRes;
+	unsigned int *pSecond;
+	unsigned int resBuffer[LIStackDigits];
+	sqInt resDigitLen;
+	sqInt result;
+	sqInt secondInteger;
+	sqInt secondLen;
+	unsigned int secondSmall[2];
+	sqInt _return_value;
+
+	secondInteger = stackValue(0);
+	if (!((methodArgumentCount()) == 1)) {
+		primitiveFailFor(PrimErrBadNumArgs);
+		return null;
+	}
+	firstInteger = stackValue(1);
+	if ((liIsSmall(secondInteger))
+		 && (liIsSmall(firstInteger))) {
+		gcdValue = liGcdSmallwith(liSmallValue(firstInteger), liSmallValue(secondInteger));
+		if (gcdValue <= (liSmallMax())) {
+			_return_value = liSmallOop(gcdValue);
+			if (!(failed())) {
+				popthenPush(2, _return_value);
+			}
+			return null;
+		}
+	}
+	if (!(isKindOfInteger(secondInteger))) {
+		primitiveFailFor(PrimErrBadArgument);
+		return null;
+	}
+	/* missing DebugCode */;
+	success(isKindOfInteger(stackValue(1)));
+	firstInteger = stackValue(1);
+	if (failed()) {
+		return null;
+	}
+	if (!((isIntegerObject(firstInteger)) || (isNormalizedLarge(firstInteger)))) {
+		primitiveFailFor(PrimErrBadArgument);
+		return null;
+	}
+	if (!((isIntegerObject(secondInteger)) || (isNormalizedLarge(secondInteger)))) {
+		primitiveFailFor(PrimErrBadArgument);
+		return null;
+	}
+	if (!(failed())) {
+		/* begin digitGcdLarge:with: */
+		if ((secondInteger == (integerObjectOf(0))) && (isLargePositiveIntegerObject(firstInteger))) {
+			_return_value = firstInteger;
+			goto l4;
+		}
+		if ((firstInteger == (integerObjectOf(0))) && (isLargePositiveIntegerObject(secondInteger))) {
+			_return_value = secondInteger;
+			goto l4;
+		}
+		pFirst = pointerToDigitsOfsmallbyteSizeInto(firstInteger, firstSmall, &firstLen);
+		pSecond = pointerToDigitsOfsmallbyteSizeInto(secondInteger, secondSmall, &secondLen);
+		resDigitLen = ((((firstLen < secondLen) ? secondLen : firstLen)) + 3) / 4;
+		/* begin digitBuffer:stack: */
+		pRes = ((resDigitLen <= LIStackDigits)
+			 ? resBuffer
+			 : ((unsigned int *) (malloc(resDigitLen * 4))));
+		if (!pRes) {
+			_return_value = primitiveFailFor(PrimErrNoMemory);
+			goto l4;
+		}
+		/* begin cDigitGcd:len:with:len:into:len: */
+		gcdDigitLen = liDigitGcdlenwithlenintolen(pFirst, (firstLen + 3) / 4, pSecond, (secondLen + 3) / 4, pRes, resDigitLen);
+		if (gcdDigitLen == LIGcdSecond) {
+			result = ((isLargePositiveIntegerObject(secondInteger))
+				 ? secondInteger
+				 : normalizedIntegerFromlennegative(pSecond, (secondLen + 3) / 4, 0));
+		}
+		else {
+			if (gcdDigitLen == LIGcdFirst) {
+				result = ((isLargePositiveIntegerObject(firstInteger))
+					 ? firstInteger
+					 : normalizedIntegerFromlennegative(pFirst, (firstLen + 3) / 4, 0));
+			}
+			else {
+				if (gcdDigitLen < 0) {
+					primitiveFailFor(PrimErrNoMemory);
+					result = 0;
+				}
+				else {
+					if (largePositivehasDigitslen(secondInteger, pRes, gcdDigitLen)) {
+						result = secondInteger;
+					}
+					else {
+						result = ((largePositivehasDigitslen(firstInteger, pRes, gcdDigitLen))
+							 ? firstInteger
+							 : normalizedIntegerFromlennegative(pRes, gcdDigitLen, 0));
+					}
+				}
+			}
+		}
+		/* begin freeDigitBuffer:stack: */
+		if (pRes != resBuffer) {
+			free(pRes);
+		}
+		_return_value = result;
+		l4:
+		;
+		if (!(failed())) {
+			popthenPush(2, _return_value);
+		}
+	}
+	return null;
+}
+
 	/* LargeIntegersPlugin>>#primDigitMultiply:negative: */
 EXPORT(sqInt)
 primDigitMultiplyNegative(void)
@@ -2306,6 +2504,7 @@ void* LargeIntegers_exports[][3] = {
 	{(void*)_m, "primDigitBitXor\000\001", (void*)primDigitBitXor},
 	{(void*)_m, "primDigitCompare\000\000", (void*)primDigitCompare},
 	{(void*)_m, "primDigitDivNegative\000\001", (void*)primDigitDivNegative},
+	{(void*)_m, "primDigitGcd\000\001", (void*)primDigitGcd},
 	{(void*)_m, "primDigitMultiplyNegative\000\001", (void*)primDigitMultiplyNegative},
 	{(void*)_m, "primDigitSubtract\000\001", (void*)primDigitSubtract},
 	{(void*)_m, "primGetModuleName\000\377", (void*)primGetModuleName},
@@ -2327,6 +2526,7 @@ EXPORT(signed char) primDigitBitShiftMagnitudeAccessorDepth = 2;
 EXPORT(signed char) primDigitBitXorAccessorDepth = 1;
 EXPORT(signed char) primDigitCompareAccessorDepth = 0;
 EXPORT(signed char) primDigitDivNegativeAccessorDepth = 1;
+EXPORT(signed char) primDigitGcdAccessorDepth = 1;
 EXPORT(signed char) primDigitMultiplyNegativeAccessorDepth = 1;
 EXPORT(signed char) primDigitSubtractAccessorDepth = 1;
 EXPORT(signed char) primMontgomeryTimesModuloAccessorDepth = 1;

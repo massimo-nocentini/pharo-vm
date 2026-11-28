@@ -36,6 +36,11 @@
  *                         caller frame filled with a word that is not an oop: must
  *                         fail with PrimErrBadNumArgs, the stack untouched, without
  *                         dereferencing that word.
+ *   gcd <plugin.so>       primDigitGcd, which the plugin before the kernels did not have,
+ *                         over every pair of the pool and over operands with common
+ *                         factors, of up to 40,000 bytes: one line each, receiver,
+ *                         argument and answer written out in full, which oracle.py
+ *                         checks (kind P) with Python's integers.
  */
 #include <dlfcn.h>
 #include <stdio.h>
@@ -265,7 +270,7 @@ static void loadPlugin(Plugin *p, const char *name, const char *path)
 static const struct { const char *prim; int nargs; } prims[] = {
 	{ "primAnyBitFromTo", 2 }, { "primDigitAdd", 1 }, { "primDigitBitAnd", 1 }, { "primDigitBitOr", 1 },
 	{ "primDigitBitShiftMagnitude", 1 }, { "primDigitBitXor", 1 }, { "primDigitCompare", 1 },
-	{ "primDigitDivNegative", 2 }, { "primDigitMultiplyNegative", 2 }, { "primDigitSubtract", 1 },
+	{ "primDigitDivNegative", 2 }, { "primDigitGcd", 1 }, { "primDigitMultiplyNegative", 2 }, { "primDigitSubtract", 1 },
 	{ "primGetModuleName", 0 }, { "primMontgomeryDigitLength", 0 }, { "primMontgomeryTimesModulo", 3 },
 	{ "primNormalizeNegative", 0 }, { "primNormalizePositive", 0 },
 };
@@ -812,11 +817,13 @@ static int runOOM(Plugin *p)
 {
 	Spec *s7 = specSI(7), *s3 = specSI(3), *big = spec(K_LPI, 40, 0, 1), *bigN = spec(K_LNI, 40, 0, 1);
 	Spec *t = specK(K_TRUE), *one = specSI(1), *m = specUnnorm(K_LPI, 0xFFFFFFFB, 0), *inv = specSI(montInv(0xFFFFFFFB));
-	Spec *ffff = spec(K_LPI, 8, 0, 1), *s33 = specSI(33), *sm5 = specSI(-5), *s1 = specSI(1), *s64 = specSI(64), *s100 = specSI(100);
+	Spec *zero = specSI(0), *ffff = spec(K_LPI, 8, 0, 1), *s33 = specSI(33), *sm5 = specSI(-5), *s1 = specSI(1), *s64 = specSI(64), *s100 = specSI(100);
 	memset(ffff->bytes, 0xFF, 8);
 	Spec *big600 = spec(K_LPI, 600, 0, 1), *bigN600 = spec(K_LNI, 600, 0, 1), *big1200 = spec(K_LPI, 1200, 0, 1);
 	Spec *ff600 = spec(K_LPI, 600, 0, 1), *mBig = spec(K_LPI, 4 * 140, 0, 1);
 	memset(ff600->bytes, 0xFF, 600);
+	Spec *minus600 = spec(K_LNI, 600, 2, 0);   /* - big600 */
+	memcpy(minus600->bytes, big600->bytes, 600);
 	mBig->bytes[0] |= 1;
 	Spec *invBig = specSI(montInv(mBig->bytes[0] | mBig->bytes[1] << 8 | mBig->bytes[2] << 16 | (uint32_t)mBig->bytes[3] << 24));
 	/* 700 digits: the result is a new LargeInteger, the kernel's scratch is malloc'ed */
@@ -854,6 +861,16 @@ static int runOOM(Plugin *p)
 		{ "BIG/BIG", "primDigitDivNegative", big1200, { big600, t }, 2 },
 		{ "montBIG", "primMontgomeryTimesModulo", s7, { s3, mBig, invBig }, 3 },
 		{ "montHEAP", "primMontgomeryTimesModulo", aHeap, { bHeap, mHeap, invHeap }, 3 },
+		/* gcd: a SmallInteger answer allocates nothing; a LargeInteger one, on the stack
+		   up to 128 digits, else malloc'ed, is allocated once */
+		{ "gcdSI", "primDigitGcd", big, { s7 }, 1 },
+		{ "gcdL", "primDigitGcd", bigN, { bigN }, 1 },
+		{ "gcdBIG", "primDigitGcd", bigN600, { bigN600 }, 1 },
+		/* the gcd is the value of a LargePositiveInteger operand: that operand, no allocation */
+		{ "gcdBIGN", "primDigitGcd", minus600, { big600 }, 1 },
+		{ "gcdSAME", "primDigitGcd", big600, { big600 }, 1 },
+		{ "gcd0", "primDigitGcd", big600, { zero }, 1 },
+		{ "gcdN0", "primDigitGcd", bigN600, { zero }, 1 },
 	};
 	int bad = 0;
 	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
@@ -866,6 +883,170 @@ static int runOOM(Plugin *p)
 		}
 	}
 	printf("oom %s: %d bad outcomes\n", p->name, bad);
+	return bad ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ gcd */
+
+/* An operand or an answer, written out in full for oracle.py (kind P): 'SI <decimal>',
+   'LPI <bytes> <hex, top byte first>' (or LNI; '-' for no bytes), 'nil', 'Float' */
+static void printOop(sqInt oop)
+{
+	if (oop & 1) { printf("SI %ld", (long)SIVAL(oop)); return; }
+	MObj *o = OBJ(oop);
+	if (o->cls == C_LPI || o->cls == C_LNI) {
+		printf("%s %ld ", clsName[o->cls], (long)o->n);
+		if (o->n == 0) printf("-");
+		for (sqInt i = o->n; i > 0; i--) printf("%02x", o->body[i - 1]);
+		return;
+	}
+	printf("%s", clsName[o->cls]);
+}
+
+/* the product of the n bytes at x and the m bytes at y into r (n + m bytes) */
+static void bytesMul(const unsigned char *x, int n, const unsigned char *y, int m, unsigned char *r)
+{
+	memset(r, 0, n + m);
+	for (int i = 0; i < n; i++) {
+		unsigned c = 0;
+		for (int j = 0; j < m; j++) { unsigned t = r[i + j] + (unsigned)x[i] * y[j] + c; r[i + j] = (unsigned char)t; c = t >> 8; }
+		r[i + m] = (unsigned char)c;
+	}
+}
+
+/* One call of primDigitGcd, printed as 'P <receiver> | <argument> => <answer>', and ' same
+   rcv' or ' same arg' when the answer is that very object (not a SmallInteger) */
+static int gcdOne(Plugin *p, const Spec *rcv, const Spec *arg)
+{
+	MObj *mark = allObjs;
+	sqInt (*fn)(void) = (sqInt (*)(void))dlsym(p->h, "primDigitGcd");
+	if (!fn) { printf("NOPRIM primDigitGcd\n"); return 1; }
+	for (int i = 0; i < 16; i++) stk[i] = OOP(nilObj);
+	sp = 15;
+	sqInt r = materialise(rcv), a = materialise(arg);
+	stk[++sp] = r;
+	stk[++sp] = a;
+	argCount = 1;
+	primFailCode = 0;
+	remapDepth = 0;
+	fn();
+	printf("P "); printOop(r); printf(" | "); printOop(a); printf(" => ");
+	int bad = 0;
+	if (primFailCode) {
+		printf("FAIL %ld", (long)primFailCode);
+		if (sp != 17) { printf(" STACK-MOVED"); bad = 1; }
+	}
+	else if (sp != 16) { printf("UNBALANCED"); bad = 1; }
+	else {
+		printOop(stk[sp]);
+		if (!(stk[sp] & 1) && stk[sp] == r) printf(" same rcv");
+		else if (!(stk[sp] & 1) && stk[sp] == a) printf(" same arg");
+	}
+	if (remapDepth) { printf(" REMAP-LEAK"); bad = 1; }
+	printf("\n");
+	freeAllObjs(mark);
+	return bad;
+}
+
+/* gcd mode: every pair of the pool, both orders (SmallIntegers, normalized, unnormalized
+   and empty LargeIntegers, nil, a Float), then pairs with common factors and long
+   operands; oracle.py checks the answers */
+static int runGcd(Plugin *p)
+{
+	long calls = 0;
+	int bad = 0;
+	buildPool();
+	/* pairs whose gcd is SmallInteger minVal's magnitude, 2^60, or around maxVal */
+	pool[npool++] = specUnnorm(K_LPI, 1ull << 61, 0);
+	pool[npool++] = specUnnorm(K_LNI, 3ull << 60, 0);
+	pool[npool++] = specUnnorm(K_LPI, 1ull << 60, 0);
+	pool[npool++] = specUnnorm(K_LNI, 1ull << 60, 0);   /* SmallInteger minVal as a LargeInteger: not normalized */
+	pool[npool++] = specUnnorm(K_LPI, (uint64_t)MAXSI, 0);   /* maxVal as a LargeInteger: not normalized */
+	pool[npool++] = specUnnorm(K_LPI, (uint64_t)MAXSI + 1, 0);
+	pool[npool++] = specSI(MAXSI / 3 * 2);
+	pool[npool++] = specSI(-(1LL << 59));
+	pool[npool++] = specK(K_BYTES);
+	for (int i = 0; i < npool; i++)
+		for (int j = 0; j < npool; j++) { bad += gcdOne(p, pool[i], pool[j]); calls++; }
+	/* common factors: x g and y g, of 1 to 4000 bytes */
+	static const int sizes[] = { 1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 33, 64, 100, 257, 509, 513, 1000, 2000 };
+	int ns = sizeof sizes / sizeof sizes[0];
+	for (int i = 0; i < ns; i++)
+	for (int j = 0; j < ns; j++)
+	for (int k = 0; k < 3; k++) {
+		int gn = sizes[(i + j + k) % ns], xn = sizes[i], yn = sizes[j];
+		Spec *g = spec(K_LPI, gn, k == 1, 1), *x = spec(K_LPI, xn, k == 2, 1), *y = spec(K_LPI, yn, 0, 1);
+		Spec *a = spec(k == 1 ? K_LNI : K_LPI, xn + gn, 2, 0), *b = spec(j & 1 ? K_LNI : K_LPI, yn + gn, 2, 0);
+		bytesMul(x->bytes, xn, g->bytes, gn, a->bytes);
+		bytesMul(y->bytes, yn, g->bytes, gn, b->bytes);
+		while (a->n > 0 && a->bytes[a->n - 1] == 0) a->n--;
+		while (b->n > 0 && b->bytes[b->n - 1] == 0) b->n--;
+		/* the products that a SmallInteger holds are SmallIntegers */
+		Spec *sa = a, *sb = b;
+		if (a->n <= 8) { uint64_t v = 0; for (int q = a->n; q > 0; q--) v = v << 8 | a->bytes[q - 1]; if (v <= (uint64_t)MAXSI) sa = specSI(a->kind == K_LNI ? -(sqInt)v : (sqInt)v); }
+		if (b->n <= 8) { uint64_t v = 0; for (int q = b->n; q > 0; q--) v = v << 8 | b->bytes[q - 1]; if (v <= (uint64_t)MAXSI) sb = specSI(b->kind == K_LNI ? -(sqInt)v : (sqInt)v); }
+		if (sa == a && a->n <= 8 && a->kind == K_LNI) { uint64_t v = 0; for (int q = a->n; q > 0; q--) v = v << 8 | a->bytes[q - 1]; if (v == (uint64_t)MAXSI + 1) sa = specSI(MINSI); }
+		bad += gcdOne(p, sa, sb);
+		bad += gcdOne(p, sb, sa);
+		calls += 2;
+		if (sa != a) free(sa);
+		if (sb != b) free(sb);
+		free(g); free(x); free(y); free(a); free(b);
+	}
+	/* long random operands, to 40,000 bytes, and one of them a SmallInteger */
+	static const int longs[] = { 4000, 9999, 20000, 40000 };
+	for (int i = 0; i < 4; i++) {
+		Spec *a = spec(K_LPI, longs[i], 0, 1), *b = spec(K_LNI, longs[3 - i], 1, 1), *s = specSI(MINSI + 12345);
+		bad += gcdOne(p, a, b); bad += gcdOne(p, a, s); bad += gcdOne(p, s, b); bad += gcdOne(p, a, a);
+		calls += 4;
+		free(a); free(b); free(s);
+	}
+	/* two SmallIntegers (the plugin's machine-word path): common factors g of 1 to 60 bits
+	   times cofactors of 1 to 20 bits, powers of two and their neighbours, minVal, maxVal
+	   and 0, both signs; the gcd 2^60 of minVal and 0 or minVal is a LargePositiveInteger */
+	{
+		static const sqInt edges[] = { 0, 1, -1, 2, 3, MAXSI, MINSI, MAXSI - 1, MINSI + 1, MAXSI / 3, 1LL << 59, -(1LL << 59),
+			(1LL << 59) + 1, 3LL << 58, 1LL << 30, (1LL << 30) - 1, 6, 10, 15 };
+		int ne = sizeof edges / sizeof edges[0];
+		for (int i = 0; i < ne; i++)
+		for (int j = 0; j < ne; j++) {
+			Spec *a = specSI(edges[i]), *b = specSI(edges[j]);
+			bad += gcdOne(p, a, b);
+			calls++;
+			free(a); free(b);
+		}
+		for (int k = 0; k < 3000; k++) {
+			int gb = 1 + (int)(rnd() % 60), ab = 1 + (int)(rnd() % 20), bb = 1 + (int)(rnd() % 20);
+			uint64_t g = (rnd() >> (64 - gb)) | 1ull << (gb - 1), x = rnd() >> (64 - ab), y = rnd() >> (64 - bb);
+			if (k % 7 == 0) g = 1ull << (gb - 1);
+			while (g > 1 && (x > (uint64_t)MAXSI / g || y > (uint64_t)MAXSI / g)) g >>= 1;
+			Spec *a = specSI((sqInt)(g * x) * (k & 1 ? -1 : 1)), *b = specSI((sqInt)(g * y) * (k & 2 ? -1 : 1));
+			bad += gcdOne(p, a, b);
+			calls++;
+			free(a); free(b);
+		}
+	}
+	/* one operand a multiple of the other, or 0, or of the same value: the answer is the
+	   LargePositiveInteger operand itself, else a new LargePositiveInteger; quotients of
+	   1 to 6000 bytes, Burnikel & Ziegler's division for the long ones */
+	static const int gs[] = { 8, 9, 16, 100, 600, 3000 }, qs[] = { 1, 2, 9, 200, 3000, 6000 };
+	for (int i = 0; i < 6; i++)
+	for (int j = 0; j < 6; j++) {
+		int gn = gs[i], qn = qs[j];
+		Spec *g = spec(K_LPI, gn, j & 1, 1), *q = spec(K_LPI, qn, 0, 1), *a = spec(j & 2 ? K_LNI : K_LPI, gn + qn, 2, 0);
+		Spec *gN = spec(K_LNI, gn, 2, 0), *g2 = spec(K_LPI, gn, 2, 0), *z = specSI(0);
+		if (gn == 8) g->bytes[7] |= 0x80;   /* above maxVal */
+		bytesMul(q->bytes, qn, g->bytes, gn, a->bytes);
+		while (a->n > 0 && a->bytes[a->n - 1] == 0) a->n--;
+		memcpy(gN->bytes, g->bytes, gn);
+		memcpy(g2->bytes, g->bytes, gn);
+		bad += gcdOne(p, a, g); bad += gcdOne(p, g, a); bad += gcdOne(p, a, gN); bad += gcdOne(p, gN, a);
+		bad += gcdOne(p, g, z); bad += gcdOne(p, z, g); bad += gcdOne(p, gN, z); bad += gcdOne(p, g, g2);
+		bad += gcdOne(p, gN, g); bad += gcdOne(p, gN, gN);
+		calls += 10;
+		free(g); free(q); free(a); free(gN); free(g2); free(z);
+	}
+	printf("# done %ld gcd calls\n", calls);
 	return bad ? 1 : 0;
 }
 
@@ -902,7 +1083,7 @@ static int runArity(Plugin *p)
 static void usage(const char *me)
 {
 	fprintf(stderr, "usage: %s calls <plugin.so> | diff <reference.so> <plugin.so> | ub <plugin.so> [li01|li05|li06]\n"
-		"       | oom <plugin.so> | arity <plugin.so>\n", me);
+		"       | oom <plugin.so> | arity <plugin.so> | gcd <plugin.so>\n", me);
 	exit(2);
 }
 
@@ -923,6 +1104,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "ub") && argc <= 4) return runUB(argc == 4 ? argv[3] : NULL, &plugins[1]);
 	if (!strcmp(argv[1], "oom") && argc == 3) return runOOM(&plugins[1]);
 	if (!strcmp(argv[1], "arity") && argc == 3) return runArity(&plugins[1]);
+	if (!strcmp(argv[1], "gcd") && argc == 3) return runGcd(&plugins[1]);
 	usage(argv[0]);
 	return 2;
 }

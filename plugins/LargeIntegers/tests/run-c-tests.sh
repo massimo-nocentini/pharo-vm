@@ -23,10 +23,13 @@
 #            recorded from the plugin as it was before the kernels;
 #   ub       the shapes that made that plugin write past an object or read
 #            outside one: right answers, no ASan report;
-#   oom      every allocation of 29 calls failed in turn: PrimErrNoMemory,
+#   oom      every allocation of 36 calls failed in turn: PrimErrNoMemory,
 #            stack untouched, no crash;
 #   arity    every primitive at every wrong argument count: PrimErrBadNumArgs
-#            without touching the caller's frame.
+#            without touching the caller's frame;
+#   gcd      primDigitGcd (new: the plugin before the kernels has no such
+#            primitive) through the mock VM, over pairs of the call set and
+#            operands with common factors, checked by c/oracle.py.
 #
 # scale (default 1) multiplies the random case counts of the kernel tests:
 # about 30 s with 1 on one core per lane (the lanes run in parallel), about
@@ -267,6 +270,17 @@ else
     grep -v '=> FAIL 5$' "$build/arity.log" | head -n 20
     timedout $st
     fail arity
+fi
+
+harness gcd "$build/plugin.so" > "$build/gcd.log" 2>&1
+st=$?
+if test $st = 0 && grep '^P ' "$build/gcd.log" | python3 -I "$TESTS/c/oracle.py" > "$build/gcd.oracle"; then
+    echo "== gcd: ok, $(cat "$build/gcd.oracle")"
+else
+    grep -v '^P ' "$build/gcd.log" | head -n 20
+    timedout $st
+    test -f "$build/gcd.oracle" && cat "$build/gcd.oracle"
+    fail gcd
 fi
 
 # --- the reference against the same checks, for information only

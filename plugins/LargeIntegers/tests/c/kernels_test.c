@@ -20,7 +20,7 @@
  * or -O2.
  *
  * usage: kernels_test [scale]      run every test; scale multiplies the random counts
- *        kernels_test dump N       print N multiply, N divide and N Montgomery vectors for oracle.py
+ *        kernels_test dump N       print N multiply, N divide, N Montgomery and N gcd vectors for oracle.py
  * Exit status 0 when every check holds.
  */
 #include <stdint.h>
@@ -41,7 +41,17 @@
 
 static int mallocFails;
 static long mallocCalls;
-static void *testMalloc(size_t n) { mallocCalls++; return mallocFails ? NULL : malloc(n); }
+/* >= 0: that many more mallocs succeed, then every one fails (-1: no limit) */
+static long mallocsLeft = -1;
+static void *testMalloc(size_t n)
+{
+	mallocCalls++;
+	if (mallocsLeft >= 0) {
+		if (mallocsLeft == 0) return NULL;
+		mallocsLeft--;
+	}
+	return mallocFails ? NULL : malloc(n);
+}
 #define LI_MALLOC testMalloc
 #define LI_FREE free
 #define LI_TUNABLE 1
@@ -1293,6 +1303,559 @@ static void testMontShort(void)
 	printf("mont short operands, either order: %ld cases\n", nMont - n0);
 }
 
+/* ---------------------------------------------------------------- greatest common divisor */
+
+static long nGcd, nGcdRef;
+
+/* gcd of the an digits at a and the bn digits at b by Stein's binary algorithm over plain
+   32-bit words, independent of the kernel; stores it at g (max(an, bn) + 1 digits of
+   room), answers its significant digit count */
+static long ref_gcd(const u32 *a, long an, const u32 *b, long bn, u32 *g)
+{
+	long n = (an > bn ? an : bn) + 1, un = an, vn = bn, shift = 0, i, k;
+	u32 *u = calloc(n, 4), *v = calloc(n, 4), *t;
+	for (i = 0; i < an; i++) u[i] = GET(a, i);
+	for (i = 0; i < bn; i++) v[i] = GET(b, i);
+	while (un > 0 && u[un - 1] == 0) un--;
+	while (vn > 0 && v[vn - 1] == 0) vn--;
+	if (un == 0 || vn == 0) {
+		if (un == 0) { t = u; u = v; v = t; un = vn; }
+		goto done;
+	}
+	/* x >>= the trailing zero bits of x; answers how many */
+#define REF_STRIP(x, xn) ({ long z = 0, w = 0, bits; while (x[w] == 0) w++; bits = __builtin_ctz(x[w]); z = 32 * w + bits; \
+		for (k = 0; k + w < xn; k++) x[k] = (x[k + w] >> bits) | (bits && k + w + 1 < xn ? x[k + w + 1] << (32 - bits) : 0); \
+		for (; k < xn; k++) x[k] = 0; while (xn > 0 && x[xn - 1] == 0) xn--; z; })
+	{
+		long zu = REF_STRIP(u, un), zv = REF_STRIP(v, vn);
+		shift = zu < zv ? zu : zv;
+	}
+	for (;;) {
+		/* both odd; v := |u - v|, the smaller into u */
+		int cmp = un != vn ? (un > vn ? 1 : -1) : 0;
+		for (i = un - 1; cmp == 0 && i >= 0; i--) if (u[i] != v[i]) cmp = u[i] > v[i] ? 1 : -1;
+		if (cmp == 0) break;
+		if (cmp > 0) { t = u; u = v; v = t; k = un; un = vn; vn = k; }
+		u64 borrow = 0;
+		for (i = 0; i < vn; i++) { u64 d = (u64) v[i] - (i < un ? u[i] : 0) - borrow; v[i] = (u32) d; borrow = d >> 63; }
+		while (vn > 0 && v[vn - 1] == 0) vn--;
+		REF_STRIP(v, vn);
+	}
+#undef REF_STRIP
+	/* u <<= shift */
+	{
+		long w = shift / 32, bits = shift % 32;
+		u32 *r = calloc(un + w + 1, 4);
+		for (i = 0; i < un; i++) {
+			r[i + w] |= u[i] << bits;
+			if (bits) r[i + w + 1] |= u[i] >> (32 - bits);
+		}
+		un = un + w + 1;
+		while (un > 0 && r[un - 1] == 0) un--;
+		free(u); u = r;
+	}
+done:
+	for (i = 0; i < un; i++) PUT(g, i, u[i]);
+	free(u); free(v);
+	nGcdRef++;
+	return un;
+}
+
+static long sigLen(const u32 *x, long n) { while (n > 0 && GET(x, n - 1) == 0) n--; return n; }
+
+/* The comparison of the magnitudes of the an digits at a and the bn at b: -1, 0, 1 */
+static int magCmp(const u32 *a, long an, const u32 *b, long bn)
+{
+	an = sigLen(a, an);
+	bn = sigLen(b, bn);
+	if (an != bn) return an < bn ? -1 : 1;
+	for (long i = an - 1; i >= 0; i--) {
+		if (GET(a, i) != GET(b, i)) return GET(a, i) < GET(b, i) ? -1 : 1;
+	}
+	return 0;
+}
+
+/* liDigitGcd, with LI_GCD_FIRST and LI_GCD_SECOND resolved as the plugin resolves them:
+   that operand's digits into r, zeros above, and its significant digit count.  The
+   kernel must not have stored into r then, and the operand it names must be the one of
+   the smaller magnitude (the second for equal ones, the nonzero one when the other is
+   zero), the one Integer>>gcd: answers; lastGcdCode keeps the kernel's answer. */
+static long lastGcdCode, nGcdOperandAnswers;
+static long gcdKernel(u32 *a, long an, u32 *b, long bn, u32 *r, long resLen)
+{
+	u32 *before = dalloc(resLen);
+	long got, on, i;
+	int cmp = magCmp(a, an, b, bn);
+	const u32 *o;
+	memcpy(before, r, resLen * 4);
+	got = liDigitGcd(a, an, b, bn, r, resLen);
+	lastGcdCode = got;
+	if (got == LI_GCD_FIRST || got == LI_GCD_SECOND) {
+		CHECK(!memcmp(before, r, resLen * 4), "gcd %ldx%ld: the kernel answered an operand and stored digits", an, bn);
+		if (got == LI_GCD_FIRST) {
+			CHECK(cmp < 0 || sigLen(b, bn) == 0, "gcd %ldx%ld: LI_GCD_FIRST for a first operand that is not the smaller", an, bn);
+			CHECK(sigLen(a, an) != 0, "gcd %ldx%ld: LI_GCD_FIRST for a zero first operand", an, bn);
+		}
+		else {
+			CHECK(cmp >= 0 || sigLen(a, an) == 0, "gcd %ldx%ld: LI_GCD_SECOND for a second operand that is not the smaller", an, bn);
+		}
+		nGcdOperandAnswers++;
+		o = got == LI_GCD_FIRST ? a : b;
+		on = sigLen(o, got == LI_GCD_FIRST ? an : bn);
+		for (i = 0; i < resLen; i++) r[i] = i < on ? o[i] : 0;
+		got = on;
+	}
+	free(before);
+	return got;
+}
+
+/* One case: liDigitGcd of the an digits at a and the bn at b into resLen digits of
+   garbage (resLen at least the larger significant length), against want (wantLen
+   digits) when it is given, else against ref_gcd; the operands untouched, the digits
+   above the answer zero, nothing written past resLen (exact allocations, ASan).  A zero
+   operand and equal magnitudes must come back as an operand (gcdKernel). */
+static void gcdCase(const u32 *a, long an, const u32 *b, long bn, long resLen, const u32 *want, long wantLen, const char *what)
+{
+	u32 *x = dalloc(an), *y = dalloc(bn), *r = dalloc(resLen), *w = NULL;
+	long got, i, sa = sigLen(a, an), sb = sigLen(b, bn);
+	memcpy(x, a, an * 4);
+	memcpy(y, b, bn * 4);
+	garbage(r, resLen);
+	if (!want) {
+		w = dalloc((an > bn ? an : bn) + 1);
+		wantLen = ref_gcd(a, an, b, bn, w);
+		want = w;
+	}
+	got = gcdKernel(x, an, y, bn, r, resLen);
+	if (sa == 0 || magCmp(a, an, b, bn) == 0) {
+		CHECK(lastGcdCode == LI_GCD_SECOND, "gcd %s %ldx%ld: a zero first operand or equal ones answered %ld, not LI_GCD_SECOND", what, an, bn, lastGcdCode);
+	}
+	else if (sb == 0) {
+		CHECK(lastGcdCode == LI_GCD_FIRST, "gcd %s %ldx%ld: a zero second operand answered %ld, not LI_GCD_FIRST", what, an, bn, lastGcdCode);
+	}
+	CHECK(got == wantLen, "gcd %s %ldx%ld: %ld digits, want %ld", what, an, bn, got, wantLen);
+	for (i = 0; got == wantLen && i < wantLen; i++) {
+		if (GET(r, i) != GET(want, i)) { CHECK(0, "gcd %s %ldx%ld: digit %ld", what, an, bn, i); break; }
+	}
+	for (i = wantLen; i < resLen; i++) {
+		if (r[i] != 0) { CHECK(0, "gcd %s %ldx%ld: digit %ld above the gcd not zero", what, an, bn, i); break; }
+	}
+	CHECK(!memcmp(x, a, an * 4) && !memcmp(y, b, bn * 4), "gcd %s %ldx%ld changed an operand", what, an, bn);
+	free(x); free(y); free(r); free(w);
+	nGcd++;
+}
+
+/* a random case of up to maxDigits digits: fill modes, zero digits on top, zeros, equal
+   operands, one a multiple of the other, a common factor, both orders */
+static void gcdRandomCase(long maxDigits)
+{
+	long an = rndBelow(maxDigits + 1), bn = rndBelow(maxDigits + 1), cn = 1 + rndBelow(maxDigits / 2 + 1);
+	long kind = (long) (rnd() % 8), top = rnd() % 4 ? 0 : 1 + rndBelow(3);
+	u32 *a = dalloc(an + cn + top), *b = dalloc(an + bn + cn + top), *c = dalloc(cn), *t;
+	fill(a, an, (int) rnd()); fill(b, bn, (int) rnd()); fill(c, cn, (int) rnd());
+	switch (kind) {
+	case 0: case 1: case 2: break;
+	case 3: memcpy(b, a, an * 4); bn = an; break;                                   /* equal */
+	case 4: ref_mul(a, an, c, cn, b); bn = an + cn; break;                          /* b = a c */
+	default:                                                                          /* a c, b c */
+		t = dalloc(an + cn); ref_mul(a, an, c, cn, t); memcpy(a, t, (an + cn) * 4); an += cn; free(t);
+		t = dalloc(bn + cn); ref_mul(b, bn, c, cn, t); memcpy(b, t, (bn + cn) * 4); bn += cn; free(t);
+		break;
+	}
+	for (long i = 0; i < top; i++) { PUT(a, an + i, 0); }   /* unnormalized: zero digits on top */
+	an += top;
+	long resLen = (an > bn ? an : bn) + (rnd() % 3 ? 0 : rndBelow(3));
+	if (resLen == 0) resLen = rnd() % 2;
+	if (rnd() & 1) gcdCase(a, an, b, bn, resLen, NULL, 0, "random");
+	else gcdCase(b, bn, a, an, resLen, NULL, 0, "random");
+	free(a); free(b); free(c);
+}
+
+static void testGcdRandom(long count, long maxDigits)
+{
+	for (long c = 0; c < count; c++) gcdRandomCase(maxDigits);
+}
+
+/* Fibonacci numbers: consecutive ones make every quotient 1, the longest runs of steps
+   on the hats, whose cofactors then reach the bound; gcd(F(m), F(n)) = F(gcd(m, n)) */
+static void fib(long k, u32 *f, long n)
+{
+	u32 *p = calloc(n, 4), *q = calloc(n, 4), *t;
+	q[0] = 1;   /* p = F(0), q = F(1) */
+	for (long i = 0; i < k; i++) {
+		u64 c = 0;
+		for (long j = 0; j < n; j++) { u64 s = (u64) p[j] + q[j] + c; p[j] = (u32) s; c = s >> 32; }
+		t = p; p = q; q = t;   /* p = F(i + 1), q = F(i + 2) */
+	}
+	for (long j = 0; j < n; j++) PUT(f, j, p[j]);
+	free(p); free(q);
+}
+
+static long gcdl(long a, long b) { while (b) { long t = a % b; a = b; b = t; } return a; }
+
+/* F(k) into f (n digits), computed once per k */
+static void fibCached(long k, u32 *f, long n)
+{
+	static struct { long k, n; u32 *d; } cache[64];
+	static int nCache;
+	for (int i = 0; i < nCache; i++) {
+		if (cache[i].k == k && cache[i].n >= n) { memcpy(f, cache[i].d, n * 4); return; }
+	}
+	fib(k, f, n);
+	if (nCache < 64) {
+		cache[nCache].k = k; cache[nCache].n = n; cache[nCache].d = malloc(n * 4);
+		memcpy(cache[nCache].d, f, n * 4);
+		nCache++;
+	}
+}
+
+static void testGcdFibonacci(long maxK)
+{
+	static const long ks[] = { 1, 2, 3, 46, 47, 48, 92, 93, 94, 95, 186, 187, 300, 1000, 2001, 5000, 9999, 20000 };
+	long nk = sizeof ks / sizeof ks[0], top = 0;
+	for (long i = 0; i < nk; i++) if (ks[i] <= maxK) top = ks[i];
+	long n = (top + 1) * 7 / 10 / 32 + 2;   /* F(k) < 2^(0.695 k) */
+	u32 *a = dalloc(n), *b = dalloc(n), *w = dalloc(n);
+	for (long i = 0; i < nk; i++) {
+		if (ks[i] > maxK) continue;
+		for (long j = 0; j < nk; j++) {
+			long m = ks[i], k = ks[j], g = gcdl(m, k);
+			if (k > maxK) continue;
+			fibCached(m, a, n); fibCached(k, b, n); fibCached(g, w, n);
+			gcdCase(a, sigLen(a, n) + (i & 1), b, sigLen(b, n), n, w, sigLen(w, n), "Fibonacci");
+		}
+		/* F(m) and F(m + 1): coprime */
+		fibCached(ks[i], a, n); fibCached(ks[i] + 1, b, n);
+		PUT(w, 0, 1);
+		gcdCase(a, sigLen(a, n), b, sigLen(b, n), n, w, 1, "Fibonacci neighbours");
+	}
+	free(a); free(b); free(w);
+}
+
+/* a = q b + r with b of bn digits (top one nonzero), q of qn and r of rn <= bn, against
+   ref_gcd; r = 0 for rn = 0, and then against b */
+static void gcdQbr(long bn, long qn, long rn, const char *what)
+{
+	u32 *b = dalloc(bn), *q = dalloc(qn), *a = dalloc(bn + qn + 1), *r = dalloc(bn + 1);
+	fill(b, bn, (int) rnd()); fill(q, qn, (int) rnd()); fill(r, rn, (int) rnd());
+	normalizeTop(b, bn);
+	ref_mul(q, qn, b, bn, a);
+	/* + r (r < b when rn < bn; else whatever it is) */
+	u64 cy = 0;
+	for (long i = 0; i < bn + qn; i++) { u64 s = (u64) GET(a, i) + (i < rn ? GET(r, i) : 0) + cy; PUT(a, i, (u32) s); cy = s >> 32; }
+	PUT(a, bn + qn, (u32) cy);
+	/* r = 0: the gcd is b, no need of ref_gcd */
+	if (rnd() & 1) gcdCase(a, bn + qn + 1, b, bn, bn + qn + 1, rn ? NULL : b, bn, what);
+	else gcdCase(b, bn, a, bn + qn + 1, bn + qn + 1, rn ? NULL : b, bn, what);
+	free(b); free(q); free(a); free(r);
+}
+
+/* special shapes: around 2^64 (where the hats end and machine words take over), powers
+   of two, all-ones digits, b much shorter than a (a division step), a = q b + r with
+   large quotients, gcd 0, 1 and 2^k */
+static void testGcdShapes(void)
+{
+	long sizes[] = { 0, 1, 2, 3, 4, 5, 8, 16, 17, 64, 128, 129, 160 };
+	int ns = sizeof sizes / sizeof sizes[0];
+	for (int i = 0; i < ns; i++)
+	for (int j = 0; j < ns; j++)
+	for (int mode = 0; mode < 5; mode++) {
+		long an = sizes[i], bn = sizes[j];
+		u32 *a = dalloc(an), *b = dalloc(bn);
+		fill(a, an, mode); fill(b, bn, (mode + i) % 5);
+		gcdCase(a, an, b, bn, an > bn ? an : bn, NULL, 0, "shapes");
+		/* powers of two times odd numbers: the common factor 2^k */
+		if (an > 0 && bn > 0) {
+			PUT(a, 0, GET(a, 0) & ~0xFFu); PUT(b, 0, GET(b, 0) & ~0xFu);
+			if (an > 1) PUT(a, 0, 0);
+			gcdCase(a, an, b, bn, an > bn ? an : bn, NULL, 0, "shapes 2^k");
+		}
+		free(a); free(b);
+	}
+	/* 2^(32 k) +- small, and values of 1 to 3 digits next to the 2^64 boundary */
+	static const u32 lows[] = { 0, 1, 2, 3, 0xFFFFFFFFu, 0xFFFFFFFEu, 0x80000000u, 12345 };
+	for (long k = 1; k <= 4; k++)
+	for (unsigned x = 0; x < 8; x++)
+	for (unsigned y = 0; y < 8; y++) {
+		u32 *a = dalloc(k + 1), *b = dalloc(k + 1);
+		for (long i = 0; i <= k; i++) { PUT(a, i, i == k ? 1 : i ? 0xFFFFFFFFu * (x & 1) : lows[x]); PUT(b, i, i == k ? (y & 1) : i ? 0 : lows[y]); }
+		gcdCase(a, k + 1, b, k + 1, k + 1, NULL, 0, "2^32k");
+		free(a); free(b);
+	}
+	/* a = q b + r: large quotients (the hats' run stops at once: a division step) */
+	for (int c = 0; c < 400; c++) {
+		long bn = 1 + rndBelow(12);
+		gcdQbr(bn, 1 + rndBelow(40), rndBelow(bn + 1), "q b + r");
+	}
+}
+
+/* A first step that is a division starts from the digits (liGcdFirstDivisions), and an
+   exact multiple ends there with no copy into limbs (liGcdFirstExact): small and large
+   quotients, 3 to 60 digits (a quotient of 3 digits or more, at least 2^64, is beyond
+   the hats: a division for sure); and a first step that is a matrix pass does not */
+/* gcd of operands of at most 64 bits whose odd parts differ much in size, such as
+   (2^63 - 1, 2^31): liGcd64 divides once, then a few binary steps (the binary steps alone
+   took up to 63) */
+static void testGcd64(void)
+{
+	static const u64 tops[] = { 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFDull, 0x4000000000000001ull,
+		0x2000000000000001ull, 0x6000000000000000ull, 0xFFFFFFFFFFFFFFC5ull, 0x8000000000000001ull };
+	long steps0 = liGcd64Steps, cases = 0;
+	for (unsigned t = 0; t < sizeof tops / sizeof tops[0]; t++)
+	for (int k = 0; k < 64; k++)
+	for (int odd = 0; odd < 3; odd++) {
+		/* b = 2^k, 3 2^k, 2^k + 1 (below 2^64) */
+		u64 bv = odd == 0 ? 1ull << k : odd == 1 ? (k < 62 ? 3ull << k : 1ull << k) : (1ull << k) + 1;
+		u32 a[2], b[2];
+		PUT(a, 0, (u32) tops[t]); PUT(a, 1, (u32) (tops[t] >> 32));
+		PUT(b, 0, (u32) bv); PUT(b, 1, (u32) (bv >> 32));
+		long before = liGcd64Steps;
+		gcdCase(a, 2, b, 2, 2, NULL, 0, "64-bit, odd parts far apart");
+		/* (b >> 8) >= a for the odd parts: one division, then binary steps on operands
+		   of at most 8 bits' difference... at most the bits of the smaller odd part + 8 */
+		if (k >= 56 || odd == 2) continue;
+		CHECK(liGcd64Steps - before <= 8 + 2, "gcd 64-bit %016llx, %016llx: %ld binary steps", (unsigned long long) tops[t], (unsigned long long) bv, liGcd64Steps - before);
+		cases++;
+	}
+	CHECK(liGcd64Steps > steps0, "gcd 64-bit: no binary step counted");
+	printf("gcd 64-bit, odd parts far apart: %ld cases bounded\n", cases);
+}
+
+static void testGcdFirstDivision(long count)
+{
+	long first0 = liGcdFirstDivisions, exact0 = liGcdFirstExact, n0 = nGcd, exact = 0, first = 0, i;
+	long answers0 = nGcdOperandAnswers;
+	for (long c = 0; c < count; c++) {
+		long bn = 3 + rndBelow(58), qn = 1 + rndBelow(40);
+		gcdQbr(bn, qn, c % 2 ? 0 : 1 + rndBelow(bn), "first division");
+		first += qn >= 3;
+		exact += qn >= 3 && c % 2;
+	}
+	/* 3 b and b: the quotient 3, where Knuth's test fails at once */
+	for (long bn = 3; bn < 40; bn++) {
+		u32 *b = dalloc(bn), *a = dalloc(bn + 1), three = 3;
+		fill(b, bn, (int) bn); normalizeTop(b, bn);
+		PUT(&three, 0, 3);
+		ref_mul(b, bn, &three, 1, a);
+		gcdCase(a, bn + 1, b, bn, bn + 1, b, bn, "3 b, b");
+		free(a); free(b);
+		exact++;
+		first++;
+	}
+	/* b B^k, b B^k + r (B the limb base, 2^64 or 2^32: the dividend's top limbs, once
+	   shifted, are those of b, a quotient limb more than a quotient below the base) */
+	for (long k = 1; k <= 3; k++)
+	for (long bn = 3; bn < 30; bn += 3)
+	for (int withR = 0; withR < 2; withR++) {
+		long sh = k * LI_DIGITS_PER_LIMB, an = bn + sh;
+		u32 *b = dalloc(bn), *a = dalloc(an);
+		fill(b, bn, (int) (bn + k)); normalizeTop(b, bn);
+		for (long j = 0; j < an; j++) PUT(a, j, j < sh ? 0 : GET(b, j - sh));
+		if (withR) PUT(a, 0, 12345);
+		if (bn & 1) gcdCase(a, an, b, bn, an, withR ? NULL : b, bn, "b B^k");
+		else gcdCase(b, bn, a, an, an, withR ? NULL : b, bn, "b B^k");
+		exact += !withR;
+		first++;
+		free(a); free(b);
+	}
+	CHECK(liGcdFirstExact - exact0 >= exact, "gcd: %ld exact multiples ended at the first division, want %ld", liGcdFirstExact - exact0, exact);
+	CHECK(nGcdOperandAnswers - answers0 >= exact, "gcd: %ld exact multiples answered the operand, want %ld", nGcdOperandAnswers - answers0, exact);
+	CHECK(liGcdFirstDivisions - first0 >= first, "gcd: %ld first steps were divisions from the digits, want %ld", liGcdFirstDivisions - first0, first);
+	/* Fibonacci neighbours: the first step is a matrix pass */
+	first0 = liGcdFirstDivisions;
+	{
+		long n = 40;
+		u32 *a = dalloc(n), *b = dalloc(n), one = 0;
+		PUT(&one, 0, 1);
+		fibCached(1000, a, n); fibCached(1001, b, n);
+		gcdCase(a, sigLen(a, n), b, sigLen(b, n), n, &one, 1, "Fibonacci, no first division");
+		free(a); free(b);
+	}
+	CHECK(liGcdFirstDivisions == first0, "gcd: Fibonacci neighbours took a first division");
+	(void) i;
+	printf("gcd first division: %ld cases\n", nGcd - n0);
+}
+
+/* The division step of a large quotient takes Burnikel & Ziegler's division where
+   liDigitDiv takes it (liUseBZ), not algorithm D, which is quadratic in the quotient: at
+   the production thresholds, exact multiples (r = 0, as in the reduction of an exact
+   quotient of Integers, 6000 factorial / 3000 factorial) and with a remainder; at forced
+   small thresholds, on every shape; and when the malloc of its scratch fails, algorithm D
+   (the same answer). */
+static void testGcdBZ(long count)
+{
+	static const long thr[] = { 2, 3, 4, 8 };
+	long D = LI_DIGITS_PER_LIMB, thr0 = liBZLimbs, qthr0 = liBZQuotientLimbs, before, calls, n0 = nGcd;
+	before = liGcdBZSteps;
+	gcdQbr(LI_BZ_LIMBS * D, LI_BZ_LIMBS * D + 1, 0, "BZ exact");
+	gcdQbr(LI_BZ_LIMBS * D + 3, 3 * LI_BZ_LIMBS * D, 0, "BZ exact");
+	gcdQbr(2 * LI_BZ_LIMBS * D + 1, 2 * LI_BZ_LIMBS * D, LI_BZ_LIMBS * D, "BZ q b + r");
+	gcdQbr(LI_BZ_LIMBS * D + 5, (LI_BZ_QUOTIENT_LIMBS + 1) * D, 0, "BZ short quotient");
+	CHECK(liGcdBZSteps - before >= 4, "gcd: %ld division steps through Burnikel & Ziegler at the production thresholds, want 4", liGcdBZSteps - before);
+	before = liGcdBZSteps;
+	for (long c = 0; c < count; c++) {
+		liBZLimbs = thr[rnd() % 4];
+		liBZQuotientLimbs = 1 + rndBelow(liBZLimbs);
+		if (c % 2) {
+			long bn = 1 + rndBelow(24 * D);
+			gcdQbr(bn, 1 + rndBelow(48 * D), rnd() % 3 ? rndBelow(bn + 1) : 0, "BZ forced q b + r");
+		}
+		else {
+			gcdRandomCase(c % 10 ? 24 : 100);
+		}
+	}
+	liBZLimbs = thr0;
+	liBZQuotientLimbs = qthr0;
+	CHECK(liGcdBZSteps - before >= count / 4, "gcd: %ld division steps through Burnikel & Ziegler at forced thresholds in %ld cases", liGcdBZSteps - before, count);
+	/* the gcd's scratch (heap, more than LI_STACK_LIMBS limbs) granted, the BZ scratch refused */
+	before = liGcdBZSteps;
+	calls = mallocCalls;
+	{
+		long bn = LI_STACK_LIMBS * D + LI_BZ_LIMBS * D, qn = bn + 7;
+		mallocsLeft = 1;
+		gcdQbr(bn, qn, 0, "BZ scratch refused");
+		mallocsLeft = -1;
+	}
+	CHECK(liGcdBZSteps == before, "gcd: a refused BZ scratch still went through Burnikel & Ziegler");
+	CHECK(mallocCalls - calls >= 2, "gcd: the BZ step did not ask for scratch memory (%ld mallocs)", mallocCalls - calls);
+	printf("gcd BZ division steps: %ld cases\n", nGcd - n0);
+}
+
+/* the run of steps on the hats ended by tight cofactor bounds and quotient limits, so that
+   the matrix pass, the division step and their alternation run on every shape */
+static void testGcdForced(long count)
+{
+	static const unsigned long long caps[] = { 1, 2, 3, 15, 255, 65535, 0xFFFFFFFFULL };
+	static const long smalls[] = { 1, 2, 3, 8, 64 };
+	for (long c = 0; c < count; c++) {
+		liGcdCofactorMax = caps[rnd() % 7];
+		liGcdSmallQuotient = smalls[rnd() % 5];
+		gcdRandomCase(c % 10 ? 12 : 60);
+	}
+	liGcdCofactorMax = LI_GCD_COFACTOR_MAX;
+	liGcdSmallQuotient = LI_GCD_SMALL_QUOTIENT;
+}
+
+/* large operands with a known common factor g: the answer is a multiple of g that
+   divides both (checked with the frozen division through divCase); the exact digits are
+   oracle.py's (mode dump) */
+static void testGcdLarge(void)
+{
+	static const long sizes[] = { 200, 500, 1000, 2000 };
+	for (unsigned s = 0; s < 4; s++) {
+		long xn = sizes[s], gn = 1 + rndBelow(xn), an = xn + gn, bn = xn - 3 + gn;
+		u32 *g = dalloc(gn), *x = dalloc(xn), *y = dalloc(xn - 3), *a = dalloc(an), *b = dalloc(bn), *r = dalloc(an);
+		fill(g, gn, 0); fill(x, xn, 0); fill(y, xn - 3, 0);
+		normalizeTop(g, gn); normalizeTop(x, xn); normalizeTop(y, xn - 3);
+		ref_mul(x, xn, g, gn, a);
+		ref_mul(y, xn - 3, g, gn, b);
+		garbage(r, an);
+		long got = gcdKernel(a, an, b, bn, r, an);
+		CHECK(got >= gn && got <= bn, "gcd large %ld: %ld digits, common factor of %ld", xn, got, gn);
+		if (got >= gn && got <= bn) {
+			u32 *q = dalloc(an), *m = dalloc(got);
+			long rl = sigLen(r, got);
+			/* r | a, r | b, g | r */
+			divCase(a, an, r, rl, q, m);
+			CHECK(sigLen(m, rl) == 0, "gcd large %ld: the gcd does not divide a", xn);
+			divCase(b, bn, r, rl, q, m);
+			CHECK(sigLen(m, rl) == 0, "gcd large %ld: the gcd does not divide b", xn);
+			free(m);
+			m = dalloc(gn);
+			divCase(r, rl, g, gn, q, m);
+			CHECK(sigLen(m, gn) == 0, "gcd large %ld: the common factor does not divide the gcd", xn);
+			free(q); free(m);
+		}
+		nGcd++;
+		free(g); free(x); free(y); free(a); free(b); free(r);
+	}
+}
+
+/* a failing malloc: -1 and nothing stored when the scratch does not fit the stack; small
+   operands still on the stack */
+static void testGcdNoMemory(void)
+{
+	long n = 6 * LI_STACK_LIMBS + 7;   /* 7 (n + 1) limbs: more than LI_STACK_LIMBS */
+	u32 *a = dalloc(n), *b = dalloc(n), *r = dalloc(n), *r2 = dalloc(n);
+	fill(a, n, 0); fill(b, n, 0); normalizeTop(a, n);
+	garbage(r, n);
+	memcpy(r2, r, n * 4);
+	mallocFails = 1;
+	CHECK(liDigitGcd(a, n, b, n, r, n) == -1, "gcd: a failing malloc did not answer -1");
+	CHECK(!memcmp(r, r2, n * 4), "gcd: a failing malloc stored digits");
+	mallocFails = 0;
+	gcdCase(a, n, b, n, n, NULL, 0, "after a failing malloc");
+	if (liGcdScratch(liLimbsFor(20)) <= LI_STACK_LIMBS) {
+		mallocFails = 1;
+		gcdCase(a, 20, b, 20, 20, NULL, 0, "small, failing malloc");
+		mallocFails = 0;
+	}
+	/* equal operands and a zero one need no scratch: their answer is an operand */
+	mallocFails = 1;
+	gcdCase(a, n, a, n, n, a, n, "equal, failing malloc");
+	PUT(r2, 0, 0);
+	gcdCase(a, n, r2, 1, n, a, n, "zero, failing malloc");
+	mallocFails = 0;
+	/* an exact multiple, b (2^64 + 12345), whose first division needs scratch above
+	   LI_STACK_LIMBS limbs (the shifted operands): -1 through a failing malloc, nothing
+	   stored (LargeIntegersKernels.h says so), the operand once malloc works */
+	{
+		long bn = n - 3, an = n;
+		u32 *bb = dalloc(bn), *f = dalloc(3), *aa = dalloc(bn + 3);
+		fill(bb, bn, 7); normalizeTop(bb, bn);
+		PUT(f, 0, 12345); PUT(f, 1, 0); PUT(f, 2, 1);
+		ref_mul(bb, bn, f, 3, aa);
+		garbage(r, n);
+		memcpy(r2, r, n * 4);
+		mallocFails = 1;
+		CHECK(liDigitGcd(aa, an, bb, bn, r, n) == -1, "gcd: an exact first division through a failing malloc did not answer -1");
+		CHECK(!memcmp(r, r2, n * 4), "gcd: an exact first division through a failing malloc stored digits");
+		mallocFails = 0;
+		CHECK(liDigitGcd(aa, an, bb, bn, r, n) == LI_GCD_SECOND, "gcd: an exact first division did not answer its divisor");
+		free(bb); free(f); free(aa);
+	}
+	free(a); free(b); free(r); free(r2);
+}
+
+/* liGcdSmall, the gcd of the values of two SmallIntegers (primDigitGcd of two
+   SmallIntegers), against Euclid's algorithm on their magnitudes: edges (0, +-1, minVal,
+   maxVal, powers of two and neighbours) and common factors of 1 to 60 bits, both signs */
+static u64 euclid64(u64 a, u64 b)
+{
+	while (b != 0) {
+		u64 t = a % b;
+		a = b;
+		b = t;
+	}
+	return a;
+}
+
+static void testGcdSmall(long count)
+{
+	static const sqInt edges[] = { 0, 1, -1, 2, -2, 3, 6, 10, 0x0FFFFFFFFFFFFFFFLL, -0x0FFFFFFFFFFFFFFFLL - 1,
+		0x0FFFFFFFFFFFFFFELL, -0x0FFFFFFFFFFFFFFFLL, 1LL << 59, -(1LL << 59), (1LL << 59) + 1, 3LL << 58,
+		1LL << 30, (1LL << 30) - 1, -(1LL << 30), 1000, 65537 };
+	long ne = sizeof edges / sizeof edges[0], cases = 0;
+	for (long i = 0; i < ne; i++)
+	for (long j = 0; j < ne; j++) {
+		sqInt x = edges[i], y = edges[j];
+		u64 want = euclid64(x < 0 ? 0 - (u64) x : (u64) x, y < 0 ? 0 - (u64) y : (u64) y);
+		CHECK(liGcdSmall(x, y) == want, "gcd small %lld, %lld: %llu, want %llu", (long long) x, (long long) y, (unsigned long long) liGcdSmall(x, y), (unsigned long long) want);
+		cases++;
+	}
+	for (long c = 0; c < count; c++) {
+		int gb = 1 + (int) (rnd() % 60), ab = 1 + (int) (rnd() % 30), bb = 1 + (int) (rnd() % 30);
+		u64 g = (rnd() >> (64 - gb)) | 1ull << (gb - 1), x = rnd() >> (64 - ab), y = rnd() >> (64 - bb);
+		if (c % 5 == 0) g = 1ull << (gb - 1);
+		while (g > 1 && (x > 0x0FFFFFFFFFFFFFFFull / g || y > 0x0FFFFFFFFFFFFFFFull / g)) g >>= 1;
+		sqInt sx = (sqInt) (g * x) * (c & 1 ? -1 : 1), sy = (sqInt) (g * y) * (c & 2 ? -1 : 1);
+		u64 want = euclid64(g * x, g * y);
+		CHECK(liGcdSmall(sx, sy) == want, "gcd small %lld, %lld: %llu, want %llu", (long long) sx, (long long) sy, (unsigned long long) liGcdSmall(sx, sy), (unsigned long long) want);
+		cases++;
+	}
+	printf("gcd of SmallInteger values: %ld cases\n", cases);
+}
+
 /* ---------------------------------------------------------------- dump for oracle.py */
 
 static void hex(const u32 *d, long n)
@@ -1409,12 +1972,40 @@ static void dumpMont(long count)
 	montProductionThresholds();
 }
 
+/* greatest common divisors for oracle.py: random operands up to 2500 digits, with common
+   factors, Fibonacci-like runs of quotient 1 are in testGcdFibonacci */
+static void dumpGcd(long count)
+{
+	static const long sz[] = { 0, 1, 2, 3, 4, 5, 9, 17, 33, 64, 65, 128, 300, 1000, 2500 };
+	for (long c = 0; c < count; c++) {
+		long an = sz[rnd() % 15], bn = sz[rnd() % 15], cn = rnd() % 2 ? 0 : 1 + rndBelow(an + 1);
+		an += rndBelow(3);
+		bn += rndBelow(3);
+		u32 *a = dalloc(an + cn), *b = dalloc(bn + cn), *t, *r;
+		fill(a, an, (int) rnd()); fill(b, bn, (int) rnd());
+		if (cn) {
+			u32 *f = dalloc(cn);
+			fill(f, cn, (int) rnd());
+			t = dalloc(an + cn); ref_mul(a, an, f, cn, t); memcpy(a, t, (an + cn) * 4); free(t);
+			t = dalloc(bn + cn); ref_mul(b, bn, f, cn, t); memcpy(b, t, (bn + cn) * 4); free(t);
+			an += cn; bn += cn;
+			free(f);
+		}
+		long rl = an > bn ? an : bn;
+		r = dalloc(rl);
+		long got = gcdKernel(a, an, b, bn, r, rl);
+		printf("C"); hex(a, an); hex(b, bn); hex(r, got < 0 ? 0 : got); printf("\n");
+		free(a); free(b); free(r);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 2 && !strcmp(argv[1], "dump")) {
 		dump(atol(argv[2]));
 		dumpDivBZ(atol(argv[2]) / 3);
 		dumpMont(atol(argv[2]));
+		dumpGcd(atol(argv[2]));
 		return fails != 0;
 	}
 	long scale = argc > 1 ? atol(argv[1]) : 1;
@@ -1473,9 +2064,22 @@ int main(int argc, char **argv)
 	testMontLarge();
 	testMontNoMemory();
 	testMontShort();
+	printf("-- gcd: LI_GCD_COFACTOR_MAX=%llu LI_GCD_SMALL_QUOTIENT=%d\n", (unsigned long long) LI_GCD_COFACTOR_MAX, (int) LI_GCD_SMALL_QUOTIENT);
+	testGcdRandom(20000 * scale, 24);
+	testGcdRandom(2000 * scale, 120);
+	testGcdFibonacci(scale > 1 ? 20000 : 10000);
+	testGcdShapes();
+	testGcdForced(20000 * scale);
+	testGcdLarge();
+	testGcdNoMemory();
+	testGcd64();
+	testGcdSmall(100000 * scale);
+	testGcdBZ(2000 * scale);
+	testGcdFirstDivision(2000 * scale);
+	printf("gcd: %ld cases (%ld against the binary gcd)\n", nGcd, nGcdRef);
 	testScratchLimit();
-	printf("totals: %ld multiplies (%ld squares), %ld divisions (%ld + %ld through a failing malloc), %ld Montgomery (%ld squares, %ld with a wrong inverse or an even modulus)\n",
-		nMul, nSqr, nDiv, nFallbackMul, nFallbackDiv, nMont, nMontSqr, nMontWrong);
+	printf("totals: %ld multiplies (%ld squares), %ld divisions (%ld + %ld through a failing malloc), %ld Montgomery (%ld squares, %ld with a wrong inverse or an even modulus), %ld gcds\n",
+		nMul, nSqr, nDiv, nFallbackMul, nFallbackDiv, nMont, nMontSqr, nMontWrong, nGcd);
 	printf("%s: %d failures\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;
 }

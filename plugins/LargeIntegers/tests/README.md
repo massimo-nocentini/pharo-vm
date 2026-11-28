@@ -1,6 +1,6 @@
 # LargeIntegers plugin tests
 
-Tests and benchmark of the LargeIntegers plugin: the multiply, divide and Montgomery kernels
+Tests and benchmark of the LargeIntegers plugin: the multiply, divide, Montgomery and gcd kernels
 (`src/common/LargeIntegersKernels.c`), the glue that calls them
 (`src/common/LargeIntegers.c`, from `smalltalksrc/VMMaker/LargeIntegersPlugin.class.st`),
 and the crashes and undefined behaviour the rewrite removed.  The reference everywhere is
@@ -95,11 +95,73 @@ of the 64-bit Spur `interp.h`).
   dropped, and a wrong inverse taken as right (64-bit limbs: with 32-bit limbs the
   kernels take the loop's steps digit for digit, carries included, and give its answer
   for any inverse).
+- **kernels, gcd** (same program and builds): `liDigitGcd`, which `primDigitGcd` runs (a
+  primitive the plugin before the kernels did not have), against Stein's binary algorithm
+  over 32-bit words written in the test: 22,000 random pairs of up to 24 and 120 digits
+  in the fill modes above, with zero digits on top (unnormalized), zeros, equal operands,
+  one a multiple of the other, a common factor; both orders, results into garbage digits
+  of the operands' length or a few more (zeros above the gcd, nothing written past them,
+  the operands untouched).  An answer `LI_GCD_FIRST` or `LI_GCD_SECOND` (the gcd is that
+  operand's magnitude) is resolved as the plugin resolves it, and must leave the result
+  digits untouched and name the operand of the smaller magnitude (the second for equal
+  ones, the nonzero one when the other is zero); a zero operand and equal operands must
+  always come back so.  Fibonacci numbers of index 1 to 10,000 (20,000 at scale 2
+  and more), whose quotients are all 1, the longest runs of Euclid's steps on the
+  leading bits, against gcd(F(m), F(n)) = F(gcd(m, n)); shapes of 0 to 160 digits in
+  each fill mode and with common powers of two; values next to 2^(32 k), k = 1..4, where
+  the leading-bit steps end and machine words take over; a = q b + r with quotients of
+  up to 40 digits (the division step).  20,000 random pairs with the run of steps ended
+  early by tight cofactor bounds (1 to 2^32 - 1) and quotient limits (`LI_TUNABLE`), so
+  that the matrix pass, the division step and their alternation meet every shape.
+  Operands of 200 to 2000 digits with a known common factor: the answer divides both and
+  is a multiple of that factor (the frozen division).  A failing malloc: -1 and nothing
+  stored; equal operands and a zero one still answered (they need no scratch); an exact
+  multiple, b (2^64 + 12345), whose first division needs scratch: -1 and nothing stored,
+  then the operand once malloc works.  A first
+  step that is a division (`liGcdFirstDivisions`, counted with `LI_TUNABLE`): 2000 pairs
+  a = q b + r of 3 to 60 digits, half of them exact multiples, which must end at that
+  division (`liGcdFirstExact`) and answer the operand, 3 b and b, whose quotient
+  Knuth's test cannot take, and b B^k and b B^k + 12345 for the limb base B and k = 1
+  to 3 (the shifted dividend's top limbs are those of b); Fibonacci neighbours, whose
+  first step must not be a division.  Machine-word operands whose odd parts differ much
+  in size (2^63 - 1, 2^64 - 1, 2^62 + 1, 3 2^61 and others with 2^k and 3 2^k, k = 0 to
+  63): at most 10 binary steps of Stein's algorithm (`liGcd64Steps`), which took up to
+  63 before its division.  `liGcdSmall` (two SmallIntegers' values) against Euclid's
+  algorithm on their magnitudes: every pair of 21 edges (0, +-1, minVal, maxVal, 2^59,
+  2^30 and their neighbours), and 100,000 pairs (times the scale) g x and g y with g of
+  1 to 60 bits, both signs.  Division steps by
+  Burnikel & Ziegler's division (`liGcdBZSteps`), as `liDigitDiv` takes it: four exact
+  multiples and quotients with a remainder at the production thresholds, 2000 cases at
+  forced thresholds (2 to 8 limbs), and a refused malloc of its scratch (algorithm D,
+  the same answer).  Mutations of the kernel that the suite was checked to catch, with
+  both limb sizes: the sign pattern of the cofactors taken from A instead of B, the second
+  quotient of Knuth's test not compared (both make the kernel loop with 64-bit limbs:
+  `LI_TIMEOUT` fails the run), the top limb of the shifted dividend dropped in the
+  division step, the common power of two of the machine-word gcd dropped, the operands
+  not ordered; and in the second round: no Burnikel & Ziegler in the division step, the
+  wrong dividend length given to it, the zero top limb of the dividend dropped without
+  the comparison, a remainder of one limb taken as zero, the remainder of the first
+  division not shifted back, a shifted load reading the wrong limb, the first cofactors
+  passed on changed, gcd(u, 1) = 1 taken for u < 3, and no first division (the counters
+  fail); and in the third round: no division in the machine-word gcd (the step counter
+  fails), no return after a zero remainder there (UBSan: ctz of 0), `LI_GCD_FIRST` for
+  equal operands or `LI_GCD_SECOND` for a zero second one or for every exact multiple,
+  the zero top limb dropped when the limb below equals the divisor's top limb (wrong
+  answers), and, in the plugin, a negative or SmallInteger operand answered itself when
+  the kernel names it (oracle.py); and in the fourth round, of the path of two
+  SmallIntegers: the sign of a value not dropped (`testGcdSmall` and oracle.py, 1377
+  mismatches), the gcd 2^60 of minVal taken as a SmallInteger (6), the value shifted by
+  one tag bit with 64-bit oops (3677), the path taken when only one operand is a
+  SmallInteger (2881).  Four changes give the same answers, and the suite passes them: SmallInteger maxVal as a gcd of two SmallIntegers left to the digits (`<` for `<=`), no
+  cofactor bound (2^32 - 1 is never reached with 62-bit leading bits), 61 leading bits
+  instead of 62 (Lehmer's algorithm is exact with any number), and no zero padding of the
+  shorter operand before the matrix pass (its limbs above its length are already zero).
 - **oracle**: the -O2 builds print 3000 products, 3000 squares (sizes around the squaring
   thresholds of both limb sizes, up to 2500 digits), 4000 quotients and remainders
   (1000 of them over the Burnikel & Ziegler threshold, a third adversarial) and 3000
   Montgomery products with the right inverse (moduli of 1 to 1000 digits around the
-  thresholds of both limb sizes, half of them at forced thresholds), which `c/oracle.py`
+  thresholds of both limb sizes, half of them at forced thresholds) and 3000 gcds (0 to
+  2500 digits, half of them with a common factor), which `c/oracle.py`
   checks with Python's integers: for Montgomery, T = (a b + U m) / 2^32n with
   U = -a b / m mod 2^32n, then T - m when T >= m, mod 2^32n.
 - **calls** (`c/plugin_harness.c calls`): the plugin as a shared object, driven through a
@@ -127,12 +189,34 @@ of the 64-bit Spur `interp.h`).
 - **ub**: the shapes that made that plugin write past an object (left shift of an
   unnormalized receiver), read the word below two empty operands (subtract) and read slot 0
   of an empty operand (Montgomery): right answers, no ASan report.
-- **oom**: every allocation of 29 calls fails in turn (62 injections, each in a forked
+- **oom**: every allocation of 36 calls fails in turn (72 injections, each in a forked
   child): PrimErrNoMemory, the stack untouched, no crash.  One of them a Montgomery
-  product of 700 digits, whose kernel scratch is malloc'ed.
+  product of 700 digits, whose kernel scratch is malloc'ed; seven of them gcds (a
+  SmallInteger answer allocates nothing, nor does a gcd that is a LargePositiveInteger
+  operand: that operand is the answer).
 - **arity**: every primitive at every wrong argument count 0..4, the caller's frame filled
   with a word that is not an oop: PrimErrBadNumArgs, the stack untouched, that word never
-  dereferenced (180 calls).
+  dereferenced (192 calls).
+- **gcd** (`c/plugin_harness.c gcd`): `primDigitGcd` through the same mock VM, 15,704
+  calls: every pair of the call set's pool, both orders, with LargeIntegers of 2^60 and
+  2^61, SmallInteger minVal and maxVal held in (unnormalized) LargeIntegers, and a
+  ByteArray; operands x g and y g of 1 to 2000 bytes each, of both signs; two
+  SmallIntegers (the plugin's machine-word path, without calls of the VM): every pair of
+  19 edges (0, +-1, minVal, maxVal, 2^59, 2^30 and their neighbours; minVal and 0 or
+  minVal give the LargePositiveInteger 2^60) and 3000 pairs g x and g y, g of 1 to 60
+  bits, cofactors of 1 to 20 bits, both signs; random
+  operands of 4000 to 40,000 bytes, and a SmallInteger with them; g of 8 to 3000 bytes
+  with q g (q of 1 to 6000 bytes, Burnikel & Ziegler's division for the long ones), 0,
+  -g and a copy of g, both orders.  A line ends with `same rcv` or `same arg` when the
+  answer is that very object, which oracle.py requires exactly when that operand is a
+  LargePositiveInteger of the gcd's value and of the smaller magnitude (the argument for
+  equal magnitudes, as Integer>>gcd: answers the argument's abs then: a new Integer for
+  a negative argument); 319 lines carry it.  Each line gives the
+  receiver, the argument and the answer in full, and `c/oracle.py` (kind P) checks it
+  with Python's integers: the gcd of the magnitudes, a SmallInteger when it fits, else a
+  LargePositiveInteger of its significant bytes; PrimErrBadArgument for an argument that
+  is not an Integer and for a LargeInteger that is not normalized (a zero top byte, or a
+  value that a SmallInteger holds), a failure for a receiver that is not an Integer.
 
 `scale` (default 1, about 950,000 kernel cases per build) multiplies the random counts;
 `run-c-tests.sh 10` runs about 9.3 million per build; the cases depend only on the scale,
@@ -153,7 +237,7 @@ sh plugins/LargeIntegers/tests/run-c-tests.sh --reference-c /tmp/LargeIntegers-b
 
 `calls` then also prints every call that differs, and `ub`, `oom` and `arity` run on the
 reference, for information: it trips ASan on all three ub shapes, crashes on 26 of the oom
-injections and fails all 180 arity calls.  `--record` (with `--reference-c`) rewrites
+injections and fails all 180 arity calls of its primitives (it has no `primDigitGcd`).  `--record` (with `--reference-c`) rewrites
 `expected/mock-calls.sha256` from the reference, for when the harness's call set changes.
 
 ## Image tests: `run-image-tests.sh`
