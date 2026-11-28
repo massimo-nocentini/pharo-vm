@@ -1232,10 +1232,7 @@ checkLookup(sqInt klass, upChecks *checks, sqInt dictClass, uint32_t arrayIndex,
 		entry = classSetSlot(set, klass);
 		if (entry->stamp == set->stamp) {
 			if (entry->good) {
-				/* the selectors not found yet are found above, where klass finds them */
-				if (top > depth) {
-					top = depth;
-				}
+				/* the selectors not found yet are found where klass finds them */
 				break;
 			}
 			if (depth == 0) {
@@ -1272,7 +1269,8 @@ checkLookup(sqInt klass, upChecks *checks, sqInt dictClass, uint32_t arrayIndex,
 			goto bad;
 		}
 	}
-	/* path[0 .. top] are good (top < depth), or the whole path */
+	/* path[0 .. top] are good, or the whole path when every selector was
+	   found at or above the last level walked or the known good class */
 	for (step = 0; step < depth && step <= top; step++) {
 		if (!classSetAdd(set, path[step], 1)) {
 			return UP_LOOKUP_UNKNOWN;
