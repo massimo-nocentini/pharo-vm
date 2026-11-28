@@ -949,15 +949,21 @@ primitive_parsenumber(void)
  * from dictionaryClass (the messages sent to the dictionaries: scanFor:,
  * basicAt:...) must too, and so must the lookup of every selector of
  * selectorPairs from the class of the selector (basicIdentityHash, which
- * scanFor: sends to it).  The VM's lookup: from the class through the
- * superclasses, in dictionaries of the class dictionaryClass whose sizes are
- * powers of two; a nil methodDict on the way (the VM would send
- * cannotInterpret:), a key whose method is nil (the VM would run nil), a
- * selector found nowhere or another method mean that it does not.  When a
- * lookup of behaviorPairs fails at anchor (Behavior, which every class's
- * lookup reaches) or above it, or a lookup of dictionaryPairs fails, the
- * checks hold for no behavior: the primitives answer 0, and the image stops
- * calling them with these checks.
+ * scanFor: sends to it).  The VM's lookup (StackInterpreter>>
+ * lookupMethodInDictionary:): from the class through the superclasses, in
+ * dictionaries of the class dictionaryClass with as many keys as their
+ * arrays have slots; a dictionary of at most UP_LINEAR_SEARCH_LIMIT + 1 keys
+ * is searched from its first key to its last, a larger one from (hash bitAnd:
+ * keys - 1) up to the selector or a nil key; a nil methodDict on the way (the
+ * VM would send cannotInterpret:), a key whose method is nil (the VM would
+ * run nil), a selector found nowhere or another method mean that it does
+ * not.  When a lookup of behaviorPairs fails at anchor (Behavior, which every
+ * class's lookup reaches) or above it, or a lookup of dictionaryPairs fails,
+ * the checks hold for no behavior: the primitives answer 0, and the image
+ * stops calling them with these checks.  A forwarder on the way (a
+ * superclass, a dictionary, its array, a key, a value: the VM follows it, a
+ * plugin cannot) makes the lookup unknown, never a failure: a dictionary of
+ * Behavior that grew (becomeForward:) does not drop the checks.
  *
  * The primitives answer nil when Pharo's code must answer: an immediate
  * selector, or one whose hash is not assigned yet (0: basicIdentityHash
@@ -967,18 +973,28 @@ primitive_parsenumber(void)
  * without the selector (scanFor: answers 0, and Pharo's code fails); a
  * forwarder met as a behavior, a dictionary, a key or a value (the VM's
  * lookup and basicAt: follow it, a plugin cannot); a chain of superclasses
- * deeper than UP_LOOKUP_MAX_DEPTH, or a lookup of the checks longer than
- * UP_PATH_LEVELS (primitive_canunderstand).  primitive_implementors answers
- * nil only for its selector, the checks of dictionaryClass and of the
- * selector's class, and memory: at the first element it cannot read it
- * stops, and answers that element's index last.  The superclasses are read
- * from the slots: a forwarder there is not a behavior.  They fail only on
- * arguments of the wrong kind. */
+ * deeper than UP_LOOKUP_MAX_DEPTH.  primitive_canunderstand answers the
+ * SmallInteger 1 instead of nil when the lookup of the behavior checks from
+ * the class of the receiver (or of a superclass) does not reach the methods
+ * below the anchor, or is longer than UP_PATH_LEVELS: Pharo's code must
+ * answer for that behavior whatever the selector, until a method changes.
+ * primitive_implementors answers nil only for its selector, the checks of
+ * dictionaryClass and of the selector's class, a forwarder on the lookups
+ * of the checks, and memory: at the first element it cannot read it stops,
+ * and answers that element's index last.  The superclasses are read from the
+ * slots: a forwarder there is not a behavior.  They fail only on arguments
+ * of the wrong kind. */
 
 #define UP_LOOKUP_UNKNOWN (-1)
 #define UP_LOOKUP_STALE (-2)
+/* prepareDictionary: the dictionary or its array is a forwarder */
+#define UP_LOOKUP_FORWARDER (-3)
+/* primitive_canunderstand: the behavior checks fail for this behavior */
+#define UP_LOOKUP_FAILS (-4)
 #define UP_LOOKUP_MAX_DEPTH 1024
 #define UP_LOOKUP_MAX_CHECKS 8
+/* StackInterpreter's methodDictLinearSearchLimit */
+#define UP_LINEAR_SEARCH_LIMIT 8
 
 /* The loops read the objects as the VM lays them out (Spur, little-endian,
  * as selectorHash reads the hash): a 64-bit header (the class index in bits
@@ -1025,55 +1041,107 @@ selectorHash(sqInt selector)
 typedef struct {
 	sqInt dict;
 	sqInt array;
-	sqInt finish;
+	sqInt finish;	/* the size of the array */
+	sqInt keys;	/* the number of keys (indexable slots) */
 } upDictionary;
 
-/* 1 (d is ready), 0 (dict is nil: an empty dictionary) or
- * UP_LOOKUP_UNKNOWN.  The object must be of the class dictClass and shaped
- * as a MethodDictionary (indexable pointers, the slots tally and array, at
- * least one key) before its slots are read.  vmStyle 1, the VM's lookup: the
- * size of the array must be a power of two, for which the VM probes in the
- * same order. */
+/* 1 (d is ready), 0 (dict is nil: an empty dictionary), UP_LOOKUP_FORWARDER
+ * (dict or its array is a forwarder) or UP_LOOKUP_UNKNOWN.  The object must
+ * be of the class dictClass and shaped as a MethodDictionary (indexable
+ * pointers, the slots tally and array, at least one key) before its slots
+ * are read.  vmStyle 1, the VM's lookup: as many keys as the array has slots
+ * (the VM reads the value at the index of the key). */
 static int
 prepareDictionary(sqInt dict, sqInt dictClass, uint32_t arrayIndex, sqInt nilObj, int vmStyle,
 	upDictionary *d)
 {
-	sqInt array, finish;
+	sqInt array, finish, keys;
 
 	if (dict == nilObj) {
 		return 0;
 	}
-	if (UP_IS_IMMEDIATE(dict) || UP_IS_FORWARDER(dict) || UP_FORMAT(dict) != UP_FORMAT_INDEXABLE_WITH_SLOTS
-	 || numSlotsOf(dict) < 3 || interpreterProxy->fetchClassOf(dict) != dictClass) {
+	if (UP_IS_IMMEDIATE(dict)) {
+		return UP_LOOKUP_UNKNOWN;
+	}
+	if (UP_IS_FORWARDER(dict)) {
+		return UP_LOOKUP_FORWARDER;
+	}
+	if (UP_FORMAT(dict) != UP_FORMAT_INDEXABLE_WITH_SLOTS || numSlotsOf(dict) < 3
+	 || interpreterProxy->fetchClassOf(dict) != dictClass) {
 		return UP_LOOKUP_UNKNOWN;
 	}
 	array = UP_SLOT(dict, 1);
-	/* a forwarder's class index is not Array's */
-	if (UP_IS_IMMEDIATE(array) || UP_CLASS_INDEX(array) != arrayIndex) {
+	if (UP_IS_IMMEDIATE(array)) {
+		return UP_LOOKUP_UNKNOWN;
+	}
+	if (UP_IS_FORWARDER(array)) {
+		return UP_LOOKUP_FORWARDER;
+	}
+	if (UP_CLASS_INDEX(array) != arrayIndex) {
 		return UP_LOOKUP_UNKNOWN;
 	}
 	finish = numSlotsOf(array);
-	if (finish <= 0 || numSlotsOf(dict) - 2 < finish || (vmStyle && (finish & (finish - 1)) != 0)) {
+	keys = numSlotsOf(dict) - 2;
+	if (finish <= 0 || keys < finish || (vmStyle && keys != finish)) {
 		return UP_LOOKUP_UNKNOWN;
 	}
 	d->dict = dict;
 	d->array = array;
 	d->finish = finish;
+	d->keys = keys;
+	return 1;
+}
+
+/* The value at index of a key that is the selector: 1 (*valuePtr: the
+ * value), or UP_LOOKUP_UNKNOWN for a nil value (the VM would run nil) or a
+ * forwarder (*indexPtr: -1) */
+static int
+foundValue(const upDictionary *d, sqInt index, sqInt nilObj, sqInt *valuePtr, sqInt *indexPtr)
+{
+	sqInt value = UP_SLOT(d->array, index);
+
+	*indexPtr = index;
+	if (value == nilObj) {
+		return UP_LOOKUP_UNKNOWN;
+	}
+	if (isForwarder(value)) {
+		*indexPtr = -1;
+		return UP_LOOKUP_UNKNOWN;
+	}
+	*valuePtr = value;
 	return 1;
 }
 
 /* Whether the dictionary has selector: 1 (*valuePtr: the value), 0 or
  * UP_LOOKUP_UNKNOWN.  Pharo's code (vmStyle 0) reads the value at the index
- * where scanFor: stops, at the selector or at a nil key; the VM's lookup
- * (vmStyle 1) stops at a nil key, and a key whose value is nil is
- * UP_LOOKUP_UNKNOWN (the VM would run nil).  *indexPtr: the index where the
- * probe stopped, -1 at a forwarder, -2 for a full table. */
+ * where scanFor: stops, at the selector or at a nil key.  The VM's lookup
+ * (vmStyle 1) compares every key, from the first, when there are at most
+ * UP_LINEAR_SEARCH_LIMIT + 1, else stops at a nil key from (hash bitAnd: keys
+ * - 1); a key whose value is nil is UP_LOOKUP_UNKNOWN (the VM would run
+ * nil).  *indexPtr: the index where the probe stopped, -1 at a forwarder, -2
+ * for a full table, -3 when a linear search did not find the selector. */
 static int
 probeDictionary(const upDictionary *d, sqInt selector, uint32_t hash, sqInt nilObj, int vmStyle,
 	sqInt *valuePtr, sqInt *indexPtr)
 {
 	sqInt key, value, start, index;
 
+	if (vmStyle && d->keys - 1 <= UP_LINEAR_SEARCH_LIMIT) {
+		for (index = 0; index < d->keys; index++) {
+			key = UP_SLOT(d->dict, 2 + index);
+			if (key == selector) {
+				return foundValue(d, index, nilObj, valuePtr, indexPtr);
+			}
+			/* the VM follows a forwarder, and compares its target */
+			if (isForwarder(key)) {
+				*indexPtr = -1;
+				return UP_LOOKUP_UNKNOWN;
+			}
+		}
+		*indexPtr = -3;
+		return 0;
+	}
+	/* vmStyle: keys == finish, so that the VM's mask is finish - 1 */
 	start = vmStyle ? (sqInt)(hash & (uint32_t)(d->finish - 1)) : (sqInt)(hash % (uint32_t)d->finish);
 	index = start;
 	do {
@@ -1116,7 +1184,8 @@ lookupInDictionary(sqInt dict, sqInt selector, uint32_t hash, sqInt dictClass, u
 	sqInt index;
 	int ready = prepareDictionary(dict, dictClass, arrayIndex, nilObj, 0, &d);
 
-	return ready == 1 ? probeDictionary(&d, selector, hash, nilObj, 0, valuePtr, &index) : ready;
+	return ready == 1 ? probeDictionary(&d, selector, hash, nilObj, 0, valuePtr, &index)
+	     : ready == 0 ? 0 : UP_LOOKUP_UNKNOWN;
 }
 
 /* A pointers object of at least 3 slots (superclass, methodDict, format) */
@@ -1186,21 +1255,23 @@ typedef struct {
 } upFound;
 
 /* A lookup of the checks from the class start: status 1 (every selector
- * reaches its method), 0 (not), UP_LOOKUP_STALE (not, at the anchor or
- * above); the levels walked, up to the one where every selector was found
- * or where the lookup failed; where the selectors were found (and where the
- * failing probe stopped); endsAtNil when it failed because the last level
- * had no superclass.  start is 0 when the lookup is not kept (longer than
- * UP_PATH_LEVELS, an object that is not a behavior, a forwarder). */
+ * reaches its method), 0 (not, or longer than UP_PATH_LEVELS),
+ * UP_LOOKUP_STALE (not, at the anchor or above), UP_LOOKUP_UNKNOWN (a
+ * forwarder or an object that is not a behavior on the way); the levels
+ * walked, up to the one where every selector was found or where the lookup
+ * failed; where the selectors were found (and where the failing probe
+ * stopped); endLink, nil when the lookup failed because the last level has
+ * no superclass, else 0.  start is 0 when the lookup is not kept
+ * (UP_LOOKUP_UNKNOWN). */
 #define UP_PATH_LEVELS 64
 
 typedef struct {
 	sqInt start;
+	sqInt endLink;
 	int status;
 	int length;
 	int lowest;	/* the lowest level where a selector was found */
 	int foundCount;
-	int endsAtNil;
 	upLevel level[UP_PATH_LEVELS];
 	upFound found[UP_LOOKUP_MAX_CHECKS + 1];
 } upPath;
@@ -1225,7 +1296,7 @@ pathHolds(const upPath *path, sqInt nilObj)
 	}
 	if (UP_IS_FORWARDER(last->klass) || UP_SLOT(last->klass, 1) != last->dict
 	 || (last->readable && (UP_SLOT(last->dict, 0) != last->tally || UP_SLOT(last->dict, 1) != last->array))
-	 || (path->endsAtNil && UP_SLOT(last->klass, 0) != nilObj)) {
+	 || (path->endLink && UP_SLOT(last->klass, 0) != path->endLink)) {
 		return 0;
 	}
 	for (index = 0; index < path->foundCount; index++) {
@@ -1261,21 +1332,28 @@ walkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, u
 	upLevel *level;
 	unsigned resolved, all;
 	sqInt index, value, start;
-	int check, answer, kept, seenAnchor;
+	int check, answer, ready, status, seenAnchor;
 
 	all = (1u << checks->count) - 1;
 	resolved = 0;
 	start = klass;
-	kept = 1;
 	seenAnchor = 0;
 	path->start = 0;
+	path->endLink = 0;
 	path->length = 0;
 	path->lowest = UP_PATH_LEVELS;
 	path->foundCount = 0;
-	path->endsAtNil = 0;
 	for (;;) {
-		if (path->length >= UP_PATH_LEVELS || !isBehaviorShaped(klass)) {
-			kept = 0;
+		if (path->length >= UP_PATH_LEVELS) {
+			/* kept as a failure while its levels hold: the selectors not
+			   found in them are not found within UP_PATH_LEVELS levels,
+			   whatever the classes after them */
+			status = 0;
+			break;
+		}
+		/* a forwarder is not behavior-shaped */
+		if (!isBehaviorShaped(klass)) {
+			status = UP_LOOKUP_UNKNOWN;
 			break;
 		}
 		seenAnchor |= klass == anchor;
@@ -1284,8 +1362,9 @@ walkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, u
 		level->dict = UP_SLOT(klass, 1);
 		level->readable = 0;
 		/* a nil methodDict: the VM would send cannotInterpret: */
-		if (prepareDictionary(level->dict, dictClass, arrayIndex, nilObj, 1, &d) != 1) {
+		if ((ready = prepareDictionary(level->dict, dictClass, arrayIndex, nilObj, 1, &d)) != 1) {
 			path->length++;
+			status = ready == UP_LOOKUP_FORWARDER ? UP_LOOKUP_UNKNOWN : seenAnchor ? UP_LOOKUP_STALE : 0;
 			break;
 		}
 		level->readable = 1;
@@ -1306,31 +1385,29 @@ walkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, u
 				/* another method, a nil one, a forwarder or a full table */
 				if (index >= 0) {
 					addFound(path, &d, index);
-				} else if (index == -1) {
-					kept = 0;
 				}
 				path->length++;
-				goto failed;
+				status = index == -1 ? UP_LOOKUP_UNKNOWN : seenAnchor ? UP_LOOKUP_STALE : 0;
+				goto done;
 			}
 		}
 		path->length++;
 		if (resolved == all) {
-			path->status = 1;
-			path->start = start;
-			return 1;
+			status = 1;
+			break;
 		}
-		/* a forwarder is not behavior-shaped: the walk then stops */
 		if ((klass = UP_SLOT(klass, 0)) == nilObj) {
-			path->endsAtNil = 1;
+			path->endLink = nilObj;
+			status = seenAnchor ? UP_LOOKUP_STALE : 0;
 			break;
 		}
 	}
-failed:
-	path->status = seenAnchor ? UP_LOOKUP_STALE : 0;
-	if (kept) {
+done:
+	path->status = status;
+	if (status != UP_LOOKUP_UNKNOWN) {
 		path->start = start;
 	}
-	return path->status;
+	return status;
 }
 
 /* The status of the lookup of checks from klass: the one kept in path when
@@ -1429,7 +1506,8 @@ refreshKept(upKept *kept, sqInt checksArray, upPath *paths, int count)
 
 /* The status of the lookups of the dictionaries' checks and of the
  * selector's: 1 when both reach their methods; UP_LOOKUP_STALE when the
- * dictionaries' do not (they would not for any behavior) */
+ * dictionaries' do not (they would not for any behavior); else 0 or
+ * UP_LOOKUP_UNKNOWN (a forwarder on the way) */
 static int
 dictionaryAndSelectorReach(upKept *kept, sqInt selector, uint32_t arrayIndex, sqInt nilObj)
 {
@@ -1439,7 +1517,7 @@ dictionaryAndSelectorReach(upKept *kept, sqInt selector, uint32_t arrayIndex, sq
 	status = lookupKept(&kept->dictPath, kept->dictClass, &kept->dictChecks, kept->dictClass, kept->dictClass,
 		arrayIndex, nilObj);
 	if (status != 1) {
-		return UP_LOOKUP_STALE;
+		return status == UP_LOOKUP_UNKNOWN ? UP_LOOKUP_UNKNOWN : UP_LOOKUP_STALE;
 	}
 	klass = interpreterProxy->fetchClassOf(selector);
 	return lookupKept(&kept->selectorPath[UP_PATH_SLOT(klass, UP_SELECTOR_PATHS)], klass, &kept->selectorChecks,
@@ -1464,10 +1542,20 @@ dictionaryAndSelectorReach(upKept *kept, sqInt selector, uint32_t arrayIndex, sq
 static upKept canKept;
 static upPath canPaths[UP_PATH_CACHE];
 
+/* What a status of a lookup of the behavior checks answers: 0 (go on: the
+ * lookup reaches the methods), UP_LOOKUP_STALE, UP_LOOKUP_FAILS (it does
+ * not, for this behavior) or UP_LOOKUP_UNKNOWN */
+static int
+behaviorAnswer(int status)
+{
+	return status == 1 ? 0 : status == 0 ? UP_LOOKUP_FAILS : status;
+}
+
 /* VMPrimitiveOverrides class>>primCanUnderstand: selector in: aBehavior
  * checks: checks: true or false, as Pharo's Behavior>>canUnderstand:
  * answers (aBehavior or a superclass has selector in its method
- * dictionary), nil, or 0 when the checks hold for no behavior */
+ * dictionary), nil, 1 (nil, because of aBehavior and its superclasses), or 0
+ * when the checks hold for no behavior */
 EXPORT(sqInt)
 primitive_canunderstand(void)
 {
@@ -1487,21 +1575,20 @@ primitive_canunderstand(void)
 		return fail(PrimErrBadArgument);
 	}
 	found = UP_LOOKUP_UNKNOWN;
-	if (canKept.usable && (hash = selectorHash(selector)) != 0) {
-		path = NULL;
-		base = 0;
-		status = 1;
+	/* a receiver that is not a behavior (nil too: Pharo's code sends it
+	   classAndMethodFor:do:ifAbsent:) is Pharo's code's */
+	if (canKept.usable && (hash = selectorHash(selector)) != 0 && behavior != nilObj && isBehaviorShaped(behavior)) {
 		/* the lookup from the receiver's class first: when it does not reach
 		   the methods (a class side that overrides one), nothing else is read */
-		if (behavior != nilObj && isBehaviorShaped(behavior)) {
-			klass = interpreterProxy->fetchClassOf(behavior);
-			path = &canPaths[UP_PATH_SLOT(klass, UP_PATH_CACHE)];
-			status = lookupKept(path, klass, &canKept.behaviorChecks, canKept.dictClass, canKept.anchor, arrayIndex, nilObj);
-		}
-		if (status == 1) {
+		klass = interpreterProxy->fetchClassOf(behavior);
+		path = &canPaths[UP_PATH_SLOT(klass, UP_PATH_CACHE)];
+		found = behaviorAnswer(
+			lookupKept(path, klass, &canKept.behaviorChecks, canKept.dictClass, canKept.anchor, arrayIndex, nilObj));
+		if (found == 0) {
 			status = dictionaryAndSelectorReach(&canKept, selector, arrayIndex, nilObj);
+			found = status == 1 ? 0 : status == UP_LOOKUP_STALE ? UP_LOOKUP_STALE : UP_LOOKUP_UNKNOWN;
 		}
-		found = status == 1 ? 0 : status == UP_LOOKUP_STALE ? UP_LOOKUP_STALE : UP_LOOKUP_UNKNOWN;
+		base = 0;
 		for (depth = 0; found == 0 && behavior != nilObj; depth++) {
 			if (!isBehaviorShaped(behavior) || depth >= UP_LOOKUP_MAX_DEPTH) {
 				found = UP_LOOKUP_UNKNOWN;
@@ -1510,14 +1597,13 @@ primitive_canunderstand(void)
 			/* the class of a superclass is, as a rule, the next level of the
 			   path of the class of its subclass, already checked */
 			klass = interpreterProxy->fetchClassOf(behavior);
-			onPath = path && depth - base < path->length && depth - base <= path->lowest
-			      && path->level[depth - base].klass == klass;
+			onPath = depth - base < path->length && depth - base <= path->lowest && path->level[depth - base].klass == klass;
 			if (!onPath) {
 				path = &canPaths[UP_PATH_SLOT(klass, UP_PATH_CACHE)];
 				status = lookupKept(path, klass, &canKept.behaviorChecks, canKept.dictClass, canKept.anchor,
 					arrayIndex, nilObj);
 				if (status != 1) {
-					found = status == UP_LOOKUP_STALE ? UP_LOOKUP_STALE : UP_LOOKUP_UNKNOWN;
+					found = behaviorAnswer(status);
 					break;
 				}
 				/* the levels of this path are counted from depth */
@@ -1530,6 +1616,7 @@ primitive_canunderstand(void)
 	}
 	return interpreterProxy->methodReturnValue(
 		found == UP_LOOKUP_STALE ? interpreterProxy->integerObjectOf(0)
+		: found == UP_LOOKUP_FAILS ? interpreterProxy->integerObjectOf(1)
 		: found == UP_LOOKUP_UNKNOWN ? nilObj
 		: found ? interpreterProxy->trueObject() : interpreterProxy->falseObject());
 }
@@ -1625,7 +1712,9 @@ classSetAdd(upClassSet *set, sqInt oop, uint32_t good)
 
 /* Whether the VM's lookup of every selector of checks from klass reaches its
  * method: 1, 0, UP_LOOKUP_STALE when it fails at anchor or above it, or
- * UP_LOOKUP_UNKNOWN when the set has no room for the classes walked.  The
+ * UP_LOOKUP_UNKNOWN when a forwarder is on the way (a superclass, a
+ * dictionary, its array, a key or a value) or the set has no room for the
+ * classes walked.  The
  * classes known to be good stop the walk; those found good or not join the
  * set: a class on the path is good when every selector is found at its
  * level or above. */
@@ -1639,7 +1728,7 @@ checkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, 
 	upClassEntry *entry;
 	size_t depth, top, step;
 	unsigned resolved, all;
-	int index, found, seenAnchor;
+	int index, found, ready, seenAnchor;
 
 	all = (1u << checks->count) - 1;
 	start = klass;
@@ -1658,10 +1747,19 @@ checkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, 
 				return 0;
 			}
 		}
+		/* a superclass that is a forwarder (the classes are behaviors) */
+		if (!isBehaviorShaped(klass)) {
+			return UP_LOOKUP_UNKNOWN;
+		}
 		seenAnchor |= klass == anchor;
+		if (depth >= UP_LOOKUP_MAX_DEPTH) {
+			goto bad;
+		}
 		/* a nil methodDict: the VM would send cannotInterpret: */
-		if (!isBehaviorShaped(klass) || depth >= UP_LOOKUP_MAX_DEPTH
-		 || prepareDictionary(UP_SLOT(klass, 1), dictClass, arrayIndex, nilObj, 1, &d) != 1) {
+		if ((ready = prepareDictionary(UP_SLOT(klass, 1), dictClass, arrayIndex, nilObj, 1, &d)) != 1) {
+			if (ready == UP_LOOKUP_FORWARDER) {
+				return UP_LOOKUP_UNKNOWN;
+			}
 			goto bad;
 		}
 		path[depth] = klass;
@@ -1670,6 +1768,9 @@ checkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, 
 				continue;
 			}
 			found = probeDictionary(&d, checks->selector[index], checks->hash[index], nilObj, 1, &value, &probe);
+			if (found == UP_LOOKUP_UNKNOWN && probe == -1) {
+				return UP_LOOKUP_UNKNOWN;
+			}
 			if (found == UP_LOOKUP_UNKNOWN || (found == 1 && value != checks->method[index])) {
 				goto bad;
 			}
@@ -1775,7 +1876,8 @@ primitive_implementors(void)
 			case UP_LOOKUP_STALE:
 				return interpreterProxy->methodReturnValue(interpreterProxy->integerObjectOf(0));
 			default:
-				/* no memory for the set */
+				/* a forwarder on the way, or no memory for the set: Pharo's
+				   code for the elements left */
 				return interpreterProxy->methodReturnValue(nilObj);
 			}
 		}
