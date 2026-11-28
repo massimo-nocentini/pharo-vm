@@ -22,6 +22,7 @@ Every tool prints its usage with `-h`. Temp dirs go to `WORK/runs/` and are dele
 | `build.sh` | builds CMake targets of `REPO/build-backport` under a lock | no-op <1 s; one plugin ~1 s |
 | `run-st.sh` | runs a Smalltalk script on a fresh Pharo 12 image, with the new VM or the baseline VM | ~0.2 s |
 | `run-diff.sh` | runs the same script on both VMs and diffs the output | ~0.5 s |
+| `zip-fuzz.sh` | builds `zip-fuzz.c` with ASan and UBSan against the ZipPlugin's C and runs it on random receivers and arguments (needs a native CMake build configured with `-DFEATURE_PLUGIN_ZIP=ON`) | ~30 s per 100000 |
 | `regen.sh` | regenerates the C of one or more plugins with Slang, from the working tree, another dir, or a git revision | ~8-9 s (7.4 s of that is loading the packages) |
 | `regen-diff.sh` | shows only the meaningful differences between the Slang and the C of one plugin | ~16 s the first time, ~8 s after (the base regen is cached) |
 | `install-generated.sh` | puts a regenerated FilePlugin, NewFilePlugin, SurfacePlugin or FloatArrayPlugin into the build | ~8 s |

@@ -18,6 +18,7 @@ argument or a variable.
 - `build.sh`: builds CMake targets under a lock, printing only errors, warnings and the tail.
 - `run-st.sh`: runs a script or an expression on a fresh Pharo 12 image with the new or the baseline VM.
 - `run-diff.sh`: runs it on both VMs and diffs the outputs.
+- `zip-fuzz.sh`, `zip-fuzz.c`: the primitives of the ZipPlugin's C on random receivers and arguments, under AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ## wasm/ — build and test a worktree in its own build directory
 
