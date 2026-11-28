@@ -696,6 +696,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/UtilsPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/utils.txt"
           grep -q '^UtilsPlugin native 1 ok' "$RUNNER_TEMP/utils.txt"
+          for f in LICENSE.ryu-Apache2 LICENSE.ryu-Boost; do
+            test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
+          done
 
       # As on Linux; the notice goes to Contents/Resources (cmake/cmark.cmake)
       - name: Load the CMarkPlugin of the zip
@@ -1114,6 +1117,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
           $out
           if (-not ($out -match '^UtilsPlugin native 1 ok')) { exit 1 }
+          foreach ($f in 'LICENSE.ryu-Apache2', 'LICENSE.ryu-Boost') {
+            if (-not (Test-Path "$vm\$f")) { "missing $f"; exit 1 }
+          }
 
       # As on Linux, on x64 and on arm64: the landing of the C limits has
       # never run on Windows before this step.  The plugin is CMarkPlugin.dll,
