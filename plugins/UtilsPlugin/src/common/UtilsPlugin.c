@@ -1205,33 +1205,34 @@ typedef struct {
 	upFound found[UP_LOOKUP_MAX_CHECKS + 1];
 } upPath;
 
-/* Whether path still holds what its levels held */
+/* Whether path still holds what its levels held.  A forwarder's first slot
+ * is its target: a class made a forwarder (the class builder's
+ * becomeForward:) no longer has its superclass there, nor a dictionary its
+ * tally, so only the last class's header is read. */
 static int
 pathHolds(const upPath *path, sqInt nilObj)
 {
-	const upLevel *level;
+	const upLevel *level, *last;
 	const upFound *found;
 	int index;
 
-	for (index = 0; index < path->length; index++) {
-		level = &path->level[index];
-		if (UP_IS_FORWARDER(level->klass) || UP_SLOT(level->klass, 1) != level->dict
-		 || (index + 1 < path->length && UP_SLOT(level->klass, 0) != path->level[index + 1].klass)) {
-			return 0;
-		}
-		if (level->readable
-		 && (UP_IS_FORWARDER(level->dict) || UP_SLOT(level->dict, 0) != level->tally || UP_SLOT(level->dict, 1) != level->array
-		  || UP_IS_FORWARDER(level->array))) {
+	last = &path->level[path->length - 1];
+	for (level = path->level; level < last; level++) {
+		if (UP_SLOT(level->klass, 1) != level->dict || UP_SLOT(level->klass, 0) != level[1].klass
+		 || (level->readable && (UP_SLOT(level->dict, 0) != level->tally || UP_SLOT(level->dict, 1) != level->array))) {
 			return 0;
 		}
 	}
-	if (path->endsAtNil && UP_SLOT(path->level[path->length - 1].klass, 0) != nilObj) {
+	if (UP_IS_FORWARDER(last->klass) || UP_SLOT(last->klass, 1) != last->dict
+	 || (last->readable && (UP_SLOT(last->dict, 0) != last->tally || UP_SLOT(last->dict, 1) != last->array))
+	 || (path->endsAtNil && UP_SLOT(last->klass, 0) != nilObj)) {
 		return 0;
 	}
 	for (index = 0; index < path->foundCount; index++) {
 		found = &path->found[index];
 		level = &path->level[found->level];
-		if (UP_SLOT(level->dict, 2 + found->index) != found->key || UP_SLOT(level->array, found->index) != found->value) {
+		if (UP_IS_FORWARDER(level->array)
+		 || UP_SLOT(level->dict, 2 + found->index) != found->key || UP_SLOT(level->array, found->index) != found->value) {
 			return 0;
 		}
 	}

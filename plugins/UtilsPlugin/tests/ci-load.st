@@ -42,7 +42,7 @@ SmallInteger compile: 'upCiPrintBase: b length: l mode: m <primitive: ''primitiv
 Float compile: 'upCiPrintMode: m <primitive: ''primitive_printfloat'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 ReadStream compile: 'upCiNextNumberMode: m maxExponent: e <primitive: ''primitive_parsenumber'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Object compile: 'upCiCanUnderstand: s in: b checks: c <primitive: ''primitive_canunderstand'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
-Object compile: 'upCiImplementorsOf: s in: b checks: c <primitive: ''primitive_implementors'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
+Object compile: 'upCiImplementorsOf: s in: b from: i to: j checks: c <primitive: ''primitive_implementors'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
 
 fail := [ :message |
 	Stdio stdout nextPutAll: 'UtilsPlugin FAILED '; nextPutAll: message; nextPutAll: lineEnd; flush.
@@ -117,19 +117,23 @@ stream := '-42.' readStream.
 	ifNotNil: [ fail value: 'primitive_parsenumber reads the ScaledDecimal 1.5s2' ].
 #upCiNoSuchSelector basicIdentityHash.
 pairs := [ :class :selectors | (selectors collect: [ :each | { each. class lookupSelector: each } ]) inject: #() into: [ :all :each | all , each ] ].
-checks := { MethodDictionary.
+checks := { MethodDictionary. Behavior.
 	pairs value: Behavior value: #( #classAndMethodFor:do:ifAbsent: #withAllSuperclassesDo: #superclass #compiledMethodAt:ifPresent: #methodDict ).
-	pairs value: MethodDictionary value: #( #at:ifPresent: #findElementOrNil: #scanFor: ) }.
+	pairs value: MethodDictionary value: #( #at:ifPresent: #findElementOrNil: #scanFor: #basicAt: ).
+	pairs value: ByteSymbol value: #( #basicIdentityHash ) }.
 (nil upCiCanUnderstand: #printOn: in: OrderedCollection checks: checks) == true
 	ifFalse: [ fail value: 'primitive_canunderstand: OrderedCollection does not have #printOn:' ].
 (nil upCiCanUnderstand: #upCiNoSuchSelector in: OrderedCollection checks: checks) == false
 	ifFalse: [ fail value: 'primitive_canunderstand: OrderedCollection has #upCiNoSuchSelector' ].
-(nil upCiCanUnderstand: #printOn: in: OrderedCollection checks: { MethodDictionary. { #methodDict. Object >> #yourself }. checks third }) isNil
-	ifFalse: [ fail value: 'primitive_canunderstand: answers for checks of another method' ].
-checks := { MethodDictionary. pairs value: Behavior value: #( #includesSelector: #methodDict ). pairs value: MethodDictionary value: #( #includesKey: #scanFor: ) }.
-(nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class. 3 } checks: checks)
+(nil upCiCanUnderstand: #printOn: in: OrderedCollection checks: { MethodDictionary. Behavior. { #methodDict. Object >> #yourself }. checks fourth. checks fifth }) = 0
+	ifFalse: [ fail value: 'primitive_canunderstand: does not answer 0 for checks of another method of Behavior' ].
+checks := { MethodDictionary. Behavior.
+	pairs value: Behavior value: #( #includesSelector: #methodDict #>> #compiledMethodAt: ).
+	pairs value: MethodDictionary value: #( #includesKey: #scanFor: #basicAt: #at: #at:ifAbsent: #findElementOrNil: ).
+	pairs value: ByteSymbol value: #( #basicIdentityHash ) }.
+(nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class. 3. Object } from: 1 to: 5 checks: checks)
 	= { Object. Collection. 4 }
-		ifFalse: [ fail value: 'primitive_implementors answers ' , (nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class. 3 } checks: checks) printString ].
+		ifFalse: [ fail value: 'primitive_implementors answers ' , (nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class. 3. Object } from: 1 to: 5 checks: checks) printString ].
 
 Stdio stdout
 	nextPutAll: 'UtilsPlugin '; nextPutAll: info third;
