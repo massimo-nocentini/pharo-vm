@@ -1372,6 +1372,158 @@ testParseGrammar(void)
 	}
 }
 
+
+/*** SHA-256 blocks ***/
+
+/* The SHA-256 of msg[0 .. length-1], padded as FIPS 180-4, 5.1.1 pads it
+ * (and as Pharo's SHA256>>#processFinalBuffer:bitLength:), its blocks
+ * hashed by up_sha256_blocks: in one call, or block by block (one_by_one) */
+static void
+sha256Of(const unsigned char *msg, size_t length, int one_by_one, unsigned char digest[32])
+{
+	uint32_t state[8] = {
+		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+	};
+	unsigned char tail[128];
+	size_t full = length / 64, rest = length % 64, tailBlocks = rest < 56 ? 1 : 2, i;
+	uint64_t bitLength = (uint64_t)length * 8;
+
+	if (one_by_one) {
+		for (i = 0; i < full; i++) {
+			up_sha256_blocks(state, msg + 64 * i, 1);
+		}
+	} else {
+		up_sha256_blocks(state, msg, full);
+	}
+	memset(tail, 0, sizeof tail);
+	if (rest) {
+		memcpy(tail, msg + 64 * full, rest);
+	}
+	tail[rest] = 0x80;
+	for (i = 0; i < 8; i++) {
+		tail[64 * tailBlocks - 1 - i] = (unsigned char)(bitLength >> (8 * i));
+	}
+	up_sha256_blocks(state, tail, tailBlocks);
+	for (i = 0; i < 32; i++) {
+		digest[i] = (unsigned char)(state[i / 4] >> (24 - 8 * (i % 4)));
+	}
+}
+
+static int
+sameHex(const unsigned char digest[32], const char *hex)
+{
+	char text[65];
+	int i;
+
+	for (i = 0; i < 32; i++) {
+		snprintf(text + 2 * i, 3, "%02x", digest[i]);
+	}
+	return strcmp(text, hex) == 0;
+}
+
+/* The bytes of the random messages: xorshift64 with its own state, which a
+ * few lines of Python make too; SHA256_OF_RANDOM_DIGESTS was computed so,
+ * with Python's hashlib */
+#define SHA256_OF_RANDOM_DIGESTS "f007b0d5c7ee37873677f080986fd91d11120e645f873909e07b83e53060c053"
+
+static uint64_t shaRng;
+
+static unsigned char
+shaByte(void)
+{
+	shaRng ^= shaRng << 13;
+	shaRng ^= shaRng >> 7;
+	shaRng ^= shaRng << 17;
+	return (unsigned char)(shaRng >> 56);
+}
+
+static void
+testSHA256(void)
+{
+	/* FIPS 180-4's examples (NIST's SHA256.pdf) and NIST's additional
+	 * vectors of SHA-256 (SHA2_Additional.pdf, but the one of 512 MiB):
+	 * repeat times the length bytes of text */
+	static const struct { const char *text; size_t length; long repeat; const char *hex; } vectors[] = {
+		{ "", 0, 1L, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+		{ "abc", 3, 1L, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+		{ "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, 1L, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" },
+		{ "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", 112, 1L, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1" },
+		{ "a", 1, 1000000L, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0" },
+		{ "\xbd", 1, 1L, "68325720aabd7c82f30f554b313d0570c95accbb7dc4b5aae11204c08ffe732b" },
+		{ "\xc9\x8c\x8eU", 4, 1L, "7abc22c0ae5af26ce93dbb94433a0e0b2e119d014f8e7f65bd56c61ccccd9504" },
+		{ "\x00", 1, 55L, "02779466cdec163811d078815c633f21901413081449002f24aa3e80f0b88ef7" },
+		{ "\x00", 1, 56L, "d4817aa5497628e7c77e6b606107042bbba3130888c5f47a375e6179be789fbb" },
+		{ "\x00", 1, 57L, "65a16cb7861335d5ace3c60718b5052e44660726da4cd13bb745381b235a1785" },
+		{ "\x00", 1, 64L, "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b" },
+		{ "\x00", 1, 1000L, "541b3e9daa09b20bf85fa273e5cbd3e80185aa4ec298e765db87742b70138a53" },
+		{ "A", 1, 1000L, "c2e686823489ced2017f6059b8b239318b6364f6dcd835d0a519105a1eadd6e4" },
+		{ "U", 1, 1005L, "f4d62ddec0f3dd90ea1380fa16a5ff8dc4c54b21740650f24afc4120903552b0" },
+		{ "\x00", 1, 1000000L, "d29751f2649b32ff572b5e0a9f541ea660a50f94ff0beedfb0b692b924cc8025" },
+	};
+	unsigned char *msg, digest[32], joined[32 * 1101], *copy;
+	size_t i, n, length, k;
+	long r;
+
+	for (i = 0; i < sizeof vectors / sizeof vectors[0]; i++) {
+		size_t unit = vectors[i].length;
+
+		length = unit * (size_t)vectors[i].repeat;
+		msg = malloc(length ? length : 1);
+		for (r = 0; r < vectors[i].repeat; r++) {
+			memcpy(msg + unit * (size_t)r, vectors[i].text, unit);
+		}
+		sha256Of(msg, length, 0, digest);
+		check(sameHex(digest, vectors[i].hex), "a SHA-256 vector of NIST", (long)i);
+		sha256Of(msg, length, 1, digest);
+		check(sameHex(digest, vectors[i].hex), "a SHA-256 vector of NIST, block by block", (long)i);
+		free(msg);
+	}
+	/* random messages of 0 .. 1100 bytes, each also at an odd address (the
+	 * primitive hashes from any index of a ByteArray): the SHA-256 of the 1101
+	 * digests, one after the other, is hashlib's */
+	shaRng = 0x0123456789ABCDEFULL;
+	for (length = 0; length <= 1100; length++) {
+		msg = malloc(length + 1);
+		for (k = 0; k < length; k++) {
+			msg[k] = shaByte();
+		}
+		sha256Of(msg, length, 0, joined + 32 * length);
+		copy = malloc(length + 3);
+		memcpy(copy + 3, msg, length);
+		sha256Of(copy + 3, length, length % 2, digest);
+		check(memcmp(digest, joined + 32 * length, 32) == 0, "a SHA-256 at an odd address", (long)length);
+		free(copy);
+		free(msg);
+	}
+	sha256Of(joined, sizeof joined, 0, digest);
+	check(sameHex(digest, SHA256_OF_RANDOM_DIGESTS), "the SHA-256 of the digests of the random messages", 0);
+	/* blocks hashed in calls of any size give the state of one call */
+	shaRng = 42;
+	n = 64 * 100;
+	msg = malloc(n);
+	for (k = 0; k < n; k++) {
+		msg[k] = shaByte();
+	}
+	{
+		uint32_t one[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, parts[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+		size_t done = 0, count;
+
+		up_sha256_blocks(one, msg, 100);
+		while (done < 100) {
+			count = 1 + (size_t)(shaByte() % 7);
+			if (count > 100 - done) {
+				count = 100 - done;
+			}
+			up_sha256_blocks(parts, msg + 64 * done, count);
+			done += count;
+		}
+		check(memcmp(one, parts, sizeof one) == 0, "SHA-256 blocks in calls of any size", 0);
+		up_sha256_blocks(one, msg, 0);
+		check(memcmp(one, parts, sizeof one) == 0, "SHA-256 of no block leaves the state", 0);
+	}
+	free(msg);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1386,6 +1538,7 @@ main(int argc, char **argv)
 	testBezier();
 	testFma();
 	testPrint();
+	testSHA256();
 	{
 		/* --quick (the lane under the sanitizers): a tenth of the random cases */
 		long scale = argc > 1 && strcmp(argv[1], "--quick") == 0 ? 10 : 1;

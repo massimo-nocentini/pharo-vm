@@ -14,7 +14,9 @@ primitive_info, and checks one known answer of each primitive:
 - primitive_printfloat: 0.1, the tie 24.3305206298828125 (rounded up, as Pharo does:
   '24.330520629882813'), 1.0e100, 2^-1074 ('5.0e-324') and -0.0;
 - primitive_parsenumber: '1.5e2' at the position 1 of 'x1.5e2y', 150.0 and the position 6;
-  '-42.' as -42, the point not read; and nothing for '1.5s2'.
+  '-42.' as -42, the point not read; and nothing for '1.5s2';
+- primitive_sha256: the padded block of 'abc' from the index 3 of a ByteArray, whose hash values
+  are FIPS 180-4's digest of 'abc', 16rBA7816BF...F20015AD.
 Prints
 
 	UtilsPlugin <platform> <protocol> ok
@@ -22,7 +24,7 @@ Prints
 and exits 0; else prints 'UtilsPlugin FAILED ...' or 'UtilsPlugin did not load' (which the
 jobs' grep of 'UtilsPlugin native' does not match) and exits 1."
 
-| lineEnd info fail lf lines state generator fraction bitsOf point outputs stream |
+| lineEnd info fail lf lines state generator fraction bitsOf point outputs stream block |
 lineEnd := OSPlatform current lineEnding.
 Object compile: 'upCiInfo <primitive: ''primitive_info'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Float compile: 'upCiTimes: y plus: z <primitive: ''primitive_fma'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
@@ -37,6 +39,7 @@ Object compile: 'upCiSplitMix64Fill: s into: a <primitive: ''primitive_splitmix6
 SmallInteger compile: 'upCiPrintBase: b length: l mode: m <primitive: ''primitive_printinteger'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Float compile: 'upCiPrintMode: m <primitive: ''primitive_printfloat'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 ReadStream compile: 'upCiNextNumberMode: m maxExponent: e <primitive: ''primitive_parsenumber'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
+Object compile: 'upCiSHA256: s bytes: b from: i to: j <primitive: ''primitive_sha256'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 
 fail := [ :message |
 	Stdio stdout nextPutAll: 'UtilsPlugin FAILED '; nextPutAll: message; nextPutAll: lineEnd; flush.
@@ -48,7 +51,7 @@ info := nil upCiInfo.
 info ifNil: [
 	Stdio stdout nextPutAll: 'UtilsPlugin did not load'; nextPutAll: lineEnd; flush.
 	Smalltalk exitFailure ].
-(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.3' ] ] ])
+(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.4' ] ] ])
 	ifFalse: [ fail value: 'primitive_info answers ' , info printString ].
 
 ((1.0 + (1 / (2 raisedTo: 52)) asFloat) upCiTimes: 1.0 - (1 / (2 raisedTo: 53)) asFloat plus: -1.0)
@@ -109,6 +112,16 @@ stream := '-42.' readStream.
 	ifFalse: [ fail value: 'primitive_parsenumber: -42. is not -42 up to the position 3' ].
 ('1.5s2' readStream upCiNextNumberMode: 0 maxExponent: 10000)
 	ifNotNil: [ fail value: 'primitive_parsenumber reads the ScaledDecimal 1.5s2' ].
+
+"the hash values H0..H7 of FIPS 180-4, and the block of 'abc' padded, after two bytes"
+state := WordArray withAll: #( 16r6A09E667 16rBB67AE85 16r3C6EF372 16rA54FF53A 16r510E527F 16r9B05688C 16r1F83D9AB 16r5BE0CD19 ).
+block := ByteArray new: 66.
+block replaceFrom: 3 to: 6 with: #[ 97 98 99 128 ] startingAt: 1.
+block at: 66 put: 24.
+(nil upCiSHA256: state bytes: block from: 3 to: 66) == state
+	ifFalse: [ fail value: 'primitive_sha256 failed' ].
+(state inject: 0 into: [ :sum :each | (sum bitShift: 32) + each ]) = 16rBA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD
+	ifFalse: [ fail value: 'primitive_sha256: the hash values of abc are ' , state printString ].
 
 Stdio stdout
 	nextPutAll: 'UtilsPlugin '; nextPutAll: info third;

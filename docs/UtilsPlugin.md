@@ -8,7 +8,7 @@ The UtilsPlugin gives the image five small numerical and textual features, writt
 - **Knuth's lagged Fibonacci generator** of random fractions (TAOCP 3.6, his `rng-double.c`, which the plugin runs unchanged);
 - **Vigna's SplitMix64**, a generator of 64-bit integers (his `splitmix64.c`, which the plugin runs unchanged too).
 
-Versions 1.2 and 1.3 add the primitives of three overrides of Pharo's own methods, in the package `VM-Plugins-Primitives-Overrides` of the submodule: the printing of SmallIntegers ([Printing integers](#printing-integers)), the shortest printing of Floats ([Printing Floats](#printing-floats), with Ulf Adams's Ryu) and the reading of decimal numbers ([Reading numbers](#reading-numbers), with Eisel and Lemire's method). Each answers exactly what Pharo's code answers, or fails, and Pharo's code runs.
+Versions 1.2, 1.3 and 1.4 add the primitives of overrides of Pharo's own methods, in the package `VM-Plugins-Primitives-Overrides` of the submodule: the printing of SmallIntegers ([Printing integers](#printing-integers)), the shortest printing of Floats ([Printing Floats](#printing-floats), with Ulf Adams's Ryu), the reading of decimal numbers ([Reading numbers](#reading-numbers), with Eisel and Lemire's method) and the blocks of SHA-256 ([SHA-256 blocks](#sha-256-blocks)). Each answers exactly what Pharo's code answers, or fails, and Pharo's code runs.
 
 The first four come from the UtilsPlugin of the `pharo-10` branch (2023–2024), which is ported here with the same module, primitive names and argument orders. The port checks every argument and fixes the old bugs (see [Changes from pharo-10](#changes-from-pharo-10)). SplitMix64 is new in version 1.1 of the plugin, and follows the conventions of Knuth's generator.
 
@@ -18,8 +18,8 @@ The Smalltalk side is the package `VM-Plugins-Primitives` of [massimo-nocentini/
 
 | Path | What |
 |---|---|
-| `plugins/UtilsPlugin/src/common/UtilsPlugin.c` | the VM glue: the module functions and the 13 primitives |
-| `plugins/UtilsPlugin/src/engine/upEngine.c`, `include/common/upEngine.h` | the engine, without any VM header: fma, the splitter, the Bézier scheme, the wrappers of Knuth's generator and of SplitMix64, the printing of integers and Floats, the reading of decimal numbers |
+| `plugins/UtilsPlugin/src/common/UtilsPlugin.c` | the VM glue: the module functions and the 14 primitives |
+| `plugins/UtilsPlugin/src/engine/upEngine.c`, `include/common/upEngine.h` | the engine, without any VM header: fma, the splitter, the Bézier scheme, the wrappers of Knuth's generator and of SplitMix64, the printing of integers and Floats, the reading of decimal numbers, the compression function of SHA-256 |
 | `plugins/UtilsPlugin/src/ryu/` | Ryu's `d2s.c` and its headers and tables, from github.com/ulfjack/ryu at commit 4c0618b, unchanged (the C tests check their SHA256), and its licences (`LICENSE-Apache2`, `LICENSE-Boost`) |
 | `plugins/UtilsPlugin/src/engine/upRyu.c` | Ryu's `d2d` and `d2d_small_int`, which `upEngine.c` includes, with the one change of [Printing Floats](#printing-floats) |
 | `plugins/UtilsPlugin/src/engine/upPow10.h`, `tools/pow10table.py` | the 128-bit powers of ten of the reading of numbers, and the script that writes them (the C tests check that they agree) |
@@ -34,7 +34,7 @@ The Smalltalk side is the package `VM-Plugins-Primitives` of [massimo-nocentini/
 `cmake/plugins.cmake` builds the plugin when `FEATURE_PLUGIN_UTILS` is on, as it is by default on every target. It is C99 with no dependency (libm for `fma`).
 
 - **Native VMs:** a shared library, `libUtilsPlugin.so`, `.dylib` or `UtilsPlugin.dll`.
-- **WebAssembly VMs:** the plugin is built in, and adds 13,337 bytes to `pharo-web.wasm` (3,718 with `gzip -9`; measured with and without `FEATURE_PLUGIN_UTILS` in one build tree). Version 1.3 adds 32,876 bytes more (16,173 with `gzip -9`; the same build at 1.2 and 1.3): most of it the tables of Ryu (10.7 KB) and the powers of ten (15.6 KB).
+- **WebAssembly VMs:** the plugin is built in, and adds 13,337 bytes to `pharo-web.wasm` (3,718 with `gzip -9`; measured with and without `FEATURE_PLUGIN_UTILS` in one build tree). Version 1.3 adds 32,876 bytes more (16,173 with `gzip -9`; the same build at 1.2 and 1.3): most of it the tables of Ryu (10.7 KB) and the powers of ten (15.6 KB). Version 1.4 adds 1,754 bytes (336 with `gzip -9`; builds of 8b3597aa1 at 1.3 and of it with 1.4).
 - **Turning it off:** `-DFEATURE_PLUGIN_UTILS=OFF`.
 
 The engine is compiled with `-ffp-contract=off`, so the compiler fuses no multiply and add on its own. Every rounding is the one written in `up_bezier`, which the Smalltalk twin repeats. It is compiled with `src/` on its include path, for Ryu's headers (`"ryu/common.h"`). Ryu's licences go next to the plugin in the native zips (`LICENSE.ryu-Apache2`, `LICENSE.ryu-Boost`) and into `THIRD-PARTY-NOTICES.txt` of the WebAssembly VMs.
@@ -212,13 +212,23 @@ It fails, the stream unchanged, and Pharo's code reads the characters:
 - a Float that would be subnormal, infinite, or zero from digits that are not all zeros;
 - the rare decimals too close to a rounding boundary, ties among them (`9007199254740993.0`, which is 2^53 + 1).
 
+### SHA-256 blocks
+
+`primitive_sha256` (version 1.4) runs the compression function of SHA-256 (FIPS 180-4, 6.2.2) on whole blocks of 64 bytes of a ByteArray or a ByteString, from any index, and updates the 8 hash values H0 to H7, a WordArray, in place. The words of a block are read big-endian with shifts, so the answer does not depend on the byte order of the machine. It pads nothing: the image pads the last block. It is the primitive of `VMPrimitiveOverrides class>>#primSHA256:bytes:from:to:`, which `VM-Plugins-Primitives-Overrides` sends from its overrides of:
+
+- `SHA256>>#hashStream:` (behind `SHA256 hashMessage:`, `SHA256 hashStream:` and `HMAC`): when the stream is exactly a `ReadStream` on a ByteArray or a ByteString, not at its end, one call hashes the whole blocks before the last one straight from the collection; the last 1 to 64 bytes are copied, and Pharo's `processFinalBuffer:bitLength:` pads them. The stream is left at its end and the SHA256's registers hold the final values (`totals` nil), as Pharo's loop leaves them.
+- `SHA256>>#processBuffer:`, for the blocks of any other stream (a file, a `ZnBufferedReadStream`) and the padded last blocks: a ByteArray of 64 is hashed into the 8 registers (`ThirtyTwoBitRegister`s), through a WordArray.
+
+Both run Pharo's code, unchanged, for a subclass of SHA256 or of ReadStream (which may hash or read otherwise), for other collections and buffers, for a read-only stream, a position or a readLimit that is not a SmallInteger, registers that Pharo's code does not make, and when the primitive fails. A read-only register gets its halves in the order of Pharo's `+=` (hi, then low), so it raises the same `ModificationForbidden`. `VMPrimitiveOverrides hasSHA256`, asked for each block, reads a class variable: the lookup in the Dictionary of `plugins` it replaced made Pharo's SHA-256 0.5 to 1.6% slower on a VM without the primitive, and cost a fifth of a block on the plugin's fast path. Pharo's `SHA256` keeps its state in 8 `ThirtyTwoBitRegister`s of two 16-bit halves, and computes each of the 64 rounds of a block with about 40 sends on them; it has no literal state, so the trap of MD5 (a read-only literal that the primitive cannot write) does not arise: the state the primitive writes is a new WordArray, and the message it reads may be read-only. Pharo 15 has no sender of `SHA256` outside its tests: user code (`HMAC`, signatures, content hashes) gains, the IDE does not.
+
 ## Primitive contract
 
-Module `UtilsPlugin`, protocol 1 (`primitive_info`), version `UtilsPlugin 1.3`.
+Module `UtilsPlugin`, protocol 1 (`primitive_info`), version `UtilsPlugin 1.4`.
 
 - **Version 1.1** adds the three primitives of SplitMix64 and changes none of the others. With a plugin of version 1.0 they fail, and `SplitMix64` answers through its Smalltalk twin.
 - **Version 1.2** adds `primitive_printinteger` (see Printing integers) and changes none of the others. With an older plugin it fails, and the overrides that call it run Pharo's code.
 - **Version 1.3** adds `primitive_printfloat` and `primitive_parsenumber` (see Printing Floats and Reading numbers) and changes none of the others. With an older plugin they fail, and the overrides that call them run Pharo's code.
+- **Version 1.4** adds `primitive_sha256` (see SHA-256 blocks). With an older plugin it fails, and the overrides of SHA256 run Pharo's code. It also refuses a CompiledMethod where `primitive_strtok_r` and the Knuth generator take an object of bytes: the proxy's `isBytes` is true for a CompiledMethod, whose `firstIndexableField` is NULL, and 1.3 read (and, for a Knuth state, would write) from address 0, a crash natively and the bytes at address 0 in the WebAssembly VM. Nothing else of them changes.
 
 The primitives check all their arguments before writing anything: the argument count, then the kinds, the sizes and read-only. They fail with these codes:
 
@@ -233,12 +243,13 @@ The image's methods then answer through the Smalltalk twin. A forwarder is not o
 
 | Primitive | Receiver, arguments | Answer | Depth |
 |---|---|---|---|
-| `primitive_info` | – | `{ 1. 'UtilsPlugin 1.3'. 'native' or 'emscripten' }` | 0 |
+| `primitive_info` | – | `{ 1. 'UtilsPlugin 1.4'. 'native' or 'emscripten' }` | 0 |
 | `primitive_printinteger` | a SmallInteger; a SmallInteger `base` in 2..36; a SmallInteger `length` in 0..2^24; a SmallInteger `mode` in 0..2 | a new ByteString, the receiver printed (Printing integers); `#'bad argument'` also for mode 2 with a negative receiver or more than `length` digits | 0 |
 | `primitive_printfloat` | a Float; a SmallInteger `mode`, 0 or 1 | a new ByteString, the receiver printed (Printing Floats); `#'bad argument'` also for an infinity, a NaN, and in mode 0 a receiver that is not > 0 | 0 |
 | `primitive_parsenumber` | a writable object whose first three slots are those of a ReadStream: a ByteString `collection`, SmallIntegers `position` and `readLimit` with 0 ≤ position ≤ readLimit ≤ the collection's size; a SmallInteger `mode`, 0 or 1; a SmallInteger `maxExponent` | the SmallInteger or Float read (Reading numbers), the receiver's position set after it; `#'inappropriate operation'`, the receiver unchanged, for characters it does not read | 1 |
+| `primitive_sha256` | any; a writable object of 8 32-bit words `state` (a WordArray); an object of bytes `bytes` (a ByteArray, a ByteString; read-only or not; not a CompiledMethod); SmallIntegers `start` and `stop` with 1 ≤ start, start − 1 ≤ stop ≤ the size of bytes, and stop − start + 1 a multiple of 64 | `state`, updated by the (stop − start + 1) / 64 blocks of bytes from start (SHA-256 blocks); `#'no modification'` for a read-only state | 0 |
 | `primitive_fma` | a Float; Floats `y`, `z` | the Float `fma(self, y, z)` | 0 |
-| `primitive_strtok_r` | a byte string; a byte string or ByteArray `delimiters`; a Boolean | an Array of new ByteStrings | 0 |
+| `primitive_strtok_r` | a byte string; a byte string or ByteArray `delimiters` (neither a CompiledMethod); a Boolean | an Array of new ByteStrings | 0 |
 | `primitive_decasteljau` | any; an Array of Points (coordinates Floats or SmallIntegers), non-empty; a writable Array at least as large as the parameters; an Array of Floats or SmallIntegers | the receiver, with the new Points stored | 2 |
 | `primitive_randomknuth_init` | – | a new state seeded with 314159 | 0 |
 | `primitive_randomknuth_start` | an object whose slot 1 is a state and slot 2 a SmallInteger seed (a `KnuthRandom`) | the receiver, its state seeded, with an empty buffer | 2 |
@@ -250,7 +261,7 @@ The image's methods then answer through the Smalltalk twin. A forwarder is not o
 A state of Knuth's generator is valid when:
 
 - it is an Array of 3;
-- it holds byte objects of 800 and 8072 bytes;
+- it holds byte objects (not CompiledMethods) of 800 and 8072 bytes;
 - its cursor is a SmallInteger in 1..101;
 - all three are writable.
 
@@ -272,8 +283,8 @@ Knuth's and Vigna's code keep their states in globals. The engine copies each ge
 
 `sh plugins/UtilsPlugin/tests/run-c-tests.sh [--build <dir>] [--cc <compiler>]` first checks that `src/knuth/rng-double.c` is Knuth's file, `src/vigna/splitmix64.c` Vigna's and the files of `src/ryu` Ryu's (their SHA256), and, with python3, that `src/engine/upPow10.h` is what `tools/pow10table.py` writes. It then runs `enginetest.c` in two lanes:
 
-- **`engine`:** with the plugin's flags: 29,613,545 checks, with clang and with gcc;
-- **`engine-asan`:** under AddressSanitizer and UBSan at `-O1`, with a tenth of the random Floats and decimals (`enginetest --quick`): 20,647,447 checks with clang, 20,646,813 with gcc (the random inputs of the older tests are drawn in an order that the compilers choose).
+- **`engine`:** with the plugin's flags: 29,614,679 checks, with clang and with gcc;
+- **`engine-asan`:** under AddressSanitizer and UBSan at `-O1`, with a tenth of the random Floats and decimals (`enginetest --quick`): 20,648,581 checks with clang, 20,647,947 with gcc (the random inputs of the older tests are drawn in an order that the compilers choose).
 
 The checks:
 
@@ -286,33 +297,37 @@ The checks:
 - **Printing Floats:** `up_print_float` against a model of `Float>>#absPrintExactlyOn:base:` for base 10, written line by line with exact integers of 3,584 bits (its estimate of the exponent from Pharo's `reciprocalLogBase2`, its correction, its digit loop and its layout), in both modes and with the sign: the smallest and largest subnormals and normals, every power of two from 2^-1074 to 2^1023 and its two neighbours, the doubles nearest 10^-325 to 10^308 and their neighbours, i / 7.0, i, i / 1000 and i × 10^15 for i up to 20,000, and 1,000,000 random bit patterns (1,093,163 Floats). Then 20,000,000 random bit patterns against Ryu as written (`src/ryu/d2s.c`, compiled on its own): the digits differ on 4,965, each a tie that the model rounds up as Pharo, where Ryu rounds to even. 5,000,000 printed Floats read back with glibc's `strtod` (correctly rounded) as the same bits. Nothing is written past the answer; zeros, negatives in mode 0, infinities, NaNs and unknown modes are refused.
 - **Reading numbers:** 97 cases of the grammar (each answer, its kind, its value or its refusal, and where it stops), numbers inside a text and cut by the limit, the setting maxExponent, the 30-bit SmallIntegers; 200,000 printed Floats read back (the subnormals refused); 1,600,634 random decimals of 1 to 45 digits before and after the point and exponents up to 359, compared with `strtod` and `strtoll` when answered (1,484,040 are, the others have exponents out of range or too many digits to settle, or are LargeIntegers); and 590,661 decimals near the middle of two Floats: the exact middle, all of its up to 767 digits (a tie), and the middle cut, changed or extended at its 17th to 40th digit (59,086 answered, all as `strtod`).
 
+- **SHA-256 blocks:** 1,134 checks. The messages of NIST's vectors (FIPS 180-4's `abc`, the empty message, the 448- and 896-bit ones and a million `a`; and the additional ones of SHA2_Additional.pdf, but the one of 512 MiB: 1 and 4 bytes, 55, 56, 57, 64, 1,000 and 1,000,000 zeros, 1,000 `A`, 1,005 `U`), padded by the test and hashed in one call and block by block, against the digests (computed again with Python's hashlib); 1,101 random messages of 0 to 1,100 bytes, also at an odd address, whose 1,101 digests have the SHA-256 that hashlib computes from the same xorshift bytes; 100 blocks hashed in calls of 1 to 7 blocks and in one, and a call of no block.
+
 `enginetest --vectors` prints the reference values that the Smalltalk tests check: fractions of Knuth's generator, outputs and first fractions of SplitMix64.
 
-**Mutations** that the tests catch: Ryu's rounding of ties to even put back (268 failures of the comparisons with the model; and `testFloatPrinting` of the Smalltalk tests fails on 24.330520629882813); a tie read as a rounding up instead of a refusal (1,408 failures against `strtod`, and `testNumberReading` fails on `9007199254740993.0`); the fixed notation up to an exponent of 7 (`testFloatPrinting`, on `1.0e6`); a `_` after the digits read as the end of the number (`testNumberReading` on Pharo 15, `1_000`).
+**Mutations** that the tests catch: Ryu's rounding of ties to even put back (268 failures of the comparisons with the model; and `testFloatPrinting` of the Smalltalk tests fails on 24.330520629882813); a tie read as a rounding up instead of a refusal (1,408 failures against `strtod`, and `testNumberReading` fails on `9007199254740993.0`); the fixed notation up to an exponent of 7 (`testFloatPrinting`, on `1.0e6`); a `_` after the digits read as the end of the number (`testNumberReading` on Pharo 15, `1_000`); in SHA-256, Σ1's rotation by 25 made 24, σ1's shift by 10 made 9, or the last round constant changed (31 failures each), and a state changed only in calls of more than 20 blocks (5).
 
 ### Smalltalk
 
 `sh plugins/UtilsPlugin/tests/run-st-tests.sh <vm-dir> <image.zip>` copies the image, loads the groups `Core Tests` from the submodule with `load-utils.st`, and runs `VM-Plugins-Primitives-Tests`. The load checks for undeclared variables and one known answer per feature. The runner requires the image to find the plugin when the VM directory has it (`UP_EXPECT_PLUGIN`), so that its tests do not skip themselves.
 
-The 88 tests include:
+The 89 tests include:
 
 - **The features on both backends** (`#plugin` and `#smalltalk`, a `ParametrizedTestCase`): fma, splitting, Bézier curves, `KnuthRandom`, with Knuth's check and reference fractions, and `SplitMix64` (`UtilsPluginSplitMix64Test`), with the outputs 1, 2, 3, 100 and 1000 of 5 seeds, the fractions, the seeds modulo 2^64, the wrap of the state, the fill and the protocol of `Random`.
 - **`UtilsPluginDifferentialTest`:** the primitives against their twins on 40,000 fma cases (every magnitude, near-cancellations, specials), 20,000 splits, 3,000 curves (inside and outside [0, 1], NaNs, infinities), 30 Knuth streams and 60 SplitMix64 streams of 300 outputs and fractions (seeds of every size) that move between the plugin and the twin, and their fills.
-- **`UtilsPluginPrimitiveTest`:** the failures of every primitive, which leave their arguments alone, and the forwarders.
+- **`UtilsPluginPrimitiveTest`:** the failures of every primitive, which leave their arguments alone, CompiledMethods refused where objects of bytes are taken (from 1.4), and the forwarders.
 
 Measured on Linux x86-64:
 
-- **With the plugin**, on Pharo 12, 13, 14 and 15: 88 tests pass.
-- **Without it** (a VM built without the plugin), on Pharo 12 and 15: 88 tests pass, of which the 50 of the plugin skip.
+- **With the plugin**, on Pharo 12, 13, 14 and 15: 89 tests pass.
+- **Without it** (a VM built without the plugin), on Pharo 12 and 15: the 88 tests of version 1.3 pass, of which the 50 of the plugin skip; `testCompiledMethodsAreNotBytes`, of the plugin too, skips with them, and on a plugin older than 1.4.
 - **A longer differential run:** 8,000,000 fma cases, 240,000 curve rounds and 800,000 splits, with no difference.
 
 ### CI and WebAssembly
 
 **CI:** each native job of `build.yml` (Linux, macOS, Windows) runs `plugins/UtilsPlugin/tests/ci-load.st` on the VMMaker image with the VM of its zip, and greps `UtilsPlugin native 1 ok`. The probe compiles its own primitive methods and checks known answers of the primitives, Knuth's check, the outputs of SplitMix64, a padded integer, five printed Floats (a tie and the smallest subnormal among them) and three numbers read. The job also requires Ryu's licences in the zip.
 
-**The overrides** (`VMPrimitiveOverridesTest` of the submodule's `VM-Plugins-Primitives-Overrides-Tests`) compare each override with Pharo's own code (`VMPrimitiveOverrides hidden: true`): 4,272 Floats (both signs of zeros, infinities, NaN, the bounds, every seventh power of two and its neighbours, a tie, i / 7.0, i / 1000, i × 10^15, 300 random bit patterns) printed in 12 ways (`printString`, `printOn:`, `printOn:base:` and its answer, `displayString`, `storeString`, `printString: 10`, `printStringBase: 16`, `printPaddedWith:to:`, an Array, the inexact policy, `absPrintExactlyOn:base:` in bases 10 and 2), of which 4,266 by the primitive; and 5,443 strings (the grammar's cases, the printStrings of those Floats, Integers of every size, and the decimals near 150 ties: their exact middle, cut, extended, and with an exponent) read by 16 readers (`Number readFrom:` of a stream and of a string, `asNumber`, the `ifFail:` forms, `Integer readFrom:` and `readFrom:base: 16`, `NumberParser parse:onError:`, `on:` with `nextNumber`, `nextIntegerBase:` and its `ifFail:`, `Float readFrom:`, a stream in the middle of a text, a stream with a shorter readLimit, `isNumber:`), compared by the class and value of each answer, the bits of Floats, the class of errors, and where each stream is left and what it holds; of them 4,555 are read by the primitive. The literals of the compiler, and the setting maxExponent at 3, too. `testPrimitiveErrorCodes` runs the two primitives through methods compiled for any receiver and checks the codes of their failures, and that a failure leaves the stream where it was. The 17 tests pass on Pharo 12, 13, 14 and 15 natively and on Pharo 15 in the node VM; with a UtilsPlugin 1.2, the 5 of version 1.3 skip. Pharo's own suites that print and read numbers (Kernel-Tests, NumberParser-Tests, STON-Tests, Collections-Strings-Tests, OpalCompiler-Tests, AST-Core-Tests and others: 10,600 to 12,874 tests) give the same results with and without the package, natively on Pharo 12 to 15 and in the node VM on Pharo 15, but for `OCTargetCompilerTest>>#testModifiedReturnFromClass`, which fails or passes by the order of the tests with or without the package (it fails when it runs alone, in both).
+**The overrides** (`VMPrimitiveOverridesTest` of the submodule's `VM-Plugins-Primitives-Overrides-Tests`) compare each override with Pharo's own code (`VMPrimitiveOverrides hidden: true`): 4,272 Floats (both signs of zeros, infinities, NaN, the bounds, every seventh power of two and its neighbours, a tie, i / 7.0, i / 1000, i × 10^15, 300 random bit patterns) printed in 12 ways (`printString`, `printOn:`, `printOn:base:` and its answer, `displayString`, `storeString`, `printString: 10`, `printStringBase: 16`, `printPaddedWith:to:`, an Array, the inexact policy, `absPrintExactlyOn:base:` in bases 10 and 2), of which 4,266 by the primitive; and 5,443 strings (the grammar's cases, the printStrings of those Floats, Integers of every size, and the decimals near 150 ties: their exact middle, cut, extended, and with an exponent) read by 16 readers (`Number readFrom:` of a stream and of a string, `asNumber`, the `ifFail:` forms, `Integer readFrom:` and `readFrom:base: 16`, `NumberParser parse:onError:`, `on:` with `nextNumber`, `nextIntegerBase:` and its `ifFail:`, `Float readFrom:`, a stream in the middle of a text, a stream with a shorter readLimit, `isNumber:`), compared by the class and value of each answer, the bits of Floats, the class of errors, and where each stream is left and what it holds; of them 4,555 are read by the primitive. The literals of the compiler, and the setting maxExponent at 3, too. `testPrimitiveErrorCodes` runs the two primitives through methods compiled for any receiver and checks the codes of their failures, and that a failure leaves the stream where it was. `VMPrimitiveOverridesSHA256Test` compares the overrides of `SHA256` with Pharo's code on 1,101 random messages of 0 to 1,100 bytes, each hashed in one of 9 ways (`hashMessage:` of a ByteArray and of a ByteString, `hashStream:` of ReadStreams on both, of a stream advanced by a third, of a range `on:from:to:`, of a read-only ByteArray, of a ReadWriteStream and of a ZnBufferedReadStream), by the digest, where the stream is left, and the registers and `totals` of the SHA256 after it; 38 inputs that Pharo's code refuses or reads otherwise (buffers of 63 and 65 bytes, a String or an Array as a buffer, ranges past the end or empty, streams on Arrays, WideStrings and Symbols, nil, readLimits that are Floats or ScaledDecimals and Float positions, which Pharo's loop reads, positions that are not numbers, read-only streams, a read-only register or SHA256), compared also by the class and the text of the error; NIST's vectors of SHA-256 (as in the C tests) and RFC 4231's of HMAC-SHA256 (test cases 1 to 4, 6 and 7), and 64 HMACs of random keys of 0 to 200 bytes and messages, both ways; 3 MB hashed whole and block by block, a million `a` and a million zeros, against hashlib's digests; registers that Pharo's code does not make (halves out of 0..16rFFFF, one register in two variables), which Pharo's code computes otherwise; the failure codes of `primitive_sha256`, a CompiledMethod as bytes among them; and that a subclass of SHA256 or of ReadStream, and `hidden: true`, take Pharo's code. Mutations of the overrides that it catches: the stream not left at its end, a register not loaded, the bit length one block short, the exact-class guard of SHA256 or of ReadStream dropped, `totals` not cleared, the registers loaded in reverse order, `hidden` ignored, the SmallInteger test of the readLimit or of the position, the test of a read-only stream, a register loaded low half first (a read-only register then refuses another field than in Pharo's `+=`), `hasSHA256` or `plugin:` not asking the VM again when a cache filled by an older version of the package lacks the answer, the range test of the halves of the registers (either bound) and the test of shared registers (or only of neighbours). Three survive and are equivalent: hashing every whole block by the primitive and passing an empty last buffer to Pharo's padding gives the same blocks; a buffer of 65 bytes, of which Pharo's code reads 64; and dropping the test of an empty range, which the primitive then refuses. `VMPrimitiveOverridesTest>>#testPluginsCachedByAnOlderPackage` fills the cache as an older version of the package did (without the newer keys) and checks that the checks and SHA256 still answer. The 18 tests of `VMPrimitiveOverridesTest` and the 8 of `VMPrimitiveOverridesSHA256Test` pass on Pharo 12, 13, 14 and 15 natively and on Pharo 15 in the node VM; with a UtilsPlugin 1.2, the 5 of version 1.3 skip, and with a 1.3, 7 of the 8 of SHA-256 (the vectors run on Pharo's code). Pharo's own suites that print and read numbers (Kernel-Tests, NumberParser-Tests, STON-Tests, Collections-Strings-Tests, OpalCompiler-Tests, AST-Core-Tests and others: 10,600 to 12,874 tests) give the same results with and without the package, natively on Pharo 12 to 15 and in the node VM on Pharo 15, but for `OCTargetCompilerTest>>#testModifiedReturnFromClass`, which fails or passes by the order of the tests with or without the package (it fails when it runs alone, in both).
 
-**Lane 73-utils** of `make wasm-check` (see `docs/WebAssembly.md`) runs the same probe on the node VM, loads the package, and runs the suite in the node VM and in `pharo-web` (88 tests, none skipped).
+Pharo's suites around SHA256 and the streams (System-Hashing-Tests with SHA256Test, MD5Test, SHA1Test and BitRegisterTest, Collections-Streams-Tests, Zinc-Character-Encoding-Tests, Zinc-Resource-Meta-Tests, Network-Tests: 435 to 450 tests) give the same results with and without the package natively on Pharo 12 to 15, and the first three in the node VM on Pharo 15 (Network-Tests open a socket, which the node VM does not have).
+
+**Lane 73-utils** of `make wasm-check` (see `docs/WebAssembly.md`) runs the same probe on the node VM, loads the package, and runs the suite in the node VM and in `pharo-web` (89 tests, none skipped).
 
 ## Speed
 
@@ -352,6 +367,19 @@ Printing and reading 100,000 numbers, Pharo 15, Pharo's code → the overrides o
 | `asNumber` of Integer printStrings (up to 40 bits) | 60 → 18 ms | 259 → 43 ms |
 | `Integer readFrom:` of Integer printStrings | 55 → 17 ms | 235 → 42 ms |
 | `NumberParser parse:onError:` over a text of 100,000 tokens (75% numbers) | 101 → 32 ms | 448 → 99 ms |
+
+Hashing with SHA-256, Pharo 15, Pharo's code → the overrides on version 1.4, the median of 7 runs (of 7 loops of 100 or 1,000 calls for the overrides in node, whose clock ticks in whole ms):
+
+| Operation | Cog | WebAssembly (node) |
+|---|---:|---:|
+| `SHA256 hashMessage:` of 20,000 bytes (the workloads sha256 and Hsha256 of the ranking of primitives) | 17.0 → 0.106 ms (160x) | 90 → 0.17 ms (530x) |
+| `SHA256 hashMessage:` of 1,000,000 bytes | 845 → 5.3 ms | 4463 → 8 ms |
+| `SHA256 new hashStream:` of a `ZnBufferedReadStream` of 20,000 bytes (block by block, through the registers) | 17.0 → 0.32 ms | 89 → 1.1 ms |
+| HMAC-SHA256 of 20,000 bytes | 17.2 → 0.12 ms | 90 → 0.21 ms |
+| `SHA256 hashMessage:` of 32 bytes | 57 → 4.7 µs | 298 → 14 µs |
+| HMAC-SHA256 of 32 bytes, one key | 224 → 12.5 µs | 1182 → 41 µs |
+
+The C function alone hashes 20,000 bytes in 0.087 ms natively and 0.096 ms in node (the ranking's C benchmark); the rest is the copy of the last block, Pharo's padding and `finalHash`, which makes a LargePositiveInteger of the 8 registers. Block by block, each block also makes a ByteArray in Pharo's loop and goes through the registers.
 
 The hooks were chosen by these rows: answering the String from `Number>>#printStringBase:` is twice as fast as putting it on a stream from `printOn:base:`, and 2.5 to 4 times as fast as a hook at `absPrintExactlyOn:base:` alone; reading before a NumberParser is made takes a quarter off `asNumber` (57 → 43 ms for Integers, 60 → 48 ms for Floats, in node). The rest is Smalltalk: the stream or the String of `printString` and the sends of Pharo's methods. Pharo's code is slowest on large and small exponents (random bit patterns: 42 µs a Float on Cog), where its exact integers are long.
 

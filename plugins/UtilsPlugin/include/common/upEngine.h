@@ -204,6 +204,15 @@ int up_parse_number(const unsigned char *s, size_t start, size_t limit, int mode
  * than w + 1 */
 int up_decimal_to_double(uint64_t w, int64_t q, int truncated, double *out);
 
+/*** SHA-256 blocks (primitive_sha256) ***/
+
+/* The compression function of SHA-256 (FIPS 180-4, 6.2.2) on blocks blocks
+ * of 64 bytes at bytes, in order: state holds the hash values H0 .. H7 and
+ * is updated by each block.  The words of a block are read big-endian, on
+ * any machine.  No padding: the image pads the last block (Pharo's
+ * SHA256>>#processFinalBuffer:bitLength:) */
+void up_sha256_blocks(uint32_t state[8], const unsigned char *bytes, size_t blocks);
+
 #ifdef __cplusplus
 }
 #endif
