@@ -14,7 +14,9 @@ primitive_info, and checks one known answer of each primitive:
 - primitive_printfloat: 0.1, the tie 24.3305206298828125 (rounded up, as Pharo does:
   '24.330520629882813'), 1.0e100, 2^-1074 ('5.0e-324') and -0.0;
 - primitive_parsenumber: '1.5e2' at the position 1 of 'x1.5e2y', 150.0 and the position 6;
-  '-42.' as -42, the point not read; and nothing for '1.5s2'.
+  '-42.' as -42, the point not read; and nothing for '1.5s2';
+- primitive_canunderstand: OrderedCollection has #printOn: (from Object) and not #upCiNoSuchSelector;
+- primitive_implementors: of { Object. Collection. Object class }, the two that have #printOn:.
 Prints
 
 	UtilsPlugin <platform> <protocol> ok
@@ -37,6 +39,8 @@ Object compile: 'upCiSplitMix64Fill: s into: a <primitive: ''primitive_splitmix6
 SmallInteger compile: 'upCiPrintBase: b length: l mode: m <primitive: ''primitive_printinteger'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Float compile: 'upCiPrintMode: m <primitive: ''primitive_printfloat'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 ReadStream compile: 'upCiNextNumberMode: m maxExponent: e <primitive: ''primitive_parsenumber'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
+Object compile: 'upCiCanUnderstand: s in: b dictionaryClass: c <primitive: ''primitive_canunderstand'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
+Object compile: 'upCiImplementorsOf: s in: b checking: m named: n dictionaryClass: c <primitive: ''primitive_implementors'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
 
 fail := [ :message |
 	Stdio stdout nextPutAll: 'UtilsPlugin FAILED '; nextPutAll: message; nextPutAll: lineEnd; flush.
@@ -48,7 +52,7 @@ info := nil upCiInfo.
 info ifNil: [
 	Stdio stdout nextPutAll: 'UtilsPlugin did not load'; nextPutAll: lineEnd; flush.
 	Smalltalk exitFailure ].
-(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.3' ] ] ])
+(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.4' ] ] ])
 	ifFalse: [ fail value: 'primitive_info answers ' , info printString ].
 
 ((1.0 + (1 / (2 raisedTo: 52)) asFloat) upCiTimes: 1.0 - (1 / (2 raisedTo: 53)) asFloat plus: -1.0)
@@ -109,6 +113,14 @@ stream := '-42.' readStream.
 	ifFalse: [ fail value: 'primitive_parsenumber: -42. is not -42 up to the position 3' ].
 ('1.5s2' readStream upCiNextNumberMode: 0 maxExponent: 10000)
 	ifNotNil: [ fail value: 'primitive_parsenumber reads the ScaledDecimal 1.5s2' ].
+#upCiNoSuchSelector basicIdentityHash.
+(nil upCiCanUnderstand: #printOn: in: OrderedCollection dictionaryClass: MethodDictionary) == true
+	ifFalse: [ fail value: 'primitive_canunderstand: OrderedCollection does not have #printOn:' ].
+(nil upCiCanUnderstand: #upCiNoSuchSelector in: OrderedCollection dictionaryClass: MethodDictionary) == false
+	ifFalse: [ fail value: 'primitive_canunderstand: OrderedCollection has #upCiNoSuchSelector' ].
+(nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class } checking: Behavior >> #includesSelector: named: #includesSelector: dictionaryClass: MethodDictionary)
+	= { Object. Collection }
+		ifFalse: [ fail value: 'primitive_implementors answers ' , (nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class } checking: Behavior >> #includesSelector: named: #includesSelector: dictionaryClass: MethodDictionary) printString ].
 
 Stdio stdout
 	nextPutAll: 'UtilsPlugin '; nextPutAll: info third;
