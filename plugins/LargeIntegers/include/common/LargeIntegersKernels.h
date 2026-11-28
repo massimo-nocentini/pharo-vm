@@ -1,5 +1,5 @@
-/* LargeIntegersKernels.h: the multiply, divide and Montgomery kernels of the LargeIntegers
- * plugin.
+/* LargeIntegersKernels.h: the multiply, divide, Montgomery and gcd kernels of the
+ * LargeIntegers plugin.
  *
  * Hand-written C (src/common/LargeIntegersKernels.c) called by LargeIntegers.c, which is
  * generated from LargeIntegersPlugin.class.st by Slang and then adapted by hand (see the
@@ -11,11 +11,13 @@
 #define LARGE_INTEGERS_KERNELS_H
 
 /* Slang spells a send of liDigitMultiply:len:with:len:into:len:,
-   liDigitDiv:len:rem:len:quo:len: and liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:
+   liDigitDiv:len:rem:len:quo:len:, liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:
+   and liDigitGcd:len:with:len:into:len:
    (LargeIntegersPlugin) as these function names. */
 #define liDigitMultiplylenwithlenintolen liDigitMultiply
 #define liDigitDivlenremlenquolen liDigitDiv
 #define liDigitMontgomerylentimeslenmodulolenmInvModBinto liDigitMontgomery
+#define liDigitGcdlenwithlenintolen liDigitGcd
 
 /* Not exported from the plugin library, where the VM would find them as primitives. */
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -57,5 +59,15 @@ LI_KERNEL void liDigitDiv(unsigned int *pDiv, sqInt divLen, unsigned int *pRem, 
    shapes and when scratch memory cannot be allocated.  Never fails. */
 LI_KERNEL void liDigitMontgomery(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt secondLen,
 				unsigned int *pThird, sqInt thirdLen, unsigned int mInv, unsigned int *pRes);
+
+/* Store at pRes the resLen low digits of the greatest common divisor of the firstLen
+   digits at pFirst and the secondLen digits at pSecond (magnitudes; zero digits on top
+   are allowed), zeros above it, and answer its significant digit count: 0 when both are
+   zero, else at most the significant digit count of the smaller nonzero operand, and so
+   at most resLen when resLen is at least that count.  pRes overlaps neither operand.
+   Lehmer's algorithm over limbs, as Integer>>gcd: runs it on LargeIntegers.  Answers -1,
+   storing nothing, when scratch memory cannot be allocated. */
+LI_KERNEL sqInt liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt secondLen,
+				unsigned int *pRes, sqInt resLen);
 
 #endif /* LARGE_INTEGERS_KERNELS_H */

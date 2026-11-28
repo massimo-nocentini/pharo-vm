@@ -34,7 +34,7 @@ Every primitive first checks the number of arguments it was called with (interpr
 C source
 ---------
 
-The checked-in LargeIntegers.c is generated from this class by Pharo Slang, then adapted to the conventions of the VMMaker.oscog-eem.2495 output it was first generated with: no '_' prefix on locals, asOop: translated to integerObjectOf()/trueObject()/falseObject(), and the argument checks of the primitives written as that generator wrote them (the Pharo Slang ones are not usable as is). Some functions this class has not changed since then keep that output's text. Keep the C equivalent to this class when changing either. The multiply, divide and Montgomery kernels are hand-written C in LargeIntegersKernels.c.
+The checked-in LargeIntegers.c is generated from this class by Pharo Slang, then adapted to the conventions of the VMMaker.oscog-eem.2495 output it was first generated with: no '_' prefix on locals, asOop: translated to integerObjectOf()/trueObject()/falseObject(), and the argument checks of the primitives written as that generator wrote them (the Pharo Slang ones are not usable as is). Some functions this class has not changed since then keep that output's text. Keep the C equivalent to this class when changing either. The multiply, divide, Montgomery and gcd kernels are hand-written C in LargeIntegersKernels.c.
 
 
 History
@@ -51,6 +51,7 @@ v2.1
 - results of up to LIStackDigits digits are computed on the stack and allocated once, at their normalized size, or not at all when they fit a SmallInteger (>>normalized:digits:len:negative:, >>normalizedIntegerFrom:len:negative:); larger ones are computed into a LargeInteger and normalized as before. The deliberately unnormalized answers (the carry case of >>digitAddLarge:with:, the left shift, both halves of a division) keep their sizes
 - multiplication and division run C kernels, hand-written in LargeIntegersKernels.c (>>cDigitMultiply:len:with:len:into:len:, >>cDigitDiv:len:rem:len:quo:len:): over 64-bit limbs where the C compiler has 128-bit arithmetic, Karatsuba's algorithm for long products, Knuth's algorithm D with a precomputed reciprocal of the top divisor limb. They answer the digits of the 32-bit loops they replace (>>liDigitMultiply:len:with:len:into:len:, >>liDigitDiv:len:rem:len:quo:len:, kept for simulation)
 - so does Montgomery multiplication (>>cDigitMontgomery:len:times:len:modulo:len:mInvModB:into:), over 64-bit limbs where it can, interleaving the product and the reduction (CIOS), or for long operands multiplying (Karatsuba, squaring) and then reducing (REDC). For an mInv that is -1/m mod 2^32, as the image computes it, the answer is the one Montgomery product, and the same digits as the loop's (>>liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:, kept for simulation); for any other mInv, which makes the loop's answer depend on its steps, the kernel runs that loop
+- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers
 (the version string is unchanged: no answer of a primitive changes for valid input)
 
 v2.0
@@ -121,7 +122,7 @@ LargeIntegersPlugin class >> declareCVarsIn: cg [
 	cg var: 'andOpIndex' declareC: 'const int  andOpIndex = 0'.
 	cg var: 'orOpIndex' declareC: 'const int  orOpIndex = 1'.
 	cg var: 'xorOpIndex' declareC: 'const int  xorOpIndex = 2'.
-	"the multiply, divide and Montgomery kernels, hand-written C in LargeIntegersKernels.c"
+	"the multiply, divide, Montgomery and gcd kernels, hand-written C in LargeIntegersKernels.c"
 	cg addHeaderFile: '"LargeIntegersKernels.h"'
 ]
 
@@ -320,6 +321,16 @@ LargeIntegersPlugin >> cDigitDiv: pDiv len: divLen rem: pRem len: remLen quo: pQ
 	<var: #pQuo type: #'unsigned int *'>
 	self liDigitDiv: pDiv len: divLen rem: pRem len: remLen quo: pQuo len: quoLen.
 	^0
+]
+
+{ #category : 'C core' }
+LargeIntegersPlugin >> cDigitGcd: pFirst len: firstLen with: pSecond len: secondLen into: pRes len: resLen [
+	"Store into the resLen 32-bit digits at pRes the greatest common divisor of the firstLen digits at pFirst and the secondLen digits at pSecond, magnitudes that may have zero digits on top, and zeros above it, and answer its significant digit count: 0 when both are zero, at most the significant digit count of the smaller nonzero operand. Answer -1 when the scratch memory of the C kernel cannot be allocated.
+	 The C kernel liDigitGcd() of LargeIntegersKernels.c computes it with Lehmer's algorithm (Knuth, 4.5.2, Algorithm L, as Integer>>gcd: runs it) over 64-bit limbs where the C compiler has 128-bit arithmetic, else over 32-bit digits. #liDigitGcd:len:with:len:into:len: computes the same digits in simulation."
+	<var: #pFirst type: #'unsigned int *'>
+	<var: #pSecond type: #'unsigned int *'>
+	<var: #pRes type: #'unsigned int *'>
+	^ self liDigitGcd: pFirst len: firstLen with: pSecond len: secondLen into: pRes len: resLen
 ]
 
 { #category : 'C core util' }
@@ -933,6 +944,42 @@ LargeIntegersPlugin >> digitDivLarge: firstInteger with: secondInteger negative:
 ]
 
 { #category : 'oop functions' }
+LargeIntegersPlugin >> digitGcdLarge: firstInteger with: secondInteger [
+	"Answer the greatest common divisor of the magnitudes of firstInteger and secondInteger, SmallIntegers or LargeIntegers (normalized or not): 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits). It is computed into C memory, on the stack up to LIStackDigits digits, and allocated once, at its normalized size, or not at all when it fits a SmallInteger."
+	| firstLen secondLen pFirst pSecond resDigitLen pRes gcdDigitLen result firstSmall secondSmall resBuffer |
+	<var: #pFirst type: #'unsigned int *'>
+	<var: #pSecond type: #'unsigned int *'>
+	<var: #pRes type: #'unsigned int *'>
+	<var: #result type: #sqInt>
+	<var: #firstSmall declareC: 'unsigned int firstSmall[2]'>
+	<var: #secondSmall declareC: 'unsigned int secondSmall[2]'>
+	<var: #resBuffer declareC: 'unsigned int resBuffer[LIStackDigits]'>
+	self cCode: '' inSmalltalk:
+		[firstSmall := CArrayAccessor on: (WordArray new: 2).
+		 secondSmall := CArrayAccessor on: (WordArray new: 2).
+		 resBuffer := CArrayAccessor on: (WordArray new: LIStackDigits)].
+	pFirst := self pointerToDigitsOf: firstInteger small: firstSmall byteSizeInto: (self addressOf: firstLen put: [:v | firstLen := v]).
+	pSecond := self pointerToDigitsOf: secondInteger small: secondSmall byteSizeInto: (self addressOf: secondLen put: [:v | secondLen := v]).
+	resDigitLen := (firstLen max: secondLen) + 3 // 4.
+	pRes := self digitBuffer: resDigitLen stack: resBuffer.
+	pRes ifNil: [^interpreterProxy primitiveFailFor: PrimErrNoMemory].
+	gcdDigitLen := self
+				cDigitGcd: pFirst
+				len: firstLen + 3 // 4
+				with: pSecond
+				len: secondLen + 3 // 4
+				into: pRes
+				len: resDigitLen.
+	gcdDigitLen < 0
+		ifTrue:
+			[interpreterProxy primitiveFailFor: PrimErrNoMemory.
+			 result := 0]
+		ifFalse: [result := self normalizedIntegerFrom: pRes len: gcdDigitLen negative: false].
+	self freeDigitBuffer: pRes stack: resBuffer.
+	^ result
+]
+
+{ #category : 'oop functions' }
 LargeIntegersPlugin >> digitMontgomery: firstInteger times: secondInteger modulo: thirdInteger mInvModB: mInv [
 	"The operands are SmallIntegers or LargeIntegers. Normalizes."
 	| firstLen secondLen thirdLen firstDigitLen secondDigitLen thirdDigitLen pFirst pSecond pThird pRes prod firstSmall secondSmall thirdSmall resBuffer |
@@ -1211,6 +1258,31 @@ LargeIntegersPlugin >> isNormalized: aLargeInteger [
 	^true
 ]
 
+{ #category : 'oop functions' }
+LargeIntegersPlugin >> isNormalizedLarge: aLargeInteger [
+	"Answer whether aLargeInteger, a LargeInteger, is one the image's arithmetic answers: no zero byte on top (#isNormalized:), and a magnitude out of the range of SmallIntegers of its sign."
+	| digitLen sLen pDigits val limit |
+	<var: #pDigits type: #'unsigned int *'>
+	<var: #val type: #usqInt>
+	<var: #limit type: #usqInt>
+	(self isNormalized: aLargeInteger) ifFalse: [^ false].
+	digitLen := self digitSizeOfLargeInt: aLargeInteger.
+	sLen := interpreterProxy maxSmallInteger > 16r3FFFFFFF
+				ifTrue: [2]
+				ifFalse: [1]. "SmallInteger maxVal digitLength"
+	digitLen > sLen ifTrue: [^ true].
+	pDigits := self pointerToFirstDigitOfLargeInt: aLargeInteger.
+	val := self cDigitOf: pDigits at: digitLen - 1.
+	digitLen > 1 ifTrue:
+		["Note: asUnsignedLongLong is not necessary because this branch is for 64 bits only.
+		but we want to avoid a C Compiler warning on 32 bits"
+		val := val asUnsignedLongLong << 32 + (self cDigitOf: pDigits at: 0)].
+	limit := (interpreterProxy fetchClassOf: aLargeInteger) = interpreterProxy classLargeNegativeInteger
+				ifTrue: [0 - interpreterProxy minSmallInteger]
+				ifFalse: [interpreterProxy maxSmallInteger].
+	^ val > limit
+]
+
 { #category : 'oop util' }
 LargeIntegersPlugin >> largeInt: aBytesObject growTo: newByteLen [ 
 	"Attention: this method invalidates all oop's! Only newBytes is valid at return."
@@ -1319,6 +1391,21 @@ LargeIntegersPlugin >> liDigitDiv: pDiv len: divLen rem: pRem len: remLen quo: p
 					l := l + 1]].
 		self cDigitOf: pQuo at: quoLen - k put: (self cCoerceSimple: q to: #'unsigned int')].
 	^0
+]
+
+{ #category : 'C core' }
+LargeIntegersPlugin >> liDigitGcd: pFirst len: firstLen with: pSecond len: secondLen into: pRes len: resLen [
+	"The digits that the C kernel liDigitGcd() of LargeIntegersKernels.c stores, computed in simulation with Integer>>gcd:. The kernel tests compare the C with Python's integers."
+	| first second gcd gcdLen |
+	<doNotGenerate>
+	first := 0.
+	firstLen - 1 to: 0 by: -1 do: [:i | first := (first bitShift: 32) + (self cDigitOf: pFirst at: i)].
+	second := 0.
+	secondLen - 1 to: 0 by: -1 do: [:i | second := (second bitShift: 32) + (self cDigitOf: pSecond at: i)].
+	gcd := first gcd: second.
+	gcdLen := gcd highBit + 31 // 32.
+	0 to: resLen - 1 do: [:i | self cDigitOf: pRes at: i put: ((gcd bitShift: -32 * i) bitAnd: 16rFFFFFFFF)].
+	^ gcdLen
 ]
 
 { #category : 'C core' }
@@ -1787,6 +1874,26 @@ LargeIntegersPlugin >> primDigitDiv: secondInteger negative: negOop [
 		digitDivLarge: firstInteger
 		with: secondInteger
 		negative: neg
+]
+
+{ #category : 'Integer primitives' }
+LargeIntegersPlugin >> primDigitGcd: secondInteger [
+	"Answer the greatest common divisor of the magnitudes of the receiver and secondInteger, SmallIntegers or LargeIntegers: 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits), as Integer>>gcd: answers for Integers. Fails with PrimErrBadArgument when secondInteger is not an Integer or when either is a LargeInteger that is not normalized (#isNormalizedLarge:), and with PrimErrNoMemory."
+	| firstInteger |
+	interpreterProxy methodArgumentCount = 1 ifFalse: [^interpreterProxy primitiveFailFor: PrimErrBadNumArgs].
+	(interpreterProxy isKindOfInteger: secondInteger) ifFalse: [^interpreterProxy primitiveFailFor: PrimErrBadArgument].
+	self debugCode: [self msg: 'primDigitGcd: secondInteger'].
+	firstInteger := self
+				primitive: 'primDigitGcd'
+				parameters: #(#Oop )
+				receiver: #Integer.
+	"A LargeInteger that the image's arithmetic would have normalized away: Integer>>gcd: answers for it what its code answers (an error, or an unnormalized result)"
+	((interpreterProxy isIntegerObject: firstInteger) or: [self isNormalizedLarge: firstInteger]) ifFalse:
+		[^interpreterProxy primitiveFailFor: PrimErrBadArgument].
+	((interpreterProxy isIntegerObject: secondInteger) or: [self isNormalizedLarge: secondInteger]) ifFalse:
+		[^interpreterProxy primitiveFailFor: PrimErrBadArgument].
+	"SmallIntegers are not converted to scratch LargeIntegers, see #pointerToDigitsOf:small:byteSizeInto:"
+	^ self digitGcdLarge: firstInteger with: secondInteger
 ]
 
 { #category : 'Integer primitives' }
