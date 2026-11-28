@@ -220,3 +220,98 @@ up_splitmix64_fraction(uint64_t output)
 {
 	return (double)(output >> 11) / 9007199254740992.0;	/* 2^53 */
 }
+
+
+/*** Integers to digits ***/
+
+static const char up_digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/* The digits of m in base, the last one at end[-1]; answers their number.
+ * Bases 10 and 16 and the other powers of two have their own loops, which
+ * divide by constants or shift: a 64-bit division by a variable is slow,
+ * WebAssembly's i64.div_u most of all */
+static size_t
+up_digits_of(uint64_t m, unsigned base, char *end)
+{
+	char *p = end;
+
+	switch (base) {
+	case 10:
+		do { *--p = (char)('0' + m % 10); m /= 10; } while (m);
+		break;
+	case 16:
+		do { *--p = up_digits[m & 15]; m >>= 4; } while (m);
+		break;
+	case 2: case 4: case 8: case 32: {
+		unsigned shift = base == 2 ? 1 : base == 4 ? 2 : base == 8 ? 3 : 5;
+		do { *--p = up_digits[m & (base - 1)]; m >>= shift; } while (m);
+		break;
+	}
+	default:
+		do { *--p = up_digits[m % base]; m /= base; } while (m);
+	}
+	return (size_t)(end - p);
+}
+
+static size_t
+up_count_digits(uint64_t m, unsigned base)
+{
+	size_t n = 1;
+
+	while (m >= base) {
+		m /= base;
+		n++;
+	}
+	return n;
+}
+
+size_t
+up_print_integer_size(int64_t value, unsigned base, size_t length, int mode)
+{
+	uint64_t m;
+	size_t digits, total;
+
+	if (base < 2 || base > 36) {
+		return 0;
+	}
+	m = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+	digits = up_count_digits(m, base);
+	switch (mode) {
+	case UP_PRINT_SPACES:
+	case UP_PRINT_ZEROS:
+		total = digits + (value < 0);
+		return total < length ? length : total;
+	case UP_PRINT_EXACT:
+		return value < 0 || digits > length ? 0 : length;
+	default:
+		return 0;
+	}
+}
+
+size_t
+up_print_integer(int64_t value, unsigned base, size_t length, int mode, char *out)
+{
+	char buffer[64];
+	uint64_t m;
+	size_t size, digits, total, i = 0;
+
+	if (!(size = up_print_integer_size(value, base, length, mode))) {
+		return 0;
+	}
+	m = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+	digits = up_digits_of(m, base, buffer + sizeof buffer);
+	total = digits + (value < 0);
+	if (mode == UP_PRINT_SPACES) {
+		for (; total + i < size; i++) {
+			out[i] = ' ';
+		}
+	}
+	if (value < 0) {
+		out[i++] = '-';
+	}
+	for (; i + digits < size; i++) {
+		out[i] = '0';
+	}
+	memcpy(out + i, buffer + sizeof buffer - digits, digits);
+	return size;
+}

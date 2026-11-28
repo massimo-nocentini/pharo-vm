@@ -109,6 +109,28 @@ void up_splitmix64_fill(uint64_t *state, uint64_t *out, size_t n);
  * every multiple of 2^-53 below 1 is a double) */
 double up_splitmix64_fraction(uint64_t output);
 
+/*** Integers to digits (primitive_printinteger) ***/
+
+/* The characters of value in base 2 .. 36, as Pharo's SmallInteger
+ * printing writes them (the digits 0-9 then A-Z, a - before a negative
+ * value):
+ *   UP_PRINT_SPACES  at least length characters: spaces before the sign
+ *                    (printOn:base:length:padded: false)
+ *   UP_PRINT_ZEROS   at least length characters: zeros after the sign
+ *                    (printOn:base:length:padded: true)
+ *   UP_PRINT_EXACT   exactly length digits, zeros first, for a value >= 0
+ *                    of at most length digits (printStringBase:nDigits:)
+ * up_print_integer_size answers how many characters that is, or 0 when the
+ * base is not in 2 .. 36, the mode is none of these, or UP_PRINT_EXACT does
+ * not apply; up_print_integer writes them into out[0 .. size-1], which must
+ * hold them, and answers the size (or 0, writing nothing) */
+#define UP_PRINT_SPACES 0
+#define UP_PRINT_ZEROS 1
+#define UP_PRINT_EXACT 2
+
+size_t up_print_integer_size(int64_t value, unsigned base, size_t length, int mode);
+size_t up_print_integer(int64_t value, unsigned base, size_t length, int mode, char *out);
+
 #ifdef __cplusplus
 }
 #endif

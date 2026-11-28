@@ -40,7 +40,7 @@ info := nil upCiInfo.
 info ifNil: [
 	Stdio stdout nextPutAll: 'UtilsPlugin did not load'; nextPutAll: lineEnd; flush.
 	Smalltalk exitFailure ].
-(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.1' ] ] ])
+(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.2' ] ] ])
 	ifFalse: [ fail value: 'primitive_info answers ' , info printString ].
 
 ((1.0 + (1 / (2 raisedTo: 52)) asFloat) upCiTimes: 1.0 - (1 / (2 raisedTo: 53)) asFloat plus: -1.0)

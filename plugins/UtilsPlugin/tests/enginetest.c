@@ -520,6 +520,91 @@ testFma(void)
 }
 
 
+/* The printing of Pharo's SmallInteger>>printOn:base:length:padded: and
+ * printStringBase:nDigits:, written plainly: the model of up_print_integer */
+static size_t
+modelPrint(int64_t value, unsigned base, size_t length, int mode, char *out)
+{
+	char digits[80];
+	size_t n = 0, total, i = 0, k;
+	uint64_t m = value < 0 ? 0 - (uint64_t)value : (uint64_t)value;
+
+	do {
+		digits[n++] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[m % base];
+		m /= base;
+	} while (m);
+	if (mode == UP_PRINT_EXACT) {
+		if (value < 0 || n > length) {
+			return 0;
+		}
+		for (; i < length - n; i++) {
+			out[i] = '0';
+		}
+	} else {
+		total = n + (value < 0);
+		if (mode == UP_PRINT_SPACES) {
+			for (; total < length; total++) {
+				out[i++] = ' ';
+			}
+		}
+		if (value < 0) {
+			out[i++] = '-';
+		}
+		if (mode == UP_PRINT_ZEROS) {
+			for (; total < length; total++) {
+				out[i++] = '0';
+			}
+		}
+	}
+	for (k = n; k > 0; k--) {
+		out[i++] = digits[k - 1];
+	}
+	return i;
+}
+
+static void
+testPrint(void)
+{
+	static const int64_t special[] = {
+		0, 1, -1, 9, 10, -10, 35, 36, 99, 100, 255, 256, 1000000007,
+		(int64_t)1 << 60, -((int64_t)1 << 60), ((int64_t)1 << 60) - 1,	/* SmallInteger maxVal + 1, minVal, maxVal */
+		INT64_MAX, INT64_MIN, INT64_MIN + 1, 999999999999999999LL, 1000000000000000000LL
+	};
+	char out[200], expected[200];
+	size_t i, n, m, length;
+	unsigned base;
+	int mode, k;
+
+	for (i = 0; i < sizeof special / sizeof special[0] + 20000; i++) {
+		int64_t value = i < sizeof special / sizeof special[0]
+			? special[i]
+			: (int64_t)(next64() >> (next64() % 64)) * (next64() & 1 ? -1 : 1);
+		for (base = 2; base <= 36; base++) {
+			for (mode = 0; mode <= 2; mode++) {
+				for (k = 0; k < 3; k++) {
+					length = k == 0 ? 0 : k == 1 ? next64() % 70 : next64() % 8;
+					m = modelPrint(value, base, length, mode, expected);
+					n = up_print_integer_size(value, base, length, mode);
+					check(n == m, "the size of a printed integer", (long)i);
+					if (n == m && n) {
+						memset(out, 'x', sizeof out);
+						check(up_print_integer(value, base, length, mode, out) == n, "up_print_integer answers its size", (long)i);
+						check(memcmp(out, expected, n) == 0 && out[n] == 'x', "the characters of a printed integer", (long)i);
+					}
+				}
+			}
+		}
+	}
+	check(up_print_integer_size(5, 1, 0, 0) == 0 && up_print_integer_size(5, 37, 0, 0) == 0, "bases outside 2 .. 36", 0);
+	check(up_print_integer_size(5, 10, 0, 3) == 0, "an unknown mode", 0);
+	check(up_print_integer_size(0, 10, 0, UP_PRINT_EXACT) == 0, "0 in no digit", 0);
+	check(up_print_integer(-42, 10, 6, UP_PRINT_SPACES, out) == 6 && memcmp(out, "   -42", 6) == 0, "-42 padded with spaces", 0);
+	check(up_print_integer(-42, 10, 6, UP_PRINT_ZEROS, out) == 6 && memcmp(out, "-00042", 6) == 0, "-42 padded with zeros", 0);
+	check(up_print_integer(255, 16, 4, UP_PRINT_EXACT, out) == 4 && memcmp(out, "00FF", 4) == 0, "255 in four hexadecimal digits", 0);
+	check(up_print_integer(-((int64_t)1 << 60), 10, 0, UP_PRINT_SPACES, out) == 20 && memcmp(out, "-1152921504606846976", 20) == 0,
+		"SmallInteger minVal", 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -533,6 +618,7 @@ main(int argc, char **argv)
 	testSplit();
 	testBezier();
 	testFma();
+	testPrint();
 	printf("%ld checks, %ld failures\n", checks, failures);
 	return failures != 0;
 }

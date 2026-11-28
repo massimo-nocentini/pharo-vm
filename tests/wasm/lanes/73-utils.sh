@@ -15,7 +15,7 @@
 #             the submodule plugins/UtilsPlugin/vm-plugins-primitives.st, and
 #             the image is saved: the checks below run on copies of it;
 #   info      UtilsPlugin info is what primitive_info answers on the web:
-#             protocol 1, 'UtilsPlugin 1.1', 'emscripten';
+#             protocol 1, 'UtilsPlugin 1.2', 'emscripten';
 #   suite     tests/wasm/st/utils-lane.st runs the package
 #             VM-Plugins-Primitives-Tests: no failure, no error and no test
 #             skipped (the tests of the plugin skip themselves without it);
@@ -176,7 +176,7 @@ if ! test -f "$loaded/Pharo.image"; then
 fi
 
 fresh info "$loaded"
-expect info "#(1 'UtilsPlugin 1.1' 'emscripten')" $P eval "UtilsPlugin info"
+expect info "#(1 'UtilsPlugin 1.2' 'emscripten')" $P eval "UtilsPlugin info"
 
 fresh suite "$loaded"
 if run suite suite; then

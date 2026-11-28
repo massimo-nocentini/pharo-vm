@@ -137,9 +137,28 @@ The choices, against Knuth's generator, whose conventions it follows:
 - **The state is Random's own kind of state**, a DoubleWordArray, read and written in place by the primitives, which take it as their argument, like `primitive_randomknuth_next`. The bytes of x are in the platform's order, as for any DoubleWordArray.
 - **Three primitives:** one output as an Integer, one output as a fraction (no LargePositiveInteger is made for `next`), and a fill of a DoubleWordArray. The Integer is made by the glue (a SmallInteger, or a LargePositiveInteger allocated with `instantiateClassindexableSize`), not by the proxy's `positive64BitIntegerFor`, which allocates in eden only and aborts the VM when eden is full.
 
+### Printing integers
+
+`primitive_printinteger` (version 1.2) writes a SmallInteger as Pharo's printing of SmallIntegers does: the digits 0-9 and then A-Z, with a `-` before a negative value. It is the primitive of `SmallInteger>>#primPrintBase:length:mode:`, which the package `VM-Plugins-Primitives-Overrides` of the submodule sends from its overrides of `printStringBase:` (behind `printString`), `printOn:base:length:padded:` (behind `printOn:`, `printPaddedWith:to:` and the printing of LargeIntegers) and `printStringBase:nDigits:`. Those overrides run Pharo's code when the primitive fails.
+
+The three modes:
+
+- **mode 0:** at least `length` characters, spaces before the sign, as `printOn:base:length:padded: false`;
+- **mode 1:** at least `length` characters, zeros after the sign, as `padded: true`;
+- **mode 2:** exactly `length` digits, zeros first, as `printStringBase:nDigits:`, only for 0 ≤ self < base^length. Pharo's method quietly drops the high digits outside that range, so there the primitive fails and Pharo's code answers.
+
+How it is implemented:
+
+- **Bases.** The engine (`up_print_integer`) divides by constants for base 10, and shifts for 16 and the other powers of two. In WebAssembly a 64-bit division by a variable is the slow part.
+- **SmallInteger minVal** is negated in unsigned arithmetic.
+- **Allocation.** The String is made with `instantiateClassindexableSize` at its final size, and the digits are written into it.
+
 ## Primitive contract
 
-Module `UtilsPlugin`, protocol 1 (`primitive_info`), version `UtilsPlugin 1.1`: version 1.1 adds the three primitives of SplitMix64, and changes none of the others. With a plugin of version 1.0 they fail, and `SplitMix64` answers through its Smalltalk twin.
+Module `UtilsPlugin`, protocol 1 (`primitive_info`), version `UtilsPlugin 1.2`.
+
+- **Version 1.1** adds the three primitives of SplitMix64 and changes none of the others. With a plugin of version 1.0 they fail, and `SplitMix64` answers through its Smalltalk twin.
+- **Version 1.2** adds `primitive_printinteger` (see Printing integers) and changes none of the others. With an older plugin it fails, and the overrides that call it run Pharo's code.
 
 The primitives check all their arguments before writing anything: the argument count, then the kinds, the sizes and read-only. They fail with these codes:
 
@@ -153,7 +172,8 @@ The image's methods then answer through the Smalltalk twin. A forwarder is not o
 
 | Primitive | Receiver, arguments | Answer | Depth |
 |---|---|---|---|
-| `primitive_info` | – | `{ 1. 'UtilsPlugin 1.1'. 'native' or 'emscripten' }` | 0 |
+| `primitive_info` | – | `{ 1. 'UtilsPlugin 1.2'. 'native' or 'emscripten' }` | 0 |
+| `primitive_printinteger` | a SmallInteger; a SmallInteger `base` in 2..36; a SmallInteger `length` in 0..2^24; a SmallInteger `mode` in 0..2 | a new ByteString, the receiver printed (Printing integers); `#'bad argument'` also for mode 2 with a negative receiver or more than `length` digits | 0 |
 | `primitive_fma` | a Float; Floats `y`, `z` | the Float `fma(self, y, z)` | 0 |
 | `primitive_strtok_r` | a byte string; a byte string or ByteArray `delimiters`; a Boolean | an Array of new ByteStrings | 0 |
 | `primitive_decasteljau` | any; an Array of Points (coordinates Floats or SmallIntegers), non-empty; a writable Array at least as large as the parameters; an Array of Floats or SmallIntegers | the receiver, with the new Points stored | 2 |
@@ -192,13 +212,14 @@ Knuth's and Vigna's code keep their states in globals. The engine copies each ge
 - **`engine`:** with the plugin's flags;
 - **`engine-asan`:** under AddressSanitizer and UBSan.
 
-Each lane makes 3,680,642 checks (clang and gcc):
+Each lane makes 19,186,480 checks with clang:
 
 - **Knuth's generator:** against `rng-double.c` compiled on its own, with its globals and `ranf_arr_next`, for 10 seeds × 25,000 fractions, with a second generator interleaved; Knuth's own check value; reseeding; the 30-bit seed.
 - **SplitMix64:** the known outputs of 4 seeds (0, whose first outputs are those of the file as it is, `0xe220a8397b1dcdaf`, `0x6e789e6aa1b965f4`, `0x06c45d188009454f`; 1234567, `0x599ed017fb08fc85`…; 2^64 − 1; 2^64 − gamma, where the state wraps to 0); 64 seeds × 20,000 outputs against `splitmix64.c` itself (`vignaref.c` includes it unchanged and sets its static x), with a second generator interleaved, and against the closed form, the n-th output is the mix of seed + n × gamma modulo 2^64; the fill against repeated outputs (200 random lengths, and 0); the fraction (exact, in [0, 1), +0 for 0, 1 − 2^-53 at most).
 - **The splitter:** 19 fixed cases and NUL; 200,000 random strings against a model of each mode, and the exclusive mode against glibc's `strtok_r`.
 - **The Bézier scheme:** against repeated linear interpolation on 100,000 random curves, and the end points exactly.
 - **fma:** its special cases.
+- **Printing integers:** `up_print_integer` against a plain model of Pharo's methods. The inputs: 21 special values (0, ±1, the bounds of SmallIntegers and of 64-bit integers, powers of 10) and 20,000 random ones of every magnitude and sign, in every base from 2 to 36, every mode, and random lengths. It also checks that nothing is written past the answer, and the refusals.
 
 `enginetest --vectors` prints the reference values that the Smalltalk tests check: fractions of Knuth's generator, outputs and first fractions of SplitMix64.
 
@@ -237,6 +258,15 @@ Measured on Cog (Pharo 12, Linux x86-64, an Intel Xeon Gold 6238R), the best of 
 | `aSplitMix64 fill:` a DoubleWordArray of 1000 | 1.47 µs | 1313 µs | – |
 | split 100 KB of lorem ipsum by spaces | 0.97 ms | 5.8 ms | 7.5 ms (`substrings: ' '`) |
 | `bezierPointsAt:` 8 points at 1001 parameters | 0.12 ms | 174 ms | – |
+
+Printing 100,000 SmallIntegers, Pharo 15, Pharo's code → the overrides on version 1.2, the median of 7 runs:
+
+| Operation | Cog | WebAssembly (node) |
+|---|---:|---:|
+| `printString` | 23 → 13 ms | 100 → 26 ms |
+| `printStringBase: 16` | 28 → 11 ms | 127 → 23 ms |
+| `printStringBase: 10 nDigits: 8` | 27 → 13 ms | 111 → 27 ms |
+| `printOn:` into one stream | 37 → 23 ms | 117 → 54 ms |
 
 Notes on the table:
 

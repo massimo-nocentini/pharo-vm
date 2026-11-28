@@ -19,6 +19,11 @@
  *   primitive_splitmix64_nextfloat SplitMix64>>primNextFloat:
  *   primitive_splitmix64_fill      SplitMix64>>primOutputsOf:into:
  *
+ * and that of the printing of SmallIntegers (new in version 1.2):
+ *
+ *   primitive_printinteger  SmallInteger>>primPrintBase:length:mode:
+ *                           (VM-Plugins-Primitives-Overrides)
+ *
  * docs/UtilsPlugin.md, section "Primitive contract", is the contract.
  *
  * Natively it is the shared library libUtilsPlugin.so, whose module
@@ -67,7 +72,7 @@
 #endif
 
 #define UP_PROTOCOL 1
-#define UP_PLUGIN_VERSION "UtilsPlugin 1.1"
+#define UP_PLUGIN_VERSION "UtilsPlugin 1.2"
 
 /* static in both modes: the VM itself defines a global interpreterProxy */
 static struct VirtualMachine *interpreterProxy;
@@ -83,6 +88,7 @@ EXPORT(sqInt) initialiseModule(void);
 EXPORT(sqInt) primitive_decasteljau(void);
 EXPORT(sqInt) primitive_fma(void);
 EXPORT(sqInt) primitive_info(void);
+EXPORT(sqInt) primitive_printinteger(void);
 EXPORT(sqInt) primitive_randomknuth_init(void);
 EXPORT(sqInt) primitive_randomknuth_next(void);
 EXPORT(sqInt) primitive_randomknuth_start(void);
@@ -737,6 +743,60 @@ primitive_splitmix64_fill(void)
 }
 
 
+/*** primitive_printinteger ***/
+
+/*	SmallInteger>>primPrintBase: base length: length mode: mode
+	<primitive: 'primitive_printinteger' module: 'UtilsPlugin'>
+	Answer a new ByteString of the receiver in base (2 .. 36) as Pharo's
+	SmallInteger printing writes it: mode 0, at least length characters,
+	spaces before the sign (printOn:base:length:padded: false); mode 1, at
+	least length characters, zeros after the sign (padded: true); mode 2,
+	exactly length digits, zeros first (printStringBase:nDigits:, which
+	assumes 0 <= self < base ** length).  Fail with #'bad receiver' unless
+	the receiver is a SmallInteger, #'bad argument' unless base, length (0
+	.. 2^24) and mode are SmallIntegers of these ranges, or for mode 2 with
+	a negative receiver or one of more than length digits. */
+EXPORT(sqInt)
+primitive_printinteger(void)
+{
+	sqInt receiver, baseOop, lengthOop, modeOop, result;
+	sqInt base, length, mode;
+	size_t size;
+
+	if (interpreterProxy->methodArgumentCount() != 3) {
+		return fail(PrimErrBadNumArgs);
+	}
+	receiver = interpreterProxy->stackValue(3);
+	baseOop = interpreterProxy->stackValue(2);
+	lengthOop = interpreterProxy->stackValue(1);
+	modeOop = interpreterProxy->stackValue(0);
+	if (!interpreterProxy->isIntegerObject(receiver)) {
+		return fail(PrimErrBadReceiver);
+	}
+	if (!interpreterProxy->isIntegerObject(baseOop)
+	 || !interpreterProxy->isIntegerObject(lengthOop)
+	 || !interpreterProxy->isIntegerObject(modeOop)) {
+		return fail(PrimErrBadArgument);
+	}
+	base = interpreterProxy->integerValueOf(baseOop);
+	length = interpreterProxy->integerValueOf(lengthOop);
+	mode = interpreterProxy->integerValueOf(modeOop);
+	if (base < 2 || base > 36 || length < 0 || length > (1 << 24) || mode < 0 || mode > 2) {
+		return fail(PrimErrBadArgument);
+	}
+	size = up_print_integer_size((int64_t)interpreterProxy->integerValueOf(receiver), (unsigned)base, (size_t)length, (int)mode);
+	if (!size) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!(result = instantiate(interpreterProxy->classString(), (sqInt)size))) {
+		return 0;
+	}
+	up_print_integer((int64_t)interpreterProxy->integerValueOf(receiver), (unsigned)base, (size_t)length, (int)mode,
+		(char *)interpreterProxy->firstIndexableField(result));
+	return interpreterProxy->methodReturnValue(result);
+}
+
+
 #ifdef SQUEAK_BUILTIN_PLUGIN
 
 static char _m[] = "UtilsPlugin";
@@ -746,6 +806,7 @@ void* UtilsPlugin_exports[][3] = {
 	{(void*)_m, "primitive_decasteljau\000\002", (void*)primitive_decasteljau},
 	{(void*)_m, "primitive_fma\000\000", (void*)primitive_fma},
 	{(void*)_m, "primitive_info\000\000", (void*)primitive_info},
+	{(void*)_m, "primitive_printinteger\000\000", (void*)primitive_printinteger},
 	{(void*)_m, "primitive_randomknuth_init\000\000", (void*)primitive_randomknuth_init},
 	{(void*)_m, "primitive_randomknuth_next\000\001", (void*)primitive_randomknuth_next},
 	{(void*)_m, "primitive_randomknuth_start\000\002", (void*)primitive_randomknuth_start},
@@ -763,6 +824,7 @@ void* UtilsPlugin_exports[][3] = {
 EXPORT(signed char) primitive_decasteljauAccessorDepth = 2;
 EXPORT(signed char) primitive_fmaAccessorDepth = 0;
 EXPORT(signed char) primitive_infoAccessorDepth = 0;
+EXPORT(signed char) primitive_printintegerAccessorDepth = 0;
 EXPORT(signed char) primitive_randomknuth_initAccessorDepth = 0;
 EXPORT(signed char) primitive_randomknuth_nextAccessorDepth = 1;
 EXPORT(signed char) primitive_randomknuth_startAccessorDepth = 2;
