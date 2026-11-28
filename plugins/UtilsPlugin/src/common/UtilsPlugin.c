@@ -1488,10 +1488,20 @@ primitive_canunderstand(void)
 	}
 	found = UP_LOOKUP_UNKNOWN;
 	if (canKept.usable && (hash = selectorHash(selector)) != 0) {
-		status = dictionaryAndSelectorReach(&canKept, selector, arrayIndex, nilObj);
-		found = status == 1 ? 0 : status == UP_LOOKUP_STALE ? UP_LOOKUP_STALE : UP_LOOKUP_UNKNOWN;
 		path = NULL;
 		base = 0;
+		status = 1;
+		/* the lookup from the receiver's class first: when it does not reach
+		   the methods (a class side that overrides one), nothing else is read */
+		if (behavior != nilObj && isBehaviorShaped(behavior)) {
+			klass = interpreterProxy->fetchClassOf(behavior);
+			path = &canPaths[UP_PATH_SLOT(klass, UP_PATH_CACHE)];
+			status = lookupKept(path, klass, &canKept.behaviorChecks, canKept.dictClass, canKept.anchor, arrayIndex, nilObj);
+		}
+		if (status == 1) {
+			status = dictionaryAndSelectorReach(&canKept, selector, arrayIndex, nilObj);
+		}
+		found = status == 1 ? 0 : status == UP_LOOKUP_STALE ? UP_LOOKUP_STALE : UP_LOOKUP_UNKNOWN;
 		for (depth = 0; found == 0 && behavior != nilObj; depth++) {
 			if (!isBehaviorShaped(behavior) || depth >= UP_LOOKUP_MAX_DEPTH) {
 				found = UP_LOOKUP_UNKNOWN;
