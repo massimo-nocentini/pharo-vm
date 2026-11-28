@@ -31,6 +31,11 @@
  *   primitive_parsenumber   ReadStream>>primNextNumberMode:maxExponent:
  *                           (VM-Plugins-Primitives-Overrides)
  *
+ * and that of the blocks of SHA-256 (new in version 1.4):
+ *
+ *   primitive_sha256        VMPrimitiveOverrides class>>primSHA256:bytes:from:to:
+ *                           (VM-Plugins-Primitives-Overrides-Support)
+ *
  * docs/UtilsPlugin.md, section "Primitive contract", is the contract.
  *
  * Natively it is the shared library libUtilsPlugin.so, whose module
@@ -79,7 +84,7 @@
 #endif
 
 #define UP_PROTOCOL 1
-#define UP_PLUGIN_VERSION "UtilsPlugin 1.3"
+#define UP_PLUGIN_VERSION "UtilsPlugin 1.4"
 
 /* static in both modes: the VM itself defines a global interpreterProxy */
 static struct VirtualMachine *interpreterProxy;
@@ -98,6 +103,7 @@ EXPORT(sqInt) primitive_info(void);
 EXPORT(sqInt) primitive_parsenumber(void);
 EXPORT(sqInt) primitive_printfloat(void);
 EXPORT(sqInt) primitive_printinteger(void);
+EXPORT(sqInt) primitive_sha256(void);
 EXPORT(sqInt) primitive_randomknuth_init(void);
 EXPORT(sqInt) primitive_randomknuth_next(void);
 EXPORT(sqInt) primitive_randomknuth_start(void);
@@ -913,6 +919,54 @@ primitive_parsenumber(void)
 }
 
 
+/*** primitive_sha256 ***/
+
+/*	VMPrimitiveOverrides class>>primSHA256: state bytes: bytes from: start to: stop
+	<primitive: 'primitive_sha256' module: 'UtilsPlugin'>
+	Run the compression function of SHA-256 (up_sha256_blocks) on the
+	bytes start .. stop (1-based) of bytes, (stop - start + 1) / 64 blocks
+	of 64 bytes, and update state, the hash values H0 .. H7, in place.
+	Answer state.  The receiver is not used.  bytes is any object of bytes
+	(a ByteArray, a ByteString), read-only or not.  Fail with #'bad
+	argument' unless state is an object of 8 32-bit words (a WordArray),
+	bytes an object of bytes, start and stop SmallIntegers with 1 <= start
+	and start - 1 <= stop <= the size of bytes, and stop - start + 1 a
+	multiple of 64; with #'no modification' when state is read-only.
+	Nothing is written before every check has passed. */
+EXPORT(sqInt)
+primitive_sha256(void)
+{
+	sqInt state, bytes, startOop, stopOop, start, stop;
+
+	if (interpreterProxy->methodArgumentCount() != 4) {
+		return fail(PrimErrBadNumArgs);
+	}
+	state = interpreterProxy->stackValue(3);
+	bytes = interpreterProxy->stackValue(2);
+	startOop = interpreterProxy->stackValue(1);
+	stopOop = interpreterProxy->stackValue(0);
+	if (interpreterProxy->isImmediate(state) || !interpreterProxy->isWords(state)
+	 || interpreterProxy->stSizeOf(state) != 8
+	 || interpreterProxy->isImmediate(bytes) || !interpreterProxy->isBytes(bytes)
+	 || !interpreterProxy->isIntegerObject(startOop) || !interpreterProxy->isIntegerObject(stopOop)) {
+		return fail(PrimErrBadArgument);
+	}
+	start = interpreterProxy->integerValueOf(startOop);
+	stop = interpreterProxy->integerValueOf(stopOop);
+	if (start < 1 || stop < start - 1 || stop > interpreterProxy->byteSizeOf(bytes)
+	 || (stop - start + 1) % 64 != 0) {
+		return fail(PrimErrBadArgument);
+	}
+	if (interpreterProxy->isOopImmutable(state)) {
+		return fail(PrimErrNoModification);
+	}
+	up_sha256_blocks((uint32_t *)interpreterProxy->firstIndexableField(state),
+		(const unsigned char *)interpreterProxy->firstIndexableField(bytes) + (start - 1),
+		(size_t)((stop - start + 1) / 64));
+	return interpreterProxy->methodReturnValue(state);
+}
+
+
 #ifdef SQUEAK_BUILTIN_PLUGIN
 
 static char _m[] = "UtilsPlugin";
@@ -928,6 +982,7 @@ void* UtilsPlugin_exports[][3] = {
 	{(void*)_m, "primitive_randomknuth_init\000\000", (void*)primitive_randomknuth_init},
 	{(void*)_m, "primitive_randomknuth_next\000\001", (void*)primitive_randomknuth_next},
 	{(void*)_m, "primitive_randomknuth_start\000\002", (void*)primitive_randomknuth_start},
+	{(void*)_m, "primitive_sha256\000\000", (void*)primitive_sha256},
 	{(void*)_m, "primitive_splitmix64_fill\000\000", (void*)primitive_splitmix64_fill},
 	{(void*)_m, "primitive_splitmix64_next\000\000", (void*)primitive_splitmix64_next},
 	{(void*)_m, "primitive_splitmix64_nextfloat\000\000", (void*)primitive_splitmix64_nextfloat},
@@ -948,6 +1003,7 @@ EXPORT(signed char) primitive_printintegerAccessorDepth = 0;
 EXPORT(signed char) primitive_randomknuth_initAccessorDepth = 0;
 EXPORT(signed char) primitive_randomknuth_nextAccessorDepth = 1;
 EXPORT(signed char) primitive_randomknuth_startAccessorDepth = 2;
+EXPORT(signed char) primitive_sha256AccessorDepth = 0;
 EXPORT(signed char) primitive_splitmix64_fillAccessorDepth = 0;
 EXPORT(signed char) primitive_splitmix64_nextAccessorDepth = 0;
 EXPORT(signed char) primitive_splitmix64_nextfloatAccessorDepth = 0;
