@@ -1871,6 +1871,7 @@ primDigitGcd(void)
 	sqInt firstLen;
 	unsigned int firstSmall[2];
 	sqInt gcdDigitLen;
+	sqInt gcdValue;
 	unsigned int *pFirst;
 	unsigned int *pRes;
 	unsigned int *pSecond;
@@ -1886,6 +1887,18 @@ primDigitGcd(void)
 	if (!((methodArgumentCount()) == 1)) {
 		primitiveFailFor(PrimErrBadNumArgs);
 		return null;
+	}
+	firstInteger = stackValue(1);
+	if ((liIsSmall(secondInteger))
+		 && (liIsSmall(firstInteger))) {
+		gcdValue = liGcdSmallwith(liSmallValue(firstInteger), liSmallValue(secondInteger));
+		if (gcdValue <= (liSmallMax())) {
+			_return_value = liSmallOop(gcdValue);
+			if (!(failed())) {
+				popthenPush(2, _return_value);
+			}
+			return null;
+		}
 	}
 	if (!(isKindOfInteger(secondInteger))) {
 		primitiveFailFor(PrimErrBadArgument);

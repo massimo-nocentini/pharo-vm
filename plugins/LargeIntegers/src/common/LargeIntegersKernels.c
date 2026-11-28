@@ -43,7 +43,8 @@
  *   operands and a zero one need no scratch and no copy: the kernel answers which
  *   operand the gcd is (LI_GCD_FIRST, LI_GCD_SECOND); a first step that is a division (a
  *   multiple, a large quotient) reads the operands from their digits, and a multiple ends
- *   there, answering the smaller operand so.
+ *   there, answering the smaller operand so.  Two SmallIntegers take Stein's steps on
+ *   their values at once (liGcdSmall), with no digits.
  * The operands are copied into limbs in scratch memory (on the stack up to
  * LI_STACK_LIMBS limbs, else malloc'ed) and the results copied back as digits, so a
  * kernel reads and writes exactly the digits it is given.
@@ -2097,6 +2098,14 @@ liGcdLimbs(liLimb **pg, liLimb *scratch, sqInt n, const long long *first)
 	}
 	*pg = u;
 	return liTrim(u, 64 / LI_LB);
+}
+
+unsigned long long
+liGcdSmall(sqInt a, sqInt b)
+{
+	/* the magnitudes in unsigned arithmetic, which also holds that of SmallInteger minVal */
+	return liGcd64(a < 0 ? 0ULL - (unsigned long long) a : (unsigned long long) a,
+		       b < 0 ? 0ULL - (unsigned long long) b : (unsigned long long) b);
 }
 
 sqInt

@@ -115,7 +115,9 @@ of the 64-bit Spur `interp.h`).
   that the matrix pass, the division step and their alternation meet every shape.
   Operands of 200 to 2000 digits with a known common factor: the answer divides both and
   is a multiple of that factor (the frozen division).  A failing malloc: -1 and nothing
-  stored; equal operands and a zero one still answered (they need no scratch).  A first
+  stored; equal operands and a zero one still answered (they need no scratch); an exact
+  multiple, b (2^64 + 12345), whose first division needs scratch: -1 and nothing stored,
+  then the operand once malloc works.  A first
   step that is a division (`liGcdFirstDivisions`, counted with `LI_TUNABLE`): 2000 pairs
   a = q b + r of 3 to 60 digits, half of them exact multiples, which must end at that
   division (`liGcdFirstExact`) and answer the operand, 3 b and b, whose quotient
@@ -124,7 +126,10 @@ of the 64-bit Spur `interp.h`).
   first step must not be a division.  Machine-word operands whose odd parts differ much
   in size (2^63 - 1, 2^64 - 1, 2^62 + 1, 3 2^61 and others with 2^k and 3 2^k, k = 0 to
   63): at most 10 binary steps of Stein's algorithm (`liGcd64Steps`), which took up to
-  63 before its division.  Division steps by
+  63 before its division.  `liGcdSmall` (two SmallIntegers' values) against Euclid's
+  algorithm on their magnitudes: every pair of 21 edges (0, +-1, minVal, maxVal, 2^59,
+  2^30 and their neighbours), and 100,000 pairs (times the scale) g x and g y with g of
+  1 to 60 bits, both signs.  Division steps by
   Burnikel & Ziegler's division (`liGcdBZSteps`), as `liDigitDiv` takes it: four exact
   multiples and quotients with a remainder at the production thresholds, 2000 cases at
   forced thresholds (2 to 8 limbs), and a refused malloc of its scratch (algorithm D,
@@ -143,7 +148,11 @@ of the 64-bit Spur `interp.h`).
   equal operands or `LI_GCD_SECOND` for a zero second one or for every exact multiple,
   the zero top limb dropped when the limb below equals the divisor's top limb (wrong
   answers), and, in the plugin, a negative or SmallInteger operand answered itself when
-  the kernel names it (oracle.py).  Three changes give the same answers, and the suite passes them: no
+  the kernel names it (oracle.py); and in the fourth round, of the path of two
+  SmallIntegers: the sign of a value not dropped (`testGcdSmall` and oracle.py, 1377
+  mismatches), the gcd 2^60 of minVal taken as a SmallInteger (6), the value shifted by
+  one tag bit with 64-bit oops (3677), the path taken when only one operand is a
+  SmallInteger (2881).  Four changes give the same answers, and the suite passes them: SmallInteger maxVal as a gcd of two SmallIntegers left to the digits (`<` for `<=`), no
   cofactor bound (2^32 - 1 is never reached with 62-bit leading bits), 61 leading bits
   instead of 62 (Lehmer's algorithm is exact with any number), and no zero padding of the
   shorter operand before the matrix pass (its limbs above its length are already zero).
@@ -188,10 +197,14 @@ of the 64-bit Spur `interp.h`).
 - **arity**: every primitive at every wrong argument count 0..4, the caller's frame filled
   with a word that is not an oop: PrimErrBadNumArgs, the stack untouched, that word never
   dereferenced (192 calls).
-- **gcd** (`c/plugin_harness.c gcd`): `primDigitGcd` through the same mock VM, 12,343
+- **gcd** (`c/plugin_harness.c gcd`): `primDigitGcd` through the same mock VM, 15,704
   calls: every pair of the call set's pool, both orders, with LargeIntegers of 2^60 and
   2^61, SmallInteger minVal and maxVal held in (unnormalized) LargeIntegers, and a
-  ByteArray; operands x g and y g of 1 to 2000 bytes each, of both signs; random
+  ByteArray; operands x g and y g of 1 to 2000 bytes each, of both signs; two
+  SmallIntegers (the plugin's machine-word path, without calls of the VM): every pair of
+  19 edges (0, +-1, minVal, maxVal, 2^59, 2^30 and their neighbours; minVal and 0 or
+  minVal give the LargePositiveInteger 2^60) and 3000 pairs g x and g y, g of 1 to 60
+  bits, cofactors of 1 to 20 bits, both signs; random
   operands of 4000 to 40,000 bytes, and a SmallInteger with them; g of 8 to 3000 bytes
   with q g (q of 1 to 6000 bytes, Burnikel & Ziegler's division for the long ones), 0,
   -g and a copy of g, both orders.  A line ends with `same rcv` or `same arg` when the

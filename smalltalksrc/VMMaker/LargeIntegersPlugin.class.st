@@ -52,7 +52,7 @@ v2.1
 - results of up to LIStackDigits digits are computed on the stack and allocated once, at their normalized size, or not at all when they fit a SmallInteger (>>normalized:digits:len:negative:, >>normalizedIntegerFrom:len:negative:); larger ones are computed into a LargeInteger and normalized as before. The deliberately unnormalized answers (the carry case of >>digitAddLarge:with:, the left shift, both halves of a division) keep their sizes
 - multiplication and division run C kernels, hand-written in LargeIntegersKernels.c (>>cDigitMultiply:len:with:len:into:len:, >>cDigitDiv:len:rem:len:quo:len:): over 64-bit limbs where the C compiler has 128-bit arithmetic, Karatsuba's algorithm for long products, Knuth's algorithm D with a precomputed reciprocal of the top divisor limb. They answer the digits of the 32-bit loops they replace (>>liDigitMultiply:len:with:len:into:len:, >>liDigitDiv:len:rem:len:quo:len:, kept for simulation)
 - so does Montgomery multiplication (>>cDigitMontgomery:len:times:len:modulo:len:mInvModB:into:), over 64-bit limbs where it can, interleaving the product and the reduction (CIOS), or for long operands multiplying (Karatsuba, squaring) and then reducing (REDC). For an mInv that is -1/m mod 2^32, as the image computes it, the answer is the one Montgomery product, and the same digits as the loop's (>>liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:, kept for simulation); for any other mInv, which makes the loop's answer depend on its steps, the kernel runs that loop
-- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers. A gcd that is the magnitude of the operand of the smaller magnitude (the argument for equal ones) is that operand when it is a LargePositiveInteger (the kernel answers which operand, LIGcdFirst, LIGcdSecond, or >>largePositive:hasDigits:len:), as in Integer>>gcd:
+- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers. A gcd that is the magnitude of the operand of the smaller magnitude (the argument for equal ones) is that operand when it is a LargePositiveInteger (the kernel answers which operand, LIGcdFirst, LIGcdSecond, or >>largePositive:hasDigits:len:), as in Integer>>gcd:. Two SmallIntegers take Stein's steps on their values at once (#liGcdSmall:with:), with no digits and no calls of the VM, so that the call costs less than a few steps of SmallInteger>>gcd: (Integer>>gcd: sends it on Cog after Euclid's steps of an 8-byte receiver)
 (the version string is unchanged: no answer of a primitive changes for valid input)
 
 v2.0
@@ -1456,6 +1456,41 @@ LargeIntegersPlugin >> liDigitGcd: pFirst len: firstLen with: pSecond len: secon
 ]
 
 { #category : 'C core' }
+LargeIntegersPlugin >> liIsSmall: oop [
+	"Whether oop is a SmallInteger: the macro liIsSmall() of LargeIntegersKernels.h tests its tag bit, as the VM's isIntegerObject() does"
+	<doNotGenerate>
+	^ interpreterProxy isIntegerObject: oop
+]
+
+{ #category : 'C core' }
+LargeIntegersPlugin >> liSmallMax [
+	"SmallInteger maxVal of the VM: the macro liSmallMax() of LargeIntegersKernels.h; in simulation, that of the image"
+	<doNotGenerate>
+	^ SmallInteger maxVal
+]
+
+{ #category : 'C core' }
+LargeIntegersPlugin >> liSmallOop: value [
+	"The SmallInteger of value, from SmallInteger minVal to maxVal: the macro liSmallOop() of LargeIntegersKernels.h, as the VM's integerObjectOf()"
+	<doNotGenerate>
+	^ interpreterProxy integerObjectOf: value
+]
+
+{ #category : 'C core' }
+LargeIntegersPlugin >> liSmallValue: oop [
+	"The value of the SmallInteger oop: the macro liSmallValue() of LargeIntegersKernels.h, as the VM's integerValueOf()"
+	<doNotGenerate>
+	^ interpreterProxy integerValueOf: oop
+]
+
+{ #category : 'C core' }
+LargeIntegersPlugin >> liGcdSmall: firstValue with: secondValue [
+	"The greatest common divisor of the magnitudes of firstValue and secondValue, the values of two SmallIntegers, 0 when both are zero, which the C kernel liGcdSmall() of LargeIntegersKernels.c computes with Stein's binary algorithm on machine words; computed in simulation with Integer>>gcd:"
+	<doNotGenerate>
+	^ firstValue abs gcd: secondValue abs
+]
+
+{ #category : 'C core' }
 LargeIntegersPlugin >> liDigitMontgomery: pFirst len: firstLen times: pSecond len: secondLen modulo: pThird len: thirdLen mInvModB: mInv into: pRes [
 	"The 32-bit loop that the C kernel liDigitMontgomery() of LargeIntegersKernels.c replaces, run in simulation; the kernel also runs it when mInv * m is not -1 mod 2^32. It adds into the thirdLen digits at pRes, which start out all zero. The kernel tests compare the two digit for digit."
 	| u limit1 limit2 limit3 accum accum2 accum3 lastDigit |
@@ -1926,8 +1961,13 @@ LargeIntegersPlugin >> primDigitDiv: secondInteger negative: negOop [
 { #category : 'Integer primitives' }
 LargeIntegersPlugin >> primDigitGcd: secondInteger [
 	"Answer the greatest common divisor of the magnitudes of the receiver and secondInteger, SmallIntegers or LargeIntegers: 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits), as Integer>>gcd: answers for Integers. Fails with PrimErrBadArgument when secondInteger is not an Integer or when either is a LargeInteger that is not normalized (#isNormalizedLarge:), and with PrimErrNoMemory."
-	| firstInteger |
+	| firstInteger gcdValue |
 	interpreterProxy methodArgumentCount = 1 ifFalse: [^interpreterProxy primitiveFailFor: PrimErrBadNumArgs].
+	"Two SmallIntegers: the gcd of their values (#liGcdSmall:with:), without digits and without calls of the VM (the tag tests of #liIsSmall: and its kin), a SmallInteger but for SmallInteger minVal and 0 or minVal, whose gcd is computed below. On Cog, Integer>>gcd: sends this after Euclid's steps of an 8-byte receiver, where the call must cost less than a step of SmallInteger>>gcd: and the setup of its code"
+	firstInteger := interpreterProxy stackValue: 1.
+	((self liIsSmall: secondInteger) and: [self liIsSmall: firstInteger]) ifTrue:
+		[gcdValue := self liGcdSmall: (self liSmallValue: firstInteger) with: (self liSmallValue: secondInteger).
+		 gcdValue <= self liSmallMax ifTrue: [^ self liSmallOop: gcdValue]].
 	(interpreterProxy isKindOfInteger: secondInteger) ifFalse: [^interpreterProxy primitiveFailFor: PrimErrBadArgument].
 	self debugCode: [self msg: 'primDigitGcd: secondInteger'].
 	firstInteger := self

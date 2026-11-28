@@ -11,13 +11,14 @@
 #define LARGE_INTEGERS_KERNELS_H
 
 /* Slang spells a send of liDigitMultiply:len:with:len:into:len:,
-   liDigitDiv:len:rem:len:quo:len:, liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:
-   and liDigitGcd:len:with:len:into:len:
+   liDigitDiv:len:rem:len:quo:len:, liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:,
+   liDigitGcd:len:with:len:into:len: and liGcdSmall:with:
    (LargeIntegersPlugin) as these function names. */
 #define liDigitMultiplylenwithlenintolen liDigitMultiply
 #define liDigitDivlenremlenquolen liDigitDiv
 #define liDigitMontgomerylentimeslenmodulolenmInvModBinto liDigitMontgomery
 #define liDigitGcdlenwithlenintolen liDigitGcd
+#define liGcdSmallwith liGcdSmall
 
 /* Not exported from the plugin library, where the VM would find them as primitives. */
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -71,10 +72,29 @@ LI_KERNEL void liDigitMontgomery(unsigned int *pFirst, sqInt firstLen, unsigned 
    for equal magnitudes and when both are zero, the nonzero one when the other is zero,
    the smaller one when it divides the larger at the first step (a division, from the
    digits).  Other gcds equal to an operand come as digits.  Answers -1, storing nothing,
-   when scratch memory cannot be allocated (never for those cases, which need none). */
+   when scratch memory cannot be allocated: never for zero or equal operands, which need
+   none, but possibly for an exact first division, whose scratch holds the shifted
+   operands above LI_STACK_LIMBS limbs. */
 #define LI_GCD_FIRST (-2)
 #define LI_GCD_SECOND (-3)
 LI_KERNEL sqInt liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt secondLen,
 				unsigned int *pRes, sqInt resLen);
+
+/* SmallIntegers of Spur, tested and converted without calls of the VM (an external plugin
+   reaches isIntegerObject(), integerValueOf() and integerObjectOf() through function
+   pointers): the tag bit 1, and the value above 3 tag bits with 64-bit oops, 1 with 32-bit
+   ones.  liSmallOop() takes a value from SmallInteger minVal to maxVal.  Slang spells
+   liIsSmall:, liSmallValue:, liSmallOop: and liSmallMax (LargeIntegersPlugin) so. */
+#define liIsSmall(oop) ((oop) & 1)
+#define liSmallValue(oop) ((sqInt) (oop) >> (BytesPerOop == 8 ? 3 : 1))
+#define liSmallOop(value) ((sqInt) (((usqInt) (value) << (BytesPerOop == 8 ? 3 : 1)) | 1))
+#define liSmallMax() (BytesPerOop == 8 ? (sqInt) 0x0FFFFFFFFFFFFFFFLL : (sqInt) 0x3FFFFFFF)
+
+/* The greatest common divisor of the magnitudes of a and b, the values of two
+   SmallIntegers: 0 when both are zero.  Machine words only (Stein's binary algorithm, as
+   liDigitGcd ends), no digits and no scratch: for primDigitGcd of two SmallIntegers.
+   Never fails.  The gcd is a SmallInteger's value except for SmallInteger minVal and 0
+   or minVal, whose gcd is its magnitude. */
+LI_KERNEL unsigned long long liGcdSmall(sqInt a, sqInt b);
 
 #endif /* LARGE_INTEGERS_KERNELS_H */

@@ -1796,7 +1796,64 @@ static void testGcdNoMemory(void)
 	PUT(r2, 0, 0);
 	gcdCase(a, n, r2, 1, n, a, n, "zero, failing malloc");
 	mallocFails = 0;
+	/* an exact multiple, b (2^64 + 12345), whose first division needs scratch above
+	   LI_STACK_LIMBS limbs (the shifted operands): -1 through a failing malloc, nothing
+	   stored (LargeIntegersKernels.h says so), the operand once malloc works */
+	{
+		long bn = n - 3, an = n;
+		u32 *bb = dalloc(bn), *f = dalloc(3), *aa = dalloc(bn + 3);
+		fill(bb, bn, 7); normalizeTop(bb, bn);
+		PUT(f, 0, 12345); PUT(f, 1, 0); PUT(f, 2, 1);
+		ref_mul(bb, bn, f, 3, aa);
+		garbage(r, n);
+		memcpy(r2, r, n * 4);
+		mallocFails = 1;
+		CHECK(liDigitGcd(aa, an, bb, bn, r, n) == -1, "gcd: an exact first division through a failing malloc did not answer -1");
+		CHECK(!memcmp(r, r2, n * 4), "gcd: an exact first division through a failing malloc stored digits");
+		mallocFails = 0;
+		CHECK(liDigitGcd(aa, an, bb, bn, r, n) == LI_GCD_SECOND, "gcd: an exact first division did not answer its divisor");
+		free(bb); free(f); free(aa);
+	}
 	free(a); free(b); free(r); free(r2);
+}
+
+/* liGcdSmall, the gcd of the values of two SmallIntegers (primDigitGcd of two
+   SmallIntegers), against Euclid's algorithm on their magnitudes: edges (0, +-1, minVal,
+   maxVal, powers of two and neighbours) and common factors of 1 to 60 bits, both signs */
+static u64 euclid64(u64 a, u64 b)
+{
+	while (b != 0) {
+		u64 t = a % b;
+		a = b;
+		b = t;
+	}
+	return a;
+}
+
+static void testGcdSmall(long count)
+{
+	static const sqInt edges[] = { 0, 1, -1, 2, -2, 3, 6, 10, 0x0FFFFFFFFFFFFFFFLL, -0x0FFFFFFFFFFFFFFFLL - 1,
+		0x0FFFFFFFFFFFFFFELL, -0x0FFFFFFFFFFFFFFFLL, 1LL << 59, -(1LL << 59), (1LL << 59) + 1, 3LL << 58,
+		1LL << 30, (1LL << 30) - 1, -(1LL << 30), 1000, 65537 };
+	long ne = sizeof edges / sizeof edges[0], cases = 0;
+	for (long i = 0; i < ne; i++)
+	for (long j = 0; j < ne; j++) {
+		sqInt x = edges[i], y = edges[j];
+		u64 want = euclid64(x < 0 ? 0 - (u64) x : (u64) x, y < 0 ? 0 - (u64) y : (u64) y);
+		CHECK(liGcdSmall(x, y) == want, "gcd small %lld, %lld: %llu, want %llu", (long long) x, (long long) y, (unsigned long long) liGcdSmall(x, y), (unsigned long long) want);
+		cases++;
+	}
+	for (long c = 0; c < count; c++) {
+		int gb = 1 + (int) (rnd() % 60), ab = 1 + (int) (rnd() % 30), bb = 1 + (int) (rnd() % 30);
+		u64 g = (rnd() >> (64 - gb)) | 1ull << (gb - 1), x = rnd() >> (64 - ab), y = rnd() >> (64 - bb);
+		if (c % 5 == 0) g = 1ull << (gb - 1);
+		while (g > 1 && (x > 0x0FFFFFFFFFFFFFFFull / g || y > 0x0FFFFFFFFFFFFFFFull / g)) g >>= 1;
+		sqInt sx = (sqInt) (g * x) * (c & 1 ? -1 : 1), sy = (sqInt) (g * y) * (c & 2 ? -1 : 1);
+		u64 want = euclid64(g * x, g * y);
+		CHECK(liGcdSmall(sx, sy) == want, "gcd small %lld, %lld: %llu, want %llu", (long long) sx, (long long) sy, (unsigned long long) liGcdSmall(sx, sy), (unsigned long long) want);
+		cases++;
+	}
+	printf("gcd of SmallInteger values: %ld cases\n", cases);
 }
 
 /* ---------------------------------------------------------------- dump for oracle.py */
@@ -2016,6 +2073,7 @@ int main(int argc, char **argv)
 	testGcdLarge();
 	testGcdNoMemory();
 	testGcd64();
+	testGcdSmall(100000 * scale);
 	testGcdBZ(2000 * scale);
 	testGcdFirstDivision(2000 * scale);
 	printf("gcd: %ld cases (%ld against the binary gcd)\n", nGcd, nGcdRef);

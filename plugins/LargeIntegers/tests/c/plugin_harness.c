@@ -1001,6 +1001,31 @@ static int runGcd(Plugin *p)
 		calls += 4;
 		free(a); free(b); free(s);
 	}
+	/* two SmallIntegers (the plugin's machine-word path): common factors g of 1 to 60 bits
+	   times cofactors of 1 to 20 bits, powers of two and their neighbours, minVal, maxVal
+	   and 0, both signs; the gcd 2^60 of minVal and 0 or minVal is a LargePositiveInteger */
+	{
+		static const sqInt edges[] = { 0, 1, -1, 2, 3, MAXSI, MINSI, MAXSI - 1, MINSI + 1, MAXSI / 3, 1LL << 59, -(1LL << 59),
+			(1LL << 59) + 1, 3LL << 58, 1LL << 30, (1LL << 30) - 1, 6, 10, 15 };
+		int ne = sizeof edges / sizeof edges[0];
+		for (int i = 0; i < ne; i++)
+		for (int j = 0; j < ne; j++) {
+			Spec *a = specSI(edges[i]), *b = specSI(edges[j]);
+			bad += gcdOne(p, a, b);
+			calls++;
+			free(a); free(b);
+		}
+		for (int k = 0; k < 3000; k++) {
+			int gb = 1 + (int)(rnd() % 60), ab = 1 + (int)(rnd() % 20), bb = 1 + (int)(rnd() % 20);
+			uint64_t g = (rnd() >> (64 - gb)) | 1ull << (gb - 1), x = rnd() >> (64 - ab), y = rnd() >> (64 - bb);
+			if (k % 7 == 0) g = 1ull << (gb - 1);
+			while (g > 1 && (x > (uint64_t)MAXSI / g || y > (uint64_t)MAXSI / g)) g >>= 1;
+			Spec *a = specSI((sqInt)(g * x) * (k & 1 ? -1 : 1)), *b = specSI((sqInt)(g * y) * (k & 2 ? -1 : 1));
+			bad += gcdOne(p, a, b);
+			calls++;
+			free(a); free(b);
+		}
+	}
 	/* one operand a multiple of the other, or 0, or of the same value: the answer is the
 	   LargePositiveInteger operand itself, else a new LargePositiveInteger; quotients of
 	   1 to 6000 bytes, Burnikel & Ziegler's division for the long ones */
