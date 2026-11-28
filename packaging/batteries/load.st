@@ -6,7 +6,7 @@
 (build.sh runs it on a copy of the image, then smoke.st on the image saved.)  The projects, in this order:
 
 	RoassalMN            github://massimo-nocentini/Roassal:Pharo15/src          Full   (Roassal and RTree of the forks)
-	VMPluginsPrimitives  github://massimo-nocentini/vm-plugins-primitives.st:master/src  default
+	VMPluginsPrimitives  github://massimo-nocentini/vm-plugins-primitives.st:master/src  default Overrides OverridesTests
 	SimdJSON             github://massimo-nocentini/simdjson.st:master/src       default (NeoJSON of svenvc too)
 	SimdUTF              github://massimo-nocentini/simdutf.st:master/src        default
 	SimdCSV              github://massimo-nocentini/simdcsv.st:master/src        default
@@ -80,7 +80,7 @@ home := ((environment at: 'BATTERIES_HOME' ifAbsent: [ '' ]) trimBoth
 "{ key. baseline. default repository. default groups }"
 projects := {
 	{ 'ROASSAL'. 'RoassalMN'. 'github://massimo-nocentini/Roassal:Pharo15/src'. #( 'Full' ) }.
-	{ 'VMPLUGINSPRIMITIVES'. 'VMPluginsPrimitives'. 'github://massimo-nocentini/vm-plugins-primitives.st:master/src'. #( 'default' ) }.
+	{ 'VMPLUGINSPRIMITIVES'. 'VMPluginsPrimitives'. 'github://massimo-nocentini/vm-plugins-primitives.st:master/src'. #( 'default' 'Overrides' 'OverridesTests' ) }.
 	{ 'SIMDJSON'. 'SimdJSON'. 'github://massimo-nocentini/simdjson.st:master/src'. #( 'default' ) }.
 	{ 'SIMDUTF'. 'SimdUTF'. 'github://massimo-nocentini/simdutf.st:master/src'. #( 'default' ) }.
 	{ 'SIMDCSV'. 'SimdCSV'. 'github://massimo-nocentini/simdcsv.st:master/src'. #( 'default' ) }.
@@ -94,14 +94,14 @@ projects := {
 	{ 'DELIMCC'. 'Delimcc'. 'github://massimo-nocentini/delimcc.st:master'. #( 'default' ) }.
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
 		#( 'SymbolsRoundedSmall' 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' } }.
-"{ key. baseline. repository. groups. the expression evaluated after the load, or nil }"
+"{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
 projects := projects collect: [ :each |
 	| key repository groups |
 	key := each first.
 	repository := (environment at: 'BATTERIES_' , key ifAbsent: [ '' ]) trimBoth ifEmpty: [ each third ].
 	groups := ((environment at: 'BATTERIES_' , key , '_GROUPS' ifAbsent: [ '' ]) substrings: ' ') asArray
 		ifEmpty: [ each fourth ].
-	{ key. each second. repository. groups. each size >= 5 ifTrue: [ each fifth ] ifFalse: [ nil ] } ].
+	{ key. each second. repository. groups. each size >= 5 ifTrue: [ each fifth ] ifFalse: [ nil ]. repository ~= each third } ].
 
 remoteType := ((environment at: 'BATTERIES_ICEBERG_REMOTE' ifAbsent: [ '' ]) trimBoth ifEmpty: [ 'httpsUrl' ]) asSymbol.
 remoteTypeBefore := Iceberg remoteTypeSelector.
@@ -119,6 +119,9 @@ projects do: [ :project |
 	| started |
 	started := Time millisecondClockValue.
 	line value: 'Batteries: loading ' , project second , ' ' , project fourth printString , ' from ' , project third.
+	"(the baseline of an earlier project may have loaded this one from its default repository, as RoassalMN does
+	VMPluginsPrimitives: Metacello would keep that baseline over the one of the repository of BATTERIES_<KEY>)"
+	project sixth ifTrue: [ Metacello new baseline: project second; repository: project third; get ].
 	[ Metacello new
 		baseline: project second;
 		repository: project third;

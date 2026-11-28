@@ -7,7 +7,9 @@ of the fork, the page of the first opening still to show (PharoBatteriesWelcome)
 few packages pass:
 
 	basic (any VM, the default): RTree-Tests, TimSort-Smalltalk-Tests, VM-Plugins-Primitives-Tests (the
-	        UtilsPlugin's Smalltalk twin, and the plugin too when the VM has it), SimdCSV-Tests (its Smalltalk
+	        UtilsPlugin's Smalltalk twin, and the plugin too when the VM has it),
+	        VM-Plugins-Primitives-Overrides-Tests (the methods of Pharo that the Overrides package runs on the
+	        primitives of the VM, against Pharo's own code; those of a plugin the VM has not skip), SimdCSV-Tests (its Smalltalk
 	        backend, and the plugin too when the VM has it; its slow tests skip), WebFetch-Tests and
 	        WebFetch-Zinc-Tests (on a host made by the tests: those of a real fetch skip), CMark-Tests, CMark-Roassal-Tests
 	        and CMark-Calypso-Tests (whose tests that parse skip without the CMarkPlugin), Delimcc-Tests,
@@ -112,7 +114,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
 "3. the tests"
-suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'SimdCSV-Tests' 'WebFetch-Tests'
+suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'WebFetch-Tests'
 	'WebFetch-Zinc-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' ).
 mode = 'native' ifTrue: [
