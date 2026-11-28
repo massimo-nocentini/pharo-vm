@@ -272,8 +272,8 @@ Knuth's and Vigna's code keep their states in globals. The engine copies each ge
 
 `sh plugins/UtilsPlugin/tests/run-c-tests.sh [--build <dir>] [--cc <compiler>]` first checks that `src/knuth/rng-double.c` is Knuth's file, `src/vigna/splitmix64.c` Vigna's and the files of `src/ryu` Ryu's (their SHA256), and, with python3, that `src/engine/upPow10.h` is what `tools/pow10table.py` writes. It then runs `enginetest.c` in two lanes:
 
-- **`engine`:** with the plugin's flags: 29,613,210 checks with clang, 29,613,545 with gcc (the random decimals differ a little);
-- **`engine-asan`:** under AddressSanitizer and UBSan, with a tenth of the random Floats and decimals (`enginetest --quick`): 20,647,436 checks with clang.
+- **`engine`:** with the plugin's flags: 29,613,545 checks, with clang and with gcc;
+- **`engine-asan`:** under AddressSanitizer and UBSan at `-O1`, with a tenth of the random Floats and decimals (`enginetest --quick`): 20,647,447 checks with clang, 20,646,813 with gcc (the random inputs of the older tests are drawn in an order that the compilers choose).
 
 The checks:
 
