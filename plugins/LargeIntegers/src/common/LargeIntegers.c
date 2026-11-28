@@ -41,6 +41,8 @@ static char __buildInfo[] = "LargeIntegersPlugin (Pharo Slang, adapted to VMMake
 
 
 /*** Constants ***/
+#define LIGcdFirst -2
+#define LIGcdSecond -3
 #define LIStackDigits 128
 #define PrimErrBadArgument 3
 #define PrimErrBadNumArgs 5
@@ -1926,18 +1928,32 @@ primDigitGcd(void)
 		}
 		/* begin cDigitGcd:len:with:len:into:len: */
 		gcdDigitLen = liDigitGcdlenwithlenintolen(pFirst, (firstLen + 3) / 4, pSecond, (secondLen + 3) / 4, pRes, resDigitLen);
-		if (gcdDigitLen < 0) {
-			primitiveFailFor(PrimErrNoMemory);
-			result = 0;
+		if (gcdDigitLen == LIGcdSecond) {
+			result = ((isLargePositiveIntegerObject(secondInteger))
+				 ? secondInteger
+				 : normalizedIntegerFromlennegative(pSecond, (secondLen + 3) / 4, 0));
 		}
 		else {
-			if (largePositivehasDigitslen(secondInteger, pRes, gcdDigitLen)) {
-				result = secondInteger;
+			if (gcdDigitLen == LIGcdFirst) {
+				result = ((isLargePositiveIntegerObject(firstInteger))
+					 ? firstInteger
+					 : normalizedIntegerFromlennegative(pFirst, (firstLen + 3) / 4, 0));
 			}
 			else {
-				result = ((largePositivehasDigitslen(firstInteger, pRes, gcdDigitLen))
-					 ? firstInteger
-					 : normalizedIntegerFromlennegative(pRes, gcdDigitLen, 0));
+				if (gcdDigitLen < 0) {
+					primitiveFailFor(PrimErrNoMemory);
+					result = 0;
+				}
+				else {
+					if (largePositivehasDigitslen(secondInteger, pRes, gcdDigitLen)) {
+						result = secondInteger;
+					}
+					else {
+						result = ((largePositivehasDigitslen(firstInteger, pRes, gcdDigitLen))
+							 ? firstInteger
+							 : normalizedIntegerFromlennegative(pRes, gcdDigitLen, 0));
+					}
+				}
 			}
 		}
 		/* begin freeDigitBuffer:stack: */

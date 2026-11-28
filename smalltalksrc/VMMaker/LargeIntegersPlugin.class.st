@@ -23,6 +23,7 @@ Used like an enum, in ST one would use symbols instead.
 
 Class vars:
 	LIStackDigits		C constant: the number of 32-bit digits of the scratch arrays on the C stack
+	LIGcdFirst, LIGcdSecond		C constants: what the gcd kernel answers when the gcd is the magnitude of its first or second operand (LI_GCD_FIRST, LI_GCD_SECOND of LargeIntegersKernels.h)
 
 
 Primitives
@@ -51,7 +52,7 @@ v2.1
 - results of up to LIStackDigits digits are computed on the stack and allocated once, at their normalized size, or not at all when they fit a SmallInteger (>>normalized:digits:len:negative:, >>normalizedIntegerFrom:len:negative:); larger ones are computed into a LargeInteger and normalized as before. The deliberately unnormalized answers (the carry case of >>digitAddLarge:with:, the left shift, both halves of a division) keep their sizes
 - multiplication and division run C kernels, hand-written in LargeIntegersKernels.c (>>cDigitMultiply:len:with:len:into:len:, >>cDigitDiv:len:rem:len:quo:len:): over 64-bit limbs where the C compiler has 128-bit arithmetic, Karatsuba's algorithm for long products, Knuth's algorithm D with a precomputed reciprocal of the top divisor limb. They answer the digits of the 32-bit loops they replace (>>liDigitMultiply:len:with:len:into:len:, >>liDigitDiv:len:rem:len:quo:len:, kept for simulation)
 - so does Montgomery multiplication (>>cDigitMontgomery:len:times:len:modulo:len:mInvModB:into:), over 64-bit limbs where it can, interleaving the product and the reduction (CIOS), or for long operands multiplying (Karatsuba, squaring) and then reducing (REDC). For an mInv that is -1/m mod 2^32, as the image computes it, the answer is the one Montgomery product, and the same digits as the loop's (>>liDigitMontgomery:len:times:len:modulo:len:mInvModB:into:, kept for simulation); for any other mInv, which makes the loop's answer depend on its steps, the kernel runs that loop
-- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers. A gcd that is the value of a LargePositiveInteger operand is that operand (>>largePositive:hasDigits:len:), as in Integer>>gcd:
+- new: >>primDigitGcd: answers the greatest common divisor of the magnitudes of two Integers, normalized, with Lehmer's algorithm over limbs (the C kernel liDigitGcd() of LargeIntegersKernels.c, >>cDigitGcd:len:with:len:into:len:); it fails for an argument that is no Integer and for a LargeInteger that is not normalized (>>isNormalizedLarge:), for which Integer>>gcd: then answers what its code answers. A gcd that is the magnitude of the operand of the smaller magnitude (the argument for equal ones) is that operand when it is a LargePositiveInteger (the kernel answers which operand, LIGcdFirst, LIGcdSecond, or >>largePositive:hasDigits:len:), as in Integer>>gcd:
 (the version string is unchanged: no answer of a primitive changes for valid input)
 
 v2.0
@@ -110,6 +111,8 @@ Class {
 		'xorOpIndex'
 	],
 	#classVars : [
+		'LIGcdFirst',
+		'LIGcdSecond',
 		'LIStackDigits'
 	],
 	#category : 'VMMaker-Plugins',
@@ -130,7 +133,10 @@ LargeIntegersPlugin class >> declareCVarsIn: cg [
 LargeIntegersPlugin class >> initialize [
 	"LargeIntegersPlugin initialize"
 	"Results of up to LIStackDigits 32-bit digits are computed in C arrays on the stack, see #normalized:digits:len:negative:, and so are the shifted operands of a division, which are malloc'ed when they need more, see #digitBuffer:stack:."
-	LIStackDigits := 128
+	LIStackDigits := 128.
+	"The gcd kernel liDigitGcd() answers these (LI_GCD_FIRST, LI_GCD_SECOND of LargeIntegersKernels.h), storing no digits, when the gcd is the magnitude of its first or second operand, see #cDigitGcd:len:with:len:into:len:"
+	LIGcdFirst := -2.
+	LIGcdSecond := -3
 ]
 
 { #category : 'translation' }
@@ -325,7 +331,7 @@ LargeIntegersPlugin >> cDigitDiv: pDiv len: divLen rem: pRem len: remLen quo: pQ
 
 { #category : 'C core' }
 LargeIntegersPlugin >> cDigitGcd: pFirst len: firstLen with: pSecond len: secondLen into: pRes len: resLen [
-	"Store into the resLen 32-bit digits at pRes the greatest common divisor of the firstLen digits at pFirst and the secondLen digits at pSecond, magnitudes that may have zero digits on top, and zeros above it, and answer its significant digit count: 0 when both are zero, at most the significant digit count of the smaller nonzero operand. Answer -1 when the scratch memory of the C kernel cannot be allocated.
+	"Store into the resLen 32-bit digits at pRes the greatest common divisor of the firstLen digits at pFirst and the secondLen digits at pSecond, magnitudes that may have zero digits on top, and zeros above it, and answer its significant digit count: at most the significant digit count of the smaller nonzero operand. Or answer LIGcdFirst or LIGcdSecond, storing nothing, when the gcd is the magnitude of that operand and the kernel knows it without computing it: the second for equal magnitudes and when both are zero, the nonzero one when the other is zero, the smaller one when it divides the larger at the first step. Answer -1 when the scratch memory of the C kernel cannot be allocated.
 	 The C kernel liDigitGcd() of LargeIntegersKernels.c computes it with Lehmer's algorithm (Knuth, 4.5.2, Algorithm L, as Integer>>gcd: runs it) over 64-bit limbs where the C compiler has 128-bit arithmetic, else over 32-bit digits. #liDigitGcd:len:with:len:into:len: computes the same digits in simulation."
 	<var: #pFirst type: #'unsigned int *'>
 	<var: #pSecond type: #'unsigned int *'>
@@ -945,7 +951,7 @@ LargeIntegersPlugin >> digitDivLarge: firstInteger with: secondInteger negative:
 
 { #category : 'oop functions' }
 LargeIntegersPlugin >> digitGcdLarge: firstInteger with: secondInteger [
-	"Answer the greatest common divisor of the magnitudes of firstInteger and secondInteger, SmallIntegers or LargeIntegers (normalized or not): 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits). When it is the value of an operand that is a LargePositiveInteger (gcd: 0, of an equal Integer, of a multiple), answer that operand, secondInteger when both are, as Integer>>gcd: answers that object then (its last step answers u abs; of equal magnitudes it keeps the argument's): at once for gcd: 0. Else it is computed into C memory, on the stack up to LIStackDigits digits, and allocated once, at its normalized size, or not at all when it fits a SmallInteger."
+	"Answer the greatest common divisor of the magnitudes of firstInteger and secondInteger, SmallIntegers or LargeIntegers (normalized or not): 0 when both are zero, else a positive Integer, normalized (a SmallInteger when it fits). When it is the magnitude of the operand of the smaller magnitude, secondInteger for equal magnitudes (gcd: 0, of an equal Integer, of a multiple), answer that operand when it is a LargePositiveInteger, as Integer>>gcd: answers that object then (its last step answers u abs, v being the smaller magnitude; of equal ones it keeps the argument's): at once for gcd: 0, and without a copy when the kernel answers which operand it is (LIGcdFirst, LIGcdSecond; then a LargeNegativeInteger or a SmallInteger operand gives a new Integer, as its abs does in Integer>>gcd:). Else it is computed into C memory, on the stack up to LIStackDigits digits, and allocated once, at its normalized size, or not at all when it fits a SmallInteger."
 	| firstLen secondLen pFirst pSecond resDigitLen pRes gcdDigitLen result firstSmall secondSmall resBuffer |
 	<var: #pFirst type: #'unsigned int *'>
 	<var: #pSecond type: #'unsigned int *'>
@@ -976,17 +982,30 @@ LargeIntegersPlugin >> digitGcdLarge: firstInteger with: secondInteger [
 				len: secondLen + 3 // 4
 				into: pRes
 				len: resDigitLen.
-	gcdDigitLen < 0
+	gcdDigitLen = LIGcdSecond
 		ifTrue:
-			[interpreterProxy primitiveFailFor: PrimErrNoMemory.
-			 result := 0]
-		ifFalse:
-			[result := (self largePositive: secondInteger hasDigits: pRes len: gcdDigitLen)
+			[result := (interpreterProxy isLargePositiveIntegerObject: secondInteger)
 						ifTrue: [secondInteger]
-						ifFalse:
-							[(self largePositive: firstInteger hasDigits: pRes len: gcdDigitLen)
+						ifFalse: [self normalizedIntegerFrom: pSecond len: secondLen + 3 // 4 negative: false]]
+		ifFalse:
+			[gcdDigitLen = LIGcdFirst
+				ifTrue:
+					[result := (interpreterProxy isLargePositiveIntegerObject: firstInteger)
 								ifTrue: [firstInteger]
-								ifFalse: [self normalizedIntegerFrom: pRes len: gcdDigitLen negative: false]]].
+								ifFalse: [self normalizedIntegerFrom: pFirst len: firstLen + 3 // 4 negative: false]]
+				ifFalse:
+					[gcdDigitLen < 0
+						ifTrue:
+							[interpreterProxy primitiveFailFor: PrimErrNoMemory.
+							 result := 0]
+						ifFalse:
+							["Equal magnitudes came as LIGcdSecond: a gcd that is the value of both operands is not computed here"
+							 result := (self largePositive: secondInteger hasDigits: pRes len: gcdDigitLen)
+										ifTrue: [secondInteger]
+										ifFalse:
+											[(self largePositive: firstInteger hasDigits: pRes len: gcdDigitLen)
+												ifTrue: [firstInteger]
+												ifFalse: [self normalizedIntegerFrom: pRes len: gcdDigitLen negative: false]]]]].
 	self freeDigitBuffer: pRes stack: resBuffer.
 	^ result
 ]
@@ -1428,6 +1447,8 @@ LargeIntegersPlugin >> liDigitGcd: pFirst len: firstLen with: pSecond len: secon
 	firstLen - 1 to: 0 by: -1 do: [:i | first := (first bitShift: 32) + (self cDigitOf: pFirst at: i)].
 	second := 0.
 	secondLen - 1 to: 0 by: -1 do: [:i | second := (second bitShift: 32) + (self cDigitOf: pSecond at: i)].
+	(first = second or: [first = 0]) ifTrue: [^ LIGcdSecond].
+	second = 0 ifTrue: [^ LIGcdFirst].
 	gcd := first gcd: second.
 	gcdLen := gcd highBit + 31 // 32.
 	0 to: resLen - 1 do: [:i | self cDigitOf: pRes at: i put: ((gcd bitShift: -32 * i) bitAnd: 16rFFFFFFFF)].

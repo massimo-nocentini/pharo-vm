@@ -1361,14 +1361,63 @@ done:
 	return un;
 }
 
+static long sigLen(const u32 *x, long n) { while (n > 0 && GET(x, n - 1) == 0) n--; return n; }
+
+/* The comparison of the magnitudes of the an digits at a and the bn at b: -1, 0, 1 */
+static int magCmp(const u32 *a, long an, const u32 *b, long bn)
+{
+	an = sigLen(a, an);
+	bn = sigLen(b, bn);
+	if (an != bn) return an < bn ? -1 : 1;
+	for (long i = an - 1; i >= 0; i--) {
+		if (GET(a, i) != GET(b, i)) return GET(a, i) < GET(b, i) ? -1 : 1;
+	}
+	return 0;
+}
+
+/* liDigitGcd, with LI_GCD_FIRST and LI_GCD_SECOND resolved as the plugin resolves them:
+   that operand's digits into r, zeros above, and its significant digit count.  The
+   kernel must not have stored into r then, and the operand it names must be the one of
+   the smaller magnitude (the second for equal ones, the nonzero one when the other is
+   zero), the one Integer>>gcd: answers; lastGcdCode keeps the kernel's answer. */
+static long lastGcdCode, nGcdOperandAnswers;
+static long gcdKernel(u32 *a, long an, u32 *b, long bn, u32 *r, long resLen)
+{
+	u32 *before = dalloc(resLen);
+	long got, on, i;
+	int cmp = magCmp(a, an, b, bn);
+	const u32 *o;
+	memcpy(before, r, resLen * 4);
+	got = liDigitGcd(a, an, b, bn, r, resLen);
+	lastGcdCode = got;
+	if (got == LI_GCD_FIRST || got == LI_GCD_SECOND) {
+		CHECK(!memcmp(before, r, resLen * 4), "gcd %ldx%ld: the kernel answered an operand and stored digits", an, bn);
+		if (got == LI_GCD_FIRST) {
+			CHECK(cmp < 0 || sigLen(b, bn) == 0, "gcd %ldx%ld: LI_GCD_FIRST for a first operand that is not the smaller", an, bn);
+			CHECK(sigLen(a, an) != 0, "gcd %ldx%ld: LI_GCD_FIRST for a zero first operand", an, bn);
+		}
+		else {
+			CHECK(cmp >= 0 || sigLen(a, an) == 0, "gcd %ldx%ld: LI_GCD_SECOND for a second operand that is not the smaller", an, bn);
+		}
+		nGcdOperandAnswers++;
+		o = got == LI_GCD_FIRST ? a : b;
+		on = sigLen(o, got == LI_GCD_FIRST ? an : bn);
+		for (i = 0; i < resLen; i++) r[i] = i < on ? o[i] : 0;
+		got = on;
+	}
+	free(before);
+	return got;
+}
+
 /* One case: liDigitGcd of the an digits at a and the bn at b into resLen digits of
    garbage (resLen at least the larger significant length), against want (wantLen
    digits) when it is given, else against ref_gcd; the operands untouched, the digits
-   above the answer zero, nothing written past resLen (exact allocations, ASan). */
+   above the answer zero, nothing written past resLen (exact allocations, ASan).  A zero
+   operand and equal magnitudes must come back as an operand (gcdKernel). */
 static void gcdCase(const u32 *a, long an, const u32 *b, long bn, long resLen, const u32 *want, long wantLen, const char *what)
 {
 	u32 *x = dalloc(an), *y = dalloc(bn), *r = dalloc(resLen), *w = NULL;
-	long got, i;
+	long got, i, sa = sigLen(a, an), sb = sigLen(b, bn);
 	memcpy(x, a, an * 4);
 	memcpy(y, b, bn * 4);
 	garbage(r, resLen);
@@ -1377,7 +1426,13 @@ static void gcdCase(const u32 *a, long an, const u32 *b, long bn, long resLen, c
 		wantLen = ref_gcd(a, an, b, bn, w);
 		want = w;
 	}
-	got = liDigitGcd(x, an, y, bn, r, resLen);
+	got = gcdKernel(x, an, y, bn, r, resLen);
+	if (sa == 0 || magCmp(a, an, b, bn) == 0) {
+		CHECK(lastGcdCode == LI_GCD_SECOND, "gcd %s %ldx%ld: a zero first operand or equal ones answered %ld, not LI_GCD_SECOND", what, an, bn, lastGcdCode);
+	}
+	else if (sb == 0) {
+		CHECK(lastGcdCode == LI_GCD_FIRST, "gcd %s %ldx%ld: a zero second operand answered %ld, not LI_GCD_FIRST", what, an, bn, lastGcdCode);
+	}
 	CHECK(got == wantLen, "gcd %s %ldx%ld: %ld digits, want %ld", what, an, bn, got, wantLen);
 	for (i = 0; got == wantLen && i < wantLen; i++) {
 		if (GET(r, i) != GET(want, i)) { CHECK(0, "gcd %s %ldx%ld: digit %ld", what, an, bn, i); break; }
@@ -1389,8 +1444,6 @@ static void gcdCase(const u32 *a, long an, const u32 *b, long bn, long resLen, c
 	free(x); free(y); free(r); free(w);
 	nGcd++;
 }
-
-static long sigLen(const u32 *x, long n) { while (n > 0 && GET(x, n - 1) == 0) n--; return n; }
 
 /* a random case of up to maxDigits digits: fill modes, zero digits on top, zeros, equal
    operands, one a multiple of the other, a common factor, both orders */
@@ -1540,9 +1593,38 @@ static void testGcdShapes(void)
    exact multiple ends there with no copy into limbs (liGcdFirstExact): small and large
    quotients, 3 to 60 digits (a quotient of 3 digits or more, at least 2^64, is beyond
    the hats: a division for sure); and a first step that is a matrix pass does not */
+/* gcd of operands of at most 64 bits whose odd parts differ much in size, such as
+   (2^63 - 1, 2^31): liGcd64 divides once, then a few binary steps (the binary steps alone
+   took up to 63) */
+static void testGcd64(void)
+{
+	static const u64 tops[] = { 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFDull, 0x4000000000000001ull,
+		0x2000000000000001ull, 0x6000000000000000ull, 0xFFFFFFFFFFFFFFC5ull, 0x8000000000000001ull };
+	long steps0 = liGcd64Steps, cases = 0;
+	for (unsigned t = 0; t < sizeof tops / sizeof tops[0]; t++)
+	for (int k = 0; k < 64; k++)
+	for (int odd = 0; odd < 3; odd++) {
+		/* b = 2^k, 3 2^k, 2^k + 1 (below 2^64) */
+		u64 bv = odd == 0 ? 1ull << k : odd == 1 ? (k < 62 ? 3ull << k : 1ull << k) : (1ull << k) + 1;
+		u32 a[2], b[2];
+		PUT(a, 0, (u32) tops[t]); PUT(a, 1, (u32) (tops[t] >> 32));
+		PUT(b, 0, (u32) bv); PUT(b, 1, (u32) (bv >> 32));
+		long before = liGcd64Steps;
+		gcdCase(a, 2, b, 2, 2, NULL, 0, "64-bit, odd parts far apart");
+		/* (b >> 8) >= a for the odd parts: one division, then binary steps on operands
+		   of at most 8 bits' difference... at most the bits of the smaller odd part + 8 */
+		if (k >= 56 || odd == 2) continue;
+		CHECK(liGcd64Steps - before <= 8 + 2, "gcd 64-bit %016llx, %016llx: %ld binary steps", (unsigned long long) tops[t], (unsigned long long) bv, liGcd64Steps - before);
+		cases++;
+	}
+	CHECK(liGcd64Steps > steps0, "gcd 64-bit: no binary step counted");
+	printf("gcd 64-bit, odd parts far apart: %ld cases bounded\n", cases);
+}
+
 static void testGcdFirstDivision(long count)
 {
 	long first0 = liGcdFirstDivisions, exact0 = liGcdFirstExact, n0 = nGcd, exact = 0, first = 0, i;
+	long answers0 = nGcdOperandAnswers;
 	for (long c = 0; c < count; c++) {
 		long bn = 3 + rndBelow(58), qn = 1 + rndBelow(40);
 		gcdQbr(bn, qn, c % 2 ? 0 : 1 + rndBelow(bn), "first division");
@@ -1560,7 +1642,24 @@ static void testGcdFirstDivision(long count)
 		exact++;
 		first++;
 	}
+	/* b B^k, b B^k + r (B the limb base, 2^64 or 2^32: the dividend's top limbs, once
+	   shifted, are those of b, a quotient limb more than a quotient below the base) */
+	for (long k = 1; k <= 3; k++)
+	for (long bn = 3; bn < 30; bn += 3)
+	for (int withR = 0; withR < 2; withR++) {
+		long sh = k * LI_DIGITS_PER_LIMB, an = bn + sh;
+		u32 *b = dalloc(bn), *a = dalloc(an);
+		fill(b, bn, (int) (bn + k)); normalizeTop(b, bn);
+		for (long j = 0; j < an; j++) PUT(a, j, j < sh ? 0 : GET(b, j - sh));
+		if (withR) PUT(a, 0, 12345);
+		if (bn & 1) gcdCase(a, an, b, bn, an, withR ? NULL : b, bn, "b B^k");
+		else gcdCase(b, bn, a, an, an, withR ? NULL : b, bn, "b B^k");
+		exact += !withR;
+		first++;
+		free(a); free(b);
+	}
 	CHECK(liGcdFirstExact - exact0 >= exact, "gcd: %ld exact multiples ended at the first division, want %ld", liGcdFirstExact - exact0, exact);
+	CHECK(nGcdOperandAnswers - answers0 >= exact, "gcd: %ld exact multiples answered the operand, want %ld", nGcdOperandAnswers - answers0, exact);
 	CHECK(liGcdFirstDivisions - first0 >= first, "gcd: %ld first steps were divisions from the digits, want %ld", liGcdFirstDivisions - first0, first);
 	/* Fibonacci neighbours: the first step is a matrix pass */
 	first0 = liGcdFirstDivisions;
@@ -1651,7 +1750,7 @@ static void testGcdLarge(void)
 		ref_mul(x, xn, g, gn, a);
 		ref_mul(y, xn - 3, g, gn, b);
 		garbage(r, an);
-		long got = liDigitGcd(a, an, b, bn, r, an);
+		long got = gcdKernel(a, an, b, bn, r, an);
 		CHECK(got >= gn && got <= bn, "gcd large %ld: %ld digits, common factor of %ld", xn, got, gn);
 		if (got >= gn && got <= bn) {
 			u32 *q = dalloc(an), *m = dalloc(got);
@@ -1837,7 +1936,7 @@ static void dumpGcd(long count)
 		}
 		long rl = an > bn ? an : bn;
 		r = dalloc(rl);
-		long got = liDigitGcd(a, an, b, bn, r, rl);
+		long got = gcdKernel(a, an, b, bn, r, rl);
 		printf("C"); hex(a, an); hex(b, bn); hex(r, got < 0 ? 0 : got); printf("\n");
 		free(a); free(b); free(r);
 	}
@@ -1916,6 +2015,7 @@ int main(int argc, char **argv)
 	testGcdForced(20000 * scale);
 	testGcdLarge();
 	testGcdNoMemory();
+	testGcd64();
 	testGcdBZ(2000 * scale);
 	testGcdFirstDivision(2000 * scale);
 	printf("gcd: %ld cases (%ld against the binary gcd)\n", nGcd, nGcdRef);

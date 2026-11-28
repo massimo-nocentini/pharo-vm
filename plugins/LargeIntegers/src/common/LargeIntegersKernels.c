@@ -39,9 +39,11 @@
  *   runs it in the image) over limbs: Euclid's steps on the 62 leading bits, then one pass
  *   of the cofactor matrix over the limbs, or a division step for a large quotient (by
  *   Burnikel & Ziegler's division where a division would take it); Stein's binary
- *   algorithm once both fit 64 bits.  Equal operands and a zero one need no scratch; a
- *   first step that is a division (a multiple, a large quotient) reads the operands from
- *   their digits, and a multiple ends there, its gcd copied from the smaller operand.
+ *   algorithm once both fit 64 bits, after a division when their sizes differ much.  Equal
+ *   operands and a zero one need no scratch and no copy: the kernel answers which
+ *   operand the gcd is (LI_GCD_FIRST, LI_GCD_SECOND); a first step that is a division (a
+ *   multiple, a large quotient) reads the operands from their digits, and a multiple ends
+ *   there, answering the smaller operand so.
  * The operands are copied into limbs in scratch memory (on the stack up to
  * LI_STACK_LIMBS limbs, else malloc'ed) and the results copied back as digits, so a
  * kernel reads and writes exactly the digits it is given.
@@ -54,8 +56,8 @@
  * Compile-time knobs, for tests and tuning: LI_LIMB_BITS (64 or 32), the thresholds
  * above, LI_STACK_LIMBS, LI_MALLOC/LI_FREE (the kernels never ask for more than a size_t
  * holds: the 32-bit loop runs instead), LI_TUNABLE (makes the thresholds variables),
- * LI_DIV_ADDBACK (counts the add-backs of the recursive division), LI_GCD_COFACTOR_MAX and
- * LI_GCD_SMALL_QUOTIENT (see the gcd).
+ * LI_DIV_ADDBACK (counts the add-backs of the recursive division), LI_GCD_COFACTOR_MAX,
+ * LI_GCD_SMALL_QUOTIENT and LI_GCD64_DIVIDE_BITS (see the gcd).
  */
 
 #include "config.h"
@@ -1734,8 +1736,9 @@ liGcdMatrix(liLimb *t, liLimb *w, const liLimb *x, const liLimb *y, sqInt n,
 
 #if defined(LI_TUNABLE)
 /* For the tests: the division steps of the gcd that went through Burnikel & Ziegler, the
-   first steps that were divisions from the digits, and those that left no remainder */
-long liGcdBZSteps, liGcdFirstDivisions, liGcdFirstExact;
+   first steps that were divisions from the digits, those that left no remainder, and the
+   binary steps of liGcd64 */
+long liGcdBZSteps, liGcdFirstDivisions, liGcdFirstExact, liGcd64Steps;
 # define LI_GCD_COUNT(counter) ((counter) += 1)
 #else
 # define LI_GCD_COUNT(counter) ((void) 0)
@@ -1745,14 +1748,16 @@ long liGcdBZSteps, liGcdFirstDivisions, liGcdFirstExact;
    bit set), with the top vn limbs of us below vs (liDivRem's contract): Burnikel &
    Ziegler's division where liDigitDiv would take it (liUseBZ), with its scratch on the C
    stack or malloc'ed, else (and when that malloc fails) algorithm D.  A zero top limb of
-   us is left out when the vn limbs below it are still below vs: a quotient limb fewer
-   (one row of algorithm D instead of two for a quotient below the base). */
+   us is left out when the limb below it is below the top limb of vs, so that the vn
+   limbs below it are below vs: a quotient limb fewer (one row of algorithm D instead of
+   two for a quotient below the base).  Only that limb: comparing all vn limbs, when they
+   were those of vs (us = vs B, a quotient of exactly the base), cost a pass. */
 static void
 liGcdDivide(liLimb *q, liLimb *us, sqInt un, const liLimb *vs, sqInt vn)
 {
 	liLimb stackLimbs[LI_STACK_LIMBS], *scratch = 0;
 
-	if (us[un - 1] == 0 && un - 1 > vn && liCmp(us + (un - 1 - vn), vs, vn) < 0) {
+	if (us[un - 1] == 0 && un - 1 > vn && us[un - 2] < vs[vn - 1]) {
 		un -= 1;
 	}
 	if (liUseBZ(un, vn)) {
@@ -1899,7 +1904,18 @@ liCtz64(unsigned long long x)
 #endif
 }
 
-/* gcd(a, b) of machine words: Stein's binary algorithm (no division) */
+/* Quotients from 2^LI_GCD64_DIVIDE_BITS on, of the odd parts of the operands of liGcd64,
+   take a division */
+#if !defined(LI_GCD64_DIVIDE_BITS)
+# define LI_GCD64_DIVIDE_BITS 8
+#endif
+
+/* gcd(a, b) of machine words: Stein's binary algorithm, whose steps take off a bit or more
+   each, after one division of the larger odd part by the smaller one when the quotient is
+   at least 2^LI_GCD64_DIVIDE_BITS: (2^63 - 1, 2^31), whose odd parts are 2^63 - 1 and 1,
+   took 63 binary steps, and takes that division only (clang -O2, x86_64: 72 -> 10 ns;
+   random 63-bit operands 96 -> 99 ns).  Only there: tested in every step, the division
+   cost 20% on random operands of equal sizes. */
 static unsigned long long
 liGcd64(unsigned long long a, unsigned long long b)
 {
@@ -1911,7 +1927,19 @@ liGcd64(unsigned long long a, unsigned long long b)
 	}
 	s = liCtz64(a | b);
 	a >>= liCtz64(a);
+	b >>= liCtz64(b);
+	if (a > b) {
+		t = a; a = b; b = t;
+	}
+	if ((b >> LI_GCD64_DIVIDE_BITS) >= a) {
+		/* b mod a has the gcd of the odd a and b: Stein's steps go on from it */
+		b %= a;
+		if (b == 0) {
+			return a << s;
+		}
+	}
 	do {
+		LI_GCD_COUNT(liGcd64Steps);
 		b >>= liCtz64(b);
 		if (a > b) {
 			t = a; a = b; b = t;
@@ -2087,27 +2115,20 @@ liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt se
 	while (secondLen > 0 && DIGIT(pSecond[secondLen - 1]) == 0) {
 		secondLen -= 1;
 	}
-	/* gcd(x, 0) = x */
-	if (firstLen == 0 || secondLen == 0) {
-		if (firstLen == 0) {
-			pFirst = pSecond;
-			firstLen = secondLen;
-		}
-		for (i = 0; i < resLen; i += 1) {
-			pRes[i] = i < firstLen ? pFirst[i] : 0;
-		}
-		return firstLen;
+	/* gcd(x, 0) = x; gcd(0, 0) = 0, the second */
+	if (secondLen == 0 && firstLen != 0) {
+		return LI_GCD_FIRST;
+	}
+	if (firstLen == 0) {
+		return LI_GCD_SECOND;
 	}
 	cmp = firstLen - secondLen;
 	for (i = firstLen - 1; cmp == 0 && i >= 0; i -= 1) {
 		cmp = DIGIT(pFirst[i]) == DIGIT(pSecond[i]) ? 0 : DIGIT(pFirst[i]) > DIGIT(pSecond[i]) ? 1 : -1;
 	}
-	/* gcd(x, x) = x */
+	/* gcd(x, x) = x, the second (Integer>>gcd: answers the argument's magnitude) */
 	if (cmp == 0) {
-		for (i = 0; i < resLen; i += 1) {
-			pRes[i] = i < firstLen ? pFirst[i] : 0;
-		}
-		return firstLen;
+		return LI_GCD_SECOND;
 	}
 	fn = liLimbsFor(firstLen);
 	sn = liLimbsFor(secondLen);
@@ -2127,7 +2148,7 @@ liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt se
 	vn = liLimbsFor(bn);
 	/* When the first step is a division (B >= 2^64 and no step on the hats agreed, as for
 	   a multiple of B), it starts from the digits: A and B shifted into the division's
-	   scratch (us, vs) at once; a zero remainder makes B the gcd, copied from its digits */
+	   scratch (us, vs) at once; a zero remainder makes B the gcd, answered as an operand */
 	m[0] = 1; m[1] = 1;
 	if (bn > 2) {
 		lo = (an - 1) * 32 + liLimbBits(DIGIT(pA[an - 1])) - LI_GCD_HAT_BITS;
@@ -2146,10 +2167,7 @@ liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt se
 			if (limbs != stackLimbs) {
 				LI_FREE(limbs);
 			}
-			for (i = 0; i < resLen; i += 1) {
-				pRes[i] = i < bn ? pB[i] : 0;
-			}
-			return bn;
+			return pB == pFirst ? LI_GCD_FIRST : LI_GCD_SECOND;
 		}
 		/* u, v := B, A mod B */
 		liLoad(limbs, pB, bn, 0);

@@ -62,12 +62,18 @@ LI_KERNEL void liDigitMontgomery(unsigned int *pFirst, sqInt firstLen, unsigned 
 
 /* Store at pRes the resLen low digits of the greatest common divisor of the firstLen
    digits at pFirst and the secondLen digits at pSecond (magnitudes; zero digits on top
-   are allowed), zeros above it, and answer its significant digit count: 0 when both are
-   zero, else at most the significant digit count of the smaller nonzero operand, and so
-   at most resLen when resLen is at least that count.  pRes overlaps neither operand.
-   Lehmer's algorithm over limbs, as Integer>>gcd: runs it on LargeIntegers.  Answers -1,
-   storing nothing, when scratch memory cannot be allocated (never for equal operands or
-   a zero one, which need none). */
+   are allowed), zeros above it, and answer its significant digit count: at most the
+   significant digit count of the smaller nonzero operand, and so at most resLen when
+   resLen is at least that count.  pRes overlaps neither operand.  Lehmer's algorithm
+   over limbs, as Integer>>gcd: runs it on LargeIntegers.
+   Or, storing nothing, answer LI_GCD_FIRST or LI_GCD_SECOND when the gcd is the
+   magnitude of that operand and the kernel knows it without computing it: the second
+   for equal magnitudes and when both are zero, the nonzero one when the other is zero,
+   the smaller one when it divides the larger at the first step (a division, from the
+   digits).  Other gcds equal to an operand come as digits.  Answers -1, storing nothing,
+   when scratch memory cannot be allocated (never for those cases, which need none). */
+#define LI_GCD_FIRST (-2)
+#define LI_GCD_SECOND (-3)
 LI_KERNEL sqInt liDigitGcd(unsigned int *pFirst, sqInt firstLen, unsigned int *pSecond, sqInt secondLen,
 				unsigned int *pRes, sqInt resLen);
 

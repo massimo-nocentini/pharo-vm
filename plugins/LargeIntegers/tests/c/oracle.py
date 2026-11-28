@@ -12,7 +12,9 @@ P rcv | arg => answer : primDigitGcd through the mock VM (plugin_harness gcd): t
                    for a receiver that is no Integer; 'same rcv' ('same arg') after
                    the answer when it is the receiver (argument) itself, which it
                    must be when that is a LargePositiveInteger of the gcd's value
-                   (the argument first), and only then
+                   and of the smaller magnitude (the argument for equal magnitudes,
+                   as Integer>>gcd: answers the argument's abs then: a new Integer
+                   for a negative argument), and only then
 usage: plugin_harness gcd plugin.so | python3 -I oracle.py
 usage: ./kernels_fast dump 2000 | python3 -I oracle.py"""
 import math
@@ -44,7 +46,7 @@ def expectedGcd(rcv, arg):
         return ['SI', str(g)]
     h = '%x' % g
     h = '0' * (len(h) % 2) + h
-    same = ['same', 'arg'] if arg[2] == g else ['same', 'rcv'] if rcv[2] == g else []
+    same = ['same', 'arg'] if arg[2] == g else ['same', 'rcv'] if rcv[2] == g and abs(arg[2]) != g else []
     return ['LPI', str(len(h) // 2), h] + same
 
 
