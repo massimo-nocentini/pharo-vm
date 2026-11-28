@@ -131,6 +131,79 @@ double up_splitmix64_fraction(uint64_t output);
 size_t up_print_integer_size(int64_t value, unsigned base, size_t length, int mode);
 size_t up_print_integer(int64_t value, unsigned base, size_t length, int mode, char *out);
 
+/*** Floats to digits (primitive_printfloat) ***/
+
+/* The shortest digits of a finite double v > 0, chosen as Pharo's
+ * Float>>absPrintExactlyOn:base: chooses them for base 10 (Burger and
+ * Dybvig's free format: the fewest digits that read back as v, the bounds
+ * of v's interval included when its significand is even, the nearer of two
+ * candidates, and a tie rounded up): *digits holds them (no leading or
+ * trailing zero), and v is about 0.<digits> * 10^*exponent.  Answers their
+ * number (1 .. 17), or 0 when v is not finite or not > 0 (adapted Ryu,
+ * src/engine/upRyu.c) */
+int up_float_digits(double v, uint64_t *digits, int *exponent);
+
+/* The characters of v as Pharo prints it in base 10:
+ *   UP_PRINT_ABS     as Float>>absPrintExactlyOn:base: 10, for a finite v > 0
+ *                    (fixed notation for exponents -3 .. 6, '0.001',
+ *                    '123.0', else '1.5e-7', '1.0e100')
+ *   UP_PRINT_SIGNED  as Float>>printOn:base: 10 with the exact policy, for a
+ *                    finite v: a - first when the sign bit is set, '0.0' and
+ *                    '-0.0' for the zeros
+ * into out[0 .. UP_PRINT_FLOAT_MAX - 1]; answers how many characters, or 0
+ * (writing nothing) for any other v or mode.  Infinities and NaNs are
+ * never printed here: Pharo's code prints them */
+#define UP_PRINT_ABS 0
+#define UP_PRINT_SIGNED 1
+#define UP_PRINT_FLOAT_MAX 32
+
+size_t up_print_float(double v, int mode, char *out);
+
+/*** Decimal numbers to Integers and Floats (primitive_parsenumber) ***/
+
+/* The number at s[start .. limit-1] as Pharo's NumberParser reads it, when
+ * it is one of the forms below and its value is certain; else nothing.
+ *   UP_PARSE_NUMBER   as NumberParser>>nextNumber (Number readFrom:,
+ *                     String>>asNumber, the compiler's literals):
+ *                       [-]digits                     an Integer
+ *                       [-]digits e|d|q digits        an Integer (exponent >= 0)
+ *                       [-]digits.digits [e|d|q [-]digits]  a Float
+ *                     and the forms that stop before a '.' that no digit
+ *                     follows, an exponent letter that no digit follows
+ *                     ('12.e5' is 12, '1.5e+5' is 1.5);
+ *   UP_PARSE_INTEGER  as NumberParser>>nextIntegerBase: 10 (Integer
+ *                     readFrom:): [-]digits.
+ * Nothing (0) for: no digit; a radix ('16r'); a '_' next to the number
+ * (Pharo 13 to 15 read separators, 12 does not); a scale ('s'); a negative
+ * exponent without a fraction; an exponent above max_exponent (Pharo raises
+ * an error); an Integer beyond up_parse_integer_max; a Float that would be
+ * subnormal, infinite or zero from non-zero digits; and the rare decimals
+ * whose nearest double the 128-bit products do not settle (a tie, or one
+ * too close to one).  Otherwise answers 1 and sets *result: the kind, the
+ * value (Floats correctly rounded, -0.0 for a negative zero) and end, the
+ * index after the last character that NumberParser consumes. */
+#define UP_PARSE_NUMBER 0
+#define UP_PARSE_INTEGER 1
+
+#define UP_NUMBER_INTEGER 1
+#define UP_NUMBER_FLOAT 2
+
+typedef struct {
+	int kind;			/* UP_NUMBER_INTEGER or UP_NUMBER_FLOAT */
+	int64_t integer;
+	double real;
+	size_t end;
+} up_number;
+
+int up_parse_number(const unsigned char *s, size_t start, size_t limit, int mode,
+	int64_t max_exponent, int64_t integer_max, up_number *result);
+
+/* The nearest double to w * 10^q (ties to even), when the 128-bit products
+ * settle it and it is a normal double: answers 1 and sets *out, else 0.
+ * truncated: the decimal is more than w (digits were dropped), and less
+ * than w + 1 */
+int up_decimal_to_double(uint64_t w, int64_t q, int truncated, double *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -333,16 +333,38 @@ endif()
 # lagged Fibonacci generator of fractions (his rng-double.c, unchanged in
 # src/knuth), ported from the UtilsPlugin of the pharo-10 branch, and
 # Vigna's SplitMix64 (his splitmix64.c, unchanged in src/vigna; both files
-# are included by src/engine/upEngine.c, which renames their globals); the plugin
-# of the package VM-Plugins-Primitives (the submodule
+# are included by src/engine/upEngine.c, which renames their globals); the
+# printing of SmallIntegers; the shortest digits of Floats (Ryu's tables,
+# unchanged in src/ryu, Apache-2.0 or Boost, and its d2d adapted to Pharo's
+# ties in src/engine/upRyu.c) and the reading of decimal numbers (128-bit
+# powers of ten, src/engine/upPow10.h of tools/pow10table.py); the plugin
+# of the packages VM-Plugins-Primitives and -Overrides (the submodule
 # plugins/UtilsPlugin/vm-plugins-primitives.st); docs/UtilsPlugin.md.  ON
 # everywhere: C99 and no dependency.  -ffp-contract=off: the engine rounds
 # as written, so that the Smalltalk twins of the image answer the same bits
-option(FEATURE_PLUGIN_UTILS "Build the UtilsPlugin (fma, strtok_r, de Casteljau, Knuth's generator, SplitMix64)" ON)
+option(FEATURE_PLUGIN_UTILS "Build the UtilsPlugin (fma, strtok_r, de Casteljau, Knuth's generator, SplitMix64, printing and reading numbers)" ON)
 if(FEATURE_PLUGIN_UTILS)
     set(up_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/UtilsPlugin)
     add_vm_plugin(UtilsPlugin FALSE FALSE)               # globs src/common/*.c; a builtin STATIC lib on Emscripten
     target_sources(UtilsPlugin PRIVATE ${up_dir}/src/engine/upEngine.c)
+    target_include_directories(UtilsPlugin PRIVATE ${up_dir}/src)   # "ryu/common.h", ...
+    # Ryu's licences (Apache-2.0, or Boost): next to the plugin on Linux and
+    # Windows, in Contents/Resources of the bundle on macOS, as timsort's;
+    # on Emscripten in wasm/THIRD-PARTY-NOTICES.txt
+    # (cmake/emscripten/stage.cmake).  The files are vendored (src/ryu, ulfjack/ryu
+    # at 4c0618b, their SHA256 checked by tests/run-c-tests.sh)
+    if(EMSCRIPTEN)
+        set_property(GLOBAL APPEND PROPERTY PHARO_WASM_NOTICES
+            "ryu|4c0618b|https://github.com/ulfjack/ryu (plugins/UtilsPlugin/src/ryu, the UtilsPlugin's printing of Floats)|vendored, see plugins/UtilsPlugin/tests/run-c-tests.sh|${up_dir}/src/ryu/LICENSE-Apache2|${up_dir}/src/ryu/LICENSE-Boost")
+    else()
+        if(OSX)
+            set(PHARO_RYU_LICENSE_DIR "${EXECUTABLE_OUTPUT_PATH}/${VM_EXECUTABLE_NAME}.app/Contents/Resources")
+        else()
+            set(PHARO_RYU_LICENSE_DIR "${LIBRARY_OUTPUT_DIRECTORY}")
+        endif()
+        configure_file(${up_dir}/src/ryu/LICENSE-Apache2 ${PHARO_RYU_LICENSE_DIR}/LICENSE.ryu-Apache2 COPYONLY)
+        configure_file(${up_dir}/src/ryu/LICENSE-Boost ${PHARO_RYU_LICENSE_DIR}/LICENSE.ryu-Boost COPYONLY)
+    endif()
     target_compile_options(UtilsPlugin PRIVATE -O2 -ffp-contract=off)
     if(UNIX AND NOT EMSCRIPTEN)
         target_link_libraries(UtilsPlugin PRIVATE m)    # fma

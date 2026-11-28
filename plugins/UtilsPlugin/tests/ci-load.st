@@ -9,7 +9,12 @@ primitive_info, and checks one known answer of each primitive:
   rng-double.c: ran_u[0] is 0.36410514377569680455 after 2009 cycles of 1009 fractions;
 - primitive_splitmix64_*: the first output of the seed 1234567 of Vigna's splitmix64.c,
   16r599ED017FB08FC85, and its state advanced by 16r9E3779B97F4A7C15; the first fraction of the seed
-  0; the 1000th output of 1234567 (16r8B33CC4945DD1C5F), from a fill of 1000.
+  0; the 1000th output of 1234567 (16r8B33CC4945DD1C5F), from a fill of 1000;
+- primitive_printinteger: -255 in base 16, padded with zeros to 6 characters, '-000FF';
+- primitive_printfloat: 0.1, the tie 24.3305206298828125 (rounded up, as Pharo does:
+  '24.330520629882813'), 1.0e100, 2^-1074 ('5.0e-324') and -0.0;
+- primitive_parsenumber: '1.5e2' at the position 1 of 'x1.5e2y', 150.0 and the position 6;
+  '-42.' as -42, the point not read; and nothing for '1.5s2'.
 Prints
 
 	UtilsPlugin <platform> <protocol> ok
@@ -17,7 +22,7 @@ Prints
 and exits 0; else prints 'UtilsPlugin FAILED ...' or 'UtilsPlugin did not load' (which the
 jobs' grep of 'UtilsPlugin native' does not match) and exits 1."
 
-| lineEnd info fail lf lines state generator fraction bitsOf point outputs |
+| lineEnd info fail lf lines state generator fraction bitsOf point outputs stream |
 lineEnd := OSPlatform current lineEnding.
 Object compile: 'upCiInfo <primitive: ''primitive_info'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Float compile: 'upCiTimes: y plus: z <primitive: ''primitive_fma'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
@@ -29,6 +34,9 @@ Object compile: 'upCiKnuthNext: s <primitive: ''primitive_randomknuth_next'' mod
 Object compile: 'upCiSplitMix64Next: s <primitive: ''primitive_splitmix64_next'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Object compile: 'upCiSplitMix64NextFloat: s <primitive: ''primitive_splitmix64_nextfloat'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Object compile: 'upCiSplitMix64Fill: s into: a <primitive: ''primitive_splitmix64_fill'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
+SmallInteger compile: 'upCiPrintBase: b length: l mode: m <primitive: ''primitive_printinteger'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
+Float compile: 'upCiPrintMode: m <primitive: ''primitive_printfloat'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
+ReadStream compile: 'upCiNextNumberMode: m maxExponent: e <primitive: ''primitive_parsenumber'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 
 fail := [ :message |
 	Stdio stdout nextPutAll: 'UtilsPlugin FAILED '; nextPutAll: message; nextPutAll: lineEnd; flush.
@@ -40,7 +48,7 @@ info := nil upCiInfo.
 info ifNil: [
 	Stdio stdout nextPutAll: 'UtilsPlugin did not load'; nextPutAll: lineEnd; flush.
 	Smalltalk exitFailure ].
-(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.2' ] ] ])
+(info isArray and: [ info size = 3 and: [ info first = 1 and: [ info second = 'UtilsPlugin 1.3' ] ] ])
 	ifFalse: [ fail value: 'primitive_info answers ' , info printString ].
 
 ((1.0 + (1 / (2 raisedTo: 52)) asFloat) upCiTimes: 1.0 - (1 / (2 raisedTo: 53)) asFloat plus: -1.0)
@@ -85,6 +93,22 @@ outputs := DoubleWordArray new: 1000.
 	ifFalse: [ fail value: 'primitive_splitmix64_fill failed' ].
 (outputs first = 16r599ED017FB08FC85 and: [ outputs last = 16r8B33CC4945DD1C5F ])
 	ifFalse: [ fail value: 'primitive_splitmix64_fill: the outputs 1 and 1000 of 1234567 are ' , outputs first printString , ' and ' , outputs last printString ].
+
+(-255 upCiPrintBase: 16 length: 6 mode: 1) = '-000FF'
+	ifFalse: [ fail value: 'primitive_printinteger answers ' , (-255 upCiPrintBase: 16 length: 6 mode: 1) printString ].
+{ 0.1 -> '0.1'. 24.3305206298828125 -> '24.330520629882813'. 1.0e100 -> '1.0e100'. (Float fromIEEE64Bit: 1) -> '5.0e-324'. Float negativeZero -> '-0.0' }
+	do: [ :each |
+		(each key upCiPrintMode: 1) = each value
+			ifFalse: [ fail value: 'primitive_printfloat answers ' , (each key upCiPrintMode: 1) printString , ' for ' , each value ] ].
+stream := 'x1.5e2y' readStream.
+stream next.
+((stream upCiNextNumberMode: 0 maxExponent: 10000) = 150.0 and: [ stream position = 6 ])
+	ifFalse: [ fail value: 'primitive_parsenumber: 1.5e2 is not 150.0 up to the position 6' ].
+stream := '-42.' readStream.
+((stream upCiNextNumberMode: 0 maxExponent: 10000) = -42 and: [ stream position = 3 ])
+	ifFalse: [ fail value: 'primitive_parsenumber: -42. is not -42 up to the position 3' ].
+('1.5s2' readStream upCiNextNumberMode: 0 maxExponent: 10000)
+	ifNotNil: [ fail value: 'primitive_parsenumber reads the ScaledDecimal 1.5s2' ].
 
 Stdio stdout
 	nextPutAll: 'UtilsPlugin '; nextPutAll: info third;

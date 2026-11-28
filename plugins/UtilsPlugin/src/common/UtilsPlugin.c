@@ -24,6 +24,13 @@
  *   primitive_printinteger  SmallInteger>>primPrintBase:length:mode:
  *                           (VM-Plugins-Primitives-Overrides)
  *
+ * and those of the printing of Floats and the reading of decimal numbers
+ * (new in version 1.3):
+ *
+ *   primitive_printfloat    Float>>primPrintMode:
+ *   primitive_parsenumber   ReadStream>>primNextNumberMode:maxExponent:
+ *                           (VM-Plugins-Primitives-Overrides)
+ *
  * docs/UtilsPlugin.md, section "Primitive contract", is the contract.
  *
  * Natively it is the shared library libUtilsPlugin.so, whose module
@@ -72,7 +79,7 @@
 #endif
 
 #define UP_PROTOCOL 1
-#define UP_PLUGIN_VERSION "UtilsPlugin 1.2"
+#define UP_PLUGIN_VERSION "UtilsPlugin 1.3"
 
 /* static in both modes: the VM itself defines a global interpreterProxy */
 static struct VirtualMachine *interpreterProxy;
@@ -88,6 +95,8 @@ EXPORT(sqInt) initialiseModule(void);
 EXPORT(sqInt) primitive_decasteljau(void);
 EXPORT(sqInt) primitive_fma(void);
 EXPORT(sqInt) primitive_info(void);
+EXPORT(sqInt) primitive_parsenumber(void);
+EXPORT(sqInt) primitive_printfloat(void);
 EXPORT(sqInt) primitive_printinteger(void);
 EXPORT(sqInt) primitive_randomknuth_init(void);
 EXPORT(sqInt) primitive_randomknuth_next(void);
@@ -797,6 +806,113 @@ primitive_printinteger(void)
 }
 
 
+/*** primitive_printfloat ***/
+
+/*	Float>>primPrintMode: mode
+	<primitive: 'primitive_printfloat' module: 'UtilsPlugin'>
+	Answer a new ByteString of the receiver in base 10 as Pharo prints it
+	with its exact policy (up_print_float): mode 0, as
+	absPrintExactlyOn:base: 10, for a receiver > 0; mode 1, as
+	printOn:base: 10, with the sign, '0.0' and '-0.0'.  Fail with
+	#'bad receiver' unless the receiver is a Float, #'bad argument' unless
+	mode is 0 or 1, and for an infinity or a NaN, or in mode 0 a receiver
+	that is not > 0 (Pharo's code prints those). */
+EXPORT(sqInt)
+primitive_printfloat(void)
+{
+	char out[UP_PRINT_FLOAT_MAX];
+	sqInt receiver, modeOop, mode, result;
+	size_t size;
+
+	if (interpreterProxy->methodArgumentCount() != 1) {
+		return fail(PrimErrBadNumArgs);
+	}
+	receiver = interpreterProxy->stackValue(1);
+	modeOop = interpreterProxy->stackValue(0);
+	if (!interpreterProxy->isFloatObject(receiver)) {
+		return fail(PrimErrBadReceiver);
+	}
+	if (!interpreterProxy->isIntegerObject(modeOop)
+	 || (mode = interpreterProxy->integerValueOf(modeOop)) < 0 || mode > 1) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!(size = up_print_float(interpreterProxy->floatValueOf(receiver), (int)mode, out))) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!(result = byteString(out, size))) {
+		return 0;
+	}
+	return interpreterProxy->methodReturnValue(result);
+}
+
+
+/*** primitive_parsenumber ***/
+
+/*	ReadStream>>primNextNumberMode: mode maxExponent: maxExponent
+	<primitive: 'primitive_parsenumber' module: 'UtilsPlugin'>
+	Read the number at the receiver's position as NumberParser reads it,
+	when it is one that the engine answers exactly (up_parse_number): mode
+	0 as nextNumber (maxExponent its setting), mode 1 as nextIntegerBase:
+	10.  Answer it, a SmallInteger or a Float, and set the receiver's
+	position after its last character.  Fail with #'bad receiver' unless the
+	receiver has the slots of a ReadStream (collection, position,
+	readLimit), its collection a ByteString, 0 <= position <= readLimit <=
+	the collection's size, and is not read-only; with #'bad argument'
+	unless mode is 0 or 1 and maxExponent a SmallInteger; and with
+	#'inappropriate operation' for any other characters, which Pharo's
+	NumberParser reads then.  The receiver changes only when the primitive
+	answers. */
+EXPORT(sqInt)
+primitive_parsenumber(void)
+{
+	sqInt receiver, collection, positionOop, limitOop, modeOop, maxOop, number;
+	sqInt position, limit, mode, size;
+	up_number parsed;
+	int64_t integerMax = sizeof(sqInt) == 8 ? ((int64_t)1 << 60) - 1 : ((int64_t)1 << 30) - 1;
+
+	if (interpreterProxy->methodArgumentCount() != 2) {
+		return fail(PrimErrBadNumArgs);
+	}
+	receiver = interpreterProxy->stackValue(2);
+	modeOop = interpreterProxy->stackValue(1);
+	maxOop = interpreterProxy->stackValue(0);
+	if (interpreterProxy->isImmediate(receiver) || !interpreterProxy->isPointers(receiver)
+	 || interpreterProxy->slotSizeOf(receiver) < 3 || interpreterProxy->isOopImmutable(receiver)) {
+		return fail(PrimErrBadReceiver);
+	}
+	collection = interpreterProxy->fetchPointerofObject(0, receiver);
+	positionOop = interpreterProxy->fetchPointerofObject(1, receiver);
+	limitOop = interpreterProxy->fetchPointerofObject(2, receiver);
+	if (interpreterProxy->isImmediate(collection)
+	 || interpreterProxy->fetchClassOf(collection) != interpreterProxy->classString()
+	 || !interpreterProxy->isIntegerObject(positionOop) || !interpreterProxy->isIntegerObject(limitOop)) {
+		return fail(PrimErrBadReceiver);
+	}
+	position = interpreterProxy->integerValueOf(positionOop);
+	limit = interpreterProxy->integerValueOf(limitOop);
+	size = interpreterProxy->byteSizeOf(collection);
+	if (position < 0 || position > limit || limit > size) {
+		return fail(PrimErrBadReceiver);
+	}
+	if (!interpreterProxy->isIntegerObject(modeOop) || !interpreterProxy->isIntegerObject(maxOop)
+	 || (mode = interpreterProxy->integerValueOf(modeOop)) < 0 || mode > 1) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!up_parse_number((const unsigned char *)interpreterProxy->firstIndexableField(collection),
+			(size_t)position, (size_t)limit, mode == 0 ? UP_PARSE_NUMBER : UP_PARSE_INTEGER,
+			(int64_t)interpreterProxy->integerValueOf(maxOop), integerMax, &parsed)) {
+		return fail(PrimErrInappropriate);
+	}
+	if (parsed.kind == UP_NUMBER_INTEGER) {
+		number = interpreterProxy->integerObjectOf((sqInt)parsed.integer);
+	} else if (!(number = newFloat(parsed.real))) {
+		return 0;	/* no memory: the receiver is unchanged */
+	}
+	interpreterProxy->storePointerofObjectwithValue(1, receiver, interpreterProxy->integerObjectOf((sqInt)parsed.end));
+	return interpreterProxy->methodReturnValue(number);
+}
+
+
 #ifdef SQUEAK_BUILTIN_PLUGIN
 
 static char _m[] = "UtilsPlugin";
@@ -806,6 +922,8 @@ void* UtilsPlugin_exports[][3] = {
 	{(void*)_m, "primitive_decasteljau\000\002", (void*)primitive_decasteljau},
 	{(void*)_m, "primitive_fma\000\000", (void*)primitive_fma},
 	{(void*)_m, "primitive_info\000\000", (void*)primitive_info},
+	{(void*)_m, "primitive_parsenumber\000\001", (void*)primitive_parsenumber},
+	{(void*)_m, "primitive_printfloat\000\000", (void*)primitive_printfloat},
 	{(void*)_m, "primitive_printinteger\000\000", (void*)primitive_printinteger},
 	{(void*)_m, "primitive_randomknuth_init\000\000", (void*)primitive_randomknuth_init},
 	{(void*)_m, "primitive_randomknuth_next\000\001", (void*)primitive_randomknuth_next},
@@ -824,6 +942,8 @@ void* UtilsPlugin_exports[][3] = {
 EXPORT(signed char) primitive_decasteljauAccessorDepth = 2;
 EXPORT(signed char) primitive_fmaAccessorDepth = 0;
 EXPORT(signed char) primitive_infoAccessorDepth = 0;
+EXPORT(signed char) primitive_parsenumberAccessorDepth = 1;
+EXPORT(signed char) primitive_printfloatAccessorDepth = 0;
 EXPORT(signed char) primitive_printintegerAccessorDepth = 0;
 EXPORT(signed char) primitive_randomknuth_initAccessorDepth = 0;
 EXPORT(signed char) primitive_randomknuth_nextAccessorDepth = 1;

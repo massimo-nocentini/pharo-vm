@@ -338,15 +338,18 @@ jobs:
           done
 
       # The UtilsPlugin (C, cmake/plugins.cmake): fma, strtok_r, de Casteljau,
-      # Knuth's generator and Vigna's SplitMix64 must answer their known
-      # values, Knuth's own check of his rng-double.c included
-      # (tests/ci-load.st)
+      # Knuth's generator, Vigna's SplitMix64, and the printing and reading of
+      # numbers must answer their known values, Knuth's own check of his
+      # rng-double.c included (tests/ci-load.st).  The licences of Ryu
+      # (Apache-2.0 or Boost) must be in the zip, next to the plugins
       - name: Load the UtilsPlugin of the zip
         shell: bash
         run: |
           "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/UtilsPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/utils.txt"
           grep -q '^UtilsPlugin native 1 ok' "$RUNNER_TEMP/utils.txt"
-          test -f "$RUNNER_TEMP/vm/lib/libUtilsPlugin.so" || { echo "missing libUtilsPlugin.so"; exit 1; }
+          for f in libUtilsPlugin.so LICENSE.ryu-Apache2 LICENSE.ryu-Boost; do
+            test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
+          done
 
       # The CMarkPlugin (C, cmake/cmark.cmake): cmark-gfm 0.29.0.gfm.14 must
       # answer the known parse trees and HTML of tests/ci-load.st, and then
