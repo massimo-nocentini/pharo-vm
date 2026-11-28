@@ -16,7 +16,11 @@ primitive_info, and checks one known answer of each primitive:
 - primitive_parsenumber: '1.5e2' at the position 1 of 'x1.5e2y', 150.0 and the position 6;
   '-42.' as -42, the point not read; and nothing for '1.5s2';
 - primitive_sha256: the padded block of 'abc' from the index 3 of a ByteArray, whose hash values
-  are FIPS 180-4's digest of 'abc', 16rBA7816BF...F20015AD.
+  are FIPS 180-4's digest of 'abc', 16rBA7816BF...F20015AD;
+- primitive_canunderstand: OrderedCollection has #printOn: (from Object) and not #upCiNoSuchSelector,
+  and nothing when the checks name another method;
+- primitive_implementors: of { Object. Collection. Object class. 3 }, the two that have #printOn:
+  and the index of 3, which is not a behavior.
 Prints
 
 	UtilsPlugin <platform> <protocol> ok
@@ -24,7 +28,7 @@ Prints
 and exits 0; else prints 'UtilsPlugin FAILED ...' or 'UtilsPlugin did not load' (which the
 jobs' grep of 'UtilsPlugin native' does not match) and exits 1."
 
-| lineEnd info fail lf lines state generator fraction bitsOf point outputs stream block |
+| lineEnd info fail lf lines state generator fraction bitsOf point outputs stream block pairs checks |
 lineEnd := OSPlatform current lineEnding.
 Object compile: 'upCiInfo <primitive: ''primitive_info'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Float compile: 'upCiTimes: y plus: z <primitive: ''primitive_fma'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
@@ -40,6 +44,8 @@ SmallInteger compile: 'upCiPrintBase: b length: l mode: m <primitive: ''primitiv
 Float compile: 'upCiPrintMode: m <primitive: ''primitive_printfloat'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 ReadStream compile: 'upCiNextNumberMode: m maxExponent: e <primitive: ''primitive_parsenumber'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
 Object compile: 'upCiSHA256: s bytes: b from: i to: j <primitive: ''primitive_sha256'' module: ''UtilsPlugin''> ^ nil' classified: 'probe'.
+Object compile: 'upCiCanUnderstand: s in: b checks: c <primitive: ''primitive_canunderstand'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
+Object compile: 'upCiImplementorsOf: s in: b from: i to: j checks: c <primitive: ''primitive_implementors'' module: ''UtilsPlugin''> ^ #failed' classified: 'probe'.
 
 fail := [ :message |
 	Stdio stdout nextPutAll: 'UtilsPlugin FAILED '; nextPutAll: message; nextPutAll: lineEnd; flush.
@@ -112,6 +118,25 @@ stream := '-42.' readStream.
 	ifFalse: [ fail value: 'primitive_parsenumber: -42. is not -42 up to the position 3' ].
 ('1.5s2' readStream upCiNextNumberMode: 0 maxExponent: 10000)
 	ifNotNil: [ fail value: 'primitive_parsenumber reads the ScaledDecimal 1.5s2' ].
+#upCiNoSuchSelector basicIdentityHash.
+pairs := [ :class :selectors | (selectors collect: [ :each | { each. class lookupSelector: each } ]) inject: #() into: [ :all :each | all , each ] ].
+checks := { MethodDictionary. Behavior.
+	pairs value: Behavior value: #( #classAndMethodFor:do:ifAbsent: #withAllSuperclassesDo: #superclass #compiledMethodAt:ifPresent: #methodDict ).
+	pairs value: MethodDictionary value: #( #at:ifPresent: #findElementOrNil: #scanFor: #basicAt: ).
+	pairs value: ByteSymbol value: #( #basicIdentityHash ) }.
+(nil upCiCanUnderstand: #printOn: in: OrderedCollection checks: checks) == true
+	ifFalse: [ fail value: 'primitive_canunderstand: OrderedCollection does not have #printOn:' ].
+(nil upCiCanUnderstand: #upCiNoSuchSelector in: OrderedCollection checks: checks) == false
+	ifFalse: [ fail value: 'primitive_canunderstand: OrderedCollection has #upCiNoSuchSelector' ].
+(nil upCiCanUnderstand: #printOn: in: OrderedCollection checks: { MethodDictionary. Behavior. { #methodDict. Object >> #yourself }. checks fourth. checks fifth }) = 0
+	ifFalse: [ fail value: 'primitive_canunderstand: does not answer 0 for checks of another method of Behavior' ].
+checks := { MethodDictionary. Behavior.
+	pairs value: Behavior value: #( #includesSelector: #methodDict #>> #compiledMethodAt: ).
+	pairs value: MethodDictionary value: #( #includesKey: #scanFor: #basicAt: #at: #at:ifAbsent: #findElementOrNil: ).
+	pairs value: ByteSymbol value: #( #basicIdentityHash ) }.
+(nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class. 3. Object } from: 1 to: 5 checks: checks)
+	= { Object. Collection. 4 }
+		ifFalse: [ fail value: 'primitive_implementors answers ' , (nil upCiImplementorsOf: #printOn: in: { Object. Collection. Object class. 3. Object } from: 1 to: 5 checks: checks) printString ].
 
 "the hash values H0..H7 of FIPS 180-4, and the block of 'abc' padded, after two bytes"
 state := WordArray withAll: #( 16r6A09E667 16rBB67AE85 16r3C6EF372 16rA54FF53A 16r510E527F 16r9B05688C 16r1F83D9AB 16r5BE0CD19 ).
