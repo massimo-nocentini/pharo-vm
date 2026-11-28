@@ -324,6 +324,7 @@ on the host: written by Pharo' s4
     # on, SimdCSVPlugin when it turns FEATURE_PLUGIN_SIMDCSV on,
     # Matrix2x3Plugin when it turns FEATURE_PLUGIN_MATRIX2X3 on,
     # BMPReadWriterPlugin when it turns FEATURE_PLUGIN_BMPREADWRITER on,
+    # ZipPlugin when it turns FEATURE_PLUGIN_ZIP on,
     # MD5Plugin when it turns FEATURE_PLUGIN_MD5 on, CairoPlugin
     # when it turns FEATURE_PLUGIN_CAIRO on and its PHARO_CAIRO_PLUGIN_BUILT
     # is not OFF (WASM_CAIRO=OFF leaves the plugin out whatever the cached
@@ -356,6 +357,9 @@ on the host: written by Pharo' s4
 	modules=$((modules + 1))
     fi
     if grep -Eiq '^FEATURE_PLUGIN_BMPREADWRITER:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
+	modules=$((modules + 1))
+    fi
+    if grep -Eiq '^FEATURE_PLUGIN_ZIP:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
 	modules=$((modules + 1))
     fi
     if grep -Eiq '^FEATURE_PLUGIN_MD5:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then

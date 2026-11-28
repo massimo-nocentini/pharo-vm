@@ -1,6 +1,17 @@
 "
 This adds Zip deflating support.
 InflatePlugin should not be translated but this subclass should since it is incorporated within that class's translation process
+
+The primitives answer what the Smalltalk code of the methods that call them answers (the same bytes
+out of ZipWriteStream, the same CRC-32 and Adler-32), and they never read or write outside their
+objects. Each primitive checks the variables of its receiver and arguments before it changes anything,
+and fails on what that Smalltalk code would not do the same way, which then runs instead.
+
+The layout of the receivers is found from their classes: WriteStream (the first class up the chain
+with fewer than 7 instance variables), then DeflateStream or ZipEncoder below it. DeflateStream has
+9 instance variables in Pharo 12 to 14 and 10 in Pharo 15, which added level after blockStart; the
+variables of ZipWriteStream (literals, distances, literalFreq, distanceFreq, litCount, matchCount)
+come right after those of DeflateStream.
 "
 Class {
 	#name : 'DeflatePlugin',
@@ -10,7 +21,6 @@ Class {
 		'zipHashTail',
 		'zipHashValue',
 		'zipBlockPos',
-		'zipBlockStart',
 		'zipLiterals',
 		'zipDistances',
 		'zipLiteralFreq',
@@ -25,7 +35,8 @@ Class {
 		'zipExtraDistanceBits',
 		'zipBaseLength',
 		'zipBaseDistance',
-		'writeStreamInstSize'
+		'writeStreamInstSize',
+		'deflateStreamInstSize'
 	],
 	#classVars : [
 		'DeflateHashBits',
@@ -46,6 +57,20 @@ Class {
 }
 
 { #category : 'translation' }
+DeflatePlugin class >> crc32Table [
+	"The 256 entries of the table of CRC-32 (gzip, PNG and zip: the polynomial 16r04C11DB7,
+	 bits reflected, 16rEDB88320), computed here so that the translation does not depend
+	 on a class of the image that runs it (GZipWriteStream class>>#crcTable is gone)"
+	^(0 to: 255) collect: [:n | | c |
+		c := n.
+		8 timesRepeat:
+			[c := (c bitAnd: 1) = 1
+				ifTrue: [16rEDB88320 bitXor: (c bitShift: -1)]
+				ifFalse: [c bitShift: -1]].
+		c]
+]
+
+{ #category : 'translation' }
 DeflatePlugin class >> declareCVarsIn: cg [
 	super declareCVarsIn: cg. "Required since we share some instVars"
 	cg var: #zipHashHead type: #'unsigned int*'.
@@ -56,7 +81,7 @@ DeflatePlugin class >> declareCVarsIn: cg [
 	cg var: #zipDistanceFreq type: #'unsigned int*'.
 	cg var: #zipMatchLengthCodes type: #'unsigned int' array: ZipWriteStream matchLengthCodes.
 	cg var: #zipDistanceCodes type: #'unsigned int' array: ZipWriteStream distanceCodes.
-	cg var: #zipCrcTable type: #'unsigned int' array: GZipWriteStream crcTable.
+	cg var: #zipCrcTable type: #'unsigned int' array: self crc32Table.
 	cg var: #zipExtraLengthBits type: #'unsigned int' array: ZipWriteStream extraLengthBits.
 	cg var: #zipExtraDistanceBits type: #'unsigned int' array: ZipWriteStream extraDistanceBits.
 	cg var: #zipBaseLength type: #'unsigned int' array: ZipWriteStream baseLength.
@@ -107,11 +132,11 @@ DeflatePlugin >> compare: here with: matchPos min: minLength [
 { #category : 'deflating' }
 DeflatePlugin >> deflateBlock: lastIndex chainLength: chainLength goodMatch: goodMatch [
 	"Continue deflating the receiver's collection from blockPosition to lastIndex.
-	Note that lastIndex must be at least MaxMatch away from the end of collection"
+	Note that lastIndex must be at least MaxMatch away from the end of collection.
+	deflateStateIsValidUpTo:chainLength: has checked the variables this reads."
 	| here matchResult flushNeeded hereMatch hereLength newMatch newLength hasMatch |
 	<inline: false>
 	zipBlockPos > lastIndex ifTrue:[^false]. "Nothing to deflate"
-	zipLiteralCount >= zipLiteralSize ifTrue:[^true].
 	hasMatch := false.
 	here := zipBlockPos.
 	[here <= lastIndex] whileTrue:[
@@ -168,19 +193,60 @@ DeflatePlugin >> deflateBlock: lastIndex chainLength: chainLength goodMatch: goo
 ]
 
 { #category : 'primitive support' }
+DeflatePlugin >> deflateStateIsValidUpTo: lastIndex chainLength: chainLength [
+	"Answer whether deflateBlock: lastIndex chainLength: chainLength goodMatch: stays inside its
+	 objects and computes what DeflateStream>>#deflateBlock:chainLength:goodMatch: computes, so that
+	 the primitive fails before it changes anything rather than halfway.
+	 - The Smalltalk code passes position - 1 at most as lastIndex, and stops MaxMatch + 2 bytes before
+	   writeLimit (the size of the collection): the bytes read are those up to lastIndex + MaxMatch + 1.
+	 - findMatch: answers a position in 16 bits: the collection has 2 * WindowSize bytes.
+	 - The hash tables hold positions before blockPosition (or 0, which is never a match): the strings
+	   inserted so far. Then every match is before the position it is compared with.
+	 - A chain is followed chainLength times at most: the levels of Pharo 15 use 4096 at most;
+	   longer ones are left to the Smalltalk code, which can be interrupted."
+	| entry |
+	<inline: false>
+	<var: #entry type: #sqInt>
+	(zipHashValue >= 0 and: [zipHashValue <= DeflateHashMask]) ifFalse: [^false].
+	(zipLiteralCount >= 0 and: [zipLiteralCount < zipLiteralSize]) ifFalse: [^false].
+	(zipMatchCount >= 0 and: [zipMatchCount <= zipLiteralCount]) ifFalse: [^false].
+	zipBlockPos >= 0 ifFalse: [^false].
+	zipBlockPos > lastIndex ifTrue: [^true]. "Nothing to deflate: nothing is read"
+	(lastIndex < zipPosition
+	 and: [zipPosition <= zipCollectionSize
+	 and: [lastIndex + DeflateMaxMatch + 2 <= zipCollectionSize
+	 and: [zipCollectionSize <= (DeflateWindowSize * 2)
+	 and: [chainLength <= DeflateWindowSize]]]]) ifFalse: [^false].
+	0 to: DeflateHashTableSize - 1 do:
+		[:i| entry := zipHashHead at: i.
+		 (entry = 0 or: [entry < zipBlockPos]) ifFalse: [^false]].
+	0 to: DeflateWindowSize - 1 do:
+		[:i| entry := zipHashTail at: i.
+		 (entry = 0 or: [entry < zipBlockPos]) ifFalse: [^false]].
+	^true
+]
+
+{ #category : 'primitive support' }
 DeflatePlugin >> determineSizeOfWriteStream: rcvr [
-	"Determine the inst size of the class above DeflateStream or
-	 ZipEncoder by looking for the first class whose inst size is less than 7."
-	| class |
+	"Determine the inst size of the class above DeflateStream or ZipEncoder (WriteStream)
+	 by looking for the first class whose inst size is less than 7, and that of the class
+	 just below it (DeflateStream or ZipEncoder): DeflateStream has 9 instance variables in
+	 Pharo 12 to 14 and 10 in Pharo 15 (level, after blockStart), and the variables of
+	 ZipWriteStream follow them. Both are computed for each receiver: sizes remembered
+	 from an earlier receiver would be wrong for a receiver of another layout."
+	| class subclass |
 	class := interpreterProxy fetchClassOf: rcvr.
+	subclass := interpreterProxy nilObject.
 	[class ~= interpreterProxy nilObject
 	 and: [(interpreterProxy instanceSizeOf: class) >= 7]] whileTrue:
-		[class := interpreterProxy superclassOf: class].
-	class = interpreterProxy nilObject ifTrue:
+		[subclass := class.
+		 class := interpreterProxy superclassOf: class].
+	(class = interpreterProxy nilObject
+	 or: [subclass = interpreterProxy nilObject]) ifTrue:
 		[^false].
 	writeStreamInstSize := interpreterProxy instanceSizeOf: class.
+	deflateStreamInstSize := interpreterProxy instanceSizeOf: subclass.
 	^true
-
 ]
 
 { #category : 'encoding' }
@@ -216,6 +282,34 @@ DeflatePlugin >> encodeMatch: length distance: dist [
 			and:[self shouldFlush]]
 ]
 
+{ #category : 'primitive support' }
+DeflatePlugin >> encodeMatchMethodOf: rcvr [
+	"Answer the method encodeMatch:distance: that the class of rcvr has or inherits
+	 (that of ZipWriteStream), or nilObject. The method dictionary of a class is its
+	 second variable, and keeps its methods in its second variable (array) and its
+	 selectors from its third on, as the lookup of the VM finds them."
+	| class dict methods key name |
+	<inline: false>
+	<var: #name type: #'char *'>
+	name := 'encodeMatch:distance:'.
+	class := interpreterProxy fetchClassOf: rcvr.
+	[class ~= interpreterProxy nilObject] whileTrue:
+		[dict := interpreterProxy fetchPointer: 1 ofObject: class.
+		 ((interpreterProxy isPointers: dict)
+		  and: [(interpreterProxy slotSizeOf: dict) > 2]) ifTrue:
+			[methods := interpreterProxy fetchPointer: 1 ofObject: dict.
+			 ((interpreterProxy isPointers: methods)
+			  and: [(interpreterProxy slotSizeOf: methods) >= ((interpreterProxy slotSizeOf: dict) - 2)]) ifTrue:
+				[2 to: (interpreterProxy slotSizeOf: dict) - 1 do:
+					[:i| key := interpreterProxy fetchPointer: i ofObject: dict.
+					 ((interpreterProxy isBytes: key)
+					  and: [(interpreterProxy byteSizeOf: key) = 21
+					  and: [(self strncmp: name _: (interpreterProxy firstIndexableField: key) _: 21) = 0]]) ifTrue:
+						[^interpreterProxy fetchPointer: i - 2 ofObject: methods]]]].
+		 class := interpreterProxy superclassOf: class].
+	^interpreterProxy nilObject
+]
+
 { #category : 'deflating' }
 DeflatePlugin >> findMatch: here lastLength: lastLength lastMatch: lastMatch chainLength: maxChainLength goodMatch: goodMatch [
 	"Find the longest match for the string starting at here.
@@ -224,6 +318,7 @@ DeflatePlugin >> findMatch: here lastLength: lastLength lastMatch: lastMatch cha
 	Stop if a match of at least goodMatch size has been found."
 	| matchResult matchPos distance chainLength limit bestLength length |
 	<inline: false>
+	<var: #matchPos type: #sqInt>
 	"Compute the default match result"
 	matchResult := (lastLength bitShift: 16) bitOr: lastMatch.
 
@@ -268,12 +363,17 @@ DeflatePlugin >> findMatch: here lastLength: lastLength lastMatch: lastMatch cha
 		"Compare with previous entry in hash chain"
 		matchPos := zipHashTail at: (matchPos bitAnd: DeflateWindowMask).
 		matchPos <= limit ifTrue:[^matchResult]. "Match position is too old"
+		"deflateStateIsValidUpTo:chainLength: checked that the tables hold no position at or
+		 after here; stopping there keeps every read inside the collection anyway"
+		matchPos >= here ifTrue:[^matchResult].
 	].
+	^matchResult
 ]
 
 { #category : 'initialize-release' }
 DeflatePlugin >> initialize [
 	writeStreamInstSize := 0.
+	deflateStreamInstSize := 0.
 	super initialize
 ]
 
@@ -292,99 +392,143 @@ DeflatePlugin >> insertStringAt: here [
 ]
 
 { #category : 'primitive support' }
-DeflatePlugin >> loadDeflateStreamFrom: rcvr [
-	| oop |
+DeflatePlugin >> lengthCodeOf258In: table [
+	"Answer the code that table, the MatchLengthCodes of ZipConstants, gives a match of
+	 258 bytes, or 0 when table is not that one: a WordArray of 256 codes equal to
+	 zipMatchLengthCodes but for its last, which is 284 in Pharo 12 to 14 (sent with 5 extra
+	 bits of 31, which inflaters read as 258) and 285 in Pharo 15, as in RFC 1951"
+	| codes code |
 	<inline: false>
-	((interpreterProxy isPointers: rcvr)
-	 and: [(interpreterProxy slotSizeOf: rcvr) >= 15]) ifFalse:
-		[^false].
+	<var: #codes type: #'unsigned int *'>
+	((interpreterProxy isWords: table)
+	 and: [(interpreterProxy slotSizeOf: table) = 256]) ifFalse:
+		[^0].
+	codes := interpreterProxy firstIndexableField: table.
+	0 to: 254 do:
+		[:i| (codes at: i) = (zipMatchLengthCodes at: i) ifFalse:
+			[^0]].
+	code := codes at: 255.
+	(code = 284 or: [code = 285]) ifFalse:
+		[^0].
+	^code
+]
+
+{ #category : 'primitive support' }
+DeflatePlugin >> loadDeflateStreamFrom: rcvr [
+	"Load the variables of the ZipWriteStream rcvr: those of WriteStream, then hashHead,
+	 hashTail, hashValue, blockPosition and blockStart from writeStreamInstSize on, then
+	 literals, distances, literalFreq, distanceFreq, litCount and matchCount from
+	 deflateStreamInstSize on. Answer 0, or the error code of the primitive's failure."
+	| oop base hashHead hashTail literals distances literalFreq distanceFreq |
+	<inline: false>
+	(interpreterProxy isPointers: rcvr) ifFalse:
+		[^PrimErrBadReceiver].
+	(self determineSizeOfWriteStream: rcvr) ifFalse:
+		[^PrimErrBadReceiver].
+	base := deflateStreamInstSize.
+	(base >= (writeStreamInstSize + 5)
+	 and: [(interpreterProxy slotSizeOf: rcvr) >= (base + 6)]) ifFalse:
+		[^PrimErrBadReceiver].
 	oop := interpreterProxy fetchPointer: 0 ofObject: rcvr.
 	(interpreterProxy isBytes: oop) ifFalse:
-		[^false].
-	writeStreamInstSize = 0 ifTrue:
-		[(self determineSizeOfWriteStream: rcvr) ifFalse:
-			[^false].
-		 "If the receiver wasn't valid then we derived writeStreamInstSize from an invalid source.  discard it."
-		 (interpreterProxy slotSizeOf: rcvr) < (writeStreamInstSize + 5) ifTrue:
-			[writeStreamInstSize := 0.
-			 ^false]].
+		[^PrimErrBadReceiver].
 	zipCollection := interpreterProxy firstIndexableField: oop.
 	zipCollectionSize := interpreterProxy byteSizeOf: oop.
-
 	zipPosition := interpreterProxy fetchInteger: 1 ofObject: rcvr.
-	zipReadLimit := interpreterProxy fetchInteger: 2 ofObject: rcvr.
-	"zipWriteLimit := interpreterProxy fetchInteger: 3 ofObject: rcvr."
 
-	oop := interpreterProxy fetchPointer: writeStreamInstSize + 0 ofObject: rcvr.
-	((interpreterProxy isWords: oop)
-	 and: [(interpreterProxy slotSizeOf: oop) = DeflateHashTableSize]) ifFalse:
-		[^false].
-	zipHashHead := interpreterProxy firstIndexableField: oop.
-	oop := interpreterProxy fetchPointer: writeStreamInstSize + 1 ofObject: rcvr.
-	((interpreterProxy isWords: oop)
-	 and: [(interpreterProxy slotSizeOf: oop) = DeflateWindowSize]) ifFalse:
-		[^false].
-	zipHashTail := interpreterProxy firstIndexableField: oop.
+	hashHead := interpreterProxy fetchPointer: writeStreamInstSize + 0 ofObject: rcvr.
+	((interpreterProxy isWords: hashHead)
+	 and: [(interpreterProxy slotSizeOf: hashHead) = DeflateHashTableSize]) ifFalse:
+		[^PrimErrBadReceiver].
+	hashTail := interpreterProxy fetchPointer: writeStreamInstSize + 1 ofObject: rcvr.
+	((interpreterProxy isWords: hashTail)
+	 and: [(interpreterProxy slotSizeOf: hashTail) = DeflateWindowSize]) ifFalse:
+		[^PrimErrBadReceiver].
 	zipHashValue := interpreterProxy fetchInteger: writeStreamInstSize + 2 ofObject: rcvr.
 	zipBlockPos := interpreterProxy fetchInteger: writeStreamInstSize + 3 ofObject: rcvr.
-	"zipBlockStart := interpreterProxy fetchInteger: writeStreamInstSize + 4 ofObject: rcvr."
-	oop := interpreterProxy fetchPointer: writeStreamInstSize + 5 ofObject: rcvr.
-	(interpreterProxy isBytes: oop) ifFalse:
-		[^false].
-	zipLiteralSize := interpreterProxy slotSizeOf: oop.
-	zipLiterals := interpreterProxy firstIndexableField: oop.
+	"blockStart, at writeStreamInstSize + 4, is not used"
 
-	oop := interpreterProxy fetchPointer: writeStreamInstSize + 6 ofObject: rcvr.
-	((interpreterProxy isWords: oop)
-	 and: [(interpreterProxy slotSizeOf: oop) >= zipLiteralSize]) ifFalse:
-		[^false].
-	zipDistances := interpreterProxy firstIndexableField: oop.
+	literals := interpreterProxy fetchPointer: base + 0 ofObject: rcvr.
+	(interpreterProxy isBytes: literals) ifFalse:
+		[^PrimErrBadReceiver].
+	zipLiteralSize := interpreterProxy byteSizeOf: literals.
+	distances := interpreterProxy fetchPointer: base + 1 ofObject: rcvr.
+	((interpreterProxy isWords: distances)
+	 and: [(interpreterProxy slotSizeOf: distances) >= zipLiteralSize]) ifFalse:
+		[^PrimErrBadReceiver].
+	literalFreq := interpreterProxy fetchPointer: base + 2 ofObject: rcvr.
+	((interpreterProxy isWords: literalFreq)
+	 and: [(interpreterProxy slotSizeOf: literalFreq) = DeflateMaxLiteralCodes]) ifFalse:
+		[^PrimErrBadReceiver].
+	distanceFreq := interpreterProxy fetchPointer: base + 3 ofObject: rcvr.
+	((interpreterProxy isWords: distanceFreq)
+	 and: [(interpreterProxy slotSizeOf: distanceFreq) = DeflateMaxDistanceCodes]) ifFalse:
+		[^PrimErrBadReceiver].
+	zipLiteralCount := interpreterProxy fetchInteger: base + 4 ofObject: rcvr.
+	zipMatchCount := interpreterProxy fetchInteger: base + 5 ofObject: rcvr.
+	interpreterProxy failed ifTrue:
+		[^PrimErrBadReceiver].
 
-	oop := interpreterProxy fetchPointer: writeStreamInstSize + 7 ofObject: rcvr.
-	((interpreterProxy isWords: oop)
-	 and: [(interpreterProxy slotSizeOf: oop) = DeflateMaxLiteralCodes]) ifFalse:
-		[^false].
-	zipLiteralFreq := interpreterProxy firstIndexableField: oop.
-
-	oop := interpreterProxy fetchPointer: writeStreamInstSize + 8 ofObject: rcvr.
-	((interpreterProxy isWords: oop)
-	 and: [(interpreterProxy slotSizeOf: oop) = DeflateMaxDistanceCodes]) ifFalse:
-		[^false].
-	zipDistanceFreq := interpreterProxy firstIndexableField: oop.
-
-	zipLiteralCount := interpreterProxy fetchInteger: writeStreamInstSize + 9 ofObject: rcvr.
-	zipMatchCount := interpreterProxy fetchInteger: writeStreamInstSize + 10 ofObject: rcvr.
-
-	^interpreterProxy failed not
+	"The primitive writes into the receiver, the hash tables, the literals, the distances and
+	 the frequencies, and it follows the hash tables while it writes the distances"
+	((interpreterProxy isOopImmutable: rcvr)
+	 or: [(interpreterProxy isOopImmutable: hashHead)
+	 or: [(interpreterProxy isOopImmutable: hashTail)
+	 or: [(interpreterProxy isOopImmutable: literals)
+	 or: [(interpreterProxy isOopImmutable: distances)
+	 or: [(interpreterProxy isOopImmutable: literalFreq)
+	 or: [interpreterProxy isOopImmutable: distanceFreq]]]]]]) ifTrue:
+		[^PrimErrNoModification].
+	(hashHead = hashTail
+	 or: [distances = hashHead
+	 or: [distances = hashTail]]) ifTrue:
+		[^PrimErrBadReceiver].
+	zipHashHead := interpreterProxy firstIndexableField: hashHead.
+	zipHashTail := interpreterProxy firstIndexableField: hashTail.
+	zipLiterals := interpreterProxy firstIndexableField: literals.
+	zipDistances := interpreterProxy firstIndexableField: distances.
+	zipLiteralFreq := interpreterProxy firstIndexableField: literalFreq.
+	zipDistanceFreq := interpreterProxy firstIndexableField: distanceFreq.
+	^0
 ]
 
 { #category : 'primitive support' }
 DeflatePlugin >> loadZipEncoderFrom: rcvr [
+	"Load the variables of the ZipEncoder rcvr: those of WriteStream, then bitBuffer and
+	 bitPosition from writeStreamInstSize on. Answer 0, or the error code of the primitive's
+	 failure. The bits not yet written are fewer than 57 (sendBlock:with:with:with: leaves 55 at
+	 most), below 1 << bitPosition, as the Smalltalk code leaves them."
 	| oop |
 	<inline: false>
-	writeStreamInstSize = 0 ifTrue:
-		[(self determineSizeOfWriteStream: rcvr) ifFalse:
-			[^false].
-		 "If the receiver wasn't valid then we derived writeStreamInstSize from an invalid source.  discard it."
-		 (interpreterProxy slotSizeOf: rcvr) < (writeStreamInstSize + 3) ifTrue:
-			[writeStreamInstSize := 0.
-			 ^false]].
-	((interpreterProxy isPointers: rcvr)
-	 and: [(interpreterProxy slotSizeOf: rcvr) >= (writeStreamInstSize + 3)]) ifFalse:
-		[^false].
+	(interpreterProxy isPointers: rcvr) ifFalse:
+		[^PrimErrBadReceiver].
+	(self determineSizeOfWriteStream: rcvr) ifFalse:
+		[^PrimErrBadReceiver].
+	(interpreterProxy slotSizeOf: rcvr) >= (writeStreamInstSize + 2) ifFalse:
+		[^PrimErrBadReceiver].
 	oop := interpreterProxy fetchPointer: 0 ofObject: rcvr.
 	(interpreterProxy isBytes: oop) ifFalse:
-		[^interpreterProxy primitiveFail].
+		[^PrimErrBadReceiver].
+	((interpreterProxy isOopImmutable: rcvr)
+	 or: [interpreterProxy isOopImmutable: oop]) ifTrue:
+		[^PrimErrNoModification].
 	zipCollection := interpreterProxy firstIndexableField: oop.
 	zipCollectionSize := interpreterProxy byteSizeOf: oop.
 
 	zipPosition := interpreterProxy fetchInteger: 1 ofObject: rcvr.
-	zipReadLimit := interpreterProxy fetchInteger: 2 ofObject: rcvr.
 	"zipWriteLimit := interpreterProxy fetchInteger: 3 ofObject: rcvr."
-	zipBitBuf := interpreterProxy fetchInteger: writeStreamInstSize + 1 ofObject: rcvr.
-	zipBitPos := interpreterProxy fetchInteger: writeStreamInstSize + 2 ofObject: rcvr.
-
-	^interpreterProxy failed not
+	zipBitBuf := interpreterProxy fetchInteger: writeStreamInstSize + 0 ofObject: rcvr.
+	zipBitPos := interpreterProxy fetchInteger: writeStreamInstSize + 1 ofObject: rcvr.
+	interpreterProxy failed ifTrue:
+		[^PrimErrBadReceiver].
+	(zipPosition >= 0
+	 and: [zipPosition <= zipCollectionSize
+	 and: [zipBitPos >= 0
+	 and: [zipBitPos <= 56
+	 and: [zipBitBuf >= 0
+	 and: [(zipBitBuf >> zipBitPos) = 0]]]]]) ifFalse:
+		[^PrimErrBadReceiver].
+	^0
 ]
 
 { #category : 'encoding' }
@@ -392,24 +536,32 @@ DeflatePlugin >> nextZipBits: nBits put: value [
 	"Require:
 		zipCollection, zipCollectionSize, zipPosition,
 		zipBitBuf, zipBitPos.
-	"
+	 Answer false, having written nothing, when value does not fit in nBits bits (the
+	 Smalltalk code would mix it with the next bits), when nBits is above 16 (no code of
+	 deflate has more than 15 bits), or when the bits not yet written would pass 56: they
+	 are 55 at most when sendBlock:with:with:with: stops because the collection is full."
 	<inline: true>
-	(value >= 0 and:[(1 << nBits) > value])
-		ifFalse:[^interpreterProxy primitiveFail].
-	zipBitBuf := zipBitBuf bitOr: value << zipBitPos.
+	(value >= 0
+	 and: [nBits >= 0
+	 and: [nBits <= 16
+	 and: [(1 << nBits) > value
+	 and: [zipBitPos + nBits <= 56]]]])
+		ifFalse:[^false].
+	"in 64 bits: zipBitPos may be above 31"
+	zipBitBuf := zipBitBuf bitOr: (self cCoerce: value to: #usqInt) << zipBitPos.
 	zipBitPos := zipBitPos + nBits.
 	[zipBitPos >= 8 and:[zipPosition < zipCollectionSize]] whileTrue:[
 		zipCollection at: zipPosition put: (zipBitBuf bitAnd: 255).
 		zipPosition := zipPosition + 1.
 		zipBitBuf := zipBitBuf >> 8.
 		zipBitPos := zipBitPos - 8].
-
+	^true
 ]
 
 { #category : 'primitives' }
 DeflatePlugin >> primitiveDeflateBlock [
 	"Primitive. Deflate the current contents of the receiver."
-	| goodMatch chainLength lastIndex rcvr result |
+	| goodMatch chainLength lastIndex rcvr result error |
 	<export: true>
 	<inline: false>
 	interpreterProxy methodArgumentCount = 3
@@ -422,15 +574,20 @@ DeflatePlugin >> primitiveDeflateBlock [
 	self cCode:'' inSmalltalk:[
 		zipMatchLengthCodes := CArrayAccessor on: ZipWriteStream matchLengthCodes.
 		zipDistanceCodes := CArrayAccessor on: ZipWriteStream distanceCodes].
-	(self loadDeflateStreamFrom: rcvr)
-		ifFalse:[^interpreterProxy primitiveFail].
+	error := self loadDeflateStreamFrom: rcvr.
+	error = 0 ifFalse:
+		[^interpreterProxy primitiveFailFor: error].
+	(self deflateStateIsValidUpTo: lastIndex chainLength: chainLength) ifFalse:
+		[^interpreterProxy primitiveFail].
+	"The literal frequencies count the codes of ZipWriteStream>>#encodeMatch:distance:"
+	(self useLengthCodesReadBy: (self encodeMatchMethodOf: rcvr)) ifFalse:
+		[^interpreterProxy primitiveFail].
 	result := self deflateBlock: lastIndex chainLength: chainLength goodMatch: goodMatch.
-	interpreterProxy failed ifFalse:[
-		"Store back modified values"
-		interpreterProxy storeInteger: writeStreamInstSize + 2 ofObject: rcvr withValue: zipHashValue.
-		interpreterProxy storeInteger: writeStreamInstSize + 3 ofObject: rcvr withValue: zipBlockPos.
-		interpreterProxy storeInteger: writeStreamInstSize + 9 ofObject: rcvr withValue: zipLiteralCount.
-		interpreterProxy storeInteger: writeStreamInstSize + 10 ofObject: rcvr withValue: zipMatchCount].
+	"Store back modified values"
+	interpreterProxy storeInteger: writeStreamInstSize + 2 ofObject: rcvr withValue: zipHashValue.
+	interpreterProxy storeInteger: writeStreamInstSize + 3 ofObject: rcvr withValue: zipBlockPos.
+	interpreterProxy storeInteger: deflateStreamInstSize + 4 ofObject: rcvr withValue: zipLiteralCount.
+	interpreterProxy storeInteger: deflateStreamInstSize + 5 ofObject: rcvr withValue: zipMatchCount.
 	interpreterProxy failed ifFalse:[
 		interpreterProxy pop: 4.
 		interpreterProxy pushBool: result.
@@ -442,7 +599,8 @@ DeflatePlugin >> primitiveDeflateUpdateHashTable [
 	"Primitive. Update the hash tables after data has been moved by delta."
 	| delta table tableSize tablePtr entry |
 	<export: true>
-	<var: #tablePtr type:'int *'>
+	<var: #tablePtr type: #'unsigned int *'>
+	<var: #entry type: #sqInt>
 	interpreterProxy methodArgumentCount = 2
 		ifFalse:[^interpreterProxy primitiveFail].
 	delta := interpreterProxy stackIntegerValue: 0.
@@ -450,6 +608,11 @@ DeflatePlugin >> primitiveDeflateUpdateHashTable [
 	interpreterProxy failed ifTrue:[^nil].
 	(interpreterProxy isWords: table)
 		ifFalse:[^interpreterProxy primitiveFail].
+	"A negative delta (which the Smalltalk code never passes) could need more than 32 bits"
+	delta < 0
+		ifTrue:[^interpreterProxy primitiveFail].
+	(interpreterProxy isOopImmutable: table)
+		ifTrue:[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 	tableSize := interpreterProxy slotSizeOf: table.
 	tablePtr := interpreterProxy firstIndexableField: table.
 	0 to: tableSize-1 do:[:i|
@@ -462,7 +625,7 @@ DeflatePlugin >> primitiveDeflateUpdateHashTable [
 
 { #category : 'primitives' }
 DeflatePlugin >> primitiveUpdateAdler32 [
-	"Primitive. Update a 32bit CRC value."
+	"Primitive. Update an Adler-32 checksum (RFC 1950)."
 	| collection stopIndex startIndex length bytePtr s1 adler32 s2 b |
 	<export: true>
 	<var: #adler32 type:'unsigned int '>
@@ -474,6 +637,10 @@ DeflatePlugin >> primitiveUpdateAdler32 [
 	startIndex := interpreterProxy stackIntegerValue: 2.
 	adler32 := interpreterProxy positive32BitValueOf: (interpreterProxy stackValue: 3).
 	interpreterProxy failed ifTrue:[^0].
+	"An empty range answers the sum unchanged, as the Smalltalk code does without reading the collection"
+	stopIndex < startIndex ifTrue:
+		[interpreterProxy pop: 5 thenPush: (interpreterProxy positive32BitIntegerFor: adler32).
+		 ^0].
 	((interpreterProxy isBytes: collection) and:[stopIndex >= startIndex and:[startIndex > 0]])
 		ifFalse:[^interpreterProxy primitiveFail].
 	length := interpreterProxy byteSizeOf: collection.
@@ -507,12 +674,16 @@ DeflatePlugin >> primitiveUpdateGZipCrc32 [
 	startIndex := interpreterProxy stackIntegerValue: 2.
 	crc := interpreterProxy positive32BitValueOf: (interpreterProxy stackValue: 3).
 	interpreterProxy failed ifTrue: [^self].
+	"An empty range answers the CRC unchanged, as the Smalltalk code does without reading the collection"
+	stopIndex < startIndex ifTrue:
+		[interpreterProxy pop: 5 thenPush: (interpreterProxy stackValue: 3).
+		 ^self].
 	((interpreterProxy isBytes: collection) and:[stopIndex >= startIndex and:[startIndex > 0]])
 		ifFalse:[^interpreterProxy primitiveFail].
 	length := interpreterProxy byteSizeOf: collection.
 	(stopIndex <= length) ifFalse:[^interpreterProxy primitiveFail].
 	bytePtr := interpreterProxy firstIndexableField: collection.
-	self cCode:'' inSmalltalk:[zipCrcTable := CArrayAccessor on: GZipWriteStream crcTable].
+	self cCode:'' inSmalltalk:[zipCrcTable := CArrayAccessor on: self class crc32Table].
 	startIndex := startIndex - 1.
 	stopIndex := stopIndex - 1.
 	startIndex to: stopIndex do:
@@ -525,7 +696,7 @@ DeflatePlugin >> primitiveUpdateGZipCrc32 [
 
 { #category : 'primitives' }
 DeflatePlugin >> primitiveZipSendBlock [
-	| distTree litTree distStream litStream rcvr result |
+	| distTree litTree distStream litStream rcvr result error |
 	<export: true>
 	interpreterProxy methodArgumentCount = 4 
 		ifFalse:[^interpreterProxy primitiveFail].
@@ -535,8 +706,9 @@ DeflatePlugin >> primitiveZipSendBlock [
 	litStream := interpreterProxy stackObjectValue: 3.
 	rcvr := interpreterProxy stackObjectValue: 4.
 	interpreterProxy failed ifTrue:[^nil].
-	(self loadZipEncoderFrom: rcvr)
-		ifFalse:[^interpreterProxy primitiveFail].
+	error := self loadZipEncoderFrom: rcvr.
+	error = 0 ifFalse:
+		[^interpreterProxy primitiveFailFor: error].
 	((interpreterProxy isPointers: distTree) and:[
 		(interpreterProxy slotSizeOf: distTree) >= 2])
 			ifFalse:[^interpreterProxy primitiveFail].
@@ -549,6 +721,10 @@ DeflatePlugin >> primitiveZipSendBlock [
 	((interpreterProxy isPointers: distStream) and:[
 		(interpreterProxy slotSizeOf: distStream) >= 3])
 			ifFalse:[^interpreterProxy primitiveFail].
+	"The positions of both streams are written back"
+	((interpreterProxy isOopImmutable: litStream)
+	 or: [interpreterProxy isOopImmutable: distStream])
+			ifTrue:[^interpreterProxy primitiveFailFor: PrimErrNoModification].
 	self cCode:'' inSmalltalk:[
 		zipMatchLengthCodes := CArrayAccessor on: ZipWriteStream matchLengthCodes.
 		zipDistanceCodes := CArrayAccessor on: ZipWriteStream distanceCodes.
@@ -556,11 +732,15 @@ DeflatePlugin >> primitiveZipSendBlock [
 		zipExtraDistanceBits := CArrayAccessor on: ZipWriteStream extraDistanceBits.
 		zipBaseLength := CArrayAccessor on: ZipWriteStream baseLength.
 		zipBaseDistance := CArrayAccessor on: ZipWriteStream baseDistance].
+	"The codes of the matches are those of the Smalltalk code of this method"
+	(self useLengthCodesReadBy: interpreterProxy primitiveMethod) ifFalse:
+		[^interpreterProxy primitiveFail].
 	result := self sendBlock: litStream with: distStream with: litTree with: distTree.
 	interpreterProxy failed ifFalse:[
+		"bitBuffer and bitPosition follow the variables of WriteStream"
 		interpreterProxy storeInteger: 1 ofObject: rcvr withValue: zipPosition.
-		interpreterProxy storeInteger: readStreamInstSize + 1 ofObject: rcvr withValue: zipBitBuf.
-		interpreterProxy storeInteger: readStreamInstSize + 2 ofObject: rcvr withValue: zipBitPos.
+		interpreterProxy storeInteger: writeStreamInstSize + 0 ofObject: rcvr withValue: zipBitBuf.
+		interpreterProxy storeInteger: writeStreamInstSize + 1 ofObject: rcvr withValue: zipBitPos.
 	].
 	interpreterProxy failed ifFalse:[
 		interpreterProxy pop: 5. "rcvr + args"
@@ -573,7 +753,8 @@ DeflatePlugin >> sendBlock: literalStream with: distanceStream with: litTree wit
 	"Require: 
 		zipCollection, zipCollectionSize, zipPosition,
 		zipBitBuf, zipBitPos.
-	"
+	 When it fails, it has written only into the encoder's collection past its position, which the
+	 Smalltalk code writes again."
 	| oop litPos litLimit litArray distArray lit dist sum llBitLengths llCodes distBitLengths distCodes code extra litBlCount distBlCount |
 	<var: #litArray type: #'unsigned char *'>
 	<var: #distArray type: #'unsigned int *'>
@@ -581,12 +762,16 @@ DeflatePlugin >> sendBlock: literalStream with: distanceStream with: litTree wit
 	<var: #llCodes type: #'unsigned int *'>
 	<var: #distBitLengths type: #'unsigned int *'>
 	<var: #distCodes type: #'unsigned int *'>
+	<var: #lit type: #sqInt>
+	<var: #dist type: #sqInt>
 	oop := interpreterProxy fetchPointer: 0 ofObject: literalStream.
 	litPos := interpreterProxy fetchInteger: 1 ofObject: literalStream.
 	litLimit := interpreterProxy fetchInteger: 2 ofObject: literalStream.
-	(litPos <= litLimit
+	(interpreterProxy failed not
+	 and: [litPos >= 0
+	 and: [litPos <= litLimit
 	 and: [(interpreterProxy isBytes: oop)
-	 and: [litLimit <= (interpreterProxy byteSizeOf: oop)]]) ifFalse:
+	 and: [litLimit <= (interpreterProxy byteSizeOf: oop)]]]]) ifFalse:
 		[^interpreterProxy primitiveFail].
 	litArray := interpreterProxy firstIndexableField: oop.
 
@@ -596,6 +781,7 @@ DeflatePlugin >> sendBlock: literalStream with: distanceStream with: litTree wit
 	 and: [(interpreterProxy fetchInteger: 1 ofObject: distanceStream) = litPos
 	 and: [(interpreterProxy fetchInteger: 2 ofObject: distanceStream) = litLimit]]]) ifFalse:
 		[^interpreterProxy primitiveFail].
+	interpreterProxy failed ifTrue: [^nil].
 	distArray := interpreterProxy firstIndexableField: oop.
 
 	oop := interpreterProxy fetchPointer: 0 ofObject: litTree.
@@ -622,7 +808,8 @@ DeflatePlugin >> sendBlock: literalStream with: distanceStream with: litTree wit
 		[^interpreterProxy primitiveFail].
 	distCodes := interpreterProxy firstIndexableField: oop.
 
-	self nextZipBits: 0 put: 0. "Flush pending bits if necessary"
+	(self nextZipBits: 0 put: 0) ifFalse: "Flush pending bits if necessary"
+		[^interpreterProxy primitiveFail].
 	sum := 0.
 	[litPos < litLimit and:[zipPosition + 4 < zipCollectionSize]] whileTrue:[
 		lit := litArray at: litPos.
@@ -631,28 +818,33 @@ DeflatePlugin >> sendBlock: literalStream with: distanceStream with: litTree wit
 		dist = 0 ifTrue:["literal"
 			sum := sum + 1.
 			lit < litBlCount ifFalse:[^interpreterProxy primitiveFail].
-			self nextZipBits: (llBitLengths at: lit) put: (llCodes at: lit).
+			(self nextZipBits: (llBitLengths at: lit) put: (llCodes at: lit)) ifFalse:
+				[^interpreterProxy primitiveFail].
 		] ifFalse:["match"
 			sum := sum + lit + DeflateMinMatch.
 			lit < 256 ifFalse:[^interpreterProxy primitiveFail].
 			code := zipMatchLengthCodes at: lit.
 			code < litBlCount ifFalse:[^interpreterProxy primitiveFail].
-			self nextZipBits: (llBitLengths at: code) put: (llCodes at: code).
+			(self nextZipBits: (llBitLengths at: code) put: (llCodes at: code)) ifFalse:
+				[^interpreterProxy primitiveFail].
 			extra := zipExtraLengthBits at: code - 257.
 			extra = 0 ifFalse:[
 				lit := lit - (zipBaseLength at: code - 257).
-				self nextZipBits: extra put: lit].
+				(self nextZipBits: extra put: lit) ifFalse:
+					[^interpreterProxy primitiveFail]].
 			dist := dist - 1.
 			dist < 16r8000 ifFalse:[^interpreterProxy primitiveFail].
 			dist < 256
 				ifTrue:[code := zipDistanceCodes at: dist]
 				ifFalse:[code := zipDistanceCodes at: 256 + (dist >> 7)].
 			code < distBlCount ifFalse:[^interpreterProxy primitiveFail].
-			self nextZipBits: (distBitLengths at: code) put: (distCodes at: code).
+			(self nextZipBits: (distBitLengths at: code) put: (distCodes at: code)) ifFalse:
+				[^interpreterProxy primitiveFail].
 			extra := zipExtraDistanceBits at: code.
 			extra = 0 ifFalse:[
 				dist := dist - (zipBaseDistance at: code).
-				self nextZipBits: extra put: dist].
+				(self nextZipBits: extra put: dist) ifFalse:
+					[^interpreterProxy primitiveFail]].
 		].
 	].
 	interpreterProxy failed ifTrue:[^nil].
@@ -693,4 +885,26 @@ DeflatePlugin >> updateHash: nextValue [
 DeflatePlugin >> updateHashAt: here [
 	"Update the hash value at position here (one based)"
 	^self updateHash: (zipCollection at: here)
+]
+
+{ #category : 'primitive support' }
+DeflatePlugin >> useLengthCodesReadBy: methodOop [
+	"Make zipMatchLengthCodes the MatchLengthCodes of the image, which the method methodOop
+	 reads (one of its literals is that class variable, a WordArray that is its second variable),
+	 so that a match of 258 bytes has the code of the Smalltalk code. Answer false when the
+	 method reads no such table: the Smalltalk code may then encode the matches otherwise."
+	| lit code |
+	<inline: false>
+	(methodOop ~= interpreterProxy nilObject
+	 and: [(interpreterProxy fetchClassOf: methodOop) = (interpreterProxy fetchClassOf: interpreterProxy primitiveMethod)]) ifFalse:
+		[^false].
+	0 to: (interpreterProxy literalCountOf: methodOop) - 1 do:
+		[:i| lit := interpreterProxy literal: i ofMethod: methodOop.
+		 ((interpreterProxy isPointers: lit)
+		  and: [(interpreterProxy slotSizeOf: lit) >= 2]) ifTrue:
+			[code := self lengthCodeOf258In: (interpreterProxy fetchPointer: 1 ofObject: lit).
+			 code > 0 ifTrue:
+				[zipMatchLengthCodes at: 255 put: code.
+				 ^true]]].
+	^false
 ]

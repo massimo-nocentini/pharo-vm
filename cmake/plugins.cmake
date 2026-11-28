@@ -102,6 +102,22 @@ if(FEATURE_PLUGIN_BMPREADWRITER)
     add_vm_plugin(BMPReadWriterPlugin FALSE FALSE)      # globs src/common/*.c; a builtin STATIC lib on Emscripten
 endif()
 
+# ZipPlugin (VMMaker's InflatePlugin and DeflatePlugin): inflate and deflate
+# of FastInflateStream and ZipWriteStream, the block encoder of ZipEncoder
+# and the CRC-32 and Adler-32 of CRC and Adler32: gzip, zlib, zip archives,
+# mcz files and PNG images.  Pharo 12 to 14 call it from the stock image;
+# Pharo 15 took its pragmas out, which the methods of
+# VM-Plugins-Primitives-Overrides put back.  The C is translated from
+# smalltalksrc/VMMaker by scripts/plugins/regen.sh.  It reads only inside its
+# objects whatever the data (inflate reads HTTP bodies and zip files), and
+# fails where the Smalltalk code would not answer the same, which then runs
+# instead.  ON on Emscripten, OFF elsewhere, where it is not built by the
+# release and has not been tested beyond compiling (docs/WebAssembly.md).
+option(FEATURE_PLUGIN_ZIP "Build the ZipPlugin (inflate, deflate, CRC-32 and Adler-32 of the Compression package)" ${pharo_classic_plugins_default})
+if(FEATURE_PLUGIN_ZIP)
+    add_vm_plugin(ZipPlugin FALSE FALSE)                # globs src/common/*.c; a builtin STATIC lib on Emscripten
+endif()
+
 # MD5Plugin: the block transform of MD5 (plugins/MD5Plugin, written for this
 # tree; the C of 2019 was taken out in 7c96a0c4b, "The MD5 plugin only works
 # in 32-bits").  OFF everywhere: with it, MD5 class>>#new answers an MD5

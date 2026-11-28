@@ -35,7 +35,8 @@
 //     it turns FEATURE_PLUGIN_CMARK on, SimdCSVPlugin when it turns
 //     FEATURE_PLUGIN_SIMDCSV on, Matrix2x3Plugin when it turns
 //     FEATURE_PLUGIN_MATRIX2X3 on, BMPReadWriterPlugin when it turns
-//     FEATURE_PLUGIN_BMPREADWRITER on, MD5Plugin when it turns
+//     FEATURE_PLUGIN_BMPREADWRITER on, ZipPlugin when it turns
+//     FEATURE_PLUGIN_ZIP on, MD5Plugin when it turns
 //     FEATURE_PLUGIN_MD5 on, and CairoPlugin
 //     when it turns FEATURE_PLUGIN_CAIRO on and its PHARO_CAIRO_PLUGIN_BUILT
 //     is not OFF (a build without pharo_cairo, WASM_CAIRO=OFF, leaves the
@@ -429,6 +430,8 @@ function audit(js, srcdir, prims) {
         expected.add('Matrix2x3Plugin');
     if (/^FEATURE_PLUGIN_BMPREADWRITER:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('BMPReadWriterPlugin');
+    if (/^FEATURE_PLUGIN_ZIP:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('ZipPlugin');
     if (/^FEATURE_PLUGIN_MD5:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('MD5Plugin');
     if (/^FEATURE_PLUGIN_CAIRO:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText)

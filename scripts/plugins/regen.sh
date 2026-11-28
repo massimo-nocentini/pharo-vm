@@ -2,8 +2,9 @@
 # regen.sh [--check] VMMAKER_IMAGE CLASS... - translate the plugin classes of
 # smalltalksrc with Slang and write each one's C, as VMMaker emits it, to
 # plugins/<module>/src/common/<module>.c (the module is the class's
-# moduleName: Matrix2x3Plugin, BMPReadWriterPlugin).  With --check, write
-# nothing and exit 1 when a checked-in file differs from the translation.
+# moduleName: Matrix2x3Plugin, BMPReadWriterPlugin; ZipPlugin for the class
+# DeflatePlugin).  With --check, write nothing and exit 1 when a checked-in
+# file differs from the translation.
 #
 # VMMAKER_IMAGE is the image cmake/vmmaker.cmake builds (target vmmaker),
 # <build>/build/vmmaker/image/VMMaker.image (with SmaCC, which the CAST
