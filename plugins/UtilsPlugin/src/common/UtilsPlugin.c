@@ -1574,7 +1574,8 @@ dictionaryAndSelectorReach(upKept *kept, sqInt selector, uint32_t arrayIndex, sq
  * puts a copy of the array, its growth a new dictionary (becomeForward:),
  * and Behavior>>methodDict: and superclass changes the slots: these are
  * seen.  A key stored into a dictionary with basicAt:put:, leaving the tally
- * and the array as they were, is not; nor is a superclass set by
+ * and the array as they were, is not, nor a key there made a forwarder to
+ * another one (becomeForward:); nor is a superclass set by
  * basicSuperclass: while the VM's method cache still holds the lookups of
  * the class before it (docs/UtilsPlugin.md). */
 #define UP_PATH_CACHE 64
