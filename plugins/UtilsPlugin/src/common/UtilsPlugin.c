@@ -1114,33 +1114,18 @@ foundValue(const upDictionary *d, sqInt index, sqInt nilObj, sqInt *valuePtr, sq
 
 /* Whether the dictionary has selector: 1 (*valuePtr: the value), 0 or
  * UP_LOOKUP_UNKNOWN.  Pharo's code (vmStyle 0) reads the value at the index
- * where scanFor: stops, at the selector or at a nil key.  The VM's lookup
- * (vmStyle 1) compares every key, from the first, when there are at most
- * UP_LINEAR_SEARCH_LIMIT + 1, else stops at a nil key from (hash bitAnd: keys
- * - 1); a key whose value is nil is UP_LOOKUP_UNKNOWN (the VM would run
- * nil).  *indexPtr: the index where the probe stopped, -1 at a forwarder, -2
- * for a full table, -3 when a linear search did not find the selector. */
+ * where scanFor: stops, at the selector or at a nil key.  The VM's lookup of
+ * a dictionary of more than UP_LINEAR_SEARCH_LIMIT + 1 keys (vmStyle 1;
+ * smaller ones: probeChecks) stops at a nil key from (hash bitAnd: keys - 1),
+ * and a key whose value is nil is UP_LOOKUP_UNKNOWN (the VM would run nil).
+ * *indexPtr: the index where the probe stopped, -1 at a forwarder, -2 for a
+ * full table. */
 static int
 probeDictionary(const upDictionary *d, sqInt selector, uint32_t hash, sqInt nilObj, int vmStyle,
 	sqInt *valuePtr, sqInt *indexPtr)
 {
 	sqInt key, value, start, index;
 
-	if (vmStyle && d->keys - 1 <= UP_LINEAR_SEARCH_LIMIT) {
-		for (index = 0; index < d->keys; index++) {
-			key = UP_SLOT(d->dict, 2 + index);
-			if (key == selector) {
-				return foundValue(d, index, nilObj, valuePtr, indexPtr);
-			}
-			/* the VM follows a forwarder, and compares its target */
-			if (isForwarder(key)) {
-				*indexPtr = -1;
-				return UP_LOOKUP_UNKNOWN;
-			}
-		}
-		*indexPtr = -3;
-		return 0;
-	}
 	/* vmStyle: keys == finish, so that the VM's mask is finish - 1 */
 	start = vmStyle ? (sqInt)(hash & (uint32_t)(d->finish - 1)) : (sqInt)(hash % (uint32_t)d->finish);
 	index = start;
@@ -1232,6 +1217,58 @@ readChecks(sqInt pairs, upChecks *checks, int *hashed)
 		}
 	}
 	return 1;
+}
+
+/* What the VM's lookup finds in the dictionary for each selector of checks
+ * whose bit is set in pending: answers[check], values[check] and
+ * indexes[check] as probeDictionary answers them.  A dictionary of at most
+ * UP_LINEAR_SEARCH_LIMIT + 1 keys is searched from its first key to its last
+ * (StackInterpreter>>lookupMethodInDictionary:), once for all the selectors:
+ * the first key that is the selector is found; a forwarder key before it is
+ * UP_LOOKUP_UNKNOWN (the VM compares its target); none is 0 (index -3). */
+static void
+probeChecks(const upDictionary *d, const upChecks *checks, unsigned pending, sqInt nilObj, int *answers,
+	sqInt *values, sqInt *indexes)
+{
+	sqInt key, index;
+	unsigned left;
+	int check;
+
+	if (d->keys - 1 > UP_LINEAR_SEARCH_LIMIT) {
+		for (check = 0; check < checks->count; check++) {
+			if (pending & (1u << check)) {
+				answers[check] = probeDictionary(d, checks->selector[check], checks->hash[check], nilObj, 1,
+					&values[check], &indexes[check]);
+			}
+		}
+		return;
+	}
+	for (check = 0; check < checks->count; check++) {
+		answers[check] = 0;
+		indexes[check] = -3;
+	}
+	left = pending;
+	for (index = 0; left != 0 && index < d->keys; index++) {
+		key = UP_SLOT(d->dict, 2 + index);
+		if (key == nilObj) {
+			continue;
+		}
+		if (isForwarder(key)) {
+			for (check = 0; check < checks->count; check++) {
+				if (left & (1u << check)) {
+					answers[check] = UP_LOOKUP_UNKNOWN;
+					indexes[check] = -1;
+				}
+			}
+			return;
+		}
+		for (check = 0; check < checks->count; check++) {
+			if ((left & (1u << check)) && key == checks->selector[check]) {
+				answers[check] = foundValue(d, index, nilObj, &values[check], &indexes[check]);
+				left &= ~(1u << check);
+			}
+		}
+	}
 }
 
 /* What a lookup of the checks met at one class: the class, its methodDict
@@ -1331,8 +1368,8 @@ walkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, u
 	upDictionary d;
 	upLevel *level;
 	unsigned resolved, all;
-	sqInt index, value, start;
-	int check, answer, ready, status, seenAnchor;
+	sqInt index, value, start, values[UP_LOOKUP_MAX_CHECKS], indexes[UP_LOOKUP_MAX_CHECKS];
+	int check, answer, ready, status, seenAnchor, answers[UP_LOOKUP_MAX_CHECKS];
 
 	all = (1u << checks->count) - 1;
 	resolved = 0;
@@ -1370,11 +1407,14 @@ walkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, u
 		level->readable = 1;
 		level->array = d.array;
 		level->tally = UP_SLOT(d.dict, 0);
+		probeChecks(&d, checks, all & ~resolved, nilObj, answers, values, indexes);
 		for (check = 0; check < checks->count; check++) {
 			if (resolved & (1u << check)) {
 				continue;
 			}
-			answer = probeDictionary(&d, checks->selector[check], checks->hash[check], nilObj, 1, &value, &index);
+			answer = answers[check];
+			value = values[check];
+			index = indexes[check];
 			if (answer == 1 && value == checks->method[check]) {
 				addFound(path, &d, index);
 				resolved |= 1u << check;
@@ -1723,12 +1763,12 @@ checkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, 
 	upClassSet *set)
 {
 	sqInt path[UP_LOOKUP_MAX_DEPTH];
-	sqInt start, value, probe;
+	sqInt start, value, probe, values[UP_LOOKUP_MAX_CHECKS], probes[UP_LOOKUP_MAX_CHECKS];
 	upDictionary d;
 	upClassEntry *entry;
 	size_t depth, top, step;
 	unsigned resolved, all;
-	int index, found, ready, seenAnchor;
+	int index, found, ready, seenAnchor, answers[UP_LOOKUP_MAX_CHECKS];
 
 	all = (1u << checks->count) - 1;
 	start = klass;
@@ -1763,11 +1803,14 @@ checkLookup(sqInt klass, const upChecks *checks, sqInt dictClass, sqInt anchor, 
 			goto bad;
 		}
 		path[depth] = klass;
+		probeChecks(&d, checks, all & ~resolved, nilObj, answers, values, probes);
 		for (index = 0; index < checks->count; index++) {
 			if (resolved & (1u << index)) {
 				continue;
 			}
-			found = probeDictionary(&d, checks->selector[index], checks->hash[index], nilObj, 1, &value, &probe);
+			found = answers[index];
+			value = values[index];
+			probe = probes[index];
 			if (found == UP_LOOKUP_UNKNOWN && probe == -1) {
 				return UP_LOOKUP_UNKNOWN;
 			}
