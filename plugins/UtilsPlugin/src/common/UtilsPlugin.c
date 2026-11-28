@@ -31,6 +31,14 @@
  *   primitive_parsenumber   ReadStream>>primNextNumberMode:maxExponent:
  *                           (VM-Plugins-Primitives-Overrides)
  *
+ * and those of the lookups in method dictionaries (new in version 1.4):
+ *
+ *   primitive_canunderstand VMPrimitiveOverrides class>>
+ *                           primCanUnderstand:in:dictionaryClass:
+ *   primitive_implementors  VMPrimitiveOverrides class>>
+ *                           primImplementorsOf:in:checking:named:dictionaryClass:
+ *                           (VM-Plugins-Primitives-Overrides)
+ *
  * docs/UtilsPlugin.md, section "Primitive contract", is the contract.
  *
  * Natively it is the shared library libUtilsPlugin.so, whose module
@@ -79,7 +87,7 @@
 #endif
 
 #define UP_PROTOCOL 1
-#define UP_PLUGIN_VERSION "UtilsPlugin 1.3"
+#define UP_PLUGIN_VERSION "UtilsPlugin 1.4"
 
 /* static in both modes: the VM itself defines a global interpreterProxy */
 static struct VirtualMachine *interpreterProxy;
@@ -92,8 +100,10 @@ static const char *moduleName =
 
 EXPORT(const char*) getModuleName(void);
 EXPORT(sqInt) initialiseModule(void);
+EXPORT(sqInt) primitive_canunderstand(void);
 EXPORT(sqInt) primitive_decasteljau(void);
 EXPORT(sqInt) primitive_fma(void);
+EXPORT(sqInt) primitive_implementors(void);
 EXPORT(sqInt) primitive_info(void);
 EXPORT(sqInt) primitive_parsenumber(void);
 EXPORT(sqInt) primitive_printfloat(void);
@@ -913,14 +923,286 @@ primitive_parsenumber(void)
 }
 
 
+/*** primitive_canunderstand and primitive_implementors ***/
+
+/* Behavior>>canUnderstand: and the selection of
+ * SystemNavigation>>allImplementorsOf:, read from the method dictionaries
+ * (VM-Plugins-Primitives-Overrides; docs/UtilsPlugin.md, "Method lookup").
+ *
+ * A dictionary is probed as Pharo's code probes it: a nil methodDict is an
+ * empty one (Behavior>>methodDict); MethodDictionary>>scanFor: probes the
+ * keys (the indexable slots) from (hash \\ array size) + 1 to the end, then
+ * from 1, and stops at the selector or at a nil key; the selector is there
+ * when the value at that index of the array is not nil
+ * (Dictionary>>includesKey:, MethodDictionary>>at:ifPresent:).  The hash is
+ * the identity hash in the selector's header, which the VM's own lookup
+ * reads (lookupMethodInDictionary:).
+ *
+ * The primitives answer nil when Pharo's code must answer: an immediate
+ * selector, or one whose hash is not assigned yet (0: basicIdentityHash
+ * would assign one); a dictionary that is not of the class dictionaryClass;
+ * an array that is not an Array, or is empty; fewer keys than the array
+ * has (basicAt: would fail); a full table without the selector (scanFor:
+ * answers 0, and Pharo's code fails); a forwarder met as a behavior, a
+ * dictionary, a key or a value (the VM's lookup and basicAt: follow it, a
+ * plugin cannot); a chain of superclasses deeper than UP_LOOKUP_MAX_DEPTH.
+ * The superclasses are read by superclassOf, which follows forwarders.
+ * They fail only on arguments of the wrong kind. */
+
+#define UP_LOOKUP_UNKNOWN (-1)
+#define UP_LOOKUP_MAX_DEPTH 1024
+
+static int
+isForwarder(sqInt oop, sqInt nilObj)
+{
+	return !interpreterProxy->isImmediate(oop) && interpreterProxy->fetchClassOf(oop) == nilObj;
+}
+
+/* The identity hash of selector, or 0 when it has none or is immediate */
+static uint32_t
+selectorHash(sqInt selector, sqInt nilObj)
+{
+	if (interpreterProxy->isImmediate(selector) || isForwarder(selector, nilObj)) {
+		return 0;
+	}
+	/* bits 0 to 21 of the second 32-bit word of the header (Spur) */
+	return ((uint32_t *)(uintptr_t)selector)[1] & 0x3FFFFF;
+}
+
+/* Whether dict has selector: 1 (*valuePtr: the value), 0 or
+ * UP_LOOKUP_UNKNOWN.  sizeRule 1: the size of the array must be a power of
+ * two, for which the VM's lookup probes in this order too. */
+static int
+lookupInDictionary(sqInt dict, sqInt selector, uint32_t hash, sqInt dictClass, sqInt nilObj,
+	int sizeRule, sqInt *valuePtr)
+{
+	sqInt array, key, value;
+	sqInt finish, start, index;
+
+	if (dict == nilObj) {
+		return 0;
+	}
+	if (interpreterProxy->isImmediate(dict) || interpreterProxy->fetchClassOf(dict) != dictClass) {
+		return UP_LOOKUP_UNKNOWN;
+	}
+	array = interpreterProxy->fetchPointerofObject(1, dict);
+	if (interpreterProxy->isImmediate(array) || interpreterProxy->fetchClassOf(array) != interpreterProxy->classArray()) {
+		return UP_LOOKUP_UNKNOWN;
+	}
+	finish = interpreterProxy->slotSizeOf(array);
+	if (finish <= 0 || interpreterProxy->slotSizeOf(dict) - 2 < finish
+	 || (sizeRule && (finish & (finish - 1)) != 0)) {
+		return UP_LOOKUP_UNKNOWN;
+	}
+	start = (sqInt)(hash % (uint32_t)finish);
+	index = start;
+	do {
+		key = interpreterProxy->fetchPointerofObject(2 + index, dict);
+		if (key == nilObj || key == selector) {
+			value = interpreterProxy->fetchPointerofObject(index, array);
+			if (value == nilObj) {
+				return 0;
+			}
+			if (isForwarder(value, nilObj)) {
+				return UP_LOOKUP_UNKNOWN;
+			}
+			*valuePtr = value;
+			return 1;
+		}
+		if (isForwarder(key, nilObj)) {
+			return UP_LOOKUP_UNKNOWN;
+		}
+		if (++index == finish) {
+			index = 0;
+		}
+	} while (index != start);
+	return UP_LOOKUP_UNKNOWN;
+}
+
+/* A pointers object of at least 3 slots (superclass, methodDict, format) */
+static int
+isBehaviorShaped(sqInt behavior, sqInt nilObj)
+{
+	return !interpreterProxy->isImmediate(behavior) && !isForwarder(behavior, nilObj)
+	    && interpreterProxy->isPointers(behavior) && interpreterProxy->slotSizeOf(behavior) >= 3;
+}
+
+/* VMPrimitiveOverrides class>>primCanUnderstand: selector in: aBehavior
+ * dictionaryClass: MethodDictionary: true or false, as Pharo's
+ * Behavior>>canUnderstand: answers (aBehavior or a superclass has selector
+ * in its method dictionary), or nil */
+EXPORT(sqInt)
+primitive_canunderstand(void)
+{
+	sqInt selector, behavior, dictClass, nilObj, value, depth;
+	uint32_t hash;
+	int found;
+
+	if (interpreterProxy->methodArgumentCount() != 3) {
+		return fail(PrimErrBadNumArgs);
+	}
+	selector = interpreterProxy->stackValue(2);
+	behavior = interpreterProxy->stackValue(1);
+	dictClass = interpreterProxy->stackValue(0);
+	if (interpreterProxy->isImmediate(dictClass)) {
+		return fail(PrimErrBadArgument);
+	}
+	nilObj = interpreterProxy->nilObject();
+	found = UP_LOOKUP_UNKNOWN;
+	if ((hash = selectorHash(selector, nilObj)) != 0) {
+		found = 0;
+		for (depth = 0; found == 0 && behavior != nilObj; depth++) {
+			if (!isBehaviorShaped(behavior, nilObj) || depth >= UP_LOOKUP_MAX_DEPTH) {
+				found = UP_LOOKUP_UNKNOWN;
+				break;
+			}
+			found = lookupInDictionary(interpreterProxy->fetchPointerofObject(1, behavior),
+				selector, hash, dictClass, nilObj, 0, &value);
+			behavior = interpreterProxy->superclassOf(behavior);
+		}
+	}
+	return interpreterProxy->methodReturnValue(found == UP_LOOKUP_UNKNOWN ? nilObj
+		: found ? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+}
+
+/* The classes whose lookup of the checked selector reached the method, a
+ * set of oops (open addressing, no deletion): no object moves during a
+ * primitive. */
+static sqInt *
+classSetSlot(sqInt *table, size_t mask, sqInt oop)
+{
+	size_t index = (size_t)(((uint64_t)oop >> 3) * 0x9E3779B97F4A7C15ULL >> 20);
+
+	for (index &= mask; table[index] && table[index] != oop; index = (index + 1) & mask) {
+	}
+	return &table[index];
+}
+
+/* VMPrimitiveOverrides class>>primImplementorsOf: selector in: behaviors
+ * checking: method named: checkSelector dictionaryClass: MethodDictionary:
+ * a new Array of the elements of the Array behaviors whose method dictionary
+ * has selector, in their order, as [ :class | class includesSelector:
+ * selector ] selects them with Behavior>>#includesSelector:; or nil.  It
+ * answers so only when every element is a behavior whose class looks
+ * checkSelector (#includesSelector:) up to method (that CompiledMethod of
+ * Behavior), as the VM's lookup does: from the class, through the
+ * superclasses, in dictionaries of the class dictionaryClass whose sizes are
+ * powers of two; a nil methodDict on the way (the VM would send
+ * cannotInterpret:), a selector found nowhere or another method make it
+ * answer nil. */
+EXPORT(sqInt)
+primitive_implementors(void)
+{
+	sqInt selector, behaviors, method, checkSelector, dictClass, nilObj, result;
+	sqInt count, size, index, behavior, klass, dict, value, *table, *slot;
+	sqInt path[UP_LOOKUP_MAX_DEPTH];
+	uint32_t hash, checkHash;
+	size_t mask, depth, step;
+	int found, answer;
+	unsigned char *included;
+
+	if (interpreterProxy->methodArgumentCount() != 5) {
+		return fail(PrimErrBadNumArgs);
+	}
+	selector = interpreterProxy->stackValue(4);
+	behaviors = interpreterProxy->stackValue(3);
+	method = interpreterProxy->stackValue(2);
+	checkSelector = interpreterProxy->stackValue(1);
+	dictClass = interpreterProxy->stackValue(0);
+	if (interpreterProxy->isImmediate(behaviors) || interpreterProxy->fetchClassOf(behaviors) != interpreterProxy->classArray()
+	 || interpreterProxy->isImmediate(method) || interpreterProxy->isImmediate(dictClass)) {
+		return fail(PrimErrBadArgument);
+	}
+	nilObj = interpreterProxy->nilObject();
+	if ((hash = selectorHash(selector, nilObj)) == 0 || (checkHash = selectorHash(checkSelector, nilObj)) == 0) {
+		return interpreterProxy->methodReturnValue(nilObj);
+	}
+	size = interpreterProxy->slotSizeOf(behaviors);
+	for (mask = 63; mask < (size_t)size * 2; mask = mask * 2 + 1) {
+	}
+	table = calloc(mask + 1, sizeof *table);
+	included = malloc((size_t)size + 1);
+	if (!table || !included) {
+		free(table);
+		free(included);
+		return fail(PrimErrNoCMemory);
+	}
+	answer = 1;
+	count = 0;
+	for (index = 0; answer && index < size; index++) {
+		behavior = interpreterProxy->fetchPointerofObject(index, behaviors);
+		if (!isBehaviorShaped(behavior, nilObj)) {
+			answer = 0;
+			break;
+		}
+		/* the lookup of checkSelector from the class of behavior, up to a
+		   class already seen (which reached method) or to the class whose
+		   dictionary has it; the classes on the way go into the set */
+		klass = interpreterProxy->fetchClassOf(behavior);
+		depth = 0;
+		while (!*(slot = classSetSlot(table, mask, klass))) {
+			if (!isBehaviorShaped(klass, nilObj) || depth >= UP_LOOKUP_MAX_DEPTH
+			 || (dict = interpreterProxy->fetchPointerofObject(1, klass)) == nilObj) {
+				answer = 0;
+				break;
+			}
+			path[depth++] = klass;
+			found = lookupInDictionary(dict, checkSelector, checkHash, dictClass, nilObj, 1, &value);
+			if (found) {
+				answer = found == 1 && value == method;
+				break;
+			}
+			if ((klass = interpreterProxy->superclassOf(klass)) == nilObj) {
+				answer = 0;
+				break;
+			}
+		}
+		if (!answer) {
+			break;
+		}
+		for (step = 0; step < depth; step++) {
+			*classSetSlot(table, mask, path[step]) = path[step];
+		}
+		/* then behavior includesSelector: selector, as that method reads it */
+		found = lookupInDictionary(interpreterProxy->fetchPointerofObject(1, behavior),
+			selector, hash, dictClass, nilObj, 0, &value);
+		if (found == UP_LOOKUP_UNKNOWN) {
+			answer = 0;
+			break;
+		}
+		included[index] = (unsigned char)found;
+		count += found;
+	}
+	free(table);
+	if (!answer) {
+		free(included);
+		return interpreterProxy->methodReturnValue(nilObj);
+	}
+	if (!(result = instantiate(interpreterProxy->classArray(), count))) {
+		free(included);
+		return 0;
+	}
+	for (index = 0, count = 0; index < size; index++) {
+		if (included[index]) {
+			interpreterProxy->storePointerofObjectwithValue(count++, result,
+				interpreterProxy->fetchPointerofObject(index, behaviors));
+		}
+	}
+	free(included);
+	return interpreterProxy->methodReturnValue(result);
+}
+
+
 #ifdef SQUEAK_BUILTIN_PLUGIN
 
 static char _m[] = "UtilsPlugin";
 void* UtilsPlugin_exports[][3] = {
 	{(void*)_m, "getModuleName", (void*)getModuleName},
 	{(void*)_m, "initialiseModule", (void*)initialiseModule},
+	{(void*)_m, "primitive_canunderstand\000\000", (void*)primitive_canunderstand},
 	{(void*)_m, "primitive_decasteljau\000\002", (void*)primitive_decasteljau},
 	{(void*)_m, "primitive_fma\000\000", (void*)primitive_fma},
+	{(void*)_m, "primitive_implementors\000\000", (void*)primitive_implementors},
 	{(void*)_m, "primitive_info\000\000", (void*)primitive_info},
 	{(void*)_m, "primitive_parsenumber\000\001", (void*)primitive_parsenumber},
 	{(void*)_m, "primitive_printfloat\000\000", (void*)primitive_printfloat},
@@ -939,8 +1221,10 @@ void* UtilsPlugin_exports[][3] = {
 
 #else /* ifdef SQUEAK_BUILTIN_PLUGIN */
 
+EXPORT(signed char) primitive_canunderstandAccessorDepth = 0;
 EXPORT(signed char) primitive_decasteljauAccessorDepth = 2;
 EXPORT(signed char) primitive_fmaAccessorDepth = 0;
+EXPORT(signed char) primitive_implementorsAccessorDepth = 0;
 EXPORT(signed char) primitive_infoAccessorDepth = 0;
 EXPORT(signed char) primitive_parsenumberAccessorDepth = 1;
 EXPORT(signed char) primitive_printfloatAccessorDepth = 0;
