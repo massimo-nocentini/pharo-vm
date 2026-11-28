@@ -101,7 +101,11 @@ of the 64-bit Spur `interp.h`).
   in the fill modes above, with zero digits on top (unnormalized), zeros, equal operands,
   one a multiple of the other, a common factor; both orders, results into garbage digits
   of the operands' length or a few more (zeros above the gcd, nothing written past them,
-  the operands untouched).  Fibonacci numbers of index 1 to 10,000 (20,000 at scale 2
+  the operands untouched).  An answer `LI_GCD_FIRST` or `LI_GCD_SECOND` (the gcd is that
+  operand's magnitude) is resolved as the plugin resolves it, and must leave the result
+  digits untouched and name the operand of the smaller magnitude (the second for equal
+  ones, the nonzero one when the other is zero); a zero operand and equal operands must
+  always come back so.  Fibonacci numbers of index 1 to 10,000 (20,000 at scale 2
   and more), whose quotients are all 1, the longest runs of Euclid's steps on the
   leading bits, against gcd(F(m), F(n)) = F(gcd(m, n)); shapes of 0 to 160 digits in
   each fill mode and with common powers of two; values next to 2^(32 k), k = 1..4, where
@@ -114,8 +118,13 @@ of the 64-bit Spur `interp.h`).
   stored; equal operands and a zero one still answered (they need no scratch).  A first
   step that is a division (`liGcdFirstDivisions`, counted with `LI_TUNABLE`): 2000 pairs
   a = q b + r of 3 to 60 digits, half of them exact multiples, which must end at that
-  division (`liGcdFirstExact`), and 3 b and b, whose quotient Knuth's test cannot take;
-  Fibonacci neighbours, whose first step must not be a division.  Division steps by
+  division (`liGcdFirstExact`) and answer the operand, 3 b and b, whose quotient
+  Knuth's test cannot take, and b B^k and b B^k + 12345 for the limb base B and k = 1
+  to 3 (the shifted dividend's top limbs are those of b); Fibonacci neighbours, whose
+  first step must not be a division.  Machine-word operands whose odd parts differ much
+  in size (2^63 - 1, 2^64 - 1, 2^62 + 1, 3 2^61 and others with 2^k and 3 2^k, k = 0 to
+  63): at most 10 binary steps of Stein's algorithm (`liGcd64Steps`), which took up to
+  63 before its division.  Division steps by
   Burnikel & Ziegler's division (`liGcdBZSteps`), as `liDigitDiv` takes it: four exact
   multiples and quotients with a remainder at the production thresholds, 2000 cases at
   forced thresholds (2 to 8 limbs), and a refused malloc of its scratch (algorithm D,
@@ -129,7 +138,12 @@ of the 64-bit Spur `interp.h`).
   the comparison, a remainder of one limb taken as zero, the remainder of the first
   division not shifted back, a shifted load reading the wrong limb, the first cofactors
   passed on changed, gcd(u, 1) = 1 taken for u < 3, and no first division (the counters
-  fail).  Three changes give the same answers, and the suite passes them: no
+  fail); and in the third round: no division in the machine-word gcd (the step counter
+  fails), no return after a zero remainder there (UBSan: ctz of 0), `LI_GCD_FIRST` for
+  equal operands or `LI_GCD_SECOND` for a zero second one or for every exact multiple,
+  the zero top limb dropped when the limb below equals the divisor's top limb (wrong
+  answers), and, in the plugin, a negative or SmallInteger operand answered itself when
+  the kernel names it (oracle.py).  Three changes give the same answers, and the suite passes them: no
   cofactor bound (2^32 - 1 is never reached with 62-bit leading bits), 61 leading bits
   instead of 62 (Lehmer's algorithm is exact with any number), and no zero padding of the
   shorter operand before the matrix pass (its limbs above its length are already zero).
@@ -182,8 +196,9 @@ of the 64-bit Spur `interp.h`).
   with q g (q of 1 to 6000 bytes, Burnikel & Ziegler's division for the long ones), 0,
   -g and a copy of g, both orders.  A line ends with `same rcv` or `same arg` when the
   answer is that very object, which oracle.py requires exactly when that operand is a
-  LargePositiveInteger of the gcd's value (the argument first, as Integer>>gcd: answers
-  the argument of equal magnitudes).  Each line gives the
+  LargePositiveInteger of the gcd's value and of the smaller magnitude (the argument for
+  equal magnitudes, as Integer>>gcd: answers the argument's abs then: a new Integer for
+  a negative argument); 319 lines carry it.  Each line gives the
   receiver, the argument and the answer in full, and `c/oracle.py` (kind P) checks it
   with Python's integers: the gcd of the magnitudes, a SmallInteger when it fits, else a
   LargePositiveInteger of its significant bytes; PrimErrBadArgument for an argument that
