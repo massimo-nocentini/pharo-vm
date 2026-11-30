@@ -74,6 +74,8 @@
 
 # signed-by 5ED46A6721D365587791E2AA783FCD8E58BCAFBA https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz.asc (Mark Adler; gpgv good, 2026-11-19)
 zlib 1.4 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 zlib-1.4.tar.gz https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz linux,darwin LICENSE
+# signed-by EC3CFE88F6CA0788774F5C1D1AA44BE649DE760A https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz.sig (Mark Wielaard, signing subkey 12768A96795990107A0D2FDFFC57E3CCACD99A78; gpgv good, 2026-11-30; the key of keyserver.ubuntu.com, the same as in ftp.gnu.org's gnu-keyring.gpg and the one https://sourceware.org/bzip2/downloads.html names)
+bzip2 1.0.8 ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 bzip2-1.0.8.tar.gz https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz linux,darwin LICENSE
 # unsigned: libpng publishes no signature for 1.6.59.  Cross-checked 2026-11-18: every file of this archive is byte-identical to the
 # GitHub tag archive https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz, whose SHA256 2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5
 # MSYS2's PKGBUILD pins (source package mingw-w64-libpng-1.6.59-2, below); same file list, 0 differing files.
@@ -141,7 +143,7 @@ patch libssh2 patches/libssh2/0012-GHSA-949f-w9qj-9q6h.patch 33137b43c4bd8664bb3
 libgit2 1.9.7 1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7 libgit2-1.9.7.tar.gz https://github.com/libgit2/libgit2/archive/refs/tags/v1.9.7.tar.gz linux,darwin,mingw COPYING
 patch libgit2 patches/libgit2/0001-certificate-check-positive-is-passthrough.patch 34cff4d8f245555dd18685294f1b46c6a8f641ff2285a8b76aefad53671ca338 local linux,darwin,mingw
 patch libgit2 patches/libgit2/0002-openssl-dynamic-libssl3.patch eb40b429c5350df764a47d75bf3048eb2279a3299cf6ccbc554eac424acf968f local linux
-patch libgit2 patches/libgit2/0003-ssh-known-hosts-mismatch.patch 1f65bd7facd0ce843aa1e94514ce1ca07875e1e406071f71219520bd58b8230e local linux,darwin,mingw
+patch libgit2 patches/libgit2/0003-ssh-known-hosts-mismatch.patch e5250921d95b58818a89eba0e36e4d1ae566f1fee47dcdd326d56e5980639a08 local linux,darwin,mingw
 patch libgit2 patches/libgit2/0004-securetransport-tls12-minimum.patch b3d95eecb8e95aab140fafa42c494e4c28688ad6ddfe1481eb5840fa0ac6c899 local darwin
 patch libgit2 patches/libgit2/0005-msys2-git2-rc.patch ff13b5ba92f8551e56db69f42efc6c4ffcce77abc12cc2c8967195ac724e6d55 https://raw.githubusercontent.com/msys2/MINGW-packages/d31c8313e4546f53a57c2f04902a8b88120fd945/mingw-w64-libgit2/0001-libgit2-1.4.2-rc-filename.patch mingw
 # signed-by 1528635D8053A57F77D1E08630A59377A7763BE6 https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz.sig (Sam Lantinga; VALIDSIG, 2026-11-30).
@@ -151,8 +153,7 @@ SDL2 2.32.10 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165 SD
 #     mingw-w64-sdl3 3.4.20-1 pins the same SHA256).  A second signature is by 0900104363B4C9D4223DE149D913FE7D4B61D39B (user ID "Sam Lantinga" on
 #     keyserver.ubuntu.com, created 2026-01-15, expires 2028-01-15, self-signed only): not a trust anchor, reported as NO_PUBKEY.
 SDL3 3.4.20 f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f SDL3-3.4.20.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz linux,darwin LICENSE.txt
-# signed-by EC3CFE88F6CA0788774F5C1D1AA44BE649DE760A https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz.sig (Mark Wielaard, signing subkey 12768A96795990107A0D2FDFFC57E3CCACD99A78; VALIDSIG, 2026-11-30)
-bzip2 1.0.8 ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 bzip2-1.0.8.tar.gz https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz linux,darwin LICENSE
+# bzip2 (feature archive): above, after zlib
 # signed-by 3690C240CE51B4670D30AD1C38EE757D69184620 https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz.sig (Lasse Collin, key expires 2027-02-10; VALIDSIG, 2026-11-30)
 xz 5.8.4 4ce24038fd4221e0d13bc1a2de7a4db56e90b92b3bf75321f6c14be73f65de4b xz-5.8.4.tar.xz https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz linux,darwin COPYING COPYING.0BSD
 # signed-by 4EF4AC63455FC9F4545D9B7DEF8FE99528B52FFD https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz.sig (Zstandard Release Signing Key; VALIDSIG, 2026-11-30; equal to the published .sha256).

@@ -6,15 +6,18 @@ SSH host keys: check_against_known_hosts() answered 0 both when
 it.  It now answers 2 for the mismatch.  In check_certificate(), a callback
 that returns > 0 (Iceberg's answers 1) with a mismatching known_hosts entry
 fails with GIT_ECERTIFICATE and "host key for <host> does not match
-known_hosts", as OpenSSH refuses a changed host key.  Unchanged: an absent
-entry is accepted (first contact), a callback that returns 0 accepts any
-key, and GIT_PASSTHROUGH or no callback keep libgit2's behaviour.
+known_hosts", as OpenSSH refuses a changed host key.  The mismatch is
+OpenSSH's: on a port other than 22 only the "[host]:port" entry counts, not
+the plain "host" entry libssh2 falls back to (the port 22 server of the same
+machine, say git on port 2222), which is a first contact.  Unchanged: an
+absent entry is accepted (first contact), a callback that returns 0 accepts
+any key, and GIT_PASSTHROUGH or no callback keep libgit2's behaviour.
 
 diff --git a/src/libgit2/transports/ssh_libssh2.c b/src/libgit2/transports/ssh_libssh2.c
-index f83eb1e..a24604b 100644
+index f83eb1e..7e389c5 100644
 --- a/src/libgit2/transports/ssh_libssh2.c
 +++ b/src/libgit2/transports/ssh_libssh2.c
-@@ -633,7 +633,12 @@ static int fingerprint_type_mask(int keytype)
+@@ -633,7 +633,15 @@ static int fingerprint_type_mask(int keytype)
  /*
   * Check the host against the user's known_hosts file.
   *
@@ -24,11 +27,14 @@ index f83eb1e..a24604b 100644
 + *
 + * Modified for the Pharo VM (2026-11-30): the mismatch is told apart from
 + * the absent entry (it was 0 for both), so that check_certificate() can
-+ * refuse it.
++ * refuse it.  The mismatch is OpenSSH's: on a port other than 22 only the
++ * "[host]:port" entry counts.  libssh2 falls back to the plain "host" entry
++ * (the port 22 server of the same machine, often with another key), which
++ * OpenSSH ignores there: that is a first contact, not a mismatch.
   */
  static int check_against_known_hosts(
  	LIBSSH2_SESSION *session,
-@@ -657,7 +662,10 @@ static int check_against_known_hosts(
+@@ -657,7 +665,28 @@ static int check_against_known_hosts(
  		return -1;
  	}
  
@@ -37,10 +43,28 @@ index f83eb1e..a24604b 100644
 +		ret = 1;
 +	else if (check == LIBSSH2_KNOWNHOST_CHECK_MISMATCH)
 +		ret = 2;
++
++	if (port >= 0 && port != 22) {
++		git_str name = GIT_STR_INIT;
++		int bracketed;
++
++		if (git_str_printf(&name, "[%s]:%d", hostname, port) < 0)
++			return -1;
++		bracketed = libssh2_knownhost_checkp(known_hosts, name.ptr, -1, key, key_len, typemask, NULL);
++		git_str_dispose(&name);
++		if (bracketed == LIBSSH2_KNOWNHOST_CHECK_FAILURE) {
++			ssh_error(session, "error checking for known host");
++			return -1;
++		}
++		if (bracketed == LIBSSH2_KNOWNHOST_CHECK_MISMATCH)
++			ret = 2;
++		else if (ret == 2)
++			ret = 0;
++	}
  
  	return ret;
  }
-@@ -679,16 +687,18 @@ static int check_certificate(
+@@ -679,16 +708,18 @@ static int check_certificate(
  	git_cert_hostkey cert = {{ 0 }};
  	const char *key;
  	size_t cert_len;
@@ -61,7 +85,7 @@ index f83eb1e..a24604b 100644
  	cert.parent.cert_type = GIT_CERT_HOSTKEY_LIBSSH2;
  	if (key != NULL) {
  		cert.type |= GIT_CERT_SSH_RAW;
-@@ -755,6 +765,18 @@ static int check_certificate(
+@@ -755,6 +786,18 @@ static int check_certificate(
  		error = check_cb((git_cert *)cert_ptr, cert_valid, host,
  			         check_cb_payload);
  
