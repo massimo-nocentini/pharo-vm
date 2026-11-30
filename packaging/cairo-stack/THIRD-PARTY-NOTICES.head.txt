@@ -16,6 +16,42 @@ which the image loads to read and render PDF documents, with GLib and
 libjpeg-turbo.  Poppler is under the GNU General Public License: see
 "Poppler (GPL)" below.
 @ENDIF@
+@IF git !mingw@
+With them come libgit2 @LIBGIT2_VERSION@ and libssh2 @LIBSSH2_VERSION@, which the
+image loads for git (Iceberg); libssh2 contains OpenSSL @OPENSSL_VERSION@'s
+libcrypto, linked statically, its symbols hidden.  libgit2 is under the GNU
+General Public License: see "libgit2 (GPL)" below.
+@ENDIF@
+@IF git mingw@
+With them come libgit2 @LIBGIT2_VERSION@ and libssh2 @LIBSSH2_VERSION@, which the
+image loads for git (Iceberg), and MSYS2's OpenSSL @OPENSSL_VERSION@ libcrypto,
+which libssh2 uses.  libgit2 is under the GNU General Public License: see
+"libgit2 (GPL)" below.
+@ENDIF@
+@IF sdl2 !mingw@
+With them comes SDL2 @SDL2_VERSION@, which the image loads for its windows
+(OSWindow).
+@ENDIF@
+@IF sdl2 mingw@
+With them comes SDL2.dll, MSYS2's sdl2-compat @SDL2_VERSION@ (the interface of
+SDL2 over SDL3, which it loads), which the image loads for its windows
+(OSWindow).
+@ENDIF@
+@IF sdl3@
+With them comes SDL3 @SDL3_VERSION@, for the packages that load it.
+@ENDIF@
+@IF archive@
+With them comes libarchive @LIBARCHIVE_VERSION@, which reads and writes archives
+(tar, zip and others), with bzip2, xz (liblzma) and zstd linked statically
+in it, their symbols hidden.
+@ENDIF@
+@IF ffi linux@
+With them comes libffi @LIBFFI_VERSION@ (libffi.so.8), with which the VM calls C
+functions (FFI).
+@ENDIF@
+@IF ffi linux glib@
+GLib's libgobject uses the same libffi.
+@ENDIF@
 @ORIGIN@
 
     CAIRO-STACK.txt           every library or package: its version, the
@@ -59,8 +95,35 @@ asks:
 The other libraries are under permissive licences (MIT, libpng, zlib and
 similar; see their LICENSE.<name>).
 @IF glib@
-So are PCRE2 (BSD-3-Clause with the PCRE2 exception) and libffi (MIT), which
-GLib uses (on Linux and macOS linked inside libglib and libgobject, hidden).
+So is PCRE2 (BSD-3-Clause with the PCRE2 exception), which GLib uses (on
+Linux and macOS linked inside libglib, hidden).
+@ENDIF@
+@IF ffi@
+So is libffi (MIT).
+@ENDIF@
+@IF git !mingw@
+So are libssh2 (BSD-3-Clause), here with the security fixes under
+cmake/cairo-stack/patches/libssh2/ of the VM's sources (CAIRO-STACK.txt
+lists them), and PCRE2 (BSD-3-Clause with the PCRE2 exception) and zlib,
+linked inside libgit2 and libssh2, hidden.  OpenSSL is under the Apache
+License 2.0: see "OpenSSL" below.
+@ENDIF@
+@IF git mingw@
+So is libssh2 (BSD-3-Clause), here with the security fixes under
+cmake/cairo-stack/patches/libssh2/ of the VM's sources (CAIRO-STACK.txt
+lists them).  OpenSSL is under the Apache License 2.0: see "OpenSSL" below.
+@ENDIF@
+@IF sdl2@
+So is SDL2 (the zlib licence).
+@ENDIF@
+@IF sdl3@
+So is SDL3 (the zlib licence).
+@ENDIF@
+@IF archive@
+So are libarchive (BSD-2-Clause) and, inside it, bzip2 (its BSD-style
+licence), xz's liblzma (0BSD) and zstd, which is available under the
+BSD-3-Clause licence or the GNU General Public License version 2; this
+distribution uses zstd under the BSD-3-Clause licence.
 @ENDIF@
 @IF pango@
 So is HarfBuzz (the "Old MIT" licence).
@@ -90,19 +153,101 @@ The C and C++ compiler runtime next to the VM (LICENSE.mingw-runtime), which
 libpoppler uses, is a System Library in the sense of section 1 of the GNU GPL
 version 3.
 @ENDIF@
-@IF poppler@
+@IF git@
 
-Complete corresponding source code.  The GitHub release that carries this VM
-attaches cairo-stack-sources.tar: the unmodified poppler-@POPPLER_VERSION@.tar.xz
+
+libgit2 (GPL)
+-------------
+
+libgit2 @LIBGIT2_VERSION@ is free software under the GNU General Public License
+version 2 (only that version), with a linking exception; LICENSE.libgit2
+holds both, and the licences of the code that libgit2 includes.  The VM does
+not link libgit2; the image loads it by name.  libgit2's linking exception
+reads:
+
+  In addition to the permissions in the GNU General Public License,
+  the authors give you unlimited permission to link the compiled
+  version of this library into combinations with other programs,
+  and to distribute those combinations without any restriction
+  coming from the use of this file.  (The General Public License
+  restrictions do apply in other respects; for example, they cover
+  modification of the file, and distribution when not linked into
+  a combined executable.)
+
+@ENDIF@
+@IF git !mingw@
+libgit2 is linked here with libssh2, which contains OpenSSL's libcrypto
+(Apache License 2.0).  The combination of libgit2 with OpenSSL relies on
+libgit2's linking exception.
+@ENDIF@
+@IF git mingw@
+libgit2 is linked here with libssh2, which uses OpenSSL's libcrypto
+(libcrypto-4-*.dll, Apache License 2.0).  The combination of libgit2 with
+OpenSSL relies on libgit2's linking exception.
+@ENDIF@
+@IF git@
+
+libgit2 contains xdiff (from LibXDiff, under the GNU Lesser General Public
+License version 2.1 or later; libgit2 is a shared library, which can be
+replaced as a whole), llhttp (MIT) and the SHA-1 collision detection of
+sha1dc (MIT), among the code whose licences LICENSE.libgit2 holds.
+
+Modified for the Pharo VM: this libgit2 is built with the patches under
+cmake/cairo-stack/patches/libgit2/ of the VM's sources, which CAIRO-STACK.txt
+lists; each changed source file carries a dated "Modified for the Pharo VM"
+comment.  P1: a positive answer of the certificate check callback lets the
+system's certificate verification stand (as libgit2's header documents),
+instead of accepting any certificate.  P2 (Linux): the system's OpenSSL 3
+or 4 libssl only, no end-of-life one.  P3: an SSH host key that does not
+match ~/.ssh/known_hosts is refused.  P4 (macOS): TLS 1.2 at least.  P5
+(Windows): MSYS2's fix of git2.rc for windres.
+
+
+OpenSSL
+-------
+
+This product includes software developed by the OpenSSL Project for use in
+the OpenSSL Toolkit (http://www.openssl.org/).  OpenSSL @OPENSSL_VERSION@ is
+under the Apache License 2.0 (LICENSE.openssl).
+@ENDIF@
+@IF git linux@
+Its libcrypto is linked statically inside libssh2, its symbols hidden.  The
+VM's SqueakSSL plugin uses the system's OpenSSL 3, and libgit2 the system's
+libssl.so.3 (or libssl.so.4), loaded at the first https use.
+@ENDIF@
+@IF git darwin@
+Its libcrypto is linked statically inside libssh2, its symbols hidden.  The
+VM's SqueakSSL plugin and libgit2 use macOS's own TLS (Security.framework,
+SecureTransport).
+@ENDIF@
+@IF git mingw@
+It is MSYS2's libcrypto-4-*.dll next to the VM, which libssh2 uses; libgit2
+uses Windows' TLS (WinHTTP).
+@ENDIF@
+@IF offer@
+
+Complete corresponding source code (GPL).  The GitHub release that carries
+this VM attaches cairo-stack-sources.tar:
+@ENDIF@
+@IF git@
+libgit2-@LIBGIT2_VERSION@.tar.gz, unmodified, with the patches that this build
+applies to it (cmake/cairo-stack/patches/libgit2/),
+@ENDIF@
+@IF poppler@
+the unmodified poppler-@POPPLER_VERSION@.tar.xz,
+@ENDIF@
+@IF offer@
 and every other pinned source archive or MSYS2 source package of the
-libraries in this bundle (the C and C++ compiler runtime, a System Library in
-the sense of GPLv3 section 1, is not included), with cmake/cairo-stack/ and
-scripts/cairo-stack/, the scripts that control the build.  In addition, for
-at least three years from the date of this release, whoever distributed this
-build offers any third party, for a charge no more than the cost of
-physically performing source distribution, a complete machine-readable copy
-of that source code on a medium customarily used for software interchange;
-ask through @SOURCE_OFFER_URL@.
+libraries in this bundle (the C and C++ compiler runtime, a System Library,
+is not included), with cmake/cairo-stack/ and scripts/cairo-stack/, the
+scripts that control the build.  In addition, for at least three years from
+the date of this release, whoever distributed this build offers any third
+party, for a charge no more than the cost of physically performing source
+distribution, a complete machine-readable copy of that source code on a
+medium customarily used for software interchange; ask through
+@SOURCE_OFFER_URL@.
+@ENDIF@
+@IF poppler@
 
 
 libjpeg-turbo
@@ -270,8 +415,9 @@ libthai's word-break dictionary is not bundled.
 @ENDIF@
 The complete corresponding source code of cairo and of every
 other library listed above is that of the pinned archive or package that
-CAIRO-STACK.txt names, which its SHA256 identifies, built as
-scripts/cairo-stack/ and cmake/cairoStack.cmake of the VM's repository say.
+CAIRO-STACK.txt names, which its SHA256 identifies, with the patches it
+lists, built as scripts/cairo-stack/ and cmake/cairoStack.cmake of the VM's
+repository say.
 Every GitHub release of the VM attaches it as cairo-stack-sources.tar (the
 pinned archives, cmake/cairo-stack/ and scripts/cairo-stack/).@SOURCES@
 They are also available on request from whoever distributed this build.
