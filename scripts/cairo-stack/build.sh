@@ -471,7 +471,15 @@ if [ "$platform" = mingw ]; then
             *) die "pins.txt marks $name mingw: build.sh builds only poppler, libssh2 and libgit2 on Windows" ;;
         esac
         note "$name $version: extracting $(basename "$path")"
-        tar -xf "$path" -C "$work/src"
+        # MSYS2's tar makes a symlink a copy of its target, and stops when the
+        # target comes later in the archive: libgit2's only symlink, the test
+        # fixture tests/resources/testrepo-worktree/link_to_new.txt, precedes
+        # new.txt.  tests/ is not built (BUILD_TESTS=OFF), so it is not
+        # extracted; libssh2 and Poppler have no symlink
+        case $name in
+            libgit2) tar -xf "$path" -C "$work/src" --exclude="$name-$version/tests" ;;
+            *) tar -xf "$path" -C "$work/src" ;;
+        esac
         src=$work/src/$name-$version
         [ -d "$src" ] || die "$path has no $name-$version/ directory"
         for l in "$@"; do

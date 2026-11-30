@@ -955,7 +955,8 @@ jobs:
       # stderr): the image loads libfreetype.dylib and libcairo.dylib, cairo
       # @rpath/libfreetype.6.dylib, and dyld must map one FreeType and one
       # cairo (the symlinks of the zip), so that cairo and the image share
-      # FreeType
+      # FreeType; and every image dyld maps comes from the app or from macOS
+      # (scripts/cairo-stack/check-dyld.sh)
       - name: Load the CairoPlugin of the zip
         shell: bash
         run: |
@@ -970,6 +971,7 @@ jobs:
           grep -e '/libfreetype' -e '/libcairo' "$RUNNER_TEMP/dyld.txt" || true
           test "$(grep -c '/libfreetype' "$RUNNER_TEMP/dyld.txt")" -eq 1
           test "$(grep -c '/libcairo' "$RUNNER_TEMP/dyld.txt")" -eq 1
+          sh scripts/cairo-stack/check-dyld.sh "$RUNNER_TEMP/vm/Pharo.app" "$RUNNER_TEMP/dyld.txt"
 
       # As on Linux (Pango through CoreText, no pangoft2), with Poppler's
       # fontconfig given the bundled Contents/Resources/fontconfig/fonts.conf
@@ -977,7 +979,8 @@ jobs:
       # once more with DYLD_PRINT_LIBRARIES (on stderr): dyld must map one
       # libglib, libgobject, libpango, libpangocairo, libpoppler-glib,
       # libpoppler, libcairo, libfreetype and libfontconfig, each from
-      # Contents/MacOS/Plugins
+      # Contents/MacOS/Plugins, and every image from the app or from macOS
+      # (scripts/cairo-stack/check-dyld.sh)
       - name: Draw text and a PDF through the zip
         shell: bash
         run: |
@@ -1001,15 +1004,20 @@ jobs:
             test "$(wc -l < "$RUNNER_TEMP/dyld-one.txt")" -eq 1 || { echo "$shown: mapped $(wc -l < "$RUNNER_TEMP/dyld-one.txt") times"; exit 1; }
             grep -q '/Pharo\.app/Contents/MacOS/Plugins/' "$RUNNER_TEMP/dyld-one.txt" || { echo "$shown: not from Contents/MacOS/Plugins"; exit 1; }
           done
+          sh scripts/cairo-stack/check-dyld.sh "$RUNNER_TEMP/vm/Pharo.app" "$RUNNER_TEMP/text-dyld-err.txt"
 
       # As on Linux (tests/cairo-stack/ci-deps.st), with SecureTransport for
       # HTTPS; LGitLibrary of the VMMaker image (Pharo 14) loads
       # libgit2-1.9.1.9.0.dylib.  Then once more with DYLD_PRINT_LIBRARIES
       # (on stderr): dyld must map one libgit2 and one libssh2, from
-      # Contents/MacOS/Plugins, no libcrypto or libssl dylib (the OpenSSL of
-      # libssh2 is inside), and one libffi.8.dylib, from Contents/MacOS/Plugins
-      # (the VM's and GObject's; a system framework may still map Apple's
-      # /usr/lib/libffi.dylib, which the two-level namespace keeps apart)
+      # Contents/MacOS/Plugins, and one libffi.8.dylib, from
+      # Contents/MacOS/Plugins (the VM's and GObject's; a system framework may
+      # still map Apple's /usr/lib/libffi.dylib, which the two-level namespace
+      # keeps apart).  In the VM and in its child (system()), every image
+      # comes from the app or from macOS, and no libcrypto or libssl but
+      # Apple's LibreSSL in /usr/lib, which AppKit maps through
+      # /usr/lib/libcurl.4.dylib (the OpenSSL of libssh2 is inside it):
+      # scripts/cairo-stack/check-dyld.sh
       - name: Load the third-party libraries of the zip
         shell: bash
         env:
@@ -1040,7 +1048,7 @@ jobs:
             test "$(wc -l < "$RUNNER_TEMP/dyld-one.txt")" -eq 1 || { echo "$name: mapped $(wc -l < "$RUNNER_TEMP/dyld-one.txt") times"; exit 1; }
             grep -q '/Pharo\.app/Contents/MacOS/Plugins/' "$RUNNER_TEMP/dyld-one.txt" || { echo "$name: not from Contents/MacOS/Plugins"; exit 1; }
           done
-          if grep -E '/lib(crypto|ssl)[^/]*\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt"; then echo "a libcrypto or libssl dylib is mapped"; exit 1; fi
+          sh scripts/cairo-stack/check-dyld.sh "$RUNNER_TEMP/vm/Pharo.app" "$RUNNER_TEMP/deps-dyld-err.txt"
           grep -E '/libffi[^/]*\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt" || true
 
       # As on Linux: GitHub over https (SecureTransport, the system's roots),
