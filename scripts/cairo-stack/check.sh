@@ -1451,8 +1451,9 @@ check_darwin() {
     # libarchive and libffi only the stack's names (none of the files.pharo.org
     # libgit2-1.9.1.9.dylib, libgit2-1.9.dylib or libarchive.13.8.9.dylib, nor
     # the libffi.dylib of the pharo-project fork)
+    # (a prefix keeps the static libz.a that its libraries link)
     check_absent "no shared zlib or OpenSSL, no http-parser" "$lib" \
-        'libssl* libcrypto* libz.* libhttp_parser*'
+        'libssl* libcrypto* libz.dylib libz.*.dylib libhttp_parser*'
     if in_platform_libs libffi; then
         if [ "$mode" = bundle ]; then check_family "$lib" 'libffi*' libffi.8.dylib
         else check_family "$lib" 'libffi*' libffi.8.dylib libffi.dylib; fi

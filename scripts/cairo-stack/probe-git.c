@@ -191,7 +191,7 @@ static int report(const char *what, int e)
     const char *kind = "other";
     if (e == GIT_ECERTIFICATE ||
         ((k == GIT_ERROR_SSL || k == GIT_ERROR_HTTP || k == GIT_ERROR_OS || k == GIT_ERROR_NET || k == GIT_ERROR_SSH) &&
-         (lc_contains(m, "certificate") || lc_contains(m, "known_hosts"))))
+         (lc_contains(m, "certificate") || lc_contains(m, "known_hosts") || lc_contains(m, "untrusted"))))
         kind = "cert";
     else if (k == GIT_ERROR_HTTP || strstr(m, "404") || lc_contains(m, "content-type"))
         kind = "past-tls";

@@ -1149,6 +1149,13 @@ while read -r name path; do
             # them SDL compiles its MFI joystick and haptics but does not link
             # the frameworks, and the link fails on _OBJC_CLASS_$_GCController
             [ "$platform" != darwin ] || set -- "$@" -DCMAKE_FRAMEWORK_PATH="$darwin_sdk/System/Library/Frameworks"
+            # macOS: no OpenGL ES.  SDL_OPENGLES there means EGL through ANGLE
+            # (a libEGL.dylib nobody ships), and with EGL the offscreen driver
+            # offers OpenGL, which SDL_CreateWindow on macOS adds to every
+            # window by default: the window then fails ("Could not initialize
+            # OpenGL / GLES library"), SDL3 having no hint against it.  Cocoa
+            # keeps desktop OpenGL (CGL) and Metal
+            [ "$platform" != darwin ] || set -- "$@" -DSDL_OPENGLES=OFF
             if [ "$platform" = linux ]; then
                 set -- "$@" -DSDL_X11=ON -DSDL_X11_SHARED=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_SHARED=ON -DSDL_WAYLAND_LIBDECOR=OFF \
                     -DSDL_PULSEAUDIO=ON -DSDL_PULSEAUDIO_SHARED=ON -DSDL_PIPEWIRE=ON -DSDL_PIPEWIRE_SHARED=ON \
