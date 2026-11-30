@@ -557,10 +557,16 @@ if [ "$platform" = mingw ]; then
         for d in $dlls; do
             [ -f "$stage/bin/$d" ] || die "$name: no $d in $stage/bin (found: $found)"
             [ ! -e "$prefix/bin/$d" ] || die "$d is already in $prefix/bin (an MSYS2 package of the closure?)"
-            # D21: no compiler runtime DLL (a C library with clang links its
-            # runtime statically)
-            rt=$(imports_of "$stage/bin/$d" | grep -i -E '^(libgcc_s|libwinpthread|libc\+\+|libunwind)' | tr '\n' ' ' || true)
-            [ -z "$rt" ] || die "$name: $d imports a compiler runtime: $rt"
+            # D21: libssh2 and libgit2, C libraries, import no compiler
+            # runtime DLL (clang links their runtime statically).  Poppler is
+            # C++: it imports the toolchain's runtime (libstdc++-6.dll and
+            # libwinpthread-1.dll on UCRT64, libc++.dll on CLANGARM64), which
+            # the bundle ships from the pinned runtime packages; check.sh
+            # checks that it imports only DLLs of the closure and of Windows
+            case $name in libssh2|libgit2)
+                rt=$(imports_of "$stage/bin/$d" | grep -i -E '^(libgcc_s|libwinpthread|libc\+\+|libunwind)' | tr '\n' ' ' || true)
+                [ -z "$rt" ] || die "$name: $d imports a compiler runtime: $rt" ;;
+            esac
             cp -p "$stage/bin/$d" "$prefix/bin/"
             echo "$d built $pkg $(sha256 "$prefix/bin/$d") $dll_features" >> "$work/built.txt"
         done
