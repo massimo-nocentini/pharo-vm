@@ -7,7 +7,7 @@
 #   check.sh (--prefix <dir> | --bundle <dir>) --platform linux|darwin|mingw
 #            [--arch <arch>] [--glibc-max <x.y>] [--glibcxx-max <x.y.z>]
 #            [--minos <x.y>] [--env ucrt64|clangarm64] [--features <list>]
-#            [--pins <file>] [--symbols <file>] [--no-probe]
+#            [--pins <file>] [--symbols <file>] [--tls-ca <dir>] [--no-probe]
 #
 #   --prefix   <dir>/lib (Linux, macOS) or <dir>/bin (Windows), and the
 #              prefix's share/pharo-cairo-stack (manifest, licences)
@@ -17,10 +17,11 @@
 #              (LICENSE.*, THIRD-PARTY-NOTICES.cairo-stack.txt, CAIRO-STACK.txt)
 #              are looked for next to the libraries, then in <dir>.
 #   --features the features to check besides cairo and FreeType, a comma list
-#              of pango and poppler (none or empty: none); default: the
-#              prefix manifest's "features" line, or the bundle's "Bundled
-#              features:" line in CAIRO-STACK.txt.  The libraries of a feature
-#              that is neither checked nor declared must be absent.
+#              of pango, poppler, ffi, git, sdl2, sdl3 and archive (none or
+#              empty: none); default: the prefix manifest's "features" line, or
+#              the bundle's "Bundled features:" line in CAIRO-STACK.txt.  The
+#              libraries of a feature that is neither checked nor declared must
+#              be absent.
 #   --glibc-max  Linux: fail when a stack library needs a newer GLIBC_ symbol
 #              version (the highest one is always reported)
 #   --glibcxx-max  Linux: the same for GLIBCXX_ (default 3.4.32 when poppler
@@ -28,15 +29,31 @@
 #   --minos    macOS: fail when a library's minimum macOS is newer
 #   --symbols  cairo.txt, the list of cairo functions the images bind; the
 #              lists of the other libraries (glib.txt, gobject.txt,
-#              harfbuzz.txt, pango.txt, pangocairo.txt, poppler-glib.txt, and
-#              on Linux fontconfig.txt and pangoft2.txt) are read from the
-#              same directory
-#   --no-probe do not compile and run probe.c (Linux and macOS: toy text) and
-#              probe-text.c (Pango, Poppler)
+#              harfbuzz.txt, pango.txt, pangocairo.txt, poppler-glib.txt,
+#              git2.txt, sdl2.txt, and on Linux fontconfig.txt and
+#              pangoft2.txt) are read from the same directory
+#   --tls-ca   a directory with ca.pem, server.pem and server.key: a test CA,
+#              and a server certificate it signed for localhost (SAN
+#              DNS:localhost, IP:127.0.0.1), whose CA the caller installed in
+#              the system's trust store (macOS keychain, Windows certutil).
+#              probe-git's positive TLS test uses it; without it that test runs
+#              on Linux only (with a CA made here and SSL_CERT_FILE), and
+#              prints "tls positive skipped (no --tls-ca)" on macOS and Windows
+#   --no-probe do not compile and run probe.c (Linux and macOS: toy text),
+#              probe-text.c (Pango, Poppler) and the probes of the features:
+#              probe-git.c (git: versions and backends, a local commit and
+#              file:// clone, TLS verification against a local openssl
+#              s_server, SSH host keys against a local sshd when there is
+#              one), probe-sdl.c (sdl2, sdl3: offscreen rendering; Linux and
+#              macOS), probe-archive.c (archive) and probe-ffi.c (Linux and
+#              Windows)
 #
 # It prints "ok <what>" or "FAIL <what>" per assertion, and exits 1 on any FAIL.
 # Tools: readelf, nm, objdump (Linux); otool, nm, lipo, codesign (macOS);
-# objdump or llvm-objdump (Windows); a C compiler for the probes.
+# objdump or llvm-objdump (Windows); a C compiler for the probes; with git,
+# openssl (Windows: the MSYS2 shell's /usr/bin/openssl), and for the SSH
+# test sshd and ssh-keygen, and git (git-upload-pack) on the PATH of the
+# user's login shell.
 #
 # POSIX sh.
 
@@ -45,6 +62,10 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 pins=$here/../../cmake/cairo-stack/pins.txt
 symbols=$here/../../cmake/emscripten/ffi/symbols/cairo.txt
+# Decision U2 (docs/CairoStack.md): the macOS bundle ships libgit2.dylib (a
+# symlink to libgit2.1.9.7.dylib, the name Pharo 12 and 13 load)
+darwin_libgit2_dylib=yes
+tls_ca=
 mode=
 dir=
 platform=
@@ -77,6 +98,7 @@ while [ $# -gt 0 ]; do
         --features) features_opt=$2; features_given=yes; shift 2 ;;
         --pins) pins=$2; shift 2 ;;
         --symbols) symbols=$2; shift 2 ;;
+        --tls-ca) tls_ca=$2; shift 2 ;;
         --no-probe) probe=no; shift ;;
         -h|--help) usage 0 ;;
         *) echo "check.sh: unknown argument $1" >&2; usage 2 >&2 ;;
@@ -88,6 +110,10 @@ case $platform in linux|darwin|mingw) ;; *) die "--platform linux, darwin or min
 [ -f "$pins" ] || die "no $pins"
 dir=$(cd "$dir" && pwd)
 symdir=$(dirname "$symbols")
+if [ -n "$tls_ca" ]; then
+    for f in ca.pem server.pem server.key; do [ -s "$tls_ca/$f" ] || die "--tls-ca $tls_ca: no $f"; done
+    tls_ca=$(cd "$tls_ca" && pwd)
+fi
 
 pin_version() {
     awk -v n="$1" '$1 == n && $1 !~ /^#/ { print $2; exit }' "$pins"
@@ -96,15 +122,17 @@ cairo_pin=$(pin_version cairo)
 [ -n "$cairo_pin" ] || die "no cairo line in $pins"
 
 # ---------------------------------------------------------------- features
-# norm_features <list>: "pango poppler", in this order, from a comma or space
-# list (none, - or empty: none)
+# norm_features <list>: "pango poppler ffi git sdl2 sdl3 archive" (those of
+# them in the list), in this order, from a comma or space list (none, - or
+# empty: none)
+all_features="pango poppler ffi git sdl2 sdl3 archive"
 norm_features() {
     nf_list=$(echo "$1" | tr ',' ' ')
     for nf_f in $nf_list; do
-        case $nf_f in pango|poppler|none|-) ;; *) die "features: $nf_f is not pango or poppler" ;; esac
+        case " $all_features none - " in *" $nf_f "*) ;; *) die "features: $nf_f is not one of $all_features" ;; esac
     done
     nf_out=
-    for nf_f in pango poppler; do
+    for nf_f in $all_features; do
         case " $nf_list " in *" $nf_f "*) nf_out="$nf_out $nf_f" ;; esac
     done
     echo "${nf_out# }"
@@ -125,7 +153,8 @@ else
     for c in "$dir/lib/CAIRO-STACK.txt" "$dir/Contents/Resources/CAIRO-STACK.txt" "$dir/CAIRO-STACK.txt"; do
         [ -f "$c" ] || continue
         if grep -q '^Bundled features:' "$c"; then
-            declared=$(norm_features "$(sed -n 's/^Bundled features://p' "$c" | head -n 1 | tr ' ' '\n' | grep -x -e pango -e poppler | tr '\n' ' ')")
+            declared=$(norm_features "$(sed -n 's/^Bundled features://p' "$c" | head -n 1 | tr ' ,.' '\n\n\n' |
+                grep -x -e pango -e poppler -e ffi -e git -e sdl2 -e sdl3 -e archive | tr '\n' ' ')")
             declared_from="CAIRO-STACK.txt"
         fi
         break
@@ -155,10 +184,16 @@ fi
 # build.sh and cmake/cairoStack.cmake)
 platform_libs=$(awk -v p="$platform" -v features="$features" -v only="$only" '
     function feats(n) {
-        if (n == "libffi" || n == "pcre2" || n == "proxy-libintl" || n == "glib") return "pango poppler"
+        if (n == "libffi") return "ffi pango poppler"
+        if (n == "pcre2") return "pango poppler git"
+        if (n == "proxy-libintl" || n == "glib") return "pango poppler"
         if (n == "fribidi" || n == "harfbuzz" || n == "pango") return "pango"
         if (n == "libjpeg-turbo" || n == "poppler") return "poppler"
         if ((n == "expat" || n == "fontconfig") && p == "darwin") return "poppler"
+        if (n == "openssl" || n == "libssh2" || n == "libgit2") return "git"
+        if (n == "SDL2") return "sdl2"
+        if (n == "SDL3") return "sdl3"
+        if (n == "bzip2" || n == "xz" || n == "zstd" || n == "libarchive") return "archive"
         return "core"
     }
     function wanted(n,   m, fs, i) {
@@ -226,11 +261,15 @@ check_exports() {
 
 # The libraries that a stack never carries (Linux, Windows deny-list): the
 # network, crypto, colour and image stacks of a full Poppler, Qt, and shared
-# copies of what is static and private here
+# copies of what is static and private here (zlib, OpenSSL, pcre2, libjpeg;
+# libffi but the stack's libffi.so.8, which only GObject may NEED: D11)
 denied_linux() {
     case $1 in
         libnss3.*|libsmime3.*|libnspr4.*|libplc4.*|libcurl.*|libgpgme.*|libgpgmepp.*|liblcms2.*|libopenjp2.*|\
-        libtiff.*|libbrotli*|libQt*|libjpeg.so*|libffi.so*|libpcre2*) return 0 ;;
+        libtiff.*|libbrotli*|libQt*|libjpeg.so*|libpcre2*|libz.so*|libssl.so*|libcrypto.so*|libbz2.so*|liblzma.so*|\
+        libzstd.so*) return 0 ;;
+        libffi.so.8) case ${2:-} in libgobject-2.0.so.*|libgirepository-2.0.so.*) return 1 ;; esac; return 0 ;;
+        libffi.so*) return 0 ;;
     esac
     return 1
 }
@@ -242,7 +281,10 @@ denied_dll() {
     return 1
 }
 # The private static copies: no symbol of theirs in a dynamic symbol table
-private_symbol_re='^(ffi_|pcre2_|jpeg_|jinit_|jcopy_|inflate|deflate|crc32|adler32|zlibVersion$|zlibCompileFlags$|XML_)'
+# (pcre2, libjpeg-turbo, zlib, expat, bzip2, xz, zstd and OpenSSL; libffi is
+# private on macOS, and shared on Linux, where only libffi.so.8 defines ffi_)
+private_symbol_re='^(pcre2_|jpeg_|jinit_|jcopy_|inflate|deflate|crc32|adler32|zlibVersion$|zlibCompileFlags$|XML_|BZ2_|lzma_|ZSTD_|SSL_|EVP_|OPENSSL_|CRYPTO_|BN_)'
+private_symbol_what="pcre2_ jpeg_ jinit_ jcopy_, zlib, XML_, BZ2_ lzma_ ZSTD_, SSL_ EVP_ OPENSSL_ CRYPTO_ BN_"
 
 notices_dir() {
     for n_d in "$@"; do
@@ -293,6 +335,47 @@ unbundled_globs() {
     if unbundled pango; then echo "libpango* libfribidi* libharfbuzz*"; fi
     if unbundled poppler; then echo "libpoppler*"; [ "$platform" = darwin ] && echo "libfontconfig*"; fi
     if unbundled pango && unbundled poppler; then echo "libglib* libgobject* libgio* libgmodule*"; fi
+    if unbundled pango && unbundled poppler && unbundled ffi; then echo "libffi*"; fi
+    if unbundled git; then echo "libgit2* libssh2*"; fi
+    if unbundled sdl2; then echo "libSDL2*"; fi
+    if unbundled sdl3; then echo "libSDL3*"; fi
+    if unbundled archive; then echo "libarchive*"; fi
+}
+
+# check_family <dir> <glob> <allowed>...: every file of <dir> that <glob>
+# matches is one of the allowed names (globs): no other version or copy
+check_family() {
+    cf_dir=$1 cf_glob=$2; shift 2
+    cf_bad=
+    for cf_f in $(cd "$cf_dir" && ls -d $cf_glob 2>/dev/null); do
+        cf_ok=no
+        for cf_a in "$@"; do
+            # shellcheck disable=SC2254
+            case $cf_f in $cf_a) cf_ok=yes; break ;; esac
+        done
+        [ "$cf_ok" = yes ] || cf_bad="$cf_bad $cf_f"
+    done
+    [ -z "$cf_bad" ]; check $? "no $cf_glob but$(printf ' %s' "$@")${cf_bad:+; also:$cf_bad}"
+}
+
+# The patch lines of pins.txt for this platform and the checked libraries
+# ("<name> <file> <sha256>"), and those the prefix's manifest, or the
+# bundle's CAIRO-STACK.txt index ("Patches ..." section), says it applied
+check_patches() {
+    cp_want=$(awk -v p="$platform" '$1 == "patch" && NF == 6 {
+            n = split($6, ps, ","); for (i = 1; i <= n; i++) if (ps[i] == p) { print $2, $3, $4; break } }' "$pins" |
+        while read -r cp_n cp_f cp_s; do in_platform_libs "$cp_n" && echo "$cp_n $cp_f $cp_s"; done)
+    if [ "$mode" = prefix ]; then
+        cp_from=manifest.txt
+        cp_have=$(awk '$1 == "patch" { print $2, $3, $4 }' "$dir/share/pharo-cairo-stack/manifest.txt" 2>/dev/null)
+    else
+        cp_from=CAIRO-STACK.txt
+        cp_have=$(awk '/^Patches / { s = 1; next } s && /^    [^ ]/ { n = $1; f = $2; next }
+                       s && /^        sha256 / { print n, f, $2; next } s && !/^ / { s = 0 }' "$1/CAIRO-STACK.txt" 2>/dev/null)
+    fi
+    cp_count=$(echo "$cp_want" | grep -c .)
+    [ "$cp_have" = "$cp_want" ]; check $? "$cp_from: the patches applied are the $cp_count patch lines of pins.txt for $platform, in order"
+    [ "$cp_have" = "$cp_want" ] || { echo "    pins.txt:"; echo "$cp_want" | sed 's/^/      /'; echo "    $cp_from:"; echo "$cp_have" | sed 's/^/      /'; }
 }
 
 cc_for_probe() {
@@ -337,7 +420,9 @@ run_probe() {
 run_probe_text() {
     # run_probe_text <dir of the libraries> [<fonts.conf>]: probe-text.c on
     # the checked features
-    [ -n "$features" ] || return 0
+    text_features=
+    for tf in pango poppler; do has_feature $tf && text_features="$text_features $tf"; done
+    [ -n "$text_features" ] || return 0
     [ "$probe" = yes ] || { echo "skip probe-text (--no-probe)"; return 0; }
     cc=$(cc_for_probe)
     [ -n "$cc" ] || { fail "probe-text: no C compiler (CC)"; return 0; }
@@ -350,7 +435,7 @@ run_probe_text() {
     (unset FONTCONFIG_FILE FONTCONFIG_PATH
      if [ -n "${2:-}" ]; then FONTCONFIG_FILE=$2; export FONTCONFIG_FILE; fi
      XDG_CACHE_HOME=$t/cache; export XDG_CACHE_HOME
-     exec "$t/probe-text" "$1" "$t" $features) > "$t/out.txt" 2> "$t/err.txt"
+     exec "$t/probe-text" "$1" "$t" $text_features) > "$t/out.txt" 2> "$t/err.txt"
     rc=$?
     sed 's/^/    /' "$t/out.txt" "$t/err.txt"
     [ "$rc" = 0 ]; check $? "probe-text exits 0 ($rc)"
@@ -387,8 +472,13 @@ check_linux() {
     cairo_real=libcairo.so.2.$((cmaj * 10000 + cmin * 100 + cmic)).$cmic
     png_minor=$(pin_version libpng | cut -d. -f3)
     pix=$(pin_version pixman)
+    git_v=$(pin_version libgit2); git_mm=$(echo "$git_v" | cut -d. -f1,2)
+    sdl2_v=$(pin_version SDL2); sdl2_real=libSDL2-2.0.so.0.$(( $(echo "${sdl2_v:-0.0.0}" | cut -d. -f2) * 100 )).$(echo "${sdl2_v:-0.0.0}" | cut -d. -f3)
+    sdl3_v=$(pin_version SDL3); sdl3_real=libSDL3.so.0.$(echo "${sdl3_v:-0.0.0}" | cut -d. -f2,3)
+    arch_v=$(pin_version libarchive); arch_real=libarchive.so.13.$(echo "${arch_v:-0.0.0}" | cut -d. -f2,3)
 
-    # pin: real file (or glob), links (@soname: the file's SONAME)
+    # pin: real file (or glob), links (@soname: the file's SONAME).  libssh2
+    # 1.11's library version is 1.0.1 (libssh2.so.1.9.0 was files.pharo.org's)
     set -- "cairo $cairo_real libcairo.so.2 libcairo.so" \
            "freetype libfreetype.so.6.* libfreetype.so.6 libfreetype.so" \
            "pixman libpixman-1.so.$pix libpixman-1.so.0 libpixman-1.so" \
@@ -404,7 +494,13 @@ check_linux() {
            "pango libpangocairo-1.0.so.0.* libpangocairo-1.0.so.0 libpangocairo-1.0.so" \
            "pango libpangoft2-1.0.so.0.* libpangoft2-1.0.so.0" \
            "poppler libpoppler.so.[0-9]*.[0-9]*.[0-9]* @soname" \
-           "poppler libpoppler-glib.so.8.* libpoppler-glib.so.8 libpoppler-glib.so"
+           "poppler libpoppler-glib.so.8.* libpoppler-glib.so.8 libpoppler-glib.so" \
+           "libffi libffi.so.8.* libffi.so.8" \
+           "libssh2 libssh2.so.1.0.1 libssh2.so.1 libssh2.so" \
+           "libgit2 libgit2.so.$git_v libgit2.so.$git_mm libgit2.so" \
+           "SDL2 $sdl2_real libSDL2-2.0.so.0 libSDL2.so" \
+           "SDL3 $sdl3_real libSDL3.so.0 libSDL3.so" \
+           "libarchive $arch_real libarchive.so.13 libarchive.so"
     soname_of() { readelf -d "$1" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p'; }
     reals=
     for entry in "$@"; do
@@ -436,7 +532,7 @@ check_linux() {
         needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
         bad=
         for n in $needed; do
-            denied_linux "$n" && denied="$denied $b:$n"
+            denied_linux "$n" "$b" && denied="$denied $b:$n"
             case " $stack_sonames " in *" $n "*) continue ;; esac
             case $n in libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux*.so.*) continue ;; esac
             # Poppler is C++: libstdc++ of GCC 13 (D20), and its libgcc_s
@@ -445,6 +541,23 @@ check_linux() {
             bad="$bad $n"
         done
         [ -z "$bad" ]; check $? "$b NEEDED within the stack and glibc: $needed${bad:+ (not allowed:$bad)}"
+        # The libraries of git, sdl2, sdl3, archive and ffi NEED glibc only
+        # (libgit2: and libssh2.so.1); OpenSSL, zlib, pcre2, bzip2, xz and
+        # zstd are inside them, and SDL dlopens its backends
+        only=-
+        case $b in
+            libgit2.so.*) only=libssh2.so.1 ;;
+            libssh2.so.*|libSDL2-2.0.so.*|libSDL3.so.*|libarchive.so.*|libffi.so.*) only= ;;
+        esac
+        if [ "$only" != - ]; then
+            bad=
+            for n in $needed; do
+                case $n in libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux*.so.*) continue ;; esac
+                case " $only " in *" $n "*) continue ;; esac
+                bad="$bad $n"
+            done
+            [ -z "$bad" ]; check $? "$b NEEDS glibc${only:+ and $only} only${bad:+ (not allowed:$bad)}"
+        fi
         rpath=$(readelf -d "$f" | sed -n 's/.*(RPATH).*\[\(.*\)\]/\1/p')
         runpath=$(readelf -d "$f" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]/\1/p')
         [ "$rpath" = '$ORIGIN' ] && [ -z "$runpath" ]; check $? "$b RPATH '$rpath' = \$ORIGIN, no RUNPATH${runpath:+ ($runpath)}"
@@ -452,12 +565,51 @@ check_linux() {
         if [ -n "$g" ] && ! version_le "$g" "$max_glibc"; then max_glibc=$g; max_lib=$b; fi
         g=$(objdump -T "$f" | grep -o 'GLIBCXX_[0-9][0-9.]*' | sed 's/GLIBCXX_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
         if [ -n "$g" ] && ! version_le "$g" "$max_glibcxx"; then max_glibcxx=$g; max_cxx_lib=$b; fi
-        # The private static copies (libffi, pcre2, libjpeg-turbo, zlib, expat)
-        # are hidden: none of their symbols defined or undefined
-        n=$(nm -D "$f" | awk '{ sub(/@.*/, "", $NF); print $NF }' | grep -E "$private_symbol_re" | sort -u | tr '\n' ' ')
-        [ -z "$n" ]; check $? "$b: no symbol of a private copy (ffi_ pcre2_ jpeg_ jinit_ jcopy_, zlib, XML_), defined or undefined${n:+: $n}"
+        # The private static copies (pcre2, libjpeg-turbo, zlib, expat, bzip2,
+        # xz, zstd, OpenSSL) are hidden: none of their symbols defined or
+        # undefined.  zstd's tracing hooks are weak references that zstd
+        # makes itself (ZSTD_TRACE): nothing defines them, and an unresolved
+        # weak symbol is null, so zstd skips the tracing
+        n=$(nm -D "$f" | awk '$1 == "w" && $2 ~ /^ZSTD_trace_/ { next } { sub(/@.*/, "", $NF); print $NF }' |
+            grep -E "$private_symbol_re" | sort -u | tr '\n' ' ')
+        [ -z "$n" ]; check $? "$b: no symbol of a private copy ($private_symbol_what), defined or undefined${n:+: $n}"
+        # libffi: defined by libffi.so.8 only, used only by what NEEDS it
+        case $b in
+            libffi.so.*) ;;
+            *)
+                n=$(nm -D --defined-only "$f" | awk '$3 ~ /^ffi_/ { print $3 }' | sort -u | tr '\n' ' ')
+                case " $needed " in
+                    *" libffi.so.8 "*) ;;
+                    *) n="$n$(nm -D --undefined-only "$f" | awk '{ sub(/@.*/, "", $NF); print $NF }' | grep '^ffi_' | sort -u | tr '\n' ' ')" ;;
+                esac
+                [ -z "$n" ]; check $? "$b: no ffi_ symbol (only libffi.so.8 defines them, only what NEEDS it uses them)${n:+: $n}" ;;
+        esac
     done
-    [ -z "$denied" ]; check $? "no library NEEDS a denied one (nss, nspr, curl, gpgme, lcms2, openjp2, tiff, brotli, Qt, shared jpeg, ffi or pcre2)${denied:+:$denied}"
+    [ -z "$denied" ]; check $? "no library NEEDS a denied one (nss, nspr, curl, gpgme, lcms2, openjp2, tiff, brotli, Qt, shared jpeg, zlib, OpenSSL, bzip2, xz, zstd or pcre2, a libffi but libffi.so.8 for GObject)${denied:+:$denied}"
+    # git: libssh2 carries OpenSSL and zlib, hidden, and stays mapped
+    # (-z nodelete: OpenSSL's exit handlers); libgit2 dlopens the system's
+    # libssl.so.3 for HTTPS (OpenSSL-Dynamic, patch P2), never an EOL 1.x one
+    f=$(real_of 'libssh2.so.*')
+    if [ -n "$f" ]; then
+        readelf -d "$f" | grep 'FLAGS_1' | grep -q NODELETE; check $? "$(basename "$f") has DF_1_NODELETE (-z nodelete)"
+        n=$(nm -D --defined-only "$f" | awk '{ print $3 }' | grep -v -e '^libssh2_' -e '^_init$' -e '^_fini$' | sort -u | head -n 20 | tr '\n' ' ')
+        [ -z "$n" ]; check $? "$(basename "$f") exports libssh2_* only${n:+; also: $n}"
+    fi
+    f=$(real_of 'libgit2.so.*')
+    if [ -n "$f" ]; then
+        b=$(basename "$f")
+        strs=$(readelf -p .rodata "$f" 2>/dev/null | LC_ALL=C sed -n 's/^ *\[ *[0-9a-f]*\]  //p' | grep '^libssl\.')
+        echo "$strs" | grep -qx 'libssl.so.3'; check $? "$b dlopens libssl.so.3 (its .rodata: $(echo $strs))"
+        old=$(echo "$strs" | grep -x -e 'libssl.so.1.1' -e 'libssl.so.1.0.0' -e 'libssl.so.10' | tr '\n' ' ')
+        [ -z "$old" ]; check $? "$b names no end-of-life libssl (1.1, 1.0.0, .so.10)${old:+: $old}"
+        p2=$(awk -v p="$platform" '$1 == "patch" && $2 == "libgit2" && $3 ~ /openssl-dynamic/ && $6 ~ p { print $3; exit }' "$pins")
+        if [ -n "$p2" ] && grep -q '^+.*"libssl\.so\.4"' "$(dirname "$pins")/$p2" 2>/dev/null; then
+            echo "$strs" | grep -qx 'libssl.so.4'; check $? "$b also dlopens libssl.so.4 (patch $p2 keeps it)"
+        else
+            ! echo "$strs" | grep -qx 'libssl.so.4'; check $? "$b does not name libssl.so.4 (patch ${p2:-P2} drops it)"
+        fi
+        ! readelf -d "$f" | grep 'NEEDED' | grep -q -e 'libssl' -e 'libcrypto'; check $? "$b NEEDS no libssl or libcrypto (OpenSSL-Dynamic)"
+    fi
     cairo_f=$lib/$cairo_real
     fc_f=$(ls $lib/libfontconfig.so.1.* 2>/dev/null | head -n 1)
     for f in "$cairo_f" $fc_f; do
@@ -514,7 +666,8 @@ check_linux() {
     fi
     for e in 'glib.txt:libglib-2.0.so.*' 'gobject.txt:libgobject-2.0.so.*' 'harfbuzz.txt:libharfbuzz.so.*' \
              'pango.txt:libpango-1.0.so.*' 'pangocairo.txt:libpangocairo-1.0.so.*' 'poppler-glib.txt:libpoppler-glib.so.*' \
-             'fontconfig.txt:libfontconfig.so.*' 'pangoft2.txt:libpangoft2-1.0.so.*'; do
+             'fontconfig.txt:libfontconfig.so.*' 'pangoft2.txt:libpangoft2-1.0.so.*' 'git2.txt:libgit2.so.*' \
+             'sdl2.txt:libSDL2-2.0.so.*'; do
         f=$(real_of "${e#*:}")
         [ -n "$f" ] || continue
         [ "${e%%:*}" != harfbuzz.txt ] || has_feature pango || continue
@@ -524,11 +677,25 @@ check_linux() {
     rm -f "$t"
     check_build_strings
     check_absent "no library of a feature that is not bundled" "$lib" "$(unbundled_globs)"
+    # No shared zlib or OpenSSL (D8, D10), no http-parser, and of libgit2,
+    # libssh2, SDL, libarchive and libffi only the stack's own names (no
+    # 1.4/1.8 libgit2, libssh2 1.9.0, SDL 2.0.7 or 2.24.1, unversioned libffi.so)
+    if [ "$mode" = bundle ]; then z='libz*'; else z='libz.so*'; fi
+    check_absent "no shared zlib or OpenSSL, no http-parser" "$lib" "libssl* libcrypto* $z libhttp_parser*"
+    if [ "$mode" = prefix ]; then extra_sdl2=libSDL2-2.0.so extra_ffi=libffi.so; else extra_sdl2= extra_ffi=; fi
+    in_platform_libs libgit2 && check_family "$lib" 'libgit2*' "libgit2.so.$git_v" "libgit2.so.$git_mm" libgit2.so
+    in_platform_libs libssh2 && check_family "$lib" 'libssh2*' libssh2.so.1.0.1 libssh2.so.1 libssh2.so
+    in_platform_libs SDL2 && check_family "$lib" 'libSDL2*' "$sdl2_real" libSDL2-2.0.so.0 libSDL2.so $extra_sdl2
+    in_platform_libs SDL3 && check_family "$lib" 'libSDL3*' "$sdl3_real" libSDL3.so.0 libSDL3.so
+    in_platform_libs libarchive && check_family "$lib" 'libarchive*' "$arch_real" libarchive.so.13 libarchive.so
+    in_platform_libs libffi && check_family "$lib" 'libffi*' 'libffi.so.8.*' libffi.so.8 $extra_ffi
     if [ "$mode" = bundle ]; then
         check_absent "no dropped library in the bundle" "$lib" 'libbz2* libexpat* libX11* libXext* liblzo2* libbfd*
-            libcairo-script-interpreter* libgthread* libgirepository* lib*.a'
+            libcairo-script-interpreter* libgthread* libgirepository* lib*.a liblzma* libzstd*'
         nd=$(notices_dir "$lib" "$dir")
         check_notices "$nd" $platform_libs
+        has_git_or_none && check_patches "$nd"
+        check_vm_elfs
     else
         for d in etc var share/fontconfig share/xml; do
             [ ! -e "$dir/$d" ]; check $? "no $d in the prefix (fontconfig's configuration stays the system's)"
@@ -560,10 +727,48 @@ check_linux() {
             g=$(awk '$1 == "tool" && $2 == "gcc-install-dir" { print $3; exit }' "$dir/share/pharo-cairo-stack/manifest.txt" 2>/dev/null)
             case $g in */13) ok "manifest: the libstdc++ of GCC 13 ($g)" ;; *) fail "manifest: no tool gcc-install-dir .../13 (${g:-none})" ;; esac
         fi
+        check_deps_summaries
         check_prefix_share
+        check_patches
     fi
     [ -f "$cairo_f" ] && run_probe "$cairo_f"
     run_probe_text "$lib"
+    f=$(real_of 'libgit2.so.*'); [ -z "$f" ] || run_probe_git "$f"
+    f=$(real_of 'libSDL2-2.0.so.*'); [ -z "$f" ] || run_probe_sdl 2 "$f"
+    f=$(real_of 'libSDL3.so.*'); [ -z "$f" ] || run_probe_sdl 3 "$f"
+    f=$(real_of 'libarchive.so.*'); [ -z "$f" ] || run_probe_archive "$f"
+    f=$(real_of 'libffi.so.*'); [ -z "$f" ] || run_probe_ffi "$f"
+}
+
+# A bundle's patch index is checked when the bundle declares its features
+# (an older CAIRO-STACK.txt without them has no patch to show either)
+has_git_or_none() { [ -n "$declared_from" ] || has_feature git; }
+
+# Linux bundle: every ELF the VM build made (the VM, its core and plugins)
+# finds its libraries through $ORIGIN or the system's paths only (CWE-426:
+# no "." or absolute RUNPATH), and SqueakSSL uses the system's OpenSSL 3 (D9)
+check_vm_elfs() {
+    cv_bad=
+    cv_n=0
+    for cv_f in "$lib"/*; do
+        [ -f "$cv_f" ] && [ ! -L "$cv_f" ] || continue
+        case " $reals " in *" $cv_f "*) continue ;; esac
+        readelf -h "$cv_f" >/dev/null 2>&1 || continue
+        cv_n=$((cv_n + 1))
+        cv_p=$(readelf -d "$cv_f" 2>/dev/null | sed -n 's/.*(R[UN]*PATH).*\[\(.*\)\]/\1/p' | tr '\n' ':')
+        case $cv_p in ''|'$ORIGIN:') ;; *) cv_bad="$cv_bad $(basename "$cv_f")($cv_p)" ;; esac
+    done
+    [ -z "$cv_bad" ]; check $? "the $cv_n other ELF files of $lib have RPATH/RUNPATH \$ORIGIN or none${cv_bad:+; not:$cv_bad}"
+    cv_f=$lib/libSqueakSSL.so
+    if [ ! -f "$cv_f" ]; then
+        echo "    no libSqueakSSL.so in $lib (FEATURE_PLUGIN_SSL off): its checks are skipped"
+        return 0
+    fi
+    cv_needed=$(readelf -d "$cv_f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+    cv_ssl=$(echo $cv_needed | tr ' ' '\n' | grep -e '^libssl' -e '^libcrypto' | sort | tr '\n' ' ')
+    [ "$cv_ssl" = "libcrypto.so.3 libssl.so.3 " ]; check $? "libSqueakSSL.so NEEDS the system's libssl.so.3 and libcrypto.so.3, no other OpenSSL ($cv_ssl)"
+    cv_v=$(objdump -T "$cv_f" | grep -o 'OPENSSL_[0-9][0-9.]*' | sed 's/OPENSSL_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+    version_le "${cv_v:-0}" 3.0.0; check $? "libSqueakSSL.so needs OPENSSL_${cv_v:-none} <= OPENSSL_3.0.0 (any OpenSSL 3)"
 }
 
 # Strings of the build in the libraries (Linux): .rodata and .data.rel.ro
@@ -572,7 +777,10 @@ check_linux() {
 # <prefix>/lib (charset.alias), libgio's <prefix>/libexec/gio-launch-desktop
 # (GDesktopAppInfo), libpango's <prefix>/lib/pango (deprecated
 # pango_get_lib_subdirectory); never a path of the work directory (CFLAGS
-# -ffile-prefix-map=<work>=/cairo-stack-build).
+# -ffile-prefix-map=<work>=/cairo-stack-build), but in libssh2 the OpenSSL
+# MODULESDIR and ENGINESDIR of the static libcrypto
+# (<work>/stage/openssl/lib/ossl-modules and .../engines-3), which nothing
+# reads: OpenSSL is built no-module, no-engine and no-dso (build.sh).
 check_build_strings() {
     cb_t=${TMPDIR:-/tmp}/cairo-strings.$$
     cb_prefix=
@@ -604,6 +812,13 @@ check_build_strings() {
             libpango-1.0.so.*) allowed="$cb_prefix/lib/pango" ;;
             *) allowed= ;;
         esac
+        case $b in
+            libssh2.so.*)
+                cb_ossl='^/.*/stage/openssl/lib/(ossl-modules|engines-3)$'
+                cb_inert=$(LC_ALL=C grep -a -E "$cb_ossl" "$cb_t.$b" | sort -u | tr '\n' ' ')
+                [ -z "$cb_inert" ] || echo "    $b: OpenSSL's unused MODULESDIR/ENGINESDIR (no-module, no-engine, no-dso): $cb_inert"
+                LC_ALL=C grep -a -v -E "$cb_ossl" "$cb_t.$b" > "$cb_t.$b.2"; mv "$cb_t.$b.2" "$cb_t.$b" ;;
+        esac
         bad=
         if [ -n "$cb_prefix" ]; then
             bad=$(LC_ALL=C awk -v p="$cb_prefix" -v a=" $allowed " 'index($0, p) && !index(a, " " $0 " ")' "$cb_t.$b" | sort -u | tr '\n' ' ')
@@ -617,11 +832,23 @@ check_build_strings() {
 }
 
 # A prefix carries no header or archive of the private static copies (they
-# stay in <work>/static; <prefix>/include feeds the CairoPlugin's include path)
+# stay in <work>/static, or <work>/stage/openssl; <prefix>/include feeds the
+# CairoPlugin's include path).  libffi is shared on Linux: its ffi.h is the
+# VM's (D11); on macOS the VM and GLib use Apple's.
 check_no_private_files() {
-    left=$( (find "$dir/include" \( -name ffi.h -o -name pcre2.h -o -name jpeglib.h \) 2>/dev/null
-             cd "$dir/lib" 2>/dev/null && ls -d libffi.a libpcre2-8.a libjpeg.a 2>/dev/null) | tr '\n' ' ')
-    [ -z "$left" ]; check $? "no header or archive of libffi, pcre2 or libjpeg-turbo in the prefix${left:+: $left}"
+    ffi_h=-name\ ffi.h
+    if [ "$platform" = linux ] && in_platform_libs libffi; then
+        test -f "$dir/include/ffi.h" && test -f "$dir/include/ffitarget.h"; check $? "the shared libffi's ffi.h and ffitarget.h in $dir/include (the VM's)"
+    fi
+    if [ "$platform" = linux ] && { in_platform_libs libffi || ! unbundled ffi || ! unbundled pango || ! unbundled poppler; }; then
+        ffi_h=-name\ ffi-no-such.h
+    fi
+    # shellcheck disable=SC2086
+    left=$( (find "$dir/include" \( $ffi_h -o -name pcre2.h -o -name jpeglib.h -o -name bzlib.h -o -name lzma.h \
+                -o -name zstd.h -o -name 'openssl' \) 2>/dev/null
+             cd "$dir/lib" 2>/dev/null && ls -d libffi.a libpcre2-8.a libjpeg.a libbz2.a liblzma.a libzstd.a libcrypto.a \
+                libssl.a libarchive.a libssh2.a libgit2.a 2>/dev/null) | tr '\n' ' ')
+    [ -z "$left" ]; check $? "no header or archive of libffi (static), pcre2, libjpeg-turbo, bzip2, xz, zstd or OpenSSL in the prefix, no static libarchive, libssh2 or libgit2${left:+: $left}"
 }
 
 # The configure summaries of the feature libraries (prefix; "poppler": only
@@ -662,6 +889,376 @@ check_feature_summaries() {
     fi
 }
 
+# The configure summaries of libgit2, libssh2, SDL2, SDL3 and libarchive
+# (build.sh's cmake-summaries/): the backends of decisions D4, D7, D13, D14
+check_deps_summaries() {
+    sd=$dir/share/pharo-cairo-stack/cmake-summaries
+    if in_platform_libs libgit2; then
+        s=$sd/libgit2.txt
+        test -s "$s"; check $? "configure summary of libgit2"
+        case $platform in
+            linux) https=OpenSSL-Dynamic ;;
+            darwin) https=SecureTransport ;;
+            mingw) https=WinHTTP ;;
+        esac
+        for kv in "HTTPS, using $https" "SSH, using libssh2" "http-parser, using bundled parser" \
+                  "regex, using system PCRE2" "SHA1, using CollisionDetection" "SHA256, using builtin"; do
+            grep -q "^ \* $kv\$" "$s" 2>/dev/null; check $? "libgit2 summary: $kv"
+        done
+        if [ "$platform" = darwin ]; then
+            grep -q '^ \* iconv' "$s" 2>/dev/null; check $? "libgit2 summary: iconv (precomposed Unicode paths)"
+        fi
+        s=$sd/libssh2.txt
+        test -s "$s"; check $? "configure summary of libssh2"
+        for kv in "Crypto backend, OpenSSL" "Compression, using zlib for compression"; do
+            grep -q "^ \* $kv\$" "$s" 2>/dev/null; check $? "libssh2 summary: $kv"
+        done
+    fi
+    [ "$platform" != mingw ] || return 0
+    for v in SDL2 SDL3; do
+        in_platform_libs $v || continue
+        s=$sd/$v.txt
+        test -s "$s"; check $? "configure summary of $v"
+        # "--   SDL_X11  (Wanted: ON): ON": the last field is the value
+        if [ "$platform" = linux ]; then
+            # D13: the desktop backends, each dlopened (*_SHARED), not libdecor,
+            # libsamplerate, libusb or liburing
+            on="SDL_X11 SDL_X11_SHARED SDL_WAYLAND SDL_WAYLAND_SHARED SDL_PULSEAUDIO SDL_PULSEAUDIO_SHARED SDL_PIPEWIRE
+                SDL_PIPEWIRE_SHARED SDL_ALSA SDL_ALSA_SHARED SDL_OFFSCREEN"
+            off="SDL_WAYLAND_LIBDECOR SDL_LIBSAMPLERATE SDL_HIDAPI_LIBUSB SDL_LIBURING"
+        else
+            on="SDL_COCOA SDL_OFFSCREEN"
+            off="SDL_HIDAPI_LIBUSB"
+        fi
+        for k in $on; do
+            grep -q "^-- *$k *(Wanted: [^)]*): ON\$" "$s" 2>/dev/null; check $? "$v summary: $k ON"
+        done
+        for k in $off; do
+            # an option that this SDL does not have is off as well
+            ! grep -q "^-- *$k *(Wanted: [^)]*): ON\$" "$s" 2>/dev/null; check $? "$v summary: $k not ON"
+        done
+        if [ "$v" = SDL3 ] && [ "$platform" = linux ]; then
+            grep -q '^--   Video drivers:.* wayland(dynamic)' "$s" && grep -q '^--   Video drivers:.* x11(dynamic)' "$s"
+            check $? "SDL3 summary: video drivers wayland(dynamic) and x11(dynamic)"
+            for a in alsa pipewire pulseaudio; do
+                grep -q "^--   Audio drivers:.* $a(dynamic)" "$s"; check $? "SDL3 summary: audio driver $a(dynamic)"
+            done
+        fi
+    done
+    if in_platform_libs libarchive; then
+        s=$sd/libarchive.txt
+        test -s "$s"; check $? "configure summary of libarchive"
+        for kv in "zlib yes" "bzip2 yes" "lzma yes" "zstd yes" "openssl no" "xml no" "acl no" "xattr no" "lz4 no"; do
+            grep -q "^ *${kv% *} *${kv#* }\$" "$s" 2>/dev/null; check $? "libarchive summary: $kv"
+        done
+    fi
+}
+
+# ---------------------------------------------------------------- probes of the features
+# native_path <path>: the path a native Windows program (a probe) takes
+native_path() {
+    if [ "$platform" = mingw ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else echo "$1"; fi
+}
+
+# compile_probe <name> <dir>: <dir>/<name> (.exe on Windows) from <name>.c,
+# in $probe_exe; or a FAIL and status 1
+compile_probe() {
+    cp_cc=$(cc_for_probe)
+    [ -n "$cp_cc" ] || { fail "$1: no C compiler (CC)"; return 1; }
+    case $platform in
+        linux) cp_defs=-D_GNU_SOURCE cp_libs=-ldl cp_out=$2/$1 ;;
+        darwin) cp_defs=-D_DARWIN_C_SOURCE cp_libs= cp_out=$2/$1 ;;
+        mingw) cp_defs= cp_libs= cp_out=$2/$1.exe ;;
+    esac
+    if ! $cp_cc -std=c99 $cp_defs -o "$cp_out" "$here/$1.c" $cp_libs 2> "$2/$1.cc.txt"; then
+        sed 's/^/    /' "$2/$1.cc.txt"; fail "$1: compile"; return 1
+    fi
+    probe_exe=$cp_out
+}
+
+# free_port: a TCP port number to try (the servers below retry on a busy one)
+free_port() { awk -v s="$$" -v t="$1" 'BEGIN { srand(s * 31 + t); print 20000 + int(rand() * 30000) }'; }
+
+openssl_cmd() {
+    if [ "$platform" = mingw ] && [ -x /usr/bin/openssl ]; then echo /usr/bin/openssl
+    else command -v openssl 2>/dev/null; fi
+}
+
+# make_test_ca <dir> <name>: <dir>/ca.pem (a CA) and <dir>/server.pem,
+# server.key (localhost, SAN DNS:localhost and IP:127.0.0.1, signed by it)
+make_test_ca() {
+    mkdir -p "$1"
+    printf '%s\n' '[req]' 'distinguished_name = dn' '[dn]' '[ca]' 'basicConstraints = critical, CA:TRUE' \
+        'keyUsage = critical, keyCertSign, cRLSign' 'subjectKeyIdentifier = hash' '[srv]' 'basicConstraints = CA:FALSE' \
+        'keyUsage = critical, digitalSignature, keyEncipherment' 'extendedKeyUsage = serverAuth' \
+        'subjectAltName = DNS:localhost, IP:127.0.0.1' > "$1/openssl.cnf"
+    ( cd "$1" && MSYS2_ARG_CONV_EXCL='*' && export MSYS2_ARG_CONV_EXCL &&
+      "$ossl" req -new -x509 -nodes -newkey rsa:2048 -keyout ca.key -out ca.pem -days 2 -subj "/CN=$2" \
+          -config openssl.cnf -extensions ca &&
+      "$ossl" req -new -nodes -newkey rsa:2048 -keyout server.key -out server.csr -subj /CN=localhost -config openssl.cnf &&
+      "$ossl" x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -days 2 \
+          -extfile openssl.cnf -extensions srv ) > "$1/make.log" 2>&1
+}
+
+# start_tls_server <cert dir> <empty dir> <log>: openssl s_server -WWW on a free
+# port ($srv_port, $srv_pid); every GET is a 404, or a 200 text/plain that
+# libgit2 refuses after the handshake
+start_tls_server() {
+    for st_try in 1 2 3 4 5 6 7 8; do
+        srv_port=$(free_port "$st_try")
+        (cd "$2" && MSYS2_ARG_CONV_EXCL='*' exec "$ossl" s_server -quiet -WWW -accept "$srv_port" \
+            -cert "$1/server.pem" -key "$1/server.key") > "$3" 2>&1 &
+        srv_pid=$!
+        sleep 1
+        kill -0 "$srv_pid" 2>/dev/null && return 0
+    done
+    srv_pid=
+    return 1
+}
+
+# git_clone_kind <expected kind> <label> <env...> -- <url> <cb> [<keys>]: one
+# probe-git clone, its outcome (ok, cert, past-tls, other) against the
+# expected one; the last line is in $gc_out
+gc_n=0
+git_clone_kind() {
+    gc_want=$1 gc_label=$2; shift 2
+    gc_env=
+    while [ "$1" != -- ]; do gc_env="$gc_env $1"; shift; done
+    shift
+    gc_n=$((gc_n + 1))
+    # shellcheck disable=SC2086
+    gc_out=$(env $gc_env "$pg" clone "$pg_lib" "$1" "$2" "$(native_path "$pt/clone$gc_n")" ${3:+"$3"} ${4:+"$4"} 2>> "$pt/probe-git.err" | tail -n 1)
+    case $gc_out in ok) gc_kind=ok ;; *:\ error*) gc_kind=${gc_out%%:*} ;; *) gc_kind=other ;; esac
+    [ "$gc_kind" = "$gc_want" ]; check $? "$gc_label: $gc_want ($gc_out)"
+    [ "$gc_kind" = "$gc_want" ]
+}
+
+# run_probe_git <libgit2> [<libssh2>]: probe-git.c (SPEC 3.7), in a subshell
+# whose environment has no personal git configuration, key, known_hosts or
+# agent; its FAIL count comes back through a file
+run_probe_git() {
+    [ "$probe" = yes ] || { echo "skip probe-git (--no-probe)"; return 0; }
+    pt=$(mktemp -d "${TMPDIR:-/tmp}/cairo-check-git.XXXXXX")
+    ( run_probe_git_in "$@"; echo "$failures" > "$pt/failures" )
+    failures=$(cat "$pt/failures" 2>/dev/null || echo $((failures + 1)))
+    rm -rf "$pt"
+}
+
+run_probe_git_in() {
+    compile_probe probe-git "$pt" || return 0
+    pg=$probe_exe
+    pg_lib=$(native_path "$1")
+    mkdir -p "$pt/home/.ssh" "$pt/www" "$pt/local"
+    pg_home=$(native_path "$pt/home")
+    HOME=$pt/home USERPROFILE=$pg_home XDG_CONFIG_HOME=$pt/home/.config GIT_CONFIG_NOSYSTEM=1
+    export HOME USERPROFILE XDG_CONFIG_HOME GIT_CONFIG_NOSYSTEM
+    unset SSH_AUTH_SOCK GIT_DIR GIT_WORK_TREE || true
+
+    # 1. versions and backends
+    out=$("$pg" info "$pg_lib" ${2:+"$(native_path "$2")"} 2>&1)
+    echo "$out" | sed 's/^/    /'
+    v=$(echo "$out" | sed -n 's/^libgit2 //p')
+    [ "$v" = "$(pin_version libgit2)" ]; check $? "git_libgit2_version $v = the pin $(pin_version libgit2)"
+    v=$(echo "$out" | sed -n 's/^https //p')
+    case $platform in
+        # libgit2 1.9.7 answers "openssl" for OpenSSL-Dynamic (it defines
+        # GIT_OPENSSL too); the dynamic loading is checked on the ELF above
+        linux) case $v in openssl|openssl-dynamic) ok "HTTPS backend $v (OpenSSL-Dynamic)" ;; *) fail "HTTPS backend $v, not openssl-dynamic" ;; esac ;;
+        darwin) [ "$v" = securetransport ]; check $? "HTTPS backend $v (securetransport)" ;;
+        mingw) [ "$v" = winhttp ]; check $? "HTTPS backend $v (winhttp)" ;;
+    esac
+    v=$(echo "$out" | sed -n 's/^ssh //p')
+    [ "$v" = libssh2 ]; check $? "SSH backend $v (libssh2)"
+    v=$(echo "$out" | sed -n 's/^libssh2 //p')
+    [ "$v" = "$(pin_version libssh2)" ]; check $? "libssh2_version(0) $v = the pin $(pin_version libssh2)$([ "$platform" = mingw ] && echo ', through libssh2-1.dll' || echo ', through the libgit2 handle')"
+
+    # 2. a commit, and its file:// clones
+    out=$("$pg" local "$pg_lib" "$(native_path "$pt/local")" 2>&1)
+    echo "$out" | sed 's/^/    /'
+    echo "$out" | grep -q '^local ok '; check $? "libgit2: init, commit, file:// clone and bare clone, HEAD equal"
+
+    # 3. TLS: certificate verification against a local openssl s_server (P1)
+    ossl=$(openssl_cmd)
+    if [ -z "$ossl" ]; then
+        fail "tls: no openssl command for the test server"
+    elif ! make_test_ca "$pt/untrusted" "check.sh untrusted CA"; then
+        sed 's/^/    /' "$pt/untrusted/make.log"; fail "tls: making a test CA with $ossl"
+    elif ! start_tls_server "$pt/untrusted" "$pt/www" "$pt/s_server.log"; then
+        sed 's/^/    /' "$pt/s_server.log"; fail "tls: openssl s_server does not start"
+    else
+        # Negative: a CA nobody trusts (Linux: the trusted file is another CA)
+        neg_env=
+        if [ "$platform" = linux ]; then
+            if [ -n "$tls_ca" ]; then neg_env="SSL_CERT_FILE=$tls_ca/ca.pem"
+            else make_test_ca "$pt/trusted" "check.sh test CA" && neg_env="SSL_CERT_FILE=$pt/trusted/ca.pem"; fi
+            neg_env="$neg_env SSL_CERT_DIR=$pt/www"
+        fi
+        u=https://localhost:$srv_port/x.git
+        neg_ok=yes
+        git_clone_kind cert "tls negative, callback answers 1 (Iceberg), untrusted CA" $neg_env -- "$u" 1 || neg_ok=no
+        git_clone_kind cert "tls negative, no callback, untrusted CA" $neg_env -- "$u" none || neg_ok=no
+        git_clone_kind past-tls "tls negative, callback answers 0 (an explicit override): past TLS" $neg_env -- "$u" 0 || neg_ok=no
+        kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null
+        [ "$neg_ok" = no ] || echo "tls verify ok"
+        # Positive: the CA trusted (Linux: SSL_CERT_FILE; macOS and Windows:
+        # --tls-ca, whose CA the caller put in the system's trust store)
+        pos_dir= pos_env=
+        if [ -n "$tls_ca" ]; then pos_dir=$tls_ca
+        elif [ "$platform" = linux ] && [ -s "$pt/trusted/server.pem" ]; then pos_dir=$pt/trusted; fi
+        [ "$platform" != linux ] || pos_env="SSL_CERT_FILE=$pos_dir/ca.pem SSL_CERT_DIR=$pt/www"
+        if [ -z "$pos_dir" ]; then
+            echo "tls positive skipped (no --tls-ca)"
+        elif ! start_tls_server "$pos_dir" "$pt/www" "$pt/s_server2.log"; then
+            sed 's/^/    /' "$pt/s_server2.log"; fail "tls positive: openssl s_server does not start"
+        else
+            pos_ok=yes
+            git_clone_kind past-tls "tls positive, callback answers 1, trusted CA, localhost" $pos_env -- \
+                "https://localhost:$srv_port/x.git" 1 || pos_ok=no
+            if [ "$platform" = linux ]; then
+                # the IP SAN (CVE-2026-53583)
+                git_clone_kind past-tls "tls positive, callback answers 1, trusted CA, 127.0.0.1 (IP SAN)" $pos_env -- \
+                    "https://127.0.0.1:$srv_port/x.git" 1 || pos_ok=no
+            fi
+            kill "$srv_pid" 2>/dev/null; wait "$srv_pid" 2>/dev/null
+            [ "$pos_ok" = no ] || echo "tls positive ok"
+        fi
+    fi
+
+    # 4. SSH host keys against a local sshd (P3), when there is one
+    run_probe_git_ssh
+    if [ -s "$pt/probe-git.err" ]; then
+        echo "    probe-git's stderr:"; sed 's/^/      /' "$pt/probe-git.err" | head -n 40
+    fi
+}
+
+run_probe_git_ssh() {
+    sshd=$(command -v sshd 2>/dev/null || true)
+    [ -n "$sshd" ] || { [ ! -x /usr/sbin/sshd ] || sshd=/usr/sbin/sshd; }
+    case $sshd in /*) ;; *) sshd= ;; esac   # sshd runs only from an absolute path
+    if [ -z "$sshd" ] || ! command -v ssh-keygen >/dev/null 2>&1; then
+        echo "ssh skipped (no sshd)"
+        return 0
+    fi
+    if ! command -v git >/dev/null 2>&1; then
+        echo "ssh skipped (no git, whose git-upload-pack the sshd runs)"
+        return 0
+    fi
+    sd=$pt/sshd
+    mkdir -p "$sd"
+    for k in host wrong client; do
+        ssh-keygen -q -t ed25519 -N '' -C "check.sh $k" -f "$sd/$k" > /dev/null 2>&1 || { fail "ssh: ssh-keygen"; return 0; }
+    done
+    cp "$sd/client.pub" "$sd/authorized_keys"
+    chmod 600 "$sd/host" "$sd/wrong" "$sd/client" "$sd/authorized_keys"
+    # the session finds git-upload-pack where this git has it
+    exec_path=$(git --exec-path 2>/dev/null || true)
+    started=no
+    for st_try in 1 2 3 4 5 6 7 8; do
+        port=$(free_port "$((st_try + 10))")
+        printf '%s\n' "Port $port" "ListenAddress 127.0.0.1" "HostKey $sd/host" "AuthorizedKeysFile $sd/authorized_keys" \
+            "PidFile $sd/sshd.pid" "UsePAM no" "StrictModes no" "PasswordAuthentication no" \
+            "KbdInteractiveAuthentication no" "PubkeyAuthentication yes" "LogLevel VERBOSE" > "$sd/sshd_config"
+        [ -z "$exec_path" ] || echo "SetEnv PATH=$exec_path:/usr/bin:/bin" >> "$sd/sshd_config"
+        "$sshd" -D -e -f "$sd/sshd_config" > "$sd/sshd.log" 2>&1 &
+        ssh_pid=$!
+        sleep 1
+        if kill -0 "$ssh_pid" 2>/dev/null; then started=yes; break; fi
+    done
+    if [ "$started" = no ]; then
+        sed 's/^/    /' "$sd/sshd.log" | tail -n 10
+        # The test needs a user-level sshd: on Linux CI and here it runs; a
+        # macOS or Windows runner may refuse it
+        if [ "$platform" = linux ]; then fail "ssh: $sshd does not start"; else echo "ssh skipped (sshd did not start)"; fi
+        return 0
+    fi
+    user=$(id -un)
+    # the path as the server's git-upload-pack sees it (an MSYS2 sshd: POSIX)
+    u="ssh://$user@127.0.0.1:$port$pt/local/bare.git"
+    kh=$pt/home/.ssh/known_hosts
+    keys="$(native_path "$sd/client.pub") $(native_path "$sd/client")"
+    ssh_ok=yes
+    rm -f "$kh"
+    # shellcheck disable=SC2086
+    git_clone_kind ok "ssh (a) no known_hosts, callback answers 1: accepted (first contact)" -- "$u" 1 $keys || ssh_ok=no
+    echo "[127.0.0.1]:$port $(cut -d' ' -f1,2 "$sd/host.pub")" > "$kh"
+    # shellcheck disable=SC2086
+    git_clone_kind ok "ssh (b) known_hosts has the host's key, callback answers 1: accepted" -- "$u" 1 $keys || ssh_ok=no
+    echo "[127.0.0.1]:$port $(cut -d' ' -f1,2 "$sd/wrong.pub")" > "$kh"
+    mism=yes
+    # shellcheck disable=SC2086
+    git_clone_kind cert "ssh (c) known_hosts has another key, callback answers 1: refused" -- "$u" 1 $keys || mism=no
+    case $gc_out in *known_hosts*) ;; *) mism=no; fail "ssh (c): the error names known_hosts ($gc_out)" ;; esac
+    # shellcheck disable=SC2086
+    git_clone_kind ok "ssh (d) known_hosts has another key, callback answers 0: accepted (explicit override)" -- "$u" 0 $keys || ssh_ok=no
+    kill "$ssh_pid" 2>/dev/null; wait "$ssh_pid" 2>/dev/null
+    [ "$ssh_ok" = no ] || echo "ssh clone ok"
+    [ "$mism" = no ] || echo "ssh known_hosts mismatch refused"
+    if [ "$ssh_ok$mism" != yesyes ]; then echo "    sshd's log:"; tail -n 20 "$sd/sshd.log" | sed 's/^/      /'; fi
+}
+
+# run_probe_sdl 2|3 <library>: probe-sdl.c (Linux, macOS)
+run_probe_sdl() {
+    [ "$probe" = yes ] || { echo "skip probe-sdl (--no-probe)"; return 0; }
+    ps_t=$(mktemp -d "${TMPDIR:-/tmp}/cairo-check-sdl.XXXXXX")
+    compile_probe probe-sdl "$ps_t" || { rm -rf "$ps_t"; return 0; }
+    ps=$probe_exe
+    out=$(SDL_VIDEODRIVER=offscreen SDL_VIDEO_DRIVER=offscreen SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy \
+          "$ps" "$1" "$2" 2> "$ps_t/err.txt")
+    rc=$?
+    echo "$out" | sed 's/^/    /'
+    pin=$(pin_version "SDL$1")
+    [ "$rc" = 0 ] && echo "$out" | grep -q "^sdl$1 $pin offscreen ok "
+    check $? "SDL$1 $pin (the pin): offscreen window, software renderer, red pixels read back"
+    drivers=,$(echo "$out" | sed -n 's/.* drivers //p'),
+    case $platform in linux) want="x11 wayland" ;; darwin) want=cocoa ;; esac
+    for d in $want; do
+        case $drivers in *",$d,"*) ok "SDL$1 has the video driver $d" ;; *) fail "SDL$1 has no video driver $d (drivers$drivers)" ;; esac
+    done
+    rm -rf "$ps_t"
+}
+
+# run_probe_archive <library>: probe-archive.c (Linux, macOS)
+run_probe_archive() {
+    [ "$probe" = yes ] || { echo "skip probe-archive (--no-probe)"; return 0; }
+    pa_t=$(mktemp -d "${TMPDIR:-/tmp}/cairo-check-archive.XXXXXX")
+    compile_probe probe-archive "$pa_t" || { rm -rf "$pa_t"; return 0; }
+    pa=$probe_exe
+    out=$("$pa" "$1" 2>&1)
+    rc=$?
+    echo "$out" | sed 's/^/    /'
+    details=" $(echo "$out" | sed -n 's/^details //p') "
+    for kv in "libarchive $(pin_version libarchive)" "zlib/$(pin_version zlib)" "liblzma/$(pin_version xz)" \
+              "bz2lib/$(pin_version bzip2)" "libzstd/$(pin_version zstd)"; do
+        case $details in *" $kv "*) ok "archive_version_details: $kv" ;; *) fail "archive_version_details has no $kv:$details" ;; esac
+    done
+    for z in gzip bzip2 xz zstd; do
+        echo "$out" | grep -q "^$z ok "; check $? "libarchive writes and reads a tar with $z in memory"
+    done
+    [ "$rc" = 0 ]; check $? "probe-archive exits 0 ($rc)"
+    rm -rf "$pa_t"
+}
+
+# run_probe_ffi <library>: probe-ffi.c (Linux, Windows)
+run_probe_ffi() {
+    [ "$probe" = yes ] || { echo "skip probe-ffi (--no-probe)"; return 0; }
+    pf_t=$(mktemp -d "${TMPDIR:-/tmp}/cairo-check-ffi.XXXXXX")
+    compile_probe probe-ffi "$pf_t" || { rm -rf "$pf_t"; return 0; }
+    pf=$probe_exe
+    out=$("$pf" "$(native_path "$1")" 2>&1)
+    rc=$?
+    echo "$out" | sed 's/^/    /'
+    v=$(echo "$out" | sed -n 's/^version //p')
+    case $platform in linux) pin=$(pin_version libffi) ;; *) pin=$(awk -v e="$env" '$1 == "msys2" && $2 == e && $4 ~ /-libffi$/ { print $5; exit }' "$pins") ;; esac
+    case $v in
+        skipped*) echo "    ffi_get_version is not exported: the version is not checked" ;;
+        *) case $pin in "$v"|"$v"-*) ok "ffi_get_version() $v = the pin $pin" ;; *) fail "ffi_get_version() $v is not the pin $pin" ;; esac ;;
+    esac
+    echo "$out" | grep -q '^snprintf ok '; check $? "libffi: ffi_call of the variadic snprintf (ffi_prep_cif_var)"
+    echo "$out" | grep -q '^closure qsort ok '; check $? "libffi: a closure as qsort's comparator"
+    [ "$rc" = 0 ]; check $? "probe-ffi exits 0 ($rc)"
+    rm -rf "$pf_t"
+}
+
 # ================================================================ macOS
 check_darwin() {
     if [ "$mode" = prefix ]; then lib=$dir/lib; nd=$dir
@@ -688,6 +1285,13 @@ check_darwin() {
         [ -n "$pop" ]; check $? "libpoppler.<N>.dylib exists${pop:+ ($pop)}"
         names="$names $pop libpoppler-glib.8.dylib libfontconfig.1.dylib"
     fi
+    # git, sdl2, sdl3, archive: the install names (the symlinks of CMake's
+    # VERSION/SOVERSION names resolve to the real files)
+    in_platform_libs libssh2 && names="$names libssh2.1.dylib"
+    in_platform_libs libgit2 && names="$names libgit2.$(pin_version libgit2 | cut -d. -f1,2).dylib"
+    in_platform_libs SDL2 && names="$names libSDL2-2.0.0.dylib"
+    in_platform_libs SDL3 && names="$names libSDL3.0.dylib"
+    in_platform_libs libarchive && names="$names libarchive.13.dylib"
     for n in $names; do
         [ -e "$lib/$n" ]; check $? "$n exists"
     done
@@ -719,9 +1323,10 @@ check_darwin() {
             c=$(nm -gU "$f" | awk '$3 ~ /^_FT_/' | wc -l | tr -d ' ')
             [ "$c" = 0 ]; check $? "$n defines no FT_ symbol ($c)" ;;
         esac
-        p=$(nm -gU "$f" | awk '{ sub(/^_/, "", $3); print $3 }' | grep -E "$private_symbol_re" | sort -u | tr '\n' ' ')
-        [ -z "$p" ]; check $? "$n: no symbol of a private copy (ffi_ pcre2_ jpeg_ jinit_ jcopy_, zlib, XML_)${p:+: $p}"
+        p=$(nm -gU "$f" | awk '{ sub(/^_/, "", $3); print $3 }' | grep -E -e "$private_symbol_re" -e '^ffi_' | sort -u | tr '\n' ' ')
+        [ -z "$p" ]; check $? "$n: no symbol of a private copy (ffi_ $private_symbol_what) defined${p:+: $p}"
     done
+    darwin_deps "$lib"
     cairo_f=$lib/libcairo.2.dylib
     t=${TMPDIR:-/tmp}/cairo-exports.$$
     if [ -e "$cairo_f" ]; then
@@ -765,17 +1370,89 @@ check_darwin() {
         fi
     fi
     check_absent "no library of a feature that is not bundled" "$lib" "$(unbundled_globs)"
+    # Apple's libffi (D11), no shared zlib or OpenSSL (D8, D10), and of
+    # libgit2, libssh2, SDL and libarchive only the stack's names (none of
+    # the files.pharo.org libgit2-1.9.1.9.dylib, libgit2-1.9.dylib or
+    # libarchive.13.8.9.dylib)
+    check_absent "no libffi (Apple's), no shared zlib or OpenSSL, no http-parser" "$lib" \
+        'libffi* libssl* libcrypto* libz.* libhttp_parser*'
+    g_v=$(pin_version libgit2); g_mm=$(echo "$g_v" | cut -d. -f1,2)
+    if [ "$mode" = bundle ]; then
+        # the names the images load: Pharo 14 and 15 libgit2-1.9.1.9.0.dylib,
+        # Pharo 12 and 13 libgit2.dylib (decision U2)
+        g_names="libgit2.$g_v.dylib libgit2.$g_mm.dylib libgit2-1.9.1.9.0.dylib"
+        [ "$darwin_libgit2_dylib" = no ] || g_names="$g_names libgit2.dylib"
+    else
+        g_names="libgit2.$g_v.dylib libgit2.$g_mm.dylib libgit2.dylib"
+    fi
+    if in_platform_libs libgit2; then
+        # shellcheck disable=SC2086
+        check_family "$lib" 'libgit2*' $g_names
+        for l in $g_names; do
+            same_file "$lib/$l" "$lib/libgit2.$g_mm.dylib"; check $? "$l is libgit2.$g_mm.dylib (one libgit2 image for dyld)"
+        done
+        nm -u "$lib/libgit2.$g_mm.dylib" 2>/dev/null | grep -q '_SSLCreateContext$'; check $? "libgit2 imports SSLCreateContext (SecureTransport)"
+    fi
+    if in_platform_libs libssh2; then
+        check_family "$lib" 'libssh2*' libssh2.1.0.1.dylib libssh2.1.dylib libssh2.dylib
+        p=$(nm -gU "$lib/libssh2.1.dylib" 2>/dev/null | awk '{ print $3 }' | grep -v '^_libssh2_' | sort -u | head -n 20 | tr '\n' ' ')
+        [ -z "$p" ]; check $? "libssh2.1.dylib exports _libssh2_* only${p:+; also: $p}"
+    fi
+    if in_platform_libs SDL2; then
+        check_family "$lib" 'libSDL2*' libSDL2-2.0.0.dylib libSDL2-2.0.dylib libSDL2.dylib
+        same_file "$lib/libSDL2.dylib" "$lib/libSDL2-2.0.0.dylib"; check $? "libSDL2.dylib is libSDL2-2.0.0.dylib (the name OSWindow loads)"
+    fi
+    in_platform_libs SDL3 && check_family "$lib" 'libSDL3*' libSDL3.0.dylib libSDL3.dylib
+    in_platform_libs libarchive && check_family "$lib" 'libarchive*' "libarchive.13.$(pin_version libarchive | cut -d. -f2,3).dylib" \
+        libarchive.13.dylib libarchive.dylib
+    for e in git2.txt:libgit2.$g_mm.dylib sdl2.txt:libSDL2-2.0.0.dylib; do
+        n=${e#*:}
+        echo " $names " | grep -q " $n " && [ -e "$lib/$n" ] || continue
+        nm -gU "$lib/$n" | awk '{ sub(/^_/, "", $3); print $3 }' > "$t"
+        check_exports "$n" "$t" "${e%%:*}"
+    done
+    rm -f "$t"
     if [ "$mode" = bundle ]; then
         check_absent "no dropped library in the bundle" "$lib" 'libbz2* libz.* libexpat* libcairo-script-interpreter*
-            libgthread* libgirepository* lib*.a'
+            libgthread* libgirepository* lib*.a liblzma* libzstd*'
         check_notices "$(notices_dir "$nd" "$dir")" $platform_libs
+        has_git_or_none && check_patches "$(notices_dir "$nd" "$dir")"
+        # the VM's FFI is Apple's libffi (D11)
+        f=$lib/libPharoVMCore.dylib
+        if [ -e "$f" ]; then
+            otool -L "$f" | awk 'NR > 1 { print $1 }' | grep -qx '/usr/lib/libffi.dylib'; check $? "libPharoVMCore.dylib links /usr/lib/libffi.dylib"
+        else
+            echo "    no libPharoVMCore.dylib in $lib: its libffi is not checked"
+        fi
     else
         check_no_private_files
         check_feature_summaries
+        check_deps_summaries
         check_prefix_share
+        check_patches
     fi
     [ -e "$cairo_f" ] && run_probe "$cairo_f"
     run_probe_text "$lib" "$fonts_conf"
+    in_platform_libs libgit2 && [ -e "$lib/libgit2.$g_mm.dylib" ] && run_probe_git "$lib/libgit2.$g_mm.dylib"
+    in_platform_libs SDL2 && [ -e "$lib/libSDL2-2.0.0.dylib" ] && run_probe_sdl 2 "$lib/libSDL2-2.0.0.dylib"
+    in_platform_libs SDL3 && [ -e "$lib/libSDL3.0.dylib" ] && run_probe_sdl 3 "$lib/libSDL3.0.dylib"
+    in_platform_libs libarchive && [ -e "$lib/libarchive.13.dylib" ] && run_probe_archive "$lib/libarchive.13.dylib"
+    return 0
+}
+
+# same_file <a> <b>: both exist and are one file (symlinks resolved)
+same_file() {
+    [ -e "$1" ] && [ -e "$2" ] && [ "$(ls -Li "$1" | awk '{ print $1 }')" = "$(ls -Li "$2" | awk '{ print $1 }')" ]
+}
+
+# darwin_deps <dir>: libgit2 loads libssh2 through @rpath, which (with
+# SDL2, SDL3 and libarchive) loads nothing but the system's /usr/lib and
+# /System libraries (the generic check above), and no system zlib
+darwin_deps() {
+    dd_f=$1/libgit2.$(pin_version libgit2 | cut -d. -f1,2).dylib
+    if in_platform_libs libgit2 && [ -e "$dd_f" ]; then
+        otool -L "$dd_f" | awk 'NR > 1 { print $1 }' | grep -qx '@rpath/libssh2.1.dylib'; check $? "libgit2 loads @rpath/libssh2.1.dylib"
+    fi
 }
 
 # ================================================================ Windows
@@ -786,7 +1463,8 @@ is_system_dll() {
         secur32.dll|ncrypt.dll|dwrite.dll|d2d1.dll|d3d11.dll|dxgi.dll|windowscodecs.dll|usp10.dll|comdlg32.dll|\
         comctl32.dll|winmm.dll|version.dll|setupapi.dll|rpcrt4.dll|ntdll.dll|psapi.dll|dbghelp.dll|msvcrt.dll|\
         ucrtbase.dll|imm32.dll|uxtheme.dll|dwmapi.dll|winspool.drv|mpr.dll|netapi32.dll|wtsapi32.dll|\
-        bcryptprimitives.dll|cfgmgr32.dll|propsys.dll|shcore.dll|mscms.dll|opengl32.dll|hid.dll) return 0 ;;
+        bcryptprimitives.dll|cfgmgr32.dll|propsys.dll|shcore.dll|mscms.dll|opengl32.dll|hid.dll|\
+        winhttp.dll) return 0 ;;
     esac
     return 1
 }
@@ -799,6 +1477,9 @@ pe_exports() {
         e && /^[ \t]+[0-9]+[ \t]+0x[0-9a-fA-F]+[ \t]+[A-Za-z_]/ { print $3; next }
         e && NF == 0 { e = 0 }'
 }
+
+# imports_of <dll>: the DLL names its import table names
+imports_of() { "$od" -p "$1" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p' | tr -d '\r'; }
 
 # msys2_dlls <features>: the msys2-dll names of $env whose features (5th
 # field, default core) meet "core <features>"
@@ -880,6 +1561,49 @@ check_mingw() {
         denied="$denied $d"
     done
     [ -z "$denied" ]; check $? "no denied DLL there or imported (nss, nspr, curl, gpgme, lcms2, openjp2, tiff, brotli, Qt)${denied:+:$denied}"
+    # git: libgit2.dll and libssh2-1.dll, built here (D3, D6): WinHTTP and
+    # the libssh2 built with it, no compiler runtime (D21), and the zlib DLL
+    # of libpng (D10: MSYS2's libpng, libssh2 and libgit2 import zlib1.dll;
+    # GLib's libgio imports the same package's libz-1.dll)
+    t=${TMPDIR:-/tmp}/cairo-exports.$$
+    if has_feature git; then
+        for d in libgit2.dll libssh2-1.dll; do
+            echo " $(echo $built) " | grep -q " $d " || { fail "$d is not listed as built (features git)"; continue; }
+            [ -f "$lib/$d" ] || continue
+            imp=$(imports_of "$lib/$d")
+            rt=$(echo "$imp" | grep -i -E '^(libgcc_s|libwinpthread|libc\+\+|libunwind)' | tr '\n' ' ')
+            [ -z "$rt" ]; check $? "$d imports no compiler runtime (libgcc_s, libwinpthread, libc++, libunwind)${rt:+: $rt}"
+        done
+        if [ -f "$lib/libgit2.dll" ]; then
+            imp=$(imports_of "$lib/libgit2.dll" | tr 'A-Z' 'a-z' | tr '\n' ' ')
+            case " $imp " in *" winhttp.dll "*) ok "libgit2.dll imports WINHTTP.dll (D4)" ;; *) fail "libgit2.dll does not import WINHTTP.dll: $imp" ;; esac
+            case " $imp " in *" libssh2-1.dll "*) ok "libgit2.dll imports libssh2-1.dll" ;; *) fail "libgit2.dll does not import libssh2-1.dll: $imp" ;; esac
+            pe_exports "$lib/libgit2.dll" > "$t.git2"
+            check_exports libgit2.dll "$t.git2" git2.txt
+            rm -f "$t.git2"
+        fi
+        z_png=$( [ -f "$lib/libpng16-16.dll" ] && imports_of "$lib/libpng16-16.dll" | grep -i -E '^(zlib1|libz-1)\.dll$' | tr 'A-Z' 'a-z')
+        for d in libssh2-1.dll libgit2.dll; do
+            [ -f "$lib/$d" ] || continue
+            z=$(imports_of "$lib/$d" | grep -i -E '^(zlib1|libz-1)\.dll$' | tr 'A-Z' 'a-z')
+            [ -n "$z" ] && [ "$z" = "$z_png" ]; check $? "$d imports libpng's zlib DLL ($z; libpng16-16.dll: ${z_png:-none})"
+        done
+    fi
+    check_absent "no http-parser, no second libgit2 DLL" "$lib" 'libhttp_parser* libgit2-1.9.dll libgit2-*.dll'
+    for d in SDL2.dll:sdl2 SDL3.dll:sdl3; do
+        has_feature "${d#*:}" || continue
+        awk -v d="${d%%:*}" '$1 == d { f = 1 } END { exit !f }' "$listed"; check $? "${d%%:*} is listed with its package's SHA256 (the pinned MSYS2 package's copy)"
+    done
+    if has_feature sdl2 && [ -f "$lib/SDL2.dll" ]; then
+        pe_exports "$lib/SDL2.dll" > "$t.sdl2"
+        check_exports "SDL2.dll (sdl2-compat)" "$t.sdl2" sdl2.txt
+        rm -f "$t.sdl2"
+        case " $(imports_of "$lib/SDL2.dll" | tr 'A-Z' 'a-z' | tr '\n' ' ') " in
+            *" sdl3.dll "*) echo "    SDL2.dll imports SDL3.dll" ;;
+            *) echo "    SDL2.dll (sdl2-compat) loads SDL3.dll at run time" ;;
+        esac
+        [ -f "$lib/SDL3.dll" ]; check $? "SDL3.dll next to SDL2.dll (sdl2-compat loads it)"
+    fi
     t=${TMPDIR:-/tmp}/cairo-exports.$$
     cairo_f=$lib/libcairo-2.dll
     if [ -f "$cairo_f" ]; then
@@ -917,7 +1641,7 @@ check_mingw() {
     if [ "$mode" = bundle ]; then
         # what no feature bundled must be absent
         gone=
-        for d in $(msys2_dlls "pango poppler"); do
+        for d in $(msys2_dlls "$all_features"); do
             echo " $(echo $dlls) " | grep -q " $d " && continue
             fs=$(awk -v e="$env" -v d="$d" '$1 == "msys2-dll" && $2 == e && $3 == d { print (NF >= 5 ? $5 : "core"); exit }' "$pins")
             keep=no
@@ -925,13 +1649,18 @@ check_mingw() {
             [ "$keep" = yes ] || gone="$gone $d"
         done
         unbundled poppler && gone="$gone libpoppler*"
+        unbundled git && gone="$gone libgit2* libssh2*"
         check_absent "no DLL of a feature that is not bundled" "$lib" "$gone"
         check_absent "no DLL outside the closure that cairo's or glib's package carries" "$lib" 'liblzo2*
             libcairo-script-interpreter* libcairo-gobject* libgthread* libgirepository*'
         lic="cairo freetype"
         has_feature pango && lic="$lic pango"
         has_feature poppler && lic="$lic poppler"
+        # libgit2 (GPL-2.0 with the linking exception), libssh2, and the
+        # OpenSSL that libssh2 links (D21)
+        has_feature git && lic="$lic libgit2 libssh2 openssl"
         check_notices "$nd" $lic
+        has_git_or_none && check_patches "$nd"
     else
         check_prefix_share
         test -f "$dir/include/cairo/cairo.h" && test -f "$dir/include/cairo/cairo-ft.h" && test -f "$dir/include/freetype2/ft2build.h" && test -f "$dir/include/fontconfig/fontconfig.h"; check $? "headers: cairo/cairo.h, cairo/cairo-ft.h, freetype2/ft2build.h, fontconfig/fontconfig.h"
@@ -941,8 +1670,16 @@ check_mingw() {
         if has_feature poppler && [ -n "$built" ]; then
             check_feature_summaries poppler
         fi
+        has_feature git && check_deps_summaries
+        check_patches
     fi
     echo "check.sh: toy text on Windows: ci-load.st's CairoToy line, Pango and Poppler: ci-text.st (CI)"
+    # probe-git (libssh2_version through libssh2-1.dll: Windows does not
+    # resolve a dependency's symbols through a module) and probe-ffi; SDL
+    # comes from MSYS2's packages and libarchive is not bundled
+    if has_feature git && [ -f "$lib/libgit2.dll" ]; then run_probe_git "$lib/libgit2.dll" "$lib/libssh2-1.dll"; fi
+    if [ -f "$lib/libffi-8.dll" ]; then run_probe_ffi "$lib/libffi-8.dll"; fi
+    return 0
 }
 
 case $platform in
