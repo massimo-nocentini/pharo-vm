@@ -39,11 +39,13 @@ set(FEATURE_JIT_SIMD OFF CACHE BOOL "Use SIMD support in JIT compilation when av
 set(FEATURE_PLUGIN_UUID ON CACHE BOOL "Build UUID plugin" FORCE)
 set(FEATURE_PLUGIN_SSL OFF CACHE BOOL "Build SqueakSSL plugin" FORCE)
 set(FEATURE_LIB_SDL2 OFF CACHE BOOL "Build SDL2 support" FORCE)
+set(FEATURE_LIB_SDL3 OFF CACHE BOOL "Bundle SDL3 (cairo stack)" FORCE)
 set(FEATURE_LIB_CAIRO OFF CACHE BOOL "Build Cairo support" FORCE)
 set(FEATURE_LIB_FREETYPE2 OFF CACHE BOOL "Build freetype2 support" FORCE)
 set(FEATURE_LIB_PANGO OFF CACHE BOOL "Bundle Pango and PangoCairo (cairo stack)" FORCE)
 set(FEATURE_LIB_POPPLER OFF CACHE BOOL "Bundle Poppler and poppler-glib, GPL (cairo stack)" FORCE)
 set(FEATURE_LIB_GIT2 OFF CACHE BOOL "Build LibGit2 support" FORCE)
+set(FEATURE_LIB_ARCHIVE OFF CACHE BOOL "Bundle libarchive (cairo stack)" FORCE)
 set(BUILD_BUNDLE OFF CACHE BOOL "Builds a bundle with all dependencies" FORCE)
 set(BUILD_WITH_GRAPHVIZ OFF CACHE BOOL "Generate dependency graphs" FORCE)
 

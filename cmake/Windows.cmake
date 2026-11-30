@@ -77,19 +77,17 @@ endif()
 
 macro(add_third_party_dependencies_per_platform)
 
-    # MSYS2 (MinGW-w64 with its own CMake): the DLLs of its packages, and for
-    # cairo and FreeType those of the cairo stack, MSYS2's packages pinned in
-    # cmake/cairo-stack/pins.txt (importMinGWDependencies.cmake has neither)
-    if (BUILD_BUNDLE AND MINGW AND NOT CYGWIN)
-        include(cmake/importMinGWDependencies.cmake)
+    # MSYS2 (MinGW-w64 with its own CMake): the cairo stack
+    # (cmake/cairoStack.cmake), MSYS2's packages pinned in
+    # cmake/cairo-stack/pins.txt and the libgit2 and libssh2 that build.sh
+    # compiles against them: cairo, FreeType, libffi, libgit2, SDL2 and SDL3
+    if(PHARO_CAIRO_STACK_ACTIVE)
         pharo_cairo_stack_attach()
     else()
+        # Cygwin's C runtime, from files.pharo.org (its SHA256 checked)
         if (BUILD_BUNDLE AND CYGWIN)
-            add_third_party_dependency("gcc-runtime-3.4")
-        endif()
-
-        if(${FEATURE_LIB_GIT2})
-            include(cmake/importLibGit2.cmake)
+            add_third_party_dependency("gcc-runtime-3.4"
+                SHA256 3fd658247fbfec93806f8a80aca4140a4f7d657491ff92734221d025c816e42e)
         endif()
 
         # cairo and FreeType: only the cairo stack of MSYS2 bundles them
@@ -103,10 +101,17 @@ macro(add_third_party_dependencies_per_platform)
             endif()
             message(STATUS "cairo and FreeType: not bundled with ${_pcs_toolchain} (no cairo stack, only MSYS2 has one): the image loads the system's")
         endif()
+    endif()
 
-        if(${FEATURE_LIB_SDL2})
-            include(cmake/importSDL2.cmake)
-        endif()
+    # libgit2, SDL and libarchive: the stack's, or (no stack) a STATUS line
+    if(${FEATURE_LIB_GIT2})
+        include(cmake/importLibGit2.cmake)
+    endif()
+    if(FEATURE_LIB_SDL2 OR FEATURE_LIB_SDL3)
+        include(cmake/importSDL2.cmake)
+    endif()
+    if(FEATURE_LIB_ARCHIVE)
+        include(cmake/importLibArchive.cmake)
     endif()
 endmacro()
 
@@ -136,25 +141,38 @@ macro(configure_installables INSTALL_COMPONENT)
             PATTERN *.dll EXCLUDE)
 
 	if(NOT MINGW OR CYGWIN)
+	# the libffi of the pharo-project fork (cmake/importLibFFI.cmake)
+	if(PHARO_LIBFFI_FORK)
 	install(
 		DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/build/libffi/install/bin/"
 		DESTINATION "./"
 		COMPONENT ${INSTALL_COMPONENT}
 		FILES_MATCHING PATTERN *.dll
 		PERMISSIONS OWNER_READ OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+	endif()
 	else()
-	    # The DLLs of the MinGW runtime and of the MSYS2 packages (libffi-8,
-	    # libwinpthread-1, the dependencies of cairo, libgit2, ...) that the VM,
-	    # its plugins and the bundled libraries need, found in the directories
-	    # of the compiler and of those libraries
+	    # The DLLs that the VM, its plugins and the bundled libraries need and
+	    # that are not already next to them in build/vm.  With the cairo stack
+	    # (always, in a bundle) its prefix's bin directory is searched first,
+	    # since the build machine's MSYS2 has DLLs of the same names (its
+	    # llvm/clang keep their own libffi-8.dll, for instance): a DLL that
+	    # resolves outside it is an error, except the C/C++ runtime (libgcc_s,
+	    # libstdc++, libwinpthread, libc++, libunwind), which is the
+	    # toolchain's, the one the VM and the built libraries were compiled
+	    # with.  Without the stack (BUILD_BUNDLE off), the directories of the
+	    # compiler and of the system's libffi.
 	    get_filename_component(_mingw_compiler_dir "${CMAKE_C_COMPILER}" DIRECTORY)
 	    set(_mingw_dirs "${_mingw_compiler_dir}")
-	    foreach(_dll IN LISTS PHARO_MINGW_DLLS FFI_LIBRARY)
+	    foreach(_dll IN LISTS FFI_LIBRARY)
 	        get_filename_component(_dir "${_dll}" DIRECTORY)
 	        list(APPEND _mingw_dirs "${_dir}" "${_dir}/../bin")
 	    endforeach()
 	    list(REMOVE_DUPLICATES _mingw_dirs)
 	    set(_mingw_dirs_code "")
+	    if(PHARO_STACK_BIN_DIR)
+	        string(APPEND _mingw_dirs_code " \"${PHARO_STACK_BIN_DIR}\"")
+	    endif()
+	    string(APPEND _mingw_dirs_code " \"${CMAKE_CURRENT_BINARY_DIR}/build/vm\"")
 	    foreach(_dir IN LISTS _mingw_dirs)
 	        string(APPEND _mingw_dirs_code " \"${_dir}\"")
 	    endforeach()
@@ -179,16 +197,39 @@ macro(configure_installables INSTALL_COMPONENT)
 	        file(GET_RUNTIME_DEPENDENCIES
 	            EXECUTABLES \${_pharo_exes}
 	            LIBRARIES \${_pharo_bins}
-	            DIRECTORIES \"${CMAKE_CURRENT_BINARY_DIR}/build/vm\"${_mingw_dirs_code}
+	            DIRECTORIES${_mingw_dirs_code}
 	            PRE_EXCLUDE_REGEXES \"^api-ms-\" \"^ext-ms-\"
 	            POST_EXCLUDE_REGEXES \"[Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32\" \"/build/vm/\"
 	            RESOLVED_DEPENDENCIES_VAR _deps
 	            UNRESOLVED_DEPENDENCIES_VAR _unresolved
 	            CONFLICTING_DEPENDENCIES_PREFIX _conflicts)
+	        set(_pharo_stack_bin \"${PHARO_STACK_BIN_DIR}\")
+	        string(TOLOWER \"\${_pharo_stack_bin}/\" _pharo_stack_bin_lc)
+	        string(LENGTH \"\${_pharo_stack_bin_lc}\" _pharo_stack_bin_len)
+	        set(_pharo_outside \"\")
 	        foreach(_dep IN LISTS _deps)
+	            get_filename_component(_name \"\${_dep}\" NAME)
+	            string(TOLOWER \"\${_name}\" _name_lc)
+	            if(_name_lc MATCHES \"^(libgcc_s_.*|libstdc[+][+]-[0-9]+|libwinpthread-[0-9]+|libc[+][+]|libunwind)[.]dll$\")
+	                # the C/C++ runtime: the toolchain's copy, when it has one
+	                if(EXISTS \"${_mingw_compiler_dir}/\${_name}\")
+	                    set(_dep \"${_mingw_compiler_dir}/\${_name}\")
+	                endif()
+	            elseif(_pharo_stack_bin)
+	                string(TOLOWER \"\${_dep}\" _dep_lc)
+	                string(SUBSTRING \"\${_dep_lc}\" 0 \${_pharo_stack_bin_len} _dep_head)
+	                if(NOT _dep_head STREQUAL _pharo_stack_bin_lc)
+	                    list(APPEND _pharo_outside \"\${_dep}\")
+	                    continue()
+	                endif()
+	            endif()
 	            message(STATUS \"Bundling runtime dependency \${_dep}\")
 	            file(INSTALL \"\${_dep}\" DESTINATION \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
 	        endforeach()
+	        if(_pharo_outside)
+	            message(FATAL_ERROR \"Not from the cairo stack (\${_pharo_stack_bin}): \${_pharo_outside}.  \"
+	                \"Every DLL of the bundle but the C/C++ runtime must be the stack's (cmake/cairo-stack/pins.txt, docs/CairoStack.md)\")
+	        endif()
 	        if(_unresolved)
 	            message(WARNING \"Left to the system: \${_unresolved}\")
 	        endif()

@@ -1,31 +1,19 @@
-function(find_system_LibArchive)
-  find_package(LibArchive)
+# libarchive, which the image loads by name: the VM does not link it.  A
+# bundle on Linux or macOS gets it from the cairo stack (feature archive,
+# FEATURE_LIB_ARCHIVE: cmake/cairoStack.cmake, docs/CairoStack.md), with
+# bzip2, xz, zstd and zlib inside.  The stack has no libarchive for MinGW
+# (cmake/cairoStack.cmake says so).  Without the stack nothing is bundled
+# (there are no prebuilt downloads any more), and the image loads the
+# system's.
+if(PHARO_STACK_PROVIDES_ARCHIVE OR PHARO_CAIRO_STACK_ACTIVE)
+  # bundled by cmake/cairoStack.cmake, or (MinGW) its STATUS line says why not
+elseif(NOT BUILD_BUNDLE)
+  find_package(LibArchive QUIET)
   if(LibArchive_FOUND)
-    target_link_libraries(${VM_LIBRARY_NAME} LibArchive::LibArchive)
+    message(STATUS "libarchive: not bundled (BUILD_BUNDLE=OFF): the image loads the system's (${LibArchive_LIBRARIES})")
   else()
-    message(STATUS "LibArchive not found.")
+    pharo_not_bundled(libarchive)
   endif()
-  set(LibArchive_FOUND ${LibArchive_FOUND} PARENT_SCOPE)
-endfunction()
-
-function(download_LibArchive)
-  message(STATUS "Downloading LibArchive binary")
-  if(OSX)   
-    add_third_party_dependency("libarchive-3.8.9")
-  endif()
-endfunction()
-
-if (BUILD_BUNDLE)
-  if(PHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES)
-    download_LibArchive()
-  else()
-    find_system_LibArchive()
-
-    if(NOT LibArchive_FOUND)
-        download_LibArchive()
-    else()
-      get_target_property(LibArchive_LIBDIR LibArchive::LibArchive IMPORTED_LOCATION)
-      message(STATUS "Using system LibArchive from ${LibArchive_LIBDIR}")
-	  endif()
-  endif()
+else()
+  pharo_not_bundled(libarchive)
 endif()

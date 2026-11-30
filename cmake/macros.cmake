@@ -76,8 +76,15 @@ macro(convert_cygwin_path_ifNeeded INPUT OUTVARNAME)
 
 endmacro()
 
-# Add a third party dependency taken from the given URL
+# Add a third party dependency taken from the given URL:
+# add_third_party_dependency_with_baseurl(<name> <base url> SHA256 <hash>)
+# downloads <base url><name>.zip, checks its SHA256 (mandatory: no unchecked
+# download reaches a bundle) and copies its files next to the VM
 macro(add_third_party_dependency_with_baseurl NAME BASEURL)
+    cmake_parse_arguments(_PTPD "" "SHA256" "" ${ARGN})
+    if(NOT _PTPD_SHA256 MATCHES "^[0-9a-fA-F]+$")
+        message(FATAL_ERROR "add_third_party_dependency(${NAME} SHA256 <hash>): the SHA256 of ${NAME}.zip is missing")
+    endif()
 
     get_platform_name(PLATNAME)
     message("Adding third-party libraries for ${PLATNAME}: ${NAME}")
@@ -85,6 +92,7 @@ macro(add_third_party_dependency_with_baseurl NAME BASEURL)
     include(DownloadProject)
     download_project(PROJ ${NAME}
         URL         "${BASEURL}${NAME}.zip"
+        URL_HASH    SHA256=${_PTPD_SHA256}
         ${UPDATE_DISCONNECTED_IF_AVAILABLE}
     )
     file(GLOB DOWNLOADED_THIRD_PARTY_LIBRARIES
@@ -123,7 +131,11 @@ macro(add_third_party_dependency_with_baseurl NAME BASEURL)
     add_dependencies(${VM_EXECUTABLE_NAME} ${NAME})
 endmacro()
 
-# Add a third party dependency taken from the files.pharo.org repository
+# Add a third party dependency taken from the files.pharo.org repository:
+# add_third_party_dependency(<name> SHA256 <hash of <name>.zip>).  Only
+# Cygwin's gcc-runtime-3.4 is left (cmake/Windows.cmake): libgit2, libssh2,
+# OpenSSL, zlib, SDL and libarchive come from the cairo stack
+# (cmake/cairoStack.cmake, docs/CairoStack.md), or from the system
 macro(add_third_party_dependency NAME)
     if(SIZEOF_VOID_P EQUAL 8)
         set(ARCH 64)
@@ -132,9 +144,26 @@ macro(add_third_party_dependency NAME)
     endif()
     get_platform_name(PLATNAME)
     set(BASE_URL "https://files.pharo.org/vm/pharo-spur${ARCH}/${PLATNAME}/third-party/")
-    add_third_party_dependency_with_baseurl(${NAME} ${BASE_URL})
+    add_third_party_dependency_with_baseurl(${NAME} ${BASE_URL} ${ARGN})
 endmacro()
 
+# pharo_not_bundled(<library>): the STATUS line of a library of the cairo
+# stack (libgit2, SDL2, SDL3, libarchive) that this build does not bundle
+# (cmake/import*.cmake): with BUILD_BUNDLE off, or on a platform or
+# toolchain without the stack (FreeBSD, OpenBSD, MSVC, Cygwin), the image
+# loads the system's
+function(pharo_not_bundled LIBRARY)
+    if(NOT BUILD_BUNDLE)
+        set(why "BUILD_BUNDLE=OFF")
+    elseif(CYGWIN)
+        set(why "no stack on Cygwin")
+    elseif(WIN AND NOT MINGW)
+        set(why "no stack on ${CMAKE_C_COMPILER_ID}")
+    else()
+        set(why "no stack on ${CMAKE_SYSTEM_NAME}")
+    endif()
+    message(STATUS "${LIBRARY}: not bundled (${why}): the image loads the system's")
+endfunction()
 
 #
 # Compatibility with old CMAKE versions to remove, as fast as posible

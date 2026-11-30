@@ -29,15 +29,25 @@ option(FEATURE_MESSAGE_COUNT	"Enable the option to count messages, only valid fo
 option(FEATURE_NETWORK			"Enable network and sockets"										ON)
 option(FEATURE_JIT_SIMD			"Use SIMD support in JIT compilation when available"				ON)
 option(FEATURE_LIB_SDL2			"Build SDL2 support"												ON)
+option(FEATURE_LIB_SDL3			"Bundle SDL3 (cairo stack)"											ON)
 option(FEATURE_LIB_CAIRO		"Build Cairo support"												ON)
 option(FEATURE_LIB_FREETYPE2	"Build freetype2 support"											ON)
 # Features of the cairo stack (cmake/cairoStack.cmake): both need FEATURE_LIB_CAIRO
 option(FEATURE_LIB_PANGO		"Bundle Pango and PangoCairo (cairo stack)"							ON)
 option(FEATURE_LIB_POPPLER		"Bundle Poppler and poppler-glib, GPL (cairo stack)"				ON)
-# The cairo and FreeType of the bundle (cmake/cairoStack.cmake, docs/CairoStack.md):
-# the stack pinned in cmake/cairo-stack/pins.txt, which the configure builds
-# (Linux, macOS; MSYS2's pinned packages on MinGW), or the one of
-# PHARO_CAIRO_STACK_DIR, which scripts/cairo-stack/build.sh already built.
+# The third-party libraries of the bundle (cmake/cairoStack.cmake,
+# docs/CairoStack.md): cairo and FreeType, with the features above and
+# FEATURE_LIB_GIT2 (libgit2 and libssh2), FEATURE_LIB_SDL2, FEATURE_LIB_SDL3,
+# FEATURE_LIB_ARCHIVE and the VM's libffi, come from the stack pinned in
+# cmake/cairo-stack/pins.txt, which the configure builds (Linux, macOS;
+# MSYS2's pinned packages, and libgit2 and libssh2 built against them, on
+# MinGW), or from the one of PHARO_CAIRO_STACK_DIR, which
+# scripts/cairo-stack/build.sh already built.  Nothing is downloaded
+# unchecked: the prebuilt libraries of files.pharo.org
+# (PHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES) and the source builds of
+# DEPENDENCIES_FORCE_BUILD are gone.  Without the stack (BUILD_BUNDLE=OFF,
+# FreeBSD, OpenBSD, MSVC, Cygwin) the bundle has none of them, and the image
+# loads the system's.
 # PHARO_CAIRO_STACK used to choose between that stack (source) and the old
 # libraries of files.pharo.org (prebuilt, with known CVEs).  That choice was
 # removed: the variable is gone, the "source" of an older tree's cache is
@@ -69,12 +79,17 @@ option(FEATURE_COMPILE_GNUISATION
 								"Use gcc gnu extensions to compile the VM"							ON)
 option(FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS
 								"Use inline memory accessors instead of macros"						ON)
-option(PHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES
-								"Prefer downloading dependencies"									OFF)
 option(PHARO_VM_IN_WORKER_THREAD
 								"Run the VM in a thread different that the main"					ON)
-option(DEPENDENCIES_FORCE_BUILD
-								"Force build libraries"												OFF)
+# Two options that no longer exist: the bundle's libraries come from the cairo
+# stack (above), never from files.pharo.org or from unpinned source builds
+foreach(_pharo_gone PHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES DEPENDENCIES_FORCE_BUILD)
+    if(${_pharo_gone})
+        message(WARNING "${_pharo_gone} no longer has an effect: the bundle takes libgit2, libssh2, SDL2, "
+            "SDL3, libarchive and libffi from the cairo stack, built from pinned and checked sources, or "
+            "(without the stack) from the system (docs/CairoStack.md)")
+    endif()
+endforeach()
 option(BUILD_WITH_GRAPHVIZ
 								"Generate dependency graphs"										ON)
 option(VERSION_UPDATE_FROM_GIT

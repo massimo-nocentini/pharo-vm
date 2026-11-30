@@ -49,8 +49,14 @@ macro(add_third_party_dependencies_per_platform)
         message(STATUS "cairo and FreeType: not bundled on FreeBSD (no cairo stack): the image loads the system's")
     endif()
 
-    if(${FEATURE_LIB_SDL2})
+    # libgit2, SDL and libarchive: no stack either, the image loads the
+    # system's (cmake/import*.cmake print it)
+    if(FEATURE_LIB_SDL2 OR FEATURE_LIB_SDL3)
         include(cmake/importSDL2.cmake)
+    endif()
+
+    if(${FEATURE_LIB_ARCHIVE})
+        include(cmake/importLibArchive.cmake)
     endif()
 endmacro()
 
@@ -73,12 +79,16 @@ macro(configure_installables INSTALL_COMPONENT)
       DESTINATION "lib"
       USE_SOURCE_PERMISSIONS
       COMPONENT ${INSTALL_COMPONENT})
+	# the libffi of the pharo-project fork, when the system has none
+	# (cmake/importLibFFI.cmake)
+	if(PHARO_LIBFFI_FORK)
 	install(
 		DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/build/libffi/install/lib/"
 		DESTINATION "lib"
 		USE_SOURCE_PERMISSIONS
 		COMPONENT ${INSTALL_COMPONENT}
 		FILES_MATCHING PATTERN ${DYLIB_EXT})
+	endif()
 
 
 	install(

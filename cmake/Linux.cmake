@@ -9,12 +9,11 @@ option(READ_ONLY_CODE_ZONE "Makes Cogit's code zone never writeable and executab
 # $ORIGIN for the generator); CMAKE_BUILD_RPATH_USE_ORIGIN keeps any build
 # rpath relative should a target leave that setting.
 # DT_RPATH (--disable-new-dtags), as the cairo stack's libraries have, rather
-# than DT_RUNPATH: the libraries the image loads from the VM's directory and
-# that have no rpath of their own (the files.pharo.org libgit2, libssh2 and
-# OpenSSL) find their dependencies through the DT_RPATH of the VM core and
-# of lib/pharo, and the bundle's libraries come before any LD_LIBRARY_PATH,
-# as when the launcher put the VM's directory first in it (it no longer
-# does: packaging/linux/launch.sh.in).
+# than DT_RUNPATH: a library the image loads from the VM's directory finds
+# its dependencies through the DT_RPATH of the VM core and of lib/pharo even
+# without an rpath of its own, and the bundle's libraries come before any
+# LD_LIBRARY_PATH, as when the launcher put the VM's directory first in it
+# (it no longer does: packaging/linux/launch.sh.in).
 # -Wl flags are link-time flags; keep them out of CMAKE_C_FLAGS so they aren't
 # passed to every compile step (clang: -Wunused-command-line-argument).
 set(CMAKE_SKIP_BUILD_RPATH OFF)
@@ -63,15 +62,21 @@ set(VM_FRONTEND_SOURCES
 include(cmake/cairoStack.cmake)
 
 macro(add_third_party_dependencies_per_platform)
-	if(${FEATURE_LIB_GIT2})
+    # cairo, FreeType, libffi, libgit2 (with libssh2), SDL2, SDL3 and
+    # libarchive: the pinned stack, always on in a bundle
+    # (cmake/cairoStack.cmake)
+    pharo_cairo_stack_attach()
+
+    if(${FEATURE_LIB_GIT2})
         include(cmake/importLibGit2.cmake)
     endif()
 
-    # cairo and FreeType: the pinned stack, when it is on (cmake/cairoStack.cmake)
-    pharo_cairo_stack_attach()
-
-    if(${FEATURE_LIB_SDL2})
+    if(FEATURE_LIB_SDL2 OR FEATURE_LIB_SDL3)
         include(cmake/importSDL2.cmake)
+    endif()
+
+    if(${FEATURE_LIB_ARCHIVE})
+        include(cmake/importLibArchive.cmake)
     endif()
 endmacro()
 
@@ -106,12 +111,16 @@ macro(configure_installables INSTALL_COMPONENT)
       DESTINATION "lib"
       USE_SOURCE_PERMISSIONS
       COMPONENT ${INSTALL_COMPONENT})
+	# the libffi of the pharo-project fork, without the stack
+	# (cmake/importLibFFI.cmake; the stack's libffi.so.8 is in build/vm)
+	if(PHARO_LIBFFI_FORK)
 	install(
 		DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/build/libffi/install/lib/"
 		DESTINATION "lib"
 		USE_SOURCE_PERMISSIONS
 		COMPONENT ${INSTALL_COMPONENT}
 		FILES_MATCHING PATTERN ${DYLIB_EXT})
+	endif()
 
 
 	install(
