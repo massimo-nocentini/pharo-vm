@@ -103,7 +103,14 @@ set(PHARO_CAIRO_STACK_DARWIN_FILES
     "pango@pango|?libpango-1.0.dylib|libpango-1.0.0.dylib|?libpangocairo-1.0.dylib|libpangocairo-1.0.0.dylib"
     # Poppler's own fontconfig (macOS: D5 of the design, docs/CairoStack.md)
     "fontconfig@poppler|?libfontconfig.dylib|libfontconfig.1.dylib"
-    "poppler@poppler|libpoppler.*.dylib|libpoppler-glib.8.dylib|?libpoppler-glib.8.*.dylib|?libpoppler-glib.dylib")
+    "poppler@poppler|libpoppler.*.dylib|libpoppler-glib.8.dylib|?libpoppler-glib.8.*.dylib|?libpoppler-glib.dylib"
+    # Not the stack's own (it links zlib statically and needs no bzip2): the
+    # prebuilt libgit2, libssh2 and libarchive (importLibGit2.cmake,
+    # importLibArchive.cmake) load @executable_path/Plugins/libz.1.dylib and
+    # libbz2.1.dylib, which build.sh makes from the zlib and bzip2 pins.  No
+    # libz.dylib or libbz2.dylib: nothing loads those names
+    "zlib|libz.1.dylib|libz.1.*.dylib"
+    "bzip2|libbz2.1.dylib|libbz2.1.*.dylib")
 # Libraries that only cairo needs (dropped with --only freetype)
 set(PHARO_CAIRO_STACK_CAIRO_ONLY cairo pixman fontconfig expat)
 # The features (FEATURE_LIB_PANGO, FEATURE_LIB_POPPLER), in their fixed order
@@ -951,7 +958,8 @@ scripts/cairo-stack/build.sh.")
             list(APPEND stale_globs libharfbuzz*)
         endif()
     elseif(PCS_PLATFORM STREQUAL "darwin")
-        set(stale_globs libbz2* libz.*)
+        # (the stack's own libz.1.dylib and libbz2.1.dylib replace these)
+        set(stale_globs libbz2.dylib libbz2.1.0.9* libz.dylib libz.1.3.1*)
         if(NOT "pango" IN_LIST features)
             list(APPEND stale_globs libharfbuzz*)
         endif()

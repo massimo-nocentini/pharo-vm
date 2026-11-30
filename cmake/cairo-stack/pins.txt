@@ -55,6 +55,8 @@
 
 # signed-by 5ED46A6721D365587791E2AA783FCD8E58BCAFBA https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz.asc (Mark Adler; gpgv good, 2026-11-19)
 zlib 1.4 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 zlib-1.4.tar.gz https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz linux,darwin LICENSE
+# signed-by EC3CFE88F6CA0788774F5C1D1AA44BE649DE760A https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz.sig (Mark Wielaard, signing subkey 12768A96795990107A0D2FDFFC57E3CCACD99A78; gpgv good, 2026-11-30; the key of keyserver.ubuntu.com, the same as in ftp.gnu.org's gnu-keyring.gpg and the one https://sourceware.org/bzip2/downloads.html names)
+bzip2 1.0.8 ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 bzip2-1.0.8.tar.gz https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz darwin LICENSE
 # unsigned: libpng publishes no signature for 1.6.59.  Cross-checked 2026-11-18: every file of this archive is byte-identical to the
 # GitHub tag archive https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz, whose SHA256 2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5
 # MSYS2's PKGBUILD pins (source package mingw-w64-libpng-1.6.59-2, below); same file list, 0 differing files.

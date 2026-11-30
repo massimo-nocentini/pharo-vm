@@ -37,13 +37,20 @@
 #                           and on darwin expat and fontconfig (core on Linux)
 #               proxy-libintl is a darwin pin, poppler the only mingw one.
 #   --only freetype   zlib, libpng and FreeType only (FEATURE_LIB_FREETYPE2
-#               alone); no feature
+#               alone), and on darwin bzip2; no feature
 #   --glibc-max linux: then runs check.sh --prefix with --glibc-max
+#
+# On darwin the stack also installs libz.1.dylib (a second, shared build of the
+# zlib pin) and libbz2.1.dylib (the bzip2 pin): not for the stack, which links
+# zlib statically and needs no bzip2, but for the prebuilt libgit2, libssh2 and
+# libarchive of files.pharo.org (cmake/importLibGit2.cmake,
+# cmake/importLibArchive.cmake), which load @executable_path/Plugins/libz.1.dylib
+# and libbz2.1.dylib (docs/CairoStack.md, "What the bundles contain").
 #
 # Environment: CC, CXX (default clang, clang++ when present), MACOSX_DEPLOYMENT_TARGET
 # (darwin, default 11.0), PHARO_CAIRO_STACK_GCC_INSTALL_DIR (linux, below),
 # PHARO_CAIRO_STACK_<NAME>_ARGS (extra meson, CMake or configure arguments for
-# one library, NAME in ZLIB LIBPNG FREETYPE EXPAT FONTCONFIG PIXMAN CAIRO
+# one library, NAME in ZLIB BZIP2 LIBPNG FREETYPE EXPAT FONTCONFIG PIXMAN CAIRO
 # LIBFFI PCRE2 PROXY_LIBINTL GLIB FRIBIDI HARFBUZZ PANGO LIBJPEG_TURBO POPPLER,
 # recorded in the manifest).
 # Tools: meson >= 1.11, ninja, pkg-config (or pkgconf), cmake, python3, and
@@ -181,7 +188,7 @@ selected() {
         NF < 7 { print "build.sh: bad line in pins.txt: " $0 > "/dev/stderr"; exit 1 }
         {
             ok = on_platform($6) && wanted($1)
-            if (only == "freetype" && $1 != "zlib" && $1 != "libpng" && $1 != "freetype") ok = 0
+            if (only == "freetype" && $1 != "zlib" && $1 != "bzip2" && $1 != "libpng" && $1 != "freetype") ok = 0
             if (ok) print
         }' "$pins"
 }
@@ -311,7 +318,7 @@ args_of() {
     a_var=PHARO_CAIRO_STACK_$(echo "$1" | tr 'a-z-' 'A-Z_')_ARGS
     eval "echo \"\${$a_var:-}\""
 }
-all_names="zlib libpng freetype expat fontconfig pixman cairo libffi pcre2 proxy-libintl glib fribidi harfbuzz pango libjpeg-turbo poppler"
+all_names="zlib bzip2 libpng freetype expat fontconfig pixman cairo libffi pcre2 proxy-libintl glib fribidi harfbuzz pango libjpeg-turbo poppler"
 tool_line() { printf '%s %s\n' "$1" "$(eval "$2" 2>/dev/null | head -n 1 | tr -s ' \t' '  ')"; }
 # the configure summary of Poppler's CMake ("Building Poppler with support for:" ...)
 cmake_summary() {
@@ -627,6 +634,41 @@ while read -r name path; do
                 -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_VISIBILITY_PRESET=hidden
             [ -f "$prefix/lib/libz.a" ] || die "zlib: no lib/libz.a"
             [ -f "$prefix/lib/pkgconfig/zlib.pc" ] || die "zlib: no zlib.pc"
+            if [ "$platform" = darwin ]; then
+                # libz.1.dylib for the prebuilt libgit2, libssh2 and libarchive
+                # (their LC_LOAD_DYLIB @executable_path/Plugins/libz.1.dylib,
+                # compatibility version 1.0.0): a second build of the same
+                # source, of which only libz.1*.dylib reach <prefix>/lib.  No
+                # libz.dylib, header or .pc file, so that -lz and pkg-config
+                # still give the stack the static libz.a
+                cmake_prefix=$work/stage/zlib-shared
+                build_cmake zlib-shared "$src" -DZLIB_BUILD_SHARED=ON -DZLIB_BUILD_STATIC=OFF -DZLIB_BUILD_TESTING=OFF
+                for z_f in "$work/stage/zlib-shared/lib"/libz.1*.dylib; do
+                    [ -e "$z_f" ] || die "zlib-shared: no lib/libz.1*.dylib"
+                    cp -P "$z_f" "$prefix/lib/"
+                done
+                [ -e "$prefix/lib/libz.1.dylib" ] || die "zlib-shared: no lib/libz.1.dylib"
+                [ ! -e "$prefix/lib/libz.dylib" ] || die "zlib-shared: lib/libz.dylib would give -lz the shared zlib"
+            fi
+            ;;
+        bzip2)
+            # darwin only (pins.txt): libbz2.1.dylib for the prebuilt libarchive
+            # (@executable_path/Plugins/libbz2.1.dylib, compatibility version
+            # 1.0.0).  bzip2 1.0.8 has only Makefiles (Linux's libbz2.so one):
+            # the library's seven sources, as Makefile-libbz2_so compiles them,
+            # linked as a dylib; no header, archive or tool is installed
+            [ "$platform" = darwin ] || die "bzip2 is a darwin pin"
+            note "bzip2: build"
+            # shellcheck disable=SC2046
+            (cd "$src" && $CC $c_args -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -O2 -Wall -fPIC \
+                -D_FILE_OFFSET_BITS=64 $prefix_map $(args_of bzip2) \
+                -dynamiclib -install_name @rpath/libbz2.1.dylib \
+                -compatibility_version 1.0.0 -current_version "$version" -Wl,-rpath,@loader_path \
+                -o "$prefix/lib/libbz2.$version.dylib" \
+                blocksort.c huffman.c crctable.c randtable.c compress.c decompress.c bzlib.c) \
+                > "$work/build/bzip2.build.log" 2>&1 \
+                || { tail -n 40 "$work/build/bzip2.build.log" >&2; die "bzip2: build failed ($work/build/bzip2.build.log)"; }
+            ln -sf "libbz2.$version.dylib" "$prefix/lib/libbz2.1.dylib"
             ;;
         libpng)
             build_cmake libpng "$src" -DPNG_SHARED=ON -DPNG_STATIC=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF \
@@ -902,6 +944,7 @@ sel_names=$(selected | awk '{ print $1 }' | tr '\n' ' ')
     echo "    all: --buildtype=release -Db_ndebug=false (assertions on) --wrap-mode=nofallback,"
     echo "    shared libraries but zlib, expat, libffi, PCRE2 and libjpeg-turbo (static, PIC,"
     echo "    hidden visibility, linked into their users only); $prefix_map;"
+    [ "$platform" != darwin ] || echo "    and, for the VM's prebuilt libgit2, libssh2 and libarchive only, libz.1.dylib (zlib, shared) and libbz2.1.dylib (bzip2);"
     echo "    link flags: $link_args"
     [ -z "$gcc_c$gcc_cxx" ] || echo "    C++: libstdc++ of $gcc_dir ($gcc_cxx)"
     for n in $all_names; do

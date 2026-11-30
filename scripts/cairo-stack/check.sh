@@ -26,6 +26,12 @@
 #   --glibcxx-max  Linux: the same for GLIBCXX_ (default 3.4.32 when poppler
 #              is checked: libstdc++ of GCC 13)
 #   --minos    macOS: fail when a library's minimum macOS is newer
+#
+# On a macOS bundle (an app) it also checks every Mach-O file under
+# Contents/MacOS, the stack's or not (the VM, its plugins, the prebuilt
+# libgit2, libssh2, libarchive, OpenSSL, SDL): each @executable_path/,
+# @loader_path/ and @rpath/ dependency is a file of the app, and no other
+# dependency is outside /usr/lib and /System, so that dyld can load them all.
 #   --symbols  cairo.txt, the list of cairo functions the images bind; the
 #              lists of the other libraries (glib.txt, gobject.txt,
 #              harfbuzz.txt, pango.txt, pangocairo.txt, poppler-glib.txt, and
@@ -162,7 +168,7 @@ platform_libs=$(awk -v p="$platform" -v features="$features" -v only="$only" '
         return "core"
     }
     function wanted(n,   m, fs, i) {
-        if (only == "freetype") return n == "zlib" || n == "libpng" || n == "freetype"
+        if (only == "freetype") return n == "zlib" || n == "bzip2" || n == "libpng" || n == "freetype"
         m = split(feats(n), fs, " ")
         for (i = 1; i <= m; i++) if (fs[i] == "core" || index(" " features " ", " " fs[i] " ")) return 1
         return 0
@@ -663,6 +669,55 @@ check_feature_summaries() {
 }
 
 # ================================================================ macOS
+# check_app_dependencies <app>: every Mach-O file under <app>/Contents/MacOS
+# (the stack's or not) can be loaded by dyld: its @executable_path/,
+# @loader_path/ and @rpath/ dependencies are files of the app (@rpath through
+# its own LC_RPATHs and the executable's), and its other dependencies are the
+# system's (/usr/lib, /System).  A missing one makes dlopen fail, which the
+# image reports as a missing symbol (libgit2 without libz.1.dylib, 2026-11-30)
+check_app_dependencies() {
+    cad_app=$1
+    cad_bin=$cad_app/Contents/MacOS
+    cad_exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$cad_app/Contents/Info.plist" 2>/dev/null)
+    [ -n "$cad_exe" ] && [ -f "$cad_bin/$cad_exe" ] || cad_exe=$(ls "$cad_bin" | head -n 1)
+    cad_rpaths() { otool -l "$1" | awk '/cmd LC_RPATH/ { r = 1 } r && /path / { print $2; r = 0 }'; }
+    cad_exe_rpaths=$(cad_rpaths "$cad_bin/$cad_exe" 2>/dev/null)
+    cad_files=0
+    cad_bad=
+    cad_list=${TMPDIR:-/tmp}/app-files.$$
+    find "$cad_bin" -type f | sort > "$cad_list"
+    while IFS= read -r cad_f; do
+        file -b "$cad_f" | grep -q '^Mach-O' || continue
+        cad_files=$((cad_files + 1))
+        cad_dir=$(dirname "$cad_f")
+        cad_id=$(otool -D "$cad_f" 2>/dev/null | sed -n 2p)
+        cad_own=$(cad_rpaths "$cad_f")
+        # the dependency lines are the tab-indented ones (a universal file
+        # has a header line per architecture)
+        for cad_d in $(otool -L "$cad_f" | awk '/^\t/ { print $1 }' | sort -u); do
+            [ "$cad_d" != "$cad_id" ] || continue
+            cad_found=
+            case $cad_d in
+                /usr/lib/*|/System/*) continue ;;
+                @executable_path/*) [ -e "$cad_bin/${cad_d#@executable_path/}" ] && cad_found=yes ;;
+                @loader_path/*) [ -e "$cad_dir/${cad_d#@loader_path/}" ] && cad_found=yes ;;
+                @rpath/*)
+                    for cad_r in $cad_own $cad_exe_rpaths; do
+                        case $cad_r in
+                            @executable_path*) cad_r=$cad_bin${cad_r#@executable_path} ;;
+                            @loader_path*) cad_r=$cad_dir${cad_r#@loader_path} ;;
+                        esac
+                        [ -e "$cad_r/${cad_d#@rpath/}" ] && { cad_found=yes; break; }
+                    done ;;
+            esac
+            [ -n "$cad_found" ] || cad_bad="$cad_bad ${cad_f#"$cad_app"/}->$cad_d"
+        done
+    done < "$cad_list"
+    rm -f "$cad_list"
+    [ "$cad_files" -gt 0 ] && [ -z "$cad_bad" ]
+    check $? "every dependency of the $cad_files Mach-O files of Contents/MacOS is in the app or the system's${cad_bad:+; not found:$cad_bad}"
+}
+
 check_darwin() {
     if [ "$mode" = prefix ]; then lib=$dir/lib; nd=$dir
     elif [ -d "$dir/Contents/MacOS/Plugins" ]; then lib=$dir/Contents/MacOS/Plugins; nd=$dir/Contents/Resources
@@ -722,6 +777,38 @@ check_darwin() {
         p=$(nm -gU "$f" | awk '{ sub(/^_/, "", $3); print $3 }' | grep -E "$private_symbol_re" | sort -u | tr '\n' ' ')
         [ -z "$p" ]; check $? "$n: no symbol of a private copy (ffi_ pcre2_ jpeg_ jinit_ jcopy_, zlib, XML_)${p:+: $p}"
     done
+    # libz.1.dylib and libbz2.1.dylib: not the stack's (its libraries must not
+    # load them: "depends on the stack and the system only" above), but the
+    # prebuilt libgit2, libssh2 and libarchive's, which load them as
+    # @executable_path/Plugins/<name> with compatibility version 1.0.0
+    for e in zlib:libz.1.dylib:zlibVersion,inflate,deflate,crc32,inflateInit2_,deflateInit2_ \
+             bzip2:libbz2.1.dylib:BZ2_bzlibVersion,BZ2_bzCompressInit,BZ2_bzDecompressInit,BZ2_bzDecompress; do
+        in_platform_libs "${e%%:*}" || continue
+        n=${e#*:}; syms=${n#*:}; n=${n%%:*}
+        f=$lib/$n
+        [ -e "$f" ]; check $? "$n exists (for the prebuilt libgit2, libssh2 and libarchive)"
+        [ -e "$f" ] || continue
+        id=$(otool -D "$f" | sed -n 2p)
+        [ "$id" = "@rpath/$n" ]; check $? "$n install name $id"
+        compat=$(otool -L "$f" | sed -n 2p | sed -n 's/.*compatibility version \([0-9.]*\).*/\1/p')
+        [ "$compat" = 1.0.0 ]; check $? "$n compatibility version $compat (1.0.0, which its users require)"
+        deps=$(otool -L "$f" | sed -n '2,$p' | awk '{ print $1 }' | grep -v -x "$id")
+        bad=$(echo "$deps" | grep -v -e '^/usr/lib/libSystem\.B\.dylib$' | tr '\n' ' ')
+        [ -z "$bad" ]; check $? "$n depends on libSystem only${bad:+ (not allowed: $bad)}"
+        m=$(otool -l "$f" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit } /LC_VERSION_MIN_MACOSX/ { v = 1 } v && $1 == "version" { print $2; exit }')
+        echo "    $n minos $m"
+        if [ -n "$minos" ]; then version_le "$m" "$minos"; check $? "$n minos $m <= $minos"; fi
+        if [ -n "$arch" ] && command -v lipo >/dev/null 2>&1; then
+            [ "$(lipo -archs "$f")" = "$arch" ]; check $? "$n is $arch only ($(lipo -archs "$f"))"
+        fi
+        if command -v codesign >/dev/null 2>&1; then codesign -v "$f" 2>/dev/null; check $? "$n codesign -v"; fi
+        exported=$(nm -gU "$f" | awk '{ sub(/^_/, "", $3); print $3 }')
+        missing=
+        for y in $(echo "$syms" | tr ',' ' '); do
+            echo "$exported" | grep -qx "$y" || missing="$missing $y"
+        done
+        [ -z "$missing" ]; check $? "$n exports $(echo "$syms" | tr ',' ' ')${missing:+; missing:$missing}"
+    done
     cairo_f=$lib/libcairo.2.dylib
     t=${TMPDIR:-/tmp}/cairo-exports.$$
     if [ -e "$cairo_f" ]; then
@@ -766,9 +853,10 @@ check_darwin() {
     fi
     check_absent "no library of a feature that is not bundled" "$lib" "$(unbundled_globs)"
     if [ "$mode" = bundle ]; then
-        check_absent "no dropped library in the bundle" "$lib" 'libbz2* libz.* libexpat* libcairo-script-interpreter*
-            libgthread* libgirepository* lib*.a'
+        check_absent "no dropped library in the bundle" "$lib" 'libbz2.dylib libbz2.1.0.9* libz.dylib libz.1.3.1* libexpat*
+            libcairo-script-interpreter* libgthread* libgirepository* lib*.a'
         check_notices "$(notices_dir "$nd" "$dir")" $platform_libs
+        [ -d "$dir/Contents/MacOS" ] && check_app_dependencies "$dir"
     else
         check_no_private_files
         check_feature_summaries

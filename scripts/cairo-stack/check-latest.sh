@@ -10,7 +10,8 @@
 # harfbuzz, libjpeg-turbo: its pre-releases and x.y.9x betas skipped), the
 # GitLab API (fontconfig), the cairographics.org listing (cairo and pixman,
 # stable = even minor), the savannah listing (FreeType), the SourceForge
-# listing (libpng), GNOME's cache.json (glib, pango: stable = even minor;
+# listing (libpng), the sourceware.org listing (bzip2, macOS: the libbz2.1.dylib
+# of the prebuilt libarchive), GNOME's cache.json (glib, pango: stable = even minor;
 # pango 1.9x is the Pango 2 preview), the poppler.freedesktop.org listing
 # (Poppler), and https://repo.msys2.org/mingw/<env>/<env>.db.  proxy-libintl
 # (macOS, inside libglib) follows GLib: it is current while it is the wrap
@@ -66,6 +67,8 @@ even_minor() { awk -F. '$2 % 2 == 0'; }
 latest() {
     case $1 in
         zlib) github madler/zlib | sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9.]*\)".*/\1/p' | newest ;;
+        bzip2) get https://sourceware.org/pub/bzip2/ | grep -o 'bzip2-[0-9]*\.[0-9]*\.[0-9]*\.tar\.gz' \
+                        | sed 's/bzip2-\(.*\)\.tar\.gz/\1/' | newest ;;
         expat) github libexpat/libexpat | sed -n 's/.*"tag_name": *"R_\([0-9_]*\)".*/\1/p' | tr _ . | newest ;;
         fontconfig) get 'https://gitlab.freedesktop.org/api/v4/projects/890/releases?per_page=20' \
                         | grep -o '"tag_name":"[0-9.]*"' | sed 's/.*:"\(.*\)"/\1/' \

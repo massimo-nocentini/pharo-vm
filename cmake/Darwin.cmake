@@ -64,6 +64,15 @@ macro(add_third_party_dependencies_per_platform)
   if(${FEATURE_LIB_ARCHIVE})
     include(cmake/importLibArchive.cmake)
   endif()
+
+  # The prebuilt libgit2, libssh2 and libarchive load
+  # @executable_path/Plugins/libz.1.dylib (and libarchive libbz2.1.dylib),
+  # which only the cairo stack builds (docs/CairoStack.md)
+  if(BUILD_BUNDLE AND (FEATURE_LIB_GIT2 OR FEATURE_LIB_ARCHIVE) AND NOT PHARO_CAIRO_STACK_ACTIVE)
+    message(WARNING "The cairo stack is off (FEATURE_LIB_CAIRO and FEATURE_LIB_FREETYPE2 off): "
+      "the bundle has no libz.1.dylib or libbz2.1.dylib, so dyld cannot load the prebuilt libgit2, libssh2 "
+      "and libarchive (FEATURE_LIB_GIT2, FEATURE_LIB_ARCHIVE), and Pharo's Iceberg fails at startup")
+  endif()
 endmacro()
 
 macro(configure_installables INSTALL_COMPONENT)
