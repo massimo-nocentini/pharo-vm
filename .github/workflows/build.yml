@@ -188,7 +188,8 @@ jobs:
 
       # The cache key of the cairo stack holds the toolchain that builds it:
       # the compilers, glibc, cmake, gperf, nasm, python, perl (OpenSSL's
-      # Configure), GCC 13, the GCC clang selects by itself, and the versions
+      # Configure), make (OpenSSL, bzip2 and libffi), GCC 13, the GCC clang
+      # selects by itself, and the versions
       # of SDL_DEV_PACKAGES (meson, ninja and pkgconf are pinned by
       # scripts/cairo-stack/requirements.txt, so in the hash of the files)
       - name: Fingerprint the toolchain of the cairo stack
@@ -205,6 +206,7 @@ jobs:
             nasm -v
             python3 --version
             perl -e 'print "perl $^V\n"'
+            make --version | sed -n 1p
             g++-13 --version | sed -n 1p
             clang -v 2>&1 | grep 'Selected GCC'
             # shellcheck disable=SC2086
@@ -726,7 +728,8 @@ jobs:
           path: build
 
       # As on Linux: the cache key of the cairo stack holds Xcode, its SDK,
-      # the compiler, cmake, gperf (fontconfig, for Poppler) and python
+      # the compiler, cmake, gperf (fontconfig, for Poppler), python, perl
+      # (OpenSSL's Configure) and make (OpenSSL and bzip2)
       - name: Fingerprint the toolchain of the cairo stack
         id: toolchain
         shell: bash
@@ -739,6 +742,8 @@ jobs:
             cmake --version | sed -n 1p
             gperf --version | sed -n 1p
             python3 --version
+            perl -e 'print "perl $^V\n"'
+            make --version | sed -n 1p
           } | tee "$RUNNER_TEMP/toolchain.txt"
           echo "fp=$(shasum -a 256 "$RUNNER_TEMP/toolchain.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
