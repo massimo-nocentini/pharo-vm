@@ -17,12 +17,12 @@ For more details about the whole Pharo VM project, refer to our [wiki](../../wik
 
 # Building: the tools of the cairo stack
 
-The native VMs (Linux, macOS, Windows with MSYS2) bundle cairo and FreeType from the pinned cairo stack ([docs/CairoStack.md](docs/CairoStack.md)), which the build makes.
-On Linux and macOS it needs, besides CMake and clang, meson >= 1.11, ninja and pkg-config (`python3 -m venv ~/.venvs/cairo-stack && ~/.venvs/cairo-stack/bin/pip install --require-hashes -r scripts/cairo-stack/requirements.txt`, then put `~/.venvs/cairo-stack/bin` on `PATH`), and on Linux gperf (`apt install gperf`); Windows needs only curl, zstd and tar of the MSYS2 shell.
-A Linux stack needs the glibc of the machine that built it (2.38 for the CI's Ubuntu 24.04).
-`-DPHARO_CAIRO_STACK_DIR=<prefix>` reuses a stack built by `scripts/cairo-stack/build.sh`. The old prebuilt cairo and FreeType of files.pharo.org (known CVEs) are no longer bundled: `-DPHARO_CAIRO_STACK=prebuilt` was removed and stops the configure.
-FreeBSD, OpenBSD, MSVC and Cygwin have no cairo stack: their VMs bundle no cairo and no FreeType, and the image loads the system's.
-Every configure of a default tree (`BUILD_BUNDLE` on) needs these tools, even one that only generates the VM's sources; such a configure can pass `-DFEATURE_LIB_CAIRO=OFF -DFEATURE_LIB_FREETYPE2=OFF` instead.
+The native VMs (Linux, macOS, Windows with MSYS2) bundle cairo and FreeType, Pango and Poppler, libgit2 with libssh2, SDL2, SDL3, libarchive and (Linux, Windows) the libffi the VM links from the pinned cairo stack ([docs/CairoStack.md](docs/CairoStack.md)), which the build makes; nothing comes from files.pharo.org any more.
+On Linux and macOS it needs, besides CMake and clang, meson >= 1.11, ninja and pkg-config (`python3 -m venv ~/.venvs/cairo-stack && ~/.venvs/cairo-stack/bin/pip install --require-hashes -r scripts/cairo-stack/requirements.txt`, then put `~/.venvs/cairo-stack/bin` on `PATH`), make, perl and git, and on Linux gperf and the `-dev` packages of SDL's desktop backends (the list is in [docs/CairoStack.md](docs/CairoStack.md), Tools); Windows needs curl, zstd and tar of the MSYS2 shell, and cmake, ninja, pkgconf, python, git and clang to build Poppler, libssh2 and libgit2.
+A Linux stack needs the glibc of the machine that built it (2.38 for the CI's Ubuntu 24.04), and libgit2's https the system's `libssl.so.3`.
+`-DPHARO_CAIRO_STACK_DIR=<prefix>` reuses a stack built by `scripts/cairo-stack/build.sh`. `-DFEATURE_LIB_PANGO=OFF`, `-DFEATURE_LIB_POPPLER=OFF`, `-DFEATURE_LIB_GIT2=OFF`, `-DFEATURE_LIB_SDL2=OFF`, `-DFEATURE_LIB_SDL3=OFF` and `-DFEATURE_LIB_ARCHIVE=OFF` leave a library out (all are on by default). The old prebuilt libraries of files.pharo.org (known CVEs) are no longer bundled: `-DPHARO_CAIRO_STACK=prebuilt` was removed and stops the configure, and `-DPHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES` and `-DDEPENDENCIES_FORCE_BUILD` no longer have an effect (a warning).
+FreeBSD, OpenBSD, MSVC and Cygwin have no cairo stack: their VMs bundle none of these libraries, and the image loads the system's.
+Every configure of a default tree (`BUILD_BUNDLE` on) needs these tools, even one that only generates the VM's sources: on Linux and Windows the stack is always built, for libffi; such a configure can pass `-DBUILD_BUNDLE=OFF` instead.
 
 # Table of Contents
 
