@@ -34,7 +34,7 @@
 # The generate job runs VMMaker once, on ubuntu-24.04, and hands its C
 # sources and its VMMaker image to the six native jobs, which configure with
 # GENERATE_SOURCES off: every zip is built from the same sources, no native
-# job downloads the VM and the Pharo 13 image of cmake/vmmaker.cmake, and
+# job downloads the VM and the Pharo 14 image of cmake/vmmaker.cmake, and
 # Windows arm64, where VMMaker does not run, builds like the others.  The
 # steps that test a zip run that VMMaker image with the VM of the zip.  The
 # WebAssembly job generates its own (StackVM) sources in the host tree of
@@ -46,35 +46,48 @@
 # clang for the native tree that generates their sources.  After configuring,
 # scripts/check-clang.sh fails the job if CMake found another compiler.
 #
-# Linux and macOS bundle the prebuilt libraries of files.pharo.org
-# (PHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES), Windows the DLLs of the
-# MSYS2 packages (cmake/importMinGWDependencies.cmake), except cairo and
-# FreeType and the libraries they need, the cairo stack (docs/CairoStack.md,
-# cmake/cairo-stack/pins.txt):
+# Every third-party library of a native zip comes from the cairo stack
+# (docs/CairoStack.md, cmake/cairo-stack/pins.txt): no zip downloads a
+# prebuilt library of files.pharo.org any more.  The stack is cairo and
+# FreeType and the libraries they need, and its features, all on here:
+# pango (GLib, HarfBuzz, Pango and PangoCairo), poppler (Poppler's glib
+# wrapper, GPL), ffi (one libffi for the VM and GLib), git (libgit2 1.9 with
+# the stack's patches, and libssh2 with its security patches and, on Linux
+# and macOS, a static OpenSSL 3.5 inside), sdl2, sdl3 and archive
+# (libarchive with static bzip2, xz and zstd; not on Windows):
 #
 #   - Linux and macOS build it on the runner from the pinned archives
 #     (scripts/cairo-stack/build.sh: meson, ninja and pkgconf from PyPI by
-#     hash; gperf, nasm and g++-13 from apt on Linux, gperf of Xcode on
-#     macOS), cached by the pins, the scripts and the toolchain, but not on
-#     the runs that publish a release.  Built on Ubuntu 24.04, the Linux
-#     stack needs glibc 2.38 (the VM itself 2.34) and, for Poppler, the
-#     libstdc++ of GCC 13 (GLIBCXX_3.4.32 at most);
-#   - Windows bundles MSYS2's packages of cairo, FreeType, Pango and their
+#     hash; gperf, nasm, g++-13 and the -dev packages of SDL's desktop
+#     backends from apt on Linux, gperf of Xcode on macOS), cached by the
+#     pins, the scripts and the toolchain, but not on the runs that publish a
+#     release.  Built on Ubuntu 24.04, the Linux stack needs glibc 2.38 (the
+#     VM itself 2.34) and, for Poppler, the libstdc++ of GCC 13
+#     (GLIBCXX_3.4.32 at most).  libgit2 uses the system's libssl.so.3 on
+#     Linux (loaded at the first https use), SecureTransport on macOS, and
+#     the VM the libffi of the system on macOS;
+#   - Windows bundles MSYS2's packages of cairo, FreeType, Pango, libffi,
+#     OpenSSL (libcrypto), SDL2 (sdl2-compat over SDL3) and SDL3 and their
 #     DLL closure, pinned there by URL and SHA256 (fetch-msys2.sh), not the
-#     runner's, and Poppler built from its pinned source against them:
-#     x86_64 through the ExternalProject of cmake/cairoStack.cmake, as a
-#     developer's build does, arm64 through build.sh and
-#     PHARO_CAIRO_STACK_DIR.
+#     runner's, and Poppler, libssh2 and libgit2 (WinHTTP) built from their
+#     pinned sources against them: x86_64 through the ExternalProject of
+#     cmake/cairoStack.cmake, as a developer's build does, arm64 through
+#     build.sh and PHARO_CAIRO_STACK_DIR.
 #
-# The stack has the features pango (GLib, HarfBuzz, Pango and PangoCairo)
-# and poppler (Poppler's glib wrapper, GPL; docs/CairoStack.md), both on.
-# scripts/cairo-stack/check.sh then checks the stack of each native zip, the
-# step of the CairoPlugin draws toy text through it, and
-# tests/cairo-stack/ci-text.st draws text with Pango and renders PDFs with
-# Poppler, on the libraries of the zip only.  The cairo-stack job
-# checks the pins (scripts/cairo-stack/check-pins.sh) and gathers the sources
-# of the stack; scripts/cairo-stack/watch.sh, run by hand, compares the pins
-# with the latest upstream releases.
+# scripts/cairo-stack/check.sh then checks the stack of each native zip
+# (with probes of libgit2's TLS verification against a test CA, which the
+# macOS and Windows jobs put in the system's trust store), the step of the
+# CairoPlugin draws toy text through it, tests/cairo-stack/ci-text.st draws
+# text with Pango and renders PDFs with Poppler, tests/cairo-stack/ci-deps.st
+# loads libgit2 (a commit and a file:// clone through Iceberg), SDL2 (an
+# OSWindow), SDL3, libarchive and libffi (callbacks), on the libraries of the
+# zip only, and tests/cairo-stack/ci-net.st clones from GitHub over https
+# (blocking) and checks that badssl.com's bad certificates are refused and
+# that ssh to GitHub gets to authentication (not blocking).  The
+# cairo-stack job checks the pins (scripts/cairo-stack/check-pins.sh) and
+# gathers the sources of the stack (with the patches of cmake/cairo-stack);
+# scripts/cairo-stack/watch.sh, run by hand, compares the pins with the
+# latest upstream releases.
 #
 # The batteries image (docs/Batteries.md) is the stock Pharo 15 image of
 # the site with the Smalltalk projects of this VM's plugins and libraries
@@ -131,6 +144,16 @@ jobs:
     env:
       CC: clang
       CXX: clang++
+      # The headers of the desktop backends that SDL2 and SDL3 compile in
+      # and load at run time (dlopen: X11, Wayland, PulseAudio, PipeWire,
+      # ALSA, D-Bus, IBus, udev, EGL and GL; check.sh requires them in SDL's
+      # summaries), and xvfb for the x11 run of ci-deps.st.  No libdecor:
+      # its plugins need the system's cairo and GTK
+      SDL_DEV_PACKAGES: >-
+        libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+        libxss-dev libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev
+        wayland-protocols libpulse-dev libpipewire-0.3-dev libasound2-dev
+        libdbus-1-dev libibus-1.0-dev libudev-dev libegl-dev libgl-dev
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,15 +178,18 @@ jobs:
       # the cairo stack: build.sh hands clang the libstdc++ headers of GCC 13
       # (--gcc-install-dir), not those of the GCC 14 of the runner, so that
       # Poppler needs no GLIBCXX newer than 3.4.32.  The cairo of the zip has
-      # no X11: no libx11-6 or libxext6
+      # no X11: no libx11-6 or libxext6.  SDL_DEV_PACKAGES (above) are for
+      # SDL, which links none of them; libssl-dev is for SqueakSSL (the
+      # OpenSSL of libssh2 is the stack's, built with perl and make)
       - name: Install the dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake make unzip uuid-dev libssl-dev gperf python3-venv nasm g++-13
+          sudo apt-get install -y --no-install-recommends clang cmake make unzip uuid-dev libssl-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth
 
       # The cache key of the cairo stack holds the toolchain that builds it:
-      # the compilers, glibc, cmake, gperf, nasm, python, GCC 13 and the GCC
-      # clang selects by itself (meson, ninja and pkgconf are pinned by
+      # the compilers, glibc, cmake, gperf, nasm, python, perl (OpenSSL's
+      # Configure), GCC 13, the GCC clang selects by itself, and the versions
+      # of SDL_DEV_PACKAGES (meson, ninja and pkgconf are pinned by
       # scripts/cairo-stack/requirements.txt, so in the hash of the files)
       - name: Fingerprint the toolchain of the cairo stack
         id: toolchain
@@ -178,8 +204,11 @@ jobs:
             gperf --version | sed -n 1p
             nasm -v
             python3 --version
+            perl -e 'print "perl $^V\n"'
             g++-13 --version | sed -n 1p
             clang -v 2>&1 | grep 'Selected GCC'
+            # shellcheck disable=SC2086
+            dpkg-query -W $SDL_DEV_PACKAGES
           } | tee "$RUNNER_TEMP/toolchain.txt"
           echo "fp=$(sha256sum "$RUNNER_TEMP/toolchain.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
@@ -196,8 +225,11 @@ jobs:
 
       # meson, ninja and pkgconf from PyPI, each file by its hash (the meson
       # of Ubuntu 24.04 is too old for fontconfig); build.sh checks the
-      # SHA256 of every archive before it extracts it, and ends with check.sh
-      # on the prefix: no GLIBC_ symbol newer than the runner's 2.39
+      # SHA256 of every archive and patch before it uses it, applies the
+      # patches of libgit2 and libssh2, builds every feature (SDL against the
+      # runner's -dev packages, its backends loaded at run time), and ends
+      # with check.sh on the prefix: no GLIBC_ symbol newer than 2.38, the
+      # floor docs/CairoStack.md states (the runner has 2.39)
       - name: Build the cairo stack
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -205,22 +237,25 @@ jobs:
           "$RUNNER_TEMP/mesonenv/bin/pip" install --quiet --require-hashes --only-binary :all: -r scripts/cairo-stack/requirements.txt
           PATH="$RUNNER_TEMP/mesonenv/bin:$PATH" sh scripts/cairo-stack/build.sh --platform linux \
             --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
-            --downloads "$RUNNER_TEMP/cairo-stack-dl" --glibc-max 2.39
+            --downloads "$RUNNER_TEMP/cairo-stack-dl" --glibc-max 2.38
 
       # With the sources of the generate job (GENERATE_SOURCES off: no
       # VMMaker here) and the cairo stack of the steps above, whose manifest
-      # CMake checks (pins, platform, architecture)
+      # CMake checks (pins, platform, architecture, features, patches); the
+      # VM links the stack's libffi.so.8.  Nothing else is downloaded: no
+      # "Adding third-party libraries" line
       - name: Configure
         shell: bash
         run: |
           cmake -S . -B build \
             -DFLAVOUR=CoInterpreter \
             -DGENERATE_SOURCES=OFF \
-            -DPHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES=TRUE \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" | tee "$RUNNER_TEMP/configure.txt"
+            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure.txt"
+          grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure.txt"
+          if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure.txt"; then exit 1; fi
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh build
@@ -253,13 +288,27 @@ jobs:
       # /etc/fonts); Pango and Poppler (probe-text.c: text, a PDF with a JPEG
       # and a base-14 font, one GLib, HarfBuzz, cairo... in the process); the
       # newest GLIBCXX_ version libpoppler needs, at most 3.4.32 (GCC 13);
-      # and the newest GLIBC_ version the stack needs, at most the runner's
-      # 2.39 (decision U1: 2.38 today).  The job summary has it next to the
-      # VM's own
+      # and the newest GLIBC_ version the stack needs, at most 2.38, the
+      # floor of docs/CairoStack.md.  The job summary has it next to the
+      # VM's own.  For the features git, sdl2, sdl3, archive and ffi: the
+      # NEEDED of each library (libssh2 and libarchive glibc only: their
+      # OpenSSL, zlib, bzip2, xz and zstd are inside, hidden), no shipped
+      # libssl, libcrypto or libz, SqueakSSL on the system's OpenSSL 3,
+      # the patches, and the probes: libgit2's file:// clone, its TLS
+      # verification against a local openssl s_server (a certificate signed
+      # by an untrusted CA refused, one by a trusted CA accepted, for
+      # localhost and 127.0.0.1), SSH host keys against a local sshd (if the
+      # runner has one), SDL2 and SDL3 offscreen, libarchive's formats and
+      # libffi's closures
       - name: Check the cairo stack of the zip
         shell: bash
         run: |
-          sh scripts/cairo-stack/check.sh --bundle "$RUNNER_TEMP/vm" --platform linux --glibc-max 2.39 --glibcxx-max 3.4.32 | tee "$RUNNER_TEMP/cairo-stack-check.txt"
+          sh scripts/cairo-stack/check.sh --bundle "$RUNNER_TEMP/vm" --platform linux --glibc-max 2.38 --glibcxx-max 3.4.32 | tee "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls verify ok' "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls positive ok' "$RUNNER_TEMP/cairo-stack-check.txt"
+          if ! grep -qx 'ssh clone ok' "$RUNNER_TEMP/cairo-stack-check.txt"; then
+            echo "::warning::check.sh did not run the SSH test of libgit2: $(grep '^ssh ' "$RUNNER_TEMP/cairo-stack-check.txt" | head -n 1)"
+          fi
           stack=$(sed -n 's/^glibc-max //p' "$RUNNER_TEMP/cairo-stack-check.txt")
           vm=$(objdump -T "$RUNNER_TEMP/vm/lib/pharo" "$RUNNER_TEMP/vm/lib/libPharoVMCore.so" | { grep -o 'GLIBC_[0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
           test -n "$stack" && test -n "$vm"
@@ -485,6 +534,131 @@ jobs:
           grep -q '^PangoCairo FAILED ' "$RUNNER_TEMP/text-preload.txt"
           if grep -Eq 'Segmentation fault|Bus error|core dumped' "$RUNNER_TEMP/text-preload.txt"; then exit 1; fi
 
+      # The other libraries of the stack through the image's own bindings
+      # (tests/cairo-stack/ci-deps.st, on the VMMaker image): libgit2 found by
+      # LGitLibrary in the VM directory, its HTTPS (OpenSSL, loaded from the
+      # system at the first https use) and SSH backends, libssh2, a commit and
+      # a file:// clone through Iceberg; SDL2 found by SDL2Library, an
+      # OSWindow on SDL's offscreen driver; SDL3 and libarchive; a qsort whose
+      # comparator is an FFI callback; and a child process of the image
+      # (LibC system:) whose LD_LIBRARY_PATH does not name the VM's lib/.
+      # The versions must be the pins.  Then once more under Xvfb, on SDL's
+      # x11 driver, and once more under LD_DEBUG=libs (on stderr), with an
+      # https clone of a local port where nothing listens (libgit2 loads
+      # libssl before it connects): libgit2.so.1.9, libssh2.so.1,
+      # libffi.so.8, libSDL2-2.0.so.0, libSDL3.so.0 and libarchive.so.13 are
+      # initialized once each, from the VM directory, libssl.so.3 and
+      # libcrypto.so.3 once each, from the system (/usr/lib or /lib), and
+      # nothing needs a libcrypto on behalf of libssh2 (its OpenSSL is
+      # inside).  That run starts lib/pharo itself: the launcher's ldd, under
+      # LD_DEBUG, would print into the LD_LIBRARY_PATH it gives the VM (and
+      # the child), and its own programs into the log.  shell: bash runs the
+      # step with pipefail, so that a VM that dies after printing fails the
+      # step
+      - name: Load the third-party libraries of the zip
+        shell: bash
+        env:
+          SDL_VIDEODRIVER: offscreen
+          SDL_VIDEO_DRIVER: offscreen
+          SDL_AUDIODRIVER: dummy
+          SDL_AUDIO_DRIVER: dummy
+        run: |
+          pin() { awk -v n="$1" '$1 == n { print $2; exit }' cmake/cairo-stack/pins.txt | sed 's/\./\\./g'; }
+          git2=$(pin libgit2) ssh2=$(pin libssh2) sdl2=$(pin SDL2) sdl3=$(pin SDL3) archive=$(pin libarchive)
+          test -n "$git2" && test -n "$ssh2" && test -n "$sdl2" && test -n "$sdl3" && test -n "$archive"
+          vm="$RUNNER_TEMP/vm/pharo"
+          image=build/build/vmmaker/image/VMMaker.image
+          expect() {
+            grep -q "^LibGit2 ok libgit2 $git2 https openssl ssh libssh2 $ssh2 clone file ok commit ok\$" "$1"
+            grep -q "^SDL2 ok $sdl2 driver $2 window ok\$" "$1"
+            grep -q "^SDL3 present $sdl3\$" "$1"
+            grep -q "^LibArchive present $archive " "$1"
+            grep -q '^LibFFI ok callbacks 1000 ' "$1"
+            test "${3-}" = no-child || grep -q '^Child ok ' "$1"
+          }
+          "$vm" --headless "$image" --no-default-preferences st tests/cairo-stack/ci-deps.st | tee "$RUNNER_TEMP/deps.txt"
+          expect "$RUNNER_TEMP/deps.txt" offscreen
+          SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11 xvfb-run -a "$vm" --headless "$image" --no-default-preferences st tests/cairo-stack/ci-deps.st | tee "$RUNNER_TEMP/deps-x11.txt"
+          expect "$RUNNER_TEMP/deps-x11.txt" x11
+          CI_DEPS_HTTPS_URL=https://127.0.0.1:9/x.git LD_DEBUG=libs "$RUNNER_TEMP/vm/lib/pharo" --headless "$image" --no-default-preferences st tests/cairo-stack/ci-deps.st > "$RUNNER_TEMP/deps-libs.txt" 2> "$RUNNER_TEMP/deps-ld-debug.txt"
+          cat "$RUNNER_TEMP/deps-libs.txt"
+          expect "$RUNNER_TEMP/deps-libs.txt" offscreen no-child
+          grep -q '^LibGit2 https error ' "$RUNNER_TEMP/deps-libs.txt"
+          sed -n 's/^ *[0-9]*:[[:space:]]*calling init: //p' "$RUNNER_TEMP/deps-ld-debug.txt" > "$RUNNER_TEMP/deps-ld-init.txt"
+          lib=$(cd "$RUNNER_TEMP/vm/lib" && pwd -P)
+          one() {
+            { grep -E "/$1\$" "$RUNNER_TEMP/deps-ld-init.txt" || true; } > "$RUNNER_TEMP/ld-one.txt"
+            cat "$RUNNER_TEMP/ld-one.txt"
+            shown=$(printf '%s' "$1" | tr -d '\\')
+            test "$(wc -l < "$RUNNER_TEMP/ld-one.txt")" -eq 1 || { echo "$shown: initialized $(wc -l < "$RUNNER_TEMP/ld-one.txt") times"; exit 1; }
+            dir=$(cd "$(dirname "$(cat "$RUNNER_TEMP/ld-one.txt")")" && pwd -P)
+            case $2 in
+              vm) test "$dir" = "$lib" || { echo "$shown: from $dir, not from $lib"; exit 1; } ;;
+              system) case $dir in /usr/lib*|/lib*) ;; *) echo "$shown: from $dir, not from the system"; exit 1 ;; esac ;;
+            esac
+          }
+          one 'libgit2\.so\.1\.9' vm
+          one 'libssh2\.so\.1' vm
+          one 'libffi\.so\.8' vm
+          one 'libSDL2-2\.0\.so\.0' vm
+          one 'libSDL3\.so\.0' vm
+          one 'libarchive\.so\.13' vm
+          one 'libssl\.so\.3' system
+          one 'libcrypto\.so\.3' system
+          if grep -E 'file=libcrypto[^ ]* .*needed by .*/libssh2' "$RUNNER_TEMP/deps-ld-debug.txt"; then
+            echo "libssh2 needs a libcrypto"; exit 1
+          fi
+
+      # Critique 3 of the stack's design: on a system without OpenSSL 3
+      # (here an ubuntu:24.04 container, whose libssl.so.3, if it has one, is
+      # deleted first), the libgit2 of the zip must still load and clone by
+      # file://, as libssh2 carries its own OpenSSL; only https fails, with
+      # libgit2's "could not load ssl libraries".  The VMMaker image is
+      # copied into the container, which writes its .changes
+      - name: Load libgit2 of the zip on a system without libssl
+        shell: bash
+        run: |
+          git2=$(awk '$1 == "libgit2" { print $2; exit }' cmake/cairo-stack/pins.txt | sed 's/\./\\./g')
+          test -n "$git2"
+          docker run --rm -e SDL_VIDEODRIVER=offscreen -e SDL_AUDIODRIVER=dummy -e CI_DEPS_HTTPS_URL=https://127.0.0.1:9/x.git \
+            -v "$RUNNER_TEMP/vm:/vm:ro" -v "$PWD/build/build/vmmaker/image:/image:ro" -v "$PWD/tests:/tests:ro" ubuntu:24.04 \
+            sh -c 'set -e
+              rm -f /lib/*/libssl.so.3* /usr/lib/*/libssl.so.3*
+              if ls /lib/*/libssl.so* /usr/lib/*/libssl.so* 2>/dev/null; then echo "the container still has a libssl"; exit 1; fi
+              mkdir /tmp/image /tmp/home
+              cp -R /image/. /tmp/image/
+              HOME=/tmp/home /vm/pharo --headless /tmp/image/VMMaker.image --no-default-preferences st /tests/cairo-stack/ci-deps.st' | tee "$RUNNER_TEMP/deps-nossl.txt"
+          grep -q "^LibGit2 ok libgit2 $git2 https openssl ssh libssh2 .* clone file ok commit ok\$" "$RUNNER_TEMP/deps-nossl.txt"
+          grep -q '^LibGit2 https error .*could not load ssl libraries' "$RUNNER_TEMP/deps-nossl.txt"
+
+      # The network (tests/cairo-stack/ci-net.st, on the VMMaker image): an
+      # https clone of github.com/octocat/Hello-World through Iceberg, the
+      # system's CAs (up to 3 attempts, 20 s apart), blocking; then, not
+      # blocking (third-party hosts), the four bad certificates of badssl.com
+      # must be refused and ssh to GitHub without a key must get past the key
+      # exchange to authentication, with an empty HOME and no ssh-agent.  The
+      # results go to the job summary
+      - name: Clone from GitHub through the zip
+        shell: bash
+        env:
+          CI_NET_PARTS: https
+        run: |
+          "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-net.st | tee "$RUNNER_TEMP/net.txt"
+          { grep '^IcebergNet ' "$RUNNER_TEMP/net.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }}: /" >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^IcebergNet https ok github ' "$RUNNER_TEMP/net.txt"
+
+      - name: Refuse bad certificates and reach ssh authentication through the zip
+        continue-on-error: true
+        shell: bash
+        env:
+          CI_NET_PARTS: badssl,ssh
+        run: |
+          home=$(mktemp -d)
+          HOME="$home" SSH_AUTH_SOCK= "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-net.st | tee "$RUNNER_TEMP/net-bad.txt"
+          { grep '^IcebergNet ' "$RUNNER_TEMP/net-bad.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }}: /" >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^IcebergNet badssl refused 4/4$' "$RUNNER_TEMP/net-bad.txt"
+          grep -q '^IcebergNet ssh kex ok auth refused' "$RUNNER_TEMP/net-bad.txt"
+
       # The tests of the Smalltalk bindings of the stack, when the repository
       # has them as submodules under bindings/ (libpangocairo.st and
       # libpoppler.st, which needs the former's GLib): each ci/run.sh loads
@@ -519,7 +693,7 @@ jobs:
     name: macOS ${{ matrix.arch }}
     needs: generate
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -591,30 +765,26 @@ jobs:
             --arch ${{ matrix.arch }} --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
             --downloads "$RUNNER_TEMP/cairo-stack-dl"
 
-      # On arm64 the VM uses the libffi of the system, as upstream does
-      # (FindFFI does not look into the SDK by itself).  The sources are
+      # The VM uses the libffi of the system on both architectures
+      # (cmake/importLibFFI.cmake finds it in the SDK).  The sources are
       # those of the generate job (GENERATE_SOURCES off), the cairo stack the
       # one of the steps above, whose manifest CMake checks (pins, platform,
-      # architecture, deployment target)
+      # architecture, deployment target, features, patches).  Nothing else is
+      # downloaded: no "Adding third-party libraries" line
       - name: Configure
         shell: bash
         run: |
-          extra=()
-          if [ "${{ matrix.arch }}" = arm64 ]; then
-            sdk="$(xcrun --show-sdk-path)"
-            extra=(-DFFI_LIBRARY="$sdk/usr/lib/libffi.tbd" -DFFI_INCLUDE_DIR="$sdk/usr/include/ffi")
-          fi
           cmake -S . -B build \
             -DFLAVOUR=CoInterpreter \
             -DGENERATE_SOURCES=OFF \
-            -DPHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES=TRUE \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
             -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
             -DCMAKE_OSX_SYSROOT=macosx \
-            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" \
-            "${extra[@]}" | tee "$RUNNER_TEMP/configure.txt"
+            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure.txt"
+          grep -q "libffi: Apple's" "$RUNNER_TEMP/configure.txt"
+          if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure.txt"; then exit 1; fi
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh build
@@ -639,16 +809,46 @@ jobs:
           "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/eval.txt"
           grep -qx 7 "$RUNNER_TEMP/eval.txt"
 
+      # A test CA for check.sh's probe of libgit2's TLS verification
+      # (SecureTransport, which trusts only the keychains): a CA and a
+      # certificate it signs for localhost (SAN DNS:localhost and
+      # IP:127.0.0.1), made with the system's /usr/bin/openssl (LibreSSL) as
+      # check.sh makes its own, and the CA trusted as a root in the System
+      # keychain of the runner (sudo: no password on the runners)
+      - name: Trust a test CA
+        shell: bash
+        run: |
+          ca="$RUNNER_TEMP/tls-ca"
+          mkdir -p "$ca"
+          printf '%s\n' '[req]' 'distinguished_name = dn' '[dn]' '[ca]' 'basicConstraints = critical, CA:TRUE' \
+            'keyUsage = critical, keyCertSign, cRLSign' 'subjectKeyIdentifier = hash' '[srv]' 'basicConstraints = CA:FALSE' \
+            'keyUsage = critical, digitalSignature, keyEncipherment' 'extendedKeyUsage = serverAuth' \
+            'subjectAltName = DNS:localhost, IP:127.0.0.1' > "$ca/openssl.cnf"
+          cd "$ca"
+          /usr/bin/openssl req -new -x509 -nodes -newkey rsa:2048 -sha256 -keyout ca.key -out ca.pem -days 2 \
+            -subj "/CN=Pharo VM CI test CA ${{ github.run_id }}" -config openssl.cnf -extensions ca
+          /usr/bin/openssl req -new -nodes -newkey rsa:2048 -sha256 -keyout server.key -out server.csr -subj /CN=localhost -config openssl.cnf
+          /usr/bin/openssl x509 -req -sha256 -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -days 2 \
+            -extfile openssl.cnf -extensions srv
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem
+          security verify-cert -c server.pem -p ssl -s localhost || echo "::warning::security verify-cert does not trust server.pem yet"
+
       # As on Linux, for Contents/MacOS/Plugins (the notices in
       # Contents/Resources): install names @rpath/, LC_RPATH @loader_path,
       # the dependencies by an allow-list (the stack, /usr/lib and /System:
       # nothing of Homebrew, no libz of the system), minos at most 11.0, one
       # architecture, the signatures, libfreetype.dylib and libcairo.dylib
-      # symlinks, cairo_quartz_surface_create, toy text through Quartz
+      # symlinks, cairo_quartz_surface_create, toy text through Quartz.  For
+      # libgit2: libgit2-1.9.1.9.0.dylib and libgit2.dylib (decision U2)
+      # resolve to libgit2.1.9.7.dylib, SecureTransport, and the probes as
+      # on Linux, the TLS positive with the CA of the step above
       - name: Check the cairo stack of the zip
         shell: bash
         run: |
-          sh scripts/cairo-stack/check.sh --bundle "$RUNNER_TEMP/vm/Pharo.app" --platform darwin --arch ${{ matrix.arch }} --minos 11.0 | tee "$RUNNER_TEMP/cairo-stack-check.txt"
+          sh scripts/cairo-stack/check.sh --bundle "$RUNNER_TEMP/vm/Pharo.app" --platform darwin --arch ${{ matrix.arch }} --minos 11.0 \
+            --tls-ca "$RUNNER_TEMP/tls-ca" | tee "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls verify ok' "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls positive ok' "$RUNNER_TEMP/cairo-stack-check.txt"
 
       - name: Load the SimdJSONPlugin of the zip
         run: |
@@ -783,6 +983,70 @@ jobs:
             grep -q '/Pharo\.app/Contents/MacOS/Plugins/' "$RUNNER_TEMP/dyld-one.txt" || { echo "$shown: not from Contents/MacOS/Plugins"; exit 1; }
           done
 
+      # As on Linux (tests/cairo-stack/ci-deps.st), with SecureTransport for
+      # HTTPS; LGitLibrary of the VMMaker image (Pharo 14) loads
+      # libgit2-1.9.1.9.0.dylib.  Then once more with DYLD_PRINT_LIBRARIES
+      # (on stderr): dyld must map one libgit2 and one libssh2, from
+      # Contents/MacOS/Plugins, no libcrypto or libssl dylib (the OpenSSL of
+      # libssh2 is inside), and the libffi of the system, /usr/lib/libffi.dylib
+      - name: Load the third-party libraries of the zip
+        shell: bash
+        env:
+          SDL_VIDEODRIVER: offscreen
+          SDL_VIDEO_DRIVER: offscreen
+          SDL_AUDIODRIVER: dummy
+          SDL_AUDIO_DRIVER: dummy
+        run: |
+          pin() { awk -v n="$1" '$1 == n { print $2; exit }' cmake/cairo-stack/pins.txt | sed 's/\./\\./g'; }
+          git2=$(pin libgit2) ssh2=$(pin libssh2) sdl2=$(pin SDL2) sdl3=$(pin SDL3) archive=$(pin libarchive)
+          test -n "$git2" && test -n "$ssh2" && test -n "$sdl2" && test -n "$sdl3" && test -n "$archive"
+          probe() { "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-deps.st; }
+          expect() {
+            grep -q "^LibGit2 ok libgit2 $git2 https securetransport ssh libssh2 $ssh2 clone file ok commit ok\$" "$1"
+            grep -q "^SDL2 ok $sdl2 driver offscreen window ok\$" "$1"
+            grep -q "^SDL3 present $sdl3\$" "$1"
+            grep -q "^LibArchive present $archive " "$1"
+            grep -q '^LibFFI ok callbacks 1000 ' "$1"
+            grep -q '^Child ok ' "$1"
+          }
+          probe | tee "$RUNNER_TEMP/deps.txt"
+          expect "$RUNNER_TEMP/deps.txt"
+          DYLD_PRINT_LIBRARIES=1 probe > "$RUNNER_TEMP/deps-dyld.txt" 2> "$RUNNER_TEMP/deps-dyld-err.txt"
+          expect "$RUNNER_TEMP/deps-dyld.txt"
+          for name in 'libgit2[^/]*' 'libssh2[^/]*'; do
+            { grep -E "/$name\.dylib\$" "$RUNNER_TEMP/deps-dyld-err.txt" || true; } > "$RUNNER_TEMP/dyld-one.txt"
+            cat "$RUNNER_TEMP/dyld-one.txt"
+            test "$(wc -l < "$RUNNER_TEMP/dyld-one.txt")" -eq 1 || { echo "$name: mapped $(wc -l < "$RUNNER_TEMP/dyld-one.txt") times"; exit 1; }
+            grep -q '/Pharo\.app/Contents/MacOS/Plugins/' "$RUNNER_TEMP/dyld-one.txt" || { echo "$name: not from Contents/MacOS/Plugins"; exit 1; }
+          done
+          if grep -E '/lib(crypto|ssl)[^/]*\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt"; then echo "a libcrypto or libssl dylib is mapped"; exit 1; fi
+          grep -E '/libffi[^/]*\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt" || true
+          grep -q ' /usr/lib/libffi\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt"
+          if grep -E '/Contents/MacOS/Plugins/libffi' "$RUNNER_TEMP/deps-dyld-err.txt"; then echo "a libffi of the zip is mapped"; exit 1; fi
+
+      # As on Linux: GitHub over https (SecureTransport, the system's roots),
+      # blocking; badssl.com and ssh, not blocking
+      - name: Clone from GitHub through the zip
+        shell: bash
+        env:
+          CI_NET_PARTS: https
+        run: |
+          "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-net.st | tee "$RUNNER_TEMP/net.txt"
+          { grep '^IcebergNet ' "$RUNNER_TEMP/net.txt" || true; } | sed "s/^/macOS ${{ matrix.arch }}: /" >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^IcebergNet https ok github ' "$RUNNER_TEMP/net.txt"
+
+      - name: Refuse bad certificates and reach ssh authentication through the zip
+        continue-on-error: true
+        shell: bash
+        env:
+          CI_NET_PARTS: badssl,ssh
+        run: |
+          home=$(mktemp -d)
+          HOME="$home" SSH_AUTH_SOCK= "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-net.st | tee "$RUNNER_TEMP/net-bad.txt"
+          { grep '^IcebergNet ' "$RUNNER_TEMP/net-bad.txt" || true; } | sed "s/^/macOS ${{ matrix.arch }}: /" >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^IcebergNet badssl refused 4/4$' "$RUNNER_TEMP/net-bad.txt"
+          grep -q '^IcebergNet ssh kex ok auth refused' "$RUNNER_TEMP/net-bad.txt"
+
       - uses: actions/upload-artifact@v7
         with:
           path: build/build/packages/PharoVM-*-Darwin-${{ matrix.arch }}-bin.zip
@@ -792,7 +1056,7 @@ jobs:
   # The C sources of VMMaker and the VMMaker image, for every native job
   # (the linux, macos and windows jobs need this one): one generation, so
   # that the six zips are built from the same sources, and the VM and the
-  # Pharo 13 image that cmake/vmmaker.cmake downloads, and the run of
+  # Pharo 14 image that cmake/vmmaker.cmake downloads, and the run of
   # VMMaker, once per workflow instead of once per runner.  Windows arm64
   # could not generate them anyway: there the x86_64 VM that
   # cmake/vmmaker.cmake downloads to run VMMaker dies under the x64
@@ -823,17 +1087,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang cmake make unzip uuid-dev libssl-dev
 
-      # Without cairo and FreeType, which this job does not bundle, as the
-      # host tree of make wasm: their cairo stack would need its tools
-      # (meson, ninja, pkgconf, gperf) to configure, and the sources do not
-      # depend on them
+      # Without the cairo stack, which this job does not bundle, as the host
+      # tree of make wasm: BUILD_BUNDLE off (with it, Linux always builds the
+      # stack, for the libffi the VM links, and its configure would need the
+      # stack's tools: meson, ninja, pkgconf, gperf, perl), the system's or
+      # the pinned fork's libffi, and no cairo or FreeType.  The generated
+      # sources do not depend on any of these
       - name: Configure
         run: |
           cmake -S . -B build \
             -DFLAVOUR=CoInterpreter \
-            -DPHARO_DEPENDENCIES_PREFER_DOWNLOAD_BINARIES=TRUE \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
             -DFEATURE_LIB_FREETYPE2=OFF
 
@@ -893,30 +1159,30 @@ jobs:
           persist-credentials: false
 
       # clang, not gcc: the Windows flags of CMakeLists.txt have -fdeclspec.
-      # libgit2-winhttp does HTTPS with the certificates of Windows.
       # :p is the package prefix of the msystem (mingw-w64-ucrt-x86_64-,
       # mingw-w64-clang-aarch64-); CLANGARM64 has the C++ runtime libc++
-      # (with libunwind) and the objdump of LLVM, not GNU binutils.  No cairo
-      # or freetype: the zip has MSYS2's packages pinned in
-      # cmake/cairo-stack/pins.txt (scripts/cairo-stack/fetch-msys2.sh, which
-      # needs the curl, zstd and tar of MSYS2's base), and the Poppler that
-      # build.sh compiles against them with clang, cmake, ninja, pkgconf and
-      # python (glib-mkenums)
+      # (with libunwind) and the objdump of LLVM, not GNU binutils.  No
+      # cairo, freetype, libffi, libgit2, SDL2 or sdl3: the zip has MSYS2's
+      # packages pinned in cmake/cairo-stack/pins.txt
+      # (scripts/cairo-stack/fetch-msys2.sh, which needs the curl, zstd and
+      # tar of MSYS2's base; the VM compiles against their libffi), and the
+      # Poppler, libssh2 and libgit2 (WinHTTP: the certificates of Windows)
+      # that build.sh compiles against them with clang, cmake, ninja,
+      # pkgconf, python (glib-mkenums) and git (git apply, the patches of
+      # libgit2 and libssh2).  openssl (the MSYS one: /usr/bin/openssl) makes
+      # the test CA and runs the test server of check.sh's TLS probe, and
+      # openssh gives it an sshd for the SSH probe
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: ${{ matrix.msystem }}
           update: true
-          install: git
+          install: git openssl openssh
           pacboy: >-
             clang:p
             cmake:p
             ninja:p
             pkgconf:p
             python:p
-            libffi:p
-            libgit2-winhttp:p
-            SDL2:p
-            sdl3:p
 
       - name: Fetch the release tags
         run: |
@@ -961,8 +1227,10 @@ jobs:
             --work "$t/cairo-stack-work" --downloads "$t/cairo-stack-dl"
 
       # CMake checks the manifest of the arm64 stack (pins, platform,
-      # architecture); on x86_64 it writes build/cairo-stack/build-stack.sh,
-      # which the Build runs
+      # architecture, features, patches); on x86_64 it writes
+      # build/cairo-stack/build-stack.sh, which the Build runs.  Either way
+      # the VM links the stack's libffi, and nothing else is downloaded: no
+      # "Adding third-party libraries" line
       - name: Configure
         run: |
           t=$(cygpath -u "$RUNNER_TEMP")
@@ -977,12 +1245,14 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
-            "${stack[@]}" | tee "$t/configure.txt"
+            "${stack[@]}" 2>&1 | tee "$t/configure.txt"
           if [ "${{ matrix.arch }}" = arm64 ]; then
             grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$t/configure.txt"
           else
             grep -q 'cairo stack: built from' "$t/configure.txt"
           fi
+          grep -q "libffi: the cairo stack's" "$t/configure.txt"
+          if grep 'Adding third-party libraries' "$t/configure.txt"; then exit 1; fi
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh build
@@ -1037,16 +1307,50 @@ jobs:
           }
           exit $bad
 
+      # A test CA for check.sh's probe of libgit2's TLS verification (WinHTTP,
+      # which trusts only the certificate stores of Windows): a CA and a
+      # certificate it signs for localhost (SAN DNS:localhost and
+      # IP:127.0.0.1), made with MSYS2's /usr/bin/openssl as check.sh makes
+      # its own, then (the next step) the CA added to the machine's Root
+      # store (the runners run as an administrator)
+      - name: Make a test CA
+        run: |
+          ca=$(cygpath -u "$RUNNER_TEMP")/tls-ca
+          mkdir -p "$ca"
+          printf '%s\n' '[req]' 'distinguished_name = dn' '[dn]' '[ca]' 'basicConstraints = critical, CA:TRUE' \
+            'keyUsage = critical, keyCertSign, cRLSign' 'subjectKeyIdentifier = hash' '[srv]' 'basicConstraints = CA:FALSE' \
+            'keyUsage = critical, digitalSignature, keyEncipherment' 'extendedKeyUsage = serverAuth' \
+            'subjectAltName = DNS:localhost, IP:127.0.0.1' > "$ca/openssl.cnf"
+          cd "$ca"
+          export MSYS2_ARG_CONV_EXCL='*'
+          /usr/bin/openssl req -new -x509 -nodes -newkey rsa:2048 -sha256 -keyout ca.key -out ca.pem -days 2 \
+            -subj "/CN=Pharo VM CI test CA ${{ github.run_id }}" -config openssl.cnf -extensions ca
+          /usr/bin/openssl req -new -nodes -newkey rsa:2048 -sha256 -keyout server.key -out server.csr -subj /CN=localhost -config openssl.cnf
+          /usr/bin/openssl x509 -req -sha256 -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -days 2 \
+            -extfile openssl.cnf -extensions srv
+
+      - name: Trust the test CA
+        shell: pwsh
+        run: |
+          certutil -addstore -f Root "$env:RUNNER_TEMP\tls-ca\ca.pem"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # As on Linux, for the DLLs next to the exe: every DLL of the pinned
       # closure is there, with the SHA256 of its pinned package (not a DLL of
       # the same name of another MSYS2 package of the runner), and their
       # imports are the closure, the C/C++ runtime and Windows (an
       # allow-list: no liblzo2, no cairo-gobject or script interpreter); the
-      # exports the images bind; the machine; the notices
+      # exports the images bind; the machine; the notices.  For libgit2.dll
+      # and libssh2-1.dll (built here): no C/C++ runtime in their imports,
+      # WINHTTP.dll and libssh2-1.dll imported by libgit2.dll, the zlib1.dll
+      # of libpng; and the probes of libgit2 (TLS with the CA of the steps
+      # above; SSH with MSYS2's sshd, if it starts) and libffi
       - name: Check the cairo stack of the zip
         run: |
           t=$(cygpath -u "$RUNNER_TEMP")
-          sh scripts/cairo-stack/check.sh --bundle "$t/vm" --platform mingw --arch ${{ matrix.arch }} | tee "$t/cairo-stack-check.txt"
+          sh scripts/cairo-stack/check.sh --bundle "$t/vm" --platform mingw --arch ${{ matrix.arch }} --tls-ca "$t/tls-ca" | tee "$t/cairo-stack-check.txt"
+          grep -qx 'tls verify ok' "$t/cairo-stack-check.txt"
+          grep -qx 'tls positive ok' "$t/cairo-stack-check.txt"
 
       # With the same PATH: the C++ runtime DLLs of the plugin must be in the zip
       - name: Load the SimdJSONPlugin of the zip
@@ -1211,6 +1515,77 @@ jobs:
           $out
           if (-not ($out -match "^PangoCairo ok pango $pango family .+ ink [1-9]")) { exit 1 }
           if (-not ($out -match "^Poppler ok poppler $poppler pages 1 text yes ink [1-9][0-9]* base14 text yes ink [1-9]")) { exit 1 }
+
+      # As on Linux (tests/cairo-stack/ci-deps.st), with the same PATH:
+      # libgit2.dll (built here: WinHTTP) found by LGitLibrary, libssh2 1.11.1
+      # through libssh2-1.dll, a commit and a file:/// clone through Iceberg;
+      # SDL2.dll, MSYS2's sdl2-compat over SDL3.dll (the version of its
+      # msys2 line in pins.txt, 2.32.74, not SDL2's pin), an OSWindow on SDL's
+      # offscreen driver; SDL3.dll; no libarchive (not bundled on Windows);
+      # and a qsort whose comparator is an FFI callback (libffi-8.dll)
+      - name: Load the third-party libraries of the zip
+        shell: pwsh
+        env:
+          SDL_VIDEODRIVER: offscreen
+          SDL_VIDEO_DRIVER: offscreen
+          SDL_AUDIODRIVER: dummy
+          SDL_AUDIO_DRIVER: dummy
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          $msys = '${{ matrix.msystem }}'.ToLower()
+          function Pin($pattern, $what) {
+            $m = Select-String -Path cmake/cairo-stack/pins.txt -Pattern $pattern | Select-Object -First 1
+            if (-not $m) { "no $what line in cmake/cairo-stack/pins.txt"; exit 1 }
+            [regex]::Escape($m.Matches[0].Groups[1].Value)
+          }
+          $git2 = Pin '^libgit2\s+(\S+)' 'libgit2'
+          $ssh2 = Pin '^libssh2\s+(\S+)' 'libssh2'
+          $sdl2 = Pin "^msys2\s+$msys\s+\S+\s+mingw-w64-\S+-sdl2-compat\s+(\S+)-[0-9]+\s" "msys2 $msys sdl2-compat"
+          $sdl3 = Pin "^msys2\s+$msys\s+\S+\s+mingw-w64-\S+-sdl3\s+(\S+)-[0-9]+\s" "msys2 $msys sdl3"
+          $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-deps.st
+          if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
+          $out
+          if (-not ($out -match "^LibGit2 ok libgit2 $git2 https winhttp ssh libssh2 $ssh2 clone file ok commit ok\s*$")) { exit 1 }
+          if (-not ($out -match "^SDL2 ok $sdl2 driver offscreen window ok\s*$")) { exit 1 }
+          if (-not ($out -match "^SDL3 present $sdl3\s*$")) { exit 1 }
+          if (-not ($out -match '^LibArchive not bundled\s*$')) { exit 1 }
+          if (-not ($out -match '^LibFFI ok callbacks 1000 ')) { exit 1 }
+
+      # As on Linux: GitHub over https (WinHTTP, the certificate stores of
+      # Windows), blocking; badssl.com and ssh (USERPROFILE and HOME empty,
+      # no ssh-agent), not blocking
+      - name: Clone from GitHub through the zip
+        shell: pwsh
+        env:
+          CI_NET_PARTS: https
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-net.st
+          if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
+          $out
+          $out | Where-Object { $_ -match '^IcebergNet ' } | ForEach-Object { "Windows ${{ matrix.arch }}: $_" } | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          if (-not ($out -match '^IcebergNet https ok github ')) { exit 1 }
+
+      - name: Refuse bad certificates and reach ssh authentication through the zip
+        continue-on-error: true
+        shell: pwsh
+        env:
+          CI_NET_PARTS: badssl,ssh
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          $home2 = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\net-home"
+          $env:HOME = $home2.FullName
+          $env:USERPROFILE = $home2.FullName
+          Remove-Item Env:SSH_AUTH_SOCK -ErrorAction SilentlyContinue
+          $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/cairo-stack/ci-net.st
+          if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
+          $out
+          $out | Where-Object { $_ -match '^IcebergNet ' } | ForEach-Object { "Windows ${{ matrix.arch }}: $_" } | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          if (-not ($out -match '^IcebergNet badssl refused 4/4\s*$')) { exit 1 }
+          if (-not ($out -match '^IcebergNet ssh kex ok auth refused')) { exit 1 }
 
       - uses: actions/upload-artifact@v7
         with:
