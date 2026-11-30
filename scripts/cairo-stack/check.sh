@@ -48,6 +48,12 @@
 #              macOS), probe-archive.c (archive) and probe-ffi.c (Linux and
 #              Windows)
 #
+# On a macOS bundle (an app) it also checks every Mach-O file under
+# Contents/MacOS, the stack's or not (the VM, its plugins, the stack's
+# libraries): each @executable_path/, @loader_path/ and @rpath/ dependency is a
+# file of the app, and no other dependency is outside /usr/lib and /System, so
+# that dyld can load them all.
+#
 # It prints "ok <what>" or "FAIL <what>" per assertion, and exits 1 on any FAIL.
 # Tools: readelf, nm, objdump (Linux); otool, nm, lipo, codesign (macOS);
 # objdump or llvm-objdump (Windows); a C compiler for the probes; with git,
@@ -1278,6 +1284,56 @@ run_probe_ffi() {
 }
 
 # ================================================================ macOS
+# check_app_dependencies <app>: every Mach-O file under <app>/Contents/MacOS
+# (the stack's or not) can be loaded by dyld: its @executable_path/,
+# @loader_path/ and @rpath/ dependencies are files of the app (@rpath through
+# its own LC_RPATHs and the executable's), and its other dependencies are the
+# system's (/usr/lib, /System).  A missing one makes dlopen fail, which the
+# image reports as a missing symbol (files.pharo.org's libgit2 without
+# libz.1.dylib, 2026-11-30, before the stack built libgit2)
+check_app_dependencies() {
+    cad_app=$1
+    cad_bin=$cad_app/Contents/MacOS
+    cad_exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$cad_app/Contents/Info.plist" 2>/dev/null)
+    [ -n "$cad_exe" ] && [ -f "$cad_bin/$cad_exe" ] || cad_exe=$(ls "$cad_bin" | head -n 1)
+    cad_rpaths() { otool -l "$1" | awk '/cmd LC_RPATH/ { r = 1 } r && /path / { print $2; r = 0 }'; }
+    cad_exe_rpaths=$(cad_rpaths "$cad_bin/$cad_exe" 2>/dev/null)
+    cad_files=0
+    cad_bad=
+    cad_list=${TMPDIR:-/tmp}/app-files.$$
+    find "$cad_bin" -type f | sort > "$cad_list"
+    while IFS= read -r cad_f; do
+        file -b "$cad_f" | grep -q '^Mach-O' || continue
+        cad_files=$((cad_files + 1))
+        cad_dir=$(dirname "$cad_f")
+        cad_id=$(otool -D "$cad_f" 2>/dev/null | sed -n 2p)
+        cad_own=$(cad_rpaths "$cad_f")
+        # the dependency lines are the tab-indented ones (a universal file
+        # has a header line per architecture)
+        for cad_d in $(otool -L "$cad_f" | awk '/^\t/ { print $1 }' | sort -u); do
+            [ "$cad_d" != "$cad_id" ] || continue
+            cad_found=
+            case $cad_d in
+                /usr/lib/*|/System/*) continue ;;
+                @executable_path/*) [ -e "$cad_bin/${cad_d#@executable_path/}" ] && cad_found=yes ;;
+                @loader_path/*) [ -e "$cad_dir/${cad_d#@loader_path/}" ] && cad_found=yes ;;
+                @rpath/*)
+                    for cad_r in $cad_own $cad_exe_rpaths; do
+                        case $cad_r in
+                            @executable_path*) cad_r=$cad_bin${cad_r#@executable_path} ;;
+                            @loader_path*) cad_r=$cad_dir${cad_r#@loader_path} ;;
+                        esac
+                        [ -e "$cad_r/${cad_d#@rpath/}" ] && { cad_found=yes; break; }
+                    done ;;
+            esac
+            [ -n "$cad_found" ] || cad_bad="$cad_bad ${cad_f#"$cad_app"/}->$cad_d"
+        done
+    done < "$cad_list"
+    rm -f "$cad_list"
+    [ "$cad_files" -gt 0 ] && [ -z "$cad_bad" ]
+    check $? "every dependency of the $cad_files Mach-O files of Contents/MacOS is in the app or the system's${cad_bad:+; not found:$cad_bad}"
+}
+
 check_darwin() {
     if [ "$mode" = prefix ]; then lib=$dir/lib; nd=$dir
     elif [ -d "$dir/Contents/MacOS/Plugins" ]; then lib=$dir/Contents/MacOS/Plugins; nd=$dir/Contents/Resources
@@ -1446,6 +1502,7 @@ check_darwin() {
             libgthread* libgirepository* lib*.a liblzma* libzstd*'
         check_notices "$(notices_dir "$nd" "$dir")" $platform_libs
         has_git_or_none && check_patches "$(notices_dir "$nd" "$dir")"
+        [ -d "$dir/Contents/MacOS" ] && check_app_dependencies "$dir"
         # the VM's FFI is Apple's libffi (D11)
         f=$lib/libPharoVMCore.dylib
         if [ -e "$f" ]; then

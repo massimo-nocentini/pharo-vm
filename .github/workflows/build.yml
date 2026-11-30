@@ -274,8 +274,11 @@ jobs:
           for zip in PharoVM-*-bin.zip; do mv "$zip" "$(echo "$zip" | sed -E 's/\+[0-9]+\./-/')"; done
           ls PharoVM-*-bin.zip
 
-      # --version stops before loading an image: also run the VMMaker image
+      # --version stops before loading an image: also run the VMMaker image.
+      # shell: bash runs the step with pipefail, so that an image that prints
+      # and then exits with an error (a startup error in headless mode) fails it
       - name: Run the VM of the zip
+        shell: bash
         run: |
           unzip -q build/build/packages/PharoVM-*-Linux-${{ matrix.arch }}-bin.zip -d "$RUNNER_TEMP/vm"
           "$RUNNER_TEMP/vm/pharo" --version
@@ -319,8 +322,10 @@ jobs:
 
       # The plugin and libSimdJSONFFI are C++: they must load (the library
       # through the FFI), and need no libstdc++ newer than the GLIBCXX_3.4.21
-      # of GCC 5 (cmake/simdjson.cmake)
+      # of GCC 5 (cmake/simdjson.cmake).  shell: bash: with pipefail, a VM
+      # that exits with an error after printing fails the step
       - name: Load the SimdJSONPlugin and libSimdJSONFFI of the zip
+        shell: bash
         run: |
           "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SimdJSONPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/simdjson.txt"
           grep -q '^SimdJSONPlugin native ' "$RUNNER_TEMP/simdjson.txt"
@@ -806,8 +811,12 @@ jobs:
           for zip in PharoVM-*-bin.zip; do mv "$zip" "$(echo "$zip" | sed -E 's/\+[0-9]+\./-/')"; done
           ls PharoVM-*-bin.zip
 
-      # --version stops before loading an image: also run the VMMaker image
+      # --version stops before loading an image: also run the VMMaker image.
+      # shell: bash runs the step with pipefail: Pharo 14's Iceberg loads
+      # libgit2 at startup, and a headless image whose startup fails exits 1,
+      # maybe after printing 7 (libgit2 without libz.1.dylib, 2026-11-30)
       - name: Run the VM of the zip
+        shell: bash
         run: |
           unzip -q build/build/packages/PharoVM-*-Darwin-${{ matrix.arch }}-bin.zip -d "$RUNNER_TEMP/vm"
           "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless --version
@@ -846,7 +855,9 @@ jobs:
       # symlinks, cairo_quartz_surface_create, toy text through Quartz.  For
       # libgit2: libgit2-1.9.1.9.0.dylib and libgit2.dylib (decision U2)
       # resolve to libgit2.1.9.7.dylib, SecureTransport, and the probes as
-      # on Linux, the TLS positive with the CA of the step above
+      # on Linux, the TLS positive with the CA of the step above; and every
+      # dependency of every Mach-O file of Contents/MacOS (the stack's or
+      # not) in the app or the system
       - name: Check the cairo stack of the zip
         shell: bash
         run: |
@@ -855,7 +866,10 @@ jobs:
           grep -qx 'tls verify ok' "$RUNNER_TEMP/cairo-stack-check.txt"
           grep -qx 'tls positive ok' "$RUNNER_TEMP/cairo-stack-check.txt"
 
+      # shell: bash: with pipefail, a VM that exits with an error after
+      # printing fails the step (as in the SimdUTF step below)
       - name: Load the SimdJSONPlugin of the zip
+        shell: bash
         run: |
           "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SimdJSONPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/simdjson.txt"
           grep -q '^SimdJSONPlugin native ' "$RUNNER_TEMP/simdjson.txt"
