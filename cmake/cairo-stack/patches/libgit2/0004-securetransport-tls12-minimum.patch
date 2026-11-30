@@ -1,0 +1,27 @@
+Pharo VM patch P4 to libgit2 1.9.7 (local, macOS; cmake/cairo-stack/pins.txt,
+docs/CairoStack.md), 2026-11-30.
+
+SecureTransport (USE_HTTPS=SecureTransport) accepted TLS 1.0 and 1.1.  The
+minimum is now TLS 1.2; SecureTransport offers no TLS 1.3, so 1.2 is also the
+maximum.
+
+diff --git a/src/libgit2/streams/stransport.c b/src/libgit2/streams/stransport.c
+index 863616d..5ee40b9 100644
+--- a/src/libgit2/streams/stransport.c
++++ b/src/libgit2/streams/stransport.c
+@@ -328,10 +328,14 @@ static int stransport_wrap(
+ 		return -1;
+ 	}
+ 
++	/*
++	 * Modified for the Pharo VM (2026-11-30): TLS 1.2 at least (it was
++	 * TLS 1.0); SecureTransport has no TLS 1.3.
++	 */
+ 	if ((ret = SSLSetIOFuncs(st->ctx, read_cb, write_cb)) != noErr ||
+ 	    (ret = SSLSetConnection(st->ctx, st)) != noErr ||
+ 	    (ret = SSLSetSessionOption(st->ctx, kSSLSessionOptionBreakOnServerAuth, true)) != noErr ||
+-	    (ret = SSLSetProtocolVersionMin(st->ctx, kTLSProtocol1)) != noErr ||
++	    (ret = SSLSetProtocolVersionMin(st->ctx, kTLSProtocol12)) != noErr ||
+ 	    (ret = SSLSetProtocolVersionMax(st->ctx, kTLSProtocol12)) != noErr ||
+ 	    (ret = SSLSetPeerDomainName(st->ctx, host, strlen(host))) != noErr) {
+ 		CFRelease(st->ctx);

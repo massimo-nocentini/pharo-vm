@@ -1,0 +1,31 @@
+Pharo VM patch P2 to libgit2 1.9.7 (local, Linux; cmake/cairo-stack/pins.txt,
+docs/CairoStack.md), 2026-11-30.
+
+USE_HTTPS=OpenSSL-Dynamic loads the system's libssl at the first https use.
+It tried libssl.so.1.1, .so.1.0.0 and .so.10 (end of life, unpatched) before
+libssl.so.3.  It now tries the OpenSSL 3 libssl, then the OpenSSL 4 one, and
+nothing else.  The macOS names go too: macOS uses SecureTransport.
+
+diff --git a/src/libgit2/streams/openssl_dynamic.c b/src/libgit2/streams/openssl_dynamic.c
+index fe67952..5bcf9ee 100644
+--- a/src/libgit2/streams/openssl_dynamic.c
++++ b/src/libgit2/streams/openssl_dynamic.c
+@@ -123,12 +123,12 @@ int git_openssl_stream_dynamic_init(void)
+ {
+ 	int err = 0;
+ 
+-	if ((openssl_handle = dlopen("libssl.so.1.1", RTLD_NOW)) == NULL &&
+-	    (openssl_handle = dlopen("libssl.1.1.dylib", RTLD_NOW)) == NULL &&
+-	    (openssl_handle = dlopen("libssl.so.1.0.0", RTLD_NOW)) == NULL &&
+-	    (openssl_handle = dlopen("libssl.1.0.0.dylib", RTLD_NOW)) == NULL &&
+-	    (openssl_handle = dlopen("libssl.so.10", RTLD_NOW)) == NULL &&
+-	    (openssl_handle = dlopen("libssl.so.3", RTLD_NOW)) == NULL) {
++	/*
++	 * Modified for the Pharo VM (2026-11-30): the system's OpenSSL 3
++	 * libssl, then OpenSSL 4's; never an end-of-life OpenSSL 1.x one.
++	 */
++	if ((openssl_handle = dlopen("libssl.so.3", RTLD_NOW)) == NULL &&
++	    (openssl_handle = dlopen("libssl.so.4", RTLD_NOW)) == NULL) {
+ 		git_error_set(GIT_ERROR_SSL, "could not load ssl libraries");
+ 		return -1;
+ 	}

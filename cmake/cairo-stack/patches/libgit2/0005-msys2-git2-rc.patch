@@ -1,0 +1,39 @@
+Pharo VM patch P5 to libgit2 1.9.7 (Windows): the src/libgit2/git2.rc hunk of
+MSYS2's 0001-libgit2-1.4.2-rc-filename.patch, unchanged, from
+https://github.com/msys2/MINGW-packages/blob/d31c8313e4546f53a57c2f04902a8b88120fd945/mingw-w64-libgit2/0001-libgit2-1.4.2-rc-filename.patch
+(mingw-w64-libgit2 1.9.7-3; the whole file has SHA256
+1a217eddf7daa549b12ccf88e275782ac7a7fa385d5afb59aac0351ee5b97a44).  MSYS2's
+PKGBUILD applies it in every environment: windres (GNU and LLVM) needs the
+stringified file name.  Its src/libgit2/CMakeLists.txt hunk is left out: the
+stack does not set LIBGIT2_FILENAME.
+
+diff -Naur libgit2-1.8.0.orig/src/libgit2/git2.rc libgit2-1.8.0/src/libgit2/git2.rc
+--- libgit2-1.8.0.orig/src/libgit2/git2.rc	2024-03-21 00:50:41.569313400 +0300
++++ libgit2-1.8.0/src/libgit2/git2.rc	2024-03-21 00:55:37.504984900 +0300
+@@ -2,23 +2,15 @@
+ #include "../../include/git2/version.h"
+ 
+ #ifndef LIBGIT2_FILENAME
+-# ifdef __GNUC__
+-#  define LIBGIT2_FILENAME git2
+-# else
+-#  define LIBGIT2_FILENAME "git2"
+-# endif
++# define LIBGIT2_FILENAME git2
+ #endif
+ 
+ #ifndef LIBGIT2_COMMENTS
+ # define LIBGIT2_COMMENTS "For more information visit https://libgit2.org/"
+ #endif
+ 
+-#ifdef __GNUC__
+-# define _STR(x) #x
+-# define STR(x) _STR(x)
+-#else
+-# define STR(x) x
+-#endif
++#define _STR(x) #x
++#define STR(x) _STR(x)
+ 
+ #ifdef __GNUC__
+ VS_VERSION_INFO		VERSIONINFO

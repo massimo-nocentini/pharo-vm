@@ -1,0 +1,4 @@
+# The patches are checked by SHA256 (pins.txt) and some are the exact bytes of
+# their origin (Debian's backports, upstream's format-patch output): git must
+# keep their bytes on every checkout (no CRLF) and not flag their context lines.
+* -text -whitespace

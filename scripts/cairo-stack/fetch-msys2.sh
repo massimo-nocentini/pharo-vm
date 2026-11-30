@@ -27,10 +27,12 @@
 #                                          "<dll> <kind> <package> <sha256> <features>"
 #               licenses/<package>/...     share/licenses of each package
 #               msys2/<package>.PKGINFO    the packages' own metadata
-#       --features is a comma list of pango and poppler (default pango,poppler;
-#       "none" or empty: none; build.sh's --only freetype means none): the
-#       packages fetched are those owning a DLL whose msys2-dll line names core
-#       or an enabled feature (its 5th field).  With --sources <dir>, it also
+#       --features is a comma list of pango, poppler, ffi, git, sdl2, sdl3 and
+#       archive (default all of them; "none" or empty: none; build.sh's --only
+#       freetype means none): the packages fetched are those owning a DLL whose
+#       msys2-dll line names core or an enabled feature (its 5th field).  ffi
+#       and archive name no package here: libffi-8.dll is core (the VM links
+#       it), and libarchive is not bundled on Windows.  With --sources <dir>, it also
 #       fetches and checks the source packages of those packages (the LGPL
 #       source assets of a release, U10) into <dir>; with --no-runtime-sources,
 #       not those of the runtime packages (gcc, winpthreads, libc++: about 350
@@ -39,10 +41,13 @@
 #   fetch-msys2.sh --closure --env <env> [--work <dir>] [--sources <dir>] [--pins <file>]
 #       The bump: reads the live repository (https://repo.msys2.org/mingw/<env>/
 #       <env>.files), walks the DLL imports from the roots of each "msys2-root
-#       <feature> <dll>..." line of pins.txt (core, pango, poppler) through the
-#       packages that own them (as ntldd does), and prints the pins.txt lines
-#       of the closure: a "msys2" line per package and a "msys2-dll" line per
-#       DLL, whose 5th field lists the features whose roots reach it.  With
+#       <feature>[@<env>] <dll>..." line of pins.txt (core, pango, poppler, ffi,
+#       git, sdl2, sdl3; a line with @<env> is for that environment only)
+#       through the packages that own them (as ntldd does), and prints the
+#       pins.txt lines of the closure: a "msys2" line per package and a
+#       "msys2-dll" line per DLL, whose 5th field lists the features whose
+#       roots reach it.  Other lines of pins.txt (the source pins, their patch
+#       lines) are not read.  With
 #       --sources it downloads each source package to hash it (otherwise the
 #       source SHA256 is "-", which check-pins.sh refuses).  Needs curl, zstd,
 #       tar and objdump (GNU or LLVM).
@@ -55,7 +60,7 @@
 
 set -eu
 
-script_version=2
+script_version=3
 here=$(cd "$(dirname "$0")" && pwd)
 pins=$here/../../cmake/cairo-stack/pins.txt
 mode=fetch
@@ -67,7 +72,7 @@ downloads=
 work=
 sources=
 runtime_sources=yes
-features=pango,poppler
+features=pango,poppler,ffi,git,sdl2,sdl3,archive
 features_given=no
 only=
 
@@ -116,14 +121,15 @@ esac
 repo=https://repo.msys2.org/mingw
 
 # The features (docs/CairoStack.md): "core" (cairo, FreeType, libffi-8.dll and
-# the C/C++ runtime) always, pango and poppler on demand; feature_list is the
-# enabled ones in the fixed order "pango poppler".
+# the C/C++ runtime) always, the others on demand; feature_list is the
+# enabled ones in the fixed order of all_features (the manifest's order).
+all_features="pango poppler ffi git sdl2 sdl3 archive"
 if [ "$features_given" = no ] && [ "$only" = freetype ]; then features=; fi
 for f in $(echo "$features" | tr ',' ' '); do
-    case $f in pango|poppler|none) ;; *) die "--features $features: a comma list of pango and poppler (or none)" ;; esac
+    case " $all_features none " in *" $f "*) ;; *) die "--features $features: a comma list of $(echo "$all_features" | tr ' ' ',') (or none)" ;; esac
 done
 feature_list=
-for f in pango poppler; do
+for f in $all_features; do
     case ",$features," in *",$f,"*) feature_list="$feature_list $f" ;; esac
 done
 feature_list=${feature_list# }
@@ -197,7 +203,8 @@ is_system_dll() {
         secur32.dll|ncrypt.dll|dwrite.dll|d2d1.dll|d3d11.dll|dxgi.dll|windowscodecs.dll|usp10.dll|comdlg32.dll|\
         comctl32.dll|winmm.dll|version.dll|setupapi.dll|rpcrt4.dll|ntdll.dll|psapi.dll|dbghelp.dll|msvcrt.dll|\
         ucrtbase.dll|imm32.dll|uxtheme.dll|dwmapi.dll|winspool.drv|mpr.dll|netapi32.dll|wtsapi32.dll|\
-        bcryptprimitives.dll|cfgmgr32.dll|propsys.dll|shcore.dll|mscms.dll|opengl32.dll|hid.dll) return 0 ;;
+        bcryptprimitives.dll|cfgmgr32.dll|propsys.dll|shcore.dll|mscms.dll|opengl32.dll|hid.dll|\
+        winhttp.dll) return 0 ;;
     esac
     return 1
 }
@@ -256,11 +263,18 @@ if [ "$mode" = closure ]; then
         zstd -dc "$g_path" | tar -xf - -C "$work/x/$1"
     }
 
-    # The roots: "msys2-root <feature> <dll>..." lines of pins.txt
+    # The roots: "msys2-root <feature>[@<env>] <dll>..." lines of pins.txt
     [ -f "$pins" ] || die "no $pins"
-    bad=$(awk '$1 == "msys2-root" && (NF < 3 || ($2 != "core" && $2 != "pango" && $2 != "poppler"))' "$pins")
-    [ -z "$bad" ] || die "$pins: bad msys2-root line (msys2-root core|pango|poppler <dll>...): $bad"
-    roots_of() { awk -v f="$1" '$1 == "msys2-root" && $2 == f { for (i = 3; i <= NF; i++) printf "%s ", $i }' "$pins"; }
+    root_features="core pango poppler ffi git sdl2 sdl3"
+    bad=$(awk -v fs="$root_features" '
+        BEGIN { n = split(fs, a, " "); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+        $1 == "msys2-root" {
+            f = $2; e = ""
+            if (index(f, "@")) { e = substr(f, index(f, "@") + 1); f = substr(f, 1, index(f, "@") - 1) }
+            if (NF < 3 || !(f in ok) || (e != "" && e != "ucrt64" && e != "clangarm64")) print
+        }' "$pins")
+    [ -z "$bad" ] || die "$pins: bad msys2-root line (msys2-root <feature>[@ucrt64|@clangarm64] <dll>..., feature one of $root_features): $bad"
+    roots_of() { awk -v f="$1" -v e="$env" '$1 == "msys2-root" && ($2 == f || $2 == f "@" e) { for (i = 3; i <= NF; i++) printf "%s ", $i }' "$pins"; }
     [ -n "$(roots_of core)" ] || die "$pins has no msys2-root core line"
 
     : > "$work/dlls.txt"        # "<dll> <package>", in the order found
@@ -303,14 +317,14 @@ if [ "$mode" = closure ]; then
             w_queue="$w_queue $(tr '\n' ' ' < "$work/imports/$l")"
         done
     }
-    for feature in core pango poppler; do
+    for feature in $root_features; do
         r=$(roots_of $feature)
         [ -z "$r" ] || walk "$feature" "$r"
     done
-    # feats_of <dll>: the features whose roots reach it, "core,pango,poppler" order
+    # feats_of <dll>: the features whose roots reach it, in $root_features order
     feats_of() {
-        awk -v d="$(lc "$1")" '$1 == d { f[$2] = 1 }
-            END { s = ""; n = split("core pango poppler", o, " ")
+        awk -v d="$(lc "$1")" -v order="$root_features" '$1 == d { f[$2] = 1 }
+            END { s = ""; n = split(order, o, " ")
                   for (i = 1; i <= n; i++) if (o[i] in f) s = s (s == "" ? "" : ",") o[i]
                   print s }' "$work/features.txt"
     }
@@ -327,7 +341,7 @@ if [ "$mode" = closure ]; then
         key == "%DEPENDS%" { d = $0; sub(/[<>=].*/, "", d); print "D", name, d }
         key == "%PROVIDES%" { p = $0; sub(/[<>=].*/, "", p); print "N", p, name }' > "$work/deps.txt"
     rootpkgs=
-    for r in $(awk '$1 == "msys2-root" { for (i = 3; i <= NF; i++) print $i }' "$pins" | sort -u); do
+    for r in $(awk -v e="$env" '$1 == "msys2-root" && ($2 !~ /@/ || $2 ~ ("@" e "$")) { for (i = 3; i <= NF; i++) print $i }' "$pins" | sort -u); do
         rootpkgs="$rootpkgs $(pkg_of_dll "$r")"
     done
     awk -v roots="${rootpkgs# }" '
@@ -346,7 +360,7 @@ if [ "$mode" = closure ]; then
             for (p in seen) print p
         }' "$work/deps.txt" | sort > "$work/pactree.txt"
 
-    echo "# msys2 $env: the DLL closure of the msys2-root lines (core, pango, poppler), computed $(date -u +%Y-%m-%d)"
+    echo "# msys2 $env: the DLL closure of the msys2-root lines ($(echo "$root_features" | sed 's/ /, /g')), computed $(date -u +%Y-%m-%d)"
     echo "# from $repo/$env/$env.files by scripts/cairo-stack/fetch-msys2.sh --closure --env $env."
     echo "# msys2 <env> <kind> <package> <version> <sha256> <url> <source sha256> <source url>"
     for pkg in $(awk '{ print $2 }' "$work/dlls.txt" | awk '!seen[$0]++'); do
@@ -493,9 +507,10 @@ done < "$work/dlls.txt"
 for h in cairo/cairo.h cairo/cairo-ft.h freetype2/ft2build.h freetype2/freetype/freetype.h fontconfig/fontconfig.h; do
     [ -f "$prefix/include/$h" ] || die "no include/$h in the packages"
 done
-if [ -n "$feature_list" ]; then
-    [ -f "$prefix/lib/glib-2.0/include/glibconfig.h" ] || die "no lib/glib-2.0/include/glibconfig.h in the packages"
-fi
+case " $feature_list " in
+    *" pango "*|*" poppler "*)
+        [ -f "$prefix/lib/glib-2.0/include/glibconfig.h" ] || die "no lib/glib-2.0/include/glibconfig.h in the packages" ;;
+esac
 case " $feature_list " in
     *" poppler "*) [ -f "$prefix/bin/glib-mkenums-script.py" ] || die "no bin/glib-mkenums-script.py in the packages (poppler's build runs it)" ;;
 esac

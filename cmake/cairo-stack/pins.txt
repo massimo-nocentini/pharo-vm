@@ -11,14 +11,26 @@
 #       A source archive, built in the file's order.  <platforms> is "all" or
 #       a comma list of linux, darwin, mingw.  mingw marks an archive that
 #       build.sh --platform mingw builds on Windows on top of the MSYS2 prefix
-#       (only poppler: MSYS2's own poppler needs curl, nss and more); linux
-#       and darwin build it natively.  The licence files are paths inside the
-#       archive's top directory; the bundle's LICENSE.<name> concatenates them.
-#       Which archives a feature needs (pango, poppler; the rest is core) is a
-#       fixed map in build.sh and cmake/cairoStack.cmake, not a field here.
+#       (poppler: MSYS2's own poppler needs curl, nss and more; libssh2 and
+#       libgit2: they carry the patches below); linux and darwin build it
+#       natively.  The licence files are paths inside the archive's top
+#       directory; the bundle's LICENSE.<name> concatenates them.  Which
+#       archives a feature needs (pango, poppler, ffi, git, sdl2, sdl3,
+#       archive; the rest is core) is a fixed map in build.sh and
+#       cmake/cairoStack.cmake, not a field here.
 #       The comment line before it says how the archive was authenticated:
 #       "# signed-by <primary key fingerprint> <signature url> ..." (the key is
 #       keys/<name>.asc) or "# unsigned: <how the hash was cross-checked>".
+#   patch <name> <file> <sha256> <origin> <platforms>
+#       A patch to the source archive <name>, applied in the file's order after
+#       the archive is checked and extracted, before it is configured: its
+#       SHA256 is checked, then "git apply -p1 --whitespace=nowarn" applies it
+#       inside the source tree, and "git apply -R --check" of the same file
+#       must succeed afterwards.  <file> is relative to cmake/cairo-stack/.
+#       <origin> is "local" (written for the Pharo VM: every file it touches
+#       says "Modified for the Pharo VM"), the upstream commit URL, or the URL
+#       of a distribution's patch.  <platforms> is a subset of <name>'s.  Six
+#       fields: not a source line.
 #   mirror <name> <url>
 #       A second URL of <name>'s archive (the fork's GitHub release asset).
 #   native-ahead <name> <until YYYY-MM-DD> <reason...>
@@ -29,11 +41,13 @@
 #       date: check-latest.sh (the weekly watch) reports it "accepted" instead of
 #       BEHIND, and BEHIND again for any other newer release or after the date,
 #       so every exception is reviewed (decision U4, docs/CairoStack.md).
-#   msys2-root <feature> <dll>...
+#   msys2-root <feature>[@<env>] <dll>...
 #       Windows: the DLLs whose import closure a feature needs (core: cairo,
 #       FreeType, libffi-8.dll, which the VM's FFI uses; pango; poppler: what
-#       the from-source libpoppler and libpoppler-glib import).  Written by
-#       hand; "fetch-msys2.sh --closure" walks from them.
+#       the from-source libpoppler and libpoppler-glib import; sdl2, sdl3;
+#       git: what the from-source libgit2.dll and libssh2-1.dll import).  A
+#       feature@<env> line is for that environment only (the DLL names
+#       differ).  Written by hand; "fetch-msys2.sh --closure" walks from them.
 #   msys2 <env> <kind> <package> <version> <sha256> <url> <source sha256> <source url>
 #       Windows (decision U2): a binary package of MSYS2's <env> (ucrt64 for
 #       x86_64, clangarm64 for ARM64) and its source package.  <kind> is root
@@ -43,15 +57,20 @@
 #   msys2-dll <env> <dll> <package> <features>
 #       A DLL of the closure of the msys2-root lines: what the Windows bundle
 #       holds, and the import allow-list of check.sh.  <features> is the comma
-#       list of the features whose roots reach it (core, pango, poppler; a
-#       line without it is core): fetch-msys2.sh --features <list> fetches the
-#       packages owning a DLL of core or of an enabled feature.
+#       list of the features whose roots reach it (core, pango, poppler, sdl2,
+#       sdl3, git; a line without it is core): fetch-msys2.sh --features <list>
+#       fetches the packages owning a DLL of core or of an enabled feature.
 #   msys2-mirror <base url>
 #       A second location of every msys2 file: <base url>/<file name>.
 #
-# Every archive, package and source package is checked against its SHA256
-# before anything is extracted.  Signatures are checked when bumping (gpgv with
-# keys/*.asc), not by the build.
+# Every archive, package, source package and patch is checked against its
+# SHA256 before anything is extracted.  Signatures are checked when bumping,
+# not by the build: "gpgv --status-fd 1 --keyring <keys/<name>.asc, dearmored>
+# <signature> <archive>" must print a "[GNUPG:] VALIDSIG" line naming the
+# fingerprint of the signed-by comment (as the primary key, or as the signing
+# subkey); any BADSIG fails, a NO_PUBKEY for another signer is reported and
+# ignored, and gpgv's exit code is not used.  A key's expiry is a warning:
+# a signature made before it stays valid.
 
 # signed-by 5ED46A6721D365587791E2AA783FCD8E58BCAFBA https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz.asc (Mark Adler; gpgv good, 2026-11-19)
 zlib 1.4 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 zlib-1.4.tar.gz https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz linux,darwin LICENSE
@@ -70,8 +89,10 @@ fontconfig 2.18.4 95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794be
 pixman 0.46.4 d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c pixman-0.46.4.tar.gz https://www.cairographics.org/releases/pixman-0.46.4.tar.gz linux,darwin COPYING
 # signed-by 53EF3DC3B63E2899271BD26322E8091EEA11BBB7 https://www.cairographics.org/releases/cairo-1.18.6.tar.xz.sha256sum.asc (Emmanuele Bassi; the signed SHA256 matches; gpgv good, 2026-11-18; byte-identical to the signed tag 1.18.6, and MSYS2's source package mingw-w64-cairo-1.18.6-2 holds the same archive)
 cairo 1.18.6 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 cairo-1.18.6.tar.xz https://www.cairographics.org/releases/cairo-1.18.6.tar.xz linux,darwin COPYING COPYING-LGPL-2.1 COPYING-MPL-1.1
-# unsigned: libffi publishes no signature.  Cross-checked 2026-11-19: MSYS2's PKGBUILD mingw-w64-libffi 3.8.1-1 pins the same SHA256.
-libffi 3.8.1 81e879c094cc5ec3186c48510c6385ac6b3e866192e8bc71a35245703757ee40 libffi-3.8.1.tar.gz https://github.com/libffi/libffi/releases/download/v3.8.1/libffi-3.8.1.tar.gz linux,darwin LICENSE
+# unsigned: libffi publishes no signature.  Cross-checked 2026-11-30: MSYS2's PKGBUILD mingw-w64-libffi 3.8.2-1 (pinned below) pins the same SHA256.
+# 3.8.2 (2026-11-25) fixes 17 advisories of 3.8.1 (GHSA-rwpw-56v4-44r3 x86-64, GHSA-wc36-xxj4-cxh5 AArch64, GHSA-7qx4-vhpx-x6qm static
+#     trampolines, ...).  Linux only: the shared libffi.so.8 of the VM and of GLib; macOS uses Apple's /usr/lib/libffi.dylib (decision D11).
+libffi 3.8.2 a699fda2b090c4b46cb79cf60c4dacfce480eb05742c0de66acf3af174a47f92 libffi-3.8.2.tar.gz https://github.com/libffi/libffi/releases/download/v3.8.2/libffi-3.8.2.tar.gz linux LICENSE
 # signed-by A95536204A3BB489715231282A98E77EB6F24CA8 https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2.sig (Nicholas Wilson, signing subkey BACF71F10404D5761C09D392021DE40BFB63B406; gpgv good, 2026-11-19)
 pcre2 10.49 53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384 pcre2-10.49.tar.bz2 https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2 linux,darwin LICENCE.md
 # unsigned: a GitHub tag archive.  Its SHA256 is the source_hash of subprojects/proxy-libintl.wrap in glib-2.90.1.tar.xz (and of wrapdb proxy-libintl_0.5-1).
@@ -90,26 +111,89 @@ libjpeg-turbo 3.2.1 c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8ce
 # signed-by CA262C6C83DE4D2FB28A332A3A6A4DB839EAA6D7 https://poppler.freedesktop.org/poppler-26.11.0.tar.xz.sig (Albert Astals Cid; gpgv good, 2026-11-19; MSYS2 is at 26.10.0, no second source for 26.11.0)
 poppler 26.11.0 41c32680160addf5a8dd7a830e4869c01e9f6bee1abb91e44fabd1ba9d7828fb poppler-26.11.0.tar.xz https://poppler.freedesktop.org/poppler-26.11.0.tar.xz linux,darwin,mingw COPYING COPYING3
 
+# ---------------------------------------------------------------- the deps: features git, sdl2, sdl3, archive (and ffi above)
+# signed-by B146647E45A7B33947AB226B2A2C87D161692D40 https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz.asc (OpenSSL <openssl@openssl.org>, signing subkey C46ED3F2CBEFDA1FDAADA44264ED7B1DCCE71CB2, expires 2027-05-26; VALIDSIG, 2026-11-30; equal to the published .sha256).
+# Linux and macOS: libcrypto, static and hidden inside libssh2 (decision D7).  3.5.9 is the newest 3.5 LTS release on 2026-11-30.  Known:
+#     the Low advisories of 2026-11-10, -17 and -24 (QUIC, DANE, CRL distribution points, AES-GCM-SIV, CMS, PEM_X509_INFO; fixed in
+#     the unreleased 3.5.10), none in what libssh2 uses.
+openssl 3.5.9 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a openssl-3.5.9.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz linux,darwin LICENSE.txt
+# signed-by 27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2 https://libssh2.org/download/libssh2-1.11.1.tar.xz.asc (Daniel Stenberg; VALIDSIG, 2026-11-30).  No release since
+#     1.11.1 (2024-10-16): the 2026 fixes are the patches below, Debian's backports to 1.11.1 (DSA-6365-1, 1.11.1-1+deb13u2) or the
+#     upstream commits where they apply as they are.  Each Debian backport changes the lines of its upstream commit (named in its header),
+#     with 1.11.1's names (_libssh2_error for ssh2_err, LIBSSH2_FREE for SSH2_SAFEFREE: 1.11.1 clears total_num after the error).
+libssh2 1.11.1 9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769 libssh2-1.11.1.tar.xz https://libssh2.org/download/libssh2-1.11.1.tar.xz linux,darwin,mingw COPYING
+patch libssh2 patches/libssh2/0001-unconst-backport.patch 8dcd3515bef419b683f7e4587928d168b141b4a2e230f4ccb976acdb5682d008 https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/libssh-unconst-backport.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0002-CVE-2025-15661.patch 473ea2ffcf3509b39b5037196dc3e58153da2a2cd2a7a6514dd989349f472c71 https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2025-15661.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0003-CVE-2026-7598.patch 2f726f01a11441d14ba126d1729bdcd6dfd38052e65981fb1223e474cc33f1dd https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2026-7598.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0004-CVE-2026-55199.patch ebc3facbedc8fd75113f85f86e8a8d2cf1711d7fb9d892e3a6f5fb07585629ae https://github.com/libssh2/libssh2/commit/17626857d20b3c9a1addfa45979dadcee1cd84a4 linux,darwin,mingw
+patch libssh2 patches/libssh2/0005-CVE-2026-55200.patch c0202096bf01b015888678774a215ec8acd9988a7cac2e4c55f160a04ce9fe11 https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2026-55200.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0006-CVE-2026-66032.patch 1fa55785573bb821718ff9375e8bb283ef06629b27ffd21e71766b3e4cec824b https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2026-66032.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0007-CVE-2026-66033.patch 1ce593af711e64545059ddf7434107ff72981ed2f772f95c8d4f1eb6e9d05c84 https://github.com/libssh2/libssh2/commit/a2ed82d40964bbc0d64cd717aa0a5a892117d2e6 linux,darwin,mingw
+patch libssh2 patches/libssh2/0008-CVE-2026-66034.patch c5883daa1f3b2a5131237f2c9c0ab9139845e75988a1a275c0e5fd7b5b847669 https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2026-66034.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0009-CVE-2026-66035.patch f96afd769fa0df8ee980a689611351c7e1171c0de238a80e3b8b63c62ef3903f https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2026-66035.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0010-CVE-2026-58050.patch e05eb89d9bfcc6dd93a769a9beb87b05eccd0a1ce801e8cf729ef0bd05fd2ef6 https://sources.debian.org/data/main/libs/libssh2/1.11.1-1%2Bdeb13u2/debian/patches/CVE-2026-58050.patch linux,darwin,mingw
+patch libssh2 patches/libssh2/0011-CVE-2026-58051.patch 5059706b4c272fd5f7ed7dd94d01506d043c7fea56d17a289c84a9811189216c https://github.com/libssh2/libssh2/commit/a9758da45a52bc8c630ec9493804d0c6ea30b24a linux,darwin,mingw
+patch libssh2 patches/libssh2/0012-GHSA-949f-w9qj-9q6h.patch 33137b43c4bd8664bb378391570f0608905a2deeda9088b48830c4157364b2ef https://github.com/libssh2/libssh2/commit/70864b47b33ba330a6ba0fa5e7da9a9a6da8efb7 linux,darwin,mingw
+# unsigned: a GitHub tag archive of the lightweight tag v1.9.7 on the unsigned commit 49e408b3208bc3093757a1c2db938d3590f3f412 (checked
+#     2026-11-19).  Cross-checked 2026-11-30: MSYS2's PKGBUILD mingw-w64-libgit2 1.9.7-3 pins the same SHA256.  1.9.7 is the newest release
+#     on 2026-11-30 (2.0.0-rc.1 is a pre-release).  It fixes CVE-2026-5917; CVE-2026-53587, -53586, -53585, -53584 and -53583 are fixed
+#     since 1.9.5 (docs/changelog.md of the archive, "v1.9.5" section).  No mirror line yet: a mirror must serve these very bytes.
+libgit2 1.9.7 1a4fbe7589e814777ae76b64734ad80f4ecad22cd33a22682a2aaea4ae5375e7 libgit2-1.9.7.tar.gz https://github.com/libgit2/libgit2/archive/refs/tags/v1.9.7.tar.gz linux,darwin,mingw COPYING
+patch libgit2 patches/libgit2/0001-certificate-check-positive-is-passthrough.patch 34cff4d8f245555dd18685294f1b46c6a8f641ff2285a8b76aefad53671ca338 local linux,darwin,mingw
+patch libgit2 patches/libgit2/0002-openssl-dynamic-libssl3.patch eb40b429c5350df764a47d75bf3048eb2279a3299cf6ccbc554eac424acf968f local linux
+patch libgit2 patches/libgit2/0003-ssh-known-hosts-mismatch.patch 1f65bd7facd0ce843aa1e94514ce1ca07875e1e406071f71219520bd58b8230e local linux,darwin,mingw
+patch libgit2 patches/libgit2/0004-securetransport-tls12-minimum.patch b3d95eecb8e95aab140fafa42c494e4c28688ad6ddfe1481eb5840fa0ac6c899 local darwin
+patch libgit2 patches/libgit2/0005-msys2-git2-rc.patch ff13b5ba92f8551e56db69f42efc6c4ffcce77abc12cc2c8967195ac724e6d55 https://raw.githubusercontent.com/msys2/MINGW-packages/d31c8313e4546f53a57c2f04902a8b88120fd945/mingw-w64-libgit2/0001-libgit2-1.4.2-rc-filename.patch mingw
+# signed-by 1528635D8053A57F77D1E08630A59377A7763BE6 https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz.sig (Sam Lantinga; VALIDSIG, 2026-11-30).
+#     2.32.10 is the newest SDL2 release on 2026-11-30.  Windows: MSYS2 ships no SDL2 any more, its SDL2.dll is sdl2-compat (below).
+SDL2 2.32.10 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165 SDL2-2.32.10.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz linux,darwin LICENSE.txt
+# signed-by 1528635D8053A57F77D1E08630A59377A7763BE6 https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz.sig (Sam Lantinga; VALIDSIG, 2026-11-30; MSYS2's PKGBUILD
+#     mingw-w64-sdl3 3.4.20-1 pins the same SHA256).  A second signature is by 0900104363B4C9D4223DE149D913FE7D4B61D39B (user ID "Sam Lantinga" on
+#     keyserver.ubuntu.com, created 2026-01-15, expires 2028-01-15, self-signed only): not a trust anchor, reported as NO_PUBKEY.
+SDL3 3.4.20 f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f SDL3-3.4.20.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz linux,darwin LICENSE.txt
+# signed-by EC3CFE88F6CA0788774F5C1D1AA44BE649DE760A https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz.sig (Mark Wielaard, signing subkey 12768A96795990107A0D2FDFFC57E3CCACD99A78; VALIDSIG, 2026-11-30)
+bzip2 1.0.8 ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 bzip2-1.0.8.tar.gz https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz linux,darwin LICENSE
+# signed-by 3690C240CE51B4670D30AD1C38EE757D69184620 https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz.sig (Lasse Collin, key expires 2027-02-10; VALIDSIG, 2026-11-30)
+xz 5.8.4 4ce24038fd4221e0d13bc1a2de7a4db56e90b92b3bf75321f6c14be73f65de4b xz-5.8.4.tar.xz https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz linux,darwin COPYING COPYING.0BSD
+# signed-by 4EF4AC63455FC9F4545D9B7DEF8FE99528B52FFD https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz.sig (Zstandard Release Signing Key; VALIDSIG, 2026-11-30; equal to the published .sha256).
+#     1.6.0 (2026-11-23) fixes CVE-2026-124851 (1.5.1 to 1.5.7: streaming decompression of malformed data exposes uninitialized memory),
+#     which libarchive reaches; there is no 1.5.x release with the fix.  libarchive 3.8.11 calls only the stable API, which 1.6.0 keeps.
+zstd 1.6.0 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8 zstd-1.6.0.tar.gz https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz linux,darwin LICENSE
+# signed-by 659C84C0E23EA1FA97E0B58CC040B508D63D2B36 https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz.asc (Martin Matuska; VALIDSIG, 2026-11-30; identical to MSYS2's source)
+libarchive 3.8.11 a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2 libarchive-3.8.11.tar.xz https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz linux,darwin COPYING
+
+native-ahead libgit2 2027-02-28 wasm keeps libgit2 1.4.4 (SSH and HTTPS off, no transport surface) until the wasm round W1 regenerates its configuration for 1.9.7
+native-ahead libffi 2027-02-28 wasm keeps libffi 3.8.0 until W1
+
 # ---------------------------------------------------------------- Windows: MSYS2 (decision U2)
 # cairo 1.18.6-2 is upstream's archive (the SHA256 above) with MSYS2's two
 # patches: 0001-DWrite-Get-glyph-bitmap-with-D2D-in-selected-cases.patch and
 # cairo MR !673 (the TLS callback of the toy-font path).  FreeType 2.15.0-1 is
 # the archive above with harfbuzz, brotli and bzip2 on.  The other versions are
 # MSYS2's.  No line here is checked by check-pins.sh against the wasm pins.
-# Poppler is not an MSYS2 package here: build.sh --platform mingw builds its
-# source pin (the one with platform mingw) against these packages.
+# Poppler, libssh2 and libgit2 are not MSYS2 packages here: build.sh
+# --platform mingw builds their source pins (those with platform mingw)
+# against these packages; libssh2 and libgit2 link zlib1.dll, the zlib DLL
+# that libpng16-16.dll imports (fetch-msys2.sh makes libz.dll.a its import
+# library).  SDL2.dll is MSYS2's sdl2-compat (the SDL2 API over SDL3.dll,
+# which it loads at run time, hence the sdl2 root SDL3.dll): MSYS2 replaced
+# its SDL2 package by it.  libarchive is not bundled on Windows.
 
 # msys2-root <feature> <dll>...: the roots of the closure walk (fetch-msys2.sh --closure)
 msys2-root core    libcairo-2.dll libfreetype-6.dll libffi-8.dll
 msys2-root pango   libpango-1.0-0.dll libpangocairo-1.0-0.dll libgobject-2.0-0.dll
 msys2-root poppler libcairo-2.dll libfreetype-6.dll libglib-2.0-0.dll libgobject-2.0-0.dll libgio-2.0-0.dll libjpeg-8.dll libpng16-16.dll zlib1.dll
+msys2-root sdl2    SDL2.dll SDL3.dll
+msys2-root sdl3    SDL3.dll
+msys2-root git@ucrt64     libcrypto-4-x64.dll zlib1.dll libpcre2-8-0.dll
+msys2-root git@clangarm64 libcrypto-4-arm64.dll zlib1.dll libpcre2-8-0.dll
 
-# msys2 ucrt64: the DLL closure of the msys2-root lines (core, pango, poppler), computed 2026-11-23
+# msys2 ucrt64: the DLL closure of the msys2-root lines (core, pango, poppler, ffi, git, sdl2, sdl3), computed 2026-11-30
 # from https://repo.msys2.org/mingw/ucrt64/ucrt64.files by scripts/cairo-stack/fetch-msys2.sh --closure --env ucrt64.
 # msys2 <env> <kind> <package> <version> <sha256> <url> <source sha256> <source url>
 msys2 ucrt64 root mingw-w64-ucrt-x86_64-cairo 1.18.6-2 021c0a4d1df463d08d0cac170818a7cbaccaa5b09ac6edc7948e461cb5a46e85 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-cairo-1.18.6-2-any.pkg.tar.zst ff7124c2155b1169fe102a1dcba1cd7a21f69dace3adf88f1dd8f85ef7ad1e19 https://repo.msys2.org/mingw/sources/mingw-w64-cairo-1.18.6-2.src.tar.zst
 msys2 ucrt64 root mingw-w64-ucrt-x86_64-freetype 2.15.0-1 a9a691f71d1a553099c54ca666e611abfb2b4ff08dae24f2a5af72e22a7e5feb https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-freetype-2.15.0-1-any.pkg.tar.zst 2f09c60b72bd249642d055aa5a34edf2577392e592415f3f4730dd37990b47ad https://repo.msys2.org/mingw/sources/mingw-w64-freetype-2.15.0-1.src.tar.zst
-msys2 ucrt64 lib mingw-w64-ucrt-x86_64-libffi 3.8.1-1 8eeb770c91b7e51ddbcb34a9a991e5b417066270363c3026882149638a70d03d https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.1-1-any.pkg.tar.zst 81d9655986c173c3bf4a37b87a85fb85c1d67a00550221b52f86ca5789585ee8 https://repo.msys2.org/mingw/sources/mingw-w64-libffi-3.8.1-1.src.tar.zst
+msys2 ucrt64 lib mingw-w64-ucrt-x86_64-libffi 3.8.2-1 98ed8f3a3b94bae0cd011bb8fbc640dc0549e5d3f42091c153850b218f4e1e96 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libffi-3.8.2-1-any.pkg.tar.zst 50461fd8250699079f5a18ba8fb86a2bfd4f0e131c6f31a1d55269501e951700 https://repo.msys2.org/mingw/sources/mingw-w64-libffi-3.8.2-1.src.tar.zst
 msys2 ucrt64 runtime mingw-w64-ucrt-x86_64-libgcc 16.2.0-7 bc0ae31c582e0847964b4c8c4b55bb2404a9b7ddce7ebf0b176b6693b76e0c62 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libgcc-16.2.0-7-any.pkg.tar.zst bdd1b2cd820cd67d38b42a174180bdd589b80b97af1a8b042d6c4da9176bac93 https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-7.src.tar.zst
 msys2 ucrt64 runtime mingw-w64-ucrt-x86_64-libstdc++ 16.2.0-7 4dd4b216b0e92ffa160127dd50620372609e98cb219ff1c5dcb9b3fbfe153253 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libstdc++-16.2.0-7-any.pkg.tar.zst bdd1b2cd820cd67d38b42a174180bdd589b80b97af1a8b042d6c4da9176bac93 https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-7.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-fontconfig 2.18.4-1 27e97626d0c9198f4967a8256c98f3ed4f46ec82956dc671cbc2c1de631e45de https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-fontconfig-2.18.4-1-any.pkg.tar.zst 7168fb268671f92ab62864302aaec737c93dbeff514509c31dbff38a717745b6 https://repo.msys2.org/mingw/sources/mingw-w64-fontconfig-2.18.4-1.src.tar.zst
@@ -119,10 +203,10 @@ msys2 ucrt64 lib mingw-w64-ucrt-x86_64-zlib 1.4-2 172541cf5e2391a402f09210498869
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-brotli 1.2.1-1 e3257d4303fc0aca4c64f702d4c8cd766a321351c5e61927631c30bfdf2e7536 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-brotli-1.2.1-1-any.pkg.tar.zst 3dfc69b88a111ef4809928e81d4cb650ea9c7ba5da4ebd1bf28d6effdeeb6bd6 https://repo.msys2.org/mingw/sources/mingw-w64-brotli-1.2.1-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-bzip2 1.0.8-4 f03a2174034ddd2d96cecd34f617c5f8e2ef86c812b8d2bb3b8875257f2c8bfa https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst fd9360917314d1cbccb3cb15ed8450d1e56b8a9f733b606504aba52c52159e54 https://repo.msys2.org/mingw/sources/mingw-w64-bzip2-1.0.8-4.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-harfbuzz 15.2.0-1 29ca84c7445d2a485fe46b3c1bae0b1d26edbcb989da637ed5584b757bc6ab01 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-harfbuzz-15.2.0-1-any.pkg.tar.zst d69e2926253579bf626b5cad66c74dbfa17a5b007e5b633cc2f8bad42c223c2f https://repo.msys2.org/mingw/sources/mingw-w64-harfbuzz-15.2.0-1.src.tar.zst
-msys2 ucrt64 runtime mingw-w64-ucrt-x86_64-libwinpthread 14.0.0.r598.ge3d18511f-1 c35d6be83d141c8cfbb61f1637dd4b53aac8f5562d766aa26d0741c40bad4e4d https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r598.ge3d18511f-1-any.pkg.tar.zst 1da3dad4f6916d0c23e8fe76c38ed79946fb32078f94047c0475229b8112a1db https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r598.ge3d18511f-1.src.tar.zst
+msys2 ucrt64 runtime mingw-w64-ucrt-x86_64-libwinpthread 14.0.0.r757.g7dceb7d77-1 98b2130ef54b1ea4bddabd28e8764ae46f2f60b34997152c21ef88711bc191f4 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libwinpthread-14.0.0.r757.g7dceb7d77-1-any.pkg.tar.zst 1391450dcf760664ff80cfcf648149634cf92dc36fab4a49fde97ee28cf64ae8 https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r757.g7dceb7d77-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-gettext-runtime 1.0-1 ba693dda4ac375af76ce481ff3a6e7481286546cc7dc6d56c7021dae34084157 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst cca0d0c8f60353faccc5ad40405240014e4a7ccc8b1c6ca9f4626aef3097d26e https://repo.msys2.org/mingw/sources/mingw-w64-gettext-1.0-1.src.tar.zst
-msys2 ucrt64 lib mingw-w64-ucrt-x86_64-expat 2.10.0-1 6e6c3e6d748ef546cd7e691637fb1cdade6183bbccab85056dc04f1f9237009f https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-expat-2.10.0-1-any.pkg.tar.zst 8473f4c38da677e7f0f2eabf9fb60404ea2ef80c5e465258a2724ceff4c1d331 https://repo.msys2.org/mingw/sources/mingw-w64-expat-2.10.0-1.src.tar.zst
-msys2 ucrt64 lib mingw-w64-ucrt-x86_64-glib2 2.90.1-1 9a7826349279bcca0c935b01880d812be9de9609aef2205be68fd7a6128c1695 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.1-1-any.pkg.tar.zst ac3bc00e4079e6b51dd0a1fb9ccc420fff033b4e9095e4487dbf6cf01312cee6 https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.1-1.src.tar.zst
+msys2 ucrt64 lib mingw-w64-ucrt-x86_64-expat 2.11.0-1 7bdbb4069fa5540252e03dd91e4914278d1f3735514da7adf45396fba071e7a7 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-expat-2.11.0-1-any.pkg.tar.zst afc302f73fc25cde665ba49ab43f266d7943a86f57016bb7ac52e42548aca8ec https://repo.msys2.org/mingw/sources/mingw-w64-expat-2.11.0-1.src.tar.zst
+msys2 ucrt64 lib mingw-w64-ucrt-x86_64-glib2 2.90.2-1 51720bfc2261b28e0a1477f679ffdf10fb3791cc06ba6198ab2dcc4bc2d2ff24 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-glib2-2.90.2-1-any.pkg.tar.zst 7278d2499669280a25257a86c8d15c62654b15dc9d6ea97e41ccd7d1114a7934 https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.2-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-graphite2 1.3.15-1 34ca1f88bff10ef182a6b1c8e5622d5029f13b05748e361af13b552b422ea849 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst eb76ce274c68ea6bad0883144c21e44a803ec94fed9dc0f6584feb0a8415a1d6 https://repo.msys2.org/mingw/sources/mingw-w64-graphite2-1.3.15-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-libiconv 1.19.1-1 8a45dc317a285a036bddd79e01505d67b79e44ff49fc3f6e7177a5ea98d098cf https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst ed46bb1b524ad9bd9d843091bf7b18ab23e5cd21fef6de743c8c943bdc11dabe https://repo.msys2.org/mingw/sources/mingw-w64-libiconv-1.19.1-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-pcre2 10.49-2 44ca7a873b71f1e6ce2b7b671d60bc067249009bd6c732733caa822153ebc4f9 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-pcre2-10.49-2-any.pkg.tar.zst a0834cd8808867aaa3d0065eefcb12a2be09735a6c398c3da9301187e8517ead https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.49-2.src.tar.zst
@@ -131,6 +215,9 @@ msys2 ucrt64 lib mingw-w64-ucrt-x86_64-fribidi 1.0.18-1 4837d3626349c617aaa2db3d
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-libthai 0.1.30-1 c90ebbca3e7b4c34f4b3ffa501ba8d00cdaf6340cff7db3c46d79d5e01ef207c https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libthai-0.1.30-1-any.pkg.tar.zst e4f8d840fca132eb47aed311fc2c36dc59604b9ecd0aa310161b9d1e2cee4d03 https://repo.msys2.org/mingw/sources/mingw-w64-libthai-0.1.30-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-libdatrie 0.2.14-1 ea92777801ad325278193a362967540752ae37035016df2f6bcee2d89928a195 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libdatrie-0.2.14-1-any.pkg.tar.zst da58ca439051a8cfb1d7f15cdd82af104e1ea1eeefdb090e608d2305a747df7d https://repo.msys2.org/mingw/sources/mingw-w64-libdatrie-0.2.14-1.src.tar.zst
 msys2 ucrt64 lib mingw-w64-ucrt-x86_64-libjpeg-turbo 3.2.1-1 8eed77c1e0d6de7f8822687f7b1dfa32cda09394806ef67b23399e63de1a92a6 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libjpeg-turbo-3.2.1-1-any.pkg.tar.zst 51227c796b31c2095028f60fde373241bab9c5f8498393f93af1af6d132a5b16 https://repo.msys2.org/mingw/sources/mingw-w64-libjpeg-turbo-3.2.1-1.src.tar.zst
+msys2 ucrt64 lib mingw-w64-ucrt-x86_64-openssl 4.1.0-1 e4b35719e68c9d27ec0c36b6f38a16970dd875554401ef35e14c6d35ad2a9429 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-openssl-4.1.0-1-any.pkg.tar.zst bff1d415a5919720d844a28fabf04de182e802a6afae5aada4cf836ba84af9ce https://repo.msys2.org/mingw/sources/mingw-w64-openssl-4.1.0-1.src.tar.zst
+msys2 ucrt64 lib mingw-w64-ucrt-x86_64-sdl2-compat 2.32.74-5 6815eee88d80d8a3394bcbc2eba9ad4e6014d3d41c3ab36efd7b167d9603d16f https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-sdl2-compat-2.32.74-5-any.pkg.tar.zst 22612752a8f6a44313ce66eb976c9c61d4b110c393874f3ee452c00ebf69cd43 https://repo.msys2.org/mingw/sources/mingw-w64-sdl2-compat-2.32.74-5.src.tar.zst
+msys2 ucrt64 lib mingw-w64-ucrt-x86_64-sdl3 3.4.20-1 4a44381560c433ff42da3a6aff788fba2bba84a44b7f63ea396dec9c1cf79f78 https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-sdl3-3.4.20-1-any.pkg.tar.zst 949c5621e3a2f9765e2492dc7d6060f683298da849db85011f251a1a05025b88 https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-3.4.20-1.src.tar.zst
 # msys2-dll <env> <dll> <package> <features>: the DLLs of the closure (check.sh's import allow-list, the bundle's DLLs)
 msys2-dll ucrt64 libcairo-2.dll mingw-w64-ucrt-x86_64-cairo core,pango,poppler
 msys2-dll ucrt64 libfreetype-6.dll mingw-w64-ucrt-x86_64-freetype core,pango,poppler
@@ -140,7 +227,7 @@ msys2-dll ucrt64 libstdc++-6.dll mingw-w64-ucrt-x86_64-libstdc++ core,pango,popp
 msys2-dll ucrt64 libfontconfig-1.dll mingw-w64-ucrt-x86_64-fontconfig core,pango,poppler
 msys2-dll ucrt64 libpixman-1-0.dll mingw-w64-ucrt-x86_64-pixman core,pango,poppler
 msys2-dll ucrt64 libpng16-16.dll mingw-w64-ucrt-x86_64-libpng core,pango,poppler
-msys2-dll ucrt64 zlib1.dll mingw-w64-ucrt-x86_64-zlib core,pango,poppler
+msys2-dll ucrt64 zlib1.dll mingw-w64-ucrt-x86_64-zlib core,pango,poppler,git
 msys2-dll ucrt64 libbrotlidec.dll mingw-w64-ucrt-x86_64-brotli core,pango,poppler
 msys2-dll ucrt64 libbz2-1.dll mingw-w64-ucrt-x86_64-bzip2 core,pango,poppler
 msys2-dll ucrt64 libharfbuzz-0.dll mingw-w64-ucrt-x86_64-harfbuzz core,pango,poppler
@@ -150,8 +237,8 @@ msys2-dll ucrt64 libexpat-1.dll mingw-w64-ucrt-x86_64-expat core,pango,poppler
 msys2-dll ucrt64 libbrotlicommon.dll mingw-w64-ucrt-x86_64-brotli core,pango,poppler
 msys2-dll ucrt64 libglib-2.0-0.dll mingw-w64-ucrt-x86_64-glib2 core,pango,poppler
 msys2-dll ucrt64 libgraphite2.dll mingw-w64-ucrt-x86_64-graphite2 core,pango,poppler
-msys2-dll ucrt64 libiconv-2.dll mingw-w64-ucrt-x86_64-libiconv core,pango,poppler
-msys2-dll ucrt64 libpcre2-8-0.dll mingw-w64-ucrt-x86_64-pcre2 core,pango,poppler
+msys2-dll ucrt64 libiconv-2.dll mingw-w64-ucrt-x86_64-libiconv core,pango,poppler,sdl2,sdl3
+msys2-dll ucrt64 libpcre2-8-0.dll mingw-w64-ucrt-x86_64-pcre2 core,pango,poppler,git
 msys2-dll ucrt64 libpango-1.0-0.dll mingw-w64-ucrt-x86_64-pango pango
 msys2-dll ucrt64 libpangocairo-1.0-0.dll mingw-w64-ucrt-x86_64-pango pango
 msys2-dll ucrt64 libgobject-2.0-0.dll mingw-w64-ucrt-x86_64-glib2 pango,poppler
@@ -160,36 +247,40 @@ msys2-dll ucrt64 libgio-2.0-0.dll mingw-w64-ucrt-x86_64-glib2 pango,poppler
 msys2-dll ucrt64 libthai-0.dll mingw-w64-ucrt-x86_64-libthai pango
 msys2-dll ucrt64 libpangoft2-1.0-0.dll mingw-w64-ucrt-x86_64-pango pango
 msys2-dll ucrt64 libpangowin32-1.0-0.dll mingw-w64-ucrt-x86_64-pango pango
+msys2-dll ucrt64 libz-1.dll mingw-w64-ucrt-x86_64-zlib pango,poppler
 msys2-dll ucrt64 libgmodule-2.0-0.dll mingw-w64-ucrt-x86_64-glib2 pango,poppler
 msys2-dll ucrt64 libdatrie-1.dll mingw-w64-ucrt-x86_64-libdatrie pango
 msys2-dll ucrt64 libjpeg-8.dll mingw-w64-ucrt-x86_64-libjpeg-turbo poppler
-# system DLLs imported: ADVAPI32.dll api-ms-win-crt-conio-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll
+msys2-dll ucrt64 libcrypto-4-x64.dll mingw-w64-ucrt-x86_64-openssl git
+msys2-dll ucrt64 SDL2.dll mingw-w64-ucrt-x86_64-sdl2-compat sdl2
+msys2-dll ucrt64 SDL3.dll mingw-w64-ucrt-x86_64-sdl3 sdl2,sdl3
+# system DLLs imported: ADVAPI32.dll api-ms-win-core-synch-l1-2-0.dll api-ms-win-crt-conio-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll
 #     api-ms-win-crt-environment-l1-1-0.dll api-ms-win-crt-filesystem-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll
 #     api-ms-win-crt-locale-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll api-ms-win-crt-multibyte-l1-1-0.dll
 #     api-ms-win-crt-private-l1-1-0.dll api-ms-win-crt-process-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll
 #     api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-time-l1-1-0.dll api-ms-win-crt-utility-l1-1-0.dll
-#     DNSAPI.dll DWrite.dll GDI32.dll IPHLPAPI.DLL KERNEL32.dll MSIMG32.dll ole32.dll RPCRT4.dll SHELL32.dll SHLWAPI.dll USER32.dll
-#     USP10.dll WS2_32.dll
-# not pinned (reached by the dependencies, but own no DLL of the closure): cc-libs libsystre libtre lzo2 mpdecimal ncurses openssl
-#     python python-packaging sqlite tcl tk tzdata wineditline xz zstd
+#     bcrypt.dll CRYPT32.dll DNSAPI.dll DWrite.dll GDI32.dll IMM32.dll IPHLPAPI.DLL KERNEL32.dll MSIMG32.dll ole32.dll OLEAUT32.dll
+#     RPCRT4.dll SETUPAPI.dll SHELL32.dll SHLWAPI.dll USER32.dll USP10.dll VERSION.dll WINMM.dll WS2_32.dll
+# not pinned (reached by the dependencies, but own no DLL of the closure): cc-libs libsystre libtre lzo2 mpdecimal ncurses python
+#     python-packaging sqlite tcl tk tzdata vulkan-loader wineditline xz zstd
 
-# msys2 clangarm64: the DLL closure of the msys2-root lines (core, pango, poppler), computed 2026-11-23
+# msys2 clangarm64: the DLL closure of the msys2-root lines (core, pango, poppler, ffi, git, sdl2, sdl3), computed 2026-11-30
 # from https://repo.msys2.org/mingw/clangarm64/clangarm64.files by scripts/cairo-stack/fetch-msys2.sh --closure --env clangarm64.
 # msys2 <env> <kind> <package> <version> <sha256> <url> <source sha256> <source url>
 msys2 clangarm64 root mingw-w64-clang-aarch64-cairo 1.18.6-2 4f13aec1744dd5c19bb6549785811e36a1a57fea0527a41e6fc9240aeab34679 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-cairo-1.18.6-2-any.pkg.tar.zst ff7124c2155b1169fe102a1dcba1cd7a21f69dace3adf88f1dd8f85ef7ad1e19 https://repo.msys2.org/mingw/sources/mingw-w64-cairo-1.18.6-2.src.tar.zst
 msys2 clangarm64 root mingw-w64-clang-aarch64-freetype 2.15.0-1 59dd69f6c6fd708ee8cdda14ec49ca8586719dc82ab5d20785da06d3f7884658 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-freetype-2.15.0-1-any.pkg.tar.zst 2f09c60b72bd249642d055aa5a34edf2577392e592415f3f4730dd37990b47ad https://repo.msys2.org/mingw/sources/mingw-w64-freetype-2.15.0-1.src.tar.zst
-msys2 clangarm64 lib mingw-w64-clang-aarch64-libffi 3.8.1-1 b4fda38c76e77791f596a74d089658afb20e12ac7be9e30a7f6b9b5270352b94 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libffi-3.8.1-1-any.pkg.tar.zst 81d9655986c173c3bf4a37b87a85fb85c1d67a00550221b52f86ca5789585ee8 https://repo.msys2.org/mingw/sources/mingw-w64-libffi-3.8.1-1.src.tar.zst
+msys2 clangarm64 lib mingw-w64-clang-aarch64-libffi 3.8.2-1 cfceedef2be02749d1a0221a10543b7080b58c347a01522d854f6df28c008349 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libffi-3.8.2-1-any.pkg.tar.zst 50461fd8250699079f5a18ba8fb86a2bfd4f0e131c6f31a1d55269501e951700 https://repo.msys2.org/mingw/sources/mingw-w64-libffi-3.8.2-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-zlib 1.4-2 ff28742649461c300f8817cc106252ad817aab9611f391c8112ba73f30dafa70 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-zlib-1.4-2-any.pkg.tar.zst 28415621a0f6c16bc20b0ce50cd1ae3632dd9f27bdc5776ab3ec18e8d2f00dcd https://repo.msys2.org/mingw/sources/mingw-w64-zlib-1.4-2.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-libpng 1.6.59-2 26ff96c6f1878b7393fa6de82b1ea7a4b9d57e355b1906e60d7cbc68b4cb918b https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libpng-1.6.59-2-any.pkg.tar.zst 7f7c029d119427fe7b36be8a79228f831062bedadee1f49c9e0919fe6d7a459a https://repo.msys2.org/mingw/sources/mingw-w64-libpng-1.6.59-2.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-fontconfig 2.18.4-1 a681b4f85f426a490a5f87ea849a719bf239b39470808a82adcf5a147f4fadd6 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-fontconfig-2.18.4-1-any.pkg.tar.zst 7168fb268671f92ab62864302aaec737c93dbeff514509c31dbff38a717745b6 https://repo.msys2.org/mingw/sources/mingw-w64-fontconfig-2.18.4-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-pixman 0.46.4-3 c9bf9c5ab01e23a3bf775703be86fc70142431433ce286b06b50956a2b1af9b8 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-pixman-0.46.4-3-any.pkg.tar.zst 2661cb135a6448f6d594e4642a643b2dec6fa0d773ac046aa786987a719160ed https://repo.msys2.org/mingw/sources/mingw-w64-pixman-0.46.4-3.src.tar.zst
-msys2 clangarm64 runtime mingw-w64-clang-aarch64-libc++ 23.1.5-1 1b97980cdb09ea06478e4c790b47c2eef63f9105e298cfe588ed7bac1768c02a https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libc++-23.1.5-1-any.pkg.tar.zst 5014440997e895c420f6d9a0279b7cc2a9fa075b74a843df8b18ba0631295be1 https://repo.msys2.org/mingw/sources/mingw-w64-libc++-23.1.5-1.src.tar.zst
+msys2 clangarm64 runtime mingw-w64-clang-aarch64-libc++-runtime 23.1.6-2 21f4029f25bcb1a3a6f581b51c1b82e94843ed634a13cb0f1fb80ef569211791 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libc++-runtime-23.1.6-2-any.pkg.tar.zst c48f30d561030eafe9df7a2b9b8302ed0ab4817f4217f2a2d0a3c616bb891ce7 https://repo.msys2.org/mingw/sources/mingw-w64-libc++-23.1.6-2.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-bzip2 1.0.8-4 0e684014d7ad49bffe845b33e5bd34944497bbfbed411fe485174b823379d664 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-bzip2-1.0.8-4-any.pkg.tar.zst fd9360917314d1cbccb3cb15ed8450d1e56b8a9f733b606504aba52c52159e54 https://repo.msys2.org/mingw/sources/mingw-w64-bzip2-1.0.8-4.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-harfbuzz 15.2.0-1 34e7a1641936fe19e275e82b9c605282deda3b85fc56d4b826e10ea9d44aa363 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-harfbuzz-15.2.0-1-any.pkg.tar.zst d69e2926253579bf626b5cad66c74dbfa17a5b007e5b633cc2f8bad42c223c2f https://repo.msys2.org/mingw/sources/mingw-w64-harfbuzz-15.2.0-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-brotli 1.2.1-1 a7553036e041cb103445d5d19e89b8720650bf2c1695ebd85dacd9e89bce2064 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-brotli-1.2.1-1-any.pkg.tar.zst 3dfc69b88a111ef4809928e81d4cb650ea9c7ba5da4ebd1bf28d6effdeeb6bd6 https://repo.msys2.org/mingw/sources/mingw-w64-brotli-1.2.1-1.src.tar.zst
-msys2 clangarm64 lib mingw-w64-clang-aarch64-expat 2.10.0-1 b20f904194f9b7af7509f88227e338c7b31c6575feda064164fbc6b132da61ea https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-expat-2.10.0-1-any.pkg.tar.zst 8473f4c38da677e7f0f2eabf9fb60404ea2ef80c5e465258a2724ceff4c1d331 https://repo.msys2.org/mingw/sources/mingw-w64-expat-2.10.0-1.src.tar.zst
+msys2 clangarm64 lib mingw-w64-clang-aarch64-expat 2.11.0-1 f920b4c2cfa5d87ecc54fd91cb0f1fca4f6f2f9e64b59afd656771e4ed5f8031 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-expat-2.11.0-1-any.pkg.tar.zst afc302f73fc25cde665ba49ab43f266d7943a86f57016bb7ac52e42548aca8ec https://repo.msys2.org/mingw/sources/mingw-w64-expat-2.11.0-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-gettext-runtime 1.0-1 b5364a7c78cc4b73273a4a28e07e3c6d9cc8ec0ce269527409d944ab1c8f5a70 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-gettext-runtime-1.0-1-any.pkg.tar.zst cca0d0c8f60353faccc5ad40405240014e4a7ccc8b1c6ca9f4626aef3097d26e https://repo.msys2.org/mingw/sources/mingw-w64-gettext-1.0-1.src.tar.zst
-msys2 clangarm64 lib mingw-w64-clang-aarch64-glib2 2.90.1-1 88fd4d41048ca769147612f539758d7cb88b2ac22baad46c686444c534df11f7 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-glib2-2.90.1-1-any.pkg.tar.zst ac3bc00e4079e6b51dd0a1fb9ccc420fff033b4e9095e4487dbf6cf01312cee6 https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.1-1.src.tar.zst
+msys2 clangarm64 lib mingw-w64-clang-aarch64-glib2 2.90.2-1 f702b15f318221cb42dfebd0510155fd9a6b64056cc9ae875f00bdf08b54c6f6 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-glib2-2.90.2-1-any.pkg.tar.zst 7278d2499669280a25257a86c8d15c62654b15dc9d6ea97e41ccd7d1114a7934 https://repo.msys2.org/mingw/sources/mingw-w64-glib2-2.90.2-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-graphite2 1.3.15-1 28490fe4773d50cde27bd5ce5186cb78620afdbdb9665bab01ca89fbd039aaa9 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-graphite2-1.3.15-1-any.pkg.tar.zst eb76ce274c68ea6bad0883144c21e44a803ec94fed9dc0f6584feb0a8415a1d6 https://repo.msys2.org/mingw/sources/mingw-w64-graphite2-1.3.15-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-libiconv 1.19.1-1 71091b7681d3e94820422793a8c23b612d52b1a858615d95acbb389cd3dd7206 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libiconv-1.19.1-1-any.pkg.tar.zst ed46bb1b524ad9bd9d843091bf7b18ab23e5cd21fef6de743c8c943bdc11dabe https://repo.msys2.org/mingw/sources/mingw-w64-libiconv-1.19.1-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-pcre2 10.49-2 aaf8c4ade10e86f702cf3e5844363826ebb4c548bef83529b40053cbc119c6c1 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-pcre2-10.49-2-any.pkg.tar.zst a0834cd8808867aaa3d0065eefcb12a2be09735a6c398c3da9301187e8517ead https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.49-2.src.tar.zst
@@ -198,15 +289,18 @@ msys2 clangarm64 lib mingw-w64-clang-aarch64-fribidi 1.0.18-1 5050f91ea0874be8da
 msys2 clangarm64 lib mingw-w64-clang-aarch64-libthai 0.1.30-1 df98f31b1b1355738cf0382e1bfb5ed0aff9f900950f0576d94db438898388b2 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libthai-0.1.30-1-any.pkg.tar.zst e4f8d840fca132eb47aed311fc2c36dc59604b9ecd0aa310161b9d1e2cee4d03 https://repo.msys2.org/mingw/sources/mingw-w64-libthai-0.1.30-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-libdatrie 0.2.14-1 07cf5a19ea98e059fa390ad8b9a4937b0bb3d8cda381cbd47c85e14ff6529c31 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libdatrie-0.2.14-1-any.pkg.tar.zst da58ca439051a8cfb1d7f15cdd82af104e1ea1eeefdb090e608d2305a747df7d https://repo.msys2.org/mingw/sources/mingw-w64-libdatrie-0.2.14-1.src.tar.zst
 msys2 clangarm64 lib mingw-w64-clang-aarch64-libjpeg-turbo 3.2.1-1 c8fe0922759e127f349195769c5d16680bc9ab57dc78b3c7c3352cda5c0f4820 https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-libjpeg-turbo-3.2.1-1-any.pkg.tar.zst 51227c796b31c2095028f60fde373241bab9c5f8498393f93af1af6d132a5b16 https://repo.msys2.org/mingw/sources/mingw-w64-libjpeg-turbo-3.2.1-1.src.tar.zst
+msys2 clangarm64 lib mingw-w64-clang-aarch64-openssl 4.1.0-1 3117cdcbf162d092bf01239675f0b9596dbac37b84c4f6374e6ab5283230201f https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-openssl-4.1.0-1-any.pkg.tar.zst bff1d415a5919720d844a28fabf04de182e802a6afae5aada4cf836ba84af9ce https://repo.msys2.org/mingw/sources/mingw-w64-openssl-4.1.0-1.src.tar.zst
+msys2 clangarm64 lib mingw-w64-clang-aarch64-sdl2-compat 2.32.74-5 b0a1f2a39b2611465614682c3bf2be75cb3c8f53bcb1892525763f0b8fdbf43f https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-sdl2-compat-2.32.74-5-any.pkg.tar.zst 22612752a8f6a44313ce66eb976c9c61d4b110c393874f3ee452c00ebf69cd43 https://repo.msys2.org/mingw/sources/mingw-w64-sdl2-compat-2.32.74-5.src.tar.zst
+msys2 clangarm64 lib mingw-w64-clang-aarch64-sdl3 3.4.20-1 5d48c877cc5bf403d288808ea570a8e7711fa5656ad880f442ed6f5f913a722b https://repo.msys2.org/mingw/clangarm64/mingw-w64-clang-aarch64-sdl3-3.4.20-1-any.pkg.tar.zst 949c5621e3a2f9765e2492dc7d6060f683298da849db85011f251a1a05025b88 https://repo.msys2.org/mingw/sources/mingw-w64-sdl3-3.4.20-1.src.tar.zst
 # msys2-dll <env> <dll> <package> <features>: the DLLs of the closure (check.sh's import allow-list, the bundle's DLLs)
 msys2-dll clangarm64 libcairo-2.dll mingw-w64-clang-aarch64-cairo core,pango,poppler
 msys2-dll clangarm64 libfreetype-6.dll mingw-w64-clang-aarch64-freetype core,pango,poppler
 msys2-dll clangarm64 libffi-8.dll mingw-w64-clang-aarch64-libffi core,pango,poppler
-msys2-dll clangarm64 zlib1.dll mingw-w64-clang-aarch64-zlib core,pango,poppler
+msys2-dll clangarm64 zlib1.dll mingw-w64-clang-aarch64-zlib core,pango,poppler,git
 msys2-dll clangarm64 libpng16-16.dll mingw-w64-clang-aarch64-libpng core,pango,poppler
 msys2-dll clangarm64 libfontconfig-1.dll mingw-w64-clang-aarch64-fontconfig core,pango,poppler
 msys2-dll clangarm64 libpixman-1-0.dll mingw-w64-clang-aarch64-pixman core,pango,poppler
-msys2-dll clangarm64 libc++.dll mingw-w64-clang-aarch64-libc++ core,pango,poppler
+msys2-dll clangarm64 libc++.dll mingw-w64-clang-aarch64-libc++-runtime core,pango,poppler
 msys2-dll clangarm64 libbz2-1.dll mingw-w64-clang-aarch64-bzip2 core,pango,poppler
 msys2-dll clangarm64 libharfbuzz-0.dll mingw-w64-clang-aarch64-harfbuzz core,pango,poppler
 msys2-dll clangarm64 libbrotlidec.dll mingw-w64-clang-aarch64-brotli core,pango,poppler
@@ -215,8 +309,8 @@ msys2-dll clangarm64 libintl-8.dll mingw-w64-clang-aarch64-gettext-runtime core,
 msys2-dll clangarm64 libglib-2.0-0.dll mingw-w64-clang-aarch64-glib2 core,pango,poppler
 msys2-dll clangarm64 libgraphite2.dll mingw-w64-clang-aarch64-graphite2 core,pango,poppler
 msys2-dll clangarm64 libbrotlicommon.dll mingw-w64-clang-aarch64-brotli core,pango,poppler
-msys2-dll clangarm64 libiconv-2.dll mingw-w64-clang-aarch64-libiconv core,pango,poppler
-msys2-dll clangarm64 libpcre2-8-0.dll mingw-w64-clang-aarch64-pcre2 core,pango,poppler
+msys2-dll clangarm64 libiconv-2.dll mingw-w64-clang-aarch64-libiconv core,pango,poppler,sdl2,sdl3
+msys2-dll clangarm64 libpcre2-8-0.dll mingw-w64-clang-aarch64-pcre2 core,pango,poppler,git
 msys2-dll clangarm64 libpango-1.0-0.dll mingw-w64-clang-aarch64-pango pango
 msys2-dll clangarm64 libpangocairo-1.0-0.dll mingw-w64-clang-aarch64-pango pango
 msys2-dll clangarm64 libgobject-2.0-0.dll mingw-w64-clang-aarch64-glib2 pango,poppler
@@ -226,14 +320,18 @@ msys2-dll clangarm64 libthai-0.dll mingw-w64-clang-aarch64-libthai pango
 msys2-dll clangarm64 libpangoft2-1.0-0.dll mingw-w64-clang-aarch64-pango pango
 msys2-dll clangarm64 libpangowin32-1.0-0.dll mingw-w64-clang-aarch64-pango pango
 msys2-dll clangarm64 libgmodule-2.0-0.dll mingw-w64-clang-aarch64-glib2 pango,poppler
+msys2-dll clangarm64 libz-1.dll mingw-w64-clang-aarch64-zlib pango,poppler
 msys2-dll clangarm64 libdatrie-1.dll mingw-w64-clang-aarch64-libdatrie pango
 msys2-dll clangarm64 libjpeg-8.dll mingw-w64-clang-aarch64-libjpeg-turbo poppler
+msys2-dll clangarm64 libcrypto-4-arm64.dll mingw-w64-clang-aarch64-openssl git
+msys2-dll clangarm64 SDL2.dll mingw-w64-clang-aarch64-sdl2-compat sdl2
+msys2-dll clangarm64 SDL3.dll mingw-w64-clang-aarch64-sdl3 sdl2,sdl3
 # system DLLs imported: ADVAPI32.dll api-ms-win-crt-conio-l1-1-0.dll api-ms-win-crt-convert-l1-1-0.dll
 #     api-ms-win-crt-environment-l1-1-0.dll api-ms-win-crt-filesystem-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll
 #     api-ms-win-crt-locale-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll api-ms-win-crt-multibyte-l1-1-0.dll
 #     api-ms-win-crt-private-l1-1-0.dll api-ms-win-crt-process-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll
 #     api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll api-ms-win-crt-time-l1-1-0.dll api-ms-win-crt-utility-l1-1-0.dll
-#     DNSAPI.dll DWrite.dll GDI32.dll IPHLPAPI.DLL KERNEL32.dll MSIMG32.dll ole32.dll RPCRT4.dll SHELL32.dll SHLWAPI.dll USER32.dll
-#     USP10.dll WS2_32.dll
-# not pinned (reached by the dependencies, but own no DLL of the closure): libsystre libtre libunwind lzo2 mpdecimal ncurses openssl
-#     python python-packaging sqlite tcl tk tzdata wineditline xz zstd
+#     bcrypt.dll CRYPT32.dll DNSAPI.dll DWrite.dll GDI32.dll IMM32.dll IPHLPAPI.DLL KERNEL32.dll MSIMG32.dll ole32.dll OLEAUT32.dll
+#     RPCRT4.dll SETUPAPI.dll SHELL32.dll SHLWAPI.dll USER32.dll USP10.dll VERSION.dll WINMM.dll WS2_32.dll
+# not pinned (reached by the dependencies, but own no DLL of the closure): libsystre libtre libunwind lzo2 mpdecimal ncurses python
+#     python-packaging sqlite tcl tk tzdata vulkan-loader wineditline xz zstd

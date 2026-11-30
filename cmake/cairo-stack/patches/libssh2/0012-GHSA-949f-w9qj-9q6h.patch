@@ -1,0 +1,29 @@
+libssh2 commit 70864b47b33ba330a6ba0fa5e7da9a9a6da8efb7 (2026-11-02, Lexi
+Haley), "Check for valid packet_length when using etm GHSA-949f-w9qj-9q6h,
+#2676", https://github.com/libssh2/libssh2/commit/70864b47b33ba330a6ba0fa5e7da9a9a6da8efb7,
+backported to libssh2 1.11.1 for the Pharo VM (2026-11-30): the same six
+lines, with 1.11.1's _libssh2_ntohu32() context; the upstream commit does
+not apply to 1.11.1 (the functions were renamed), and no distribution has a
+backport yet.  The advisory is not public yet (no CVE).
+
+On the encrypt-then-MAC path, _libssh2_transport_read() checked the length of
+the previous packet and then took the new one from the wire unchecked: a
+server could make the client allocate up to 4 GiB.
+
+diff --git a/src/transport.c b/src/transport.c
+index 35c2baf..07948c9 100644
+--- a/src/transport.c
++++ b/src/transport.c
+@@ -614,6 +614,12 @@ int _libssh2_transport_read(LIBSSH2_SESSION * session)
+                     /* we collect entire undecrypted packet including the
+                      packet length field that we run MAC over */
+                     p->packet_length = _libssh2_ntohu32(block);
++
++                    if(p->packet_length < 1)
++                        return LIBSSH2_ERROR_DECRYPT;
++                    else if(p->packet_length > LIBSSH2_PACKET_MAXPAYLOAD)
++                        return LIBSSH2_ERROR_OUT_OF_BOUNDARY;
++
+                     total_num = 4 + p->packet_length +
+                     remote_mac->mac_len;
+                 }
