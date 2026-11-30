@@ -1032,6 +1032,17 @@ while read -r name path; do
             case $platform-$arch in
                 linux-x86_64) o_target=linux-x86_64 o_extra=-fPIC ;;
                 linux-aarch64) o_target=linux-aarch64 o_extra=-fPIC ;;
+                # the other Linux hosts (no CI job; README's ARM32 guides)
+                linux-armv7*|linux-armv6*) o_target=linux-armv4 o_extra=-fPIC ;;
+                linux-i?86) o_target=linux-x86 o_extra=-fPIC ;;
+                linux-ppc64le) o_target=linux-ppc64le o_extra=-fPIC ;;
+                linux-riscv64) o_target=linux64-riscv64 o_extra=-fPIC ;;
+                linux-s390x) o_target=linux64-s390x o_extra=-fPIC ;;
+                linux-loongarch64) o_target=linux64-loongarch64 o_extra=-fPIC ;;
+                linux-*)
+                    # OpenSSL's portable C, without assembly
+                    if [ "$(getconf LONG_BIT 2>/dev/null)" = 64 ]; then o_target=linux-generic64; else o_target=linux-generic32; fi
+                    o_extra=-fPIC ;;
                 darwin-arm64) o_target=darwin64-arm64-cc o_extra=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET ;;
                 darwin-x86_64) o_target=darwin64-x86_64-cc o_extra=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET ;;
                 *) die "openssl: no Configure target for $platform $arch" ;;
@@ -1109,7 +1120,9 @@ while read -r name path; do
             # Linux (the SDL exception): SDL sees the system's pkg-config and
             # CMake paths, or those of --sdl-sysroot, and nothing of the prefix
             # (ibus would find GLib's .pc there); no libdecor (its plugins
-            # NEED the system's cairo and GTK), libsamplerate, libusb or liburing
+            # NEED the system's cairo and GTK), libsamplerate, libusb or
+            # liburing, and no SDL3 tray (it dlopens the system's GTK 3, whose
+            # cairo, GLib and Pango share sonames with the bundled ones)
             if [ "$name" = SDL2 ]; then
                 set -- -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF -DSDL2_DISABLE_SDL2MAIN=ON \
                     -DSDL_INSTALL_TESTS=OFF -DSDL_RPATH=OFF -DSDL_OFFSCREEN=ON
@@ -1118,13 +1131,25 @@ while read -r name path; do
                     -DSDL_DEPS_SHARED=ON -DSDL_RPATH=OFF -DSDL_OFFSCREEN=ON
             fi
             s_pcl=$PKG_CONFIG_LIBDIR
+            # macOS: SDL's find_library of GameController and CoreHaptics (and
+            # SDL3's CoreMedia) needs the SDK's frameworks, which CMake does
+            # not search here (CMAKE_FIND_USE_CMAKE_SYSTEM_PATH=OFF): without
+            # them SDL compiles its MFI joystick and haptics but does not link
+            # the frameworks, and the link fails on _OBJC_CLASS_$_GCController
+            [ "$platform" != darwin ] || set -- "$@" -DCMAKE_FRAMEWORK_PATH="$darwin_sdk/System/Library/Frameworks"
             if [ "$platform" = linux ]; then
                 set -- "$@" -DSDL_X11=ON -DSDL_X11_SHARED=ON -DSDL_WAYLAND=ON -DSDL_WAYLAND_SHARED=ON -DSDL_WAYLAND_LIBDECOR=OFF \
                     -DSDL_PULSEAUDIO=ON -DSDL_PULSEAUDIO_SHARED=ON -DSDL_PIPEWIRE=ON -DSDL_PIPEWIRE_SHARED=ON \
                     -DSDL_ALSA=ON -DSDL_ALSA_SHARED=ON -DSDL_HIDAPI_LIBUSB=OFF -DSDL_JACK=OFF -DSDL_SNDIO=OFF \
                     -DSDL_KMSDRM=OFF -DSDL_DBUS=ON -DSDL_IBUS=ON -DSDL_LIBUDEV=ON
-                if [ "$name" = SDL2 ]; then set -- "$@" -DSDL_LIBSAMPLERATE=OFF; else set -- "$@" -DSDL_LIBURING=OFF; fi
-                triplet=$arch-linux-gnu
+                if [ "$name" = SDL2 ]; then set -- "$@" -DSDL_LIBSAMPLERATE=OFF; else set -- "$@" -DSDL_LIBURING=OFF -DSDL_TRAY=OFF; fi
+                # the Debian multiarch directory of this host
+                case $arch in
+                    armv7*|armv6*) triplet=arm-linux-gnueabihf ;;
+                    i?86) triplet=i386-linux-gnu ;;
+                    ppc64le) triplet=powerpc64le-linux-gnu ;;
+                    *) triplet=$arch-linux-gnu ;;
+                esac
                 set -- "$@" -DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=ON -DCMAKE_PREFIX_PATH=
                 if [ -n "$sdl_sysroot" ]; then
                     PKG_CONFIG_LIBDIR=$sdl_sysroot/usr/lib/$triplet/pkgconfig:$sdl_sysroot/usr/share/pkgconfig
@@ -1174,11 +1199,15 @@ while read -r name path; do
             [ -f "$static/lib/liblzma.a" ] || die "xz: no $static/lib/liblzma.a"
             ;;
         zstd)
-            # libzstd, static PIC, hidden, inside libarchive only
+            # libzstd, static PIC, hidden, inside libarchive only; no tracing
+            # hooks (ZSTD_TRACE=0), whose weak undefined ZSTD_trace_* names
+            # would stay in libarchive's dynamic symbols for any other object
+            # to interpose
             cmake_prefix=$static
             build_cmake zstd "$src/build/cmake" -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_PROGRAMS=OFF \
                 -DZSTD_BUILD_TESTS=OFF -DZSTD_LEGACY_SUPPORT=OFF -DZSTD_MULTITHREAD_SUPPORT=ON \
-                -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_VISIBILITY_PRESET=hidden
+                -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_VISIBILITY_PRESET=hidden \
+                -DCMAKE_C_FLAGS="$prefix_map${gcc_c:+ $gcc_c} -DZSTD_TRACE=0"
             [ -f "$static/lib/libzstd.a" ] || die "zstd: no $static/lib/libzstd.a"
             ;;
         libarchive)
