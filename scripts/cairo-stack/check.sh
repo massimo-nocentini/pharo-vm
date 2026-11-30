@@ -567,10 +567,9 @@ check_linux() {
         if [ -n "$g" ] && ! version_le "$g" "$max_glibcxx"; then max_glibcxx=$g; max_cxx_lib=$b; fi
         # The private static copies (pcre2, libjpeg-turbo, zlib, expat, bzip2,
         # xz, zstd, OpenSSL) are hidden: none of their symbols defined or
-        # undefined.  zstd's tracing hooks are weak references that zstd
-        # makes itself (ZSTD_TRACE): nothing defines them, and an unresolved
-        # weak symbol is null, so zstd skips the tracing
-        n=$(nm -D "$f" | awk '$1 == "w" && $2 ~ /^ZSTD_trace_/ { next } { sub(/@.*/, "", $NF); print $NF }' |
+        # undefined (zstd is built with ZSTD_TRACE=0: no weak ZSTD_trace_*
+        # references another object could interpose)
+        n=$(nm -D "$f" | awk '{ sub(/@.*/, "", $NF); print $NF }' |
             grep -E "$private_symbol_re" | sort -u | tr '\n' ' ')
         [ -z "$n" ]; check $? "$b: no symbol of a private copy ($private_symbol_what), defined or undefined${n:+: $n}"
         # libffi: defined by libffi.so.8 only, used only by what NEEDS it
@@ -687,6 +686,13 @@ check_linux() {
     in_platform_libs libssh2 && check_family "$lib" 'libssh2*' libssh2.so.1.0.1 libssh2.so.1 libssh2.so
     in_platform_libs SDL2 && check_family "$lib" 'libSDL2*' "$sdl2_real" libSDL2-2.0.so.0 libSDL2.so $extra_sdl2
     in_platform_libs SDL3 && check_family "$lib" 'libSDL3*' "$sdl3_real" libSDL3.so.0 libSDL3.so
+    if in_platform_libs SDL3 && [ -e "$lib/$sdl3_real" ]; then
+        # no Unix tray (build.sh: SDL_TRAY=OFF): it dlopens the system's GTK 3
+        # and an AppIndicator library, whose cairo, GLib and Pango would mix
+        # with the bundled ones
+        ! strings "$lib/$sdl3_real" | grep -q -e '^libappindicator3' -e '^libayatana-appindicator3'
+        check $? "$sdl3_real has no tray (no libappindicator3 or libayatana-appindicator3 to dlopen)"
+    fi
     in_platform_libs libarchive && check_family "$lib" 'libarchive*' "$arch_real" libarchive.so.13 libarchive.so
     in_platform_libs libffi && check_family "$lib" 'libffi*' 'libffi.so.8.*' libffi.so.8 $extra_ffi
     if [ "$mode" = bundle ]; then
@@ -943,6 +949,9 @@ check_deps_summaries() {
             for a in alsa pipewire pulseaudio; do
                 grep -q "^--   Audio drivers:.* $a(dynamic)" "$s"; check $? "SDL3 summary: audio driver $a(dynamic)"
             done
+            # no tray: SDL3's Unix tray dlopens the system's GTK 3, which
+            # NEEDs the system's cairo, GLib and Pango (the bundled sonames)
+            grep -q '^--   Tray: *OFF$' "$s"; check $? "SDL3 summary: Tray OFF (no system GTK 3)"
         fi
     done
     if in_platform_libs libarchive; then
@@ -1190,6 +1199,15 @@ run_probe_git_ssh() {
     case $gc_out in *known_hosts*) ;; *) mism=no; fail "ssh (c): the error names known_hosts ($gc_out)" ;; esac
     # shellcheck disable=SC2086
     git_clone_kind ok "ssh (d) known_hosts has another key, callback answers 0: accepted (explicit override)" -- "$u" 0 $keys || ssh_ok=no
+    # On a port other than 22 only "[host]:port" counts, as in OpenSSH: the
+    # plain host's entry (its port 22 server) with another key is a first
+    # contact, and it does not save a "[host]:port" entry with another key
+    echo "127.0.0.1 $(cut -d' ' -f1,2 "$sd/wrong.pub")" > "$kh"
+    # shellcheck disable=SC2086
+    git_clone_kind ok "ssh (e) only the plain host has another key (port $port), callback answers 1: accepted (first contact)" -- "$u" 1 $keys || ssh_ok=no
+    printf '%s\n' "127.0.0.1 $(cut -d' ' -f1,2 "$sd/host.pub")" "[127.0.0.1]:$port $(cut -d' ' -f1,2 "$sd/wrong.pub")" > "$kh"
+    # shellcheck disable=SC2086
+    git_clone_kind cert "ssh (f) [host]:$port has another key, the plain host this one, callback answers 1: refused" -- "$u" 1 $keys || mism=no
     kill "$ssh_pid" 2>/dev/null; wait "$ssh_pid" 2>/dev/null
     [ "$ssh_ok" = no ] || echo "ssh clone ok"
     [ "$mism" = no ] || echo "ssh known_hosts mismatch refused"
@@ -1403,6 +1421,17 @@ check_darwin() {
         same_file "$lib/libSDL2.dylib" "$lib/libSDL2-2.0.0.dylib"; check $? "libSDL2.dylib is libSDL2-2.0.0.dylib (the name OSWindow loads)"
     fi
     in_platform_libs SDL3 && check_family "$lib" 'libSDL3*' libSDL3.0.dylib libSDL3.dylib
+    # SDL's MFI joystick and haptics reference GameController and CoreHaptics:
+    # linked only when CMake found the SDK's frameworks (build.sh passes
+    # CMAKE_FRAMEWORK_PATH), else the link of SDL fails or loses them
+    for e in SDL2:libSDL2-2.0.0.dylib SDL3:libSDL3.0.dylib; do
+        n=${e#*:}
+        in_platform_libs "${e%%:*}" && [ -e "$lib/$n" ] || continue
+        fws=$(otool -L "$lib/$n" | awk 'NR > 1 { print $1 }')
+        for fw in GameController CoreHaptics; do
+            echo "$fws" | grep -q "/$fw\\.framework/"; check $? "$n links the $fw framework"
+        done
+    done
     in_platform_libs libarchive && check_family "$lib" 'libarchive*' "libarchive.13.$(pin_version libarchive | cut -d. -f2,3).dylib" \
         libarchive.13.dylib libarchive.dylib
     for e in git2.txt:libgit2.$g_mm.dylib sdl2.txt:libSDL2-2.0.0.dylib; do
