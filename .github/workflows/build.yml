@@ -65,7 +65,7 @@
 #     VM itself 2.34) and, for Poppler, the libstdc++ of GCC 13
 #     (GLIBCXX_3.4.32 at most).  libgit2 uses the system's libssl.so.3 on
 #     Linux (loaded at the first https use), SecureTransport on macOS, and
-#     the VM the libffi of the system on macOS;
+#     the VM the stack's libffi on Linux and macOS;
 #   - Windows bundles MSYS2's packages of cairo, FreeType, Pango, libffi,
 #     OpenSSL (libcrypto), SDL2 (sdl2-compat over SDL3) and SDL3 and their
 #     DLL closure, pinned there by URL and SHA256 (fetch-msys2.sh), not the
@@ -775,8 +775,8 @@ jobs:
             --arch ${{ matrix.arch }} --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
             --downloads "$RUNNER_TEMP/cairo-stack-dl"
 
-      # The VM uses the libffi of the system on both architectures
-      # (cmake/importLibFFI.cmake finds it in the SDK).  The sources are
+      # The VM links the stack's libffi.8.dylib on both architectures
+      # (cmake/importLibFFI.cmake), not Apple's.  The sources are
       # those of the generate job (GENERATE_SOURCES off), the cairo stack the
       # one of the steps above, whose manifest CMake checks (pins, platform,
       # architecture, deployment target, features, patches).  Nothing else is
@@ -793,7 +793,7 @@ jobs:
             -DCMAKE_OSX_SYSROOT=macosx \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure.txt"
-          grep -q "libffi: Apple's" "$RUNNER_TEMP/configure.txt"
+          grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure.txt"
           if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure.txt"; then exit 1; fi
 
       - name: Check that CMake uses clang and clang++
@@ -1007,7 +1007,9 @@ jobs:
       # libgit2-1.9.1.9.0.dylib.  Then once more with DYLD_PRINT_LIBRARIES
       # (on stderr): dyld must map one libgit2 and one libssh2, from
       # Contents/MacOS/Plugins, no libcrypto or libssl dylib (the OpenSSL of
-      # libssh2 is inside), and the libffi of the system, /usr/lib/libffi.dylib
+      # libssh2 is inside), and one libffi.8.dylib, from Contents/MacOS/Plugins
+      # (the VM's and GObject's; a system framework may still map Apple's
+      # /usr/lib/libffi.dylib, which the two-level namespace keeps apart)
       - name: Load the third-party libraries of the zip
         shell: bash
         env:
@@ -1032,7 +1034,7 @@ jobs:
           expect "$RUNNER_TEMP/deps.txt"
           DYLD_PRINT_LIBRARIES=1 probe > "$RUNNER_TEMP/deps-dyld.txt" 2> "$RUNNER_TEMP/deps-dyld-err.txt"
           expect "$RUNNER_TEMP/deps-dyld.txt"
-          for name in 'libgit2[^/]*' 'libssh2[^/]*'; do
+          for name in 'libgit2[^/]*' 'libssh2[^/]*' 'libffi\.8'; do
             { grep -E "/$name\.dylib\$" "$RUNNER_TEMP/deps-dyld-err.txt" || true; } > "$RUNNER_TEMP/dyld-one.txt"
             cat "$RUNNER_TEMP/dyld-one.txt"
             test "$(wc -l < "$RUNNER_TEMP/dyld-one.txt")" -eq 1 || { echo "$name: mapped $(wc -l < "$RUNNER_TEMP/dyld-one.txt") times"; exit 1; }
@@ -1040,8 +1042,6 @@ jobs:
           done
           if grep -E '/lib(crypto|ssl)[^/]*\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt"; then echo "a libcrypto or libssl dylib is mapped"; exit 1; fi
           grep -E '/libffi[^/]*\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt" || true
-          grep -q ' /usr/lib/libffi\.dylib$' "$RUNNER_TEMP/deps-dyld-err.txt"
-          if grep -E '/Contents/MacOS/Plugins/libffi' "$RUNNER_TEMP/deps-dyld-err.txt"; then echo "a libffi of the zip is mapped"; exit 1; fi
 
       # As on Linux: GitHub over https (SecureTransport, the system's roots),
       # blocking; badssl.com and ssh, not blocking

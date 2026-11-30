@@ -3,7 +3,7 @@
 # The cairo stack of the native VMs (docs/CairoStack.md): zlib, libpng,
 # FreeType, expat, fontconfig, pixman and cairo (core), GLib, FriBidi,
 # HarfBuzz and Pango (feature pango), libjpeg-turbo and Poppler (feature
-# poppler), the shared libffi (feature ffi, Linux), libgit2 with libssh2 and a
+# poppler), the shared libffi (feature ffi), libgit2 with libssh2 and a
 # static OpenSSL (feature git), SDL2 (sdl2), SDL3 (sdl3), and libarchive with
 # static bzip2, xz and zstd (archive), built from the pinned archives of
 # cmake/cairo-stack/pins.txt, with the patches its "patch" lines name, each
@@ -45,14 +45,14 @@
 #                 pango   = libffi pcre2 proxy-libintl glib fribidi harfbuzz pango
 #                 poppler = libffi pcre2 proxy-libintl glib libjpeg-turbo poppler,
 #                           and on darwin expat and fontconfig (core on Linux)
-#                 ffi     = libffi (Linux: the shared libffi.so.8 of the VM and
-#                           of GLib; pango and poppler imply ffi there)
+#                 ffi     = libffi (the shared libffi.so.8 or libffi.8.dylib
+#                           of the VM and of GLib; pango and poppler imply ffi
+#                           on Linux and macOS)
 #                 git     = pcre2 openssl libssh2 libgit2
 #                 sdl2    = SDL2;  sdl3 = SDL3
 #                 archive = bzip2 xz zstd libarchive
-#               libffi is a linux pin (macOS: Apple's libffi, for GLib through
-#               a generated libffi.pc), proxy-libintl a darwin one; poppler,
-#               libssh2 and libgit2 are the mingw ones.
+#               proxy-libintl is a darwin pin; poppler, libssh2 and libgit2
+#               are the mingw ones (Windows: MSYS2's libffi-8.dll).
 #   --only freetype   zlib, libpng and FreeType only (FEATURE_LIB_FREETYPE2
 #               alone); no feature
 #   --sdl-sysroot linux: a directory of extracted -dev and runtime packages
@@ -137,9 +137,9 @@ all_features="pango poppler ffi git sdl2 sdl3 archive"
 for f in $(echo "$features" | tr ',' ' '); do
     case " $all_features none " in *" $f "*) ;; *) die "--features $features: a comma list of $(echo "$all_features" | tr ' ' ',') (or none)" ;; esac
 done
-# Linux: GLib's libgobject NEEDs the shared libffi.so.8, so pango and poppler
-# bring the feature ffi (decision D11)
-if [ "$platform" = linux ]; then
+# Linux and macOS: GLib's libgobject links the shared libffi (libffi.so.8,
+# libffi.8.dylib), so pango and poppler bring the feature ffi (decision D11)
+if [ "$platform" = linux ] || [ "$platform" = darwin ]; then
     case ",$features," in *,pango,*|*,poppler,*) features="$features,ffi" ;; esac
 fi
 feature_list=
@@ -886,15 +886,29 @@ while read -r name path; do
             install_meson cairo
             ;;
         libffi)
-            # Linux (decision D11): the one shared libffi.so.8 of the process,
-            # NEEDED by the VM core and by libgobject.  $$ORIGIN: the Makefile
-            # (make turns $$ into $, libtool's shell keeps the quoted \$ORIGIN)
-            [ "$platform" = linux ] || die "libffi is built on Linux only (macOS: Apple's libffi; pins.txt)"
-            build_autotools libffi "$src" --prefix="$prefix" --libdir="$prefix/lib" --includedir="$prefix/include" \
-                --enable-shared --disable-static --with-pic --disable-docs --disable-multi-os-directory \
-                CC="$CC" CFLAGS="-O3 $prefix_map${gcc_c:+ $gcc_c}" LDFLAGS='-Wl,--disable-new-dtags,-rpath,\$$ORIGIN'
+            # Decision D11: the one shared libffi of the process, linked by the
+            # VM core and by libgobject: Linux libffi.so.8, macOS
+            # libffi.8.dylib (not Apple's /usr/lib/libffi.dylib; its install
+            # name becomes @rpath/libffi.8.dylib below, with the others).
+            # Linux $$ORIGIN: the Makefile (make turns $$ into $, libtool's
+            # shell keeps the quoted \$ORIGIN)
+            case $platform in
+                linux)
+                    build_autotools libffi "$src" --prefix="$prefix" --libdir="$prefix/lib" --includedir="$prefix/include" \
+                        --enable-shared --disable-static --with-pic --disable-docs --disable-multi-os-directory \
+                        CC="$CC" CFLAGS="-O3 $prefix_map${gcc_c:+ $gcc_c}" LDFLAGS='-Wl,--disable-new-dtags,-rpath,\$$ORIGIN'
+                    lf=libffi.so.8 ;;
+                darwin)
+                    build_autotools libffi "$src" --prefix="$prefix" --libdir="$prefix/lib" --includedir="$prefix/include" \
+                        --enable-shared --disable-static --with-pic --disable-docs --disable-multi-os-directory \
+                        CC="$CC -arch $arch" CCAS="$CC -arch $arch" \
+                        CFLAGS="-O3 $prefix_map -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+                        LDFLAGS="-arch $arch -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -Wl,-rpath,@loader_path"
+                    lf=libffi.8.dylib ;;
+                *) die "libffi is built on Linux and macOS (Windows: MSYS2's libffi-8.dll; pins.txt)" ;;
+            esac
             rm -f "$prefix/lib/libffi.la"
-            [ -f "$prefix/lib/libffi.so.8" ] || die "libffi: no $prefix/lib/libffi.so.8"
+            [ -f "$prefix/lib/$lf" ] || die "libffi: no $prefix/lib/$lf"
             ;;
         pcre2)
             # static PIC, hidden (HAVE_VISIBILITY=OFF: PCRE2_EXPORT empty), inside libglib only
@@ -915,17 +929,9 @@ while read -r name path; do
                 -Dsysprof=disabled -Dintrospection=disabled -Dlibelf=disabled -Dglib_debug=disabled \
                 -Dgio_module_dir=/dev/null/gio-modules -Dsysconfdir=/etc -Dlocalstatedir=/var
             if [ "$platform" = darwin ]; then
-                # libffi: Apple's /usr/lib/libffi.dylib (decision D11; the
-                # libffi pin is Linux's), through a libffi.pc naming the SDK's
-                # headers (GLib asks pkg-config for libffi >= 3.0.0)
-                [ -f "$darwin_sdk/usr/include/ffi/ffi.h" ] || die "glib: no $darwin_sdk/usr/include/ffi/ffi.h (Apple's libffi)"
-                {
-                    echo "Name: libffi"
-                    echo "Description: Apple's libffi (/usr/lib/libffi.dylib), written by scripts/cairo-stack/build.sh for GLib"
-                    echo "Version: 3.4.0"
-                    echo "Cflags: -I$darwin_sdk/usr/include/ffi"
-                    echo "Libs: -lffi"
-                } > "$prefix/lib/pkgconfig/libffi.pc"
+                # libffi: the stack's libffi.8.dylib, through its own libffi.pc
+                # (decision D11), never Apple's /usr/lib/libffi.dylib
+                [ -f "$prefix/lib/pkgconfig/libffi.pc" ] || die "glib on darwin needs the stack's libffi (feature ffi): no $prefix/lib/pkgconfig/libffi.pc"
                 # libintl: the pinned proxy-libintl through GLib's own wrap (meson
                 # checks its source_hash), never Homebrew's libintl
                 pli=$(awk '$1 == "proxy-libintl" { print $2 }' "$work/archives.txt")
@@ -1369,8 +1375,7 @@ sel_names=$(selected | awk '{ print $1 }' | tr '\n' ' ')
     echo "    shared libraries but zlib, expat, PCRE2, libjpeg-turbo, bzip2, xz, zstd and OpenSSL's"
     echo "    libcrypto (static, PIC, hidden, linked into their users only); $prefix_map;"
     echo "    link flags: $link_args"
-    if is_selected libffi; then echo "    libffi: the shared libffi.so.8 of the VM and of GLib"; fi
-    if [ "$platform" = darwin ] && is_selected glib; then echo "    GLib: Apple's libffi (/usr/lib/libffi.dylib)"; fi
+    if is_selected libffi; then echo "    libffi: the shared $([ "$platform" = darwin ] && echo libffi.8.dylib || echo libffi.so.8) of the VM and of GLib"; fi
     if is_selected libgit2; then
         echo "    libgit2: HTTPS $([ "$platform" = linux ] && echo "OpenSSL-Dynamic (the system's libssl.so.3)" || echo SecureTransport),"
         echo "    SSH libssh2 (OpenSSL's libcrypto inside, no configuration file read), SHA1"

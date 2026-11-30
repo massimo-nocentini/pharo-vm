@@ -1,5 +1,6 @@
-/* probe-ffi.c: the shared libffi of a cairo stack (Linux libffi.so.8, Windows
- * libffi-8.dll), for scripts/cairo-stack/check.sh (docs/CairoStack.md).  It
+/* probe-ffi.c: the shared libffi of a cairo stack (Linux libffi.so.8, macOS
+ * libffi.8.dylib, Windows libffi-8.dll), for scripts/cairo-stack/check.sh
+ * (docs/CairoStack.md).  It
  * loads libffi by its absolute path and links nothing: the declarations below
  * are those of libffi 3.8's ffi.h and ffitarget.h for x86_64 and aarch64 (the
  * cif and the closure get room enough for any of them).

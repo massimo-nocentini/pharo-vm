@@ -2,14 +2,16 @@
 #   1. Emscripten: upstream libffi, which has a WebAssembly port, from its
 #      pinned archive in the directory of the libraries
 #      (cmake/emscripten/deps/libffi.cmake): no system libffi, nor binaries;
-#   2. the cairo stack's (feature ffi, always on with a bundle on Linux and
-#      MinGW: cmake/cairoStack.cmake sets PHARO_STACK_LIBFFI_LIBRARY): Linux
-#      <prefix>/lib/libffi.so.8, the one libffi of the process, which the
-#      stack's libgobject NEEDs too; MinGW the import library of the pinned
-#      MSYS2 libffi-8.dll.  The bundle step copies the shared library next to
-#      the VM;
-#   3. macOS: Apple's libffi (/usr/lib/libffi.dylib), on both architectures,
-#      through the SDK's libffi.tbd and usr/include/ffi;
+#   2. the cairo stack's (feature ffi, always on with a bundle on Linux, macOS
+#      and MinGW: cmake/cairoStack.cmake sets PHARO_STACK_LIBFFI_LIBRARY):
+#      Linux <prefix>/lib/libffi.so.8 and macOS <prefix>/lib/libffi.8.dylib
+#      (install name @rpath/libffi.8.dylib), the one libffi of the process,
+#      which the stack's libgobject links too; MinGW the import library of the
+#      pinned MSYS2 libffi-8.dll.  The bundle step copies the shared library
+#      next to the VM (macOS: Contents/MacOS/Plugins);
+#   3. macOS without the stack (BUILD_BUNDLE=OFF): Apple's libffi
+#      (/usr/lib/libffi.dylib), through the SDK's libffi.tbd and
+#      usr/include/ffi;
 #   4. the system's (find_package(FFI)), for builds without the stack
 #      (BUILD_BUNDLE=OFF, FreeBSD, OpenBSD, MSVC, Cygwin);
 #   5. the pharo-project fork (libffi 3.3 with a CMake build), pinned by commit
@@ -85,6 +87,10 @@ if(PHARO_STACK_LIBFFI_LIBRARY)
     set_target_properties(pharo_stack_ffi PROPERTIES
       IMPORTED_IMPLIB "${PHARO_STACK_LIBFFI_LIBRARY}"
       IMPORTED_LOCATION "${PHARO_STACK_BIN_DIR}/libffi-8.dll")
+  elseif(OSX)
+    set_target_properties(pharo_stack_ffi PROPERTIES
+      IMPORTED_LOCATION "${PHARO_STACK_LIBFFI_LIBRARY}"
+      IMPORTED_SONAME "@rpath/libffi.8.dylib")
   else()
     set_target_properties(pharo_stack_ffi PROPERTIES
       IMPORTED_LOCATION "${PHARO_STACK_LIBFFI_LIBRARY}"
@@ -99,7 +105,7 @@ if(PHARO_STACK_LIBFFI_LIBRARY)
 endif()
 
 if(OSX)
-  # 3. Apple's (FindFFI does not look into the SDK by itself)
+  # 3. Apple's, without the stack (FindFFI does not look into the SDK by itself)
   if(CMAKE_OSX_SYSROOT AND IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
     set(_pharo_sdk "${CMAKE_OSX_SYSROOT}")
   else()

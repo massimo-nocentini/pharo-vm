@@ -93,8 +93,9 @@ pixman 0.46.4 d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c p
 cairo 1.18.6 1c767308174337a74694da0f3ec069c271452163a1ef4540964c50c301f157d4 cairo-1.18.6.tar.xz https://www.cairographics.org/releases/cairo-1.18.6.tar.xz linux,darwin COPYING COPYING-LGPL-2.1 COPYING-MPL-1.1
 # unsigned: libffi publishes no signature.  Cross-checked 2026-11-30: MSYS2's PKGBUILD mingw-w64-libffi 3.8.2-1 (pinned below) pins the same SHA256.
 # 3.8.2 (2026-11-25) fixes 17 advisories of 3.8.1 (GHSA-rwpw-56v4-44r3 x86-64, GHSA-wc36-xxj4-cxh5 AArch64, GHSA-7qx4-vhpx-x6qm static
-#     trampolines, ...).  Linux only: the shared libffi.so.8 of the VM and of GLib; macOS uses Apple's /usr/lib/libffi.dylib (decision D11).
-libffi 3.8.2 a699fda2b090c4b46cb79cf60c4dacfce480eb05742c0de66acf3af174a47f92 libffi-3.8.2.tar.gz https://github.com/libffi/libffi/releases/download/v3.8.2/libffi-3.8.2.tar.gz linux LICENSE
+#     trampolines, ...).  Linux and macOS: the shared libffi of the VM and of GLib, one per process (libffi.so.8, libffi.8.dylib);
+#     macOS no longer uses Apple's /usr/lib/libffi.dylib (decision D11, changed 2026-11-30).
+libffi 3.8.2 a699fda2b090c4b46cb79cf60c4dacfce480eb05742c0de66acf3af174a47f92 libffi-3.8.2.tar.gz https://github.com/libffi/libffi/releases/download/v3.8.2/libffi-3.8.2.tar.gz linux,darwin LICENSE
 # signed-by A95536204A3BB489715231282A98E77EB6F24CA8 https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2.sig (Nicholas Wilson, signing subkey BACF71F10404D5761C09D392021DE40BFB63B406; gpgv good, 2026-11-19)
 pcre2 10.49 53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384 pcre2-10.49.tar.bz2 https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2 linux,darwin LICENCE.md
 # unsigned: a GitHub tag archive.  Its SHA256 is the source_hash of subprojects/proxy-libintl.wrap in glib-2.90.1.tar.xz (and of wrapdb proxy-libintl_0.5-1).

@@ -45,8 +45,7 @@
 #              file:// clone, TLS verification against a local openssl
 #              s_server, SSH host keys against a local sshd when there is
 #              one), probe-sdl.c (sdl2, sdl3: offscreen rendering; Linux and
-#              macOS), probe-archive.c (archive) and probe-ffi.c (Linux and
-#              Windows)
+#              macOS), probe-archive.c (archive) and probe-ffi.c (ffi)
 #
 # On a macOS bundle (an app) it also checks every Mach-O file under
 # Contents/MacOS, the stack's or not (the VM, its plugins, the stack's
@@ -288,7 +287,7 @@ denied_dll() {
 }
 # The private static copies: no symbol of theirs in a dynamic symbol table
 # (pcre2, libjpeg-turbo, zlib, expat, bzip2, xz, zstd and OpenSSL; libffi is
-# private on macOS, and shared on Linux, where only libffi.so.8 defines ffi_)
+# shared, and only libffi.so.8 or libffi.8.dylib defines ffi_)
 private_symbol_re='^(pcre2_|jpeg_|jinit_|jcopy_|inflate|deflate|crc32|adler32|zlibVersion$|zlibCompileFlags$|XML_|BZ2_|lzma_|ZSTD_|SSL_|EVP_|OPENSSL_|CRYPTO_|BN_)'
 private_symbol_what="pcre2_ jpeg_ jinit_ jcopy_, zlib, XML_, BZ2_ lzma_ ZSTD_, SSL_ EVP_ OPENSSL_ CRYPTO_ BN_"
 
@@ -845,14 +844,14 @@ check_build_strings() {
 
 # A prefix carries no header or archive of the private static copies (they
 # stay in <work>/static, or <work>/stage/openssl; <prefix>/include feeds the
-# CairoPlugin's include path).  libffi is shared on Linux: its ffi.h is the
-# VM's (D11); on macOS the VM and GLib use Apple's.
+# CairoPlugin's include path).  libffi is shared on Linux and macOS: its
+# ffi.h is the VM's (D11).
 check_no_private_files() {
     ffi_h=-name\ ffi.h
-    if [ "$platform" = linux ] && in_platform_libs libffi; then
+    if in_platform_libs libffi; then
         test -f "$dir/include/ffi.h" && test -f "$dir/include/ffitarget.h"; check $? "the shared libffi's ffi.h and ffitarget.h in $dir/include (the VM's)"
     fi
-    if [ "$platform" = linux ] && { in_platform_libs libffi || ! unbundled ffi || ! unbundled pango || ! unbundled poppler; }; then
+    if in_platform_libs libffi || ! unbundled ffi || ! unbundled pango || ! unbundled poppler; then
         ffi_h=-name\ ffi-no-such.h
     fi
     # shellcheck disable=SC2086
@@ -1262,7 +1261,7 @@ run_probe_archive() {
     rm -rf "$pa_t"
 }
 
-# run_probe_ffi <library>: probe-ffi.c (Linux, Windows)
+# run_probe_ffi <library>: probe-ffi.c (Linux, macOS, Windows)
 run_probe_ffi() {
     [ "$probe" = yes ] || { echo "skip probe-ffi (--no-probe)"; return 0; }
     pf_t=$(mktemp -d "${TMPDIR:-/tmp}/cairo-check-ffi.XXXXXX")
@@ -1272,7 +1271,7 @@ run_probe_ffi() {
     rc=$?
     echo "$out" | sed 's/^/    /'
     v=$(echo "$out" | sed -n 's/^version //p')
-    case $platform in linux) pin=$(pin_version libffi) ;; *) pin=$(awk -v e="$env" '$1 == "msys2" && $2 == e && $4 ~ /-libffi$/ { print $5; exit }' "$pins") ;; esac
+    case $platform in linux|darwin) pin=$(pin_version libffi) ;; *) pin=$(awk -v e="$env" '$1 == "msys2" && $2 == e && $4 ~ /-libffi$/ { print $5; exit }' "$pins") ;; esac
     case $v in
         skipped*) echo "    ffi_get_version is not exported: the version is not checked" ;;
         *) case $pin in "$v"|"$v"-*) ok "ffi_get_version() $v = the pin $pin" ;; *) fail "ffi_get_version() $v is not the pin $pin" ;; esac ;;
@@ -1366,6 +1365,7 @@ check_darwin() {
     in_platform_libs SDL2 && names="$names libSDL2-2.0.0.dylib"
     in_platform_libs SDL3 && names="$names libSDL3.0.dylib"
     in_platform_libs libarchive && names="$names libarchive.13.dylib"
+    in_platform_libs libffi && names="$names libffi.8.dylib"
     for n in $names; do
         [ -e "$lib/$n" ]; check $? "$n exists"
     done
@@ -1384,6 +1384,8 @@ check_darwin() {
                    *) sys_re='/usr/lib/lib(z|expat|bz2)\.' ;; esac
         sysz=$(echo "$deps" | grep -E "$sys_re" | tr '\n' ' ')
         [ -z "$sysz" ]; check $? "$n links zlib statically, no system zlib, expat or bz2${sysz:+ ($sysz)}"
+        # one libffi per process (D11): the stack's, never Apple's
+        ! echo "$deps" | grep -q '^/usr/lib/libffi'; check $? "$n does not link Apple's /usr/lib/libffi.dylib"
         otool -l "$f" | awk '/cmd LC_RPATH/ { r = 1 } r && /path / { print $2; r = 0 }' | grep -qx '@loader_path'; check $? "$n LC_RPATH @loader_path"
         m=$(otool -l "$f" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit } /LC_VERSION_MIN_MACOSX/ { v = 1 } v && $1 == "version" { print $2; exit }')
         echo "    $n minos $m"
@@ -1397,8 +1399,9 @@ check_darwin() {
             c=$(nm -gU "$f" | awk '$3 ~ /^_FT_/' | wc -l | tr -d ' ')
             [ "$c" = 0 ]; check $? "$n defines no FT_ symbol ($c)" ;;
         esac
-        p=$(nm -gU "$f" | awk '{ sub(/^_/, "", $3); print $3 }' | grep -E -e "$private_symbol_re" -e '^ffi_' | sort -u | tr '\n' ' ')
-        [ -z "$p" ]; check $? "$n: no symbol of a private copy (ffi_ $private_symbol_what) defined${p:+: $p}"
+        case $n in libffi.*) ffi_re='^ffi-only-in-libffi$' ;; *) ffi_re='^ffi_' ;; esac
+        p=$(nm -gU "$f" | awk '{ sub(/^_/, "", $3); print $3 }' | grep -E -e "$private_symbol_re" -e "$ffi_re" | sort -u | tr '\n' ' ')
+        [ -z "$p" ]; check $? "$n: no symbol of a private copy (ffi_ but in libffi, $private_symbol_what) defined${p:+: $p}"
     done
     darwin_deps "$lib"
     cairo_f=$lib/libcairo.2.dylib
@@ -1444,12 +1447,16 @@ check_darwin() {
         fi
     fi
     check_absent "no library of a feature that is not bundled" "$lib" "$(unbundled_globs)"
-    # Apple's libffi (D11), no shared zlib or OpenSSL (D8, D10), and of
-    # libgit2, libssh2, SDL and libarchive only the stack's names (none of
-    # the files.pharo.org libgit2-1.9.1.9.dylib, libgit2-1.9.dylib or
-    # libarchive.13.8.9.dylib)
-    check_absent "no libffi (Apple's), no shared zlib or OpenSSL, no http-parser" "$lib" \
-        'libffi* libssl* libcrypto* libz.* libhttp_parser*'
+    # no shared zlib or OpenSSL (D8, D10), and of libgit2, libssh2, SDL,
+    # libarchive and libffi only the stack's names (none of the files.pharo.org
+    # libgit2-1.9.1.9.dylib, libgit2-1.9.dylib or libarchive.13.8.9.dylib, nor
+    # the libffi.dylib of the pharo-project fork)
+    check_absent "no shared zlib or OpenSSL, no http-parser" "$lib" \
+        'libssl* libcrypto* libz.* libhttp_parser*'
+    if in_platform_libs libffi; then
+        if [ "$mode" = bundle ]; then check_family "$lib" 'libffi*' libffi.8.dylib
+        else check_family "$lib" 'libffi*' libffi.8.dylib libffi.dylib; fi
+    fi
     g_v=$(pin_version libgit2); g_mm=$(echo "$g_v" | cut -d. -f1,2)
     if [ "$mode" = bundle ]; then
         # the names the images load: Pharo 14 and 15 libgit2-1.9.1.9.0.dylib,
@@ -1503,10 +1510,11 @@ check_darwin() {
         check_notices "$(notices_dir "$nd" "$dir")" $platform_libs
         has_git_or_none && check_patches "$(notices_dir "$nd" "$dir")"
         [ -d "$dir/Contents/MacOS" ] && check_app_dependencies "$dir"
-        # the VM's FFI is Apple's libffi (D11)
+        # the VM's FFI is the stack's libffi.8.dylib (D11), not Apple's
         f=$lib/libPharoVMCore.dylib
         if [ -e "$f" ]; then
-            otool -L "$f" | awk 'NR > 1 { print $1 }' | grep -qx '/usr/lib/libffi.dylib'; check $? "libPharoVMCore.dylib links /usr/lib/libffi.dylib"
+            vm_ffi=$(otool -L "$f" | awk 'NR > 1 { print $1 }' | grep 'libffi' | tr '\n' ' ')
+            [ "$vm_ffi" = "@rpath/libffi.8.dylib " ]; check $? "libPharoVMCore.dylib links @rpath/libffi.8.dylib only (${vm_ffi:-no libffi})"
         else
             echo "    no libPharoVMCore.dylib in $lib: its libffi is not checked"
         fi
@@ -1523,6 +1531,7 @@ check_darwin() {
     in_platform_libs SDL2 && [ -e "$lib/libSDL2-2.0.0.dylib" ] && run_probe_sdl 2 "$lib/libSDL2-2.0.0.dylib"
     in_platform_libs SDL3 && [ -e "$lib/libSDL3.0.dylib" ] && run_probe_sdl 3 "$lib/libSDL3.0.dylib"
     in_platform_libs libarchive && [ -e "$lib/libarchive.13.dylib" ] && run_probe_archive "$lib/libarchive.13.dylib"
+    in_platform_libs libffi && [ -e "$lib/libffi.8.dylib" ] && run_probe_ffi "$lib/libffi.8.dylib"
     return 0
 }
 
@@ -1538,6 +1547,11 @@ darwin_deps() {
     dd_f=$1/libgit2.$(pin_version libgit2 | cut -d. -f1,2).dylib
     if in_platform_libs libgit2 && [ -e "$dd_f" ]; then
         otool -L "$dd_f" | awk 'NR > 1 { print $1 }' | grep -qx '@rpath/libssh2.1.dylib'; check $? "libgit2 loads @rpath/libssh2.1.dylib"
+    fi
+    # GObject's closures: the stack's libffi (D11)
+    dd_f=$1/libgobject-2.0.0.dylib
+    if in_platform_libs glib && in_platform_libs libffi && [ -e "$dd_f" ]; then
+        otool -L "$dd_f" | awk 'NR > 1 { print $1 }' | grep -qx '@rpath/libffi.8.dylib'; check $? "libgobject loads @rpath/libffi.8.dylib"
     fi
 }
 

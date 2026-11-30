@@ -51,8 +51,8 @@ include(cmake/cairoStack.cmake)
 
 macro(add_third_party_dependencies_per_platform)
   # cairo, FreeType, libgit2 (with libssh2), SDL2, SDL3 and libarchive: the
-  # pinned stack, when it is on (cmake/cairoStack.cmake); the VM's libffi is
-  # Apple's (cmake/importLibFFI.cmake)
+  # pinned stack, when it is on (cmake/cairoStack.cmake), and the VM's libffi,
+  # the stack's libffi.8.dylib (cmake/importLibFFI.cmake)
   pharo_cairo_stack_attach()
 
   if(${FEATURE_LIB_GIT2})
@@ -71,8 +71,8 @@ endmacro()
 macro(configure_installables INSTALL_COMPONENT)
   set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/build/dist")
   
-  # the libffi of the pharo-project fork, only when the SDK has none
-  # (cmake/importLibFFI.cmake: Apple's otherwise)
+  # the libffi of the pharo-project fork, only without the stack and when the
+  # SDK has none (cmake/importLibFFI.cmake: the stack's, else Apple's)
   if(PHARO_LIBFFI_FORK)
 	install(
 		DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/build/libffi/install/lib/"

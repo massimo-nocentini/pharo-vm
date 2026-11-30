@@ -9,9 +9,10 @@
 # with libssh2, OpenSSL inside libssh2 on Linux and macOS, MSYS2's libcrypto
 # on Windows), sdl2 (FEATURE_LIB_SDL2), sdl3 (FEATURE_LIB_SDL3, ON when the
 # option is not defined), archive (FEATURE_LIB_ARCHIVE, Linux and macOS: not
-# bundled on Windows), and ffi (Linux and MinGW, always: the libffi that the
-# VM links; macOS uses Apple's).  The feature map (which pins each feature
-# needs) is the same here, in scripts/cairo-stack/build.sh and in check.sh.
+# bundled on Windows), and ffi (always: the libffi that the VM links, Linux
+# libffi.so.8, macOS libffi.8.dylib, MinGW MSYS2's libffi-8.dll).  The
+# feature map (which pins each feature needs) is the same here, in
+# scripts/cairo-stack/build.sh and in check.sh.
 #
 # Included by cmake/Linux.cmake, cmake/Darwin.cmake and, for MinGW (MSYS2),
 # cmake/Windows.cmake, at the top level of the configure, before
@@ -31,8 +32,8 @@
 #
 # The stack is active with BUILD_BUNDLE on, on Linux, macOS or MinGW, when
 # FEATURE_LIB_CAIRO, FEATURE_LIB_FREETYPE2, FEATURE_LIB_GIT2, FEATURE_LIB_SDL2,
-# FEATURE_LIB_SDL3 or (not on MinGW) FEATURE_LIB_ARCHIVE is on, and always on
-# Linux and MinGW (the VM links its libffi).  FreeType, the stack's core, is
+# FEATURE_LIB_SDL3 or (not on MinGW) FEATURE_LIB_ARCHIVE is on, and always
+# (the VM links its libffi).  FreeType, the stack's core, is
 # then bundled even with FEATURE_LIB_FREETYPE2 off; cairo only with
 # FEATURE_LIB_CAIRO.  When it is active:
 #   - without PHARO_CAIRO_STACK_DIR, the guard (pharo_cairo_stack_guard) checks
@@ -72,7 +73,8 @@
 #   - for the VM's own files (cmake/importLibFFI.cmake, cmake/import*.cmake,
 #     cmake/Windows.cmake): PHARO_STACK_LIBFFI_INCLUDE_DIR and
 #     PHARO_STACK_LIBFFI_LIBRARY (Linux: <prefix>/include and
-#     <prefix>/lib/libffi.so.8; MinGW: <prefix>/include and
+#     <prefix>/lib/libffi.so.8; macOS: <prefix>/include and
+#     <prefix>/lib/libffi.8.dylib; MinGW: <prefix>/include and
 #     <prefix>/lib/libffi.dll.a; empty elsewhere), PHARO_STACK_PROVIDES_GIT2,
 #     PHARO_STACK_PROVIDES_SDL2, PHARO_STACK_PROVIDES_SDL3 and
 #     PHARO_STACK_PROVIDES_ARCHIVE (ON when the bundle gets that library from
@@ -157,9 +159,12 @@ set(PHARO_CAIRO_STACK_DARWIN_FILES
     "pango@pango|?libpango-1.0.dylib|libpango-1.0.0.dylib|?libpangocairo-1.0.dylib|libpangocairo-1.0.0.dylib"
     # Poppler's own fontconfig (macOS: D5 of the design, docs/CairoStack.md)
     "fontconfig@poppler|?libfontconfig.dylib|libfontconfig.1.dylib"
+    # the VM's libffi, which libgobject links too (one libffi per process;
+    # no unversioned libffi.dylib, as no libffi.so on Linux)
+    "libffi@ffi,pango,poppler|libffi.8.dylib"
     "poppler@poppler|libpoppler.*.dylib|libpoppler-glib.8.dylib|?libpoppler-glib.8.*.dylib|?libpoppler-glib.dylib"
     # libgit2 (install name @rpath/libgit2.<major.minor>.dylib) loads libssh2,
-    # which holds OpenSSL's libcrypto (static, hidden); no libffi (Apple's)
+    # which holds OpenSSL's libcrypto (static, hidden)
     "libssh2@git|libssh2.1.dylib|?libssh2.1.*.dylib|libssh2.dylib"
     "libgit2@git|libgit2.*.dylib"
     # OSWindow loads libSDL2.dylib (-> libSDL2-2.0.dylib -> libSDL2-2.0.0.dylib)
@@ -331,7 +336,7 @@ function(pharo_cairo_stack_guard outError outDirs)
     endif()
     # make: libffi (autotools), OpenSSL (git) and bzip2 (archive)
     set(need_make OFF)
-    if((platform STREQUAL "linux" AND "ffi" IN_LIST A_FEATURES) OR git OR "archive" IN_LIST A_FEATURES)
+    if((NOT platform STREQUAL "mingw" AND "ffi" IN_LIST A_FEATURES) OR git OR "archive" IN_LIST A_FEATURES)
         set(need_make ON)
     endif()
     set(need_cxx OFF)
@@ -464,7 +469,7 @@ function(pharo_cairo_stack_guard outError outDirs)
                 string(APPEND how "; gperf (Poppler's fontconfig): Xcode's command-line tools have /usr/bin/gperf, else brew install gperf")
             endif()
             if(need_make OR git)
-                string(APPEND how "; make, perl, git: Xcode's command-line tools (OpenSSL, bzip2; the patches)")
+                string(APPEND how "; make, perl, git: Xcode's command-line tools (libffi, OpenSSL, bzip2; the patches)")
             endif()
         endif()
         set(${outError} "not on PATH: ${m}; ${how}" PARENT_SCOPE)
@@ -1257,6 +1262,8 @@ scripts/cairo-stack/build.sh.")
             list(APPEND replaced_globs libSDL2-2.0.so.0.[0-9] libSDL2-2.0.so.0.[0-9].* libSDL2-2.0.so.0.1[0-9]* libSDL2-2.0.so.0.2[0-9][0-9][0-9]*)
         endif()
     elseif(PCS_PLATFORM STREQUAL "darwin")
+        # the libffi.dylib of the pharo-project fork (x86_64, before D11)
+        list(APPEND replaced_globs libffi.dylib libffi.[0-7].dylib)
         if("git" IN_LIST features)
             list(APPEND replaced_globs libgit2-1.9.dylib libgit2-1.9.1.9.dylib libssl* libcrypto* libhttp_parser*)
         endif()
@@ -1417,11 +1424,11 @@ if(FEATURE_LIB_ARCHIVE AND NOT _pcs_platform STREQUAL "mingw")
     set(_pcs_archive ON)
 endif()
 
-# Active: a bundle, and a library of the stack to bundle.  On Linux and MinGW
-# always, since the VM links the stack's libffi (feature ffi); macOS's VM uses
-# Apple's libffi.
+# Active: a bundle, and a library of the stack to bundle.  On Linux, macOS
+# and MinGW always, since the VM links the stack's libffi (feature ffi).
 if(BUILD_BUNDLE AND (FEATURE_LIB_CAIRO OR FEATURE_LIB_FREETYPE2 OR FEATURE_LIB_GIT2 OR FEATURE_LIB_SDL2
-        OR _pcs_sdl3 OR _pcs_archive OR _pcs_platform STREQUAL "linux" OR _pcs_platform STREQUAL "mingw"))
+        OR _pcs_sdl3 OR _pcs_archive OR _pcs_platform STREQUAL "linux" OR _pcs_platform STREQUAL "darwin"
+        OR _pcs_platform STREQUAL "mingw"))
     if(FEATURE_LIB_CAIRO AND NOT FEATURE_LIB_FREETYPE2)
         message(FATAL_ERROR "FEATURE_LIB_CAIRO=ON with FEATURE_LIB_FREETYPE2=OFF: the cairo stack bundles "
             "FreeType, since cairo-ft needs the image's FreeType (one FreeType for both, docs/CairoStack.md). "
@@ -1435,7 +1442,7 @@ if(BUILD_BUNDLE AND (FEATURE_LIB_CAIRO OR FEATURE_LIB_FREETYPE2 OR FEATURE_LIB_G
     if(FEATURE_LIB_POPPLER)
         list(APPEND PHARO_CAIRO_STACK_FEATURES poppler)
     endif()
-    if(_pcs_platform STREQUAL "linux" OR _pcs_platform STREQUAL "mingw")
+    if(_pcs_platform STREQUAL "linux" OR _pcs_platform STREQUAL "darwin" OR _pcs_platform STREQUAL "mingw")
         list(APPEND PHARO_CAIRO_STACK_FEATURES ffi)
     endif()
     if(FEATURE_LIB_GIT2)
@@ -1695,6 +1702,10 @@ ${_pcs_env}exec sh ${_q_script} ${_pcs_args} \"\$@\"
             if("pango" IN_LIST PHARO_CAIRO_STACK_FEATURES OR "poppler" IN_LIST PHARO_CAIRO_STACK_FEATURES)
                 list(APPEND _pcs_byproducts "${_pcs_prefix}/lib/libglib-2.0.0.dylib" "${_pcs_prefix}/lib/libgobject-2.0.0.dylib")
             endif()
+            if("ffi" IN_LIST PHARO_CAIRO_STACK_FEATURES)
+                # the VM links it (PHARO_STACK_LIBFFI_LIBRARY)
+                list(APPEND _pcs_byproducts "${_pcs_prefix}/lib/libffi.8.dylib" "${_pcs_prefix}/include/ffi.h")
+            endif()
             if("pango" IN_LIST PHARO_CAIRO_STACK_FEATURES)
                 list(APPEND _pcs_byproducts "${_pcs_prefix}/lib/libpango-1.0.0.dylib" "${_pcs_prefix}/lib/libpangocairo-1.0.0.dylib")
             endif()
@@ -1746,6 +1757,8 @@ ${_pcs_env}exec sh ${_q_script} ${_pcs_args} \"\$@\"
         set(PHARO_STACK_LIBFFI_INCLUDE_DIR "${_pcs_prefix}/include")
         if(PHARO_CAIRO_STACK_PLATFORM STREQUAL "linux")
             set(PHARO_STACK_LIBFFI_LIBRARY "${_pcs_prefix}/lib/libffi.so.8")
+        elseif(PHARO_CAIRO_STACK_PLATFORM STREQUAL "darwin")
+            set(PHARO_STACK_LIBFFI_LIBRARY "${_pcs_prefix}/lib/libffi.8.dylib")
         else()
             set(PHARO_STACK_LIBFFI_LIBRARY "${_pcs_prefix}/lib/libffi.dll.a")
         endif()
