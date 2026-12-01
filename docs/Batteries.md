@@ -58,6 +58,8 @@ It opens once: the class asks for it when it starts in a session with `--interac
 On a VM without the CMarkPlugin it shows the source of the text.
 When a project is added to `load.st`, add it to `welcome.md`, and to the names that `smoke.st` looks for there.
 
+The section "Bundled libraries" of `welcome.md` holds a table of every library that the VM bundles or compiles in: its version, the archive of its source (a link), and where it is (the plugin, or Linux, macOS and Windows; for Windows the version of MSYS2's package when Windows takes the library from MSYS2, and at the end the MSYS2 packages that only Windows bundles, the C/C++ runtime among them, linked to their source packages). `packaging/batteries/welcome/libraries.sh` writes it from the pins, between two markers of `welcome.md` (CommonMark link reference definitions, `[//]: # (...)`, which cmark-gfm parses and nothing draws): the libraries of the plugins from `cmake/simdjson.cmake`, `simdutf.cmake`, `cmark.cmake`, `simdcsv.cmake` and `timsort.cmake`, and the cairo stack from `cmake/cairo-stack/pins.txt`, its patches counted. `libraries.sh` prints the table, `libraries.sh --write` puts it into `welcome.md`, and `libraries.sh --check`, which the batteries job runs first, fails with the difference when `welcome.md` is not up to date: after a bump of a pin, run `--write`.
+
 ## Building it
 
     sh packaging/batteries/build.sh <vm-dir> Pharo15.0-SNAPSHOT.build.117.sha.053a562682.arch.64bit.zip PharoBatteries.zip

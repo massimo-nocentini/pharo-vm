@@ -1660,6 +1660,12 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/$(basename "$PHARO15_URL")" "$PHARO15_URL"
           echo "$PHARO15_SHA256  $RUNNER_TEMP/$(basename "$PHARO15_URL")" | sha256sum -c -
 
+      # The table of the libraries on the welcome page is the one of the
+      # pins (cmake/cairo-stack/pins.txt and the plugins' cmake/*.cmake): a
+      # bump runs libraries.sh --write (docs/Batteries.md)
+      - name: Check the libraries of the welcome page
+        run: sh packaging/batteries/welcome/libraries.sh --check
+
       # <version> as cmake/versionExtraction.cmake makes it (the last
       # release tag and the short commit), without the count of commits, as
       # the names of the VM zips have it
