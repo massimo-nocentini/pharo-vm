@@ -25,6 +25,39 @@
 * WebAssembly: a fast interpreter, written by hand, runs in front of the generated one, which keeps the rare bytecodes (`WASM_FAST_INTERP`), the modules compute their addresses in 32 bits (`WASM_TUNE=NARROW`), and the node VM has a 32-bit memory as the web VM (`WASM_NODE_MEMORY64=2`), all by default: the web VM is 1.2 to 1.4 times as fast in Chromium and 1.6 to 1.8 in Firefox, and the node VM 1.4 to 1.7; `make wasm WASM_FAST_INTERP=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1` builds the VMs of before, whose node VM traps on a stray pointer. Needs python3 (docs/WebAssembly.md, Faster interpreters)
 * Pango 1.58.2 with PangoCairo (GLib 2.90.1, FriBidi 1.0.18, HarfBuzz 15.2.0) and Poppler 26.11.0 with poppler-glib in the cairo stack of the native VMs, for the image's uFFI bindings libpangocairo.st and libpoppler.st: options `FEATURE_LIB_PANGO` and `FEATURE_LIB_POPPLER` (both on; Poppler is GPL, distributed under GPL-3.0, and `-DFEATURE_LIB_POPPLER=OFF` builds a VM without it), checked by `scripts/cairo-stack/check.sh` and `tests/cairo-stack/ci-text.st` (docs/PangoPoppler.md, docs/CairoStack.md)
 
+## v12.0.8-beta
+
+* Updating the cmake process to use P14 and pharo-12 VMs by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1166
+* Avoid strict-aliasing UB in asIEEE64BitWord and asIEEE32BitWord by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1137
+* Bound the fatal-signal crash report with a watchdog so it cannot hang forever by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1108
+* Always inline segmentMetadataFile:inImage: to avoid dangling stack pointer by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1134
+* Declare size as usqInt in two-way become validation by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1133
+* Remove remaining ceShortCutTrace* methods and simulation guard by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1132
+* Avoid left-shifting negative signed int in JPEG jdphuff by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1131
+* Adding a new portable primitive for Getting Environment Variables by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1224
+* Avoid leaving GWLP_USERDATA dirty on failure in enableDebugWindowMenu by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1216
+* Fixing tests to run in Pharo14 by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1225
+* Resolving conflicts by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1226
+* Signed 64-bit JIT reads corrupt values outside the SmallInteger range by @lopezca in https://github.com/pharo-project/pharo-vm/pull/1122
+* Fix/issue 1112 - VM crashes with ACCESS VIOLATION when JIT code zone address (0x320000000) is pre-occupied by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1162
+* Fix stale perm remembered set arrays in multi-pass compaction by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1127
+* Use mmap to load the PermSpace (port of #1043 to Pharo 12) by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1163
+* Follow forwarders in perm objects when rebuilding perm remembered sets by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1146
+* Apply the write barrier to permspace destinations in primitiveStringReplace by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1150
+* Follow permspace forwarders in the large-object branch of markLoopFrom: by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1149
+* Fix three small permspace defects: profileSemaphore follow, permspace clone remembered set, sanity check flags by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1155
+* Do not follow the selector of a freed method in followForwardedMethods by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1156
+* Do not fill the perm remembered sets while moving all old objects by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1157
+* Create the mourn queue on demand when queueing a mourner by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1167
+* Mark obj stack pages allocated between marking and sweeping by @VincentBlondeau in https://github.com/pharo-project/pharo-vm/pull/1168
+* Reordering methods to follow Tonel order by @tesonep in https://github.com/pharo-project/pharo-vm/pull/1227
+* Fix NULL checks, int-to-pointer returns, and Win32 empty env var handling in vmGetEnv by @takano32 in https://github.com/pharo-project/pharo-vm/pull/1229
+
+### New Contributors
+* @lopezca made their first contribution in https://github.com/pharo-project/pharo-vm/pull/1122
+
+**Full Changelog**: https://github.com/pharo-project/pharo-vm/compare/v12.0.7-beta...v12.0.8-beta
+
 ## v12.0.7-beta
 
 * jit.h: flush the instruction cache on RISC-V by @QDucasse in https://github.com/pharo-project/pharo-vm/pull/1124
