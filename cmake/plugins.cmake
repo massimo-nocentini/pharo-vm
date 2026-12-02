@@ -473,8 +473,11 @@ if(FEATURE_PLUGIN_PCRE2)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/pcre2.cmake)
     set(pc_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/PCRE2Plugin)
     add_vm_plugin(PCRE2Plugin FALSE FALSE)              # globs src/common/*.c; a builtin STATIC lib on Emscripten
-    # the engine: the files that include pcre2.h (never PCRE2's config.h nor pcre2_internal.h)
-    target_sources(PCRE2Plugin PRIVATE ${pc_dir}/src/engine/pcEngine.c)
+    # the engine (src/engine): pcEngine.c, pcWidth8.c and pcWidth32.c include pcre2.h (never PCRE2's
+    # config.h nor pcre2_internal.h); pcWidth.inc is the width-generic part they include
+    target_sources(PCRE2Plugin PRIVATE ${pc_dir}/src/engine/pcEngine.c ${pc_dir}/src/engine/pcWidth8.c
+        ${pc_dir}/src/engine/pcWidth32.c ${pc_dir}/src/engine/pcTrack.c ${pc_dir}/src/engine/pcTable.c
+        ${pc_dir}/src/engine/pcClock.c)
     target_include_directories(PCRE2Plugin BEFORE PRIVATE ${pharo_pcre2_gen})      # pcre2.h only
     target_compile_definitions(PCRE2Plugin PRIVATE PCRE2_STATIC PHARO_PCRE2_VERSION="${PHARO_PCRE2_VERSION}")
     target_link_libraries(PCRE2Plugin PRIVATE pharo_pcre2_8 pharo_pcre2_32)

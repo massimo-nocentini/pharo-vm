@@ -1,7 +1,12 @@
 /* pcEngine.c -- the width-independent part of the PCRE2Plugin's engine: the
- * module's life cycle (pc_init, pc_shutdown) and what primitiveInfo answers
- * (pc_info).  It includes pcre2.h with PCRE2_CODE_UNIT_WIDTH 0, so it names
- * every PCRE2 function with its width suffix (_8 or _32).
+ * module's life cycle (pc_init, pc_shutdown), what primitiveInfo and
+ * primitiveStatistics answer, the budgets, the checks of the compile
+ * arguments, the conversion of patterns to the width of their mode, the
+ * handle table's codes (compile, free, free-all, name table), PCRE2's
+ * error messages and the UTF-8 helpers.  It dispatches to the width files
+ * (pcWidth8.c, pcWidth32.c).  It includes pcre2.h with
+ * PCRE2_CODE_UNIT_WIDTH 0, so it names every PCRE2 function with its width
+ * suffix (_8 or _32).
  *
  * The JIT state is decided once per load, in pc_init:
  *   - PC_JIT_NOT_BUILT when the libraries have no JIT (PCRE2_CONFIG_JIT
@@ -14,6 +19,14 @@
  *     0 gives PC_JIT_WORKS, any error PC_JIT_NO_MEMORY.  The unused
  *     executable memory is released at once, then (macOS arm64) the thread
  *     is put back in executable mode for the Cogit.
+ *
+ * Budgets (SPEC 3.7): the compiled budget bounds the C bytes of the live
+ * codes plus their JIT code; the transient budget bounds what one call
+ * allocates besides (compile workspace, converted patterns, match data,
+ * heap frames).  A compile may use cap = live + remaining compiled budget +
+ * transient budget; the new code is then charged (C bytes it kept +
+ * PCRE2_INFO_JITSIZE) and refused with PC_OVER_BUDGET when that exceeds the
+ * remaining compiled budget.
  */
 
 #ifndef PCRE2_CODE_UNIT_WIDTH
@@ -33,15 +46,56 @@
 # define PHARO_PCRE2_VERSION "10.49"
 #endif
 
+/* The compile options the image may pass (SPEC 3.9.3); MATCH_INVALID_UTF in
+   the UTF modes only.  UTF, NEVER_UTF, NO_UTF_CHECK, AUTO_CALLOUT,
+   NEVER_BACKSLASH_C and USE_OFFSET_LIMIT are refused: the plugin sets the
+   ones it wants itself. */
+#define PC_COMPILE_ALLOWED (PCRE2_ALLOW_EMPTY_CLASS | PCRE2_ALT_BSUX | PCRE2_CASELESS | PCRE2_DOLLAR_ENDONLY \
+	| PCRE2_DOTALL | PCRE2_DUPNAMES | PCRE2_EXTENDED | PCRE2_FIRSTLINE | PCRE2_MATCH_UNSET_BACKREF \
+	| PCRE2_MULTILINE | PCRE2_NEVER_UCP | PCRE2_NO_AUTO_CAPTURE | PCRE2_NO_AUTO_POSSESS \
+	| PCRE2_NO_DOTSTAR_ANCHOR | PCRE2_NO_START_OPTIMIZE | PCRE2_UCP | PCRE2_UNGREEDY | PCRE2_ALT_CIRCUMFLEX \
+	| PCRE2_ALT_VERBNAMES | PCRE2_EXTENDED_MORE | PCRE2_LITERAL | PCRE2_ALT_EXTENDED_CLASS \
+	| PCRE2_ENDANCHORED | PCRE2_ANCHORED | PCRE2_MATCH_INVALID_UTF)
+/* The extra options (context word [4]); ALLOW_SURROGATE_ESCAPES in the UTF
+   modes only; ALLOW_LOOKAROUND_BSK is refused (it lets \K make start > end) */
+#define PC_EXTRA_ALLOWED (PCRE2_EXTRA_ALLOW_SURROGATE_ESCAPES | PCRE2_EXTRA_BAD_ESCAPE_IS_LITERAL \
+	| PCRE2_EXTRA_MATCH_WORD | PCRE2_EXTRA_MATCH_LINE | PCRE2_EXTRA_ESCAPED_CR_IS_LF | PCRE2_EXTRA_ALT_BSUX \
+	| PCRE2_EXTRA_CASELESS_RESTRICT | PCRE2_EXTRA_ASCII_BSD | PCRE2_EXTRA_ASCII_BSS | PCRE2_EXTRA_ASCII_BSW \
+	| PCRE2_EXTRA_ASCII_POSIX | PCRE2_EXTRA_ASCII_DIGIT | PCRE2_EXTRA_PYTHON_OCTAL | PCRE2_EXTRA_NO_BS0 \
+	| PCRE2_EXTRA_NEVER_CALLOUT | PCRE2_EXTRA_TURKISH_CASING)
+
 static int initialised;
-static uint64_t loadSeed;
 static uint32_t jitState;
+static uint32_t probedJitState;
 static uint64_t compiledBudget = PC_COMPILED_BUDGET;
 static uint64_t transientBudget = PC_TRANSIENT_BUDGET;
+static uint64_t compiledBytes;		/* C bytes of the live codes */
+static uint64_t jitBytes;		/* their JIT code */
+static size_t jitFreed8, jitFreed32;	/* JIT bytes freed since the last sweep, per width */
+static uint32_t parensCap = (uint32_t)PC_PARENS_CAP;
 static char pcre2Version[32];
 static char jitTarget[96];
 static char unicodeVersion[32];
 static uint32_t linkSize;
+static int depth;			/* engine calls in progress (single-threaded: 0 or 1) */
+static uint32_t nested;			/* calls that found depth > 0 */
+static uintptr_t stackBase;		/* the address pc_compile recorded for the guard */
+
+PC_API uint64_t pc_stat[PC_STAT_SLOTS];
+
+static void
+enter(void)
+{
+	if (depth++ != 0) {
+		nested++;
+	}
+}
+
+static void
+leave(void)
+{
+	depth--;
+}
 
 /* A string of PCRE2_CONFIG_* into buf, or "" */
 static void
@@ -65,6 +119,17 @@ jitDisabledByEnvironment(void)
 	return value != NULL && value[0] != 0 && strcmp(value, "0") != 0;
 }
 
+/* 1 when the process can map executable memory (the JIT is built) */
+static int
+jitProbe(void)
+{
+	int ok = pcre2_jit_compile_8(NULL, PCRE2_JIT_TEST_ALLOC) == 0;
+
+	pcre2_jit_free_unused_memory_8(NULL);
+	PC_JIT_EXEC_MODE();
+	return ok;
+}
+
 PC_API int
 pc_init(uint64_t seed)
 {
@@ -74,7 +139,6 @@ pc_init(uint64_t seed)
 	if (initialised) {
 		return 0;
 	}
-	loadSeed = seed;
 	configString(PCRE2_CONFIG_VERSION, pcre2Version, sizeof pcre2Version);
 	if ((space = strchr(pcre2Version, ' ')) != NULL) {
 		*space = 0;	/* "10.49 2026-09-28" -> "10.49" */
@@ -94,13 +158,58 @@ pc_init(uint64_t seed)
 		if (jitDisabledByEnvironment()) {
 			jitState = PC_JIT_DISABLED;
 		} else {
-			jitState = pcre2_jit_compile_8(NULL, PCRE2_JIT_TEST_ALLOC) == 0 ? PC_JIT_WORKS : PC_JIT_NO_MEMORY;
-			pcre2_jit_free_unused_memory_8(NULL);
-			PC_JIT_EXEC_MODE();
+			jitState = jitProbe() ? PC_JIT_WORKS : PC_JIT_NO_MEMORY;
 		}
 	}
+	probedJitState = jitState;
+	memset(pc_stat, 0, sizeof pc_stat);
+	compiledBytes = jitBytes = 0;
+	jitFreed8 = jitFreed32 = 0;
+	pc_track_end();
+	/* the contexts; a failure here shows later as PC_OVER_BUDGET */
+	(void)pc_w8_init();
+	(void)pc_w32_init();
+	pc_table_new_nonce(seed);
 	initialised = 1;
 	return 0;
+}
+
+/* Frees the code of a removed slot and its accounting */
+static void
+freeCode(const pc_slot *slot)
+{
+	compiledBytes -= slot->chargedBytes;
+	jitBytes -= slot->jitBytes;
+	if (slot->width == 8) {
+		pc_w8_free(slot->code);
+		jitFreed8 += slot->jitBytes;
+		if (jitFreed8 > PC_JIT_SWEEP_BYTES) {
+			pc_w8_free_unused_jit();
+			jitFreed8 = 0;
+		}
+	} else {
+		pc_w32_free(slot->code);
+		jitFreed32 += slot->jitBytes;
+		if (jitFreed32 > PC_JIT_SWEEP_BYTES) {
+			pc_w32_free_unused_jit();
+			jitFreed32 = 0;
+		}
+	}
+	pc_stat[PC_ST_FREED]++;
+}
+
+static int
+freeEveryCode(void)
+{
+	uint32_t cursor = 0;
+	pc_slot slot;
+	int count = 0;
+
+	while (pc_table_remove_next(&cursor, &slot)) {
+		freeCode(&slot);
+		count++;
+	}
+	return count;
 }
 
 PC_API void
@@ -109,14 +218,19 @@ pc_shutdown(void)
 	if (!initialised) {
 		return;
 	}
-	if (jitState == PC_JIT_WORKS) {
+	enter();
+	(void)freeEveryCode();
+	pc_table_release();
+	pc_w8_shutdown();
+	pc_w32_shutdown();
+	if (jitState != PC_JIT_NOT_BUILT) {
 		/* both widths: sljit is static inside each library, with its own
 		   executable allocator */
-		pcre2_jit_free_unused_memory_8(NULL);
-		pcre2_jit_free_unused_memory_32(NULL);
-		PC_JIT_EXEC_MODE();
+		pc_w8_free_unused_jit();
+		pc_w32_free_unused_jit();
 	}
 	initialised = 0;
+	leave();
 }
 
 PC_API void
@@ -143,7 +257,561 @@ pc_info(pc_info_t *out)
 	out->compiledBudget = compiledBudget;
 	out->transientBudget = transientBudget;
 	out->maxHandles = PC_MAX_HANDLES;
-	out->parensCap = PC_PARENS_CAP;
+	out->parensCap = parensCap;
 	out->stackGuardKiB = PC_STACK_GUARD_KIB;
-	(void)loadSeed;	/* the handle nonce of the next work package */
 }
+
+PC_API void
+pc_stats(uint64_t out[20])
+{
+	size_t held = (size_t)compiledBytes;
+
+	memcpy(out, pc_stat, sizeof pc_stat);
+	out[PC_ST_HANDLES] = pc_table_live();
+	out[PC_ST_COMPILED_BYTES] = compiledBytes;
+	out[PC_ST_JIT_BYTES] = jitBytes;
+	/* what PCRE2 holds besides the codes: contexts, match data, frames */
+	out[PC_ST_TRANSIENT_LIVE] = pc_tracker.live > held ? pc_tracker.live - held : 0;
+}
+
+PC_API void
+pc_set_budgets(uint64_t compiled, uint64_t transient)
+{
+	compiledBudget = compiled == 0 ? PC_COMPILED_BUDGET : compiled > PC_COMPILED_CAP ? PC_COMPILED_CAP : compiled;
+	transientBudget = transient == 0 ? PC_TRANSIENT_BUDGET : transient > PC_TRANSIENT_CAP ? PC_TRANSIENT_CAP : transient;
+}
+
+static uint64_t
+remainingCompiled(void)
+{
+	uint64_t used = compiledBytes + jitBytes;
+
+	return used >= compiledBudget ? 0 : compiledBudget - used;
+}
+
+/* The transient peak of a call that ends now */
+static void
+notePeak(size_t entryLive)
+{
+	uint64_t peak = pc_tracker.peak > entryLive ? pc_tracker.peak - entryLive : 0;
+
+	if (peak > pc_stat[PC_ST_TRANSIENT_PEAK]) {
+		pc_stat[PC_ST_TRANSIENT_PEAK] = peak;
+	}
+}
+
+/* The address of the caller's frame on the C stack.  GCC and clang give the
+   frame address itself: the address of a local can be in ASan's fake stack
+   (a heap block, with detect_stack_use_after_return).  Emscripten's locals
+   whose address is taken live on its shadow stack, which is what grows. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__)
+# define PC_STACK_HERE(local) ((void)(local), (uintptr_t)__builtin_frame_address(0))
+#else
+# define PC_STACK_HERE(local) ((uintptr_t)&(local))
+#endif
+
+PC_API int
+pc_stack_guard(uint32_t level, void *data)
+{
+	volatile char here = 0;
+	uintptr_t now = PC_STACK_HERE(here);
+	uintptr_t used = now < stackBase ? stackBase - now : now - stackBase;
+
+	(void)level;
+	(void)data;
+	return used > (uintptr_t)(PC_STACK_GUARD_KIB << 10);
+}
+
+
+/*** Patterns ***/
+
+/* The pattern in the units of its mode's width (SPEC 3.4): the pattern's
+   own units when they fit, else a tracked copy (*copy, to be freed) */
+typedef struct {
+	const void *units;
+	size_t length;
+	void *copy;
+	size_t bad;		/* PC_NOT_REPRESENTABLE: the index of the character */
+	int converted;
+	int encoded;		/* mode 1 from a ByteString or a WideString: offsets are bytes of UTF-8 */
+} pc_converted;
+
+static size_t
+utf8Length(uint32_t c)
+{
+	return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+}
+
+static uint8_t *
+utf8Put(uint8_t *p, uint32_t c)
+{
+	if (c < 0x80) {
+		*p++ = (uint8_t)c;
+	} else if (c < 0x800) {
+		*p++ = (uint8_t)(0xC0 | (c >> 6));
+		*p++ = (uint8_t)(0x80 | (c & 0x3F));
+	} else if (c < 0x10000) {
+		*p++ = (uint8_t)(0xE0 | (c >> 12));
+		*p++ = (uint8_t)(0x80 | ((c >> 6) & 0x3F));
+		*p++ = (uint8_t)(0x80 | (c & 0x3F));
+	} else {
+		*p++ = (uint8_t)(0xF0 | (c >> 18));
+		*p++ = (uint8_t)(0x80 | ((c >> 12) & 0x3F));
+		*p++ = (uint8_t)(0x80 | ((c >> 6) & 0x3F));
+		*p++ = (uint8_t)(0x80 | (c & 0x3F));
+	}
+	return p;
+}
+
+/* 0, PC_NOT_REPRESENTABLE (out->bad set) or PC_OVER_BUDGET */
+static int
+convertPattern(const pc_text *pattern, int mode, pc_converted *out)
+{
+	size_t n = pattern->length, i;
+
+	memset(out, 0, sizeof *out);
+	out->units = pattern->units;
+	out->length = n;
+	if (mode == PC_MODE_LATIN1) {
+		const uint32_t *w = pattern->units;
+		uint8_t *b;
+
+		if (!pattern->wide) {
+			return 0;
+		}
+		for (i = 0; i < n; i++) {
+			if (w[i] > 0xFF) {
+				out->bad = i;
+				return PC_NOT_REPRESENTABLE;
+			}
+		}
+		if ((b = pc_track_malloc(n + 1, NULL)) == NULL) {
+			return PC_OVER_BUDGET;
+		}
+		for (i = 0; i < n; i++) {
+			b[i] = (uint8_t)w[i];
+		}
+		out->copy = b;
+	} else if (mode == PC_MODE_UTF8) {
+		size_t bytes = 0;
+		uint8_t *b, *p;
+
+		if (!pattern->wide && pattern->isByteArray) {
+			return 0;	/* UTF-8 already: PCRE2 checks it */
+		}
+		for (i = 0; i < n; i++) {
+			uint32_t c = pattern->wide ? ((const uint32_t *)pattern->units)[i] : ((const uint8_t *)pattern->units)[i];
+
+			if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) {
+				out->bad = i;
+				return PC_NOT_REPRESENTABLE;
+			}
+			bytes += utf8Length(c);
+		}
+		if ((b = pc_track_malloc(bytes + 1, NULL)) == NULL) {
+			return PC_OVER_BUDGET;
+		}
+		p = b;
+		for (i = 0; i < n; i++) {
+			p = utf8Put(p, pattern->wide ? ((const uint32_t *)pattern->units)[i]
+			                             : ((const uint8_t *)pattern->units)[i]);
+		}
+		out->copy = b;
+		out->length = bytes;
+		out->encoded = 1;
+	} else {
+		const uint8_t *b = pattern->units;
+		uint32_t *w;
+
+		if (pattern->wide) {
+			return 0;
+		}
+		if (n > (SIZE_MAX - 4) / 4 || (w = pc_track_malloc((n + 1) * 4, NULL)) == NULL) {
+			return PC_OVER_BUDGET;
+		}
+		for (i = 0; i < n; i++) {
+			w[i] = b[i];
+		}
+		out->copy = w;
+	}
+	out->units = out->copy;
+	out->converted = 1;
+	return 0;
+}
+
+/* Conservative: the pattern's units hold one of the ASCII sequences that
+   change how PCRE2 moves between start positions (\G, (*COMMIT), (*SKIP),
+   (*NOTEMPTY_ATSTART)), whatever their context; such codes are never
+   windowed (SPEC section 10, D-WIN) */
+static int
+hasSequence(const pc_text *p, const char *what)
+{
+	size_t k = strlen(what), i, j;
+
+	if (p->length < k) {
+		return 0;
+	}
+	for (i = 0; i + k <= p->length; i++) {
+		for (j = 0; j < k; j++) {
+			uint32_t c = p->wide ? ((const uint32_t *)p->units)[i + j] : ((const uint8_t *)p->units)[i + j];
+
+			if (c != (uint8_t)what[j]) {
+				break;
+			}
+		}
+		if (j == k) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+windowable(const pc_text *pattern, uint32_t allOptions)
+{
+	return !(allOptions & (PCRE2_ANCHORED | PCRE2_FIRSTLINE))
+	    && !hasSequence(pattern, "\\G") && !hasSequence(pattern, "COMMIT")
+	    && !hasSequence(pattern, "SKIP") && !hasSequence(pattern, "NOTEMPTY_ATSTART");
+}
+
+static uint32_t
+saturate32(size_t n)
+{
+	return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+
+/* Checks what the image passed; 0 or PC_E_* */
+static int
+checkCompileArguments(const pc_text *pattern, int mode, uint32_t options, const uint32_t ctx[8])
+{
+	int utf = mode == PC_MODE_UTF8 || mode == PC_MODE_UTF32;
+
+	if (mode < PC_MODE_LATIN1 || mode > PC_MODE_UTF32) {
+		return PC_E_OPTION;
+	}
+	if ((options & ~(uint32_t)PC_COMPILE_ALLOWED) != 0 || (!utf && (options & PCRE2_MATCH_INVALID_UTF))) {
+		return PC_E_OPTION;
+	}
+	if (ctx[0] > PCRE2_NEWLINE_NUL || ctx[1] > PCRE2_BSR_ANYCRLF || ctx[5] > 1 || ctx[6] != 0 || ctx[7] != 0) {
+		return PC_E_OPTION;
+	}
+	if ((ctx[4] & ~(uint32_t)PC_EXTRA_ALLOWED) != 0 || (!utf && (ctx[4] & PCRE2_EXTRA_ALLOW_SURROGATE_ESCAPES))) {
+		return PC_E_OPTION;
+	}
+	if (pattern->length > UINT32_MAX - 1 || (pattern->units == NULL && pattern->length != 0)) {
+		return PC_E_KIND;
+	}
+	return 0;
+}
+
+/* JIT status of compile's info[6] (SPEC 3.9.3) */
+static uint32_t
+jitStatus(int requested, const pc_cresult *r)
+{
+	if (jitState == PC_JIT_NOT_BUILT) {
+		return 2;
+	}
+	if (!requested || jitState == PC_JIT_DISABLED) {
+		return 1;
+	}
+	if (r->jitSize > 0) {
+		return 0;
+	}
+	if (r->jitRc == 0) {
+		return 1;		/* (*NO_JIT) */
+	}
+	if (r->jitRc == PCRE2_ERROR_NOMEMORY && !jitProbe()) {
+		return 3;
+	}
+	return 4;
+}
+
+PC_API int64_t
+pc_compile(const pc_text *pattern, int mode, uint32_t options, const uint32_t ctx[8], uint32_t info[16])
+{
+	volatile char base = 0;
+	pc_converted conv;
+	pc_cargs args;
+	pc_cresult r;
+	pc_slot slot;
+	size_t liveBefore;
+	uint64_t room, charge;
+	int64_t handle = 0;
+	int status, wide = mode >= PC_MODE_WIDE;
+
+	if ((status = checkCompileArguments(pattern, mode, options, ctx)) != 0) {
+		return status;
+	}
+	if (!initialised) {
+		pc_init(0);
+	}
+	enter();
+	stackBase = PC_STACK_HERE(base);
+	memset(info, 0, PC_INFO_WORDS * sizeof info[0]);
+	pc_stat[PC_ST_COMPILES]++;
+	liveBefore = pc_tracker.live;
+	room = remainingCompiled();
+	pc_track_begin(room + transientBudget);
+	if ((status = convertPattern(pattern, mode, &conv)) != 0) {
+		if (status == PC_NOT_REPRESENTABLE) {
+			info[0] = saturate32(conv.bad);
+		} else {
+			pc_stat[PC_ST_BUDGET_REFUSALS]++;
+		}
+		pc_stat[PC_ST_COMPILE_ERRORS]++;
+		goto done;
+	}
+	/* PCRE2_LITERAL refuses NEVER_UTF and NEVER_BACKSLASH_C (error 192), which
+	   mean nothing for a literal pattern ((*UTF) and \C are not parsed in it) */
+	args.options = options | PCRE2_USE_OFFSET_LIMIT
+	             | (options & PCRE2_LITERAL ? 0 : PCRE2_NEVER_BACKSLASH_C)
+	             | (mode == PC_MODE_UTF8 || mode == PC_MODE_UTF32 ? PCRE2_UTF
+	                : options & PCRE2_LITERAL ? 0 : PCRE2_NEVER_UTF);
+	args.newline = ctx[0] != 0 ? ctx[0] : PCRE2_NEWLINE_LF;
+	args.bsr = ctx[1] != 0 ? ctx[1] : PCRE2_BSR_UNICODE;
+	args.maxLength = ctx[2] == 0 || ctx[2] > PC_MAX_PATTERN_UNITS ? (size_t)PC_MAX_PATTERN_UNITS : ctx[2];
+	args.parens = ctx[3] == 0 ? PC_PARENS_DEFAULT : ctx[3] > parensCap ? parensCap : ctx[3];
+	args.extra = ctx[4];
+	args.maxCompiled = room > SIZE_MAX ? SIZE_MAX : (size_t)room;
+	args.jit = ctx[5] == 1 && (jitState == PC_JIT_WORKS || jitState == PC_JIT_NO_MEMORY);
+	if (wide) {
+		pc_w32_compile(conv.units, conv.length, &args, &r);
+	} else {
+		pc_w8_compile(conv.units, conv.length, &args, &r);
+	}
+	if (r.code == NULL) {
+		pc_stat[PC_ST_COMPILE_ERRORS]++;
+		if ((r.error == PCRE2_ERROR_HEAP_FAILED && pc_tracker.refused)
+		    || r.error == PCRE2_ERROR_PATTERN_COMPILED_SIZE_TOO_BIG) {
+			pc_stat[PC_ST_BUDGET_REFUSALS]++;
+			status = PC_OVER_BUDGET;
+		} else {
+			/* a byte offset in a pattern the plugin encoded: back to characters */
+			info[0] = saturate32(conv.encoded ? pc_utf8_count(conv.units, r.errorOffset < conv.length
+			                                                              ? r.errorOffset : conv.length)
+			                                  : r.errorOffset);
+			status = r.error;
+		}
+		goto done;
+	}
+	pc_track_free(conv.copy, NULL);
+	conv.copy = NULL;
+	if (r.jitCalled && r.jitSize == 0 && r.jitRc != 0) {
+		pc_stat[PC_ST_JIT_FAILURES]++;
+	}
+	charge = (pc_tracker.live > liveBefore ? pc_tracker.live - liveBefore : 0) + (uint64_t)r.jitSize;
+	memset(&slot, 0, sizeof slot);
+	slot.code = r.code;
+	slot.width = wide ? 32 : 8;
+	slot.mode = (uint8_t)mode;
+	slot.pairs = r.captures + 1;
+	slot.maxLookbehind = r.maxLookbehind;
+	slot.newline = r.newline;
+	slot.chargedBytes = pc_tracker.live > liveBefore ? pc_tracker.live - liveBefore : 0;
+	slot.jitBytes = r.jitSize;
+	slot.flags = (r.jitSize > 0 ? PC_S_JIT : 0) | (r.allOptions & PCRE2_UTF ? PC_S_UTF : 0)
+	           | (windowable(pattern, r.allOptions) ? 0 : PC_S_NOWINDOW);
+	if (charge > room) {
+		status = PC_OVER_BUDGET;
+	} else if ((status = pc_table_add(&slot, &handle)) < 0) {
+		status = PC_OVER_BUDGET;
+	}
+	if (status != 0) {
+		if (wide) {
+			pc_w32_free(r.code);
+		} else {
+			pc_w8_free(r.code);
+		}
+		pc_stat[PC_ST_BUDGET_REFUSALS] += status == PC_OVER_BUDGET;
+		goto done;
+	}
+	compiledBytes += slot.chargedBytes;
+	jitBytes += slot.jitBytes;
+	pc_stat[PC_ST_JIT_CODES] += r.jitSize > 0;
+	info[1] = r.captures;
+	info[2] = r.nameCount;
+	info[3] = r.nameEntrySize;
+	info[4] = r.allOptions;
+	info[5] = r.extraOptions;
+	info[6] = jitStatus(args.jit || ctx[5] == 1, &r);
+	info[7] = (uint32_t)r.jitRc;
+	info[8] = saturate32(r.jitSize);
+	info[9] = saturate32(r.size);
+	info[10] = r.backrefMax;
+	info[11] = r.minLength;
+	info[12] = r.matchEmpty;
+	info[13] = r.maxLookbehind;
+	info[14] = r.newline;
+	info[15] = (!(slot.flags & PC_S_NOWINDOW) && r.jitSize > 0 ? PC_INFO_WINDOWABLE : 0)
+	         | (r.hasCrOrLf ? PC_INFO_HASCRORLF : 0) | (conv.converted ? PC_INFO_CONVERTED : 0);
+	status = 0;
+done:
+	pc_track_free(conv.copy, NULL);
+	notePeak(liveBefore);
+	pc_track_end();
+	leave();
+	return status != 0 ? status : handle;
+}
+
+PC_API int
+pc_free(int64_t handle)
+{
+	pc_slot slot;
+	int freed;
+
+	if (!initialised) {
+		return 0;
+	}
+	enter();
+	if ((freed = pc_table_remove(handle, &slot)) != 0) {
+		freeCode(&slot);
+	} else {
+		pc_stat[PC_ST_STALE]++;
+	}
+	leave();
+	return freed;
+}
+
+PC_API int
+pc_free_all(void)
+{
+	int count;
+
+	if (!initialised) {
+		pc_init(0);
+	}
+	enter();
+	count = freeEveryCode();
+	if (jitState != PC_JIT_NOT_BUILT) {
+		pc_w8_free_unused_jit();
+		pc_w32_free_unused_jit();
+		jitFreed8 = jitFreed32 = 0;
+	}
+	pc_table_new_nonce(pc_now_us());
+	leave();
+	return count;
+}
+
+PC_API int
+pc_handle_info(int64_t handle, int *width, int *mode, uint32_t *pairs)
+{
+	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+
+	if (slot == NULL) {
+		pc_stat[PC_ST_STALE]++;
+		return PC_E_NOTFOUND;
+	}
+	*width = slot->width;
+	*mode = slot->mode;
+	*pairs = slot->pairs;
+	return 0;
+}
+
+PC_API int
+pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *written)
+{
+	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	int status;
+
+	*written = 0;
+	if (slot == NULL) {
+		pc_stat[PC_ST_STALE]++;
+		return PC_E_NOTFOUND;
+	}
+	enter();
+	status = slot->width == 8 ? pc_w8_name_table(slot->code, dst, cap, written)
+	                          : pc_w32_name_table(slot->code, dst, cap, written);
+	leave();
+	return status;
+}
+
+
+/*** Messages and UTF-8 ***/
+
+PC_API int
+pc_error_message(int code, char *buf, size_t cap)
+{
+	int n;
+
+	if (cap == 0) {
+		return -1;
+	}
+	buf[0] = 0;
+	/* the texts are ASCII and the codes shared by every width */
+	n = pcre2_get_error_message_8(code, (PCRE2_UCHAR8 *)buf, cap);
+	if (n == PCRE2_ERROR_NOMEMORY) {
+		return (int)strlen(buf);	/* truncated to cap - 1 characters */
+	}
+	if (n < 0) {
+		buf[0] = 0;
+		return -1;
+	}
+	return n;
+}
+
+PC_API size_t
+pc_utf8_count(const uint8_t *p, size_t n)
+{
+	size_t count = 0, i;
+
+	for (i = 0; i < n; i++) {
+		count += (p[i] & 0xC0) != 0x80;
+	}
+	return count;
+}
+
+PC_API size_t
+pc_utf8_skip(const uint8_t *p, size_t n, size_t from, size_t count)
+{
+	size_t i = from;
+
+	if (i > n) {
+		return n;
+	}
+	while (count > 0 && i < n) {
+		i++;
+		while (i < n && (p[i] & 0xC0) == 0x80) {
+			i++;
+		}
+		count--;
+	}
+	return i;
+}
+
+
+#ifdef PC_TESTING
+
+PC_API void
+pc_test_force_jit_state(int state)
+{
+	if (!initialised) {
+		pc_init(0);
+	}
+	jitState = state < 0 ? probedJitState : (uint32_t)state;
+}
+
+PC_API uint32_t
+pc_test_reentrancy_check(void)
+{
+	return nested;
+}
+
+PC_API void
+pc_test_set_parens_cap(uint32_t cap)
+{
+	parensCap = cap == 0 ? (uint32_t)PC_PARENS_CAP : cap;
+}
+
+PC_API size_t
+pc_test_tracker_live(void)
+{
+	return pc_tracker.live;
+}
+
+PC_API void
+pc_test_refuse_allocations(size_t n)
+{
+	pc_tracker.refuseIn = n;
+}
+
+#endif /* PC_TESTING */
