@@ -3,8 +3,8 @@
  * primitiveStatistics answer, the budgets, the checks of the compile
  * arguments, the conversion of patterns to the width of their mode, the
  * handle table's codes (compile, free, free-all, name table), the checks,
- * limits and words of scanning (the loop itself is in the width files),
- * PCRE2's error messages and the UTF-8 helpers.  It dispatches to the width files
+ * limits and words of scanning and substitution (the loop itself is in
+ * the width files), PCRE2's error messages and the UTF-8 helpers.  It dispatches to the width files
  * (pcWidth8.c, pcWidth32.c).  It includes pcre2.h with
  * PCRE2_CODE_UNIT_WIDTH 0, so it names every PCRE2 function with its width
  * suffix (_8 or _32).
@@ -740,10 +740,16 @@ pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *written)
 }
 
 
-/*** Scanning (SPEC 3.6, 3.9.4; windows with the JIT only, section 10) ***/
+/*** Scanning and substitution (SPEC 3.6, 3.9.4, 3.9.5; windows with the JIT only, section 10) ***/
 
 #define PC_MATCH_ALLOWED (PCRE2_NOTBOL | PCRE2_NOTEOL | PCRE2_NOTEMPTY | PCRE2_NOTEMPTY_ATSTART | PCRE2_NO_JIT \
 	| PCRE2_ANCHORED | PCRE2_ENDANCHORED)
+/* the substitution options the image may add (SPEC 3.9.5); GLOBAL is the
+   engine's (never passed to PCRE2); MATCHED, REPLACEMENT_ONLY and
+   OVERFLOW_LENGTH are the plugin's own */
+#define PC_SUBST_PCRE2 (PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_UNSET_EMPTY | PCRE2_SUBSTITUTE_UNKNOWN_UNSET \
+	| PCRE2_SUBSTITUTE_LITERAL)
+#define PC_SUBST_ALLOWED (PCRE2_SUBSTITUTE_GLOBAL | PC_SUBST_PCRE2)
 
 #ifdef PC_TESTING
 PC_API uint32_t pc_forced_window;
@@ -902,6 +908,129 @@ done:
 	return status;
 }
 
+
+/* The state words of a substitution, checked before anything is written
+   (SPEC 3.9.5, S-M5): 0 or PC_E_RANGE */
+static int
+checkState(const uint32_t in[12], size_t length, size_t destUnits)
+{
+	if (in[2] > in[0] || in[0] > length || in[3] > destUnits
+	    || (in[1] != 0 && in[1] != PCRE2_NOTEMPTY_ATSTART) || in[9] > 1 || in[10] > 1
+	    || in[4] > length + 1 || in[7] > PC_WINDOW_CAP) {
+		return PC_E_RANGE;
+	}
+	return 0;
+}
+
+PC_API int
+pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint32_t options,
+              const uint32_t limits[8], void *dest, size_t destUnits, const uint32_t stateIn[12],
+              uint32_t stateOut[12])
+{
+	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	uint32_t in[PC_STATE_WORDS];
+	pc_subst_args args;
+	pc_subst_state st;
+	pc_limits lim;
+	uint32_t *widenedSubject = NULL, *widenedReplacement = NULL;
+	size_t liveBefore, count0;
+	int status;
+
+	if (slot == NULL) {
+		pc_stat[PC_ST_STALE]++;
+		return PC_E_NOTFOUND;
+	}
+	if ((options & ~(uint32_t)(PC_MATCH_ALLOWED | PC_SUBST_ALLOWED)) != 0 || (limits[5] & ~(uint32_t)7) != 0
+	    || limits[6] != 0 || limits[7] != 0) {
+		return PC_E_OPTION;
+	}
+	if ((slot->width == 8 && (subject->wide || repl->wide)) || subject->length > UINT32_MAX - 1
+	    || repl->length > UINT32_MAX - 1 || (subject->units == NULL && subject->length != 0)
+	    || (repl->units == NULL && repl->length != 0) || (dest == NULL && destUnits != 0)) {
+		return PC_E_KIND;
+	}
+	memcpy(in, stateIn, sizeof in);	/* every input word is read before anything is written */
+	if ((status = checkState(in, subject->length, destUnits)) != 0) {
+		return status;
+	}
+	enter();
+	pc_stat[PC_ST_CALLS]++;
+	resolveLimits(limits, &lim);
+	memset(&args, 0, sizeof args);
+	args.subject = subject->units;
+	args.length = subject->length;
+	args.replacement = repl->units;
+	args.replacementLength = repl->length;
+	args.dest = dest;
+	args.destUnits = destUnits;
+	args.options = options & PC_MATCH_ALLOWED & ~(uint32_t)PCRE2_NOTEMPTY_ATSTART;
+	args.sflags = options & PC_SUBST_PCRE2;
+	args.global = (options & PCRE2_SUBSTITUTE_GLOBAL) != 0;
+	args.noJit = (limits[5] & PC_L_NOJIT) || jitState != PC_JIT_WORKS;
+	args.validated = (limits[5] & PC_L_VALIDATED) && (slot->flags & PC_S_UTF) && subject->readOnly
+	              && (slot->mode != PC_MODE_UTF8 || in[0] == subject->length
+	                  || (((const uint8_t *)subject->units)[in[0]] & 0xC0) != 0x80);
+	memset(&st, 0, sizeof st);
+	st.next = in[0];
+	/* NOTEMPTY_ATSTART: the state's, or the image's for the operation's start */
+	st.nextOptions = in[1] | (options & PCRE2_NOTEMPTY_ATSTART);
+	st.copiedUpTo = in[2];
+	st.written = in[3];
+	st.count = count0 = in[4];
+	st.window = windowSize(in[7], lim.matchLimit);
+	st.phase = in[9];
+	liveBefore = pc_tracker.live;
+	pc_track_begin(transientBudget);
+	if (slot->width == 32 && (!subject->wide || !repl->wide)) {
+		if (!subject->wide) {
+			pc_stat[PC_ST_WIDENED]++;
+			st.flags |= PC_H_WIDENED;
+			if (subject->length != 0 && (widenedSubject = widen(subject->units, subject->length)) == NULL) {
+				goto refused;
+			}
+			args.subject = widenedSubject;
+		}
+		if (!repl->wide) {
+			if (repl->length != 0 && (widenedReplacement = widen(repl->units, repl->length)) == NULL) {
+				goto refused;
+			}
+			args.replacement = widenedReplacement;
+		}
+	}
+	status = slot->width == 8 ? pc_w8_substitute(slot, &args, &lim, &st) : pc_w32_substitute(slot, &args, &lim, &st);
+	if (st.flags & PC_H_BUDGET) {
+		pc_stat[PC_ST_BUDGET_REFUSALS]++;
+	}
+	goto done;
+refused:
+	st.flags |= PC_H_BUDGET;
+	pc_stat[PC_ST_BUDGET_REFUSALS]++;
+	status = PCRE2_ERROR_NOMEMORY;
+done:
+	pc_track_free(widenedReplacement, NULL);
+	pc_track_free(widenedSubject, NULL);
+	notePeak(liveBefore);
+	pc_track_end();
+	if (args.validated) {
+		st.flags |= PC_H_VALIDATED;
+	}
+	pc_stat[PC_ST_MATCHES] += st.count - count0;
+	pc_stat[PC_ST_INCOMPLETE] += status == PC_INCOMPLETE;
+	stateOut[0] = (uint32_t)st.next;
+	stateOut[1] = st.nextOptions;
+	stateOut[2] = (uint32_t)st.copiedUpTo;
+	stateOut[3] = (uint32_t)st.written;
+	stateOut[4] = (uint32_t)st.count;
+	stateOut[5] = status == PC_FULL ? saturate32(st.needed) : 0;
+	stateOut[6] = saturate32(st.replError);
+	stateOut[7] = st.window;
+	stateOut[8] = st.flags;
+	stateOut[9] = st.phase;
+	stateOut[10] = 0;	/* the resume flag: reserved, always 0 (SPEC section 10) */
+	stateOut[11] = 0;
+	leave();
+	return status;
+}
 
 /*** Messages and UTF-8 ***/
 

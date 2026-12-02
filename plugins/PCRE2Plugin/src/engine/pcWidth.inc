@@ -161,7 +161,7 @@ PC_WFN(free_unused_jit)(void)
 	PC_JIT_EXEC_MODE();
 }
 
-/*** Scanning: the loop of scanning and substitution (SPEC 3.6, 3.6.1 and section 10) ***/
+/*** Scanning and substitution: one loop (SPEC 3.6, 3.6.1 and section 10) ***/
 
 /* The width's JIT stack with the maximum of this call: created, or freed and
    created again when the maximum changed.  1, or 0 when it could not be. */
@@ -210,8 +210,8 @@ ensureMatchData(uint32_t pairs, uint32_t *flags)
 enum {
 	SINK_NEXT,              /* go on with pcre2_next_match */
 	SINK_FULL_AFTER,        /* the scan buffer is full: advance, then FULL */
-	SINK_DONE_AFTER,        /* stop after this match: advance, then END */
-	SINK_STOP_HERE          /* no room for this match: FULL, resuming at its start */
+	SINK_DONE_AFTER,        /* the first substitution only: advance, then END */
+	SINK_STOP_HERE          /* the destination is full: FULL, resuming at this match's start */
 };
 
 typedef struct iter iter;
@@ -232,7 +232,7 @@ struct iter {
 	uint32_t retries;       /* out: windows retried with W / 2 */
 	uint32_t flags;         /* out: PC_H_* */
 	size_t errorOffset;     /* out: UTF errors */
-	uint32_t word;          /* the option word of the last pcre2_match */
+	uint32_t word;          /* the option word of the last pcre2_match (the sink's pcre2_substitute needs it) */
 	sinkFn sink;
 	void *data;
 };
@@ -551,6 +551,231 @@ PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, p
 	out->window = it.window;
 	out->retries = it.retries;
 	afterCall();
+	return status;
+}
+
+/*** Substitution (SPEC 3.9.5) ***/
+
+typedef struct {
+	const pc_subst_args *args;
+	pc_subst_state *st;
+	PCRE2_SPTR replacement;
+	PCRE2_UCHAR *scratch;   /* the expansion of one match (tracked) */
+	size_t scratchUnits;
+	int replacementChecked; /* the UTF modes: PCRE2 checked the replacement in this call */
+} substSinkData;
+
+#define SCRATCH_START 256
+
+/* The offset of the first invalid character of a UTF replacement (the
+   offset PCRE2's message refers to); the length when it is valid */
+static size_t
+invalidUtfOffset(PCRE2_SPTR s, size_t n)
+{
+	size_t i = 0;
+
+#if PC_W == 32
+	for (i = 0; i < n; i++) {
+		if (s[i] > 0x10FFFF || (s[i] >= 0xD800 && s[i] <= 0xDFFF)) {
+			return i;
+		}
+	}
+#else
+	while (i < n) {
+		uint32_t c = s[i], min, cp, k, more;
+
+		if (c < 0x80) {
+			i++;
+			continue;
+		}
+		if (c >= 0xC2 && c <= 0xDF) {
+			more = 1, min = 0x80, cp = c & 0x1F;
+		} else if (c >= 0xE0 && c <= 0xEF) {
+			more = 2, min = 0x800, cp = c & 0x0F;
+		} else if (c >= 0xF0 && c <= 0xF4) {
+			more = 3, min = 0x10000, cp = c & 0x07;
+		} else {
+			return i;
+		}
+		if (n - i <= more) {
+			return i;
+		}
+		for (k = 1; k <= more; k++) {
+			if ((s[i + k] & 0xC0) != 0x80) {
+				return i;
+			}
+			cp = (cp << 6) | (s[i + k] & 0x3F);
+		}
+		if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+			return i;
+		}
+		i += 1 + more;
+	}
+#endif
+	return n;
+}
+
+/* substitution: the gap before the match and the match's expansion into
+   dest, or SINK_STOP_HERE when dest has no room for them */
+static int
+substSink(iter *it, int rc)
+{
+	substSinkData *d = it->data;
+	pc_subst_state *st = d->st;
+	const pc_subst_args *args = d->args;
+	PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(md);
+	size_t s = ovector[0], e = ovector[1], gap, outlen;
+	uint32_t word = it->word | d->args->sflags | PCRE2_SUBSTITUTE_MATCHED | PCRE2_SUBSTITUTE_REPLACEMENT_ONLY
+	              | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
+	PCRE2_UCHAR *out = (PCRE2_UCHAR *)args->dest;
+	int src;
+
+	(void)rc;
+	if (!(st->copiedUpTo <= s && s <= e && e <= it->length)) {
+		pc_stat[PC_ST_BUGS]++;
+		return PC_E_INTERNAL;
+	}
+	if (!d->replacementChecked) {
+		/* PCRE2 checks a UTF replacement unless NO_UTF_CHECK: once per call */
+		word &= ~(uint32_t)PCRE2_NO_UTF_CHECK;
+	}
+	for (;;) {
+		outlen = d->scratchUnits;
+		/* the exact pcre2_match that produced md: same code, subject,
+		   length, start offset and option word (SUBSTITUTE_MATCHED) */
+		src = pcre2_substitute((pcre2_code *)it->slot->code, it->subject, it->length, it->pos, word, md, mctx,
+		                       d->replacement, args->replacementLength, d->scratch, &outlen);
+		if (src == PCRE2_ERROR_NOMEMORY && outlen != PCRE2_UNSET && outlen > d->scratchUnits) {
+			PCRE2_UCHAR *bigger;
+
+			if (outlen > SIZE_MAX / sizeof(PCRE2_UCHAR)
+			    || (bigger = pc_track_malloc(outlen * sizeof(PCRE2_UCHAR), NULL)) == NULL) {
+				it->flags |= PC_H_BUDGET;
+				return PCRE2_ERROR_NOMEMORY;
+			}
+			pc_track_free(d->scratch, NULL);
+			d->scratch = bigger;
+			d->scratchUnits = outlen;
+			continue;
+		}
+		break;
+	}
+	if (src < 0) {
+		if (src == PCRE2_ERROR_BADOFFSETLIMIT
+		    || (src <= PCRE2_ERROR_DIFFSUBSPATTERN && src >= PCRE2_ERROR_DIFFSUBSOPTIONS)) {
+			pc_stat[PC_ST_BUGS]++;	/* the MATCHED preconditions: a plugin bug */
+		}
+		if (isUtfError(src)) {
+			st->replError = invalidUtfOffset(d->replacement, args->replacementLength);
+		} else if (outlen != PCRE2_UNSET) {
+			st->replError = outlen;	/* a syntax error in the replacement */
+		}
+		if (src == PCRE2_ERROR_NOMEMORY && pc_tracker.refused) {
+			it->flags |= PC_H_BUDGET;
+		}
+		return src;
+	}
+	d->replacementChecked = 1;
+	gap = s - st->copiedUpTo;
+	if (args->destUnits - st->written < gap || args->destUnits - st->written - gap < outlen) {
+		st->needed = gap + outlen;
+		return SINK_STOP_HERE;
+	}
+	if (gap != 0) {
+		memcpy(out + st->written, it->subject + st->copiedUpTo, gap * sizeof(PCRE2_UCHAR));
+	}
+	if (outlen != 0) {
+		memcpy(out + st->written + gap, d->scratch, outlen * sizeof(PCRE2_UCHAR));
+	}
+	st->written += gap + outlen;
+	st->copiedUpTo = e;
+	st->count++;
+	return args->global ? SINK_NEXT : SINK_DONE_AFTER;
+}
+
+/* Substitutes the matches from st->next (phase 0), then copies the tail
+ * (phase 1): PC_END (dest[0, written) is the result), PC_FULL (OVERFLOW:
+ * dest needs st->needed units from st->written; the pending match or the
+ * tail is done again by the next call), PC_INCOMPLETE, a negative PCRE2
+ * code, or PC_E_INTERNAL. */
+PC_API int
+PC_WFN(substitute)(pc_slot *slot, const pc_subst_args *args, const pc_limits *limits, pc_subst_state *st)
+{
+	static const PCRE2_UCHAR empty[1] = { 0 };
+	PCRE2_SPTR subject = args->length != 0 ? (PCRE2_SPTR)args->subject : empty;
+	PCRE2_UCHAR *out = (PCRE2_UCHAR *)args->dest;
+	int status = PC_END;
+
+	st->needed = 0;
+	st->replError = 0;
+	if (st->phase == 0 && !args->global && st->count != 0) {
+		st->phase = 1;		/* the first substitution is done */
+	}
+	if (st->phase == 0) {
+		substSinkData data;
+		iter it;
+
+		if (PC_WFN(init)() != 0) {
+			return PCRE2_ERROR_NOMEMORY;
+		}
+		if (ensureMatchData(slot->pairs, &st->flags) != 0) {
+			return PCRE2_ERROR_NOMEMORY;
+		}
+		memset(&data, 0, sizeof data);
+		data.args = args;
+		data.st = st;
+		data.replacement = args->replacementLength != 0 ? (PCRE2_SPTR)args->replacement : empty;
+		if ((data.scratch = pc_track_malloc(SCRATCH_START * sizeof(PCRE2_UCHAR), NULL)) == NULL) {
+			st->flags |= PC_H_BUDGET;
+			return PCRE2_ERROR_NOMEMORY;
+		}
+		data.scratchUnits = SCRATCH_START;
+		memset(&it, 0, sizeof it);
+		it.slot = slot;
+		it.limits = limits;
+		it.subject = subject;
+		it.length = args->length;
+		it.pos = st->next;
+		it.base = args->options & ~(uint32_t)PCRE2_NOTEMPTY_ATSTART;
+		it.again = st->nextOptions;
+		it.utfCheck = args->validated ? PCRE2_NO_UTF_CHECK : 0;
+		it.noJit = args->noJit || (args->options & PCRE2_NO_JIT) ? PCRE2_NO_JIT : 0;
+		it.window = st->window;
+		it.sink = substSink;
+		it.data = &data;
+		status = iterate(&it);
+		pc_track_free(data.scratch, NULL);
+		st->next = it.pos;
+		st->nextOptions = it.again;
+		st->window = it.window;
+		st->flags |= it.flags;
+		st->retries = it.retries;
+		afterCall();
+		if (status != PC_END) {
+			return status;	/* OVERFLOW (PC_FULL), INCOMPLETE or an error */
+		}
+		st->phase = 1;
+	}
+	/* the tail after the last substitution */
+	{
+		size_t tail = args->length - st->copiedUpTo;
+
+		if (st->copiedUpTo > args->length || st->written > args->destUnits) {
+			pc_stat[PC_ST_BUGS]++;
+			return PC_E_INTERNAL;
+		}
+		if (args->destUnits - st->written < tail) {
+			st->needed = tail;
+			return PC_FULL;
+		}
+		if (tail != 0) {
+			memcpy(out + st->written, subject + st->copiedUpTo, tail * sizeof(PCRE2_UCHAR));
+		}
+		st->written += tail;
+		st->copiedUpTo = args->length;
+		st->next = args->length;
+		st->nextOptions = 0;
+	}
 	return status;
 }
 

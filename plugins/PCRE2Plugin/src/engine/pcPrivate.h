@@ -218,6 +218,37 @@ typedef struct {
 	uint32_t retries;       /* windows retried with W / 2 after a MATCHLIMIT (header [9]) */
 } pc_scan_out;
 
+/* a substitution call (SPEC 3.9.5): the subject and replacement in the
+   code's width (widened when needed), the destination in that width */
+typedef struct {
+	const void *subject;
+	size_t length;
+	const void *replacement;
+	size_t replacementLength;
+	void *dest;
+	size_t destUnits;
+	uint32_t options;       /* the image's match options but NOTEMPTY_ATSTART, kept for every match */
+	uint32_t sflags;        /* SUBSTITUTE_EXTENDED, _UNSET_EMPTY, _UNKNOWN_UNSET, _LITERAL */
+	int global;             /* SUBSTITUTE_GLOBAL: every match, else the first only */
+	int validated;
+	int noJit;
+} pc_subst_args;
+
+/* the operation's state (the state words, SPEC 3.9.5), updated in place */
+typedef struct {
+	size_t next;            /* [0] where the next pcre2_match starts */
+	uint32_t nextOptions;   /* [1] 0 or PCRE2_NOTEMPTY_ATSTART */
+	size_t copiedUpTo;      /* [2] the subject is copied (or replaced) up to here */
+	size_t written;         /* [3] units written to dest */
+	size_t count;           /* [4] substitutions so far */
+	size_t needed;          /* [5] out, OVERFLOW: units the pending step writes from [3] */
+	size_t replError;       /* [6] out: the offset in the replacement of a replacement error */
+	uint32_t window;        /* [7] W */
+	uint32_t flags;         /* [8] out: PC_H_* */
+	uint32_t phase;         /* [9] 0 matching, 1 the tail only */
+	uint32_t retries;       /* window retries of this call */
+} pc_subst_state;
+
 #ifdef PC_TESTING
 /* pc_test_force_window: every windowable call uses windows of this size
    (no adaptation, even without a time slice); 0: off */
@@ -235,6 +266,7 @@ PC_API int   pc_w8_name_table(void *code, uint8_t *dst, size_t cap, size_t *writ
 PC_API void  pc_w8_free_unused_jit(void);
 PC_API void  pc_w8_release_caches(void);	/* the match data and the JIT stack */
 PC_API int   pc_w8_scan(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out);
+PC_API int   pc_w8_substitute(pc_slot *slot, const pc_subst_args *args, const pc_limits *limits, pc_subst_state *st);
 
 PC_API int   pc_w32_init(void);
 PC_API void  pc_w32_shutdown(void);
@@ -244,5 +276,6 @@ PC_API int   pc_w32_name_table(void *code, uint8_t *dst, size_t cap, size_t *wri
 PC_API void  pc_w32_free_unused_jit(void);
 PC_API void  pc_w32_release_caches(void);	/* the match data and the JIT stack */
 PC_API int   pc_w32_scan(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out);
+PC_API int   pc_w32_substitute(pc_slot *slot, const pc_subst_args *args, const pc_limits *limits, pc_subst_state *st);
 
 #endif /* PC_PRIVATE_H */

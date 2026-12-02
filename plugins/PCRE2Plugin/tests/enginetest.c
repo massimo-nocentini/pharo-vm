@@ -15,8 +15,10 @@
  * stack retry and the interpreter fallback), windows (SPEC 3.6.1 with the
  * JIT only, section 10: windowed == unwindowed for 48 patterns and W 1, 2,
  * 3, 64 and adaptive, window edges, the per-window budget's bound, the
- * ReDoS searches, the strict context's worst call for wasm lane 87), the
- * compile stack.
+ * ReDoS searches, the strict context's worst call for wasm lane 87),
+ * substitution (cases against pcre2_substitute itself, OVERFLOW at every
+ * destination size, windows, slices, state checks, widening, the JIT
+ * stack fallback), the compile stack.
  *
  * N is the JIT state the lane must see (0 works, 1 no executable memory,
  * 2 not built).  --measure-stack measures the C stack of compiling and
@@ -2101,6 +2103,489 @@ testWindows(Digest *d)
 }
 
 
+/*** Substitution (SPEC 3.9.5) ***/
+
+/* code units as uint32_t, whatever the width */
+typedef struct {
+	uint32_t *u;
+	size_t n;
+} Units;
+
+static int
+usame(const Units *a, const Units *b)
+{
+	return a->n == b->n && (a->n == 0 || memcmp(a->u, b->u, a->n * sizeof *a->u) == 0);
+}
+
+static const char *
+ushow(const Units *a)
+{
+	static char text[400];
+	size_t i, len = 0;
+
+	for (i = 0; i < a->n && len < sizeof text - 12; i++) {
+		uint32_t c = a->u[i];
+
+		len += (size_t)(c >= 32 && c < 127 ? sprintf(text + len, "%c", (char)c) : sprintf(text + len, "\\x{%x}", c));
+	}
+	text[len] = 0;
+	return text;
+}
+
+/* substAll grows dest to exactly [3] + [5] on OVERFLOW, else to at least
+   twice its size */
+static int growExact;
+
+/* what a substitution saw besides its result */
+typedef struct {
+	int calls, overflows, incomplete;
+	uint32_t flags;
+	uint32_t state[12];
+} SubRun;
+
+/* a whole substitution as the image drives it: dest starts with `initial`
+   units and grows to exactly [3] + [5] on OVERFLOW (what is written is
+   kept); state [0] = start, [2] = copyFrom; the result in *out */
+static int
+substAll(int64_t h, const pc_text *s, const pc_text *r, uint32_t options, const uint32_t limits[8], size_t start,
+         size_t copyFrom, size_t initial, Units *out, SubRun *run)
+{
+	uint32_t in[12] = { 0 }, st[12], pairs;
+	int width, mode, status;
+	size_t unit, cap = initial, i;
+	uint8_t *dest;
+
+	memset(run, 0, sizeof *run);
+	out->u = NULL;
+	out->n = 0;
+	if (pc_handle_info(h, &width, &mode, &pairs) != 0) {
+		return PC_E_NOTFOUND;
+	}
+	unit = width == 8 ? 1 : 4;
+	dest = xmalloc(cap * unit + 1);
+	in[0] = (uint32_t)start;
+	in[2] = (uint32_t)copyFrom;
+	for (;;) {
+		memset(st, 0x5A, sizeof st);
+		status = pc_substitute(h, s, r, options, limits, dest, cap, in, st);
+		run->calls++;
+		if (status <= -1000) {
+			break;
+		}
+		memcpy(run->state, st, sizeof st);
+		run->flags |= st[8];
+		if (status == PC_FULL) {
+			size_t want = (size_t)st[3] + st[5];
+			uint8_t *bigger;
+
+			run->overflows++;
+			check(want > cap, "substitute: OVERFLOW asks for %zu units with %zu", want, cap);
+			if (!growExact && want < 2 * cap) {
+				want = 2 * cap;
+			}
+			bigger = xmalloc(want * unit + 1);
+			memcpy(bigger, dest, (size_t)st[3] * unit);
+			free(dest);
+			dest = bigger;
+			cap = want;
+		} else if (status == PC_INCOMPLETE) {
+			run->incomplete++;
+		} else {
+			break;
+		}
+		memcpy(in, st, sizeof in);
+		if (run->calls > 10000000) {
+			break;
+		}
+	}
+	if (status == PC_END) {
+		out->n = st[3];
+		out->u = xmalloc((out->n + 1) * sizeof *out->u);
+		for (i = 0; i < out->n; i++) {
+			out->u[i] = unit == 1 ? dest[i] : ((uint32_t *)(void *)dest)[i];
+		}
+	}
+	free(dest);
+	return status;
+}
+
+/* the reference: pcre2_substitute itself (GLOBAL when asked), the code
+   compiled as the plugin compiles it, without the JIT; *offset gets the
+   offset of a replacement error */
+#define REFSUB(W)                                                                                            \
+static int                                                                                                   \
+refsub##W(const void *pattern, size_t plen, uint32_t options, uint32_t newline, const void *subject,         \
+          size_t slen, size_t start, uint32_t subOptions, const void *repl, size_t rlen, Units *out,         \
+          size_t *offset)                                                                                    \
+{                                                                                                            \
+	pcre2_compile_context_##W *cc = pcre2_compile_context_create_##W(NULL);                                  \
+	pcre2_code_##W *code;                                                                                    \
+	PCRE2_SIZE erroroffset, outlen = 64, i;                                                                  \
+	PCRE2_UCHAR##W *buf = NULL;                                                                              \
+	int errorcode, rc;                                                                                       \
+                                                                                                             \
+	out->u = NULL;                                                                                           \
+	out->n = 0;                                                                                              \
+	pcre2_set_newline_##W(cc, newline ? newline : PCRE2_NEWLINE_LF);                                         \
+	code = pcre2_compile_##W((PCRE2_SPTR##W)pattern, plen, options | PCRE2_USE_OFFSET_LIMIT, &errorcode,     \
+	                         &erroroffset, cc);                                                              \
+	pcre2_compile_context_free_##W(cc);                                                                      \
+	if (code == NULL) {                                                                                      \
+		return 1000 + errorcode;                                                                             \
+	}                                                                                                        \
+	for (;;) {                                                                                               \
+		PCRE2_SIZE size = outlen;                                                                            \
+                                                                                                             \
+		buf = xmalloc(size * sizeof *buf);                                                                   \
+		rc = pcre2_substitute_##W(code, (PCRE2_SPTR##W)subject, slen, start,                                 \
+		                          subOptions | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH, NULL, NULL,                 \
+		                          (PCRE2_SPTR##W)repl, rlen, buf, &outlen);                                  \
+		if (rc == PCRE2_ERROR_NOMEMORY && outlen != PCRE2_UNSET && outlen > size) {                          \
+			free(buf);                                                                                       \
+			continue;                                                                                        \
+		}                                                                                                    \
+		break;                                                                                               \
+	}                                                                                                        \
+	if (rc >= 0) {                                                                                           \
+		out->n = outlen;                                                                                     \
+		out->u = xmalloc((outlen + 1) * sizeof *out->u);                                                     \
+		for (i = 0; i < outlen; i++) {                                                                       \
+			out->u[i] = buf[i];                                                                              \
+		}                                                                                                    \
+		rc = PC_END;                                                                                         \
+	} else {                                                                                                 \
+		*offset = outlen;                                                                                    \
+	}                                                                                                        \
+	free(buf);                                                                                               \
+	pcre2_code_free_##W(code);                                                                               \
+	return rc;                                                                                               \
+}
+REFSUB(8)
+REFSUB(32)
+
+typedef struct {
+	const char *pattern;
+	int mode;
+	uint32_t options;
+	uint32_t newline;
+	const char *subject;
+	const char *replacement;
+	uint32_t subOptions;    /* SUBSTITUTE_* and match options */
+	const char *expected;   /* the result, or NULL */
+	int expectedStatus;
+} SubCase;
+
+#define GLOBAL_ PCRE2_SUBSTITUTE_GLOBAL
+static const SubCase subCases[] = {
+	{ "(\\d+)-(\\d+)-(\\d+)", 0, 0, 0, "date 2026-12-02", "$3/$2/$1", GLOBAL_, "date 02/12/2026", PC_END },
+	{ "x*", 0, 0, 0, "abc", "-", GLOBAL_, "-a-b-c-", PC_END },
+	{ "b*", 0, 0, 0, "abc", "-", GLOBAL_, "-a--c-", PC_END },
+	{ "", 0, 0, 0, "abc", "-", GLOBAL_, "-a-b-c-", PC_END },
+	{ "\\d", 0, 0, 0, "a1b2", "<$0>", GLOBAL_, "a<1>b<2>", PC_END },
+	{ "\\d", 0, 0, 0, "a1b2", "<$0>", 0, "a<1>b2", PC_END },
+	{ "\\d", 0, 0, 0, "abc", "<$0>", GLOBAL_, "abc", PC_END },
+	{ "(?<y>\\d{4})", 0, 0, 0, "y 2026 2027", "${y}!$$", GLOBAL_, "y 2026!$ 2027!$", PC_END },
+	{ "(\\w+)", 0, 0, 0, "ab cd", "\\U$1 ${1:-x} ${1:+a:b}", GLOBAL_ | PCRE2_SUBSTITUTE_EXTENDED,
+	  "AB AB A CD CD A", PC_END },
+	{ "(a)|(b)", 0, 0, 0, "ab", "[$2]", GLOBAL_ | PCRE2_SUBSTITUTE_UNSET_EMPTY, "[][b]", PC_END },
+	{ "(a)|(b)", 0, 0, 0, "ab", "[$2]", GLOBAL_, NULL, PCRE2_ERROR_UNSET },
+	{ "a", 0, 0, 0, "aa", "$9", GLOBAL_, NULL, PCRE2_ERROR_NOSUBSTRING },
+	{ "a", 0, 0, 0, "aa", "${x", GLOBAL_, NULL, PCRE2_ERROR_REPMISSINGBRACE },
+	{ "a", 0, 0, 0, "aa", "ab$", GLOBAL_, NULL, PCRE2_ERROR_BADREPLACEMENT },
+	{ "a", 0, 0, 0, "aa", "x$x", GLOBAL_ | PCRE2_SUBSTITUTE_UNKNOWN_UNSET | PCRE2_SUBSTITUTE_UNSET_EMPTY, "xx",
+	  PC_END },
+	{ "a", 0, 0, 0, "aXa", "$1$0", GLOBAL_ | PCRE2_SUBSTITUTE_LITERAL, "$1$0X$1$0", PC_END },
+	{ "a*", 0, 0, 0, "baac", "-", GLOBAL_ | PCRE2_NOTEMPTY, "b-c", PC_END },
+	{ "(?m)^", 0, 0, PCRE2_NEWLINE_ANYCRLF, "a\r\nb\rc", "> ", GLOBAL_, "> a\r\n> b\r> c", PC_END },
+	{ "(?=b)", 0, 0, 0, "abab", "^", GLOBAL_, "a^ba^b", PC_END },
+	{ "a\\Kb", 0, 0, 0, "abab", "X", GLOBAL_, "aXaX", PC_END },
+	{ "\\w+", 0, PCRE2_UCP, 0, "x\xC9\xE9 \xDF", "<$0>", GLOBAL_, "<x\xC9\xE9> <\xDF>", PC_END },
+	{ "(.)", 0, 0, 0, "abc", "$'|", GLOBAL_, "bc|c||", PC_END },
+	{ "\\d+", 2, 0, 0, "a12b345", "<$0>", GLOBAL_, "a<12>b<345>", PC_END },
+	{ "(?i)\\xe9+", 2, PCRE2_UCP, 0, "x\xC9\xE9y", "[$0]", GLOBAL_, "x[\xC9\xE9]y", PC_END },
+	{ "\\w+", 3, PCRE2_UCP, 0, "ab c", "$0$0", GLOBAL_, "abab cc", PC_END },
+	{ "\\w+", 1, PCRE2_UCP, 0, "ab \xCE\xBB\xCE\xBC", "[$0]", GLOBAL_, "[ab] [\xCE\xBB\xCE\xBC]", PC_END },
+	{ "\\w+", 1, PCRE2_UCP, 0, "ab", "x\xFF", GLOBAL_, NULL, PCRE2_ERROR_UTF8_ERR21 },
+	{ "\\w+", 1, PCRE2_UCP, 0, "ab", "ok\xCE", GLOBAL_, NULL, PCRE2_ERROR_UTF8_ERR1 }
+};
+
+static void
+testSubstituteCases(Digest *d)
+{
+	size_t c;
+
+	for (c = 0; c < sizeof subCases / sizeof subCases[0]; c++) {
+		const SubCase *k = &subCases[c];
+		int wide = k->mode >= 2, utf = k->mode == 1 || k->mode == 3, status, refStatus;
+		uint32_t pw[256], sw[256], rw[256], ctx[8], info[16], limits[8], forced;
+		size_t plen, slen, rlen, size, refOffset = 0;
+		const void *pu = caseUnits(k->pattern, wide, pw, &plen), *su = caseUnits(k->subject, wide, sw, &slen);
+		const void *ru = caseUnits(k->replacement, wide, rw, &rlen);
+		pc_text p = wide ? wideN(pw, plen) : bytesN(pu, plen, 0), s = wide ? wideN(sw, slen) : bytesN(su, slen, 0);
+		pc_text r = bytesN(k->replacement, rlen, 0);
+		uint32_t refOptions = k->options | PCRE2_NEVER_BACKSLASH_C | (utf ? PCRE2_UTF : PCRE2_NEVER_UTF);
+		Units got = { 0 }, ref = { 0 };
+		SubRun run;
+		int64_t h;
+
+		s.isByteArray = k->mode == 1;
+		r.isByteArray = k->mode == 1;
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		ctx[0] = k->newline;
+		ctx[5] = 1;
+		h = pc_compile(&p, k->mode, k->options, ctx, info);
+		if (!isHandle(h)) {
+			check(0, "substitute %zu: /%s/ does not compile: %lld", c, k->pattern, (long long)h);
+			continue;
+		}
+		refStatus = wide ? refsub32(pu, plen, refOptions, k->newline, su, slen, 0, k->subOptions, ru, rlen, &ref,
+		                            &refOffset)
+		                 : refsub8(pu, plen, refOptions, k->newline, su, slen, 0, k->subOptions, k->replacement, rlen,
+		                           &ref, &refOffset);
+		/* a byte replacement for a 32-bit code is widened by the engine */
+		status = substAll(h, &s, &r, k->subOptions, limitsDefault, 0, 0, 1024, &got, &run);
+		check(status == refStatus && status == k->expectedStatus && usame(&got, &ref),
+		      "substitute %zu: /%s/ -> %d '%s', reference %d '%s', want %d", c, k->pattern, status, ushow(&got),
+		      refStatus, ushow(&ref), k->expectedStatus);
+		if (k->expected != NULL) {
+			Units want;
+			uint32_t ww[256];
+			size_t wl;
+			const void *wu = caseUnits(k->expected, 1, ww, &wl);
+
+			want.u = (uint32_t *)(uintptr_t)wu;
+			want.n = wl;
+			check(usame(&got, &want), "substitute %zu: /%s/ gives '%s'", c, k->pattern, ushow(&got));
+		}
+		if (status < 0 && refOffset != PCRE2_UNSET && status != PCRE2_ERROR_UNSET && status != PCRE2_ERROR_NOSUBSTRING) {
+			check(run.state[6] == refOffset, "substitute %zu: replacement error at %u, reference %zu", c,
+			      run.state[6], refOffset);
+		}
+		if (status <= PCRE2_ERROR_UTF8_ERR1 && status >= PCRE2_ERROR_UTF8_ERR21) {
+			check(run.state[6] == (k->replacement[0] == 'x' ? 1u : 2u), "substitute %zu: UTF error at %u", c,
+			      run.state[6]);
+		}
+		dput(d, status);
+		dput(d, (int64_t)got.n);
+		dput(d, (int64_t)run.state[6]);
+		{
+			size_t i;
+
+			for (i = 0; i < got.n; i++) {
+				dput(d, got.u[i]);
+			}
+		}
+		/* OVERFLOW at every destination size from 0 to the result's */
+		growExact = 1;
+		for (size = 0; status == PC_END && size <= got.n; size++) {
+			Units part;
+
+			status = substAll(h, &s, &r, k->subOptions, limitsDefault, 0, 0, size, &part, &run);
+			check(status == PC_END && usame(&part, &got) && (size == got.n || run.overflows > 0),
+			      "substitute %zu: dest %zu: %d '%s', %d overflows", c, size, status, ushow(&part), run.overflows);
+			free(part.u);
+		}
+		growExact = 0;
+		/* forced windows and slices give the same result */
+		for (forced = 1; forced <= 3; forced += 2) {
+			Units part;
+			int st;
+
+			memcpy(limits, limitsDefault, sizeof limits);
+			pc_test_force_window(forced);
+			st = substAll(h, &s, &r, k->subOptions, limits, 0, 0, 2, &part, &run);
+			pc_test_force_window(0);
+			check(st == status && usame(&part, &got), "substitute %zu: W %u: %d '%s'", c, forced, st, ushow(&part));
+			free(part.u);
+		}
+		/* from offset 1: the prefix kept ([2] = 0) or not ([2] = 1) */
+		if (slen > 1 && status == PC_END && !utf) {
+			Units part, refPart = { 0 };
+			int st, rs;
+
+			rs = wide ? refsub32(pu, plen, refOptions, k->newline, su, slen, 1, k->subOptions, ru, rlen, &refPart,
+			                     &refOffset)
+			          : refsub8(pu, plen, refOptions, k->newline, su, slen, 1, k->subOptions, k->replacement, rlen,
+			                    &refPart, &refOffset);
+			st = substAll(h, &s, &r, k->subOptions, limitsDefault, 1, 0, 0, &part, &run);
+			check(st == rs && usame(&part, &refPart), "substitute %zu: from 1 with the prefix: '%s', reference '%s'",
+			      c, ushow(&part), ushow(&refPart));
+			free(part.u);
+			st = substAll(h, &s, &r, k->subOptions, limitsDefault, 1, 1, 0, &part, &run);
+			check(st == rs && refPart.n >= 1 && part.n == refPart.n - 1
+			      && (part.n == 0 || memcmp(part.u, refPart.u + 1, part.n * sizeof *part.u) == 0),
+			      "substitute %zu: from 1 without the prefix: '%s'", c, ushow(&part));
+			free(part.u);
+			free(refPart.u);
+		}
+		free(got.u);
+		free(ref.u);
+		pc_free(h);
+	}
+}
+
+static void
+testSubstituteSpecific(Digest *d)
+{
+	uint32_t info[16], limits[8], in[12], out[12], dest[16];
+	pc_text p, s, r;
+	Units got, ref;
+	SubRun run;
+	size_t refOffset;
+	int64_t h;
+	int status;
+
+	/* a long subject with 1 ms slices: INCOMPLETE answers, the same result */
+	{
+		size_t n = WASM ? (size_t)256 << 10 : (size_t)1 << 20, i;
+		char *digits = xmalloc(n + 1);
+
+		for (i = 0; i < n; i++) {
+			digits[i] = (char)(i % 3 == 2 ? '-' : '0' + i % 10);
+		}
+		digits[n] = 0;
+		p = bytes("\\d+");
+		h = comp(&p, 0, 0, 1, info);
+		s = bytesN(digits, n, 0);
+		r = bytes("<$0>");
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[3] = 1;
+		status = substAll(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limits, 0, 0, 4096, &got, &run);
+		refsub8("\\d+", 3, PCRE2_NEVER_BACKSLASH_C | PCRE2_NEVER_UTF, 0, digits, n, 0, PCRE2_SUBSTITUTE_GLOBAL, "<$0>",
+		        4, &ref, &refOffset);
+		check(status == PC_END && usame(&got, &ref) && run.incomplete > 0 && run.state[4] == (n + 2) / 3,
+		      "substitute: 1 ms slices: %d, %d INCOMPLETE, %d OVERFLOW, %u substitutions", status, run.incomplete,
+		      run.overflows, run.state[4]);
+		printf("-- substitute: \\d+ over %zu units with 1 ms slices: %d calls, %d INCOMPLETE, %d OVERFLOW\n", n,
+		       run.calls, run.incomplete, run.overflows);
+		dput(d, status);
+		free(got.u);
+		free(ref.u);
+		free(digits);
+		/* the state is checked before anything is written */
+		s = bytes("a1b2");
+		{
+			static const struct { int slot; uint32_t value; } bad[] = {
+				{ 0, 5 }, { 2, 3 }, { 3, 17 }, { 1, 1 }, { 9, 2 }, { 10, 2 }, { 4, 6 }, { 7, 65537 }
+			};
+			size_t b;
+
+			for (b = 0; b < sizeof bad / sizeof bad[0]; b++) {
+				memset(in, 0, sizeof in);
+				in[0] = in[2] = 1;
+				in[bad[b].slot] = bad[b].value;
+				memset(out, 0x5A, sizeof out);
+				memset(dest, 0x5A, sizeof dest);
+				status = pc_substitute(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, dest, 16, in, out);
+				check(status == PC_E_RANGE && out[0] == 0x5A5A5A5Au && dest[0] == 0x5A5A5A5Au,
+				      "substitute: state [%d] = %u answers %d", bad[b].slot, bad[b].value, status);
+			}
+			memset(in, 0, sizeof in);
+			check(pc_substitute(h, &s, &r, PCRE2_SUBSTITUTE_MATCHED, limitsDefault, dest, 16, in, out) == PC_E_OPTION,
+			      "substitute: MATCHED refused");
+			check(pc_substitute(h, &s, &r, PCRE2_SUBSTITUTE_REPLACEMENT_ONLY, limitsDefault, dest, 16, in, out)
+			      == PC_E_OPTION, "substitute: REPLACEMENT_ONLY refused");
+			check(pc_substitute(h, &s, &r, PCRE2_SUBSTITUTE_OVERFLOW_LENGTH, limitsDefault, dest, 16, in, out)
+			      == PC_E_OPTION, "substitute: OVERFLOW_LENGTH refused");
+			check(pc_substitute(h, &s, &r, PCRE2_PARTIAL_HARD, limitsDefault, dest, 16, in, out) == PC_E_OPTION,
+			      "substitute: PARTIAL_HARD refused");
+			{
+				uint32_t w[4];
+				pc_text wr = wideOf("x", w);
+
+				check(pc_substitute(h, &s, &wr, 0, limitsDefault, dest, 16, in, out) == PC_E_KIND,
+				      "substitute: a words replacement for an 8-bit code");
+			}
+			check(pc_substitute(h, &s, &r, 0, limitsDefault, NULL, 3, in, out) == PC_E_KIND,
+			      "substitute: no destination");
+			/* 0, 1 accepted for the reserved resume flag */
+			in[10] = 1;
+			status = pc_substitute(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, dest, 16, in, out);
+			check(status == PC_END && out[3] == 8 && out[10] == 0 && out[9] == 1 && out[4] == 2,
+			      "substitute: one call into 16 bytes: %d, [3] %u, [4] %u", status, out[3], out[4]);
+			check(memcmp(dest, "a<1>b<2>", 8) == 0, "substitute: a<1>b<2>");
+			/* an END state given again: nothing more */
+			memcpy(in, out, sizeof in);
+			status = pc_substitute(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, dest, 16, in, out);
+			check(status == PC_END && out[3] == 8 && out[4] == 2, "substitute: the final state again: %d %u", status,
+			      out[3]);
+		}
+		pc_free(h);
+		check(pc_substitute(h, &s, &r, 0, limitsDefault, dest, 16, in, out) == PC_E_NOTFOUND,
+		      "substitute: a freed handle");
+	}
+	/* a ByteString subject and replacement for a 32-bit code: widened */
+	{
+		uint32_t w[8];
+
+		p = wideOf("\xE9+", w);
+		h = comp(&p, 2, PCRE2_UCP | PCRE2_CASELESS, 1, info);
+		s = bytes("a\xC9\xE9" "b\xE9");
+		r = bytes("[$0]");
+		status = substAll(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, 0, 0, 0, &got, &run);
+		check(status == PC_END && got.n == 9 && got.u[1] == '[' && got.u[2] == 0xC9 && (run.flags & PC_H_WIDENED),
+		      "substitute: widened: %d '%s' flags %#x", status, ushow(&got), run.flags);
+		free(got.u);
+		pc_free(h);
+	}
+	/* after the JIT stack fallback (a 32 KiB JIT stack maximum) */
+	{
+		size_t n = 20000, i;
+		char *subject = xmalloc(n + 8);
+		pc_text sub;
+
+		for (i = 0; i < n; i++) {
+			subject[i] = 'a';
+		}
+		memcpy(subject + n, "cxaabc", 7);
+		p = bytes("((a)|b)*c");
+		h = comp(&p, 0, 0, 1, info);
+		sub = bytesN(subject, n + 6, 0);
+		r = bytes("<$2>");
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[4] = 32;
+		status = substAll(h, &sub, &r, PCRE2_SUBSTITUTE_GLOBAL, limits, 0, 0, 16, &got, &run);
+		refsub8("((a)|b)*c", 9, PCRE2_NEVER_BACKSLASH_C | PCRE2_NEVER_UTF, 0, subject, n + 6, 0,
+		        PCRE2_SUBSTITUTE_GLOBAL, "<$2>", 4, &ref, &refOffset);
+		check(status == PC_END && usame(&got, &ref) && strcmp(ushow(&got), "<a>x<a>") == 0,
+		      "substitute: after the fallback: %d '%s' flags %#x", status, ushow(&got), run.flags);
+		if (expectJit == 0) {
+			check((run.flags & PC_H_FALLBACK) != 0, "substitute: the JIT stack fallback happened: %#x", run.flags);
+		}
+		free(got.u);
+		free(ref.u);
+		pc_free(h);
+		free(subject);
+	}
+	/* UTF-32 (mode 3): a surrogate in the replacement */
+	{
+		uint32_t pwu[4], sw[4], rw[3] = { 'x', 0xD800, 'y' };
+		pc_text wr = wideN(rw, 3);
+
+		p = wideOf("b", pwu);
+		h = comp(&p, 3, 0, 1, info);
+		s = wideOf("abc", sw);
+		status = substAll(h, &s, &wr, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, 0, 0, 0, &got, &run);
+		check(status == PCRE2_ERROR_UTF32_ERR1 && run.state[6] == 1, "substitute: a surrogate in a UTF-32"
+		      " replacement: %d at %u", status, run.state[6]);
+		pc_free(h);
+	}
+}
+
+static void
+testSubstitute(Digest *d)
+{
+	uint64_t before[PC_STAT_SLOTS], after[PC_STAT_SLOTS];
+
+	pc_stats(before);
+	testSubstituteCases(d);
+	testSubstituteSpecific(d);
+	pc_stats(after);
+	check(after[19] == 0, "substitute: %llu plugin bugs (-56, -71..-74 or an internal check)",
+	      (unsigned long long)after[19]);
+}
+
+
 /*** Stack of a compile and a JIT compile nested to the cap (SPEC 3.7) ***/
 
 static size_t stackUsed;
@@ -2266,6 +2751,7 @@ main(int argc, char **argv)
 		testLimits(d);
 		testScan(state == 0 ? &scan : &scanAgain);
 		testWindows(state == 0 ? &scan : &scanAgain);
+		testSubstitute(state == 0 ? &scan : &scanAgain);
 		expectJit = saved;
 		if (state == 1) {
 			pc_test_force_jit_state(-1);

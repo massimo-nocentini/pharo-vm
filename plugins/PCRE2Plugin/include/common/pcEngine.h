@@ -182,6 +182,31 @@ PC_API int     pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *w
 PC_API int     pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
                        const uint32_t limits[8], uint32_t max, const uint32_t headerIn[12],
                        uint32_t *buf, size_t bufUnits);
+/* Replaces the matches of a code in subject with PCRE2's expansion of
+   repl (SPEC 3.9.5): one pcre2_substitute(... MATCHED | REPLACEMENT_ONLY
+   | OVERFLOW_LENGTH ...) per match of the scan loop, the gaps and the tail
+   copied by the engine.  dest has destUnits units of the code's width
+   (bytes for an 8-bit code, 32-bit words for a 32-bit one).  stateIn is
+   the glue's copy of the state words (all read before anything is
+   written); stateOut[0..11] is written at return:
+     [0] next start, [1] next options (0 or NOTEMPTY_ATSTART), [2] the
+     subject is copied up to here, [3] units written to dest, [4]
+     substitutions so far, [5] OVERFLOW: units the pending step writes from
+     [3] (grow dest to at least [3] + [5]), [6] the offset in the
+     replacement of a replacement error, [7] W, [8] flags (PC_H_*), [9]
+     phase (0 matching, 1 the tail only), [10] the resume flag (reserved,
+     0), [11] 0.
+   The image starts with [0] = the start offset, [2] = where the copy of
+   the subject starts (the start offset, or 0 to keep the prefix), every
+   other word 0.  A NOTEMPTY_ATSTART in options applies at [0] like the
+   state's [1].  Answers PC_END (dest[0, [3]) is the result), PC_FULL
+   (OVERFLOW: grow dest, keep what is written, call again with the state),
+   PC_INCOMPLETE (call again with the state), a negative PCRE2 code, or a
+   PC_E_* code (misuse: nothing written; an invalid state is PC_E_RANGE). */
+PC_API int     pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint32_t options,
+                             const uint32_t limits[8], void *dest, size_t destUnits,
+                             const uint32_t stateIn[12], uint32_t stateOut[12]);
+
 /* PCRE2's message for a compile or match error code into buf (NUL
    terminated): its length, or a negative value for an unknown code. */
 PC_API int     pc_error_message(int code, char *buf, size_t cap);
