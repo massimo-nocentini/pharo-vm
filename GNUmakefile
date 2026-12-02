@@ -501,7 +501,11 @@ $(W)/cmake/.configured: $(W)/config.make $(SRCDIR)/cmake/Emscripten.cache.cmake 
 # smalltalksrc into the VMMaker image (scripts/refreshVMMaker.st), whose
 # generate command then runs again.  So does a VMMaker image copied from
 # WASM_VMMAKER_IMAGE, which may come from an older tree.  (The vmmaker
-# target does not build vmmaker_vm when the image is given.)
+# target does not build vmmaker_vm when the image is given.)  The sources of
+# the previous generation go first: VMMaker>>needsToRegenerateInterpreterFile
+# asks with confirm: when interp.c is newer than the classes (whose time
+# stamps, loaded from Tonel, may be old), and a headless Pharo 14 VMMaker
+# image waits for that answer forever.
 ifeq ($(WASM_GENERATED),)
 SMALLTALK_SOURCES := $(shell find $(SRCDIR)/smalltalksrc -name '*.st')
 SMALLTALK_SOURCE_LIST := $(W)/host/.smalltalk-sources
@@ -544,8 +548,9 @@ $(W)/host/.generated: $(W)/host/.configured $(if $(VMMAKER_IMAGE_SOURCE),$(VMMAK
 	+$(CMAKE_BUILD) $(W)/host --target vmmaker "$$@"
 	if test -f $(REFRESH_VMMAKER) $(if $(filter %.st $(SMALLTALK_SOURCE_LIST),$?),|| test -f $@); then \
 	  cd $(dir $(VMMAKER_IMAGE)) && $(VMMAKER_VM) --headless $(VMMAKER_IMAGE) --no-default-preferences \
-	    --save --quit $(SRCDIR)/scripts/refreshVMMaker.st $(SRCDIR) && rm -f $(REFRESH_VMMAKER); \
+	    st --save --quit $(SRCDIR)/scripts/refreshVMMaker.st $(SRCDIR) && rm -f $(REFRESH_VMMAKER); \
 	fi
+	rm -rf $(W)/host/generated
 	+$(CMAKE_BUILD) $(W)/host --target generate-sources "$$@"
 	touch $@
 endif

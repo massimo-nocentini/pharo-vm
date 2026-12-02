@@ -160,9 +160,18 @@ cat >"$T/bin/emcmake" <<'EOF'
 echo "emcmake" >>"$RULES_LOG"
 exec "$@"
 EOF
+# (the VMMaker VM: --headless IMAGE --no-default-preferences st --save --quit
+# refreshVMMaker.st TREE, the command line of the Pharo 14 VMMaker image, whose
+# Clap refuses a script without the st subcommand; it logs anything else)
 cat >"$T/bin/vmmaker-vm" <<'EOF'
 #!/bin/sh
-echo "refresh" >>"$RULES_LOG"
+case $#:$1:$2:$3:$4:$5:$6:$7 in
+8:--headless:*.image:--no-default-preferences:st:--save:--quit:*/scripts/refreshVMMaker.st)
+    echo "refresh" >>"$RULES_LOG" ;;
+*)
+    echo "refresh with $*" >>"$RULES_LOG"
+    exit 1 ;;
+esac
 EOF
 # (the host Pharo of webimage.cmake: --headless IMAGE --no-default-preferences
 # st --save --quit prepare-web-image.st, the command line of both Pharo 12 and

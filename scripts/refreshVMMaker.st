@@ -2,7 +2,7 @@
 from an older one, so that it generates the sources of this tree.  make wasm
 runs it when a .st file of smalltalksrc changed after the last generation:
 
-	pharo --headless VMMaker.image --no-default-preferences --save --quit refreshVMMaker.st <tree>
+	pharo --headless VMMaker.image --no-default-preferences st --save --quit refreshVMMaker.st <tree>
 
 The packages are loaded already, from another repository, and possibly in
 newer versions: take the ones of <tree> in every case."
