@@ -174,6 +174,15 @@ PC_API int     pc_handle_info(int64_t handle, int *width, int *mode, uint32_t *p
 /* PCRE2's raw name table into dst (SPEC 3.9.6): 0, PC_E_NOTFOUND or
    PC_E_BUFFER (*written says the size needed). */
 PC_API int     pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *written);
+/* Find matches of a code in subject from start (SPEC 3.6, 3.9.4): records
+   from buf[12], the header buf[0..11] written at return (headerIn is the
+   glue's copy of the header's input slots [6] and [8]).  Answers PC_END,
+   PC_FULL, PC_INCOMPLETE, a negative PCRE2 code, or a PC_E_* code (misuse:
+   nothing written). */
+PC_API int     pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
+                       const uint32_t limits[8], uint32_t max, const uint32_t headerIn[12],
+                       uint32_t *buf, size_t bufUnits);
+
 /* PCRE2's message for a compile or match error code into buf (NUL
    terminated): its length, or a negative value for an unknown code. */
 PC_API int     pc_error_message(int code, char *buf, size_t cap);
@@ -190,6 +199,7 @@ PC_API uint32_t pc_test_reentrancy_check(void);        /* engine calls that nest
 PC_API void     pc_test_set_parens_cap(uint32_t cap);  /* 0 restores PC_PARENS_CAP */
 PC_API size_t   pc_test_tracker_live(void);            /* bytes PCRE2 holds through the tracker */
 PC_API void     pc_test_refuse_allocations(size_t n);  /* the n-th tracked allocation from now fails (0: off) */
+PC_API void     pc_test_release_caches(void);          /* frees the cached match data and JIT stacks */
 #endif
 
 #endif /* PC_ENGINE_H */

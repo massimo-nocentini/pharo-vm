@@ -6,6 +6,14 @@
  *
  *   enginetest --expect-jit N [--measure-stack]
  *
+ * Parts: info, compile options and errors, names, limits (nesting, length,
+ * JIT status), the windowable flag, a compile corpus, handles, budgets,
+ * messages, UTF-8 helpers, scanning (cases against a reference loop that
+ * calls PCRE2 directly and passes the image's options to every match,
+ * resumption at every buffer size, widening, header and misuse, time
+ * slices, UTF-8/UTF-32 checks and the validated flag, limits, the JIT
+ * stack retry and the interpreter fallback), the compile stack.
+ *
  * N is the JIT state the lane must see (0 works, 1 no executable memory,
  * 2 not built).  --measure-stack measures the C stack of compiling and
  * JIT-compiling patterns nested to the parentheses cap (not under ASan,
@@ -25,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define PCRE2_CODE_UNIT_WIDTH 0
 #ifndef PCRE2_STATIC
@@ -237,7 +246,7 @@ testInfo(void)
 	check(info.transientBudget == (WASM ? UINT64_C(64) << 20 : UINT64_C(1) << 30), "info: transient budget");
 	check(info.maxHandles == 1u << 20, "info: max handles");
 	check(info.parensCap == (WASM ? 250u : 300u), "info: parens cap %llu", (unsigned long long)info.parensCap);
-	check(info.stackGuardKiB == (WASM ? 256u : 512u), "info: stack guard");
+	check(info.stackGuardKiB == (WASM ? 144u : 512u), "info: stack guard");
 	printf("-- info: JIT state %u, target '%s'\n", info.jitState, info.jitTarget);
 }
 
@@ -547,11 +556,13 @@ testLimits(Digest *d)
 	h = pc_compile(&p, 0, 0, ctx, info);
 	check(h == 119, "limits: cap + 1 nested groups answer %lld", (long long)h);
 	free(s);
-	/* 100,000 nested groups (atomic: capturing groups stop at 65535, error
-	   197) with the limit at 2^31 - 1: clamped (119); with the cap lifted,
-	   60,000 of them (PCRE2 counts the nesting in 16 bits: 100,000 gives
-	   error 122) stop at the compile stack guard (133); never a crash */
-	s = nested("(?>", 100000);
+	/* 100,000 nested groups with the limit at 2^31 - 1: clamped (119; PCRE2
+	   checks the nesting while parsing); with the cap lifted, 60,000 atomic
+	   groups (capturing groups stop at 65535, error 197; PCRE2 counts the
+	   nesting in 16 bits, 100,000 gives error 122; 180,001 units fit the
+	   wasm maximum pattern length) stop at the compile stack guard (133),
+	   never a crash (on wasm: before V8's own stack overflows) */
+	s = nested("(", 100000);
 	p = bytes(s);
 	ctx[3] = 0x7FFFFFFFu;
 	h = pc_compile(&p, 0, 0, ctx, info);
@@ -903,6 +914,640 @@ testUtf8(void)
 }
 
 
+/*** Scanning (SPEC 3.6 without windows, 3.9.4) ***/
+
+/* a growing list of matches: pairs x 2 offsets each */
+typedef struct {
+	uint32_t *u;
+	size_t n, cap;
+	uint32_t pairs;
+} Matches;
+
+static void
+mput(Matches *m, const uint32_t *record, uint32_t pairs)
+{
+	if (m->n + 2 * pairs > m->cap) {
+		m->cap = (m->n + 2 * pairs) * 2 + 64;
+		m->u = realloc(m->u, m->cap * sizeof *m->u);
+		if (m->u == NULL) {
+			printf("out of memory\n");
+			exit(2);
+		}
+	}
+	memcpy(m->u + m->n, record, 2 * pairs * sizeof *record);
+	m->n += 2 * pairs;
+	m->pairs = pairs;
+}
+
+static int
+msame(const Matches *a, const Matches *b)
+{
+	return a->n == b->n && (a->n == 0 || memcmp(a->u, b->u, a->n * sizeof *a->u) == 0);
+}
+
+static void
+mfree(Matches *m)
+{
+	free(m->u);
+	memset(m, 0, sizeof *m);
+}
+
+/* "[s,e) [s,e) ..." of group 0 */
+static const char *
+mshow(const Matches *m)
+{
+	static char text[512];
+	size_t i, len = 0;
+
+	text[0] = 0;
+	for (i = 0; m->pairs && i < m->n && len < sizeof text - 40; i += 2 * m->pairs) {
+		len += (size_t)sprintf(text + len, "[%u,%u) ", m->u[i], m->u[i + 1]);
+	}
+	return text;
+}
+
+static uint32_t limitsDefault[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+/* one call: the header in hdr[12] */
+static int
+scanOnce(int64_t h, const pc_text *s, size_t start, uint32_t options, const uint32_t limits[8], uint32_t max,
+         uint32_t hdr[12], Matches *into)
+{
+	uint32_t headerIn[12] = { 0 }, pairs = 1;
+	int width, mode, status;
+	uint32_t *buf;
+	size_t units;
+
+	if (pc_handle_info(h, &width, &mode, &pairs) != 0) {
+		return PC_E_NOTFOUND;
+	}
+	units = 12 + (size_t)max * 2 * pairs;
+	buf = xmalloc(units * sizeof *buf);
+	memset(buf, 0xEE, units * sizeof *buf);
+	status = pc_scan(h, s, start, options, limits, max, headerIn, buf, units);
+	if (status > -1000) {
+		uint32_t i;
+
+		memcpy(hdr, buf, 12 * sizeof *hdr);
+		for (i = 0; into != NULL && i < buf[0]; i++) {
+			mput(into, buf + 12 + (size_t)i * 2 * pairs, pairs);
+		}
+	}
+	free(buf);
+	return status;
+}
+
+/* every match from start, max per call, resuming as the image does;
+   the final status (PC_END or an error); *calls counts the calls,
+   *incomplete the INCOMPLETE answers */
+static int
+findAll(int64_t h, const pc_text *s, size_t start, uint32_t options, const uint32_t limits[8], uint32_t max,
+        Matches *into, int *calls, int *incomplete)
+{
+	uint32_t hdr[12], opts = options;
+	size_t pos = start;
+	int status, n = 0, inc = 0;
+
+	for (;;) {
+		status = scanOnce(h, s, pos, opts, limits, max, hdr, into);
+		n++;
+		if (status != PC_FULL && status != PC_INCOMPLETE) {
+			break;
+		}
+		inc += status == PC_INCOMPLETE;
+		pos = hdr[1];
+		opts = (options & ~(uint32_t)PCRE2_NOTEMPTY_ATSTART) | hdr[2];
+		if (n > 10000000) {
+			break;
+		}
+	}
+	if (calls != NULL) {
+		*calls = n;
+	}
+	if (incomplete != NULL) {
+		*incomplete = inc;
+	}
+	return status;
+}
+
+/* the reference: PCRE2 called directly, as the plugin compiles (its own
+   options added) and with the image's match options passed every time */
+#define REFERENCE(W)                                                                                         \
+static int                                                                                                   \
+reference##W(const void *pattern, size_t plen, uint32_t options, uint32_t newline, const void *subject,      \
+             size_t slen, size_t start, uint32_t matchOptions, Matches *into)                                \
+{                                                                                                            \
+	pcre2_compile_context_##W *cc = pcre2_compile_context_create_##W(NULL);                                  \
+	pcre2_code_##W *code;                                                                                    \
+	pcre2_match_data_##W *md;                                                                                \
+	PCRE2_SIZE erroroffset, pos = start;                                                                     \
+	uint32_t again = matchOptions & PCRE2_NOTEMPTY_ATSTART, base = matchOptions & ~again, pairs, i;          \
+	int errorcode, rc;                                                                                       \
+                                                                                                             \
+	pcre2_set_newline_##W(cc, newline ? newline : PCRE2_NEWLINE_LF);                                         \
+	code = pcre2_compile_##W((PCRE2_SPTR##W)pattern, plen, options | PCRE2_USE_OFFSET_LIMIT, &errorcode,     \
+	                         &erroroffset, cc);                                                              \
+	pcre2_compile_context_free_##W(cc);                                                                      \
+	if (code == NULL) {                                                                                      \
+		return 1000 + errorcode;                                                                             \
+	}                                                                                                        \
+	md = pcre2_match_data_create_from_pattern_##W(code, NULL);                                               \
+	pairs = pcre2_get_ovector_count_##W(md);                                                                 \
+	for (;;) {                                                                                               \
+		PCRE2_SIZE *ov;                                                                                      \
+		uint32_t rec[512];                                                                                   \
+                                                                                                             \
+		rc = pcre2_match_##W(code, (PCRE2_SPTR##W)subject, slen, pos, base | again, md, NULL);               \
+		if (rc < 0) {                                                                                        \
+			break;                                                                                           \
+		}                                                                                                    \
+		ov = pcre2_get_ovector_pointer_##W(md);                                                              \
+		for (i = 0; i < 2 * pairs && i < 512; i++) {                                                         \
+			rec[i] = ov[i] == PCRE2_UNSET || i >= 2 * (uint32_t)rc ? PC_UNSET32 : (uint32_t)ov[i];           \
+		}                                                                                                    \
+		mput(into, rec, pairs);                                                                              \
+		if (!pcre2_next_match_##W(md, &pos, &again)) {                                                       \
+			rc = PCRE2_ERROR_NOMATCH;                                                                        \
+			break;                                                                                           \
+		}                                                                                                    \
+	}                                                                                                        \
+	pcre2_match_data_free_##W(md);                                                                           \
+	pcre2_code_free_##W(code);                                                                               \
+	return rc == PCRE2_ERROR_NOMATCH ? PC_END : rc;                                                          \
+}
+REFERENCE(8)
+REFERENCE(32)
+
+/* a scan case: pattern and subject as Latin-1 bytes (C escapes), mode,
+   compile options, newline, match options */
+typedef struct {
+	const char *pattern;
+	const char *subject;
+	int mode;
+	uint32_t options;
+	uint32_t newline;
+	uint32_t matchOptions;
+} ScanCase;
+
+static const ScanCase scanCases[] = {
+	{ "\\d+", "a12b345", 0, 0, 0, 0 },
+	{ "a*", "baaac", 0, 0, 0, 0 },
+	{ "x*", "abc", 0, 0, 0, 0 },
+	{ "b*", "abc", 0, 0, 0, 0 },
+	{ "", "a\r\nb\r\n", 0, 0, PCRE2_NEWLINE_ANYCRLF, 0 },
+	{ "(?m)^", "a\r\nb\nc\r", 0, 0, PCRE2_NEWLINE_ANYCRLF, 0 },
+	{ "(?m)$", "a\r\nb\nc\r", 0, 0, PCRE2_NEWLINE_ANY, 0 },
+	{ "", "a\r\nb", 0, 0, PCRE2_NEWLINE_CRLF, 0 },
+	{ "\\w+", "x\xC9\xE9\xDF\xB5\xA0\xFF", 0, PCRE2_UCP, 0, 0 },
+	{ "\\w+", "x\xC9\xE9\xDF\xB5\xA0\xFF", 0, 0, 0, 0 },
+	{ "\\s", "a\xA0" "b c", 0, PCRE2_UCP, 0, 0 },
+	{ "\\s", "a\xA0" "b c", 0, 0, 0, 0 },
+	{ "\\xc9", "\xE9\xC9", 0, PCRE2_CASELESS | PCRE2_UCP, 0, 0 },
+	{ "\\xc9", "\xE9\xC9", 0, PCRE2_CASELESS, 0, 0 },
+	{ "\\p{Lu}", "a\xC9" "b\xDE", 0, 0, 0, 0 },
+	{ "(?m)^a", "aXa\na", 0, 0, 0, PCRE2_NOTBOL },
+	{ "^a", "aXa", 0, PCRE2_MULTILINE, 0, PCRE2_NOTBOL },
+	{ "a$", "aXa", 0, 0, 0, PCRE2_NOTEOL },
+	{ "a?", "baab", 0, 0, 0, PCRE2_NOTEMPTY },
+	{ "a?", "baab", 0, 0, 0, PCRE2_NOTEMPTY_ATSTART },
+	{ "(a)|(b)", "abba", 0, 0, 0, 0 },
+	{ "(?<=a)b", "abab", 0, 0, 0, 0 },
+	{ "\\bw", "w ww w", 0, 0, 0, 0 },
+	{ "(?=(\\w))", "ab", 0, 0, 0, 0 },
+	{ "a\\Kb", "abab", 0, 0, 0, 0 },
+	{ "\\d+", "12a34", 2, 0, 0, 0 },
+	{ "\\w+", "x\xC9\xE9\xDF\xB5\xA0\xFF", 2, PCRE2_UCP, 0, 0 },
+	{ "\\w+", "x\xC9\xE9\xDF\xB5\xA0\xFF", 3, PCRE2_UCP, 0, 0 },
+	{ "", "ab", 3, 0, 0, 0 },
+	{ "a*", "baaac", 2, 0, 0, 0 },
+	{ "(?i)\xE9+", "\xC9\xE9x", 2, PCRE2_UCP, 0, 0 },
+	{ "\\d", "1a2", 0, 0, 0, PCRE2_ANCHORED },
+	{ "\\d", "1a2", 0, 0, 0, PCRE2_ENDANCHORED },
+	{ "[a-c]", "xaybzc", 0, 0, 0, PCRE2_NO_JIT },
+	{ "(a)(b)?(c)", "acabc", 0, 0, 0, 0 }
+};
+
+/* the case in its width: units in buf (bytes) or wbuf (words) */
+static const void *
+caseUnits(const char *s, int wide, uint32_t *wbuf, size_t *len)
+{
+	size_t i, n = strlen(s);
+
+	*len = n;
+	if (!wide) {
+		return s;
+	}
+	for (i = 0; i < n; i++) {
+		wbuf[i] = (unsigned char)s[i];
+	}
+	return wbuf;
+}
+
+static void
+testScanCases(Digest *d)
+{
+	size_t c;
+
+	for (c = 0; c < sizeof scanCases / sizeof scanCases[0]; c++) {
+		const ScanCase *k = &scanCases[c];
+		int wide = k->mode >= 2, utf = k->mode == 1 || k->mode == 3;
+		uint32_t pw[256], sw[256], ctx[8], info[16], hdr[12], max;
+		size_t plen, slen;
+		const void *pu = caseUnits(k->pattern, wide, pw, &plen), *su = caseUnits(k->subject, wide, sw, &slen);
+		pc_text p = wide ? wideN(pw, plen) : bytesN(pu, plen, 0), s = wide ? wideN(sw, slen) : bytesN(su, slen, 0);
+		uint32_t refOptions = k->options | (k->options & PCRE2_LITERAL ? 0 : PCRE2_NEVER_BACKSLASH_C)
+		                    | (utf ? PCRE2_UTF : PCRE2_NEVER_UTF);
+		Matches ref = { 0 }, got = { 0 };
+		int refStatus, status;
+		int64_t h;
+
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		ctx[0] = k->newline;
+		ctx[5] = 1;
+		h = pc_compile(&p, k->mode, k->options, ctx, info);
+		if (!isHandle(h)) {
+			check(0, "scan %zu: /%s/ does not compile: %lld", c, k->pattern, (long long)h);
+			continue;
+		}
+		refStatus = wide ? reference32(pu, plen, refOptions, k->newline, su, slen, 0, k->matchOptions, &ref)
+		                 : reference8(pu, plen, refOptions, k->newline, su, slen, 0, k->matchOptions, &ref);
+		status = findAll(h, &s, 0, k->matchOptions, limitsDefault, 16, &got, NULL, NULL);
+		check(status == refStatus && msame(&got, &ref), "scan %zu: /%s/ mode %d: %d %s, reference %d %s", c,
+		      k->pattern, k->mode, status, mshow(&got), refStatus, mshow(&ref));
+		dput(d, status);
+		dput(d, (int64_t)got.n);
+		{
+			size_t i;
+
+			for (i = 0; i < got.n; i++) {
+				dput(d, got.u[i]);
+			}
+		}
+		/* resuming at every buffer size gives the same matches */
+		for (max = 1; max <= 5; max++) {
+			Matches part = { 0 };
+
+			status = findAll(h, &s, 0, k->matchOptions, limitsDefault, max, &part, NULL, NULL);
+			check(status == refStatus && msame(&part, &ref), "scan %zu: /%s/ with max %u: %s", c, k->pattern, max,
+			      mshow(&part));
+			mfree(&part);
+		}
+		/* a ByteString subject for a 32-bit code: widened, the same answer */
+		if (wide) {
+			Matches widened = { 0 };
+			pc_text bs = bytes(k->subject);
+
+			status = scanOnce(h, &bs, 0, k->matchOptions, limitsDefault, 65535, hdr, &widened);
+			check(status == refStatus && msame(&widened, &ref) && (hdr[4] & PC_H_WIDENED),
+			      "scan %zu: /%s/ widened: %d %s flags %#x", c, k->pattern, status, mshow(&widened), hdr[4]);
+			mfree(&widened);
+		}
+		mfree(&ref);
+		mfree(&got);
+		pc_free(h);
+	}
+}
+
+static void
+testScanSpecific(Digest *d)
+{
+	uint32_t info[16], limits[8], buf[64], headerIn[12] = { 0 };
+	Matches m = { 0 };
+	pc_text p, s;
+	int64_t h;
+	int status, width, mode;
+	uint32_t pairs;
+
+	/* 32-bit values beyond Unicode are ordinary characters in mode 2 */
+	{
+		uint32_t big[] = { 0x110000, 0x3FFFFF, 0xFFFFFFFFu, 'a' };
+
+		p = bytes(".");
+		h = comp(&p, 2, PCRE2_UCP, 1, info);
+		s = wideN(big, 4);
+		status = findAll(h, &s, 0, 0, limitsDefault, 16, &m, NULL, NULL);
+		check(status == PC_END && m.n == 8 && m.u[4] == 2 && m.u[5] == 3, "scan: . over 0x110000, 0x3FFFFF, "
+		      "0xFFFFFFFF: %d %s", status, mshow(&m));
+		dput(d, (int64_t)m.n);
+		mfree(&m);
+		pc_free(h);
+	}
+	/* \X: e + U+0301 is one grapheme */
+	{
+		uint32_t e[] = { 'e', 0x301, 'x' };
+		int md;
+
+		p = bytes("\\X");
+		for (md = 2; md <= 3; md++) {
+			h = comp(&p, md, PCRE2_UCP, 1, info);
+			s = wideN(e, 3);
+			status = findAll(h, &s, 0, 0, limitsDefault, 16, &m, NULL, NULL);
+			check(status == PC_END && m.n == 4 && m.u[1] == 2, "scan: \\X in mode %d: %s", md, mshow(&m));
+			mfree(&m);
+			pc_free(h);
+		}
+	}
+	/* a* on baaac: [0,0) [1,4) [4,4) [5,5) */
+	p = bytes("a*");
+	h = comp(&p, 0, 0, 1, info);
+	s = bytes("baaac");
+	status = findAll(h, &s, 0, 0, limitsDefault, 1, &m, NULL, NULL);
+	check(status == PC_END && strcmp(mshow(&m), "[0,0) [1,4) [4,4) [5,5) ") == 0, "scan: a* on baaac: %s", mshow(&m));
+	mfree(&m);
+	/* the header */
+	memset(buf, 0, sizeof buf);
+	status = pc_scan(h, &s, 0, 0, limitsDefault, 2, headerIn, buf, 64);
+	check(status == PC_FULL && buf[0] == 2 && buf[1] == 4 && buf[2] == 0 && buf[3] == 1 && buf[6] == 1
+	      && buf[8] == 0 && buf[12] == 0 && buf[13] == 0 && buf[14] == 1 && buf[15] == 4,
+	      "scan: header %u %u %u %u %u", buf[0], buf[1], buf[2], buf[3], buf[6]);
+	check(((buf[4] & PC_H_JIT) != 0) == (expectJit == 0), "scan: the JIT flag %#x", buf[4]);
+	status = pc_scan(h, &s, 1, 0, limitsDefault, 1, headerIn, buf, 64);
+	check(status == PC_FULL && buf[12] == 1 && buf[13] == 4 && buf[1] == 4 && buf[2] == 0,
+	      "scan: from 1: [%u,%u) next %u options %#x", buf[12], buf[13], buf[1], buf[2]);
+	status = pc_scan(h, &s, 4, 0, limitsDefault, 1, headerIn, buf, 64);
+	check(status == PC_FULL && buf[12] == 4 && buf[13] == 4 && buf[1] == 4 && buf[2] == PCRE2_NOTEMPTY_ATSTART,
+	      "scan: an empty match at 4: next %u options %#x", buf[1], buf[2]);
+	status = pc_scan(h, &s, 4, PCRE2_NOTEMPTY_ATSTART, limitsDefault, 1, headerIn, buf, 64);
+	check(status == PC_END && buf[0] == 1 && buf[12] == 5 && buf[13] == 5,
+	      "scan: resumed with NOTEMPTY_ATSTART: [%u,%u) next %u options %#x", buf[12], buf[13], buf[1], buf[2]);
+	headerIn[6] = 100000;
+	pc_scan(h, &s, 0, 0, limitsDefault, 1, headerIn, buf, 64);
+	check(buf[6] == 10000, "scan: W clamped to L/1000: %u", buf[6]);
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[0] = 500;
+	pc_scan(h, &s, 0, 0, limits, 1, headerIn, buf, 64);
+	check(buf[6] == 1, "scan: W clamped to 1: %u", buf[6]);
+	headerIn[6] = 0;
+	/* misuse: nothing written */
+	memset(buf, 0x5A, sizeof buf);
+	headerIn[8] = 2;
+	check(pc_scan(h, &s, 0, 0, limitsDefault, 1, headerIn, buf, 64) == PC_E_RANGE, "scan: resume flag 2");
+	headerIn[8] = 0;
+	check(pc_scan(h, &s, 6, 0, limitsDefault, 1, headerIn, buf, 64) == PC_E_RANGE, "scan: start beyond the end");
+	check(pc_scan(h, &s, 0, PCRE2_PARTIAL_SOFT, limitsDefault, 1, headerIn, buf, 64) == PC_E_OPTION,
+	      "scan: PARTIAL_SOFT refused");
+	check(pc_scan(h, &s, 0, PCRE2_NO_UTF_CHECK, limitsDefault, 1, headerIn, buf, 64) == PC_E_OPTION,
+	      "scan: NO_UTF_CHECK refused");
+	check(pc_scan(h, &s, 0, 0, limitsDefault, 0, headerIn, buf, 64) == PC_E_OPTION, "scan: max 0");
+	check(pc_scan(h, &s, 0, 0, limitsDefault, 65536, headerIn, buf, 64) == PC_E_OPTION, "scan: max 65536");
+	check(pc_scan(h, &s, 0, 0, limitsDefault, 27, headerIn, buf, 64) == PC_E_BUFFER, "scan: a small buffer");
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[5] = 8;
+	check(pc_scan(h, &s, 0, 0, limits, 1, headerIn, buf, 64) == PC_E_OPTION, "scan: an unknown limits flag");
+	limits[5] = 0;
+	limits[6] = 1;
+	check(pc_scan(h, &s, 0, 0, limits, 1, headerIn, buf, 64) == PC_E_OPTION, "scan: limits[6]");
+	{
+		uint32_t w[4];
+		pc_text ws = wideOf("aa", w);
+
+		check(pc_scan(h, &ws, 0, 0, limitsDefault, 1, headerIn, buf, 64) == PC_E_KIND,
+		      "scan: a words subject for an 8-bit code");
+	}
+	check(buf[0] == 0x5A5A5A5Au && buf[12] == 0x5A5A5A5Au, "scan: misuse wrote into the buffer");
+	pc_free(h);
+	check(pc_scan(h, &s, 0, 0, limitsDefault, 1, headerIn, buf, 64) == PC_E_NOTFOUND, "scan: a freed handle");
+	check(pc_handle_info(h, &width, &mode, &pairs) == PC_E_NOTFOUND, "scan: freed");
+	/* a time slice ends a call between matches; the matches are the same */
+	{
+		size_t n = WASM ? (size_t)1 << 20 : (size_t)4 << 20, i;
+		char *digits = xmalloc(n + 1);
+		Matches all = { 0 }, sliced = { 0 };
+		int calls = 0, incomplete = 0, s1;
+
+		for (i = 0; i < n; i++) {
+			digits[i] = (char)('0' + i % 10);
+		}
+		digits[n] = 0;
+		p = bytes("\\d");
+		h = comp(&p, 0, 0, 1, info);
+		s = bytesN(digits, n, 0);
+		status = findAll(h, &s, 0, 0, limitsDefault, 65535, &all, NULL, NULL);
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[3] = 1;
+		s1 = findAll(h, &s, 0, 0, limits, 65535, &sliced, &calls, &incomplete);
+		check(status == PC_END && s1 == PC_END && all.n == 2 * n && msame(&all, &sliced) && incomplete > 0,
+		      "scan: 1 ms slices: %d calls, %d INCOMPLETE, %zu matches", calls, incomplete, sliced.n / 2);
+		printf("-- scan: \\d over %zu digits with 1 ms slices: %d calls, %d INCOMPLETE\n", n, calls, incomplete);
+		mfree(&all);
+		mfree(&sliced);
+		pc_free(h);
+		free(digits);
+	}
+}
+
+/* UTF-8 subjects (mode 1) and UTF-32 (mode 3): checks and the validated flag */
+static void
+testScanUtf(Digest *d)
+{
+	uint32_t info[16], hdr[12], limits[8];
+	Matches m = { 0 };
+	pc_text p, s;
+	int64_t h;
+	int status;
+
+	p = bytes("\\w+");
+	h = comp(&p, 1, PCRE2_UCP, 1, info);
+	s = bytesN("ab \xCE\xBB\xCE\xBC cd", 10, 1);
+	status = findAll(h, &s, 0, 0, limitsDefault, 16, &m, NULL, NULL);
+	check(status == PC_END && strcmp(mshow(&m), "[0,2) [3,7) [8,10) ") == 0, "utf: \\w+ over UTF-8: %d %s", status,
+	      mshow(&m));
+	mfree(&m);
+	/* invalid UTF-8: an error with the offset of the bad character */
+	s = bytesN("ab \xCE\xBB\xFF cd", 9, 1);
+	status = scanOnce(h, &s, 0, 0, limitsDefault, 16, hdr, NULL);
+	check(status <= PCRE2_ERROR_UTF8_ERR1 && status >= PCRE2_ERROR_UTF8_ERR21 && hdr[5] == 5 && hdr[0] == 0,
+	      "utf: invalid UTF-8 answers %d at %u", status, hdr[5]);
+	dput(d, status);
+	/* a start in the middle of a character */
+	s = bytesN("ab \xCE\xBB cd", 8, 1);
+	status = scanOnce(h, &s, 4, 0, limitsDefault, 16, hdr, NULL);
+	check(status == PCRE2_ERROR_BADUTFOFFSET, "utf: a start inside a character answers %d", status);
+	/* the validated flag: honoured for a read-only subject on a boundary */
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[5] = PC_L_VALIDATED;
+	s.readOnly = 1;
+	status = scanOnce(h, &s, 3, 0, limits, 16, hdr, NULL);
+	check(status == PC_END && (hdr[4] & PC_H_VALIDATED) && hdr[0] == 2, "utf: validated, read-only: %d %#x %u",
+	      status, hdr[4], hdr[0]);
+	s.readOnly = 0;
+	status = scanOnce(h, &s, 3, 0, limits, 16, hdr, NULL);
+	check(status == PC_END && !(hdr[4] & PC_H_VALIDATED), "utf: validated ignored for a writable subject %#x",
+	      hdr[4]);
+	s.readOnly = 1;
+	status = scanOnce(h, &s, 4, 0, limits, 16, hdr, NULL);
+	check(status == PCRE2_ERROR_BADUTFOFFSET && !(hdr[4] & PC_H_VALIDATED),
+	      "utf: validated ignored inside a character: %d", status);
+	/* invalidUtf: skip (MATCH_INVALID_UTF) */
+	pc_free(h);
+	h = comp(&p, 1, PCRE2_UCP | PCRE2_MATCH_INVALID_UTF, 1, info);
+	s = bytesN("ab \xCE\xBB\xFF" "cd", 8, 1);
+	status = findAll(h, &s, 0, 0, limitsDefault, 16, &m, NULL, NULL);
+	check(status == PC_END && strcmp(mshow(&m), "[0,2) [3,5) [6,8) ") == 0, "utf: MATCH_INVALID_UTF: %d %s", status,
+	      mshow(&m));
+	dput(d, (int64_t)m.n);
+	mfree(&m);
+	pc_free(h);
+	/* UTF-32 (mode 3): a surrogate is an error, mode 2 takes it */
+	{
+		uint32_t w[] = { 'a', 0xD800, 'b' };
+
+		h = comp(&p, 3, PCRE2_UCP, 1, info);
+		s = wideN(w, 3);
+		status = scanOnce(h, &s, 0, 0, limitsDefault, 16, hdr, NULL);
+		check(status == PCRE2_ERROR_UTF32_ERR1 && hdr[5] == 1, "utf: a surrogate in mode 3 answers %d at %u", status,
+		      hdr[5]);
+		pc_free(h);
+		h = comp(&p, 2, PCRE2_UCP, 1, info);
+		status = findAll(h, &s, 0, 0, limitsDefault, 16, &m, NULL, NULL);
+		check(status == PC_END && strcmp(mshow(&m), "[0,1) [2,3) ") == 0, "utf: a surrogate in mode 2: %s",
+		      mshow(&m));
+		mfree(&m);
+		pc_free(h);
+	}
+	/* a long UTF-8 find-all: calls of 4096 matches with the validated flag
+	   cost about one call with the largest buffer (SPEC S-M8); without the
+	   flag every call checks the rest of the subject again */
+	if (!ASAN && expectJit != 3) {
+		size_t n = WASM ? (size_t)4 << 20 : (size_t)16 << 20, i;
+		uint8_t *text = xmalloc(n);
+		uint64_t t0, tBig, tSmall, tNoFlag;
+		int calls;
+
+		for (i = 0; i + 8 <= n; i += 8) {
+			memcpy(text + i, "w\xCE\xBB" "rd\xC3\xA9 ", 8);
+		}
+		for (; i < n; i++) {
+			text[i] = ' ';
+		}
+		h = comp(&p, 1, PCRE2_UCP, 1, info);
+		s = bytesN(text, n, 1);
+		s.readOnly = 1;
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[3] = 0;
+		limits[5] = PC_L_VALIDATED;
+		t0 = (uint64_t)clock();
+		findAll(h, &s, 0, 0, limits, 65535, &m, &calls, NULL);
+		tBig = (uint64_t)clock() - t0;
+		check(m.n == 2 * (n / 8), "utf: %zu matches", m.n / 2);
+		mfree(&m);
+		t0 = (uint64_t)clock();
+		findAll(h, &s, 0, 0, limits, 4096, &m, &calls, NULL);
+		tSmall = (uint64_t)clock() - t0;
+		mfree(&m);
+		limits[5] = 0;
+		t0 = (uint64_t)clock();
+		findAll(h, &s, 0, 0, limits, 4096, &m, &calls, NULL);
+		tNoFlag = (uint64_t)clock() - t0;
+		mfree(&m);
+		printf("-- utf: %zu MiB UTF-8 \\w+: max 65535 %.3f s, max 4096 validated %.3f s, unvalidated %.3f s"
+		       " (%d calls)\n", n >> 20, (double)tBig / CLOCKS_PER_SEC, (double)tSmall / CLOCKS_PER_SEC,
+		       (double)tNoFlag / CLOCKS_PER_SEC, calls);
+		check(tSmall < 3 * tBig + CLOCKS_PER_SEC / 100, "utf: validated calls take %.3f s, 3x one big call %.3f s",
+		      (double)tSmall / CLOCKS_PER_SEC, 3.0 * (double)tBig / CLOCKS_PER_SEC);
+		pc_free(h);
+		/* MATCH_INVALID_UTF without the JIT re-checks on every pcre2_match:
+		   O(n x matches), bounded here */
+		{
+			size_t small = WASM ? (size_t)32 << 10 : (size_t)256 << 10;
+			double secs;
+
+			h = comp(&p, 1, PCRE2_UCP | PCRE2_MATCH_INVALID_UTF, 1, info);
+			s = bytesN(text, small, 1);
+			limits[5] = PC_L_NOJIT;
+			t0 = (uint64_t)clock();
+			status = findAll(h, &s, 0, 0, limits, 4096, &m, &calls, NULL);
+			secs = (double)((uint64_t)clock() - t0) / CLOCKS_PER_SEC;
+			printf("-- utf: MATCH_INVALID_UTF without the JIT over %zu KiB: %zu matches in %.3f s\n", small >> 10,
+			       m.n / 2, secs);
+			check(status == PC_END && secs < (WASM ? 20.0 : 10.0), "utf: MATCH_INVALID_UTF took %.3f s", secs);
+			mfree(&m);
+			pc_free(h);
+		}
+		free(text);
+	}
+}
+
+/* match limits, heap limit, the JIT stack retry and the interpreter fallback */
+static void
+testScanLimits(Digest *d)
+{
+	uint32_t info[16], hdr[12], limits[8];
+	size_t n = (size_t)1 << 20;
+	char *subject, s30[40];
+	pc_text p, s;
+	int64_t h;
+	int status;
+
+	p = bytes("^(\\w+\\s?)*$");
+	memset(s30, 'a', 30);
+	s30[30] = '!';
+	s30[31] = 0;
+	s = bytes(s30);
+	h = comp(&p, 0, 0, 1, info);
+	status = scanOnce(h, &s, 0, 0, limitsDefault, 16, hdr, NULL);
+	check(status == PCRE2_ERROR_MATCHLIMIT, "limits: catastrophic answers %d", status);
+	status = scanOnce(h, &s, 0, PCRE2_NO_JIT, limitsDefault, 16, hdr, NULL);
+	check(status == PCRE2_ERROR_MATCHLIMIT, "limits: catastrophic without the JIT answers %d", status);
+	dput(d, status);
+	pc_free(h);
+	/* ^((a)|b)*c over 1 MiB of a */
+	subject = xmalloc(n);
+	memset(subject, 'a', n);
+	s = bytesN(subject, n, 0);
+	p = bytes("^((a)|b)*c");
+	h = comp(&p, 0, 0, 1, info);
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[2] = 65536;	/* 64 MiB of heap frames */
+	status = scanOnce(h, &s, 0, PCRE2_NO_JIT, limits, 1, hdr, NULL);
+	check(status == PCRE2_ERROR_HEAPLIMIT || (WASM && status == PCRE2_ERROR_NOMEMORY),
+	      "limits: the interpreter answers %d (heap limit)", status);
+	/* frames hygiene: the match data that grew its heap frames is not kept */
+	check(statSlot(3) < ((uint64_t)1 << 20), "limits: %llu transient bytes kept after the call",
+	      (unsigned long long)statSlot(3));
+	status = scanOnce(h, &s, 0, 0, limits, 1, hdr, NULL);
+	if (expectJit == 0) {
+		check(status == PCRE2_ERROR_HEAPLIMIT && (hdr[4] & PC_H_JITSTACK) && (hdr[4] & PC_H_FALLBACK),
+		      "limits: JIT: stack retry, then the interpreter: %d, flags %#x", status, hdr[4]);
+		/* the next call with the code flagged: no new retry, the fallback again */
+		status = scanOnce(h, &s, 0, 0, limits, 1, hdr, NULL);
+		check(status == PCRE2_ERROR_HEAPLIMIT && !(hdr[4] & PC_H_JITSTACK) && (hdr[4] & PC_H_FALLBACK),
+		      "limits: JIT again: %d, flags %#x", status, hdr[4]);
+		/* a bigger JIT stack: recreated, the JIT finds no match */
+		limits[4] = 256 << 10;
+		status = scanOnce(h, &s, 0, 0, limits, 1, hdr, NULL);
+		check(status == PC_END && !(hdr[4] & PC_H_FALLBACK) && (hdr[4] & PC_H_JIT),
+		      "limits: a 256 MiB JIT stack: %d, flags %#x", status, hdr[4]);
+	} else {
+		check(status == PCRE2_ERROR_HEAPLIMIT || (WASM && status == PCRE2_ERROR_NOMEMORY),
+		      "limits: no JIT: %d", status);
+	}
+	/* the transient budget bounds the heap frames */
+	pc_set_budgets(0, (uint64_t)1 << 20);
+	memcpy(limits, limitsDefault, sizeof limits);
+	status = scanOnce(h, &s, 0, PCRE2_NO_JIT, limits, 1, hdr, NULL);
+	check(status == PCRE2_ERROR_HEAPLIMIT || (status == PCRE2_ERROR_NOMEMORY && (hdr[4] & PC_H_BUDGET)),
+	      "limits: a 1 MiB transient budget answers %d, flags %#x", status, hdr[4]);
+	pc_set_budgets(0, 0);
+	pc_free(h);
+	free(subject);
+}
+
+static void
+testScan(Digest *d)
+{
+	uint64_t before[PC_STAT_SLOTS], after[PC_STAT_SLOTS];
+
+	pc_stats(before);
+	testScanCases(d);
+	testScanSpecific(d);
+	testScanUtf(d);
+	testScanLimits(d);
+	pc_stats(after);
+	check(after[9] > before[9] && after[10] > before[10] && after[19] == 0, "scan: statistics");
+}
+
+
 /*** Stack of a compile and a JIT compile nested to the cap (SPEC 3.7) ***/
 
 static size_t stackUsed;
@@ -1029,6 +1674,7 @@ int
 main(int argc, char **argv)
 {
 	Digest compile = { "compile", 0, 0 }, again = { "compile", 0, 0 };
+	Digest scan = { "scan", 0, 0 }, scanAgain = { "scan", 0, 0 };
 	int i, measure = 0, state;
 	size_t live0;
 
@@ -1065,14 +1711,18 @@ main(int argc, char **argv)
 		testWindowable(d);
 		testCorpus(d);
 		testLimits(d);
+		testScan(state == 0 ? &scan : &scanAgain);
 		expectJit = saved;
 		if (state == 1) {
 			pc_test_force_jit_state(-1);
 			check(again.h == compile.h && again.n == compile.n, "compile: the answers without the JIT differ");
+			check(scanAgain.h == scan.h && scanAgain.n == scan.n, "scan: the answers without the JIT differ");
 		}
 		printf("-- compile pass %d: %llu answers\n", state, (unsigned long long)d->n);
 	}
-	check(pc_test_tracker_live() == live0, "compile: tracker live %zu, was %zu", pc_test_tracker_live(), live0);
+	pc_test_release_caches();
+	check(pc_test_tracker_live() == live0, "compile and scan: tracker live %zu, was %zu", pc_test_tracker_live(),
+	      live0);
 	testHandles();
 	testBudgets();
 	testMessages();
@@ -1092,6 +1742,7 @@ main(int argc, char **argv)
 	pc_shutdown();
 	check(pc_test_tracker_live() == 0, "shutdown: tracker live %zu", pc_test_tracker_live());
 	printf("answers %s %016llx %llu\n", compile.name, (unsigned long long)compile.h, (unsigned long long)compile.n);
+	printf("answers %s %016llx %llu\n", scan.name, (unsigned long long)scan.h, (unsigned long long)scan.n);
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

@@ -32,6 +32,13 @@
 #   engine-asan    clang -O1 -g, ASan + UBSan (-fno-sanitize-recover=all),
 #                  PCRE2 included, ASAN_OPTIONS=detect_leaks=1
 #   engine-nojit   -DPCRE2_PLUGIN_NO_JIT: JIT state 2 (not built)
+#   engine-jitrefused  engine linked with tests/jitrefuse.c and
+#                  -Wl,--wrap=mmap (every PROT_EXEC mapping refused): JIT
+#                  state 1, codes compile with info[6] = 3 (Linux only)
+#   engine-wasm    emcc -O2 -m64, linked with -sMEMORY64=2 -sSTACK_SIZE=8MB
+#                  (the shipped wasm VMs' settings) and run under the SDK's
+#                  node: JIT state 2, the Emscripten defaults; measures the
+#                  shadow stack of the nested compiles; needs --emsdk
 #   cross-win      compile only: clang --target=x86_64-w64-mingw32 and
 #                  --target=aarch64-w64-mingw32 with the MSYS2 clangarm64
 #                  headers of --mingw-headers (-nostdlibinc), -std=c99
@@ -42,6 +49,21 @@
 #                  --coff-directives; clang 18 puts
 #                  '-exclude-symbols:' there for every hidden symbol, which is
 #                  fine: the rule greps for '-export:', not for the section)
+#   upstream       PCRE2's own tests against libraries built as the plugin's
+#                  (both widths, JIT, the shared Unicode tables of Q7) plus
+#                  the DFA, convert, serialize and maketables files the test
+#                  programs need: src/pcre2test.c and src/pcre2_jit_test.c,
+#                  with src/pcre2posix.c (8-bit), run by this script from a
+#                  copy of testdata/ (never RunTest): tests 1 2 4 5 15 21 22
+#                  26 27 with -8 and -32, 9 10 with -8, 11 12 with -32, 8
+#                  (testoutput8-<w>-4), 17 (JIT), and the -jit runs that
+#                  RunTest makes of 1 2 4 5 9 10 11 12 21 22 26 27; every
+#                  output byte-identical to its expected file; pcre2_jit_test
+#                  passes; nm of pcre2test shows each shared table once (_8)
+#                  and no 32-bit copy, and so does nm of the plugin of
+#                  --vm-build when given.  Test 23 is not run: it expects a
+#                  library built without \C, and this build keeps \C (the
+#                  plugin refuses it per compile with NEVER_BACKSLASH_C)
 #
 # Every engine lane prints "answers <name> <digest> <count>" lines: digests
 # of every answer that must not depend on the JIT (statuses, offsets, info
@@ -72,7 +94,8 @@
 #                  tree the --vm-build tree fetched
 #                  (<vm-build>/deps/pcre2/pcre2-10.49)
 #   --vm-build DIR a configured native VM tree
-#   --emsdk DIR    the Emscripten SDK (later lanes)
+#   --emsdk DIR    the Emscripten SDK (engine-wasm); default: $EMSDK;
+#                  without it engine-wasm is skipped unless --only names it
 #   --mingw-headers DIR  MSYS2's mingw-w64 headers, DIR/clangarm64/include
 #                  (cross-win); default: $PCRE2_MINGW_HEADERS; without it
 #                  cross-win is skipped unless --only names it
@@ -116,7 +139,7 @@ case $fuzzseconds in
 ''|*[!0-9]*) echo "run-c-tests: --fuzz-seconds takes a number, not '$fuzzseconds'" >&2; exit 2 ;;
 esac
 
-all_lanes="engine engine-gcc engine-uchar engine-asan engine-nojit cross-win"
+all_lanes="engine engine-gcc engine-uchar engine-asan engine-nojit engine-jitrefused engine-wasm cross-win upstream"
 # selected() matches whole comma-separated names: a blank or an empty name
 # would select nothing, and the run would pass with nothing run
 case $only in
@@ -279,6 +302,8 @@ for lane in $all_lanes; do
     else
         case $lane in
         cross-win) test -n "$mingw" || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
+        engine-wasm) test -n "$emsdk" || { echo "== engine-wasm skipped: no --emsdk"; continue; } ;;
+        engine-jitrefused) test "$(uname -s)" = Linux || { echo "== engine-jitrefused skipped: Linux only"; continue; } ;;
         esac
     fi
     lanes="$lanes $lane"
@@ -395,7 +420,7 @@ lane_build() {
         $(engine_sources) || return 1
     all="$all $objects"
     compile "$dir" "$ccc" "-std=c99 $opt $strictness -DPC_TESTING -DPCRE2_STATIC $enginc" \
-        "$SRCDIR/tests/enginetest.c" || return 1
+        "$SRCDIR/tests/enginetest.c" $extra_test_sources || return 1
     $ccc $opt $link -o "$dir/$output" $objects $all
 }
 
@@ -446,11 +471,36 @@ engine_lane() {
     engine-asan) set -- clang "-O1 -g $asan" "$strict" "$linuxdefs -fPIC $asan" "$asan -lpthread" 0 "" ;;
     engine-nojit) set -- clang -O2 "$strict -Wshorten-64-to-32" "$linuxdefs -fPIC -DPCRE2_PLUGIN_NO_JIT" -lpthread 2 \
         --measure-stack ;;
+    engine-jitrefused) set -- clang -O2 "$strict -Wshorten-64-to-32" "$linuxdefs -fPIC" "-lpthread -Wl,--wrap=mmap" 1 \
+        --measure-stack ;;
+    engine-wasm)
+        if test -z "$emsdk" || ! test -x "$emsdk/upstream/emscripten/emcc"; then
+            echo "== engine-wasm: FAILED: --emsdk DIR with upstream/emscripten/emcc is required"
+            failed=1
+            return 0
+        fi
+        set -- "$emsdk/upstream/emscripten/emcc" "-O2 -m64" "$strict -Wshorten-64-to-32" -m64 \
+            "-sMEMORY64=2 -sSTACK_SIZE=8MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB -sENVIRONMENT=node" 2 \
+            --measure-stack ;;
     esac
     lcc=$1 lopt=$2 lstrict=$3 lpextra=$4 llink=$5 ljit=$6 lmeasure=$7
+    extra_test_sources=
+    output=enginetest
+    runner=
+    case $name in
+    engine-jitrefused) extra_test_sources=$SRCDIR/tests/jitrefuse.c ;;
+    engine-wasm)
+        output=enginetest.js
+        runner=$(ls -d "$emsdk"/node/*/bin/node 2>/dev/null | sort -V | tail -n 1)
+        if ! test -x "$runner"; then
+            echo "== engine-wasm: FAILED: no node in $emsdk/node"
+            failed=1
+            return 0
+        fi ;;
+    esac
     mkdir -p "$build/$name"
     t0=$(date +%s)
-    if ! lane_build "$name" "$lcc" "$lopt" "$lstrict" "$lpextra" "$llink" enginetest > "$build/$name/build.log" 2>&1; then
+    if ! lane_build "$name" "$lcc" "$lopt" "$lstrict" "$lpextra" "$llink" $output > "$build/$name/build.log" 2>&1; then
         echo "== $name"
         cat "$build/$name/build.log"
         echo "== $name: FAILED (build)"
@@ -458,7 +508,7 @@ engine_lane() {
         return 0
     fi
     echo "-- $name: built in $(( $(date +%s) - t0 )) s"
-    lane_run "$name" "$build/$name/enginetest" --expect-jit "$ljit" $lmeasure
+    lane_run "$name" $runner "$build/$name/$output" --expect-jit "$ljit" $lmeasure
 }
 
 cross_win_lane() {
@@ -511,10 +561,121 @@ cross_win_lane() {
     fi
 }
 
+# PCRE2's own tests (see the header) against libraries built as the plugin's
+upstream_lane() {
+    echo "== upstream"
+    dir=$build/upstream
+    t0=$(date +%s)
+    mkdir -p "$dir"
+    files31="$pcre2_files pcre2_dfa_match pcre2_convert pcre2_serialize pcre2_maketables"
+    # the programs need unistd.h (isatty), which the library itself does not
+    progflags="-std=c99 -O2 -g0 -DHAVE_CONFIG_H -DHAVE_UNISTD_H -DPCRE2_STATIC $linuxdefs $pcre2inc"
+    if ! { pcre2_build "$dir/pcre2" clang "$linuxdefs -fPIC" "$files31" && libs=$pcre2_objects &&
+        compile "$dir/posix" clang "$pcre2flags $linuxdefs $pcre2inc -DPCRE2_CODE_UNIT_WIDTH=8" \
+            "$pcre2/src/pcre2posix.c" && libs="$libs $objects" &&
+        compile "$dir/prog" clang "$progflags" "$pcre2/src/pcre2test.c" "$pcre2/src/pcre2_jit_test.c" &&
+        clang -o "$dir/pcre2test" "$dir/prog/pcre2test.o" $libs -lpthread &&
+        clang -o "$dir/pcre2_jit_test" "$dir/prog/pcre2_jit_test.o" $libs -lpthread; } > "$dir/build.log" 2>&1; then
+        cat "$dir/build.log"
+        echo "== upstream: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    echo "-- built in $(( $(date +%s) - t0 )) s: $(echo $libs | wc -w) library objects"
+    ok=1
+    # the shared Unicode tables (Q7): one definition each, no 32-bit copy
+    nmcheck() {
+        what=$1 syms=$2
+        bad=
+        for n in $ucd_names; do
+            c8=$(echo "$syms" | grep -c " _pcre2_${n}_8\$" || true)
+            c32=$(echo "$syms" | grep -c " _pcre2_${n}_32\$" || true)
+            if test "$c8" != 1 || test "$c32" != 0; then
+                bad="$bad $n($c8,$c32)"
+            fi
+        done
+        if ! echo "$syms" | grep -q ' _pcre2_dummy_ucd_record_32$'; then
+            bad="$bad dummy_ucd_record_32(missing)"
+        fi
+        if test -n "$bad"; then
+            echo "-- nm $what: FAILED:$bad"
+            ok=0
+        else
+            echo "-- nm $what: the $(echo $ucd_names | wc -w) shared tables are defined once (_8), no _32 copy," \
+                "_pcre2_dummy_ucd_record_32 kept"
+        fi
+    }
+    nmcheck pcre2test "$(nm "$dir/pcre2test" | grep -E ' [A-Za-z] _pcre2_(ucd|unicode|dummy)')"
+    if test -n "$vmbuild" && test -f "$vmbuild/build/vm/libPCRE2Plugin.so"; then
+        nmcheck libPCRE2Plugin.so "$(nm "$vmbuild/build/vm/libPCRE2Plugin.so" | grep -E ' [A-Za-z] _pcre2_(ucd|unicode|dummy)')"
+    fi
+    # pcre2test, from a copy of testdata
+    run=$dir/run
+    rm -rf "$run"
+    mkdir -p "$run/out"
+    cp -R "$pcre2/testdata" "$run/testdata"
+    cp "$run/testdata/testbtables" "$run/"
+    ntests=0
+    one() {
+        w=$1 t=$2 opt=$3 expected=$4
+        out=$run/out/testoutput$t-$w$opt
+        rc=0
+        (cd "$run" && "$dir/pcre2test" -q -$w $opt "testdata/testinput$t" "$out") > "$out.log" 2>&1 || rc=$?
+        if test $rc = 0 && test "$t" = 2; then
+            (cd "$run" && "$dir/pcre2test" -q -$w $opt -error -80,-62,-2,-1,0,100,101,191,300 >> "$out") \
+                >> "$out.log" 2>&1 || rc=$?
+        fi
+        ntests=$((ntests + 1))
+        if test $rc != 0; then
+            echo "-- test $t -$w $opt: FAILED: pcre2test exits $rc ($out.log)"
+            ok=0
+        elif ! cmp -s "$run/testdata/$expected" "$out"; then
+            echo "-- test $t -$w $opt: FAILED: differs from $expected:"
+            diff -u "$run/testdata/$expected" "$out" | head -n 20
+            ok=0
+        fi
+    }
+    for w in 8 32; do
+        linksize=0
+        "$dir/pcre2test" -$w -C linksize > /dev/null 2>&1 || linksize=$?
+        for t in 1 2 4 5 15 21 22 26 27 9 10 11 12 8 17; do
+            case $w:$t in
+            32:9|32:10|8:11|8:12) continue ;;
+            esac
+            expected=testoutput$t
+            case $t in
+            11|12|22) expected=testoutput$t-$w ;;
+            8) expected=testoutput8-$w-$linksize ;;
+            esac
+            one $w $t "" $expected
+            case $t in
+            1|2|4|5|9|10|11|12|21|22|26|27) one $w $t -jit $expected ;;
+            esac
+        done
+    done
+    echo "-- pcre2test: $ntests runs (LINK_SIZE $linksize for -32, test 8 against testoutput8-8-4 and -32-4)"
+    jrc=0
+    "$dir/pcre2_jit_test" > "$dir/jit_test.log" 2>&1 || jrc=$?
+    if test $jrc = 0 && grep -q 'successfully passed' "$dir/jit_test.log" && ! grep -qi 'fail' "$dir/jit_test.log"; then
+        echo "-- pcre2_jit_test: $(grep 'successfully passed' "$dir/jit_test.log" | head -n 1)"
+    else
+        echo "-- pcre2_jit_test: FAILED (exit $jrc, $dir/jit_test.log)"
+        tail -n 10 "$dir/jit_test.log"
+        ok=0
+    fi
+    if test $ok = 1; then
+        echo "== upstream: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== upstream: FAILED"
+        failed=1
+    fi
+}
+
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1} UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
 for name in $lanes; do
     case $name in
     cross-win) cross_win_lane ;;
+    upstream) upstream_lane ;;
     *) engine_lane $name ;;
     esac
 done

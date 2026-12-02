@@ -66,7 +66,9 @@
 
 static int initialised;
 static uint32_t jitState;
-static uint32_t probedJitState;
+#ifdef PC_TESTING
+static uint32_t probedJitState;		/* what pc_test_force_jit_state(-1) restores */
+#endif
 static uint64_t compiledBudget = PC_COMPILED_BUDGET;
 static uint64_t transientBudget = PC_TRANSIENT_BUDGET;
 static uint64_t compiledBytes;		/* C bytes of the live codes */
@@ -77,24 +79,33 @@ static char pcre2Version[32];
 static char jitTarget[96];
 static char unicodeVersion[32];
 static uint32_t linkSize;
+#ifdef PC_TESTING
 static int depth;			/* engine calls in progress (single-threaded: 0 or 1) */
 static uint32_t nested;			/* calls that found depth > 0 */
+#endif
 static uintptr_t stackBase;		/* the address pc_compile recorded for the guard */
 
 PC_API uint64_t pc_stat[PC_STAT_SLOTS];
 
+/* Test builds count the engine calls that start while another is in
+   progress (the VM calls primitives from one thread: always 0) */
 static void
 enter(void)
 {
-	if (depth++ != 0) {
+#ifdef PC_TESTING
+	if (depth != 0) {
 		nested++;
 	}
+	depth++;
+#endif
 }
 
 static void
 leave(void)
 {
+#ifdef PC_TESTING
 	depth--;
+#endif
 }
 
 /* A string of PCRE2_CONFIG_* into buf, or "" */
@@ -161,7 +172,9 @@ pc_init(uint64_t seed)
 			jitState = jitProbe() ? PC_JIT_WORKS : PC_JIT_NO_MEMORY;
 		}
 	}
+#ifdef PC_TESTING
 	probedJitState = jitState;
+#endif
 	memset(pc_stat, 0, sizeof pc_stat);
 	compiledBytes = jitBytes = 0;
 	jitFreed8 = jitFreed32 = 0;
@@ -726,6 +739,161 @@ pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *written)
 }
 
 
+/*** Scanning (SPEC 3.6, 3.9.4; windows come with WP4, section 10) ***/
+
+#define PC_MATCH_ALLOWED (PCRE2_NOTBOL | PCRE2_NOTEOL | PCRE2_NOTEMPTY | PCRE2_NOTEMPTY_ATSTART | PCRE2_NO_JIT \
+	| PCRE2_ANCHORED | PCRE2_ENDANCHORED)
+
+/* The limits words of a call (SPEC 3.9.4): 0 = the default (but [3]: 0 = no
+   time slice, 0xFFFFFFFF = the default); the heap limit and the JIT stack
+   are clamped to the transient budget */
+static void
+resolveLimits(const uint32_t words[8], pc_limits *out)
+{
+	uint64_t budgetKiB = transientBudget >> 10;
+	uint64_t heap = words[2] != 0 ? words[2] : PC_HEAP_LIMIT_KIB;
+	uint64_t stack = words[4] != 0 ? words[4] : PC_JIT_STACK_MAX_KIB;
+	uint64_t sliceMs = words[3] == PC_UNSET32 ? PC_TIME_SLICE_MS : words[3];
+
+	out->matchLimit = words[0] != 0 ? words[0] : (uint32_t)PC_MATCH_LIMIT;
+	out->depthLimit = words[1] != 0 ? words[1] : (uint32_t)PC_DEPTH_LIMIT;
+	out->heapLimitKiB = (uint32_t)(heap > budgetKiB ? budgetKiB : heap);
+	if (stack == 0) {
+		stack = 8192;	/* Emscripten has no JIT: never used */
+	}
+	out->jitStackMaxKiB = (uint32_t)(stack > budgetKiB ? budgetKiB : stack);
+	out->deadline = sliceMs != 0 ? pc_now_us() + sliceMs * 1000 : 0;
+}
+
+/* The window size the header reports back: W of SPEC 3.6, clamped to
+   [1, clamp(L / 1000, 1, 65536)] (windows are not used yet) */
+static uint32_t
+windowSize(uint32_t in, uint32_t matchLimit)
+{
+	uint32_t wmax = matchLimit / 1000, w = in != 0 ? in : 1;
+
+	wmax = wmax < 1 ? 1 : wmax > 65536 ? 65536 : wmax;
+	return w > wmax ? wmax : w;
+}
+
+/* A ByteString subject widened for a 32-bit code (SPEC 3.5), or NULL */
+static uint32_t *
+widen(const uint8_t *bytes, size_t n)
+{
+	uint32_t *w;
+	size_t i;
+
+	if (n > SIZE_MAX / 4 - 1 || (w = pc_track_malloc((n + 1) * 4, NULL)) == NULL) {
+		return NULL;
+	}
+	for (i = 0; i < n; i++) {
+		w[i] = bytes[i];
+	}
+	return w;
+}
+
+PC_API int
+pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+        uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits)
+{
+	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	pc_scan_args args;
+	pc_scan_out out;
+	pc_limits lim;
+	uint32_t *widened = NULL;
+	uint64_t t0;
+	size_t liveBefore, need;
+	int status;
+
+	if (slot == NULL) {
+		pc_stat[PC_ST_STALE]++;
+		return PC_E_NOTFOUND;
+	}
+	if ((options & ~(uint32_t)PC_MATCH_ALLOWED) != 0 || (limits[5] & ~(uint32_t)7) != 0
+	    || limits[6] != 0 || limits[7] != 0 || max < 1 || max > PC_MAX_MATCHES) {
+		return PC_E_OPTION;
+	}
+	if ((slot->width == 8 && subject->wide) || subject->length > UINT32_MAX - 1
+	    || (subject->units == NULL && subject->length != 0)) {
+		return PC_E_KIND;
+	}
+	if (start > subject->length || headerIn[8] > 1) {
+		return PC_E_RANGE;
+	}
+	if ((size_t)max > (SIZE_MAX - PC_HEADER_WORDS) / 2 / slot->pairs) {
+		return PC_E_BUFFER;
+	}
+	need = PC_HEADER_WORDS + (size_t)max * 2 * slot->pairs;
+	if (bufUnits < need) {
+		return PC_E_BUFFER;
+	}
+	enter();
+	t0 = pc_now_us();
+	pc_stat[PC_ST_CALLS]++;
+	resolveLimits(limits, &lim);
+	memset(&args, 0, sizeof args);
+	args.subject = subject->units;
+	args.length = subject->length;
+	args.start = start;
+	args.options = options;
+	args.noJit = (limits[5] & PC_L_NOJIT) || jitState != PC_JIT_WORKS;
+	args.max = max;
+	args.records = buf + PC_HEADER_WORDS;
+	/* the validated flag: a read-only subject already checked by an
+	   earlier call, starting on a character boundary (SPEC 3.9.4) */
+	args.validated = (limits[5] & PC_L_VALIDATED) && (slot->flags & PC_S_UTF) && subject->readOnly
+	              && (slot->mode != PC_MODE_UTF8 || start == subject->length
+	                  || (((const uint8_t *)subject->units)[start] & 0xC0) != 0x80);
+	liveBefore = pc_tracker.live;
+	pc_track_begin(transientBudget);
+	memset(&out, 0, sizeof out);
+	out.next = start;
+	if (slot->width == 32 && !subject->wide) {
+		pc_stat[PC_ST_WIDENED]++;
+		if (subject->length != 0 && (widened = widen(subject->units, subject->length)) == NULL) {
+			out.flags |= PC_H_WIDENED | PC_H_BUDGET;
+			pc_stat[PC_ST_BUDGET_REFUSALS]++;
+			status = PCRE2_ERROR_NOMEMORY;
+			goto done;
+		}
+		args.subject = widened;
+	}
+	status = slot->width == 8 ? pc_w8_scan(slot, &args, &lim, &out) : pc_w32_scan(slot, &args, &lim, &out);
+	if (out.flags & PC_H_BUDGET) {
+		pc_stat[PC_ST_BUDGET_REFUSALS]++;
+	}
+	if (slot->width == 32 && !subject->wide) {
+		out.flags |= PC_H_WIDENED;
+	}
+done:
+	pc_track_free(widened, NULL);
+	notePeak(liveBefore);
+	pc_track_end();
+	if (args.validated) {
+		out.flags |= PC_H_VALIDATED;
+	}
+	pc_stat[PC_ST_MATCHES] += out.count;
+	pc_stat[PC_ST_INCOMPLETE] += status == PC_INCOMPLETE;
+	buf[0] = out.count;
+	buf[1] = (uint32_t)out.next;
+	buf[2] = out.nextOptions;
+	buf[3] = slot->pairs;
+	buf[4] = out.flags;
+	buf[5] = (uint32_t)(out.errorOffset > UINT32_MAX ? UINT32_MAX : out.errorOffset);
+	buf[6] = windowSize(headerIn[6], lim.matchLimit);
+	{
+		uint64_t elapsed = pc_now_us() - t0;
+
+		buf[7] = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+	}
+	buf[8] = 0;	/* the resume flag: reserved, always 0 (SPEC section 10) */
+	buf[9] = 0;	/* window retries: no windows yet */
+	buf[10] = buf[11] = 0;
+	leave();
+	return status;
+}
+
+
 /*** Messages and UTF-8 ***/
 
 PC_API int
@@ -806,6 +974,13 @@ PC_API size_t
 pc_test_tracker_live(void)
 {
 	return pc_tracker.live;
+}
+
+PC_API void
+pc_test_release_caches(void)
+{
+	pc_w8_release_caches();
+	pc_w32_release_caches();
 }
 
 PC_API void

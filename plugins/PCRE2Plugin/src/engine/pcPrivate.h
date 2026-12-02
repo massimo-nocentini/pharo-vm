@@ -26,7 +26,14 @@
 # define PC_TRANSIENT_BUDGET  (UINT64_C(64) << 20)
 # define PC_TRANSIENT_CAP     (UINT64_C(256) << 20)
 # define PC_PARENS_CAP        UINT64_C(250)
-# define PC_STACK_GUARD_KIB   UINT64_C(256)
+/* 144 KiB, not the 256 of SPEC 3.7: the compiler's recursion also uses the
+   JavaScript engine's own stack (wasm frames), which node's V8 (984 KB)
+   overflows at about 1750 nesting levels (RangeError: the VM dies), while
+   the shadow stack is then at only ~225 KB (~30 KB + 112 B per level).
+   144 KiB of shadow stack is ~1050 levels, 60 % of V8's limit (error 133
+   first); six kinds of groups nested to the cap (250) take up to 67 KB,
+   under half the guard (enginetest --measure-stack, lane engine-wasm). */
+# define PC_STACK_GUARD_KIB   UINT64_C(144)
 # define PC_FRAMES_KEEP       ((size_t)256 << 10)   /* heap frames kept in the match data after a call */
 #else
 # define PC_PLATFORM          "native"
@@ -40,9 +47,9 @@
 # define PC_TRANSIENT_CAP     (UINT64_C(4) << 30)
 /* 300, not the 1000 of SPEC 3.7: PCRE2's compiler takes about 530 (clang -O3) to 610 (gcc -O3)
    bytes of C stack per nesting level natively, the JIT compiler about 120 more for lookarounds,
-   plus about 36 KiB; at 300 levels a compile + JIT compile takes 229 KB (clang) / 218 KB (gcc),
+   plus about 36 KiB; at 300 levels a compile + JIT compile takes about 220 KB (clang, gcc),
    under half the 512 KiB guard (enginetest --measure-stack checks it; WP2 of the spec).  On
-   Emscripten the shadow stack takes about 112 bytes per level: 58 KB at 250. */
+   Emscripten the shadow stack takes about 112 bytes per level: 58 KB at 250 (see the guard). */
 # define PC_PARENS_CAP        UINT64_C(300)
 # define PC_STACK_GUARD_KIB   UINT64_C(512)
 # define PC_FRAMES_KEEP       ((size_t)1 << 20)
@@ -175,12 +182,42 @@ typedef struct {
 	uint32_t backrefMax, minLength, matchEmpty, maxLookbehind, newline, hasCrOrLf;
 } pc_cresult;
 
+/* the limits of one scan or substitute call, resolved (SPEC 3.9.4) */
+typedef struct {
+	uint32_t matchLimit;
+	uint32_t depthLimit;
+	uint32_t heapLimitKiB;
+	uint32_t jitStackMaxKiB;
+	uint64_t deadline;      /* pc_now_us() after which the call ends between matches; 0: none */
+} pc_limits;
+
+typedef struct {
+	const void *subject;    /* in the code's width (widened when needed) */
+	size_t length;
+	size_t start;
+	uint32_t options;       /* the image's match options, kept for every match */
+	int validated;          /* PCRE2_NO_UTF_CHECK from the first match (the validated flag) */
+	int noJit;              /* PCRE2_NO_JIT for every match */
+	uint32_t max;           /* matches to record */
+	uint32_t *records;      /* max x pairs x 2 units */
+} pc_scan_args;
+
+typedef struct {
+	uint32_t count;         /* matches recorded */
+	size_t next;            /* where the next call starts */
+	uint32_t nextOptions;   /* 0 or PCRE2_NOTEMPTY_ATSTART */
+	uint32_t flags;         /* PC_H_* */
+	size_t errorOffset;     /* UTF errors: pcre2_get_startchar */
+} pc_scan_out;
+
 PC_API int   pc_w8_init(void);	/* 0, or -1 when a context could not be created */
 PC_API void  pc_w8_shutdown(void);
 PC_API void  pc_w8_compile(const void *units, size_t length, const pc_cargs *args, pc_cresult *out);
 PC_API void  pc_w8_free(void *code);
 PC_API int   pc_w8_name_table(void *code, uint8_t *dst, size_t cap, size_t *written);
 PC_API void  pc_w8_free_unused_jit(void);
+PC_API void  pc_w8_release_caches(void);	/* the match data and the JIT stack */
+PC_API int   pc_w8_scan(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out);
 
 PC_API int   pc_w32_init(void);
 PC_API void  pc_w32_shutdown(void);
@@ -188,5 +225,7 @@ PC_API void  pc_w32_compile(const void *units, size_t length, const pc_cargs *ar
 PC_API void  pc_w32_free(void *code);
 PC_API int   pc_w32_name_table(void *code, uint8_t *dst, size_t cap, size_t *written);
 PC_API void  pc_w32_free_unused_jit(void);
+PC_API void  pc_w32_release_caches(void);	/* the match data and the JIT stack */
+PC_API int   pc_w32_scan(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out);
 
 #endif /* PC_PRIVATE_H */
