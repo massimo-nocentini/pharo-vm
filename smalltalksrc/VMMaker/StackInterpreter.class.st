@@ -11256,7 +11256,7 @@ StackInterpreter >> printAllStacks [
 			self
 				print: 'Heap not initialized: no Smalltalk stacks to print';
 				cr.
-			^ nil ].
+			^ self ].
 	proc := self activeProcess.
 	self
 		printNameOfClass: (objectMemory fetchClassOf: proc) count: 5;
@@ -11326,7 +11326,7 @@ StackInterpreter >> printCallStack [
 			self
 				print: 'Heap not initialized: no Smalltalk stack to print';
 				cr.
-			^ nil ].
+			^ self ].
 	self resetStackPrintedCount.
 	framePointer = nil
 		ifTrue: [
