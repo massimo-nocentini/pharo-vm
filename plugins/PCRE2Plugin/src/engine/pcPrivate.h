@@ -103,7 +103,9 @@ enum {
 	PC_S_NOWINDOW = 1,      /* never windowed: anchored, FIRSTLINE, \G, (*COMMIT), (*SKIP), (*NOTEMPTY_ATSTART) */
 	PC_S_BIGSTACK = 2,      /* matches with the width's JIT stack (it hit PCRE2's 32 KiB one) */
 	PC_S_JIT = 4,           /* has JIT code */
-	PC_S_UTF = 8            /* compiled with PCRE2_UTF (modes 1 and 3) */
+	PC_S_UTF = 8,           /* compiled with PCRE2_UTF (modes 1 and 3) */
+	PC_S_GUARD = 16         /* mode 1: a subject that starts with a continuation byte or ends in a cut
+	                           character is matched in a guarded copy (pcEngine.c, needsGuard) */
 };
 
 typedef struct {

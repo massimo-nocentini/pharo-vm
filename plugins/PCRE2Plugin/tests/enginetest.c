@@ -2572,6 +2572,76 @@ testSubstituteSpecific(Digest *d)
 	}
 }
 
+/* PCRE2 10.49 reads outside a UTF-8 subject with newline ANY or ANYCRLF and
+   a multiline ^ (found by the fuzz lane, WP6): before the first byte when
+   the subject starts with continuation bytes, past the end when its last
+   character is cut, with or without MATCH_INVALID_UTF (PCRE2 checks only
+   from the start offset, and ^ reads the character before it).  The engine
+   matches such subjects in a guarded copy (pcEngine.c, needsGuard); each
+   subject here is a heap block of its exact size, so engine-asan reports
+   any read outside it.  The answers stay out of the digest (the JIT and
+   the interpreter differ on MATCH_INVALID_UTF, WP4). */
+static void
+testGuard(void)
+{
+	static const struct { const char *s; size_t n; } subjects[] = {
+		{ "\x80\x80X\n", 4 }, { "\x80\x80\nX", 4 }, { "\x80\x80\x41\x0aX", 5 }, { "A\nX\xfc", 4 },
+		{ "\0\0\0\0\0\0\x01\0Y\xff\xff\xff\xfc\x17U", 15 }, { "X\n\xe2\x82", 4 }, { "\xbfX\r\nX\xf0\x9f", 7 },
+		{ "\xb4", 1 }, { "\x80\x80X\r\nX", 6 }
+	};
+	static const uint32_t newlines[] = { PCRE2_NEWLINE_ANYCRLF, PCRE2_NEWLINE_ANY, PCRE2_NEWLINE_LF };
+	uint32_t info[16], ctx[8], hdr[12];
+	size_t i, k, invalid;
+
+	for (k = 0; k < 2 * sizeof newlines / sizeof newlines[0]; k++) {
+		pc_text p = bytes("^X|\\R");
+		int64_t h;
+
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		invalid = k % 2;
+		ctx[0] = newlines[k / 2];
+		ctx[5] = 1;
+		h = pc_compile(&p, 1, PCRE2_MULTILINE | (invalid ? PCRE2_MATCH_INVALID_UTF : 0), ctx, info);
+		check(isHandle(h), "guard: compile %lld", (long long)h);
+		for (i = 0; i < sizeof subjects / sizeof subjects[0]; i++) {
+			uint8_t *copy = xmalloc(subjects[i].n);
+			pc_text s, r = bytes("-");
+			Matches m = { 0 };
+			Units out;
+			SubRun run;
+			int status, start;
+
+			memcpy(copy, subjects[i].s, subjects[i].n);
+			s = bytesN(copy, subjects[i].n, 1);
+			for (start = 0; start <= (int)subjects[i].n; start++) {
+				status = scanOnce(h, &s, (size_t)start, 0, limitsDefault, 4, hdr, NULL);
+				/* without MATCH_INVALID_UTF: a UTF error (-3..-22, -36) or
+				   an answer; with it: an answer */
+				check(status >= 0 || (!invalid && status <= PCRE2_ERROR_UTF8_ERR1
+				                      && status >= PCRE2_ERROR_BADUTFOFFSET),
+				      "guard: scan %zu from %d: %d", i, start, status);
+				if (!invalid && start > 0) {
+					status = substAll(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, (size_t)start,
+					                  (size_t)start, 1, &out, &run);
+					check(status >= 0 || (status <= PCRE2_ERROR_UTF8_ERR1 && status >= PCRE2_ERROR_BADUTFOFFSET),
+					      "guard: substitute %zu from %d: %d", i, start, status);
+					free(out.u);
+				}
+			}
+			if (invalid) {
+				status = findAll(h, &s, 0, 0, limitsDefault, 1, &m, NULL, NULL);
+				check(status == PC_END, "guard: find-all %zu: %d", i, status);
+				mfree(&m);
+				status = substAll(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL, limitsDefault, 0, 0, 1, &out, &run);
+				check(status == PC_END, "guard: substitute %zu: %d", i, status);
+				free(out.u);
+			}
+			free(copy);
+		}
+		pc_free(h);
+	}
+}
+
 static void
 testSubstitute(Digest *d)
 {
@@ -2580,6 +2650,7 @@ testSubstitute(Digest *d)
 	pc_stats(before);
 	testSubstituteCases(d);
 	testSubstituteSpecific(d);
+	testGuard();
 	pc_stats(after);
 	check(after[19] == 0, "substitute: %llu plugin bugs (-56, -71..-74 or an internal check)",
 	      (unsigned long long)after[19]);

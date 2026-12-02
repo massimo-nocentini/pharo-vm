@@ -5,6 +5,7 @@
 #
 #   sh plugins/PCRE2Plugin/tests/run-c-tests.sh [--pcre2 DIR|ARCHIVE] [--vm-build DIR]
 #       [--emsdk DIR] [--mingw-headers DIR] [--build DIR] [--only LIST] [--fuzz-seconds N]
+#       [--glue-rounds N]
 #
 # The script compiles PCRE2 itself in every lane, exactly as cmake/pcre2.cmake
 # does (never upstream's CMake or scripts): the 25 library files plus a copy
@@ -48,7 +49,39 @@
 #                  carry an '-export:' directive in .drectve (llvm-readobj
 #                  --coff-directives; clang 18 puts
 #                  '-exclude-symbols:' there for every hidden symbol, which is
-#                  fine: the rule greps for '-export:', not for the section)
+#                  fine: the rule greps for '-export:', not for the section).
+#                  With --vm-build, also the glue against the VM's Windows
+#                  headers (include/pharovm/win, real windows.h), as a DLL's
+#                  and as a builtin plugin's, -Wall -Wextra -pedantic -Werror
+#                  (the VM's headers as system headers): its '-export:'
+#                  directives must be exactly the 4 module functions, the 12
+#                  primitives and their 12 accessor depths.  The headers
+#                  package has no winpthreads: the lane gives the VM headers
+#                  a two-line pthread.h (pthread_t, pthread_self) and an empty
+#                  pthread_time.h, and a copy of the --vm-build config.h with
+#                  SIZEOF_LONG 4 (LLP64), so that sqInt is 64 bits as on
+#                  Windows
+#   glue           (needs --vm-build) the glue against the VM's headers:
+#                  clang -fsyntax-only -Wall -Werror, gnu99 and gnu11, as a
+#                  shared library's and as a builtin plugin's, each also after
+#                  tests/windowsNames.h; cmake/emscripten/genPrimitiveTable.cmake
+#                  must read its table (12 trampolines that compile); then
+#                  tests/gluetest.c + tests/fakevm.c with the glue, the engine
+#                  and PCRE2 under ASan + UBSan, shared and builtin
+#                  (-DSQUEAK_BUILTIN_PLUGIN), --glue-rounds random calls
+#   symbols        (needs --vm-build) libPCRE2Plugin.so linked as cmake links
+#                  it (the glue with the default visibility, the engine and
+#                  PCRE2 hidden, no PC_TESTING): nm -D --defined-only shows
+#                  exactly the 4 module functions, the 12 primitives and their
+#                  12 accessor depths, nothing matching pcre2_, pc_ or sljit_;
+#                  the same of the --vm-build tree's own build/vm/libPCRE2Plugin.so
+#   fuzz           tests/fuzz_engine.c with clang -fsanitize=fuzzer,address,
+#                  undefined (PCRE2 and the engine with fuzzer-no-link, for
+#                  coverage), once per width: first the regression inputs of
+#                  tests/fixtures/fuzz8 (each read outside the subject before
+#                  the guard of pcEngine.c), then --fuzz-seconds of fuzzing
+#                  from a corpus kept in --build; any crash, sanitizer report,
+#                  leak, timeout (20 s) or broken invariant fails
 #   upstream       PCRE2's own tests against libraries built as the plugin's
 #                  (both widths, JIT, the shared Unicode tables of Q7) plus
 #                  the DFA, convert, serialize and maketables files the test
@@ -71,6 +104,23 @@
 #
 # The static rules (R), checked first:
 #
+#   R1  the glue (src/common/PCRE2Plugin.c) calls only the proxy functions
+#       methodArgumentCount stackValue primitiveFailFor methodReturnValue
+#       isIntegerObject integerValueOf integerObjectOf isBytes isWords
+#       byteSizeOf firstIndexableField fetchClassOf isOopImmutable
+#       instantiateClassindexableSize storePointerofObjectwithValue
+#       classArray classString classByteArray nilObject trueObject
+#       falseObject getThisSessionID, and majorVersion minorVersion (in
+#       setInterpreter); never an allocator that may collect or abort
+#       (floatObjectOf signed64BitIntegerFor positive64BitIntegerFor
+#       stringForCString methodReturnString clone pushRemappableOop) nor
+#       malloc, free, getenv, printf
+#   R5  the 12 primitives declared, defined, in the builtin table (16 rows
+#       with the 4 module functions, every depth 0) and with an
+#       AccessorDepth variable of 0 are the same set
+#   R7  src/common holds exactly one .c file, PCRE2Plugin.c, which includes
+#       only stdint.h string.h time.h, the VM's sqConfig.h virtualMachine.h
+#       sqPlatformSpecific.h, and pcEngine.h
 #   R2  pcre2.h is included only by src/engine/pcEngine.c, pcWidth8.c and
 #       pcWidth32.c among the plugin's sources (src/, include/)
 #   R3  no VM header in src/engine nor include/common
@@ -103,7 +153,8 @@
 #                  directory, removed at the end
 #   --only LIST    comma-separated lanes and R, without blanks or empty
 #                  names; default: R and every lane that can run here
-#   --fuzz-seconds N  (the fuzz lane, later)
+#   --fuzz-seconds N  seconds of fuzzing per width (lane fuzz); default 60
+#   --glue-rounds N  random calls of gluetest (lane glue); default 100000
 #
 # Nothing is written outside the build directory.  Exits 1 when a lane or a
 # rule fails, 2 on a usage error.
@@ -114,10 +165,10 @@ PCRE2_VERSION=10.49
 
 SRCDIR=$(cd "$(dirname "$0")/.." && pwd)
 REPO=$(cd "$SRCDIR/../.." && pwd)
-pcre2= vmbuild= emsdk=${EMSDK:-} mingw=${PCRE2_MINGW_HEADERS:-} build= only= fuzzseconds=60
+pcre2= vmbuild= emsdk=${EMSDK:-} mingw=${PCRE2_MINGW_HEADERS:-} build= only= fuzzseconds=60 glerounds=100000
 while test $# -gt 0; do
     case $1 in
-    --pcre2|--vm-build|--emsdk|--mingw-headers|--build|--only|--fuzz-seconds)
+    --pcre2|--vm-build|--emsdk|--mingw-headers|--build|--only|--fuzz-seconds|--glue-rounds)
         if test $# -lt 2; then
             echo "run-c-tests: $1 needs a value" >&2
             exit 2
@@ -131,6 +182,7 @@ while test $# -gt 0; do
     --build) build=$2; shift ;;
     --only) only=$2; shift ;;
     --fuzz-seconds) fuzzseconds=$2; shift ;;
+    --glue-rounds) glerounds=$2; shift ;;
     *) echo "run-c-tests: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -138,8 +190,11 @@ done
 case $fuzzseconds in
 ''|*[!0-9]*) echo "run-c-tests: --fuzz-seconds takes a number, not '$fuzzseconds'" >&2; exit 2 ;;
 esac
+case $glerounds in
+''|*[!0-9]*) echo "run-c-tests: --glue-rounds takes a number, not '$glerounds'" >&2; exit 2 ;;
+esac
 
-all_lanes="engine engine-gcc engine-uchar engine-asan engine-nojit engine-jitrefused engine-wasm cross-win upstream"
+all_lanes="engine engine-gcc engine-uchar engine-asan engine-nojit engine-jitrefused engine-wasm cross-win upstream glue symbols fuzz"
 # selected() matches whole comma-separated names: a blank or an empty name
 # would select nothing, and the run would pass with nothing run
 case $only in
@@ -186,9 +241,56 @@ plugin_sources() {
     find "$SRCDIR/src" "$SRCDIR/include" -type f \( -name '*.c' -o -name '*.h' -o -name '*.inc' \) | sort
 }
 
+# The module functions, the 12 primitives and their accessor depths
+module_functions="getModuleName initialiseModule setInterpreter shutdownModule"
+primitives="primitiveCompile primitiveErrorMessage primitiveFree primitiveFreeAll primitiveInfo primitiveNameTable
+ primitiveScan primitiveSetBudgets primitiveStatistics primitiveSubstitute primitiveUtf8Count primitiveUtf8Skip"
+exported_names() {
+    for n in $module_functions $primitives; do
+        echo "$n"
+    done
+    for n in $primitives; do
+        echo "${n}AccessorDepth"
+    done
+}
+
 rules() {
     sources=$(plugin_sources)
     bad=0
+    glue=$SRCDIR/src/common/PCRE2Plugin.c
+    # R1: the proxy functions of the glue
+    allowed="methodArgumentCount stackValue primitiveFailFor methodReturnValue isIntegerObject integerValueOf
+ integerObjectOf isBytes isWords byteSizeOf firstIndexableField fetchClassOf isOopImmutable
+ instantiateClassindexableSize storePointerofObjectwithValue classArray classString classByteArray nilObject
+ trueObject falseObject getThisSessionID majorVersion minorVersion"
+    for f in $(code_lines "$glue" | no_strings | grep -o 'interpreterProxy->[A-Za-z0-9_]*' | sed 's/.*->//' | sort -u); do
+        case " $(echo $allowed) " in
+        *" $f "*) ;;
+        *) echo "R1: the glue calls interpreterProxy->$f"; bad=1 ;;
+        esac
+    done
+    if code_lines "$glue" | no_strings | grep -E '(^|[^A-Za-z0-9_])(floatObjectOf|signed64BitIntegerFor|positive64BitIntegerFor|stringForCString|methodReturnString|clone|pushRemappableOop|malloc|calloc|realloc|free|alloca|getenv|printf|fprintf)[ 	]*\('; then
+        echo "R1: the glue calls a forbidden function"
+        bad=1
+    fi
+    # R5: primitives = table rows = accessor depths
+    names=$(echo $primitives | tr ' ' '\n' | sort)
+    declared=$(sed -n 's/^EXPORT(sqInt) \(primitive[A-Za-z0-9]*\)(void);$/\1/p' "$glue" | sort)
+    defined=$(awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$glue" | sort)
+    rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\000", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1 \2/p' "$glue" \
+        | awk '{ print ($1 == $2 ? $1 : "mismatch:" $1) }' | sort)
+    depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = 0;$/\1/p' "$glue" | sort)
+    total=$(grep -c '^	{(void\*)_m, ".*", (void\*)[A-Za-z0-9]*},$' "$glue" || true)
+    test "$declared" = "$names" || { echo "R5: declared:" $declared; bad=1; }
+    test "$defined" = "$names" || { echo "R5: defined:" $defined; bad=1; }
+    test "$rows" = "$names" || { echo "R5: table rows:" $rows; bad=1; }
+    test "$depths" = "$names" || { echo "R5: accessor depths:" $depths; bad=1; }
+    test "$total" = 16 || { echo "R5: $total rows in PCRE2Plugin_exports, not 16"; bad=1; }
+    # R7: one .c in src/common, and its includes
+    test "$(cd "$SRCDIR/src/common" && echo *.c)" = PCRE2Plugin.c || { echo "R7: src/common:" $(ls "$SRCDIR/src/common"); bad=1; }
+    includes=$(sed -n 's/^#[ \t]*include[ \t]*[<"]\([^>"]*\)[>"].*/\1/p' "$glue" | sort | tr '\n' ' ')
+    test "$includes" = "pcEngine.h sqConfig.h sqPlatformSpecific.h stdint.h string.h time.h virtualMachine.h " \
+        || { echo "R7: the glue includes $includes"; bad=1; }
     # R2: pcre2.h in the three engine files only
     for f in $sources; do
         case ${f#"$SRCDIR"/} in
@@ -248,7 +350,7 @@ rules() {
         fi
     fi
     if test $bad = 0; then
-        echo "R2 R3 R4 R6 R10${pcre2:+ V} ok"
+        echo "R1 R2 R3 R4 R5 R6 R7 R10${pcre2:+ V} ok"
     else
         echo "R FAILED"
         failed=1
@@ -304,6 +406,7 @@ for lane in $all_lanes; do
         cross-win) test -n "$mingw" || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
         engine-wasm) test -n "$emsdk" || { echo "== engine-wasm skipped: no --emsdk"; continue; } ;;
         engine-jitrefused) test "$(uname -s)" = Linux || { echo "== engine-jitrefused skipped: Linux only"; continue; } ;;
+        glue|symbols) test -n "$vmbuild" || { echo "== $lane skipped: no --vm-build"; continue; } ;;
         esac
     fi
     lanes="$lanes $lane"
@@ -552,6 +655,41 @@ cross_win_lane() {
         else
             echo "-- $target: $nobj objects (both widths with the JIT, the engine), $warnings warnings, no -export:"
         fi
+        if ! vm_headers; then
+            echo "-- $target: the glue skipped (no --vm-build)"
+            continue
+        fi
+        # the glue against the VM's Windows headers (see the header)
+        stubs=$build/cross-win/stubs
+        mkdir -p "$stubs"
+        printf '/* run-c-tests.sh: the VM headers need pthread_self only */\n#include <stdint.h>\ntypedef uintptr_t pthread_t;\npthread_t pthread_self(void);\n' > "$stubs/pthread.h"
+        printf '/* run-c-tests.sh: winpthreads is not in the headers package */\n' > "$stubs/pthread_time.h"
+        sed 's/^#define SIZEOF_LONG 8$/#define SIZEOF_LONG 4/' "$vmconfig/config.h" > "$stubs/config.h"
+        wvm="-isystem $stubs -isystem $vminterp -isystem $REPO/include -isystem $REPO/include/pharovm
+ -isystem $REPO/include/pharovm/common -isystem $REPO/include/pharovm/win"
+        gok=1
+        for mode in "" -DSQUEAK_BUILTIN_PLUGIN; do
+            o=$dir/glue${mode:+-builtin}.o
+            if ! clang $win -isystem "$stubs" -std=c99 -O2 $strict -Wextra $mode -DLSB_FIRST=1 -DIMMUTABILITY=1 -DCOGMTVM=0 \
+                    -DDEBUGVM=0 -I"$SRCDIR/include/common" $wvm -c "$SRCDIR/src/common/PCRE2Plugin.c" -o "$o" \
+                    > "$dir/glue.log" 2>&1; then
+                cat "$dir/glue.log"
+                echo "-- $target: the glue ${mode:-(DLL)}: FAILED"
+                gok=0
+            fi
+        done
+        if test $gok = 1; then
+            dexports=$("$readobj" --coff-directives "$dir/glue.o" | tr ' ' '\n' | sed -n 's/^-export:\([^,]*\).*/\1/p' | sort)
+            bexports=$("$readobj" --coff-directives "$dir/glue-builtin.o" | grep -c -- '-export:' || true)
+            if test "$dexports" = "$(exported_names | sort)" && test "$bexports" = 0; then
+                echo "-- $target: the glue (DLL and builtin) against windows.h, 0 warnings; the DLL's object exports" \
+                    "exactly the $(echo "$dexports" | wc -l) names, the builtin one none"
+            else
+                echo "-- $target: the glue exports:" $dexports "(builtin: $bexports directives)"
+                gok=0
+            fi
+        fi
+        test $gok = 1 || ok=0
     done
     if test $ok = 1; then
         echo "== cross-win: ok"
@@ -671,11 +809,222 @@ upstream_lane() {
     fi
 }
 
+# The VM's headers (glue, symbols, cross-win): those of the --vm-build tree
+# (its config.h) and of its generated sources (interp.h)
+vm_headers() {
+    if test -z "$vmbuild" || ! test -f "$vmbuild/CMakeCache.txt"; then
+        return 1
+    fi
+    vmgen=$(sed -n 's/^GENERATED_SOURCE_DIR:[A-Z]*=//p' "$vmbuild/CMakeCache.txt")
+    test -n "$vmgen" || vmgen=$vmbuild
+    vmconfig=$vmbuild/build/include/pharovm
+    vminterp=$vmgen/generated/64/vm/include
+    test -f "$vmconfig/config.h" && test -f "$vminterp/interp.h"
+}
+case $(uname -s) in
+Darwin) vmplatform=osx ;;
+*) vmplatform=unix ;;
+esac
+# the definitions every VM source gets (CMakeLists.txt)
+vmdefs="-DLSB_FIRST=1 -DIMMUTABILITY=1 -DCOGMTVM=0 -DDEBUGVM=0 -D_FILE_OFFSET_BITS=64"
+
+# The glue against the VM's headers and against a fake VM (see the header)
+glue_lane() {
+    echo "== glue"
+    if ! vm_headers; then
+        echo "== glue: FAILED: --vm-build DIR, a configured VM tree with its generated sources, is required"
+        failed=1
+        return 0
+    fi
+    dir=$build/glue
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    ok=1
+    glue=$SRCDIR/src/common/PCRE2Plugin.c
+    vminc="-I$vmconfig -I$vminterp -I$REPO/include -I$REPO/include/pharovm -I$REPO/include/pharovm/common
+ -I$REPO/include/pharovm/$vmplatform"
+    for std in gnu99 gnu11; do
+        for mode in "" -DSQUEAK_BUILTIN_PLUGIN; do
+            for names in "" "-include $SRCDIR/tests/windowsNames.h"; do
+                if ! clang -std=$std -fsyntax-only -Wall -Werror $vmdefs $mode $names -I"$SRCDIR/include/common" $vminc \
+                        "$glue" > "$dir/syntax.log" 2>&1; then
+                    cat "$dir/syntax.log"
+                    echo "-- clang -std=$std -Wall -Werror ${mode:-(shared)}${names:+ after windowsNames.h}: FAILED"
+                    ok=0
+                fi
+            done
+        done
+    done
+    test $ok = 1 && echo "-- -Wall -Werror against the VM's headers: gnu99 and gnu11, shared and builtin, each also after windowsNames.h: ok"
+    if cmake -DSOURCE="$glue" -DTABLE=PCRE2Plugin_exports -DOUTPUT="$dir/PCRE2Plugin_primitives.c" \
+            -P "$REPO/cmake/emscripten/genPrimitiveTable.cmake" > "$dir/table.log" 2>&1 \
+        && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" $vminc \
+            "$dir/PCRE2Plugin_primitives.c" >> "$dir/table.log" 2>&1 \
+        && test "$(grep -c '^static void w_' "$dir/PCRE2Plugin_primitives.c")" = 12; then
+        echo "-- genPrimitiveTable.cmake: 12 trampolines, ok"
+    else
+        cat "$dir/table.log"
+        echo "-- genPrimitiveTable.cmake: FAILED"
+        ok=0
+    fi
+    # gluetest: the glue, the fake VM, the engine and PCRE2 under ASan + UBSan
+    gasan="-O1 -g $asan"
+    if ! { pcre2_build "$dir/pcre2" clang "$linuxdefs -fPIC $asan" && all=$pcre2_objects &&
+        compile "$dir/engine" clang "-std=c99 $gasan $strict $linuxdefs -DPC_TESTING -DPCRE2_STATIC $enginc" \
+            $(engine_sources) && all="$all $objects"; } > "$dir/build.log" 2>&1; then
+        cat "$dir/build.log"
+        echo "== glue: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    for mode in shared builtin; do
+        modedefs=
+        test $mode = builtin && modedefs="-DSQUEAK_BUILTIN_PLUGIN -DGLUE_BUILTIN"
+        if ! { compile "$dir/$mode" clang "-std=gnu11 $gasan -Wall -Wextra -Werror -Wno-unused-parameter
+ -Wno-ignored-qualifiers $vmdefs $modedefs -DPC_TESTING -I$SRCDIR/include/common -I$SRCDIR/tests $vminc" \
+                "$glue" "$SRCDIR/tests/fakevm.c" "$SRCDIR/tests/gluetest.c" &&
+            clang $gasan -o "$dir/gluetest-$mode" $objects $all -lpthread; } > "$dir/build-$mode.log" 2>&1; then
+            cat "$dir/build-$mode.log"
+            echo "-- gluetest ($mode): FAILED (build)"
+            ok=0
+            continue
+        fi
+        gt0=$(date +%s)
+        if "$dir/gluetest-$mode" "$glerounds" > "$dir/run-$mode.log" 2>&1; then
+            echo "-- the glue as a $mode plugin: $(tail -n 1 "$dir/run-$mode.log") ($(( $(date +%s) - gt0 )) s, $glerounds random calls)"
+        else
+            tail -n 30 "$dir/run-$mode.log"
+            echo "-- gluetest ($mode): FAILED (log $dir/run-$mode.log)"
+            ok=0
+        fi
+    done
+    if test $ok = 1; then
+        echo "== glue: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== glue: FAILED"
+        failed=1
+    fi
+}
+
+# check_exports WHAT "NM OUTPUT": exactly the exported names, nothing of PCRE2
+check_exports() {
+    what=$1 syms=$2
+    want=$(exported_names | sort)
+    have=$(echo "$syms" | awk 'NF >= 3 { print $3 }' | sed 's/@.*//' | grep -v '^_\(init\|fini\)$' | sort)
+    leaked=$(echo "$have" | grep -E '^_*(pcre2|pc|sljit)_' || true)
+    if test -n "$leaked"; then
+        echo "-- $what exports PCRE2 or engine symbols:" $leaked
+        return 1
+    fi
+    if test "$have" != "$want"; then
+        echo "-- $what exports:" $have
+        echo "   and not exactly:" $want
+        return 1
+    fi
+    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 12 primitives, 12 accessor depths), no pcre2_, pc_ or sljit_"
+}
+
+# A shared libPCRE2Plugin linked as cmake links it, and the VM tree's own
+symbols_lane() {
+    echo "== symbols"
+    if ! vm_headers; then
+        echo "== symbols: FAILED: --vm-build DIR, a configured VM tree with its generated sources, is required"
+        failed=1
+        return 0
+    fi
+    dir=$build/symbols
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    ok=1
+    vminc="-I$vmconfig -I$vminterp -I$REPO/include -I$REPO/include/pharovm -I$REPO/include/pharovm/common
+ -I$REPO/include/pharovm/$vmplatform"
+    if ! { pcre2_build "$dir/pcre2" clang "$linuxdefs -fPIC" && all=$pcre2_objects &&
+        compile "$dir/engine" clang "-std=c99 -O2 -fPIC $linuxdefs -DPCRE2_STATIC $enginc" $(engine_sources) &&
+        all="$all $objects" &&
+        compile "$dir/glue" clang "-std=c99 -O2 -fPIC $vmdefs -I$SRCDIR/include/common $vminc" \
+            "$SRCDIR/src/common/PCRE2Plugin.c" &&
+        clang -shared -o "$dir/libPCRE2Plugin.so" $objects $all -lpthread; } > "$dir/build.log" 2>&1; then
+        cat "$dir/build.log"
+        echo "== symbols: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    check_exports "libPCRE2Plugin.so built here" "$(nm -D --defined-only "$dir/libPCRE2Plugin.so")" || ok=0
+    if test -f "$vmbuild/build/vm/libPCRE2Plugin.so"; then
+        check_exports "$vmbuild/build/vm/libPCRE2Plugin.so" \
+            "$(nm -D --defined-only "$vmbuild/build/vm/libPCRE2Plugin.so")" || ok=0
+    else
+        echo "-- no $vmbuild/build/vm/libPCRE2Plugin.so (the tree has not built the plugin)"
+    fi
+    if test $ok = 1; then
+        echo "== symbols: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== symbols: FAILED"
+        failed=1
+    fi
+}
+
+# libFuzzer over the engine, once per width (see the header)
+fuzz_lane() {
+    echo "== fuzz"
+    dir=$build/fuzz
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    ok=1
+    fsan="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+    if ! { pcre2_build "$dir/pcre2" clang "$linuxdefs -fPIC -fsanitize=fuzzer-no-link $fsan" && all=$pcre2_objects &&
+        compile "$dir/engine" clang "-std=c99 -O1 -g -fsanitize=fuzzer-no-link $fsan $strict $linuxdefs -DPC_TESTING
+ -DPCRE2_STATIC $enginc" $(engine_sources) && all="$all $objects"; } > "$dir/build.log" 2>&1; then
+        cat "$dir/build.log"
+        echo "== fuzz: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    for w in 8 32; do
+        if ! clang -std=c99 -O1 -g -fsanitize=fuzzer $fsan $strict -DFUZZ_WIDTH=$w -DPC_TESTING -I"$SRCDIR/include/common" \
+                "$SRCDIR/tests/fuzz_engine.c" $all -lpthread -o "$dir/fuzz$w" > "$dir/build$w.log" 2>&1; then
+            cat "$dir/build$w.log"
+            echo "-- fuzz$w: FAILED (build)"
+            ok=0
+            continue
+        fi
+        if test -d "$SRCDIR/tests/fixtures/fuzz$w"; then
+            if "$dir/fuzz$w" "$SRCDIR/tests/fixtures/fuzz$w"/* > "$dir/seeds$w.log" 2>&1; then
+                echo "-- fuzz$w: the $(ls "$SRCDIR/tests/fixtures/fuzz$w" | wc -l) regression inputs of tests/fixtures/fuzz$w: ok"
+            else
+                tail -n 30 "$dir/seeds$w.log"
+                echo "-- fuzz$w: a regression input FAILED (log $dir/seeds$w.log)"
+                ok=0
+                continue
+            fi
+        fi
+        mkdir -p "$dir/corpus$w" "$dir/artifacts$w"
+        if "$dir/fuzz$w" -max_total_time="$fuzzseconds" -max_len=1024 -timeout=20 -rss_limit_mb=4096 \
+                -artifact_prefix="$dir/artifacts$w/" "$dir/corpus$w" > "$dir/run$w.log" 2>&1; then
+            echo "-- fuzz$w: $(grep -o 'Done [0-9]* runs in [0-9]* second(s)' "$dir/run$w.log" | tail -n 1), corpus" \
+                "$(ls "$dir/corpus$w" | wc -l) inputs, $(grep -o 'cov: [0-9]*' "$dir/run$w.log" | tail -n 1)"
+        else
+            grep -E 'ERROR|SUMMARY|Test unit written' "$dir/run$w.log" | head -n 5
+            echo "-- fuzz$w: FAILED (log $dir/run$w.log; reproduce with $dir/fuzz$w <artifact>, -DFUZZ_TRACE for the calls)"
+            ok=0
+        fi
+    done
+    if test $ok = 1; then
+        echo "== fuzz: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== fuzz: FAILED"
+        failed=1
+    fi
+}
+
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1} UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
 for name in $lanes; do
     case $name in
     cross-win) cross_win_lane ;;
     upstream) upstream_lane ;;
+    glue) glue_lane ;;
+    symbols) symbols_lane ;;
+    fuzz) fuzz_lane ;;
     *) engine_lane $name ;;
     esac
 done

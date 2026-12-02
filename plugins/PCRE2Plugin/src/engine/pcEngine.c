@@ -540,6 +540,12 @@ jitStatus(int requested, const pc_cresult *r)
 	return 4;
 }
 
+PC_API int
+pc_compile_check(const pc_text *pattern, int mode, uint32_t options, const uint32_t ctx[8])
+{
+	return checkCompileArguments(pattern, mode, options, ctx);
+}
+
 PC_API int64_t
 pc_compile(const pc_text *pattern, int mode, uint32_t options, const uint32_t ctx[8], uint32_t info[16])
 {
@@ -624,6 +630,7 @@ pc_compile(const pc_text *pattern, int mode, uint32_t options, const uint32_t ct
 	slot.chargedBytes = pc_tracker.live > liveBefore ? pc_tracker.live - liveBefore : 0;
 	slot.jitBytes = r.jitSize;
 	slot.flags = (r.jitSize > 0 ? PC_S_JIT : 0) | (r.allOptions & PCRE2_UTF ? PC_S_UTF : 0)
+	           | (mode == PC_MODE_UTF8 ? PC_S_GUARD : 0)
 	           | (windowable(pattern, r.allOptions) ? 0 : PC_S_NOWINDOW);
 	if (charge > room) {
 		status = PC_OVER_BUDGET;
@@ -789,6 +796,60 @@ windowSize(uint32_t in, uint32_t matchLimit)
 	return w > wmax ? wmax : w;
 }
 
+/* PCRE2 10.49 reads outside a UTF-8 subject (found by the fuzz lane, WP6;
+   reproduced with PCRE2's own API on exact-size heap blocks under ASan):
+   _pcre2_was_newline_8 (newline ANY or ANYCRLF, a multiline ^ or
+   MATCH_LINE) reads the character before a position whole: it steps back
+   over continuation bytes with BACKCHAR, which has no lower bound, then
+   reads up to 5 more bytes after the lead byte it reached (GETCHAR).
+   PCRE2 checks the UTF only from start - max lookbehind, which does not
+   count the character ^ looks at, and MATCH_INVALID_UTF does not check at
+   all, so that character can be invalid.  The reads leave the subject
+   only when it starts with a continuation byte (read before its first
+   byte) or when a lead byte in its last 5 bytes announces more bytes than
+   are left (read past its end).  Such a subject (rare: valid UTF-8 does
+   neither) is matched in a tracked copy with PC_GUARD zero bytes on each
+   side, which stop BACKCHAR and absorb GETCHAR; offsets and answers are
+   unchanged.  Whether a subject of a code needs it: */
+#define PC_GUARD 8
+
+static int
+needsGuard(uint32_t flags, const uint8_t *p, size_t n)
+{
+	size_t i;
+
+	if (!(flags & PC_S_GUARD) || n == 0) {
+		return 0;
+	}
+	if ((p[0] & 0xC0) == 0x80) {
+		return 1;
+	}
+	for (i = n > 5 ? n - 5 : 0; i < n; i++) {
+		uint8_t c = p[i];
+		size_t extra = c < 0xC0 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : c < 0xF8 ? 3 : c < 0xFC ? 4 : 5;
+
+		if (i + extra >= n) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* The guarded copy (its base; the subject is at base + PC_GUARD), or NULL */
+static uint8_t *
+guardedCopy(const uint8_t *p, size_t n)
+{
+	uint8_t *g;
+
+	if (n > SIZE_MAX - 2 * PC_GUARD || (g = pc_track_malloc(n + 2 * PC_GUARD, NULL)) == NULL) {
+		return NULL;
+	}
+	memset(g, 0, PC_GUARD);
+	memcpy(g + PC_GUARD, p, n);
+	memset(g + PC_GUARD + n, 0, PC_GUARD);
+	return g;
+}
+
 /* A ByteString subject widened for a 32-bit code (SPEC 3.5), or NULL */
 static uint32_t *
 widen(const uint8_t *bytes, size_t n)
@@ -805,19 +866,13 @@ widen(const uint8_t *bytes, size_t n)
 	return w;
 }
 
-PC_API int
-pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
-        uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits)
+/* The checks of a scan, in the order of the primitive contract (SPEC
+   3.2): 0 and *need (the units the buffer needs), or PC_E_* */
+static int
+scanCheck(const pc_slot *slot, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+          uint32_t max, const uint32_t headerIn[12], size_t *need)
 {
-	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
-	pc_scan_args args;
-	pc_scan_out out;
-	pc_limits lim;
-	uint32_t *widened = NULL;
-	uint64_t t0;
-	size_t liveBefore, need;
-	int status;
-
+	*need = 0;
 	if (slot == NULL) {
 		pc_stat[PC_ST_STALE]++;
 		return PC_E_NOTFOUND;
@@ -836,7 +891,35 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 	if ((size_t)max > (SIZE_MAX - PC_HEADER_WORDS) / 2 / slot->pairs) {
 		return PC_E_BUFFER;
 	}
-	need = PC_HEADER_WORDS + (size_t)max * 2 * slot->pairs;
+	*need = PC_HEADER_WORDS + (size_t)max * 2 * slot->pairs;
+	return 0;
+}
+
+PC_API int
+pc_scan_check(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+              uint32_t max, const uint32_t headerIn[12], size_t *needUnits)
+{
+	return scanCheck(initialised ? pc_table_get(handle) : NULL, subject, start, options, limits, max, headerIn,
+	                 needUnits);
+}
+
+PC_API int
+pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+        uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits)
+{
+	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	pc_scan_args args;
+	pc_scan_out out;
+	pc_limits lim;
+	uint32_t *widened = NULL;
+	uint8_t *guarded = NULL;
+	uint64_t t0;
+	size_t liveBefore, need;
+	int status;
+
+	if ((status = scanCheck(slot, subject, start, options, limits, max, headerIn, &need)) != 0) {
+		return status;
+	}
 	if (bufUnits < need) {
 		return PC_E_BUFFER;
 	}
@@ -873,6 +956,15 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 		}
 		args.subject = widened;
 	}
+	if (needsGuard(slot->flags, subject->units, subject->length)) {
+		if ((guarded = guardedCopy(subject->units, subject->length)) == NULL) {
+			out.flags |= PC_H_BUDGET;
+			pc_stat[PC_ST_BUDGET_REFUSALS]++;
+			status = PCRE2_ERROR_NOMEMORY;
+			goto done;
+		}
+		args.subject = guarded + PC_GUARD;
+	}
 	status = slot->width == 8 ? pc_w8_scan(slot, &args, &lim, &out) : pc_w32_scan(slot, &args, &lim, &out);
 	if (out.flags & PC_H_BUDGET) {
 		pc_stat[PC_ST_BUDGET_REFUSALS]++;
@@ -881,6 +973,7 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 		out.flags |= PC_H_WIDENED;
 	}
 done:
+	pc_track_free(guarded, NULL);
 	pc_track_free(widened, NULL);
 	notePeak(liveBefore);
 	pc_track_end();
@@ -922,6 +1015,39 @@ checkState(const uint32_t in[12], size_t length, size_t destUnits)
 	return 0;
 }
 
+/* The checks of a substitution, in the order of the primitive contract
+   (SPEC 3.2): 0 or PC_E_* */
+static int
+substituteCheck(const pc_slot *slot, const pc_text *subject, const pc_text *repl, uint32_t options,
+                const uint32_t limits[8], size_t destUnits, const uint32_t in[12])
+{
+	if (slot == NULL) {
+		pc_stat[PC_ST_STALE]++;
+		return PC_E_NOTFOUND;
+	}
+	if ((options & ~(uint32_t)(PC_MATCH_ALLOWED | PC_SUBST_ALLOWED)) != 0 || (limits[5] & ~(uint32_t)7) != 0
+	    || limits[6] != 0 || limits[7] != 0) {
+		return PC_E_OPTION;
+	}
+	if ((slot->width == 8 && (subject->wide || repl->wide)) || subject->length > UINT32_MAX - 1
+	    || repl->length > UINT32_MAX - 1 || (subject->units == NULL && subject->length != 0)
+	    || (repl->units == NULL && repl->length != 0)) {
+		return PC_E_KIND;
+	}
+	return checkState(in, subject->length, destUnits);
+}
+
+PC_API int
+pc_substitute_check(int64_t handle, const pc_text *subject, const pc_text *repl, uint32_t options,
+                    const uint32_t limits[8], size_t destUnits, const uint32_t stateIn[12])
+{
+	uint32_t in[PC_STATE_WORDS];
+
+	memcpy(in, stateIn, sizeof in);
+	return substituteCheck(initialised ? pc_table_get(handle) : NULL, subject, repl, options, limits, destUnits,
+	                       in);
+}
+
 PC_API int
 pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint32_t options,
               const uint32_t limits[8], void *dest, size_t destUnits, const uint32_t stateIn[12],
@@ -933,24 +1059,15 @@ pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint3
 	pc_subst_state st;
 	pc_limits lim;
 	uint32_t *widenedSubject = NULL, *widenedReplacement = NULL;
+	uint8_t *guarded = NULL;
 	size_t liveBefore, count0;
 	int status;
 
-	if (slot == NULL) {
-		pc_stat[PC_ST_STALE]++;
-		return PC_E_NOTFOUND;
-	}
-	if ((options & ~(uint32_t)(PC_MATCH_ALLOWED | PC_SUBST_ALLOWED)) != 0 || (limits[5] & ~(uint32_t)7) != 0
-	    || limits[6] != 0 || limits[7] != 0) {
-		return PC_E_OPTION;
-	}
-	if ((slot->width == 8 && (subject->wide || repl->wide)) || subject->length > UINT32_MAX - 1
-	    || repl->length > UINT32_MAX - 1 || (subject->units == NULL && subject->length != 0)
-	    || (repl->units == NULL && repl->length != 0) || (dest == NULL && destUnits != 0)) {
+	if (dest == NULL && destUnits != 0) {
 		return PC_E_KIND;
 	}
 	memcpy(in, stateIn, sizeof in);	/* every input word is read before anything is written */
-	if ((status = checkState(in, subject->length, destUnits)) != 0) {
+	if ((status = substituteCheck(slot, subject, repl, options, limits, destUnits, in)) != 0) {
 		return status;
 	}
 	enter();
@@ -997,6 +1114,12 @@ pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint3
 			args.replacement = widenedReplacement;
 		}
 	}
+	if (needsGuard(slot->flags, subject->units, subject->length)) {
+		if ((guarded = guardedCopy(subject->units, subject->length)) == NULL) {
+			goto refused;
+		}
+		args.subject = guarded + PC_GUARD;
+	}
 	status = slot->width == 8 ? pc_w8_substitute(slot, &args, &lim, &st) : pc_w32_substitute(slot, &args, &lim, &st);
 	if (st.flags & PC_H_BUDGET) {
 		pc_stat[PC_ST_BUDGET_REFUSALS]++;
@@ -1007,6 +1130,7 @@ refused:
 	pc_stat[PC_ST_BUDGET_REFUSALS]++;
 	status = PCRE2_ERROR_NOMEMORY;
 done:
+	pc_track_free(guarded, NULL);
 	pc_track_free(widenedReplacement, NULL);
 	pc_track_free(widenedSubject, NULL);
 	notePeak(liveBefore);

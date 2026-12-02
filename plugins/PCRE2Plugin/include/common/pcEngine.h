@@ -207,6 +207,21 @@ PC_API int     pc_substitute(int64_t handle, const pc_text *subject, const pc_te
                              const uint32_t limits[8], void *dest, size_t destUnits,
                              const uint32_t stateIn[12], uint32_t stateOut[12]);
 
+/* The argument checks of pc_compile, pc_scan and pc_substitute alone, in
+   the order of the primitive contract (SPEC 3.2): 0 or the PC_E_* code the
+   call would answer, without compiling, matching or writing anything.  The
+   glue calls them before it tests whether its destinations are mutable
+   (PrimErrNoModification comes after the range checks), then calls the
+   engine, which checks everything again.  pc_scan_check sets *needUnits to
+   the units the scan buffer needs (header and max records); the buffer
+   size itself is not checked (PC_E_BUFFER after it means too small). */
+PC_API int     pc_compile_check(const pc_text *pattern, int mode, uint32_t options, const uint32_t ctx[8]);
+PC_API int     pc_scan_check(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
+                             const uint32_t limits[8], uint32_t max, const uint32_t headerIn[12],
+                             size_t *needUnits);
+PC_API int     pc_substitute_check(int64_t handle, const pc_text *subject, const pc_text *repl, uint32_t options,
+                                   const uint32_t limits[8], size_t destUnits, const uint32_t stateIn[12]);
+
 /* PCRE2's message for a compile or match error code into buf (NUL
    terminated): its length, or a negative value for an unknown code. */
 PC_API int     pc_error_message(int code, char *buf, size_t cap);

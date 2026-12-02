@@ -5,15 +5,35 @@
  * matched in place) through pcEngine.h.  This is the only file of the plugin
  * that includes VM headers, and it never includes a PCRE2 header.
  *
- * This revision has primitiveInfo only; the compile, scan, substitute and
- * small primitives follow (docs/PCRE2.md, "Primitive contract").
+ * The twelve primitives (protocol 1) are the class-side methods of
+ * PCRE2Primitives in pcre2.st; docs/PCRE2.md, "Primitive contract", gives
+ * each one.  Every primitive checks its arguments in the same order and
+ * fails, without writing anything, at the first wrong one:
+ *   1. the argument count                       PrimErrBadNumArgs
+ *   2. the handle is a SmallInteger             PrimErrBadArgument
+ *      and a live code                          PrimErrNotFound
+ *   3. the kinds of the objects, and every object the primitive writes
+ *      differs from every other argument (R8)    PrimErrBadArgument
+ *   4. the integers are SmallIntegers in range  PrimErrBadArgument
+ *      offsets and resume state in range        PrimErrBadIndex
+ *   5. the destinations are mutable             PrimErrNoModification
+ *      and large enough                         PrimErrBadArgument
+ * Input word arrays (context, limits, the header's input slots, the
+ * substitution state) are copied into C locals before anything is written
+ * (R9); the engine checks them again (pc_*_check, then the call itself) and
+ * answers misuse as PC_E_* codes (<= -1000), mapped below to failures.
+ * Everything else, PCRE2's outcomes included, is an answer.
  *
- * Allocation and GC: primitiveInfo allocates its answer only through
- * instantiateClassindexableSize, which never runs a GC (when eden is full,
- * Spur schedules a scavenge and allocates in old space), after reading
- * everything it needs; pointers are stored by storePointerofObjectwithValue
- * into the answer only.  An allocation that answers 0 fails the primitive
- * with PrimErrNoMemory.
+ * Allocation and GC: only primitiveInfo, primitiveStatistics and
+ * primitiveErrorMessage allocate, through instantiateClassindexableSize,
+ * which never runs a GC (when eden is full, Spur schedules a scavenge and
+ * allocates in old space), after reading everything they need; pointers are
+ * stored by storePointerofObjectwithValue into their answer only.  An
+ * allocation that answers 0 fails the primitive with PrimErrNoMemory.  The
+ * other primitives read their arguments and write into image-allocated
+ * objects (the info words, the scan buffer, the substitution's destination
+ * and state, the name table's ByteArray): no object moves during a call,
+ * and the engine keeps no pointer into object memory after it (SPEC 3.2).
  *
  * Natively it is the shared library libPCRE2Plugin.so (.dylib, .dll), whose
  * module functions, primitives and primitiveXAccessorDepth variables the VM
@@ -41,7 +61,11 @@
 # define EXPORT(returnType) static returnType
 #endif
 
-_Static_assert(sizeof(sqInt) == 8, "PCRE2Plugin: the answers hold SmallIntegers above 2^30 (docs/PCRE2.md)");
+/* The answers hold SmallIntegers above 2^30 (handles >= 2^56): a 64-bit VM
+   only (cmake refuses the plugin on 32-bit targets).  A C99 static
+   assertion (the plugin is compiled as C99, where _Static_assert is an
+   extension): */
+typedef char pc_sqInt_must_have_64_bits[sizeof(sqInt) == 8 ? 1 : -1];
 
 /* static in both modes: the VM itself defines a global interpreterProxy */
 static struct VirtualMachine *interpreterProxy;
@@ -54,7 +78,18 @@ static const char *moduleName =
 
 EXPORT(const char*) getModuleName(void);
 EXPORT(sqInt) initialiseModule(void);
+EXPORT(sqInt) primitiveCompile(void);
+EXPORT(sqInt) primitiveErrorMessage(void);
+EXPORT(sqInt) primitiveFree(void);
+EXPORT(sqInt) primitiveFreeAll(void);
 EXPORT(sqInt) primitiveInfo(void);
+EXPORT(sqInt) primitiveNameTable(void);
+EXPORT(sqInt) primitiveScan(void);
+EXPORT(sqInt) primitiveSetBudgets(void);
+EXPORT(sqInt) primitiveStatistics(void);
+EXPORT(sqInt) primitiveSubstitute(void);
+EXPORT(sqInt) primitiveUtf8Count(void);
+EXPORT(sqInt) primitiveUtf8Skip(void);
 EXPORT(sqInt) setInterpreter(struct VirtualMachine *anInterpreter);
 EXPORT(sqInt) shutdownModule(void);
 
@@ -109,6 +144,150 @@ setInterpreter(struct VirtualMachine *anInterpreter)
 }
 
 
+
+
+/*** Arguments ***/
+
+#define SMALLINTEGER_MAX ((((sqInt)1) << 60) - 1)
+
+static sqInt
+fail(sqInt code)
+{
+	return interpreterProxy->primitiveFailFor(code);
+}
+
+static sqInt
+failNoMemory(void)
+{
+	return fail(PrimErrNoMemory);
+}
+
+/* The failure of a PC_E_* code of the engine (SPEC 3.2) */
+static sqInt
+failEngine(int64_t code)
+{
+	switch (code) {
+	case PC_E_NOTFOUND: return fail(PrimErrNotFound);
+	case PC_E_RANGE: return fail(PrimErrBadIndex);
+	case PC_E_KIND:
+	case PC_E_OPTION:
+	case PC_E_BUFFER:
+	case PC_E_ALIAS: return fail(PrimErrBadArgument);
+	default: return fail(PrimErrGenericFailure);
+	}
+}
+
+/* Whether an engine answer is misuse (a PC_E_* code) */
+static int
+isMisuse(int64_t answer)
+{
+	return answer <= PC_E_NOTFOUND && answer >= PC_E_ALIAS;
+}
+
+/* The units of a bytes or words object, read in place (SimdUTFPlugin's
+   unitsOf): words is 1 for 32-bit units.  A CompiledMethod is a bytes
+   object whose firstIndexableField is NULL: refused (unless empty, which
+   it never is). */
+typedef struct {
+	sqInt oop;
+	void *base;
+	size_t units;
+	int words;
+} Units;
+
+static int
+unitsOf(sqInt oop, int bytesTaken, int wordsTaken, Units *u)
+{
+	u->oop = oop;
+	u->base = NULL;
+	u->units = 0;
+	if (interpreterProxy->isIntegerObject(oop)) {
+		return 0;
+	}
+	if (interpreterProxy->isBytes(oop)) {
+		u->words = 0;
+		u->units = (size_t)interpreterProxy->byteSizeOf(oop);
+	} else if (interpreterProxy->isWords(oop)) {
+		u->words = 1;
+		u->units = (size_t)interpreterProxy->byteSizeOf(oop) / 4;
+	} else {
+		return 0;
+	}
+	if (u->words ? !wordsTaken : !bytesTaken) {
+		return 0;
+	}
+	u->base = interpreterProxy->firstIndexableField(oop);
+	return u->units == 0 || u->base != NULL;
+}
+
+/* A words object of at least min units */
+static int
+wordsOf(sqInt oop, size_t min, Units *u)
+{
+	return unitsOf(oop, 0, 1, u) && u->units >= min;
+}
+
+/* A pattern, subject or replacement for the engine */
+static pc_text
+textOf(const Units *u)
+{
+	pc_text t;
+
+	t.units = u->base;
+	t.length = u->units;
+	t.wide = u->words;
+	t.isByteArray = !u->words && interpreterProxy->fetchClassOf(u->oop) == interpreterProxy->classByteArray();
+	t.readOnly = interpreterProxy->isOopImmutable(u->oop) != 0;
+	return t;
+}
+
+/* The SmallInteger at the stack offset into *value, or 0 */
+static int
+smallIntegerAt(int offset, sqInt *value)
+{
+	sqInt oop = interpreterProxy->stackValue(offset);
+
+	if (!interpreterProxy->isIntegerObject(oop)) {
+		return 0;
+	}
+	*value = interpreterProxy->integerValueOf(oop);
+	return 1;
+}
+
+/* A SmallInteger in 0 .. 2^32 - 1 (an option word) */
+static int
+wordAt(int offset, uint32_t *value)
+{
+	sqInt v;
+
+	if (!smallIntegerAt(offset, &v) || v < 0 || v > (sqInt)UINT32_MAX) {
+		return 0;
+	}
+	*value = (uint32_t)v;
+	return 1;
+}
+
+/* Step 2 of every primitive that takes a handle: 0 and the code's width
+   and pairs, or the failure already set */
+static int
+handleAt(int offset, int64_t *handle, int *width, uint32_t *pairs)
+{
+	sqInt h;
+	int mode;
+
+	if (!smallIntegerAt(offset, &h)) {
+		fail(PrimErrBadArgument);
+		return 0;
+	}
+	*handle = (int64_t)h;
+	if (pc_handle_info(*handle, width, &mode, pairs) != 0) {
+		fail(PrimErrNotFound);
+		return 0;
+	}
+	return 1;
+}
+
+
 /*** Answers ***/
 
 /* A new instance of cls with size units, or 0 */
@@ -137,16 +316,25 @@ put(sqInt array, sqInt index0, sqInt value)
 	interpreterProxy->storePointerofObjectwithValue(index0, array, value);
 }
 
+/* value as a SmallInteger, saturated at SmallInteger maxVal (2^60 - 1) */
 static void
 putInteger(sqInt array, sqInt index0, uint64_t value)
 {
-	put(array, index0, interpreterProxy->integerObjectOf((sqInt)value));
+	put(array, index0, interpreterProxy->integerObjectOf(value > (uint64_t)SMALLINTEGER_MAX
+		? SMALLINTEGER_MAX : (sqInt)value));
 }
 
 static sqInt
-failNoMemory(void)
+answerInteger(int64_t value)
 {
-	return interpreterProxy->primitiveFailFor(PrimErrNoMemory);
+	return interpreterProxy->methodReturnValue(interpreterProxy->integerObjectOf((sqInt)value));
+}
+
+static sqInt
+answerBoolean(int value)
+{
+	return interpreterProxy->methodReturnValue(value ? interpreterProxy->trueObject()
+	                                                 : interpreterProxy->falseObject());
 }
 
 
@@ -171,7 +359,7 @@ primitiveInfo(void)
 	int i;
 
 	if (interpreterProxy->methodArgumentCount() != 0) {
-		return interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
+		return fail(PrimErrBadNumArgs);
 	}
 	pc_info(&info);
 	strings[0] = info.pluginVersion;
@@ -209,13 +397,383 @@ primitiveInfo(void)
 	return interpreterProxy->methodReturnValue(answer);
 }
 
+/*	PCRE2Primitives class>>primStatistics
+	<primitive: 'primitiveStatistics' module: 'PCRE2Plugin' error: ec>
+	Answer an Array of 20 SmallIntegers: live handles, live compiled bytes,
+	live JIT bytes, transient live bytes, transient peak bytes, compiles,
+	compile errors, codes with JIT, JIT compile failures, scan and
+	substitute calls, matches found, JIT stack retries, interpreter
+	fallbacks, widened subjects, INCOMPLETE answers, budget refusals,
+	handles freed, stale lookups, window retries, plugin bugs (saturated at
+	SmallInteger maxVal). */
+EXPORT(sqInt)
+primitiveStatistics(void)
+{
+	uint64_t stats[PC_STAT_SLOTS];
+	sqInt answer;
+	int i;
+
+	if (interpreterProxy->methodArgumentCount() != 0) {
+		return fail(PrimErrBadNumArgs);
+	}
+	pc_stats(stats);
+	if (!(answer = instantiate(interpreterProxy->classArray(), PC_STAT_SLOTS))) {
+		return failNoMemory();
+	}
+	for (i = 0; i < PC_STAT_SLOTS; i++) {
+		putInteger(answer, i, stats[i]);
+	}
+	return interpreterProxy->methodReturnValue(answer);
+}
+
+/*	PCRE2Primitives class>>primCompile: pattern mode: mode options: options
+		context: contextWords info: infoWords
+	<primitive: 'primitiveCompile' module: 'PCRE2Plugin' error: ec>
+	pattern: a bytes or words object; mode: 0 latin1, 1 utf8, 2 wide,
+	3 utf32; options: PCRE2's compile option bits the plugin allows;
+	contextWords: a words object of at least 8 units (newline, bsr, max
+	pattern length, parentheses nesting limit, extra options, JIT, 0, 0);
+	infoWords: a mutable words object of at least 16 units, distinct from
+	pattern and contextWords, written at return.  Answer a handle
+	(>= 2^56), or a status: 1 over budget, 2 table full, 3 not
+	representable, PCRE2's compile error 101..220, or a negative UTF code. */
+EXPORT(sqInt)
+primitiveCompile(void)
+{
+	Units pattern, context, info;
+	uint32_t ctx[PC_CONTEXT_WORDS], out[PC_INFO_WORDS], options;
+	sqInt mode;
+	pc_text text;
+	int64_t answer;
+
+	if (interpreterProxy->methodArgumentCount() != 5) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!unitsOf(interpreterProxy->stackValue(4), 1, 1, &pattern)
+	    || !wordsOf(interpreterProxy->stackValue(1), PC_CONTEXT_WORDS, &context)
+	    || !unitsOf(interpreterProxy->stackValue(0), 0, 1, &info)
+	    || info.oop == pattern.oop || info.oop == context.oop) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!smallIntegerAt(3, &mode) || !wordAt(2, &options)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (mode < 0 || mode > PC_MODE_UTF32) {
+		mode = -1;	/* the engine answers PC_E_OPTION */
+	}
+	memcpy(ctx, context.base, sizeof ctx);
+	text = textOf(&pattern);
+	if ((answer = pc_compile_check(&text, (int)mode, options, ctx)) != 0) {
+		return failEngine(answer);
+	}
+	if (interpreterProxy->isOopImmutable(info.oop)) {
+		return fail(PrimErrNoModification);
+	}
+	if (info.units < PC_INFO_WORDS) {
+		return fail(PrimErrBadArgument);
+	}
+	answer = pc_compile(&text, (int)mode, options, ctx, out);
+	if (isMisuse(answer)) {
+		return failEngine(answer);
+	}
+	memcpy(info.base, out, sizeof out);
+	return answerInteger(answer);
+}
+
+/*	PCRE2Primitives class>>primScan: handle subject: subject from: start
+		options: matchOptions limits: limitsWords max: maxMatches into: buffer
+	<primitive: 'primitiveScan' module: 'PCRE2Plugin' error: ec>
+	Find up to maxMatches matches of the code in subject from start (0-based
+	code units): the records from buffer[12] (pairs of offsets per match),
+	the header buffer[0..11] written at return (its slots [6], window size,
+	and [8], resume flag, are read at entry).  limitsWords: a words object of
+	at least 8 units, read at entry.  buffer: a mutable words object of at
+	least 12 + maxMatches * 2 * pairs units, distinct from subject and
+	limitsWords.  Answer 0 END, 1 FULL, 2 INCOMPLETE, or a negative PCRE2
+	code. */
+EXPORT(sqInt)
+primitiveScan(void)
+{
+	Units subject, limits, buffer;
+	uint32_t lim[PC_LIMIT_WORDS], headerIn[PC_HEADER_WORDS], options, pairs;
+	sqInt start, max;
+	size_t from, need;
+	int64_t handle;
+	pc_text text;
+	int width, status;
+
+	if (interpreterProxy->methodArgumentCount() != 7) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!handleAt(6, &handle, &width, &pairs)) {
+		return 0;
+	}
+	if (!unitsOf(interpreterProxy->stackValue(5), 1, 1, &subject)
+	    || !wordsOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &limits)
+	    || !wordsOf(interpreterProxy->stackValue(0), PC_HEADER_WORDS, &buffer)
+	    || buffer.oop == subject.oop || buffer.oop == limits.oop
+	    || (width == 8 && subject.words)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!smallIntegerAt(4, &start) || !wordAt(3, &options) || !smallIntegerAt(1, &max)
+	    || max < 1 || max > PC_MAX_MATCHES) {
+		return fail(PrimErrBadArgument);
+	}
+	/* out of range: the engine answers PC_E_RANGE after its other checks */
+	from = start < 0 || (usqInt)start > subject.units ? SIZE_MAX : (size_t)start;
+	memcpy(lim, limits.base, sizeof lim);
+	memcpy(headerIn, buffer.base, sizeof headerIn);
+	text = textOf(&subject);
+	if ((status = pc_scan_check(handle, &text, from, options, lim, (uint32_t)max, headerIn, &need)) != 0) {
+		return failEngine(status);
+	}
+	if (interpreterProxy->isOopImmutable(buffer.oop)) {
+		return fail(PrimErrNoModification);
+	}
+	if (buffer.units < need) {
+		return fail(PrimErrBadArgument);
+	}
+	status = pc_scan(handle, &text, from, options, lim, (uint32_t)max, headerIn, buffer.base, buffer.units);
+	if (isMisuse(status)) {
+		return failEngine(status);
+	}
+	return answerInteger(status);
+}
+
+/*	PCRE2Primitives class>>primSubstitute: handle subject: subject
+		replacement: replacement options: options limits: limitsWords
+		into: dest state: stateWords
+	<primitive: 'primitiveSubstitute' module: 'PCRE2Plugin' error: ec>
+	Replace the matches of the code in subject with PCRE2's expansion of
+	replacement, into dest (bytes for an 8-bit code, words for a 32-bit
+	one), resuming from stateWords (a mutable words object of at least 12
+	units, read at entry, written at return).  dest and stateWords differ
+	from each other and from every other argument.  Answer 0 END (dest[0,
+	state[3]) is the result), 1 OVERFLOW (grow dest to at least state[3] +
+	state[5], keep what is written, call again), 2 INCOMPLETE (call again),
+	or a negative PCRE2 code. */
+EXPORT(sqInt)
+primitiveSubstitute(void)
+{
+	Units subject, replacement, limits, dest, state;
+	uint32_t lim[PC_LIMIT_WORDS], stateIn[PC_STATE_WORDS], stateOut[PC_STATE_WORDS], options, pairs;
+	int64_t handle;
+	pc_text text, repl;
+	int width, status;
+
+	if (interpreterProxy->methodArgumentCount() != 7) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!handleAt(6, &handle, &width, &pairs)) {
+		return 0;
+	}
+	if (!unitsOf(interpreterProxy->stackValue(5), 1, 1, &subject)
+	    || !unitsOf(interpreterProxy->stackValue(4), 1, 1, &replacement)
+	    || !wordsOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &limits)
+	    || !unitsOf(interpreterProxy->stackValue(1), width == 8, width == 32, &dest)
+	    || !wordsOf(interpreterProxy->stackValue(0), PC_STATE_WORDS, &state)
+	    || dest.oop == subject.oop || dest.oop == replacement.oop || dest.oop == limits.oop
+	    || dest.oop == state.oop || state.oop == subject.oop || state.oop == replacement.oop
+	    || state.oop == limits.oop || (width == 8 && (subject.words || replacement.words))) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!wordAt(3, &options)) {
+		return fail(PrimErrBadArgument);
+	}
+	memcpy(lim, limits.base, sizeof lim);
+	memcpy(stateIn, state.base, sizeof stateIn);
+	text = textOf(&subject);
+	repl = textOf(&replacement);
+	if ((status = pc_substitute_check(handle, &text, &repl, options, lim, dest.units, stateIn)) != 0) {
+		return failEngine(status);
+	}
+	if (interpreterProxy->isOopImmutable(dest.oop) || interpreterProxy->isOopImmutable(state.oop)) {
+		return fail(PrimErrNoModification);
+	}
+	status = pc_substitute(handle, &text, &repl, options, lim, dest.base, dest.units, stateIn, stateOut);
+	if (isMisuse(status)) {
+		return failEngine(status);
+	}
+	memcpy(state.base, stateOut, sizeof stateOut);
+	return answerInteger(status);
+}
+
+/*	PCRE2Primitives class>>primFree: handle
+	<primitive: 'primitiveFree' module: 'PCRE2Plugin' error: ec>
+	Free the code: true when a live code was freed, false otherwise (a
+	stale, freed or forged handle). */
+EXPORT(sqInt)
+primitiveFree(void)
+{
+	sqInt handle;
+
+	if (interpreterProxy->methodArgumentCount() != 1) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!smallIntegerAt(0, &handle)) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerBoolean(pc_free((int64_t)handle));
+}
+
+/*	PCRE2Primitives class>>primFreeAll
+	<primitive: 'primitiveFreeAll' module: 'PCRE2Plugin' error: ec>
+	Free every code; every handle becomes stale (a new nonce).  Answer the
+	number of codes freed. */
+EXPORT(sqInt)
+primitiveFreeAll(void)
+{
+	if (interpreterProxy->methodArgumentCount() != 0) {
+		return fail(PrimErrBadNumArgs);
+	}
+	return answerInteger(pc_free_all());
+}
+
+/*	PCRE2Primitives class>>primNameTable: handle into: aByteArray
+	<primitive: 'primitiveNameTable' module: 'PCRE2Plugin' error: ec>
+	Copy PCRE2's name table of the code into aByteArray (a mutable bytes
+	object): 8-bit entries are a big-endian 2-byte group number then the
+	NUL-terminated name, 32-bit entries native-endian uint32 units, the
+	group number first.  Answer the bytes written. */
+EXPORT(sqInt)
+primitiveNameTable(void)
+{
+	Units bytes;
+	uint32_t pairs;
+	int64_t handle;
+	size_t written;
+	int width, status;
+
+	if (interpreterProxy->methodArgumentCount() != 2) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!handleAt(1, &handle, &width, &pairs)) {
+		return 0;
+	}
+	if (!unitsOf(interpreterProxy->stackValue(0), 1, 0, &bytes)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (interpreterProxy->isOopImmutable(bytes.oop)) {
+		return fail(PrimErrNoModification);
+	}
+	if ((status = pc_name_table(handle, bytes.base, bytes.units, &written)) != 0) {
+		return failEngine(status);
+	}
+	return answerInteger((int64_t)written);
+}
+
+/*	PCRE2Primitives class>>primErrorMessage: code
+	<primitive: 'primitiveErrorMessage' module: 'PCRE2Plugin' error: ec>
+	Answer a new ByteString with PCRE2's message for a compile or match
+	error code, or nil for a code PCRE2 does not know. */
+EXPORT(sqInt)
+primitiveErrorMessage(void)
+{
+	char message[256];
+	sqInt code, answer;
+
+	if (interpreterProxy->methodArgumentCount() != 1) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!smallIntegerAt(0, &code)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (code < -100000 || code > 100000 || pc_error_message((int)code, message, sizeof message) < 0) {
+		return interpreterProxy->methodReturnValue(interpreterProxy->nilObject());
+	}
+	if (!(answer = stringObject(message))) {
+		return failNoMemory();
+	}
+	return interpreterProxy->methodReturnValue(answer);
+}
+
+/*	PCRE2Primitives class>>primUtf8Count: bytes from: a to: b
+	<primitive: 'primitiveUtf8Count' module: 'PCRE2Plugin' error: ec>
+	Answer the number of UTF-8 characters (bytes that are not 2r10xxxxxx)
+	of bytes[a, b) (0-based, 0 <= a <= b <= size). */
+EXPORT(sqInt)
+primitiveUtf8Count(void)
+{
+	Units bytes;
+	sqInt a, b;
+
+	if (interpreterProxy->methodArgumentCount() != 3) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!unitsOf(interpreterProxy->stackValue(2), 1, 0, &bytes)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!smallIntegerAt(1, &a) || !smallIntegerAt(0, &b)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (a < 0 || a > b || (usqInt)b > bytes.units) {
+		return fail(PrimErrBadIndex);
+	}
+	return answerInteger((int64_t)pc_utf8_count((const uint8_t *)bytes.base + a, (size_t)(b - a)));
+}
+
+/*	PCRE2Primitives class>>primUtf8Skip: bytes from: a count: n
+	<primitive: 'primitiveUtf8Skip' module: 'PCRE2Plugin' error: ec>
+	Answer the byte offset after skipping n UTF-8 characters of bytes from
+	a (0-based; stops at the end). */
+EXPORT(sqInt)
+primitiveUtf8Skip(void)
+{
+	Units bytes;
+	sqInt a, n;
+
+	if (interpreterProxy->methodArgumentCount() != 3) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!unitsOf(interpreterProxy->stackValue(2), 1, 0, &bytes)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!smallIntegerAt(1, &a) || !smallIntegerAt(0, &n) || n < 0) {
+		return fail(PrimErrBadArgument);
+	}
+	if (a < 0 || (usqInt)a > bytes.units) {
+		return fail(PrimErrBadIndex);
+	}
+	return answerInteger((int64_t)pc_utf8_skip(bytes.base, bytes.units, (size_t)a, (size_t)n));
+}
+
+/*	PCRE2Primitives class>>primSetBudgetsCompiled: c transient: t
+	<primitive: 'primitiveSetBudgets' module: 'PCRE2Plugin' error: ec>
+	Set the compiled and transient budgets in bytes (0: the default;
+	clamped to the caps).  Answer true. */
+EXPORT(sqInt)
+primitiveSetBudgets(void)
+{
+	sqInt compiled, transient;
+
+	if (interpreterProxy->methodArgumentCount() != 2) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!smallIntegerAt(1, &compiled) || !smallIntegerAt(0, &transient) || compiled < 0 || transient < 0) {
+		return fail(PrimErrBadArgument);
+	}
+	pc_set_budgets((uint64_t)compiled, (uint64_t)transient);
+	return answerBoolean(1);
+}
+
 #ifdef SQUEAK_BUILTIN_PLUGIN
 
 static char _m[] = "PCRE2Plugin";
 void* PCRE2Plugin_exports[][3] = {
 	{(void*)_m, "getModuleName", (void*)getModuleName},
 	{(void*)_m, "initialiseModule", (void*)initialiseModule},
+	{(void*)_m, "primitiveCompile\000\000", (void*)primitiveCompile},
+	{(void*)_m, "primitiveErrorMessage\000\000", (void*)primitiveErrorMessage},
+	{(void*)_m, "primitiveFree\000\000", (void*)primitiveFree},
+	{(void*)_m, "primitiveFreeAll\000\000", (void*)primitiveFreeAll},
 	{(void*)_m, "primitiveInfo\000\000", (void*)primitiveInfo},
+	{(void*)_m, "primitiveNameTable\000\000", (void*)primitiveNameTable},
+	{(void*)_m, "primitiveScan\000\000", (void*)primitiveScan},
+	{(void*)_m, "primitiveSetBudgets\000\000", (void*)primitiveSetBudgets},
+	{(void*)_m, "primitiveStatistics\000\000", (void*)primitiveStatistics},
+	{(void*)_m, "primitiveSubstitute\000\000", (void*)primitiveSubstitute},
+	{(void*)_m, "primitiveUtf8Count\000\000", (void*)primitiveUtf8Count},
+	{(void*)_m, "primitiveUtf8Skip\000\000", (void*)primitiveUtf8Skip},
 	{(void*)_m, "setInterpreter", (void*)setInterpreter},
 	{(void*)_m, "shutdownModule", (void*)shutdownModule},
 	{NULL, NULL, NULL}
@@ -223,6 +781,17 @@ void* PCRE2Plugin_exports[][3] = {
 
 #else /* ifdef SQUEAK_BUILTIN_PLUGIN */
 
+EXPORT(signed char) primitiveCompileAccessorDepth = 0;
+EXPORT(signed char) primitiveErrorMessageAccessorDepth = 0;
+EXPORT(signed char) primitiveFreeAccessorDepth = 0;
+EXPORT(signed char) primitiveFreeAllAccessorDepth = 0;
 EXPORT(signed char) primitiveInfoAccessorDepth = 0;
+EXPORT(signed char) primitiveNameTableAccessorDepth = 0;
+EXPORT(signed char) primitiveScanAccessorDepth = 0;
+EXPORT(signed char) primitiveSetBudgetsAccessorDepth = 0;
+EXPORT(signed char) primitiveStatisticsAccessorDepth = 0;
+EXPORT(signed char) primitiveSubstituteAccessorDepth = 0;
+EXPORT(signed char) primitiveUtf8CountAccessorDepth = 0;
+EXPORT(signed char) primitiveUtf8SkipAccessorDepth = 0;
 
 #endif /* ifdef SQUEAK_BUILTIN_PLUGIN */
