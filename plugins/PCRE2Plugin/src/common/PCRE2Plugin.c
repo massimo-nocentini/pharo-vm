@@ -338,22 +338,22 @@ answerBoolean(int value)
 }
 
 /* WebAssembly has no heartbeat thread: the interpreter reads the clock only
- * every 2000 polls (src/common/heartbeat.c), so after a call that ran a whole
- * time slice the timer and the end of the host's slice (WASM_SLICE_MS) would
- * wait until the image has made that many sends and jumps.  After an
- * INCOMPLETE answer the next poll reads the clock, as the heartbeat thread
- * would have beaten during the call natively: a Delay that came due wakes its
- * process, and the VM returns to the host (the page, the worker) when its
- * slice is over (tests/wasm/lanes/87-pcre2.sh, slice).  Natively nothing. */
+ * every 2000 polls (src/common/heartbeat.c), so after a long call the timer
+ * and the end of the host's slice (WASM_SLICE_MS) would wait until the image
+ * has made that many sends and jumps.  After every scan or substitute call
+ * the next poll reads the clock, as the heartbeat thread would have beaten
+ * during the call natively: a Delay that came due wakes its process, and the
+ * VM returns to the host (the page, the worker) when its slice is over.  Not
+ * only after INCOMPLETE: the interpreter (the only engine there) runs a
+ * search unwindowed, so one call can last up to n x T(L) and end with END,
+ * FULL or a PCRE2 error too (glue-1).  The cost is one clock read per call
+ * (tests/wasm/lanes/87-pcre2.sh, slice).  Natively nothing. */
 static void
 sliceOver(int status)
 {
-#if defined(__EMSCRIPTEN__)
-	if (status == PC_INCOMPLETE) {
-		ioHeartbeatPollCountdown = 0;
-	}
-#else
 	(void)status;
+#if defined(__EMSCRIPTEN__)
+	ioHeartbeatPollCountdown = 0;
 #endif
 }
 
@@ -653,8 +653,8 @@ primitiveFreeAll(void)
 
 /*	PCRE2Primitives class>>primNameTable: handle into: aByteArray
 	<primitive: 'primitiveNameTable' module: 'PCRE2Plugin' error: ec>
-	Copy PCRE2's name table of the code into aByteArray (a mutable bytes
-	object): 8-bit entries are a big-endian 2-byte group number then the
+	Copy PCRE2's name table of the code into aByteArray (a mutable ByteArray,
+	exactly): 8-bit entries are a big-endian 2-byte group number then the
 	NUL-terminated name, 32-bit entries native-endian uint32 units, the
 	group number first.  Answer the bytes written. */
 EXPORT(sqInt)
@@ -672,7 +672,10 @@ primitiveNameTable(void)
 	if (!handleAt(1, &handle, &width, &pairs)) {
 		return 0;
 	}
-	if (!unitsOf(interpreterProxy->stackValue(0), 1, 0, &bytes)) {
+	/* a ByteArray exactly (SPEC 3.9.6): the raw table must not land in a
+	   ByteString, a LargePositiveInteger or another bytes object (glue-2) */
+	if (!unitsOf(interpreterProxy->stackValue(0), 1, 0, &bytes)
+	    || interpreterProxy->fetchClassOf(bytes.oop) != interpreterProxy->classByteArray()) {
 		return fail(PrimErrBadArgument);
 	}
 	if (interpreterProxy->isOopImmutable(bytes.oop)) {
@@ -711,8 +714,8 @@ primitiveErrorMessage(void)
 
 /*	PCRE2Primitives class>>primUtf8Count: bytes from: a to: b
 	<primitive: 'primitiveUtf8Count' module: 'PCRE2Plugin' error: ec>
-	Answer the number of UTF-8 characters (bytes that are not 2r10xxxxxx)
-	of bytes[a, b) (0-based, 0 <= a <= b <= size). */
+	Answer the number of UTF-8 characters of bytes[a, b) (0-based, 0 <= a
+	<= b <= size): valid sequences, and each byte that does not start one. */
 EXPORT(sqInt)
 primitiveUtf8Count(void)
 {

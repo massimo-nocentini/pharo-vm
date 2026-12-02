@@ -32,16 +32,19 @@
  sooner, up to 20 times), while a process of priority 50 counts the 2 ms Delays it waits (the ticks
  printed are those counted from the first call on), and prints
 
-	PCRE2 slice: <calls> calls, <incomplete> INCOMPLETE, <matches> matches, <rounds> rounds, slowest <microseconds> us, ticks <n>, statistics <incompleteAnswers delta>
+	PCRE2 slice: <calls> calls, <incomplete> INCOMPLETE, <matches> matches, <rounds> rounds, slowest <microseconds> us, ticks <n>, statistics <incompleteAnswers delta>, END calls 20 in <ms> ms, end ticks <n>
 
  or 'PCRE2 slice FAILED <why>'.  The lane checks the slowest call against its threshold and that
- the ticks advanced (the image ran another process between the calls).  The classes go through
+ the ticks advanced (the image ran another process between the calls).  Then 20 searches of
+ '[a-z]+\d' over 200,000 characters without a digit, each one call that answers END, must let the
+ ticker run too (end ticks): the plugin makes the next poll read the clock after every call, not
+ only after INCOMPLETE (glue-1).  The classes go through
  the globals, so that the file compiles on any image.  No exclamation mark in this file: the
  chunk reader of st would split there."
 
 | out lineEnd step testCase classes suite result primitives info free grown line
   ctx infoWords handle limits buffer lines answer start options window calls incomplete matches
-  rounds slowest ticks ticksBefore ticker before stats |
+  rounds slowest ticks ticksBefore ticker before stats endTicks endUs |
 out := Stdio stdout.
 lineEnd := OSPlatform current lineEnding.
 step := [ OSEnvironment current at: 'PCRE2_LANE_STEP' ifAbsent: [ nil ] ]
@@ -95,9 +98,26 @@ step = 'slice' ifTrue: [
 				start := 0. options := 0. window := 0 ]
 			ifFalse: [ start := buffer at: 2. options := buffer at: 3. window := buffer at: 7 ].
 		incomplete < 3 and: [ rounds <= 20 ] ] whileTrue.
-	ticker terminate.
 	primitives primFree: handle.
 	stats := (primitives primStatistics) at: 15.
+	"20 searches that each answer END in one call (no match): the ticker runs during them too"
+	handle := primitives primCompile: '[a-z]+\d' mode: 0 options: 0 context: ctx info: infoWords.
+	lines := String new: 200000 withAll: $a.
+	1 to: lines size by: 50 do: [ :i | lines at: i put: $  ].
+	endTicks := ticks.
+	endUs := Time microsecondClockValue.
+	20 timesRepeat: [
+		buffer at: 7 put: 0.
+		answer := primitives primScan: handle subject: lines from: 0 options: 0
+			limits: limits max: 2048 into: buffer.
+		answer = 0 ifFalse: [
+			ticker terminate.
+			out nextPutAll: 'PCRE2 slice FAILED the END search answers '; print: answer; nextPutAll: lineEnd; flush.
+			Smalltalk exitFailure ] ].
+	endUs := Time microsecondClockValue - endUs.
+	endTicks := ticks - endTicks.
+	ticker terminate.
+	primitives primFree: handle.
 	out
 		nextPutAll: 'PCRE2 slice: '; print: calls; nextPutAll: ' calls, ';
 		print: incomplete; nextPutAll: ' INCOMPLETE, ';
@@ -105,7 +125,9 @@ step = 'slice' ifTrue: [
 		print: rounds; nextPutAll: ' rounds, slowest ';
 		print: slowest; nextPutAll: ' us, ticks ';
 		print: ticks - ticksBefore; nextPutAll: ', statistics ';
-		print: stats - before; nextPutAll: lineEnd; flush.
+		print: stats - before; nextPutAll: ', END calls 20 in ';
+		print: endUs // 1000; nextPutAll: ' ms, end ticks ';
+		print: endTicks; nextPutAll: lineEnd; flush.
 	Smalltalk snapshot: false andQuit: true ].
 
 free := [ :what |

@@ -1077,6 +1077,13 @@ checkSmall(void)
 	EXPECT_FAIL(pNames, 2, a, PrimErrBadArgument, "a ByteArray of 15 for 16 bytes");
 	a[1] = wordsNew(8);
 	EXPECT_FAIL(pNames, 2, a, PrimErrBadArgument, "a WordArray");
+	a[1] = fake_new(fakeByteString, 64);
+	EXPECT_FAIL(pNames, 2, a, PrimErrBadArgument, "a ByteString (glue-2)");
+	a[1] = fake_new(fakeLargePositiveInteger, 64);
+	EXPECT_FAIL(pNames, 2, a, PrimErrBadArgument, "a LargePositiveInteger (glue-2)");
+	a[1] = fake_new(fakeByteSymbol, 64);
+	fake_set_immutable(a[1], 1);
+	EXPECT_FAIL(pNames, 2, a, PrimErrBadArgument, "a read-only ByteSymbol: the class first (glue-2)");
 	a[1] = fake_new(fakeByteArray, 64);
 	fake_set_immutable(a[1], 1);
 	EXPECT_FAIL(pNames, 2, a, PrimErrNoModification, "a read-only ByteArray");
@@ -1112,8 +1119,11 @@ checkSmall(void)
 	a[1] = I(0);
 	a[2] = I(7);
 	CHECK(intAnswer(pCount, 3, a) == 4, "count 0..7");
+	a[1] = I(3);
+	CHECK(intAnswer(pCount, 3, a) == 2, "count 3..7");
 	a[1] = I(2);
-	CHECK(intAnswer(pCount, 3, a) == 2, "count 2..7");
+	/* from inside e-acute: its stray continuation byte is a character (U+FFFD in PCRE2Utf8 class>>decode:) */
+	CHECK(intAnswer(pCount, 3, a) == 3, "count 2..7");
 	a[1] = I(3);
 	a[2] = I(2);
 	EXPECT_FAIL(pCount, 3, a, PrimErrBadIndex, "count 3..2");

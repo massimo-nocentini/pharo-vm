@@ -41,7 +41,10 @@
 #            of PCRE2MatchContext strict, the default slice of 20 ms), through
 #            primitiveScan, stopped after 3 INCOMPLETE answers: no single call
 #            over $threshold ms, and a process of priority 50 waiting on
-#            Delays ran while the search went on;
+#            Delays ran while the search went on; then 20 searches that each
+#            answer END in one call (no match in 200,000 characters) let it
+#            run too when they take 40 ms or more (the glue resets the poll
+#            countdown after every call, not only after INCOMPLETE);
 #   web      the suite again in pharo-web (the MEMORY64=2 module of the
 #            pages), through packaging/emscripten/web/vm-driver.js and the
 #            REPL of the Console page, as lanes 69 and 79 run theirs.
@@ -314,21 +317,25 @@ if run suite suite; then
 fi
 
 # slice: 'PCRE2 slice: <calls> calls, <incomplete> INCOMPLETE, <matches>
-# matches, <rounds> rounds, slowest <us> us, ticks <n>, statistics <n>'
+# matches, <rounds> rounds, slowest <us> us, ticks <n>, statistics <n>,
+# END calls 20 in <ms> ms, end ticks <n>'
 fresh slice "$loaded"
 while run slice slice; do
     line=$(grep '^PCRE2 slice' smoke.out | head -n 1)
     # shellcheck disable=SC2086
     set -- $line
-    incomplete=$5 slowest=${12} ticks=${15%,} counted=${17}
+    incomplete=$5 slowest=${12} ticks=${15%,} counted=${17%,} endms=${22} endticks=${26}
     if test "$status" -ne 0 || test "x$2" != xslice:; then
 	fail slice "exit status $status: ${line:-no 'PCRE2 slice:' line}"
-    elif ! is_number "$incomplete" || ! is_number "$slowest" || ! is_number "$ticks" || ! is_number "$counted"; then
+    elif ! is_number "$incomplete" || ! is_number "$slowest" || ! is_number "$ticks" || ! is_number "$counted" \
+	|| ! is_number "$endms" || ! is_number "$endticks"; then
 	fail slice "cannot read '$line'"
     elif test "$incomplete" -ne 3 || test "$counted" -lt 3; then
 	fail slice "not 3 INCOMPLETE answers: $line"
     elif test "$ticks" -eq 0; then
 	fail slice "no process ran during the search: $line"
+    elif test "$endms" -ge 40 && test "$endticks" -eq 0; then
+	fail slice "no process ran during $endms ms of calls answering END: $line"
     elif test "$slowest" -gt $((threshold * 1000)); then
 	least "$slowest"
 	again slice "a call of $slowest us, more than $threshold ms" && continue
