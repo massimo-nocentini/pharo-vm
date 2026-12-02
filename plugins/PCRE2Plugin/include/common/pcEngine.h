@@ -199,7 +199,9 @@ PC_API int     pc_scan(int64_t handle, const pc_text *subject, size_t start, uin
    The image starts with [0] = the start offset, [2] = where the copy of
    the subject starts (the start offset, or 0 to keep the prefix), every
    other word 0.  A NOTEMPTY_ATSTART in options applies at [0] like the
-   state's [1].  Answers PC_END (dest[0, [3]) is the result), PC_FULL
+   state's [1], in the operation's first call only (the one with [7] = 0;
+   every call answers [7] >= 1), so the image may pass the same options to
+   every call.  Answers PC_END (dest[0, [3]) is the result), PC_FULL
    (OVERFLOW: grow dest, keep what is written, call again with the state),
    PC_INCOMPLETE (call again with the state), a negative PCRE2 code, or a
    PC_E_* code (misuse: nothing written; an invalid state is PC_E_RANGE). */
@@ -225,9 +227,12 @@ PC_API int     pc_substitute_check(int64_t handle, const pc_text *subject, const
 /* PCRE2's message for a compile or match error code into buf (NUL
    terminated): its length, or a negative value for an unknown code. */
 PC_API int     pc_error_message(int code, char *buf, size_t cap);
-/* The number of UTF-8 characters (bytes that are not 2r10xxxxxx) in p[0, n). */
+/* The number of UTF-8 characters in p[0, n): valid sequences (shortest form,
+   no surrogate, at most U+10FFFF), and every byte that does not start one
+   counts as one character (PCRE2Utf8 class>>decode: makes it U+FFFD). */
 PC_API size_t  pc_utf8_count(const uint8_t *p, size_t n);
-/* The offset after skipping count characters from `from` (stops at n). */
+/* The offset after skipping count characters (as pc_utf8_count counts them)
+   from `from` (stops at n). */
 PC_API size_t  pc_utf8_skip(const uint8_t *p, size_t n, size_t from, size_t count);
 /* Sets the budgets (0 = the default; clamped to the caps). */
 PC_API void    pc_set_budgets(uint64_t compiled, uint64_t transient);

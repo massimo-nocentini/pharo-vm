@@ -880,6 +880,46 @@ testMessages(void)
 	check(n == 7 && strlen(buf) == 7, "messages: truncated to the buffer: %d '%s'", n, buf);
 }
 
+/* the characters of pc_utf8_count, written apart: a valid sequence (shortest
+   form, no surrogate, at most U+10FFFF), else one byte */
+static size_t
+refUtf8Length(const uint8_t *p, size_t left)
+{
+	uint32_t v;
+	size_t len, k;
+
+	if (p[0] < 0x80) {
+		return 1;
+	}
+	len = p[0] >= 0xC0 && p[0] < 0xE0 ? 2 : p[0] >= 0xE0 && p[0] < 0xF0 ? 3 : p[0] >= 0xF0 && p[0] < 0xF8 ? 4 : 0;
+	if (len == 0 || len > left) {
+		return 1;
+	}
+	v = p[0] & (len == 2 ? 0x1Fu : len == 3 ? 0x0Fu : 0x07u);
+	for (k = 1; k < len; k++) {
+		if ((p[k] & 0xC0) != 0x80) {
+			return 1;
+		}
+		v = v << 6 | (p[k] & 0x3Fu);
+	}
+	if (v < (len == 2 ? 0x80u : len == 3 ? 0x800u : 0x10000u) || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) {
+		return 1;
+	}
+	return len;
+}
+
+static size_t
+refUtf8Count(const uint8_t *data, size_t a, size_t b)
+{
+	size_t count = 0;
+
+	while (a < b) {
+		a += refUtf8Length(data + a, b - a);
+		count++;
+	}
+	return count;
+}
+
 static void
 testUtf8(void)
 {
@@ -897,22 +937,45 @@ testUtf8(void)
 		}
 		a = (seed >> 3) % n;
 		b = a + (seed >> 11) % (n - a + 1);
-		ref = 0;
-		for (i = a; i < b; i++) {
-			ref += (data[i] & 0xC0) != 0x80;
+		if (round % 2) {	/* half the rounds valid UTF-8 text, of 1 to 4 bytes a character */
+			for (i = 0; i < n; i++) {
+				uint8_t r = data[i];
+
+				if (r < 0x80 || i + 3 >= n) {
+					data[i] = (uint8_t)(r & 0x7F);
+				} else if (r < 0xC0) {
+					data[i] = (uint8_t)(0xC2 + r % 30);
+					data[++i] = (uint8_t)(0x80 | (r & 0x3F));
+				} else if (r < 0xF0) {
+					data[i] = 0xE1;
+					data[++i] = (uint8_t)(0x80 | (r & 0x3F));
+					data[++i] = 0xA9;
+				} else {
+					data[i] = 0xF0;
+					data[++i] = 0x9F;
+					data[++i] = 0x98;
+					data[++i] = (uint8_t)(0x80 | (r & 0x3F));
+				}
+			}
 		}
+		ref = refUtf8Count(data, a, b);
 		check(pc_utf8_count(data + a, b - a) == ref, "utf8: count [%zu, %zu)", a, b);
 		from = a;
 		count = (seed >> 7) % 300;
 		want = from;
 		for (i = 0; i < count && want < n; i++) {
-			want++;
-			while (want < n && (data[want] & 0xC0) == 0x80) {
-				want++;
-			}
+			want += refUtf8Length(data + want, n - want);
 		}
 		check(pc_utf8_skip(data, n, from, count) == want, "utf8: skip %zu from %zu", count, from);
 	}
+	/* invalid bytes count one character each, as PCRE2Utf8 class>>decode: makes them U+FFFD (smalltalk-8) */
+	check(pc_utf8_count((const uint8_t *)"\x80\x80" "ab", 4) == 4, "utf8: stray continuation bytes");
+	check(pc_utf8_count((const uint8_t *)"a\xE2\x82" "b", 4) == 4, "utf8: a cut sequence");
+	check(pc_utf8_count((const uint8_t *)"\xE0\x80\x80\xED\xA0\x80\xC0\xAF\xF4\x90\x80\x80", 12) == 12,
+	      "utf8: overlong forms, a surrogate, above U+10FFFF");
+	check(pc_utf8_count((const uint8_t *)"\xF4\x8F\xBF\xBF\xED\x9F\xBF", 7) == 2, "utf8: U+10FFFF and U+D7FF");
+	check(pc_utf8_skip((const uint8_t *)"\x80\x80" "ab", 4, 0, 2) == 2, "utf8: skip stray continuation bytes");
+	check(pc_utf8_skip((const uint8_t *)"\xC3", 1, 0, 1) == 1, "utf8: skip a cut sequence at the end");
 	check(pc_utf8_skip(data, 10, 11, 1) == 10, "utf8: skip from beyond the end");
 	check(pc_utf8_skip(data, 10, 10, 5) == 10, "utf8: skip from the end");
 	check(pc_utf8_skip((const uint8_t *)"\xCE\xBB\xCE\xBB" "a", 5, 0, 2) == 4, "utf8: skip two lambdas");
@@ -1846,7 +1909,7 @@ testWindowCases(Digest *d)
 }
 
 /* window boundaries next to the end, CR LF and UTF-8 characters (S-m2):
-   every W from 1 to 5 gives the unwindowed answer */
+   every W from 1 to 7 gives the unwindowed answer */
 static void
 testWindowEdges(Digest *d)
 {
@@ -1854,7 +1917,15 @@ testWindowEdges(Digest *d)
 		{ "(?m)^", 0, PCRE2_NEWLINE_ANYCRLF, "a\r" }, { "(?m)^", 0, PCRE2_NEWLINE_ANYCRLF, "a\r\n" },
 		{ "", 0, PCRE2_NEWLINE_CRLF, "\r\n\r\n" }, { "(?m)$", 0, PCRE2_NEWLINE_ANY, "\r" },
 		{ "[\\x00-\\x0c]", 0, PCRE2_NEWLINE_ANYCRLF, "ab\r\nc\r\n" }, { "", 1, PCRE2_NEWLINE_CRLF, "\xCE\xBB\r\n\xE6\x97\xA5" },
-		{ ".", 1, 0, "a\xF0\x9F\x98\x80" "b\xCE\xBB" }, { "(?m)^.", 1, PCRE2_NEWLINE_ANYCRLF, "\xCE\xBB\r\n\xCE\xBB\r" }
+		{ ".", 1, 0, "a\xF0\x9F\x98\x80" "b\xCE\xBB" }, { "(?m)^.", 1, PCRE2_NEWLINE_ANYCRLF, "\xCE\xBB\r\n\xCE\xBB\r" },
+		/* runs of CR LF pairs (c-engine-1: windows end before a pair's CR, or on it after an earlier pair) */
+		{ "(?m)^", 0, PCRE2_NEWLINE_ANYCRLF, "a\r\n\r\n\r\nb\r\n\r\n" }, { "", 0, PCRE2_NEWLINE_CRLF, "\r\n\r\n\r\n\r\nx" },
+		{ "(?m)$", 0, PCRE2_NEWLINE_ANY, "\r\n\r\n\r\n\r" }, { "x*", 0, PCRE2_NEWLINE_ANYCRLF, "\r\n\r\nx\r\n\r\n" },
+		{ "[\\x00-\\x0c]", 0, PCRE2_NEWLINE_ANYCRLF, "\r\n\r\n\r\na\r\n\r\n" }, { "\\s", 0, PCRE2_NEWLINE_ANYCRLF, "x\r\n\r\n\r\ny" },
+		{ "\\n", 0, PCRE2_NEWLINE_ANYCRLF, "\r\n\r\n\r\n" }, { "(?m)^\\s*$", 0, PCRE2_NEWLINE_ANYCRLF, "a\r\n\r\n \r\n\r\nb" },
+		{ "(?m)^", 0, PCRE2_NEWLINE_ANYCRLF, "\r\r\n\n\r\n\r\r\n" }, { ".*", 0, PCRE2_NEWLINE_ANYCRLF, "ab\r\n\r\ncd\r\n" },
+		{ "(?m)^.", 1, PCRE2_NEWLINE_ANYCRLF, "\xCE\xBB\r\n\r\n\xCE\xBB\r\n\r\n\xE6\x97\xA5" },
+		{ "", 1, PCRE2_NEWLINE_ANY, "\r\n\xCE\xBB\r\n\r\n\xF0\x9F\x98\x80\r\n" }
 	};
 	size_t c;
 	uint32_t wf;
@@ -1877,7 +1948,7 @@ testWindowEdges(Digest *d)
 		status = findAllW(h, &s, 0, 0, limits, 16, &ref, &run, 0);
 		dput(d, status);
 		dput(d, (int64_t)ref.n);
-		for (wf = 1; wf <= 5; wf++) {
+		for (wf = 1; wf <= 7; wf++) {
 			Matches m = { 0 };
 			int st;
 
@@ -2034,6 +2105,62 @@ testRedos(Digest *d)
 	free(subject);
 }
 
+/* a long run of CR LF pairs (c-engine-1): before the fix one window took
+   the whole run, every CR at the full limit, so one call lasted the whole
+   search.  (?:\s|x)*(?:\s|x)*\d with ANYCRLF over N pairs, 10 ms slices,
+   with the JIT: the same answers as unwindowed, and no call much longer
+   than the slowest call over N spaces and tabs (the same costs without CR
+   LF pairs) */
+static void
+testWindowCrlfRun(Digest *d)
+{
+	size_t pairs = expectJit == 0 ? 400 : 100, n = 2 * pairs, i, k;	/* the interpreter: O(n^3), no windows */
+	char *subject = xmalloc(n + 1);
+	uint32_t ctx[8], info[16], limits[8], worst[2] = { 0, 0 };
+	pc_text p = bytes("(?:\\s|x)*(?:\\s|x)*\\d"), s;
+	int64_t h;
+
+	memcpy(ctx, ctxDefault, sizeof ctx);
+	ctx[0] = PCRE2_NEWLINE_ANYCRLF;
+	ctx[5] = 1;
+	h = pc_compile(&p, 0, 0, ctx, info);
+	for (k = 0; k < 2; k++) {
+		Matches whole = { 0 }, sliced = { 0 };
+		Run run, ref;
+		int status, st;
+
+		for (i = 0; i < n; i++) {
+			subject[i] = k == 0 ? (i % 2 ? '\t' : ' ') : (i % 2 ? '\n' : '\r');
+		}
+		s = bytesN(subject, n, 0);
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[5] = PC_L_NOWINDOWS;
+		status = findAllW(h, &s, 0, 0, limits, 16, &whole, &ref, 0);
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[3] = 10;
+		st = findAllW(h, &s, 0, 0, limits, 16, &sliced, &run, 0);
+		check(st == status && msame(&sliced, &whole), "crlf run %zu: sliced %d %s, unsliced %d %s", k, st,
+		      mshow(&sliced), status, mshow(&whole));
+		dput(d, status);
+		worst[k] = run.worstUs;
+		printf("-- crlf run: %zu %s: unwindowed 1 call of %.1f ms; 10 ms slices: %d calls, worst %.1f ms, flags %#x\n",
+		       pairs, k == 0 ? "space tab pairs" : "CR LF pairs", ref.worstUs / 1000.0, run.calls,
+		       run.worstUs / 1000.0, run.flags);
+		if (expectJit == 0 && ref.worstUs > 100000) {
+			/* windows only with the JIT; a search that takes 10 slices or more */
+			check(run.calls > 2 && run.incomplete > 0, "crlf run %zu: %d calls", k, run.calls);
+		}
+		mfree(&whole);
+		mfree(&sliced);
+	}
+	if (expectJit == 0) {
+		check(worst[1] <= 2 * worst[0] + 10000, "crlf run: worst call %u us over CR LF, %u us over spaces and tabs",
+		      worst[1], worst[0]);
+	}
+	pc_free(h);
+	free(subject);
+}
+
 /* The strict context (PCRE2MatchContext strict: match limit 100,000, heap
    4,096 KiB, the default slice) on the 16 KiB catastrophic searches, for
    wasm lane 87's threshold (SPEC 6.3, section 10): the worst single call
@@ -2097,6 +2224,7 @@ testWindows(Digest *d)
 	testWindowEdges(d);
 	testWindowBounds(d);
 	testRedos(d);
+	testWindowCrlfRun(d);
 	if (expectJit != 3) {
 		testStrict();
 	}
@@ -2642,6 +2770,89 @@ testGuard(void)
 	}
 }
 
+/* NOTEMPTY_ATSTART in the substitute options applies at the operation's
+   start only (c-engine-4): b* on "abc" with GLOBAL | NOTEMPTY_ATSTART is
+   "a--c-" whatever the destination's size and the slices (it was "a-c-"
+   when an OVERFLOW resumed on the empty match at 2) */
+static void
+testSubstituteNotEmptyAtStart(Digest *d)
+{
+	uint32_t info[16], limits[8];
+	pc_text p = bytes("b*"), s = bytes("abc"), r = bytes("-");
+	int64_t h = comp(&p, 0, 0, 1, info);
+	int saved = growExact, status;
+	size_t initial;
+
+	growExact = 1;
+	for (initial = 0; initial <= 8; initial++) {
+		Units got;
+		SubRun run;
+
+		memcpy(limits, limitsDefault, sizeof limits);
+		status = substAll(h, &s, &r, PCRE2_SUBSTITUTE_GLOBAL | PCRE2_NOTEMPTY_ATSTART, limits, 0, 0, initial, &got,
+		                  &run);
+		check(status == PC_END && got.n == 5 && got.u[0] == 'a' && got.u[1] == '-' && got.u[2] == '-'
+		      && got.u[3] == 'c' && got.u[4] == '-',
+		      "substitute: NOTEMPTY_ATSTART from a %zu-unit destination: %d %s (%d calls)", initial, status,
+		      status == PC_END ? ushow(&got) : "", run.calls);
+		dput(d, status);
+		free(got.u);
+	}
+	growExact = saved;
+	pc_free(h);
+}
+
+/* only the codes that can call _pcre2_was_newline_8 (newline ANY or
+   ANYCRLF and a '^', MATCH_LINE or STARTLINE) match a cut mode-1 subject
+   in a guarded copy (c-engine-2: every mode-1 code did, a full copy per
+   call); seen through the copy's tracked allocation, refused here */
+static void
+testGuardScope(void)
+{
+	static const struct { const char *pattern; uint32_t options, newline, extra; int guarded; } cases[] = {
+		{ "\\w+", PCRE2_UCP | PCRE2_MATCH_INVALID_UTF, PCRE2_NEWLINE_ANYCRLF, 0, 0 },
+		{ "\\w+", PCRE2_UCP, PCRE2_NEWLINE_ANYCRLF, 0, 0 },
+		{ "(?m)^\\w", 0, PCRE2_NEWLINE_LF, 0, 0 },
+		{ "(?m)^\\w", 0, PCRE2_NEWLINE_CRLF, 0, 0 },
+		{ "(*LF)(?m)^\\w", 0, PCRE2_NEWLINE_ANYCRLF, 0, 0 },
+		{ "(?m)^\\w", 0, PCRE2_NEWLINE_ANYCRLF, 0, 1 },
+		{ "^\\w", PCRE2_MULTILINE | PCRE2_MATCH_INVALID_UTF, PCRE2_NEWLINE_ANY, 0, 1 },
+		{ "(*ANYCRLF)(?m)^\\w", 0, PCRE2_NEWLINE_LF, 0, 1 },
+		{ "\\w", PCRE2_MULTILINE, PCRE2_NEWLINE_ANYCRLF, PCRE2_EXTRA_MATCH_LINE, 1 },
+		{ ".*b", 0, PCRE2_NEWLINE_ANYCRLF, 0, 1 },
+		{ "[^\\n]b", 0, PCRE2_NEWLINE_ANY, 0, 1 }
+	};
+	static const uint8_t valid[] = "a\nb", cut[] = "a\nb\xCE";
+	size_t c;
+
+	for (c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+		pc_text p = bytes(cases[c].pattern), s;
+		uint32_t ctx[8], info[16], hdr[12];
+		int64_t h;
+		int warm, status;
+
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		ctx[0] = cases[c].newline;
+		ctx[4] = cases[c].extra;
+		ctx[5] = 1;
+		h = pc_compile(&p, 1, cases[c].options, ctx, info);
+		if (!isHandle(h)) {
+			check(0, "guard scope %zu: /%s/ does not compile: %lld", c, cases[c].pattern, (long long)h);
+			continue;
+		}
+		s = bytesN(valid, 3, 1);
+		warm = scanOnce(h, &s, 0, 0, limitsDefault, 4, hdr, NULL);	/* the match data and frames exist */
+		s = bytesN(cut, 4, 1);
+		pc_test_refuse_allocations(1);
+		status = scanOnce(h, &s, 0, 0, limitsDefault, 4, hdr, NULL);
+		pc_test_refuse_allocations(0);
+		check(warm >= 0 && (status == PCRE2_ERROR_NOMEMORY) == cases[c].guarded,
+		      "guard scope %zu: /%s/ newline %u: %d then %d, guarded %d", c, cases[c].pattern, cases[c].newline,
+		      warm, status, cases[c].guarded);
+		pc_free(h);
+	}
+}
+
 static void
 testSubstitute(Digest *d)
 {
@@ -2651,6 +2862,8 @@ testSubstitute(Digest *d)
 	testSubstituteCases(d);
 	testSubstituteSpecific(d);
 	testGuard();
+	testGuardScope();
+	testSubstituteNotEmptyAtStart(d);
 	pc_stats(after);
 	check(after[19] == 0, "substitute: %llu plugin bugs (-56, -71..-74 or an internal check)",
 	      (unsigned long long)after[19]);

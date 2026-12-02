@@ -104,8 +104,10 @@ enum {
 	PC_S_BIGSTACK = 2,      /* matches with the width's JIT stack (it hit PCRE2's 32 KiB one) */
 	PC_S_JIT = 4,           /* has JIT code */
 	PC_S_UTF = 8,           /* compiled with PCRE2_UTF (modes 1 and 3) */
-	PC_S_GUARD = 16         /* mode 1: a subject that starts with a continuation byte or ends in a cut
-	                           character is matched in a guarded copy (pcEngine.c, needsGuard) */
+	PC_S_GUARD = 16         /* mode 1, newline ANY or ANYCRLF, and a '^' in the pattern, MATCH_LINE or
+	                           STARTLINE (the codes that can call _pcre2_was_newline_8): a subject that
+	                           starts with a continuation byte or ends in a cut character is matched in
+	                           a guarded copy (pcEngine.c, needsGuard) */
 };
 
 typedef struct {
@@ -182,6 +184,7 @@ typedef struct {
 	size_t size;            /* PCRE2_INFO_SIZE */
 	uint32_t captures, nameCount, nameEntrySize, allOptions, extraOptions;
 	uint32_t backrefMax, minLength, matchEmpty, maxLookbehind, newline, hasCrOrLf;
+	uint32_t firstCodeType; /* PCRE2_INFO_FIRSTCODETYPE: 2 = STARTLINE (the startline scan) */
 } pc_cresult;
 
 /* the limits of one scan or substitute call, resolved (SPEC 3.9.4) */

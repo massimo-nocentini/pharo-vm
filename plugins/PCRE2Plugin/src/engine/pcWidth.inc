@@ -145,6 +145,7 @@ PC_WFN(compile)(const void *units, size_t length, const pc_cargs *args, pc_cresu
 	out->maxLookbehind = info32(code, PCRE2_INFO_MAXLOOKBEHIND);
 	out->newline = info32(code, PCRE2_INFO_NEWLINE);
 	out->hasCrOrLf = info32(code, PCRE2_INFO_HASCRORLF);
+	out->firstCodeType = info32(code, PCRE2_INFO_FIRSTCODETYPE);
 }
 
 PC_API void
@@ -251,41 +252,74 @@ deadlinePassed(const pc_limits *limits)
 	return limits->deadline != 0 && pc_now_us() >= limits->deadline;
 }
 
+/* Whether the unit at i is the CR, or the LF, of a CR LF pair */
+static int
+crOfPair(PCRE2_SPTR subject, size_t length, size_t i)
+{
+	return i + 1 < length && subject[i] == 0x0D && subject[i + 1] == 0x0A;
+}
+
+static int
+lfOfPair(PCRE2_SPTR subject, size_t i)
+{
+	return i > 0 && subject[i] == 0x0A && subject[i - 1] == 0x0D;
+}
+
 /* The last start position of the window [pos, pos + W - 1], clamped to the
- * subject, then moved on so that the window ends where PCRE2's own
- * bumpalong would pass the same way:
+ * subject, then moved so that the window ends where PCRE2's own bumpalong
+ * would pass the same way; *next is the start of the next window:
  *   - never inside a UTF-8 character (mode 1): the continuation bytes after
  *     the limit join the window (with MATCH_INVALID_UTF the JIT can start
  *     an empty match on a stray continuation byte, so they are not skipped);
- *   - never on the CR nor on the LF of a CR LF pair: both join the window,
- *     and the position after the LF too.  PCRE2 never starts between a CR
- *     and a LF after a failed attempt at the CR when the newline is CRLF,
- *     ANY or ANYCRLF and the pattern has no explicit CR or LF
- *     (pcre2_match.c:8046-8053, the JIT's mainloop the same), but it does
- *     start at a LF that its start-of-match optimisation finds (a class
- *     such as [\x00-\x0c]): only PCRE2 knows which, so the pair stays
- *     inside one call.  The JIT also answers a wrong empty line start
- *     between the CR and the LF when the offset limit is the LF ((?m)^ with
- *     ANYCRLF on "a\r\nb" from 1 with the limit 2 matches at 2), so no
- *     window ends there.
- * Each step moves forward by one unit: at most O(window + the run of
- * continuation bytes or CR LF pairs) per window. */
+ *   - never on the LF of a CR LF pair, and the next window never starts on
+ *     that LF.  PCRE2 never starts between a CR and a LF after a failed
+ *     attempt at the CR when the newline is CRLF, ANY or ANYCRLF and the
+ *     pattern has no explicit CR or LF (pcre2_match.c:8046-8053, the JIT's
+ *     mainloop the same), but it does start at a LF that its start-of-match
+ *     optimisation finds (a class such as [\x00-\x0c]): only PCRE2 knows
+ *     which.  The JIT also answers a wrong empty line start between the CR
+ *     and the LF when the offset limit is the LF ((?m)^ with ANYCRLF on
+ *     "a\r\nb" from 1 with the limit 2 matches at 2).  So a limit on the
+ *     CR of a pair (or on its LF: moved back to the CR) after pos ends the
+ *     window before the CR, and the next window starts on the CR, where
+ *     pcre2_match makes the same choice for the LF as the unwindowed call.
+ *     When the unit before the CR is the LF of an earlier pair, the window
+ *     ends on the CR itself and the next one starts on it again (one
+ *     position tried twice: it failed in this window, so it fails again,
+ *     and pcre2_match then skips the LF as above).  Only a window that
+ *     starts on the CR (or LF) of a pair takes the pair and the position
+ *     after it, so a run of CR LF pairs no longer joins one window: every
+ *     window tries at most W + 1 positions (c-engine-1).
+ * A run of stray continuation bytes (MATCH_INVALID_UTF) still joins one
+ * window, but an invalid sequence matches no pattern item, so an attempt
+ * there can only consume nothing: it is not the costly position of a ReDoS.
+ * Each step moves by one unit: at most O(window + a run of continuation
+ * bytes) per window. */
 static size_t
-windowLimit(PCRE2_SPTR subject, size_t length, size_t pos, uint32_t w, int utf8)
+windowLimit(PCRE2_SPTR subject, size_t length, size_t pos, uint32_t w, int utf8, size_t *next)
 {
 	size_t limit = length - pos <= (size_t)w - 1 ? length : pos + w - 1;
 
 	while (limit < length) {
 		if (utf8 && limit + 1 < length && (subject[limit + 1] & 0xC0) == 0x80) {
 			limit++;	/* the next unit continues a character */
-		} else if (limit + 1 < length && subject[limit] == 0x0D && subject[limit + 1] == 0x0A) {
-			limit++;	/* on the CR of CR LF */
-		} else if (limit > 0 && subject[limit] == 0x0A && subject[limit - 1] == 0x0D) {
-			limit++;	/* on the LF of CR LF */
+		} else if (crOfPair(subject, length, limit)) {
+			if (limit > pos) {
+				*next = limit;	/* the next window starts on this CR */
+				return lfOfPair(subject, limit - 1) ? limit : limit - 1;
+			}
+			limit++;	/* the window starts on the CR: on to its LF */
+		} else if (lfOfPair(subject, limit)) {
+			if (limit - 1 > pos) {
+				limit--;	/* back to the CR, after pos: the window ends before it */
+			} else {
+				limit++;	/* the window starts on the CR or on this LF: the position after the LF joins */
+			}
 		} else {
 			break;
 		}
 	}
+	*next = limit + 1;
 	return limit;
 }
 
@@ -312,8 +346,10 @@ windowLimit(PCRE2_SPTR subject, size_t length, size_t pos, uint32_t w, int utf8)
  * MATCHLIMIT there means nothing matched before the failing position, and
  * the window is tried again from pos with W / 2 (at W = 1 the limit is L
  * and a MATCHLIMIT is final, as unwindowed).  A window without a match
- * moves pos past its limit and adapts W to the time it took: doubled under
- * a quarter of the time slice, halved over half of it, within [1, Wmax].
+ * moves pos to the next window's start (past its limit, or onto the CR
+ * of the CR LF pair that ends it: windowLimit) and adapts W to the time it
+ * took: doubled under a quarter of the time slice, halved over half of it,
+ * within [1, Wmax].
  * Answers are those of the unwindowed loop.  The call ends INCOMPLETE when
  * the deadline has passed after a match or a window.
  *
@@ -344,12 +380,12 @@ iterate(iter *it)
 		pcre2_jit_stack_assign(mctx, NULL, NULL);	/* PCRE2's 32 KiB machine stack */
 	}
 	for (;;) {
-		size_t limit = it->length;
+		size_t limit = it->length, next = it->length + 1;
 		uint64_t t0 = 0;
 		int rc, r;
 
 		if (windowed) {
-			limit = windowLimit(it->subject, it->length, it->pos, w, utf8);
+			limit = windowLimit(it->subject, it->length, it->pos, w, utf8, &next);
 			pcre2_set_offset_limit(mctx, limit);
 			pcre2_set_match_limit(mctx, w == 1 ? matchLimit : matchLimit / w);
 			it->flags |= PC_H_WINDOWS;
@@ -405,7 +441,7 @@ iterate(iter *it)
 			if (windowed && limit < it->length) {
 				uint64_t spent = pc_now_us() - t0;
 
-				it->pos = limit + 1;
+				it->pos = next;
 				it->again = 0;
 				if (forced == 0) {
 					if (spent < limits->sliceUs / 4) {

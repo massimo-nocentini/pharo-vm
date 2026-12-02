@@ -488,6 +488,23 @@ windowable(const pc_text *pattern, uint32_t allOptions)
 	    && !hasSequence(pattern, "SKIP") && !hasSequence(pattern, "NOTEMPTY_ATSTART");
 }
 
+/* Whether a code can call _pcre2_was_newline_8, whose reads the guarded
+   copy of pc_scan and pc_substitute keeps inside a mode-1 subject (see
+   needsGuard).  In PCRE2 10.49 only pcre2_match's interpreter calls it,
+   through WAS_NEWLINE, and only for a newline that is not fixed (ANY,
+   ANYCRLF: pcre2_internal.h:487): at OP_CIRCM, a multiline ^ (needs a '^'
+   in the pattern, or MATCH_LINE's), and in the startline scan (STARTLINE,
+   PCRE2_INFO_FIRSTCODETYPE 2: all branches start with a multiline ^ or a
+   non-DOTALL .*) (pcre2_match.c:6643, 7768, 7776).  Conservative: any '^'
+   unit counts, in a class or escaped too.  The JIT is guarded the same way,
+   untested apart (c-engine-2: the copy was made for every mode-1 code). */
+static int
+needsWasNewlineGuard(const pc_text *pattern, int mode, uint32_t extra, const pc_cresult *r)
+{
+	return mode == PC_MODE_UTF8 && (r->newline == PCRE2_NEWLINE_ANY || r->newline == PCRE2_NEWLINE_ANYCRLF)
+	    && (hasSequence(pattern, "^") || (extra & PCRE2_EXTRA_MATCH_LINE) || r->firstCodeType == 2);
+}
+
 static uint32_t
 saturate32(size_t n)
 {
@@ -630,7 +647,7 @@ pc_compile(const pc_text *pattern, int mode, uint32_t options, const uint32_t ct
 	slot.chargedBytes = pc_tracker.live > liveBefore ? pc_tracker.live - liveBefore : 0;
 	slot.jitBytes = r.jitSize;
 	slot.flags = (r.jitSize > 0 ? PC_S_JIT : 0) | (r.allOptions & PCRE2_UTF ? PC_S_UTF : 0)
-	           | (mode == PC_MODE_UTF8 ? PC_S_GUARD : 0)
+	           | (needsWasNewlineGuard(pattern, mode, ctx[4], &r) ? PC_S_GUARD : 0)
 	           | (windowable(pattern, r.allOptions) ? 0 : PC_S_NOWINDOW);
 	if (charge > room) {
 		status = PC_OVER_BUDGET;
@@ -1089,8 +1106,12 @@ pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint3
 	                  || (((const uint8_t *)subject->units)[in[0]] & 0xC0) != 0x80);
 	memset(&st, 0, sizeof st);
 	st.next = in[0];
-	/* NOTEMPTY_ATSTART: the state's, or the image's for the operation's start */
-	st.nextOptions = in[1] | (options & PCRE2_NOTEMPTY_ATSTART);
+	/* NOTEMPTY_ATSTART: the state's, or the image's at the operation's
+	   start only: the first call, the only one with [7] = 0 (every call
+	   answers W >= 1).  The image passes the same options to every call,
+	   so after OVERFLOW or INCOMPLETE the option word's flag must not apply
+	   again at the resume point (c-engine-4) */
+	st.nextOptions = in[1] | (in[7] == 0 ? options & PCRE2_NOTEMPTY_ATSTART : 0);
 	st.copiedUpTo = in[2];
 	st.written = in[3];
 	st.count = count0 = in[4];
@@ -1179,13 +1200,53 @@ pc_error_message(int code, char *buf, size_t cap)
 	return n;
 }
 
+/* The length of the valid UTF-8 sequence that starts p[0] (1 to 4), or 0
+   when p[0] does not start one within left bytes: shortest form, no
+   surrogate, at most U+10FFFF (PCRE2's definition).  The characters of
+   pc_utf8_count and pc_utf8_skip are those sequences and every byte that
+   does not start one, the characters of pcre2.st's PCRE2Utf8 class>>decode:
+   (one U+FFFD each), so that the character intervals of an invalid subject
+   matched with MATCH_INVALID_UTF index its decoded String (smalltalk-8). */
+static size_t
+utf8Sequence(const uint8_t *p, size_t left)
+{
+	uint8_t c = p[0];
+	size_t extra, k;
+	uint32_t v;
+
+	if (c < 0x80) {
+		return 1;
+	}
+	if (c < 0xC2 || c > 0xF4) {
+		return 0;
+	}
+	extra = c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+	if (extra >= left) {
+		return 0;
+	}
+	v = c & (0x3Fu >> extra);
+	for (k = 1; k <= extra; k++) {
+		if ((p[k] & 0xC0) != 0x80) {
+			return 0;
+		}
+		v = v << 6 | (p[k] & 0x3Fu);
+	}
+	if ((extra == 2 && (v < 0x800 || (v >= 0xD800 && v <= 0xDFFF))) || (extra == 3 && (v < 0x10000 || v > 0x10FFFF))) {
+		return 0;
+	}
+	return extra + 1;
+}
+
 PC_API size_t
 pc_utf8_count(const uint8_t *p, size_t n)
 {
-	size_t count = 0, i;
+	size_t count = 0, i = 0;
 
-	for (i = 0; i < n; i++) {
-		count += (p[i] & 0xC0) != 0x80;
+	while (i < n) {
+		size_t len = utf8Sequence(p + i, n - i);
+
+		i += len != 0 ? len : 1;
+		count++;
 	}
 	return count;
 }
@@ -1199,10 +1260,9 @@ pc_utf8_skip(const uint8_t *p, size_t n, size_t from, size_t count)
 		return n;
 	}
 	while (count > 0 && i < n) {
-		i++;
-		while (i < n && (p[i] & 0xC0) == 0x80) {
-			i++;
-		}
+		size_t len = utf8Sequence(p + i, n - i);
+
+		i += len != 0 ? len : 1;
 		count--;
 	}
 	return i;
