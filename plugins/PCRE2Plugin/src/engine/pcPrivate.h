@@ -184,12 +184,17 @@ typedef struct {
 
 /* the limits of one scan or substitute call, resolved (SPEC 3.9.4) */
 typedef struct {
-	uint32_t matchLimit;
+	uint32_t matchLimit;    /* L */
 	uint32_t depthLimit;
 	uint32_t heapLimitKiB;
 	uint32_t jitStackMaxKiB;
-	uint64_t deadline;      /* pc_now_us() after which the call ends between matches; 0: none */
+	uint64_t sliceUs;       /* the time slice; 0: none (no windows, no deadline) */
+	uint64_t deadline;      /* pc_now_us() after which the call ends between matches or windows; 0: none */
+	int noWindows;          /* the limits' flag PC_L_NOWINDOWS */
 } pc_limits;
+
+/* W of a call: in [1, Wmax], Wmax = clamp(L / 1000, 1, 65536) (SPEC 3.6.1) */
+#define PC_WINDOW_CAP UINT32_C(65536)
 
 typedef struct {
 	const void *subject;    /* in the code's width (widened when needed) */
@@ -198,6 +203,7 @@ typedef struct {
 	uint32_t options;       /* the image's match options, kept for every match */
 	int validated;          /* PCRE2_NO_UTF_CHECK from the first match (the validated flag) */
 	int noJit;              /* PCRE2_NO_JIT for every match */
+	uint32_t window;        /* W of the operation so far (header [6]); 0 at its start */
 	uint32_t max;           /* matches to record */
 	uint32_t *records;      /* max x pairs x 2 units */
 } pc_scan_args;
@@ -208,7 +214,18 @@ typedef struct {
 	uint32_t nextOptions;   /* 0 or PCRE2_NOTEMPTY_ATSTART */
 	uint32_t flags;         /* PC_H_* */
 	size_t errorOffset;     /* UTF errors: pcre2_get_startchar */
+	uint32_t window;        /* W at return (header [6]) */
+	uint32_t retries;       /* windows retried with W / 2 after a MATCHLIMIT (header [9]) */
 } pc_scan_out;
+
+#ifdef PC_TESTING
+/* pc_test_force_window: every windowable call uses windows of this size
+   (no adaptation, even without a time slice); 0: off */
+PC_API extern uint32_t pc_forced_window;
+# define PC_FORCED_WINDOW pc_forced_window
+#else
+# define PC_FORCED_WINDOW UINT32_C(0)
+#endif
 
 PC_API int   pc_w8_init(void);	/* 0, or -1 when a context could not be created */
 PC_API void  pc_w8_shutdown(void);

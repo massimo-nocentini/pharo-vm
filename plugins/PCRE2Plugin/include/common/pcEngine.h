@@ -70,7 +70,7 @@ enum {
 
 /* Flags of compile's info[15] */
 enum {
-	PC_INFO_WINDOWABLE = 1,     /* time-sliced windows are possible (JIT code and a windowable pattern) */
+	PC_INFO_WINDOWABLE = 1,     /* time-sliced windows are possible (JIT code and a windowable pattern, SPEC 10) */
 	PC_INFO_HASCRORLF = 2,      /* PCRE2_INFO_HASCRORLF */
 	PC_INFO_CONVERTED = 4,      /* the plugin narrowed, widened or encoded the pattern */
 	PC_INFO_PREADVANCE = 8      /* reserved: always 0 (SPEC section 10, no pre-advance mirror) */
@@ -182,7 +182,6 @@ PC_API int     pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *w
 PC_API int     pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
                        const uint32_t limits[8], uint32_t max, const uint32_t headerIn[12],
                        uint32_t *buf, size_t bufUnits);
-
 /* PCRE2's message for a compile or match error code into buf (NUL
    terminated): its length, or a negative value for an unknown code. */
 PC_API int     pc_error_message(int code, char *buf, size_t cap);
@@ -200,6 +199,7 @@ PC_API void     pc_test_set_parens_cap(uint32_t cap);  /* 0 restores PC_PARENS_C
 PC_API size_t   pc_test_tracker_live(void);            /* bytes PCRE2 holds through the tracker */
 PC_API void     pc_test_refuse_allocations(size_t n);  /* the n-th tracked allocation from now fails (0: off) */
 PC_API void     pc_test_release_caches(void);          /* frees the cached match data and JIT stacks */
+PC_API void     pc_test_force_window(uint32_t w);      /* windowable calls use windows of w positions, fixed; 0: off */
 #endif
 
 #endif /* PC_ENGINE_H */

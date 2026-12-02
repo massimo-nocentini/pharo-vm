@@ -2,8 +2,9 @@
  * module's life cycle (pc_init, pc_shutdown), what primitiveInfo and
  * primitiveStatistics answer, the budgets, the checks of the compile
  * arguments, the conversion of patterns to the width of their mode, the
- * handle table's codes (compile, free, free-all, name table), PCRE2's
- * error messages and the UTF-8 helpers.  It dispatches to the width files
+ * handle table's codes (compile, free, free-all, name table), the checks,
+ * limits and words of scanning (the loop itself is in the width files),
+ * PCRE2's error messages and the UTF-8 helpers.  It dispatches to the width files
  * (pcWidth8.c, pcWidth32.c).  It includes pcre2.h with
  * PCRE2_CODE_UNIT_WIDTH 0, so it names every PCRE2 function with its width
  * suffix (_8 or _32).
@@ -739,10 +740,14 @@ pc_name_table(int64_t handle, uint8_t *dst, size_t cap, size_t *written)
 }
 
 
-/*** Scanning (SPEC 3.6, 3.9.4; windows come with WP4, section 10) ***/
+/*** Scanning (SPEC 3.6, 3.9.4; windows with the JIT only, section 10) ***/
 
 #define PC_MATCH_ALLOWED (PCRE2_NOTBOL | PCRE2_NOTEOL | PCRE2_NOTEMPTY | PCRE2_NOTEMPTY_ATSTART | PCRE2_NO_JIT \
 	| PCRE2_ANCHORED | PCRE2_ENDANCHORED)
+
+#ifdef PC_TESTING
+PC_API uint32_t pc_forced_window;
+#endif
 
 /* The limits words of a call (SPEC 3.9.4): 0 = the default (but [3]: 0 = no
    time slice, 0xFFFFFFFF = the default); the heap limit and the JIT stack
@@ -762,17 +767,19 @@ resolveLimits(const uint32_t words[8], pc_limits *out)
 		stack = 8192;	/* Emscripten has no JIT: never used */
 	}
 	out->jitStackMaxKiB = (uint32_t)(stack > budgetKiB ? budgetKiB : stack);
-	out->deadline = sliceMs != 0 ? pc_now_us() + sliceMs * 1000 : 0;
+	out->sliceUs = sliceMs * 1000;
+	out->deadline = sliceMs != 0 ? pc_now_us() + out->sliceUs : 0;
+	out->noWindows = (words[5] & PC_L_NOWINDOWS) != 0;
 }
 
-/* The window size the header reports back: W of SPEC 3.6, clamped to
-   [1, clamp(L / 1000, 1, 65536)] (windows are not used yet) */
+/* The window size W the image passes back (header [6], state [7]),
+   clamped to [1, clamp(L / 1000, 1, 65536)] (SPEC 3.6.1) */
 static uint32_t
 windowSize(uint32_t in, uint32_t matchLimit)
 {
 	uint32_t wmax = matchLimit / 1000, w = in != 0 ? in : 1;
 
-	wmax = wmax < 1 ? 1 : wmax > 65536 ? 65536 : wmax;
+	wmax = wmax < 1 ? 1 : wmax > PC_WINDOW_CAP ? PC_WINDOW_CAP : wmax;
 	return w > wmax ? wmax : w;
 }
 
@@ -837,6 +844,7 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 	args.start = start;
 	args.options = options;
 	args.noJit = (limits[5] & PC_L_NOJIT) || jitState != PC_JIT_WORKS;
+	args.window = windowSize(headerIn[6], lim.matchLimit);
 	args.max = max;
 	args.records = buf + PC_HEADER_WORDS;
 	/* the validated flag: a read-only subject already checked by an
@@ -848,6 +856,7 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 	pc_track_begin(transientBudget);
 	memset(&out, 0, sizeof out);
 	out.next = start;
+	out.window = args.window;
 	if (slot->width == 32 && !subject->wide) {
 		pc_stat[PC_ST_WIDENED]++;
 		if (subject->length != 0 && (widened = widen(subject->units, subject->length)) == NULL) {
@@ -880,14 +889,14 @@ done:
 	buf[3] = slot->pairs;
 	buf[4] = out.flags;
 	buf[5] = (uint32_t)(out.errorOffset > UINT32_MAX ? UINT32_MAX : out.errorOffset);
-	buf[6] = windowSize(headerIn[6], lim.matchLimit);
+	buf[6] = out.window;
 	{
 		uint64_t elapsed = pc_now_us() - t0;
 
 		buf[7] = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
 	}
 	buf[8] = 0;	/* the resume flag: reserved, always 0 (SPEC section 10) */
-	buf[9] = 0;	/* window retries: no windows yet */
+	buf[9] = out.retries;
 	buf[10] = buf[11] = 0;
 	leave();
 	return status;
@@ -987,6 +996,12 @@ PC_API void
 pc_test_refuse_allocations(size_t n)
 {
 	pc_tracker.refuseIn = n;
+}
+
+PC_API void
+pc_test_force_window(uint32_t w)
+{
+	pc_forced_window = w;
 }
 
 #endif /* PC_TESTING */

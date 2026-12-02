@@ -161,7 +161,7 @@ PC_WFN(free_unused_jit)(void)
 	PC_JIT_EXEC_MODE();
 }
 
-/*** Scanning (SPEC 3.6 without windows, section 10) ***/
+/*** Scanning: the loop of scanning and substitution (SPEC 3.6, 3.6.1 and section 10) ***/
 
 /* The width's JIT stack with the maximum of this call: created, or freed and
    created again when the maximum changed.  1, or 0 when it could not be. */
@@ -189,50 +189,153 @@ isUtfError(int rc)
 	return rc <= PCRE2_ERROR_UTF8_ERR1 && rc >= PCRE2_ERROR_UTF32_ERR2;
 }
 
-/* Finds the matches of a code from args->start, one pcre2_match per match:
- * every match passes the image's own options (NOTBOL, NOTEOL, NOTEMPTY,
- * NO_JIT, ANCHORED, ENDANCHORED), only NOTEMPTY_ATSTART changes, as
- * pcre2_next_match sets it.  A JIT_STACKLIMIT is retried once with the
+/* The cached match data, with room for pairs: 0, or PCRE2_ERROR_NOMEMORY */
+static int
+ensureMatchData(uint32_t pairs, uint32_t *flags)
+{
+	if (md != NULL && mdPairs >= pairs) {
+		return 0;
+	}
+	pcre2_match_data_free(md);
+	mdPairs = 0;
+	if ((md = pcre2_match_data_create(pairs, gctx)) == NULL) {
+		*flags |= pc_tracker.refused ? PC_H_BUDGET : 0;
+		return PCRE2_ERROR_NOMEMORY;
+	}
+	mdPairs = pairs;
+	return 0;
+}
+
+/* What a sink tells the loop after a match */
+enum {
+	SINK_NEXT,              /* go on with pcre2_next_match */
+	SINK_FULL_AFTER,        /* the scan buffer is full: advance, then FULL */
+	SINK_DONE_AFTER,        /* stop after this match: advance, then END */
+	SINK_STOP_HERE          /* no room for this match: FULL, resuming at its start */
+};
+
+typedef struct iter iter;
+/* consumes the match of md: SINK_*, or a negative status */
+typedef int (*sinkFn)(iter *it, int rc);
+
+struct iter {
+	pc_slot *slot;
+	const pc_limits *limits;
+	PCRE2_SPTR subject;
+	size_t length;
+	size_t pos;             /* in: the start; out: where the next call starts */
+	uint32_t base;          /* the image's options but NOTEMPTY_ATSTART: every pcre2_match gets them */
+	uint32_t again;         /* in/out: 0 or PCRE2_NOTEMPTY_ATSTART, as pcre2_next_match sets it */
+	uint32_t utfCheck;      /* PCRE2_NO_UTF_CHECK once this call's subject is checked */
+	uint32_t noJit;         /* PCRE2_NO_JIT: the image's, or after the interpreter fallback */
+	uint32_t window;        /* in/out: W */
+	uint32_t retries;       /* out: windows retried with W / 2 */
+	uint32_t flags;         /* out: PC_H_* */
+	size_t errorOffset;     /* out: UTF errors */
+	uint32_t word;          /* the option word of the last pcre2_match */
+	sinkFn sink;
+	void *data;
+};
+
+static uint32_t
+windowMax(uint32_t matchLimit)
+{
+	uint32_t wmax = matchLimit / 1000;
+
+	return wmax < 1 ? 1 : wmax > PC_WINDOW_CAP ? PC_WINDOW_CAP : wmax;
+}
+
+static int
+deadlinePassed(const pc_limits *limits)
+{
+	return limits->deadline != 0 && pc_now_us() >= limits->deadline;
+}
+
+/* The last start position of the window [pos, pos + W - 1], clamped to the
+ * subject, then moved on so that the window ends where PCRE2's own
+ * bumpalong would pass the same way:
+ *   - never inside a UTF-8 character (mode 1): the continuation bytes after
+ *     the limit join the window (with MATCH_INVALID_UTF the JIT can start
+ *     an empty match on a stray continuation byte, so they are not skipped);
+ *   - never on the CR nor on the LF of a CR LF pair: both join the window,
+ *     and the position after the LF too.  PCRE2 never starts between a CR
+ *     and a LF after a failed attempt at the CR when the newline is CRLF,
+ *     ANY or ANYCRLF and the pattern has no explicit CR or LF
+ *     (pcre2_match.c:8046-8053, the JIT's mainloop the same), but it does
+ *     start at a LF that its start-of-match optimisation finds (a class
+ *     such as [\x00-\x0c]): only PCRE2 knows which, so the pair stays
+ *     inside one call.  The JIT also answers a wrong empty line start
+ *     between the CR and the LF when the offset limit is the LF ((?m)^ with
+ *     ANYCRLF on "a\r\nb" from 1 with the limit 2 matches at 2), so no
+ *     window ends there.
+ * Each step moves forward by one unit: at most O(window + the run of
+ * continuation bytes or CR LF pairs) per window. */
+static size_t
+windowLimit(PCRE2_SPTR subject, size_t length, size_t pos, uint32_t w, int utf8)
+{
+	size_t limit = length - pos <= (size_t)w - 1 ? length : pos + w - 1;
+
+	while (limit < length) {
+		if (utf8 && limit + 1 < length && (subject[limit + 1] & 0xC0) == 0x80) {
+			limit++;	/* the next unit continues a character */
+		} else if (limit + 1 < length && subject[limit] == 0x0D && subject[limit + 1] == 0x0A) {
+			limit++;	/* on the CR of CR LF */
+		} else if (limit > 0 && subject[limit] == 0x0A && subject[limit - 1] == 0x0D) {
+			limit++;	/* on the LF of CR LF */
+		} else {
+			break;
+		}
+	}
+	return limit;
+}
+
+/* The scan loop of scanning and substitution (pc_iterate of SPEC 3.6, with
+ * the windows of 3.6.1 for JIT code only, section 10).
+ *
+ * Every pcre2_match passes the image's own options (NOTBOL, NOTEOL,
+ * NOTEMPTY, NO_JIT, ANCHORED, ENDANCHORED); only NOTEMPTY_ATSTART changes,
+ * as pcre2_next_match sets it.  A JIT_STACKLIMIT is retried once with the
  * width's JIT stack (the code is flagged PC_S_BIGSTACK for good), then with
  * the interpreter for the rest of the call.  In the UTF modes the first
  * pcre2_match checks the subject (from start - max lookbehind to the end),
  * later ones of the same call pass NO_UTF_CHECK.  The match data is used
- * only after a pcre2_match of this call (rule R11): its subject pointer is
- * stale between calls.
+ * only after a pcre2_match of this call (rule R11).
+ *
+ * Windows: a call is windowed when the code has JIT code and is windowable
+ * (not PC_S_NOWINDOW), the call has a time slice (or a test forces windows),
+ * no NO_JIT, no match-time ANCHORED/ENDANCHORED (which make pcre2_match
+ * interpret) and no PC_L_NOWINDOWS; it stops being windowed at the
+ * interpreter fallback.  A window tries the start positions [pos, limit]
+ * (pcre2_set_offset_limit; the JIT clamps its start-of-match fast-forward
+ * to it, the interpreter would not: hence JIT only) with the match limit
+ * L / W, so that the window costs at most about one position at L; a
+ * MATCHLIMIT there means nothing matched before the failing position, and
+ * the window is tried again from pos with W / 2 (at W = 1 the limit is L
+ * and a MATCHLIMIT is final, as unwindowed).  A window without a match
+ * moves pos past its limit and adapts W to the time it took: doubled under
+ * a quarter of the time slice, halved over half of it, within [1, Wmax].
+ * Answers are those of the unwindowed loop.  The call ends INCOMPLETE when
+ * the deadline has passed after a match or a window.
+ *
  * Answers PC_END, PC_FULL, PC_INCOMPLETE, a negative PCRE2 code, or
- * PC_E_INTERNAL (an ovector outside the subject: a plugin bug). */
-PC_API int
-PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out)
+ * PC_E_INTERNAL (a plugin bug found by a sink). */
+static int
+iterate(iter *it)
 {
-	static const PCRE2_UCHAR empty[1] = { 0 };
+	pc_slot *slot = it->slot;
+	const pc_limits *limits = it->limits;
 	pcre2_code *code = (pcre2_code *)slot->code;
-	PCRE2_SPTR subject = args->length != 0 ? (PCRE2_SPTR)args->subject : empty;
-	size_t length = args->length, pos = args->start;
-	uint32_t base = args->options & ~(uint32_t)PCRE2_NOTEMPTY_ATSTART;
-	uint32_t again = args->options & PCRE2_NOTEMPTY_ATSTART;
-	uint32_t utfCheck = args->validated ? PCRE2_NO_UTF_CHECK : 0;
-	uint32_t noJit = args->noJit || (base & PCRE2_NO_JIT) ? PCRE2_NO_JIT : 0;
-	uint32_t pairs = slot->pairs, k = 0, i;
-	int utf = (slot->flags & PC_S_UTF) != 0, status;
+	uint32_t matchLimit = limits->matchLimit, wmax = windowMax(matchLimit), forced = PC_FORCED_WINDOW;
+	uint32_t w = it->window == 0 ? 1 : it->window > wmax ? wmax : it->window;
+	int utf = (slot->flags & PC_S_UTF) != 0, utf8 = slot->mode == PC_MODE_UTF8;
+	int jitRuns = (slot->flags & PC_S_JIT) && !it->noJit && !(it->base & (PCRE2_ANCHORED | PCRE2_ENDANCHORED));
+	int windowed = jitRuns && !(slot->flags & PC_S_NOWINDOW) && !limits->noWindows
+	               && (limits->sliceUs != 0 || forced != 0);
+	int status;
 
-	out->count = 0;
-	out->next = pos;
-	out->nextOptions = 0;
-	out->errorOffset = 0;
-	if (PC_WFN(init)() != 0) {
-		return PCRE2_ERROR_NOMEMORY;
+	if (forced != 0) {
+		w = forced > wmax ? wmax : forced;
 	}
-	if (md == NULL || mdPairs < pairs) {
-		pcre2_match_data_free(md);
-		mdPairs = 0;
-		if ((md = pcre2_match_data_create(pairs, gctx)) == NULL) {
-			out->flags |= pc_tracker.refused ? PC_H_BUDGET : 0;
-			return PCRE2_ERROR_NOMEMORY;
-		}
-		mdPairs = pairs;
-	}
-	pcre2_set_offset_limit(mctx, PCRE2_UNSET);
-	pcre2_set_match_limit(mctx, limits->matchLimit);
 	pcre2_set_depth_limit(mctx, limits->depthLimit);
 	pcre2_set_heap_limit(mctx, limits->heapLimitKiB);
 	if ((slot->flags & PC_S_BIGSTACK) && ensureJitStack(limits->jitStackMaxKiB)) {
@@ -241,82 +344,213 @@ PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, p
 		pcre2_jit_stack_assign(mctx, NULL, NULL);	/* PCRE2's 32 KiB machine stack */
 	}
 	for (;;) {
-		PCRE2_SIZE *ovector;
-		int rc;
+		size_t limit = it->length;
+		uint64_t t0 = 0;
+		int rc, r;
 
-		/* match-time ANCHORED or ENDANCHORED make pcre2_match interpret */
-		if ((slot->flags & PC_S_JIT) && !noJit && !(base & (PCRE2_ANCHORED | PCRE2_ENDANCHORED))) {
-			out->flags |= PC_H_JIT;
+		if (windowed) {
+			limit = windowLimit(it->subject, it->length, it->pos, w, utf8);
+			pcre2_set_offset_limit(mctx, limit);
+			pcre2_set_match_limit(mctx, w == 1 ? matchLimit : matchLimit / w);
+			it->flags |= PC_H_WINDOWS;
+			t0 = pc_now_us();
+		} else {
+			pcre2_set_offset_limit(mctx, PCRE2_UNSET);
+			pcre2_set_match_limit(mctx, matchLimit);
 		}
-		rc = pcre2_match(code, subject, length, pos, base | again | utfCheck | noJit, md, mctx);
+		if (jitRuns && !it->noJit) {
+			it->flags |= PC_H_JIT;
+		}
+		it->word = it->base | it->again | it->utfCheck | it->noJit;
+		rc = pcre2_match(code, it->subject, it->length, it->pos, it->word, md, mctx);
 		if (rc == PCRE2_ERROR_JIT_STACKLIMIT && !(slot->flags & PC_S_BIGSTACK)
 		    && ensureJitStack(limits->jitStackMaxKiB)) {
 			slot->flags |= PC_S_BIGSTACK;
 			pcre2_jit_stack_assign(mctx, NULL, jitStack);
-			out->flags |= PC_H_JITSTACK;
+			it->flags |= PC_H_JITSTACK;
 			pc_stat[PC_ST_JIT_STACK_RETRIES]++;
-			rc = pcre2_match(code, subject, length, pos, base | again | utfCheck | noJit, md, mctx);
+			rc = pcre2_match(code, it->subject, it->length, it->pos, it->word, md, mctx);
 		}
 		if (rc == PCRE2_ERROR_JIT_STACKLIMIT) {
-			noJit = PCRE2_NO_JIT;	/* the interpreter, for the rest of the call */
-			out->flags |= PC_H_FALLBACK;
+			/* the interpreter, for the rest of the call, unwindowed: no
+			   start position before the failing one matched */
+			it->noJit = PCRE2_NO_JIT;
+			it->flags |= PC_H_FALLBACK;
 			pc_stat[PC_ST_FALLBACKS]++;
-			rc = pcre2_match(code, subject, length, pos, base | again | utfCheck | noJit, md, mctx);
+			if (windowed) {
+				windowed = 0;
+				limit = it->length;
+				pcre2_set_offset_limit(mctx, PCRE2_UNSET);
+				pcre2_set_match_limit(mctx, matchLimit);
+			}
+			it->word = it->base | it->again | it->utfCheck | it->noJit;
+			rc = pcre2_match(code, it->subject, it->length, it->pos, it->word, md, mctx);
 		}
 		if (utf && !isUtfError(rc) && rc != PCRE2_ERROR_BADUTFOFFSET) {
-			utfCheck = PCRE2_NO_UTF_CHECK;	/* this call's subject is valid from start - lookbehind */
+			it->utfCheck = PCRE2_NO_UTF_CHECK;	/* this call's subject is valid from start - lookbehind */
+		}
+		if (rc == PCRE2_ERROR_MATCHLIMIT && windowed && w > 1) {
+			/* nothing matched before the failing position: the same window
+			   start, half the positions, twice the limit per position */
+			w /= 2;
+			it->retries++;
+			pc_stat[PC_ST_WINDOW_RETRIES]++;
+			if (deadlinePassed(limits)) {
+				status = PC_INCOMPLETE;
+				break;
+			}
+			continue;
 		}
 		if (rc == PCRE2_ERROR_NOMATCH) {
+			if (windowed && limit < it->length) {
+				uint64_t spent = pc_now_us() - t0;
+
+				it->pos = limit + 1;
+				it->again = 0;
+				if (forced == 0) {
+					if (spent < limits->sliceUs / 4) {
+						w = w > wmax / 2 ? wmax : 2 * w;
+					} else if (spent > limits->sliceUs / 2 && w > 1) {
+						w /= 2;
+					}
+				}
+				if (deadlinePassed(limits)) {
+					status = PC_INCOMPLETE;
+					break;
+				}
+				continue;
+			}
 			status = PC_END;
 			break;
 		}
 		if (rc < 0) {
 			if (isUtfError(rc)) {
-				out->errorOffset = pcre2_get_startchar(md);
+				it->errorOffset = pcre2_get_startchar(md);
 			}
 			if (rc == PCRE2_ERROR_NOMEMORY && pc_tracker.refused) {
-				out->flags |= PC_H_BUDGET;
+				it->flags |= PC_H_BUDGET;
+			}
+			if (rc == PCRE2_ERROR_BADOFFSETLIMIT) {
+				pc_stat[PC_ST_BUGS]++;	/* every code has USE_OFFSET_LIMIT */
 			}
 			status = rc;
 			break;
 		}
-		ovector = pcre2_get_ovector_pointer(md);
-		for (i = 0; i < 2 * pairs; i += 2) {
-			uint32_t *record = args->records + (size_t)k * pairs * 2 + i;
-
-			if (i >= 2 * (uint32_t)rc || ovector[i] == PCRE2_UNSET) {
-				record[0] = record[1] = PC_UNSET32;
-			} else if (ovector[i] > ovector[i + 1] || ovector[i + 1] > length) {
-				pc_stat[PC_ST_BUGS]++;
-				status = PC_E_INTERNAL;
-				goto done;
-			} else {
-				record[0] = (uint32_t)ovector[i];
-				record[1] = (uint32_t)ovector[i + 1];
-			}
-		}
-		k++;
-		if (!pcre2_next_match(md, &pos, &again)) {
-			status = PC_END;
+		r = it->sink(it, rc);
+		if (r < 0) {
+			status = r;
 			break;
 		}
-		if (k == args->max) {
+		if (r == SINK_STOP_HERE) {
 			status = PC_FULL;
 			break;
 		}
-		if (limits->deadline != 0 && pc_now_us() >= limits->deadline) {
+		if (!pcre2_next_match(md, &it->pos, &it->again)) {
+			status = PC_END;
+			break;
+		}
+		if (r == SINK_FULL_AFTER) {
+			status = PC_FULL;
+			break;
+		}
+		if (r == SINK_DONE_AFTER) {
+			status = PC_END;
+			break;
+		}
+		if (deadlinePassed(limits)) {
 			status = PC_INCOMPLETE;
 			break;
 		}
 	}
-done:
-	out->count = k;
-	out->next = pos;
-	out->nextOptions = again;
-	/* frames hygiene: the heap frames of a big match are not kept */
-	if (pcre2_get_match_data_heapframes_size(md) > PC_FRAMES_KEEP) {
+	it->window = w;
+	return status;
+}
+
+/* frames hygiene: the heap frames of a big match are not kept */
+static void
+afterCall(void)
+{
+	if (md != NULL && pcre2_get_match_data_heapframes_size(md) > PC_FRAMES_KEEP) {
 		PC_WFN(release_caches)();
 	}
+}
+
+typedef struct {
+	uint32_t *records;
+	uint32_t max;
+	uint32_t count;
+} scanSinkData;
+
+/* scanning: the match's pairs into the next record */
+static int
+scanSink(iter *it, int rc)
+{
+	scanSinkData *d = it->data;
+	PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(md);
+	uint32_t pairs = it->slot->pairs, i;
+	uint32_t *record = d->records + (size_t)d->count * pairs * 2;
+
+	for (i = 0; i < 2 * pairs; i += 2) {
+		if (i >= 2 * (uint32_t)rc || ovector[i] == PCRE2_UNSET) {
+			record[i] = record[i + 1] = PC_UNSET32;
+		} else if (ovector[i] > ovector[i + 1] || ovector[i + 1] > it->length) {
+			pc_stat[PC_ST_BUGS]++;
+			return PC_E_INTERNAL;
+		} else {
+			record[i] = (uint32_t)ovector[i];
+			record[i + 1] = (uint32_t)ovector[i + 1];
+		}
+	}
+	d->count++;
+	return d->count == d->max ? SINK_FULL_AFTER : SINK_NEXT;
+}
+
+/* Finds the matches of a code from args->start into args->records */
+PC_API int
+PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out)
+{
+	static const PCRE2_UCHAR empty[1] = { 0 };
+	scanSinkData data;
+	iter it;
+	int status;
+
+	out->count = 0;
+	out->next = args->start;
+	out->nextOptions = 0;
+	out->errorOffset = 0;
+	out->window = args->window == 0 ? 1 : args->window;
+	out->retries = 0;
+	if (PC_WFN(init)() != 0) {
+		return PCRE2_ERROR_NOMEMORY;
+	}
+	if (ensureMatchData(slot->pairs, &out->flags) != 0) {
+		return PCRE2_ERROR_NOMEMORY;
+	}
+	memset(&it, 0, sizeof it);
+	it.slot = slot;
+	it.limits = limits;
+	it.subject = args->length != 0 ? (PCRE2_SPTR)args->subject : empty;
+	it.length = args->length;
+	it.pos = args->start;
+	it.base = args->options & ~(uint32_t)PCRE2_NOTEMPTY_ATSTART;
+	it.again = args->options & PCRE2_NOTEMPTY_ATSTART;
+	it.utfCheck = args->validated ? PCRE2_NO_UTF_CHECK : 0;
+	it.noJit = args->noJit || (args->options & PCRE2_NO_JIT) ? PCRE2_NO_JIT : 0;
+	it.window = args->window;
+	it.sink = scanSink;
+	it.data = &data;
+	data.records = args->records;
+	data.max = args->max;
+	data.count = 0;
+	status = iterate(&it);
+	out->count = data.count;
+	out->next = it.pos;
+	out->nextOptions = it.again;
+	out->flags |= it.flags;
+	out->errorOffset = it.errorOffset;
+	out->window = it.window;
+	out->retries = it.retries;
+	afterCall();
 	return status;
 }
 

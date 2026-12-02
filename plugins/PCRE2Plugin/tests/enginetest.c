@@ -12,7 +12,11 @@
  * calls PCRE2 directly and passes the image's options to every match,
  * resumption at every buffer size, widening, header and misuse, time
  * slices, UTF-8/UTF-32 checks and the validated flag, limits, the JIT
- * stack retry and the interpreter fallback), the compile stack.
+ * stack retry and the interpreter fallback), windows (SPEC 3.6.1 with the
+ * JIT only, section 10: windowed == unwindowed for 48 patterns and W 1, 2,
+ * 3, 64 and adaptive, window edges, the per-window budget's bound, the
+ * ReDoS searches, the strict context's worst call for wasm lane 87), the
+ * compile stack.
  *
  * N is the JIT state the lane must see (0 works, 1 no executable memory,
  * 2 not built).  --measure-stack measures the C stack of compiling and
@@ -914,7 +918,7 @@ testUtf8(void)
 }
 
 
-/*** Scanning (SPEC 3.6 without windows, 3.9.4) ***/
+/*** Scanning (SPEC 3.6, 3.9.4) ***/
 
 /* a growing list of matches: pairs x 2 offsets each */
 typedef struct {
@@ -1548,6 +1552,555 @@ testScan(Digest *d)
 }
 
 
+/*** Windows (SPEC 3.6.1 for JIT code only, section 10) ***/
+
+/* one call as the image makes it within an operation: the header's [6]
+   (W) passed back in *window */
+static int
+scanW(int64_t h, const pc_text *s, size_t start, uint32_t options, const uint32_t limits[8], uint32_t max,
+      uint32_t *window, uint32_t hdr[12], Matches *into)
+{
+	uint32_t headerIn[12] = { 0 }, pairs = 1;
+	int width, mode, status;
+	uint32_t *buf;
+	size_t units;
+
+	if (pc_handle_info(h, &width, &mode, &pairs) != 0) {
+		return PC_E_NOTFOUND;
+	}
+	headerIn[6] = *window;
+	units = 12 + (size_t)max * 2 * pairs;
+	buf = xmalloc(units * sizeof *buf);
+	status = pc_scan(h, s, start, options, limits, max, headerIn, buf, units);
+	if (status > -1000) {
+		uint32_t i;
+
+		memcpy(hdr, buf, 12 * sizeof *hdr);
+		*window = buf[6];
+		for (i = 0; into != NULL && i < buf[0]; i++) {
+			mput(into, buf + 12 + (size_t)i * 2 * pairs, pairs);
+		}
+	}
+	free(buf);
+	return status;
+}
+
+/* what a find-all saw besides its matches */
+typedef struct {
+	int calls, incomplete;
+	uint32_t flags;         /* the header flags of every call, or'ed */
+	uint32_t worstUs;       /* the longest call (header [7]) */
+	uint32_t retries;       /* header [9], summed */
+} Run;
+
+/* every match from start as the image finds them: W passed back, the
+   options of [2]; stops after stopAfter INCOMPLETE answers (0: never) */
+static int
+findAllW(int64_t h, const pc_text *s, size_t start, uint32_t options, const uint32_t limits[8], uint32_t max,
+         Matches *into, Run *run, int stopAfter)
+{
+	uint32_t hdr[12], opts = options, window = 0;
+	size_t pos = start;
+	int status;
+
+	memset(run, 0, sizeof *run);
+	for (;;) {
+		status = scanW(h, s, pos, opts, limits, max, &window, hdr, into);
+		run->calls++;
+		if (status <= -1000) {
+			break;
+		}
+		run->flags |= hdr[4];
+		run->retries += hdr[9];
+		if (hdr[7] > run->worstUs) {
+			run->worstUs = hdr[7];
+		}
+		if (status != PC_FULL && status != PC_INCOMPLETE) {
+			break;
+		}
+		if (status == PC_INCOMPLETE && ++run->incomplete == stopAfter) {
+			break;
+		}
+		pos = hdr[1];
+		opts = (options & ~(uint32_t)PCRE2_NOTEMPTY_ATSTART) | hdr[2];
+		if (run->calls > 10000000) {
+			break;
+		}
+	}
+	return status;
+}
+
+/* a deterministic generator (xorshift64*) */
+static uint64_t rngState;
+
+static uint32_t
+rng(void)
+{
+	rngState ^= rngState >> 12;
+	rngState ^= rngState << 25;
+	rngState ^= rngState >> 27;
+	return (uint32_t)((rngState * UINT64_C(2685821657736338717)) >> 32);
+}
+
+/* the alphabets of the generated subjects */
+enum { K_LATIN1, K_UTF8, K_UTF8_INVALID, K_WIDE };
+
+/* a subject of about n units made of tokens of the alphabet kind: bytes
+   (kinds 0-2) in *b or units in *w; answers the length */
+static size_t
+genSubject(int kind, uint64_t seed, size_t n, uint8_t *b, uint32_t *w)
+{
+	static const char *const latin1[] = {
+		"a", "b", "ab", "aab", "w ", "word ", "Z1", "z2", "12", "3", "q", "x", "c", "d", " ", "\r\n", "\n", "\r",
+		"\xC9", "\xE9", "!", "bb", "cd", "\t"
+	};
+	static const char *const utf8[] = { "\xCE\xBB", "\xC3\xA9", "\xE6\x97\xA5", "\xF0\x9F\x98\x80" };
+	static const char *const invalid[] = { "\x80", "\xFF", "\xE2\x82", "\xC3" };
+	static const uint32_t wide[] = { 0x3BB, 0x65E5, 0x1F600, 0xC9, 0xE9, 0x301 };
+	size_t len = 0, nl = sizeof latin1 / sizeof latin1[0];
+
+	rngState = seed * UINT64_C(0x9E3779B97F4A7C15) + 1;
+	while (len < n) {
+		uint32_t r = rng() % 100;
+		const char *t;
+		size_t k;
+
+		if (kind == K_WIDE && r < 12) {
+			w[len++] = wide[rng() % (sizeof wide / sizeof wide[0])];
+			continue;
+		}
+		if ((kind == K_UTF8 || kind == K_UTF8_INVALID) && r < 12) {
+			t = utf8[rng() % 4];
+		} else if (kind == K_UTF8_INVALID && r < 18) {
+			t = invalid[rng() % 4];
+		} else {
+			t = latin1[rng() % nl];
+			if (kind != K_LATIN1 && kind != K_WIDE && (unsigned char)t[0] >= 0x80) {
+				t = "e";	/* raw Latin-1 is not UTF-8 */
+			}
+		}
+		for (k = 0; t[k] != 0; k++) {
+			if (kind == K_WIDE) {
+				w[len++] = (unsigned char)t[k];
+			} else {
+				b[len++] = (uint8_t)t[k];
+			}
+		}
+	}
+	return len;
+}
+
+typedef struct {
+	const char *pattern;
+	int mode;
+	uint32_t options;
+	uint32_t newline;
+	uint32_t matchOptions;
+	int kind;               /* K_* */
+	int windowable;
+	int jitDependent;       /* PCRE2's JIT and interpreter answer differently: no interpreter
+	                           reference, not in the digest ((*LIMIT_MATCH=) counts differently;
+	                           with MATCH_INVALID_UTF the JIT finds empty matches inside a
+	                           truncated sequence and at the end after one, "a\xE2\x82b" and
+	                           "a\xC3", that the interpreter does not) */
+} WindowCase;
+
+#define CRLF_ PCRE2_NEWLINE_CRLF
+#define ANYCRLF_ PCRE2_NEWLINE_ANYCRLF
+#define ANY_ PCRE2_NEWLINE_ANY
+static const WindowCase windowCases[] = {
+	{ "\\d+", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "\\bw\\w*", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(?<=a)b", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(?<=ab|c)d*", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(?m)^\\w", 0, 0, ANYCRLF_, 0, K_LATIN1, 1, 0 },
+	{ "(?m)^", 0, 0, ANYCRLF_, 0, K_LATIN1, 1, 0 },
+	{ "(?m)$", 0, 0, ANY_, 0, K_LATIN1, 1, 0 },
+	{ "", 0, 0, CRLF_, 0, K_LATIN1, 1, 0 },
+	{ "a*", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "x*", 0, 0, ANYCRLF_, 0, K_LATIN1, 1, 0 },
+	{ "Z\\d", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "z\\d", 0, PCRE2_CASELESS, 0, 0, K_LATIN1, 1, 0 },
+	{ "[xyz]+q?", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "a.*q", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "\\d+q", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(?m)^ab", 0, 0, CRLF_, 0, K_LATIN1, 1, 0 },
+	{ "ab|cd|wo", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(a|b)*?c", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "[\\x00-\\x0c]", 0, 0, ANYCRLF_, 0, K_LATIN1, 1, 0 },
+	{ "\\s", 0, 0, CRLF_, 0, K_LATIN1, 1, 0 },
+	{ "\\R", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(?=(\\w))", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "a\\Kb", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ "(?<n>\\w)\\k<n>", 0, 0, 0, 0, K_LATIN1, 1, 0 },
+	{ ".*x", 0, 0, ANYCRLF_, 0, K_LATIN1, 1, 0 },
+	{ "\\w+", 0, PCRE2_ENDANCHORED, 0, 0, K_LATIN1, 1, 0 },
+	{ "\\w+", 0, PCRE2_UCP, 0, 0, K_LATIN1, 1, 0 },
+	{ "(*LIMIT_MATCH=40)(a|b)*c", 0, 0, 0, 0, K_LATIN1, 1, 1 },
+	{ "a?", 0, 0, 0, PCRE2_NOTEMPTY, K_LATIN1, 1, 0 },
+	{ "(?m)^a", 0, 0, 0, PCRE2_NOTBOL, K_LATIN1, 1, 0 },
+	{ "\\w+", 1, PCRE2_UCP, 0, 0, K_UTF8, 1, 0 },
+	{ ".", 1, 0, ANYCRLF_, 0, K_UTF8, 1, 0 },
+	{ "", 1, 0, CRLF_, 0, K_UTF8, 1, 0 },
+	{ "(?<=\\x{3bb})\\w", 1, PCRE2_UCP, 0, 0, K_UTF8, 1, 0 },
+	{ "\\w+", 1, PCRE2_UCP | PCRE2_MATCH_INVALID_UTF, 0, 0, K_UTF8_INVALID, 1, 0 },
+	{ "", 1, PCRE2_MATCH_INVALID_UTF, 0, 0, K_UTF8_INVALID, 1, 1 },
+	{ "\\b", 1, PCRE2_UCP | PCRE2_MATCH_INVALID_UTF, 0, 0, K_UTF8_INVALID, 1, 1 },
+	{ "\\p{L}+", 2, PCRE2_UCP, 0, 0, K_WIDE, 1, 0 },
+	{ "(?i)\\x{e9}", 2, PCRE2_UCP, 0, 0, K_WIDE, 1, 0 },
+	{ "\\X", 3, PCRE2_UCP, 0, 0, K_WIDE, 1, 0 },
+	{ "", 3, 0, CRLF_, 0, K_WIDE, 1, 0 },
+	{ "(*COMMIT)a+b", 0, 0, 0, 0, K_LATIN1, 0, 0 },
+	{ "a+(*SKIP)b", 0, 0, 0, 0, K_LATIN1, 0, 0 },
+	{ "\\Gx", 0, 0, 0, 0, K_LATIN1, 0, 0 },
+	{ "(*NOTEMPTY_ATSTART)a*", 0, 0, 0, 0, K_LATIN1, 0, 0 },
+	{ "\\d", 0, PCRE2_FIRSTLINE, ANYCRLF_, 0, K_LATIN1, 0, 0 },
+	{ "^\\w+", 0, 0, 0, 0, K_LATIN1, 0, 0 },
+	{ ".*x", 0, PCRE2_DOTALL, 0, 0, K_LATIN1, 0, 0 }
+};
+
+/* windowed scans (W forced to 1, 2, 3, 64, and adaptive) answer exactly
+   what the unwindowed scan answers, and the PCRE2 reference loop */
+static void
+testWindowCases(Digest *d)
+{
+	static const uint32_t forcedWindows[] = { 1, 2, 3, 64, 0 };
+	size_t c, n = 2048;	/* the same in every lane: the answers go into the digest */
+	uint8_t *b = xmalloc(n + 8);
+	uint32_t *w = xmalloc((n + 8) * sizeof *w);
+	int windowedRuns = 0;
+
+	for (c = 0; c < sizeof windowCases / sizeof windowCases[0]; c++) {
+		const WindowCase *k = &windowCases[c];
+		int wide = k->mode >= 2, utf = k->mode == 1 || k->mode == 3, seed;
+		uint32_t pw[256], info[16], ctx[8], limits[8];
+		size_t plen;
+		const void *pu = caseUnits(k->pattern, wide, pw, &plen);
+		pc_text p = wide ? wideN(pw, plen) : bytesN(pu, plen, 0);
+		uint32_t refOptions = k->options | PCRE2_NEVER_BACKSLASH_C | (utf ? PCRE2_UTF : PCRE2_NEVER_UTF);
+		int64_t h;
+
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		ctx[0] = k->newline;
+		ctx[5] = 1;
+		h = pc_compile(&p, k->mode, k->options, ctx, info);
+		if (!isHandle(h)) {
+			check(0, "windows %zu: /%s/ does not compile: %lld", c, k->pattern, (long long)h);
+			continue;
+		}
+		check(((info[15] & PC_INFO_WINDOWABLE) != 0) == (k->windowable && expectJit == 0),
+		      "windows %zu: /%s/ windowable flag %#x", c, k->pattern, info[15]);
+		for (seed = 1; seed <= 2; seed++) {
+			size_t len = genSubject(k->kind, (uint64_t)(c * 7 + (size_t)seed), n, b, w), f;
+			pc_text s = wide ? wideN(w, len) : bytesN(b, len, k->mode == 1);
+			Matches unwindowed = { 0 }, ref = { 0 };
+			Run run;
+			int status, refStatus;
+
+			memcpy(limits, limitsDefault, sizeof limits);
+			limits[5] = PC_L_NOWINDOWS;
+			status = findAllW(h, &s, 0, k->matchOptions, limits, 7, &unwindowed, &run, 0);
+			check(!(run.flags & PC_H_WINDOWS), "windows %zu: /%s/ windowed with PC_L_NOWINDOWS", c, k->pattern);
+			if (!k->jitDependent) {
+				refStatus = wide ? reference32(pu, plen, refOptions, k->newline, w, len, 0, k->matchOptions, &ref)
+				                 : reference8(pu, plen, refOptions, k->newline, b, len, 0, k->matchOptions, &ref);
+				check(status == refStatus && msame(&unwindowed, &ref),
+				      "windows %zu: /%s/ seed %d unwindowed %d (%zu units), reference %d (%zu)", c, k->pattern, seed,
+				      status, unwindowed.n, refStatus, ref.n);
+				mfree(&ref);
+			}
+			for (f = 0; !k->jitDependent && f < unwindowed.n; f++) {
+				dput(d, unwindowed.u[f]);
+			}
+			if (!k->jitDependent) {
+				dput(d, status);
+				dput(d, (int64_t)unwindowed.n);
+			}
+			for (f = 0; f < sizeof forcedWindows / sizeof forcedWindows[0]; f++) {
+				Matches windowed = { 0 };
+				int st;
+
+				memcpy(limits, limitsDefault, sizeof limits);
+				pc_test_force_window(forcedWindows[f]);
+				limits[3] = forcedWindows[f] != 0 ? 0 : 1;	/* adaptive: 1 ms slices */
+				st = findAllW(h, &s, 0, k->matchOptions, limits, f % 2 ? 7 : 1000, &windowed, &run, 0);
+				pc_test_force_window(0);
+				check(st == status && msame(&windowed, &unwindowed),
+				      "windows %zu: /%s/ seed %d W %u: %d (%zu units), unwindowed %d (%zu)", c, k->pattern, seed,
+				      forcedWindows[f], st, windowed.n, status, unwindowed.n);
+				check(((run.flags & PC_H_WINDOWS) != 0) == (k->windowable && expectJit == 0),
+				      "windows %zu: /%s/ W %u: flags %#x", c, k->pattern, forcedWindows[f], run.flags);
+				windowedRuns += (run.flags & PC_H_WINDOWS) != 0;
+				mfree(&windowed);
+			}
+			mfree(&unwindowed);
+		}
+		pc_free(h);
+	}
+	printf("-- windows: %zu patterns x 2 subjects of %zu units, W 1 2 3 64 adaptive: %d windowed runs\n",
+	       sizeof windowCases / sizeof windowCases[0], n, windowedRuns);
+	free(b);
+	free(w);
+}
+
+/* window boundaries next to the end, CR LF and UTF-8 characters (S-m2):
+   every W from 1 to 5 gives the unwindowed answer */
+static void
+testWindowEdges(Digest *d)
+{
+	static const struct { const char *pattern; int mode; uint32_t newline; const char *subject; } cases[] = {
+		{ "(?m)^", 0, PCRE2_NEWLINE_ANYCRLF, "a\r" }, { "(?m)^", 0, PCRE2_NEWLINE_ANYCRLF, "a\r\n" },
+		{ "", 0, PCRE2_NEWLINE_CRLF, "\r\n\r\n" }, { "(?m)$", 0, PCRE2_NEWLINE_ANY, "\r" },
+		{ "[\\x00-\\x0c]", 0, PCRE2_NEWLINE_ANYCRLF, "ab\r\nc\r\n" }, { "", 1, PCRE2_NEWLINE_CRLF, "\xCE\xBB\r\n\xE6\x97\xA5" },
+		{ ".", 1, 0, "a\xF0\x9F\x98\x80" "b\xCE\xBB" }, { "(?m)^.", 1, PCRE2_NEWLINE_ANYCRLF, "\xCE\xBB\r\n\xCE\xBB\r" }
+	};
+	size_t c;
+	uint32_t wf;
+
+	for (c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+		pc_text p = bytes(cases[c].pattern), s = bytes(cases[c].subject);
+		uint32_t ctx[8], info[16], limits[8];
+		Matches ref = { 0 };
+		Run run;
+		int64_t h;
+		int status;
+
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		ctx[0] = cases[c].newline;
+		ctx[5] = 1;
+		s.isByteArray = cases[c].mode == 1;
+		h = pc_compile(&p, cases[c].mode, 0, ctx, info);
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[5] = PC_L_NOWINDOWS;
+		status = findAllW(h, &s, 0, 0, limits, 16, &ref, &run, 0);
+		dput(d, status);
+		dput(d, (int64_t)ref.n);
+		for (wf = 1; wf <= 5; wf++) {
+			Matches m = { 0 };
+			int st;
+
+			memcpy(limits, limitsDefault, sizeof limits);
+			limits[3] = 0;
+			pc_test_force_window(wf);
+			st = findAllW(h, &s, 0, 0, limits, 16, &m, &run, 0);
+			pc_test_force_window(0);
+			check(st == status && msame(&m, &ref), "window edges %zu: /%s/ W %u: %s, unwindowed %s", c,
+			      cases[c].pattern, wf, mshow(&m), mshow(&ref));
+			mfree(&m);
+		}
+		mfree(&ref);
+		pc_free(h);
+	}
+}
+
+/* the time of one call (header [7], microseconds) of h on s from start,
+   unwindowed, with the match limit of limits[0] */
+static uint32_t
+oneCallUs(int64_t h, const pc_text *s, size_t start, uint32_t matchLimit, int *status)
+{
+	uint32_t limits[8], hdr[12], window = 0;
+
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[0] = matchLimit;
+	limits[5] = PC_L_NOWINDOWS;
+	*status = scanW(h, s, start, 0, limits, 16, &window, hdr, NULL);
+	return hdr[7];
+}
+
+/* T(L): one start position at the match limit L (U4: ^(\w+\s?)*$ on 30 a
+   and a !), unwindowed; the code is compiled with the JIT when it works */
+static uint32_t
+tOfL(uint32_t matchLimit)
+{
+	char s30[40];
+	uint32_t info[16], us;
+	pc_text p = bytes("^(\\w+\\s?)*$"), s;
+	int64_t h = comp(&p, 0, 0, 1, info);
+	int status;
+
+	memset(s30, 'a', 30);
+	s30[30] = '!';
+	s30[31] = 0;
+	s = bytes(s30);
+	us = oneCallUs(h, &s, 0, matchLimit, &status);
+	check(status == PCRE2_ERROR_MATCHLIMIT, "T(L): %d", status);
+	pc_free(h);
+	return us;
+}
+
+/* window bounds (S-M1, P-M2): catastrophic positions after 10,000 cheap
+   ones with matches; the windowed calls answer what the unwindowed scan
+   answers, and no call takes longer than the slice + 2 T(L) */
+static void
+testWindowBounds(Digest *d)
+{
+	size_t cheap = 10000, n = cheap + 92, i;
+	char *subject = xmalloc(n + 1);
+	uint32_t info[16], limits[8], tl, slice = (uint32_t)(WASM ? 20000 : 50000);
+	Matches unwindowed = { 0 }, windowed = { 0 };
+	pc_text p = bytes("(\\d)|(a+)+b"), s;
+	Run run, ref;
+	int64_t h;
+	int status, st;
+
+	for (i = 0; i < cheap; i++) {
+		subject[i] = i % 100 == 0 ? '1' : 'c';	/* 100 matches, W grows between them */
+	}
+	memset(subject + cheap, 'a', 90);
+	subject[cheap + 90] = 'c';
+	subject[cheap + 91] = 'b';
+	subject[n] = 0;
+	s = bytesN(subject, n, 0);
+	h = comp(&p, 0, 0, 1, info);
+	tl = oneCallUs(h, &s, cheap, 0, &status);
+	check(status == PCRE2_ERROR_MATCHLIMIT, "window bounds: one catastrophic position answers %d", status);
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[5] = PC_L_NOWINDOWS;
+	status = findAllW(h, &s, 0, 0, limits, 65535, &unwindowed, &ref, 0);
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[3] = PC_UNSET32;	/* the default slice */
+	st = findAllW(h, &s, 0, 0, limits, 65535, &windowed, &run, 0);
+	check(status == PCRE2_ERROR_MATCHLIMIT && st == status && msame(&windowed, &unwindowed)
+	      && unwindowed.n == cheap / 100 * 6, "window bounds: %d (%zu matches), unwindowed %d (%zu)", st,
+	      windowed.n / 6, status, unwindowed.n / 6);
+	check(run.worstUs <= slice + 2 * tl + 5000, "window bounds: a call took %u us, slice %u + 2 T(L) %u",
+	      run.worstUs, slice, 2 * tl);
+	if (expectJit == 0) {
+		check((run.flags & PC_H_WINDOWS) && run.retries > 0, "window bounds: windows %#x, %u retries", run.flags,
+		      run.retries);
+	}
+	printf("-- window bounds: T(L) %.1f ms; windowed %d calls (%d INCOMPLETE, %u window retries), worst %.1f ms;"
+	       " unwindowed %d calls, worst %.1f ms\n", tl / 1000.0, run.calls, run.incomplete, run.retries,
+	       run.worstUs / 1000.0, ref.calls, ref.worstUs / 1000.0);
+	dput(d, status);
+	mfree(&unwindowed);
+	mfree(&windowed);
+	pc_free(h);
+	free(subject);
+}
+
+/* (\w+\s?)*$ (U4, P-m4): on 1.5 KiB with a 50 ms slice the same answer as
+   unsliced; the 16 KiB search with the JIT, stopped after 3 INCOMPLETE
+   answers, has no call longer than the slice + 2 T(L) */
+static void
+testRedos(Digest *d)
+{
+	size_t n = 1536, i;
+	char *subject = xmalloc((16 << 10) + 1);
+	uint32_t info[16], limits[8];
+	Matches sliced = { 0 }, whole = { 0 };
+	pc_text p = bytes("(\\w+\\s?)*$"), s;
+	Run run;
+	int64_t h = comp(&p, 0, 0, 1, info);
+	int status, st;
+
+	for (i = 0; i < n; i++) {
+		subject[i] = i % 11 == 10 ? '!' : 'a';
+	}
+	s = bytesN(subject, n, 0);
+	memcpy(limits, limitsDefault, sizeof limits);
+	limits[5] = PC_L_NOWINDOWS;
+	status = findAllW(h, &s, 0, 0, limits, 16, &whole, &run, 0);
+	limits[3] = 50;
+	limits[5] = 0;
+	st = findAllW(h, &s, 0, 0, limits, 16, &sliced, &run, 0);
+	check(status == PC_END && st == status && msame(&sliced, &whole) && whole.n > 0,
+	      "redos: 1.5 KiB sliced %d %s, unsliced %d %s", st, mshow(&sliced), status, mshow(&whole));
+	dput(d, status);
+	dput(d, (int64_t)whole.n);
+	mfree(&sliced);
+	mfree(&whole);
+	if (expectJit == 0) {
+		uint32_t tl = tOfL(0), slice = 50000;
+
+		n = 16 << 10;
+		for (i = 0; i < n; i++) {
+			subject[i] = i % 19 == 18 ? '!' : 'a';
+		}
+		s = bytesN(subject, n, 0);
+		memcpy(limits, limitsDefault, sizeof limits);
+		limits[3] = 50;
+		st = findAllW(h, &s, 0, 0, limits, 16, &sliced, &run, 3);
+		check(st == PC_INCOMPLETE && run.incomplete == 3 && run.worstUs <= slice + 2 * tl + 5000,
+		      "redos: 16 KiB with the JIT: %d after %d calls, worst %u us, slice + 2 T(L) %u", st, run.calls,
+		      run.worstUs, slice + 2 * tl);
+		printf("-- redos: 16 KiB (a x 18 !) with the JIT, 50 ms slices: %d calls to 3 INCOMPLETE, worst %.1f ms,"
+		       " T(L) %.1f ms\n", run.calls, run.worstUs / 1000.0, tl / 1000.0);
+		mfree(&sliced);
+	}
+	pc_free(h);
+	free(subject);
+}
+
+/* The strict context (PCRE2MatchContext strict: match limit 100,000, heap
+   4,096 KiB, the default slice) on the 16 KiB catastrophic searches, for
+   wasm lane 87's threshold (SPEC 6.3, section 10): the worst single call
+   of (1) U4's search, which the limit ends, and (2) a multiline variant
+   that matches once per line, so that an interpreter (wasm) search is
+   sliced; each stopped after 3 INCOMPLETE answers */
+static void
+testStrict(void)
+{
+	static const struct { const char *pattern; uint32_t newline; size_t word; int newlines; } cases[] = {
+		{ "(\\w+\\s?)*$", 0, 18, 0 }, { "(?m)(\\w+\\s?)*$", PCRE2_NEWLINE_ANYCRLF, 14, 1 }
+	};
+	size_t n = 16 << 10, i, c;
+	char *subject = xmalloc(n + 1);
+	uint32_t worst = 0, tl = tOfL(100000), slice = (uint32_t)(WASM ? 20000 : 50000);
+
+	for (c = 0; c < 2; c++) {
+		uint32_t ctx[8], info[16], limits[8] = { 100000, 0, 4096, PC_UNSET32, 0, 0, 0, 0 };
+		size_t period = cases[c].word + 1 + (size_t)cases[c].newlines;
+		pc_text p = bytes(cases[c].pattern), s;
+		Matches m = { 0 };
+		Run run;
+		int64_t h;
+		int st;
+
+		for (i = 0; i < n; i++) {
+			size_t k = i % period;
+
+			subject[i] = k < cases[c].word ? 'a' : k == cases[c].word ? '!' : '\n';
+		}
+		s = bytesN(subject, n, 0);
+		memcpy(ctx, ctxDefault, sizeof ctx);
+		ctx[0] = cases[c].newline;
+		ctx[5] = 1;
+		h = pc_compile(&p, 0, 0, ctx, info);
+		st = findAllW(h, &s, 0, 0, limits, 65535, &m, &run, 3);
+		printf("-- strict: /%s/ on 16 KiB of (a x %zu !%s): %d after %d calls (%d INCOMPLETE, %zu matches),"
+		       " worst call %.2f ms, flags %#x\n", cases[c].pattern, cases[c].word, cases[c].newlines ? " \\n" : "",
+		       st, run.calls, run.incomplete, m.n / 2, run.worstUs / 1000.0, run.flags);
+		check(run.worstUs <= slice + 2 * tl + 5000, "strict: /%s/ worst call %u us, slice + 2 T(L) %u",
+		      cases[c].pattern, run.worstUs, slice + 2 * tl);
+		if (cases[c].newlines && expectJit != 0) {	/* the interpreter takes more than 3 slices */
+			check(st == PC_INCOMPLETE && run.incomplete == 3 && m.n > 0, "strict: the multiline search %d %d",
+			      st, run.incomplete);
+		}
+		if (run.worstUs > worst) {
+			worst = run.worstUs;
+		}
+		mfree(&m);
+		pc_free(h);
+	}
+	printf("-- strict: T(100,000) %.2f ms, worst single call %.2f ms -> lane 87 threshold max(200 ms, 1.5 x) ="
+	       " %.0f ms\n", tl / 1000.0, worst / 1000.0, worst * 1.5 / 1000.0 > 200 ? worst * 1.5 / 1000.0 : 200.0);
+	free(subject);
+}
+
+static void
+testWindows(Digest *d)
+{
+	testWindowCases(d);
+	testWindowEdges(d);
+	testWindowBounds(d);
+	testRedos(d);
+	if (expectJit != 3) {
+		testStrict();
+	}
+}
+
+
 /*** Stack of a compile and a JIT compile nested to the cap (SPEC 3.7) ***/
 
 static size_t stackUsed;
@@ -1712,6 +2265,7 @@ main(int argc, char **argv)
 		testCorpus(d);
 		testLimits(d);
 		testScan(state == 0 ? &scan : &scanAgain);
+		testWindows(state == 0 ? &scan : &scanAgain);
 		expectJit = saved;
 		if (state == 1) {
 			pc_test_force_jit_state(-1);
