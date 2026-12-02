@@ -337,6 +337,26 @@ answerBoolean(int value)
 	                                                 : interpreterProxy->falseObject());
 }
 
+/* WebAssembly has no heartbeat thread: the interpreter reads the clock only
+ * every 2000 polls (src/common/heartbeat.c), so after a call that ran a whole
+ * time slice the timer and the end of the host's slice (WASM_SLICE_MS) would
+ * wait until the image has made that many sends and jumps.  After an
+ * INCOMPLETE answer the next poll reads the clock, as the heartbeat thread
+ * would have beaten during the call natively: a Delay that came due wakes its
+ * process, and the VM returns to the host (the page, the worker) when its
+ * slice is over (tests/wasm/lanes/87-pcre2.sh, slice).  Natively nothing. */
+static void
+sliceOver(int status)
+{
+#if defined(__EMSCRIPTEN__)
+	if (status == PC_INCOMPLETE) {
+		ioHeartbeatPollCountdown = 0;
+	}
+#else
+	(void)status;
+#endif
+}
+
 
 /*** The primitives ***/
 
@@ -537,6 +557,7 @@ primitiveScan(void)
 	if (isMisuse(status)) {
 		return failEngine(status);
 	}
+	sliceOver(status);
 	return answerInteger(status);
 }
 
@@ -595,6 +616,7 @@ primitiveSubstitute(void)
 		return failEngine(status);
 	}
 	memcpy(state.base, stateOut, sizeof stateOut);
+	sliceOver(status);
 	return answerInteger(status);
 }
 

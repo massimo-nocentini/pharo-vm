@@ -426,6 +426,9 @@ function audit(js, srcdir, prims) {
         expected.add('CMarkPlugin');
     if (/^FEATURE_PLUGIN_SIMDCSV:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('SimdCSVPlugin');
+    // (the PCRE2Plugin: PCRE2 10.49, both widths, PCRE2's interpreter; lane 87)
+    if (/^FEATURE_PLUGIN_PCRE2:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('PCRE2Plugin');
     if (/^FEATURE_PLUGIN_MATRIX2X3:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('Matrix2x3Plugin');
     if (/^FEATURE_PLUGIN_BMPREADWRITER:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
