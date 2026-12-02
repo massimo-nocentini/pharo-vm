@@ -81,8 +81,10 @@
 #
 # Licences: PCRE2 is BSD-3-Clause WITH PCRE2-exception (LICENCE.md), its JIT
 # compiler sljit BSD-2-Clause (deps/sljit/LICENSE).  Natively both are copied
-# next to the plugin as LICENSE.pcre2 and LICENSE.sljit (Contents/Resources
-# of the bundle on macOS), always: every native build has the JIT unless
+# next to the plugin as LICENSE.pcre2-plugin and LICENSE.sljit
+# (Contents/Resources of the bundle on macOS; not LICENSE.pcre2, which is the
+# cairo stack's notice for its own PCRE2 in the same directory and would
+# overwrite the plugin's copy at build time), always: every native build has the JIT unless
 # PCRE2_PLUGIN_JIT is OFF, and LICENCE.md refers to sljit's licence anyway.
 # On Emscripten the LICENSES of the fetch put both in
 # wasm/THIRD-PARTY-NOTICES.txt (cmake/emscripten/stage.cmake).
@@ -231,6 +233,6 @@ if(NOT EMSCRIPTEN)
     else()
         set(PHARO_PCRE2_LICENSE_DIR "${LIBRARY_OUTPUT_DIRECTORY}")
     endif()
-    configure_file(${pcre2_SOURCE_DIR}/LICENCE.md ${PHARO_PCRE2_LICENSE_DIR}/LICENSE.pcre2 COPYONLY)
+    configure_file(${pcre2_SOURCE_DIR}/LICENCE.md ${PHARO_PCRE2_LICENSE_DIR}/LICENSE.pcre2-plugin COPYONLY)
     configure_file(${pcre2_SOURCE_DIR}/deps/sljit/LICENSE ${PHARO_PCRE2_LICENSE_DIR}/LICENSE.sljit COPYONLY)
 endif()

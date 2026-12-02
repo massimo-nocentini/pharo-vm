@@ -5,7 +5,10 @@
 #
 # <vm-dir> holds the VM, pharo, and its plugins (build/vm of a native build,
 # the unzipped VM of a package, whose plugins are in lib/, or node/ of make
-# wasm); <image> is a Pharo 12 to 15 image, zipped or not.  The script works
+# wasm); <image> is a Pharo 12 to 15 image, zipped or not.  The script runs
+# <vm-dir>/pharo with LD_LIBRARY_PATH: it is for Linux and WebAssembly VMs
+# (on macOS only Pharo.app/Contents/MacOS on a case-insensitive file system
+# could pass for <vm-dir>, untested; not on Windows).  The script works
 # on a copy of the image in a directory of its own (PCRE2_WORK_DIR, or a new
 # one in TMPDIR), and:
 #
@@ -19,8 +22,9 @@
 #            'PCRE2: loaded, no plugin' must be printed;
 #   plugin   the image must find the plugin when PCRE2_EXPECT_PLUGIN is yes
 #            (by default when <vm-dir> or <vm-dir>/lib holds
-#            libPCRE2Plugin.so, .dylib, PCRE2Plugin.dll or
-#            libPCRE2Plugin.dll), and must not when it is no: the tests that
+#            libPCRE2Plugin.so, or <vm-dir>/Plugins libPCRE2Plugin.dylib),
+#            and must not when it is no; set it to yes for a VM whose plugin
+#            is elsewhere or builtin (WebAssembly), else it is any: the tests that
 #            need the plugin would else skip themselves, which the JUnit file
 #            counts as passes, and a run where everything skipped would pass
 #            as green;
@@ -43,7 +47,8 @@
 # (seconds a step may take, 3600 by default), and PCRE2_TESTDATA_DIR (the
 # testdata directory of PCRE2 10.49's sources, for PCRE2TestdataTest, which
 # skips itself without it; a native build has it in
-# build/vm/deps/pcre2/pcre2-10.49/testdata).
+# <build>/deps/pcre2/pcre2-10.49/testdata, build/deps/... after
+# cmake -B build, as run-c-tests.sh's default).
 #
 # docs/PCRE2.md (Tests):
 #   plugin      PCRE2_TESTDATA_DIR=<pcre2>/testdata sh run-st-tests.sh build/build/vm <image>
@@ -64,9 +69,10 @@ load_groups=${PCRE2_GROUPS:-'Core Tests'}
 expect=${PCRE2_EXPECT_PLUGIN:-}
 if test -z "$expect"; then
     expect=any
-    for f in libPCRE2Plugin.so libPCRE2Plugin.dylib PCRE2Plugin.dll libPCRE2Plugin.dll; do
-	if test -f "$VM_DIR/$f" || test -f "$VM_DIR/lib/$f"; then expect=yes; fi
-    done
+    if test -f "$VM_DIR/libPCRE2Plugin.so" || test -f "$VM_DIR/lib/libPCRE2Plugin.so" \
+	|| test -f "$VM_DIR/Plugins/libPCRE2Plugin.dylib"; then
+	expect=yes
+    fi
 fi
 case $expect in
 yes|no|any) ;;

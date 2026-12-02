@@ -481,9 +481,12 @@ jobs:
           grep -q '^PCRE2Plugin native 10\.49 1 jit ok' "$RUNNER_TEMP/pcre2.txt"
           PHARO_PCRE2_NO_JIT=1 probe | tee "$RUNNER_TEMP/pcre2-nojit.txt"
           grep -q '^PCRE2Plugin native 10\.49 1 interp ok' "$RUNNER_TEMP/pcre2-nojit.txt"
-          for f in libPCRE2Plugin.so LICENSE.pcre2 LICENSE.sljit; do
+          for f in libPCRE2Plugin.so LICENSE.pcre2-plugin LICENSE.sljit; do
             test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
           done
+          # PCRE2's LICENCE.md itself, not the cairo stack's LICENSE.pcre2 notice ('==> pcre2 ...')
+          first=$(head -n 1 "$RUNNER_TEMP/vm/lib/LICENSE.pcre2-plugin")
+          test "$first" = 'PCRE2 Licence' || { echo "LICENSE.pcre2-plugin starts with '$first'"; exit 1; }
           exported=$(nm -D --defined-only "$RUNNER_TEMP/vm/lib/libPCRE2Plugin.so")
           if grep -Eq ' (pcre2|pc|sljit)_' <<<"$exported"; then
             grep -E ' (pcre2|pc|sljit)_' <<<"$exported" | head -n 20
@@ -1003,9 +1006,12 @@ jobs:
           grep -q '^PCRE2Plugin native 10\.49 1 interp ok' "$RUNNER_TEMP/pcre2-nojit.txt"
           dylib=$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libPCRE2Plugin.dylib
           test -f "$dylib" || { echo "missing libPCRE2Plugin.dylib"; exit 1; }
-          for f in LICENSE.pcre2 LICENSE.sljit; do
+          for f in LICENSE.pcre2-plugin LICENSE.sljit; do
             test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
           done
+          # PCRE2's LICENCE.md itself, not the cairo stack's LICENSE.pcre2 notice ('==> pcre2 ...')
+          first=$(head -n 1 "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/LICENSE.pcre2-plugin")
+          test "$first" = 'PCRE2 Licence' || { echo "LICENSE.pcre2-plugin starts with '$first'"; exit 1; }
           exported=$(nm -gU "$dylib")
           if grep -Eq ' _+(pcre2|pc|sljit)_' <<<"$exported"; then
             grep -E ' _+(pcre2|pc|sljit)_' <<<"$exported" | head -n 20
@@ -1586,9 +1592,12 @@ jobs:
           if (-not ($out -match '^PCRE2Plugin native 10\.49 1 interp ok')) { exit 1 }
           Remove-Item Env:PHARO_PCRE2_NO_JIT
           if (-not ((Test-Path "$vm\PCRE2Plugin.dll") -or (Test-Path "$vm\libPCRE2Plugin.dll"))) { "missing PCRE2Plugin.dll"; exit 1 }
-          foreach ($f in 'LICENSE.pcre2', 'LICENSE.sljit') {
+          foreach ($f in 'LICENSE.pcre2-plugin', 'LICENSE.sljit') {
             if (-not (Test-Path "$vm\$f")) { "missing $f"; exit 1 }
           }
+          # PCRE2's LICENCE.md itself, not the cairo stack's LICENSE.pcre2 notice ('==> pcre2 ...')
+          $first = Get-Content "$vm\LICENSE.pcre2-plugin" -TotalCount 1
+          if ($first -ne 'PCRE2 Licence') { "LICENSE.pcre2-plugin starts with '$first'"; exit 1 }
 
       # The tables of the DLL (MSYS2's shell, LLVM's objdump of clang:p, else
       # binutils'): it exports primitiveScan, and neither exports nor imports
