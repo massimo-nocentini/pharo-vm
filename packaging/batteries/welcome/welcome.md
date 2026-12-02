@@ -30,6 +30,7 @@ Open this page again with **Help > Batteries**.
 | [SimdCSV](https://github.com/massimo-nocentini/simdcsv.st) | CSV read and written, with the protocol of NeoCSV |
 | [SimdUTF](https://github.com/massimo-nocentini/simdutf.st) | UTF-8, UTF-16, UTF-32 and Latin-1 transcoding and validation, and base64 |
 | [TimSort](https://github.com/massimo-nocentini/timsort.st) | CPython's stable, adaptive sort |
+| [PCRE2](https://github.com/massimo-nocentini/pcre2.st) | Regular expressions with PCRE2's own syntax: ByteStrings and WideStrings matched in place, without conversion, by its JIT natively |
 | [VM plugins' primitives](https://github.com/massimo-nocentini/vm-plugins-primitives.st) | Fused multiply-add, strtok, de Casteljau, and the generators of Knuth and Vigna |
 
 ### Network
@@ -52,13 +53,14 @@ The tests of the projects are in the image too. Some things to evaluate:
 SimdJSONReader fromString: '{"answer": [42, true, null]}'.
 SimdCSV rowsFrom: (String lf join: { 'a,b' . '1,2' }).
 #( 3 1 2 ) copy timSort.
+'due 2026-12-02' pcre2Substitute: '(\d+)-(\d+)-(\d+)' with: '$3/$2/$1'.
 ```
 
 ## The VM
 
 ### New plugins
 
-- **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
+- **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
 - **CairoPlugin**: Athens' calls of cairo as primitives (its image side is opt-in)
 - **WebDisplayPlugin**, **WebHostPlugin**, **WebFetchPlugin** and **WebSocketPlugin**, for the browser
 
@@ -79,6 +81,7 @@ Every library that the VM bundles or compiles in, with its version and the archi
 | cmark-gfm | 0.29.0.gfm.14 | [cmark-gfm-0.29.0.gfm.14.tar.gz](https://github.com/github/cmark-gfm/archive/refs/tags/0.29.0.gfm.14.tar.gz) | CMarkPlugin |
 | simdcsv | a9494a8 | [simdcsv-a9494a8.tar.gz](https://github.com/geofflangdale/simdcsv/archive/a9494a85c83525bb42ba368d8f9bcf3acf53a8d1.tar.gz) | SimdCSVPlugin |
 | timsort.c | fd70381 | [timsort.c-fd70381.tar.gz](https://github.com/massimo-nocentini/timsort.c/archive/fd70381039da47507984b9c1306914828871afbf.tar.gz) | TimSortPlugin (CPython's listsort) |
+| pcre2 | 10.49 | [pcre2-10.49.tar.bz2](https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2) | PCRE2Plugin (8 and 32 bits, the JIT) |
 | zlib | 1.4 | [zlib-1.4.tar.gz](https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz) | Linux, macOS; Windows: MSYS2 1.4-2 |
 | bzip2 | 1.0.8 | [bzip2-1.0.8.tar.gz](https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz) | Linux, macOS; Windows: MSYS2 1.0.8-4 |
 | libpng | 1.6.59 | [libpng-1.6.59.tar.gz](https://download.sourceforge.net/libpng/libpng-1.6.59.tar.gz) | Linux, macOS; Windows: MSYS2 1.6.59-2 |
@@ -88,7 +91,7 @@ Every library that the VM bundles or compiles in, with its version and the archi
 | pixman | 0.46.4 | [pixman-0.46.4.tar.gz](https://www.cairographics.org/releases/pixman-0.46.4.tar.gz) | Linux, macOS; Windows: MSYS2 0.46.4-3 |
 | cairo | 1.18.6 | [cairo-1.18.6.tar.xz](https://www.cairographics.org/releases/cairo-1.18.6.tar.xz) | Linux, macOS; Windows: MSYS2 1.18.6-2 |
 | libffi | 3.8.2 | [libffi-3.8.2.tar.gz](https://github.com/libffi/libffi/releases/download/v3.8.2/libffi-3.8.2.tar.gz) | Linux, macOS; Windows: MSYS2 3.8.2-1 |
-| PCRE2 | 10.49 | [pcre2-10.49.tar.bz2](https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2) | Linux, macOS; Windows: MSYS2 10.49-2 |
+| PCRE2 (in GLib, libgit2) | 10.49 | [pcre2-10.49.tar.bz2](https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2) | Linux, macOS; Windows: MSYS2 10.49-2 |
 | proxy-libintl | 0.5 | [proxy-libintl-0.5.tar.gz](https://github.com/frida/proxy-libintl/archive/refs/tags/0.5.tar.gz) | macOS |
 | GLib | 2.90.1 | [glib-2.90.1.tar.xz](https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz) | Linux, macOS; Windows: MSYS2's glib2 2.90.2-1 |
 | FriBidi | 1.0.18 | [fribidi-1.0.18.tar.xz](https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz) | Linux, macOS; Windows: MSYS2 1.0.18-1 |

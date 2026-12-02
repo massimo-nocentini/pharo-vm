@@ -10,7 +10,8 @@ few packages pass:
 	        UtilsPlugin's Smalltalk twin, and the plugin too when the VM has it),
 	        VM-Plugins-Primitives-Overrides-Tests (the methods of Pharo that the Overrides package runs on the
 	        primitives of the VM, against Pharo's own code; those of a plugin the VM has not skip), SimdCSV-Tests (its Smalltalk
-	        backend, and the plugin too when the VM has it; its slow tests skip), WebFetch-Tests and
+	        backend, and the plugin too when the VM has it; its slow tests skip), PCRE2-Tests (which skip
+	        without the PCRE2Plugin, but those of the unavailable case, the escapes and the options), WebFetch-Tests and
 	        WebFetch-Zinc-Tests (on a host made by the tests: those of a real fetch skip), CMark-Tests, CMark-Roassal-Tests
 	        and CMark-Calypso-Tests (whose tests that parse skip without the CMarkPlugin), Delimcc-Tests,
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
@@ -21,7 +22,7 @@ few packages pass:
 	        package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, SimdJSON-FFI-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
-	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them.
+	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2 must find its plugin.
 
 One line per failure and error, then
 
@@ -45,7 +46,7 @@ mode := (environment at: 'BATTERIES_SMOKE' ifAbsent: [ '' ]) trimBoth ifEmpty: [
 "1. a class or two of every project, the fork's RTree and Roassal"
 classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedTreeCollection #RTGridCollection
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
-	#SimdCSVReader #TimSort #TimSortSmalltalk #WebFetch #WebFetchZinc #WebFetchWebSocket #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
+	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #WebFetch #WebFetchZinc #WebFetchWebSocket #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
 	#MaterialIcons #MaterialSymbolsThemeIcons #PharoBatteriesWelcome ).
 classes do: [ :name |
@@ -65,7 +66,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	| canvas |
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
-		'simdcsv.st' 'simdutf.st' 'timsort.st' 'web-fetch.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
+		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'web-fetch.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
 		'Containers-Category' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
@@ -109,12 +110,22 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 (2.0 times: 3.0 plus: 1.0) = 7.0 ifFalse: [ problems add: 'Float>>times:plus: is not 7.0' ].
 ((Smalltalk globals at: #SimdCSV) rowsFrom: 'a,b' , String lf , '1,"x,y"') = #( #( 'a' 'b' ) #( '1' 'x,y' ) ) ifFalse: [
 	problems add: 'SimdCSV rowsFrom: does not read' ].
+"(PCRE2 has no Smalltalk engine: without its plugin it signals PCRE2Unavailable, and most of its tests skip)"
+(Smalltalk globals at: #PCRE2) in: [ :pcre2 |
+	pcre2 isAvailable
+		ifTrue: [
+			((pcre2 compile: '(\d+)') matchingRangesIn: 'a12b345') = { 2 to: 3. 5 to: 7 } ifFalse: [
+				problems add: 'PCRE2 matchingRangesIn: does not match' ] ]
+		ifFalse: [
+			mode = 'native' ifTrue: [ problems add: 'PCRE2 finds no PCRE2Plugin' ].
+			([ pcre2 compile: 'a'. false ] on: (Smalltalk globals at: #PCRE2Unavailable) do: [ :error | error return: true ])
+				ifFalse: [ problems add: 'PCRE2 compile: without the plugin does not signal PCRE2Unavailable' ] ] ].
 
 "(the Zinc adapter is loaded, not installed)"
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
 "3. the tests"
-suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'WebFetch-Tests'
+suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'WebFetch-Tests'
 	'WebFetch-Zinc-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' ).
 mode = 'native' ifTrue: [

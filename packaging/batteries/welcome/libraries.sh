@@ -13,8 +13,11 @@
 # The rows, in this order:
 #
 #   - the libraries compiled into the plugins on every platform: simdjson,
-#     simdutf, cmark-gfm, simdcsv and timsort.c, from their
-#     cmake/<name>.cmake (version and archive URL), with their plugin;
+#     simdutf, cmark-gfm, simdcsv, timsort.c and pcre2, from their
+#     cmake/<name>.cmake (version and archive URL; the extension of the
+#     archive from the URL), with their plugin; the PCRE2Plugin's pcre2 is
+#     a copy of its own of the cairo stack's PCRE2, whose row says where
+#     that one is (GLib, libgit2);
 #   - the cairo stack, from cmake/cairo-stack/pins.txt, in its order: the
 #     version and archive of the source line, its patches counted, the
 #     platforms that build it (Linux, macOS; Windows when it is a mingw
@@ -48,7 +51,7 @@ cmake_pin() {
     [ -f "$1" ] || die "no $1"
     awk -v p="$2" '
         function value(line) {
-            sub(/^[ \t]*set\([A-Z_]+[ \t]+/, "", line)
+            sub(/^[ \t]*set\([A-Z0-9_]+[ \t]+/, "", line)
             sub(/\).*$/, "", line)
             gsub(/"/, "", line)
             return line
@@ -74,7 +77,8 @@ table() {
         "simdutf simdutf PHARO_SIMDUTF SimdUTFPlugin" \
         "cmark-gfm cmark PHARO_CMARK CMarkPlugin" \
         "simdcsv simdcsv PHARO_SIMDCSV SimdCSVPlugin" \
-        "timsort.c timsort PHARO_TIMSORT TimSortPlugin (CPython's listsort)"
+        "timsort.c timsort PHARO_TIMSORT TimSortPlugin (CPython's listsort)" \
+        "pcre2 pcre2 PHARO_PCRE2 PCRE2Plugin (8 and 32 bits, the JIT)"
     do
         set -- $row
         name=$1 file=$2 prefix=$3
@@ -82,13 +86,21 @@ table() {
         into=$*
         pin=$(cmake_pin "$root/cmake/$file.cmake" "$prefix") || exit 2
         set -- $pin
-        echo "| $name | $1 | [$name-$1.tar.gz]($2) | $into |"
+        case $2 in
+        *.tar.bz2) ext=.tar.bz2 ;;
+        *.tar.xz) ext=.tar.xz ;;
+        *.zip) ext=.zip ;;
+        *) ext=.tar.gz ;;
+        esac
+        echo "| $name | $1 | [$name-$1$ext]($2) | $into |"
     done
     awk '
         BEGIN {
             split("freetype FreeType expat Expat glib GLib fribidi FriBidi harfbuzz HarfBuzz pango Pango " \
                   "poppler Poppler openssl OpenSSL pcre2 PCRE2 libjpeg-turbo libjpeg-turbo", a, " ")
             for (i = 1; i in a; i += 2) shown[a[i]] = a[i + 1]
+            # (the PCRE2Plugin has a copy of its own, in the rows of the plugins)
+            shown["pcre2"] = "PCRE2 (in GLib, libgit2)"
             # the MSYS2 package of a source pin, when the names differ
             package["glib"] = "glib2"; package["SDL2"] = "sdl2-compat"; package["SDL3"] = "sdl3"
             arch["ucrt64"] = "x86_64"; arch["clangarm64"] = "ARM64"

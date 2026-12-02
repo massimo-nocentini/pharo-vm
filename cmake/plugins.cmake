@@ -456,8 +456,8 @@ endif()
 # ByteStrings (Latin-1) and the 32-bit library for WideStrings, both matched in place; JIT natively,
 # the interpreter on Emscripten.  The Smalltalk side is pcre2.st (plugins/PCRE2Plugin/pcre2.st),
 # docs/PCRE2.md.  On by default on 64-bit targets, refused on 32-bit (answers hold SmallIntegers
-# above 2^30).  The native tree of make wasm configures and builds it too (about 25 s of CPU) and
-# takes the archive from WASM_DEPS_DIR, else GitHub, as cmark's and simdcsv's.
+# above 2^30).  The native tree of make wasm configures it too (it builds only the VMMaker targets,
+# not the plugin) and takes the archive from WASM_DEPS_DIR, else GitHub, as cmark's and simdcsv's.
 # C keeps the default visibility: the VM looks up the entry points; PCRE2 is hidden by its static
 # libraries' preset and the engine by PC_API.
 if(SIZEOF_VOID_P EQUAL 8)
