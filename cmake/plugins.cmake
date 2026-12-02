@@ -452,6 +452,40 @@ if(FEATURE_PLUGIN_SIMDCSV)
     set_target_properties(SimdCSVPlugin PROPERTIES C_STANDARD 99)
 endif()
 
+# PCRE2Plugin: regular expressions with PCRE2 10.49 (cmake/pcre2.cmake), the 8-bit library for
+# ByteStrings (Latin-1) and the 32-bit library for WideStrings, both matched in place; JIT natively,
+# the interpreter on Emscripten.  The Smalltalk side is pcre2.st (plugins/PCRE2Plugin/pcre2.st),
+# docs/PCRE2.md.  On by default on 64-bit targets, refused on 32-bit (answers hold SmallIntegers
+# above 2^30).  The native tree of make wasm configures and builds it too (about 25 s of CPU) and
+# takes the archive from WASM_DEPS_DIR, else GitHub, as cmark's and simdcsv's.
+# C keeps the default visibility: the VM looks up the entry points; PCRE2 is hidden by its static
+# libraries' preset and the engine by PC_API.
+if(SIZEOF_VOID_P EQUAL 8)
+    set(pharo_pcre2_default ON)
+else()
+    set(pharo_pcre2_default OFF)
+endif()
+option(FEATURE_PLUGIN_PCRE2 "Build the PCRE2Plugin (PCRE2 regular expressions, C)" ${pharo_pcre2_default})
+if(FEATURE_PLUGIN_PCRE2 AND NOT SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "FEATURE_PLUGIN_PCRE2 needs a 64-bit VM (void* is ${SIZEOF_VOID_P} bytes)")
+endif()
+if(FEATURE_PLUGIN_PCRE2)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/pcre2.cmake)
+    set(pc_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/PCRE2Plugin)
+    add_vm_plugin(PCRE2Plugin FALSE FALSE)              # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    # the engine: the files that include pcre2.h (never PCRE2's config.h nor pcre2_internal.h)
+    target_sources(PCRE2Plugin PRIVATE ${pc_dir}/src/engine/pcEngine.c)
+    target_include_directories(PCRE2Plugin BEFORE PRIVATE ${pharo_pcre2_gen})      # pcre2.h only
+    target_compile_definitions(PCRE2Plugin PRIVATE PCRE2_STATIC PHARO_PCRE2_VERSION="${PHARO_PCRE2_VERSION}")
+    target_link_libraries(PCRE2Plugin PRIVATE pharo_pcre2_8 pharo_pcre2_32)
+    if(PCRE2_PLUGIN_JIT AND NOT WIN32 AND NOT EMSCRIPTEN)
+        find_package(Threads REQUIRED)                  # sljit's allocator lock
+        target_link_libraries(PCRE2Plugin PRIVATE Threads::Threads)
+    endif()
+    target_compile_options(PCRE2Plugin PRIVATE -O2)
+    set_target_properties(PCRE2Plugin PROPERTIES C_STANDARD 99)        # no C_VISIBILITY_PRESET here
+endif()
+
 # CairoPlugin: Athens drawing through cairo without the FFI's callout, for the
 # package VM-Plugins-Primitives-Cairo of the submodule
 # plugins/UtilsPlugin/vm-plugins-primitives.st (docs/CairoPlugin.md).
