@@ -454,6 +454,43 @@ jobs:
           echo "$needed"
           case $needed in *libstdc++*|*libgcc_s*) echo "libSimdCSVPlugin.so needs the C++ library"; exit 1 ;; esac
 
+      # The PCRE2Plugin (C, cmake/pcre2.cmake): PCRE2 10.49 built twice into
+      # the plugin (8 bits for ByteStrings, 32 bits for WideStrings), static
+      # and hidden, with its JIT.  tests/ci-load.st (on the VMMaker image, no
+      # package: it compiles its own primitive methods) checks the known
+      # answers of primitiveInfo, primitiveCompile, primitiveScan of a
+      # ByteString and a WideString, primitiveSubstitute, a time-sliced
+      # catastrophic search (no call over 1 s) and a freed handle.  The JIT
+      # must work on every native job: 'interp' there means that the JIT was
+      # refused (docs/PCRE2.md, JIT and its fallback); then again with
+      # PHARO_PCRE2_NO_JIT=1, PCRE2's interpreter.  The licences of PCRE2 and
+      # of its JIT compiler sljit must be in the zip, next to the plugins;
+      # the plugin must export its primitives (default visibility: the VM
+      # finds them with dlsym) and none of PCRE2's, sljit's or the engine's
+      # names (the cairo stack's GLib has a PCRE2 of its own in the same
+      # process).  The symbol tables are read into variables first: grep -q
+      # in a pipe under pipefail could fail the condition by a SIGPIPE.
+      # shell: bash runs the step with pipefail, so that a VM that dies after
+      # printing fails the step
+      - name: Load the PCRE2Plugin of the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() { "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/PCRE2Plugin/tests/ci-load.st; }
+          probe | tee "$RUNNER_TEMP/pcre2.txt"
+          grep -q '^PCRE2Plugin native 10\.49 1 jit ok' "$RUNNER_TEMP/pcre2.txt"
+          PHARO_PCRE2_NO_JIT=1 probe | tee "$RUNNER_TEMP/pcre2-nojit.txt"
+          grep -q '^PCRE2Plugin native 10\.49 1 interp ok' "$RUNNER_TEMP/pcre2-nojit.txt"
+          for f in libPCRE2Plugin.so LICENSE.pcre2 LICENSE.sljit; do
+            test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
+          done
+          exported=$(nm -D --defined-only "$RUNNER_TEMP/vm/lib/libPCRE2Plugin.so")
+          if grep -Eq ' (pcre2|pc|sljit)_' <<<"$exported"; then
+            grep -E ' (pcre2|pc|sljit)_' <<<"$exported" | head -n 20
+            echo "libPCRE2Plugin.so exports names of PCRE2, sljit or the engine"; exit 1
+          fi
+          grep -q ' primitiveScan$' <<<"$exported" || { echo "libPCRE2Plugin.so does not export primitiveScan"; exit 1; }
+
       # The CairoPlugin (C, and the C++ engine of the SimdUTFPlugin for its
       # text, cmake/plugins.cmake): bound to the libcairo of the zip that the
       # image's FFI loads (one library, the same instance), it must draw a
@@ -948,6 +985,33 @@ jobs:
           grep -q '^SimdCSVPlugin native fallback .* forced fallback ok' "$RUNNER_TEMP/simdcsv-fallback.txt"
           test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libSimdCSVPlugin.dylib" || { echo "missing libSimdCSVPlugin.dylib"; exit 1; }
           test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/LICENSE.simdcsv" || { echo "missing LICENSE.simdcsv"; exit 1; }
+
+      # As on Linux: the JIT must work (it maps its code with MAP_JIT, which
+      # the hardened runtime refuses without the allow-jit entitlement:
+      # 'interp' here means exactly that, docs/PCRE2.md), and the
+      # interpreter with PHARO_PCRE2_NO_JIT=1.  The plugin is in
+      # Contents/MacOS/Plugins and the licences in Contents/Resources
+      # (cmake/pcre2.cmake); Mach-O names carry a leading underscore
+      - name: Load the PCRE2Plugin of the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() { "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/PCRE2Plugin/tests/ci-load.st; }
+          probe | tee "$RUNNER_TEMP/pcre2.txt"
+          grep -q '^PCRE2Plugin native 10\.49 1 jit ok' "$RUNNER_TEMP/pcre2.txt"
+          PHARO_PCRE2_NO_JIT=1 probe | tee "$RUNNER_TEMP/pcre2-nojit.txt"
+          grep -q '^PCRE2Plugin native 10\.49 1 interp ok' "$RUNNER_TEMP/pcre2-nojit.txt"
+          dylib=$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libPCRE2Plugin.dylib
+          test -f "$dylib" || { echo "missing libPCRE2Plugin.dylib"; exit 1; }
+          for f in LICENSE.pcre2 LICENSE.sljit; do
+            test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
+          done
+          exported=$(nm -gU "$dylib")
+          if grep -Eq ' _+(pcre2|pc|sljit)_' <<<"$exported"; then
+            grep -E ' _+(pcre2|pc|sljit)_' <<<"$exported" | head -n 20
+            echo "libPCRE2Plugin.dylib exports names of PCRE2, sljit or the engine"; exit 1
+          fi
+          grep -q ' _primitiveScan$' <<<"$exported" || { echo "libPCRE2Plugin.dylib does not export primitiveScan"; exit 1; }
 
       # As on Linux: the CairoPlugin bound to the libcairo of the zip (the
       # pinned cairo), in Contents/MacOS/Plugins with the other plugins, and
@@ -1499,6 +1563,52 @@ jobs:
           if (-not ((Test-Path "$vm\SimdCSVPlugin.dll") -or (Test-Path "$vm\libSimdCSVPlugin.dll"))) { "missing SimdCSVPlugin.dll"; exit 1 }
           if (-not (Test-Path "$vm\LICENSE.simdcsv")) { "missing LICENSE.simdcsv"; exit 1 }
 
+      # As on Linux, with the same PATH, on x64 and on arm64: the JIT must
+      # work, then the interpreter with PHARO_PCRE2_NO_JIT=1.  The plugin is
+      # PCRE2Plugin.dll, or libPCRE2Plugin.dll as MinGW names it, with the
+      # licences next to it
+      - name: Load the PCRE2Plugin of the zip
+        shell: pwsh
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          function Probe {
+            $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/PCRE2Plugin/tests/ci-load.st
+            if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
+            $out
+          }
+          $out = Probe
+          $out
+          if (-not ($out -match '^PCRE2Plugin native 10\.49 1 jit ok')) { exit 1 }
+          $env:PHARO_PCRE2_NO_JIT = '1'
+          $out = Probe
+          $out
+          if (-not ($out -match '^PCRE2Plugin native 10\.49 1 interp ok')) { exit 1 }
+          Remove-Item Env:PHARO_PCRE2_NO_JIT
+          if (-not ((Test-Path "$vm\PCRE2Plugin.dll") -or (Test-Path "$vm\libPCRE2Plugin.dll"))) { "missing PCRE2Plugin.dll"; exit 1 }
+          foreach ($f in 'LICENSE.pcre2', 'LICENSE.sljit') {
+            if (-not (Test-Path "$vm\$f")) { "missing $f"; exit 1 }
+          }
+
+      # The tables of the DLL (MSYS2's shell, LLVM's objdump of clang:p, else
+      # binutils'): it exports primitiveScan, and neither exports nor imports
+      # a name of PCRE2, sljit or the engine (a forgotten PCRE2_STATIC would
+      # dllexport PCRE2's API; a link against MSYS2's libpcre2-8-0.dll,
+      # which the zip has for GLib, would import it)
+      - name: Check the exports of the PCRE2Plugin
+        run: |
+          set -euo pipefail
+          t=$(cygpath -u "$RUNNER_TEMP")
+          dll=$t/vm/PCRE2Plugin.dll
+          test -f "$dll" || dll=$t/vm/libPCRE2Plugin.dll
+          objdump=$(command -v llvm-objdump || command -v objdump) || { echo "no objdump"; exit 1; }
+          tables=$("$objdump" -p "$dll")
+          if grep -Eq '\b(pcre2|pc|sljit)_' <<<"$tables"; then
+            grep -E '\b(pcre2|pc|sljit)_' <<<"$tables" | head -n 20
+            echo "$(basename "$dll") exports or imports names of PCRE2, sljit or the engine"; exit 1
+          fi
+          grep -q 'primitiveScan' <<<"$tables" || { echo "$(basename "$dll") does not export primitiveScan"; exit 1; }
+
       # As on Linux, with the same PATH: the CairoPlugin (CairoPlugin.dll, or
       # libCairoPlugin.dll as MinGW names it) bound to the libcairo of the
       # zip (MSYS2's build of the pinned cairo), with the C++ runtime DLLs of
@@ -1760,10 +1870,11 @@ jobs:
       # (with the submodules plugins/SimdJSONPlugin/simdjson.st,
       # plugins/SimdUTFPlugin/simdutf.st, plugins/TimSortPlugin/timsort.st,
       # plugins/UtilsPlugin/vm-plugins-primitives.st,
-      # plugins/CMarkPlugin/cmark-gfm.st and
-      # plugins/SimdCSVPlugin/simdcsv.st, the Smalltalk code that lanes 68,
-      # 69, 71, 73, 74, 75 and 77 of wasm-check load; 74 the packages of the
-      # CairoPlugin, from vm-plugins-primitives.st too)
+      # plugins/CMarkPlugin/cmark-gfm.st,
+      # plugins/SimdCSVPlugin/simdcsv.st and
+      # plugins/PCRE2Plugin/pcre2.st, the Smalltalk code that lanes 68, 69,
+      # 71, 73, 74, 75, 77, 79 and 87 of wasm-check load; 74 the packages of
+      # the CairoPlugin, from vm-plugins-primitives.st too)
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
