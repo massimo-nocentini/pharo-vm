@@ -16,3 +16,6 @@
 [submodule "plugins/UtilsPlugin/vm-plugins-primitives.st"]
 	path = plugins/UtilsPlugin/vm-plugins-primitives.st
 	url = https://github.com/massimo-nocentini/vm-plugins-primitives.st.git
+[submodule "plugins/PCRE2Plugin/pcre2.st"]
+	path = plugins/PCRE2Plugin/pcre2.st
+	url = https://github.com/massimo-nocentini/pcre2.st.git
