@@ -60,8 +60,8 @@
  * every character of Y: ltrim of 200,000 'a' with a set of 200,000 'b' then
  * 'a' took 117.8 s in one opcode.  These keep SQLite's code and answers and
  * look the characters up in a table (one byte) and a sorted array (longer
- * ones): O(|X| log |Y|); see trimFunction and unhexFunction.  The
- * one-argument forms are linear and stay SQLite's.
+ * ones): O((|X| + |Y|) log |Y|), the set sorted first; see trimFunction
+ * and unhexFunction.  The one-argument forms are linear and stay SQLite's.
  * Registered with SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, as
  * the built-ins behave: usable in indexes, views and triggers under
  * TRUSTED_SCHEMA off.  LIKE and GLOB stay SQLite's (section 10, Q6): their
@@ -765,8 +765,9 @@ compareU32(const void *a, const void *b)
    hex digit against every character of Y (strContainsChar, a scan of Y):
    O(|X| x |Y|).  Here Y's characters (decoded as SQLite decodes them, all
    nPass bytes, 0 bytes included) are a table of the values below 256 and a
-   sorted array of the others, searched by halves: O(|X| log |Y|).  The rest
-   is SQLite's code: X is read up to its first 0 byte; pairs of hex digits
+   sorted array of the others, searched by halves: O(|X| log |Y|) after an
+   O(|Y| log |Y|) sort.  The rest is SQLite's code: X is read up to its
+   first 0 byte; pairs of hex digits
    become bytes; a character of Y may stand between pairs, never inside one;
    anything else -> NULL; NULL X or Y -> NULL; SQLITE_TOOBIG when |X| / 2 + 1
    exceeds the connection's LENGTH limit. */
