@@ -19,3 +19,6 @@
 [submodule "plugins/PCRE2Plugin/pcre2.st"]
 	path = plugins/PCRE2Plugin/pcre2.st
 	url = https://github.com/massimo-nocentini/pcre2.st.git
+[submodule "plugins/SQLitePlugin/sqlite.st"]
+	path = plugins/SQLitePlugin/sqlite.st
+	url = https://github.com/massimo-nocentini/sqlite.st.git
