@@ -111,7 +111,7 @@ echo "vm: $vm ($("$vm" --version 2>/dev/null | head -n 1))"
 
 # the local checkouts given to load.st
 for key in ROASSAL VMPLUGINSPRIMITIVES SIMDJSON SIMDUTF SIMDCSV TIMSORT PCRE2 SQLITE LIBPANGOCAIRO LIBPOPPLER CMARK \
-    CONTAINERSESSENTIALS CONTAINERSCATEGORY DELIMCC MATERIALICONS; do
+    CONTAINERSESSENTIALS CONTAINERSCATEGORY DELIMCC MATERIALICONS FONTS; do
     repository=
     eval "repository=\${BATTERIES_$key:-}"
     case $repository in

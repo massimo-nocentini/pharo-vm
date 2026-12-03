@@ -285,7 +285,7 @@ On a first visit (nothing saved in this browser) to a site of several images, no
 A site of one image starts it at once, as before.
 The canvas follows the size of the page, and the world has its size in CSS pixels.
 On a high-density display the world draws in device pixels: the page reports the canvas in device pixels too, from which Pharo's world renderer takes `devicePixelRatio` for its `canvasScaleFactor`, as the desktop VMs do on a Retina display, and draws a Form that much larger, which the page shows one pixel per device pixel; it follows the ratio when the window moves to another screen, or with the zoom of the page.
-The world's text is drawn with FreeType, in the stock fonts of the image (Source Sans Pro and Source Code Pro): text beyond Latin-1, emphasis such as the strike-out of deprecated classes, and exact font sizes are drawn as natively.
+The world's text is drawn with FreeType, in the stock fonts of the image (Source Sans Pro and Source Code Pro), or in the fonts of fonts.st that the image uses (`FontsFamilySet inUse`: Google Sans Flex and Google Sans Code in the batteries image, [Batteries.md](Batteries.md)), which the preparation of the image for the world keeps (`OSWebDriver class>>#setUpFreeTypeFonts`): text beyond Latin-1, emphasis such as the strike-out of deprecated classes, and exact font sizes are drawn as natively.
 With cairo, Athens draws too: Roassal, the Canvas view of the Inspector, Epicea's Code Changes (whose graph Hiedra draws) and the color picker of the Settings.
 
 - The mouse buttons, the wheel and the keyboard reach the world as the events of a desktop window would (numbered as SDL2, the driver of the desktop VMs, numbers them).

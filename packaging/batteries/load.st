@@ -23,6 +23,8 @@
 	MaterialIcons        github://massimo-nocentini/material-icons.st:master/src SymbolsRoundedSmall SymbolsThemePack SymbolsTests
 	                     SymbolsProtocols SymbolsProtocolsTests,
 	                     then MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.
+	FontsST              github://massimo-nocentini/fonts.st:master/src          default (GoogleSans and Tests),
+	                     then GoogleSansFonts useAsDefault.
 
 Roassal comes first: Pharo 15 ships Roassal and RTree, which the forks replace, and the Roassal packages of
 LibPangoCairo and LibPoppler then build on the fork.  LibPangoCairo comes before LibPoppler, whose baseline
@@ -32,11 +34,15 @@ there.  CMark comes next: its renderer uses only the Roassal API of the stock im
 ContainersEssentials and ContainersCategory, which Delimcc needs, come before it for the same reason as LibPangoCairo:
 BaselineOfContainersEssentials names RoassalMN, VMPluginsPrimitives, LibPangoCairo and LibPoppler by the repositories
 above, which their locks hold (so a BATTERIES_<KEY> repository is the one they get, and Roassal is loaded once, by
-BaselineOfRoassalMN: nothing loads BaselineOfRoassal).  MaterialIcons comes last, with the Material Symbols at 16, 24
+BaselineOfRoassalMN: nothing loads BaselineOfRoassal).  MaterialIcons comes next, with the Material Symbols at 16, 24
 and 32 pixels, their pack of Pharo's icons, the symbols of the common method protocols in the browsers
 (MaterialProtocolSymbols) and their tests (not their 192-pixel masters, nor the Material Icons, nor the filled
 symbols), and the expression after it makes the pack the icons of the UI, every key in gray,
-the status keys of tests, errors and warnings too (monochrome): the image is saved with it.
+the status keys of tests, errors and warnings too (monochrome): the image is saved with it.  FontsST
+comes last, with Google Sans Flex and Google Sans Code with the glyphs of Noto fonts that they lack (Greek,
+Cyrillic, arrows, mathematical symbols; SIL Open Font License 1.1, their name tables record the change), embedded in
+the image, and its tests; the expression after it makes them the standard fonts: the UI in Google Sans Flex, code in
+Google Sans Code, at the point sizes of the stock image.
 
 After the projects, the package PharoBatteries-Welcome of welcome/ is installed, with the text welcome/welcome.md: the
 page that the image shows the first time that it is opened with a display (PharoBatteriesWelcome).
@@ -49,7 +55,8 @@ Environment:
 	BATTERIES_<KEY>          the repository of a project instead of the one above, any Metacello repository
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
 	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, WEBFETCH, LIBPANGOCAIRO,
-	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS
+	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
+	                         FONTS
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
@@ -58,7 +65,8 @@ Pharo ships BaselineOfRoassal and the Roassal and RTree packages, which Monticel
 asks whether to load the new versions over them (MCMergeOrLoadWarning), and the answer is Load (a plain resume
 would keep the methods of the image).  Any other warning is printed and resumed.  Any error stops the script with
 exit status 1, before the image is saved.  After the load: the fork's RTree must be there (RTNaryTreeCollection,
-and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons, no load may leave a new
+and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons, the standard fonts
+Google Sans Flex and Google Sans Code (GoogleSansFonts isDefault), no load may leave a new
 Undeclared variable, and one line per repository gives what was loaded:
 
 	Batteries project <name> <repository> groups <groups>
@@ -97,7 +105,8 @@ projects := {
 	{ 'CONTAINERSCATEGORY'. 'ContainersCategory'. 'github://massimo-nocentini/Containers-Category:master/src'. #( 'default' ) }.
 	{ 'DELIMCC'. 'Delimcc'. 'github://massimo-nocentini/delimcc.st:master'. #( 'default' ) }.
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
-		#( 'SymbolsRoundedSmall' 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' } }.
+		#( 'SymbolsRoundedSmall' 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
+	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'default' ). 'GoogleSansFonts useAsDefault.' } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
 projects := projects collect: [ :each |
 	| key repository groups |
@@ -181,6 +190,10 @@ line value: 'Batteries: installed PharoBatteries-Welcome' ]
 "The icons of the UI: the Material Symbols, in gray (ThemeIcons current would load the default pack when none is)"
 ((ThemeIcons classVarNamed: #Current) ifNil: [ '' ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
 	ifFalse: [ fail value: 'the icons of the UI are not MaterialSymbolsThemeIcons' ].
+
+"The standard fonts: Google Sans Flex, and Google Sans Code for code, embedded (so they need no file at the next start)"
+((Smalltalk globals at: #GoogleSansFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
+	ifFalse: [ fail value: 'the standard fonts are not Google Sans Flex and Google Sans Code' ].
 
 "Three are known, and only printed: classes of Pharo 12 that Pharo 15 has no more, in the fork of Roassal as
  upstream (RSThemedMapBuilder>>#showMenu: names ClyCommandRegistry, RSUMLPackageCalypso

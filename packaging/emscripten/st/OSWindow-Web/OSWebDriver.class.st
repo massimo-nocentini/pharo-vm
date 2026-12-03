@@ -113,10 +113,14 @@ OSWebDriver class >> setUpFonts [
 
 { #category : 'image setup' }
 OSWebDriver class >> setUpFreeTypeFonts [
-	"The fonts of the stock Pharo 12 and Pharo 15 images, which they embed, drawn by FreeType. An image of version 1 of this package has bitmap fonts instead, which turning FreeType on again does not change: so set each standard font, as the stock images have it"
+	"The fonts of the stock Pharo 12 and Pharo 15 images, which they embed, drawn by FreeType. An image of version 1 of this package has bitmap fonts instead, which turning FreeType on again does not change: so set each standard font, as the stock images have it.
+
+	An image whose standard fonts are a set of families of fonts.st (FontsFamilySet inUse: Google Sans Flex and Google Sans Code in the batteries image), which the image embeds as it does Source Sans Pro, keeps them: set them again (FontsFamilySet class>>#useAsDefault), at the same sizes as the stock fonts. This needs no new version of the package: the build prepares the batteries image with it, and the page prepares again only an image of an older version, which keeps the fonts of fonts.st that its user chose, if any"
 
 	| sans code |
 	FreeTypeSystemSettings loadFt2Library: true.
+	((Smalltalk globals at: #FontsFamilySet ifAbsent: [ nil ]) ifNotNil: [ :sets | sets inUse ])
+		ifNotNil: [ :set | ^ set useAsDefault ].
 	sans := 'Source Sans Pro'.
 	code := 'Source Code Pro'.
 	StandardFonts

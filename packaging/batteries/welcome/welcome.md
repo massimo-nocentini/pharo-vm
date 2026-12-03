@@ -21,6 +21,7 @@ Open this page again with **Help > Batteries**.
 | [LibPangoCairo](https://github.com/massimo-nocentini/libpangocairo.st) | GLib, Pango and PangoCairo: text layout in any script, as Roassal shapes too |
 | [LibPoppler](https://github.com/massimo-nocentini/libpoppler.st) | PDF documents: their text, and their pages as Forms and Roassal shapes |
 | [MaterialIcons](https://github.com/massimo-nocentini/material-icons.st) | The Material Symbols, the icons of this image, and symbols of the method protocols |
+| [Fonts](https://github.com/massimo-nocentini/fonts.st) | Google Sans Flex and Google Sans Code, the fonts of this image, with the Greek, Cyrillic, arrows and mathematical symbols of Noto fonts that they lack, under the SIL Open Font License 1.1 (their name tables say so: "with Noto glyphs added (fonts.st)"); `FontsFamilySet restorePharoDefaults` puts Source Sans Pro back |
 
 ### Data
 

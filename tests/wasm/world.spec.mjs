@@ -116,7 +116,10 @@ function wrongFonts(p, fonts) {
     const cls = p.fonts[which];
     if (freetype ? cls !== 'FreeTypeFont' : !cls || cls === 'FreeTypeFont') wrong.push(which + ' ' + cls);
   }
-  if (freetype && p.fonts.family !== 'Source Sans Pro') wrong.push('family ' + p.fonts.family);
+  // (an image with the Google Sans fonts of fonts.st, GoogleSansFonts, the batteries one, keeps them; the others have the stock fonts)
+  const googleSans = (p.fonts.sets || []).includes('GoogleSansFonts');
+  if (freetype && p.fonts.family !== (googleSans ? 'Google Sans Flex' : 'Source Sans Pro')) wrong.push('family ' + p.fonts.family);
+  if (freetype && googleSans && p.fonts.codeFamily !== 'Google Sans Code') wrong.push('code family ' + p.fonts.codeFamily);
   if (p.glyphs !== freetype) wrong.push('glyphs for \u03bb\u2192 ' + p.glyphs);
   return wrong.length ? `not the ${fonts} fonts of the build: ${wrong.join(', ')}` : '';
 }

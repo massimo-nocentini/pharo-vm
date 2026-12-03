@@ -3,8 +3,9 @@
 	[BATTERIES_SMOKE=native] pharo --headless Pharo15-batteries.image --no-default-preferences st --no-source packaging/batteries/smoke.st
 
 The image starts again (so the save of load.st left nothing running), has the classes of every project and the RTree
-of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are the Material Symbols in gray, its facades answer in Smalltalk, and the tests of a
-few packages pass:
+of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are the Material Symbols in gray, its facades answer in Smalltalk, its standard fonts are
+Google Sans Flex and Google Sans Code (drawn by FreeType with glyphs for a lambda and an arrow, when FreeType is on), and the
+tests of a few packages pass:
 
 	basic (any VM, the default): RTree-Tests, TimSort-Smalltalk-Tests, VM-Plugins-Primitives-Tests (the
 	        UtilsPlugin's Smalltalk twin, and the plugin too when the VM has it),
@@ -18,10 +19,11 @@ few packages pass:
 	        and CMark-Calypso-Tests (whose tests that parse skip without the CMarkPlugin), Delimcc-Tests,
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
 	        MaterialSymbols-Tests (which put the gray pack back after each test) and
-	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers): CMark-Calypso-Tests
-	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), and the last two
-	        when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests), and the
-	        package is not there;
+	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers), FontsST-Tests (Google
+	        Sans Flex and Google Sans Code, which put the standard fonts back after each test): CMark-Calypso-Tests
+	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
+	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
+	        and FontsST-Tests when BATTERIES_FONTS_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, SimdJSON-FFI-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
 	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2 and SQLite must find their plugins.
@@ -50,7 +52,7 @@ classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedT
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #WebFetch #WebFetchZinc #WebFetchWebSocket #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
-	#MaterialIcons #MaterialSymbolsThemeIcons #PharoBatteriesWelcome ).
+	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #GoogleSansFonts #PharoBatteriesWelcome ).
 classes do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
 (MCWorkingCopy allWorkingCopies select: [ :copy | copy packageName beginsWith: 'RTree' ]) do: [ :copy |
@@ -69,7 +71,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
 		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'web-fetch.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
-		'Containers-Category' ) do: [ :name |
+		'Containers-Category' 'fonts.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
 	canvas := RSCanvas new extent: 760 @ 620; yourself.
@@ -105,6 +107,21 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 			((form bits anySatisfy: [ :pixel | (pixel bitShift: -24) > 0 ]) and: [
 				(form bits reject: [ :pixel | (pixel bitShift: -24) = 0 ]) allSatisfy: [ :pixel |
 					(pixel bitAnd: 16rFFFFFF) = gray ] ]) ifFalse: [ problems add: 'the icon ' , key , ' is not gray' ] ] ].
+
+"the standard fonts, as load.st left them: Google Sans Flex, and Google Sans Code for code; drawn by FreeType (on any VM
+ that has it: the fonts are in the image), with glyphs for a lambda and an arrow, which the Google fonts lack"
+(Smalltalk globals at: #GoogleSansFonts ifAbsent: [ nil ]) ifNotNil: [ :fonts |
+	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Google Sans Flex and Google Sans Code' ].
+	fonts isFreeTypeAvailable ifTrue: [
+		{ StandardFonts defaultFont -> 'Google Sans Flex'. StandardFonts codeFont -> 'Google Sans Code'. StandardFonts menuFont -> 'Google Sans Flex' }
+			do: [ :each |
+				| font |
+				font := each key realFont.
+				((font isKindOf: FreeTypeFont) and: [ font familyName = each value ])
+					ifFalse: [ problems add: 'the font ' , each key printString , ' is drawn by ' , font printString ]
+					ifTrue: [
+						(#( 16r3BB 16r2192 ) allSatisfy: [ :code | (font face ffiGetCharIndex: code) ~= 0 ]) ifFalse: [
+							problems add: each value , ' has no glyph for a lambda or an arrow' ] ] ] ] ].
 
 "2. the facades, in Smalltalk on any VM"
 (#( 3 1 2 ) copy timSort: [ :a :b | a <= b ]) = #( 1 2 3 ) ifFalse: [ problems add: 'timSort: does not sort' ].
@@ -142,7 +159,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 "3. the tests"
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
-	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' ).
+	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'SimdJSON-FFI-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
@@ -151,10 +168,12 @@ mode = 'native' ifTrue: [
 optional := Dictionary new.
 #( #( 'BATTERIES_CMARK_GROUPS' 'CalypsoTests' 'CMark-Calypso-Tests' )
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsTests' 'MaterialSymbols-Tests' )
-	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' ) ) do: [ :each |
+	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' )
+	#( 'BATTERIES_FONTS_GROUPS' 'Tests' 'FontsST-Tests' ) ) do: [ :each |
 		| groups |
 		groups := (environment at: each first ifAbsent: [ '' ]) substrings: ' '.
-		(groups notEmpty and: [ (groups includes: each second) not ]) ifTrue: [ optional at: each third put: each first ] ].
+		(groups notEmpty and: [ (groups includes: each second) not and: [ (groups includes: 'default') not ] ])
+			ifTrue: [ optional at: each third put: each first ] ].
 run := passed := skipped := failed := errors := 0.
 suites do: [ :packageName |
 	| package classes suite result ms |

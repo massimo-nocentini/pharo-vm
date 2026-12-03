@@ -23,7 +23,8 @@
 // of a US layout, as world.js does, and hands them and the resizes and
 // pastes to PharoDisplay.onMessage, between slices, as vm-worker.js does.
 // It runs the world through its fonts (those of manifest.fonts: FreeType,
-// with glyphs for a lambda and an arrow, or bitmap fonts), its menus, a
+// with glyphs for a lambda and an arrow, in Google Sans Flex and Google Sans Code
+// for an image that has them, the batteries one, or bitmap fonts), its menus, a
 // Playground, print it, the clipboard, a resize, a burst of events, Stop
 // during a busy UI process and a save request, prints every case and a
 // table of timings (first frame, click, keystroke, resize, Stop and save,
@@ -409,8 +410,13 @@ const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.f
       const cls = p.fonts[which];
       assert(freetype ? cls === 'FreeTypeFont' : cls && cls !== 'FreeTypeFont', `the ${which} font is drawn by ${cls}`);
     }
-    if (freetype) assert(p.fonts.family === 'Source Sans Pro', 'the family of the default font: ' + p.fonts.family);
+    // (an image with the Google Sans fonts of fonts.st, GoogleSansFonts, the batteries one, keeps them: its UI font and its code font, which
+    // have the glyphs too; the others have the stock fonts, Source Sans Pro)
+    const googleSans = (p.fonts.sets || []).includes('GoogleSansFonts');
+    if (freetype) assert(p.fonts.family === (googleSans ? 'Google Sans Flex' : 'Source Sans Pro'), 'the family of the default font: ' + p.fonts.family);
+    if (freetype && googleSans) assert(p.fonts.codeFamily === 'Google Sans Code', 'the family of the code font: ' + p.fonts.codeFamily);
     assert(p.glyphs === freetype, `glyphs for \u03bb\u2192: ${p.glyphs}`);
+    if (googleSans) assert(p.codeGlyphs === freetype, `glyphs for \u03bb\u2192 in the code font: ${p.codeGlyphs}`);
   });
 
   await check('5 a click on Browse in the menubar opens its menu, which the next frames paint', async () => {
