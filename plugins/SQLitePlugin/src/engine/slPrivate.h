@@ -84,6 +84,7 @@ typedef struct {
 	int64_t attached;            /* the plugin's ATTACHED limit (0 at open: no ATTACH of a file); SQLite's
 	                                own limit is max(1, attached), see slConn.c */
 	uint32_t index;              /* its slot */
+	int internalAttach;          /* sl_deserialize's own ATTACH is running (the authorizer allows it) */
 } sl_conn;
 
 
@@ -109,6 +110,9 @@ typedef struct {
 	uint64_t columnsHash;        /* of the column names and declared types */
 	uint64_t rowsThisExecution;
 	uint64_t carriedUs;          /* time of failed attempts (R12) */
+	/* per-backup state (slBlob.c) */
+	uint8_t finished;            /* a step answered DONE or a fatal error: no longer counted by its
+	                                destination's backupDestinations */
 } sl_slot;
 
 SL_API extern sl_slot *sl_slots;
@@ -146,6 +150,10 @@ SL_API void sl_disarm(sl_conn *c);
 
 /*** Statements (slStmt.c) ***/
 
+/* a value as fetch delivers it in replace mode (NULL: an absent value, SL_NULL); 0, or 1 when SQLite
+   could not give the text or blob (no memory) */
+SL_API int sl_value_of(sqlite3_value *v, sl_value *out);
+
 SL_API void sl_stmt_shutdown(void);               /* frees the row buffer */
 
 
@@ -160,6 +168,7 @@ SL_API int sl_register_functions(sqlite3 *db);    /* instr and replace in linear
 /*** Typed configuration wrappers (slEngine.c, rule R10) ***/
 
 SL_API int sl_db_config_int(sqlite3 *db, int op, int value, int *out);
+SL_API int sl_session_config_int(sqlite3_session *session, int op, int *value);
 
 
 /*** The clock (slClock.c) ***/

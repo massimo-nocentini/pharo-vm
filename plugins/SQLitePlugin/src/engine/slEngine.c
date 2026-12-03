@@ -44,6 +44,12 @@ sl_db_config_int(sqlite3 *db, int op, int value, int *out)
 	return sqlite3_db_config(db, op, (int)value, (int *)out);
 }
 
+SL_API int
+sl_session_config_int(sqlite3_session *session, int op, int *value)
+{
+	return sqlite3session_object_config(session, op, (void *)value);
+}
+
 
 #ifdef SL_TESTING
 /*** A failing allocator for the tests: SQLite's own, with the n-th call

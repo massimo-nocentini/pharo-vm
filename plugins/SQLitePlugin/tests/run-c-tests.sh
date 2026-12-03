@@ -49,6 +49,31 @@
 #                  browsers' worker model): the cases at the wasm clamps,
 #                  then the control (6,000 pairs) must trap with a
 #                  RangeError; needs --emsdk
+#   fuzzcheck      (--sqlite-src) SQLite's test/fuzzcheck.c over
+#                  test/fuzzdata1.db .. fuzzdata8.db (46,391 cases plus query
+#                  invariants), the harness files listed by main.mk's
+#                  FUZZCHECK_SRC, test/fuzzcheck.c and fuzzinvariants.c
+#                  copied and patched with tests/fixtures/fuzzcheck-casts.patch
+#                  (U1 3.8), built twice: with upstream's FUZZCHECK_OPT (read
+#                  from main.mk, sqlite3.c compiled with them) and with the
+#                  plugin's options (the engine lanes' sqlite3.o; the harness
+#                  gets SQLITE_OSS_FUZZ, SQLITE_STATIC_RANDOMJSON and
+#                  SQLITE_DECIMAL_MAX_DIGIT=1000, which only it reads);
+#                  natively (clang -O2) and, with --emsdk, in wasm (NODERAWFS):
+#                  each run must print "0 errors out of 46391 tests"
+#   sessionfuzz    (--sqlite-src) test/sessionfuzz.c (it includes sqlite3.c
+#                  and turns SQLITE_DEBUG on) with the plugin's options and
+#                  -DOMIT_ZLIB (the corpus is stored uncompressed), run over
+#                  test/sessionfuzz-data1.db (339 changesets) natively and
+#                  in wasm: "0 crashes", exit 0
+#   speedtest1     (--sqlite-src) test/speedtest1.c with the engine lanes'
+#                  sqlite3.o and tests/fixtures/speedtest1-shim.c (a stub of
+#                  the deprecated sqlite3_trace, which --trace alone calls):
+#                  --testset main,cte,rtree/20,orm,fp,json,star,app --verify
+#                  --nosync on a file database, natively and in wasm; exit 0,
+#                  and the verification hashes of the two must be equal;
+#                  times printed, never compared (rtree at 20 %: its two
+#                  verification queries take 64 s each at 100 %)
 #   cross-win      compile only: clang --target=x86_64-w64-mingw32 and
 #                  --target=aarch64-w64-mingw32 with the MSYS2 clangarm64
 #                  headers of --mingw-headers (-nostdlibinc), -std=c99
@@ -85,16 +110,20 @@
 #   R13 no function that holds the marker "R13: owned by SQLite" calls
 #       sqlite3_free (a buffer given to SQLite is SQLite's, whatever it
 #       answers)
-#   V   the --sqlite tree is the pin: the SHA256 of sqlite3.c and sqlite3.h
-#       equal tests/fixtures/sqlite-sources.sha256
+#   V   the --sqlite tree is the pin: the SHA256 of sqlite3.c, sqlite3.h
+#       and sqlite3ext.h equal tests/fixtures/sqlite-sources.sha256; with
+#       --sqlite-src, so do those of every file of that tree the lanes
+#       compile or read (the lines "src/...")
 #
 # Options:
 #   --sqlite DIR|ARCHIVE  an SQLite 3.54.1 amalgamation directory, or the
 #                  pinned archive (sqlite-amalgamation-3540100.zip, its SHA256
 #                  checked against cmake/sqlite.cmake, unpacked under --build);
 #                  default: the tree the --vm-build tree fetched
-#   --sqlite-src DIR|ARCHIVE  the full source tree (sqlite-src-3540100.zip),
-#                  for the lanes of work package 5; accepted, unused yet
+#   --sqlite-src DIR|ARCHIVE  the full source tree, or its archive
+#                  sqlite-src-3540100.zip (SHA256 pinned below, unpacked once
+#                  under --build): the lanes fuzzcheck, sessionfuzz and
+#                  speedtest1, which are skipped without it
 #   --vm-build DIR a configured native VM tree
 #   --emsdk DIR    the Emscripten SDK (engine-wasm); default: $EMSDK; without
 #                  it engine-wasm is skipped unless --only names it
@@ -114,6 +143,9 @@ set -e
 
 SQLITE_VERSION=3.54.1
 SQLITE_DIGITS=3540100
+# sqlite-src-3540100.zip (14,899,528 bytes), the archive whose SHA3-256
+# sqlite.org publishes (verified when it was downloaded, SPEC DEFAULT-24)
+SQLITE_SRC_SHA256=387e7f6cad4797b17848c07d453dc6606917bb356a6cfe5a3abafd38c240c71b
 
 SRCDIR=$(cd "$(dirname "$0")/.." && pwd)
 REPO=$(cd "$SRCDIR/../.." && pwd)
@@ -143,7 +175,8 @@ case $fuzzseconds in
 ''|*[!0-9]*) echo "run-c-tests: --fuzz-seconds takes a number, not '$fuzzseconds'" >&2; exit 2 ;;
 esac
 
-all_lanes="engine engine-gcc engine-uchar engine-asan engine-wasm stack-native stack-wasm cross-win"
+all_lanes="engine engine-gcc engine-uchar engine-asan engine-wasm stack-native stack-wasm"
+all_lanes="$all_lanes fuzzcheck sessionfuzz speedtest1 cross-win"
 # selected() matches whole comma-separated names: a blank or an empty name
 # would select nothing, and the run would pass with nothing run
 case $only in
@@ -294,13 +327,20 @@ rules() {
     nr13=$(grep -c 'R13: owned by SQLite' $sources /dev/null | awk -F: '{ n += $NF } END { print n + 0 }')
     # V: the pin
     if test -n "$sqlite"; then
-        if ! (cd "$sqlite" && sha256sum -c --quiet "$SRCDIR/tests/fixtures/sqlite-sources.sha256"); then
+        if ! grep -v '  src/' "$SRCDIR/tests/fixtures/sqlite-sources.sha256" | (cd "$sqlite" && sha256sum -c --quiet -); then
             echo "V: $sqlite differs from the pinned sources"
             bad=1
         fi
     fi
+    if test -n "$sqlitesrc"; then
+        if ! grep '  src/' "$SRCDIR/tests/fixtures/sqlite-sources.sha256" | sed 's|  src/|  |' \
+                | (cd "$sqlitesrc" && sha256sum -c --quiet -); then
+            echo "V: $sqlitesrc differs from the pinned sources"
+            bad=1
+        fi
+    fi
     if test $bad = 0; then
-        echo "R2 R3 R4 R6 R7 R10 R13 ($nr13 marked calls)${sqlite:+ V} ok"
+        echo "R2 R3 R4 R6 R7 R10 R13 ($nr13 marked calls)${sqlite:+ V}${sqlitesrc:+ (with the source tree)} ok"
     else
         echo "R FAILED"
         failed=1
@@ -345,6 +385,30 @@ if test -n "$sqlite"; then
     fi
 fi
 
+# the full source tree: a directory, or the pinned archive unpacked once
+if test -n "$sqlitesrc" && test -f "$sqlitesrc"; then
+    have=$(sha256sum "$sqlitesrc" | cut -d' ' -f1)
+    if test "$have" != "$SQLITE_SRC_SHA256"; then
+        echo "run-c-tests: $sqlitesrc is not the pinned source archive (SHA256 $have, pinned $SQLITE_SRC_SHA256)" >&2
+        exit 2
+    fi
+    archive=$(cd "$(dirname "$sqlitesrc")" && pwd)/$(basename "$sqlitesrc")
+    if test "$(cat "$build/sqlite-src-full/stamp" 2>/dev/null)" != "$have"; then
+        rm -rf "$build/sqlite-src-full"
+        mkdir -p "$build/sqlite-src-full"
+        (cd "$build/sqlite-src-full" && cmake -E tar xf "$archive")
+        echo "$have" > "$build/sqlite-src-full/stamp"
+    fi
+    sqlitesrc=$build/sqlite-src-full/sqlite-src-$SQLITE_DIGITS
+fi
+if test -n "$sqlitesrc"; then
+    if ! test -f "$sqlitesrc/test/fuzzcheck.c" || ! test -f "$sqlitesrc/main.mk"; then
+        echo "run-c-tests: $sqlitesrc is not SQLite's source tree (no test/fuzzcheck.c, main.mk)" >&2
+        exit 2
+    fi
+    sqlitesrc=$(cd "$sqlitesrc" && pwd)
+fi
+
 rules_failed=0
 if selected R; then
     rules
@@ -360,6 +424,8 @@ for lane in $all_lanes; do
         case $lane in
         cross-win) test -n "$mingw" || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
         engine-wasm|stack-wasm) test -n "$emsdk" || { echo "== $lane skipped: no --emsdk"; continue; } ;;
+        fuzzcheck|sessionfuzz|speedtest1)
+            test -n "$sqlitesrc" || { echo "== $lane skipped: no --sqlite-src"; continue; } ;;
         esac
     fi
     lanes="$lanes $lane"
@@ -532,6 +598,19 @@ wasm_tools() {
     fi
 }
 
+# wasm_optional: $emcc and $node of --emsdk when it has them, else emcc=
+# (the lanes of SQLite's corpora then skip their wasm half and say so)
+wasm_optional() {
+    emcc= node=
+    if test -n "$emsdk" && test -x "$emsdk/upstream/emscripten/emcc"; then
+        n=$(ls -d "$emsdk"/node/*/bin/node 2>/dev/null | sort -V | tail -n 1)
+        if test -x "$n"; then
+            emcc=$emsdk/upstream/emscripten/emcc
+            node=$n
+        fi
+    fi
+}
+
 # engine-wasm: one build, two links (NODERAWFS and MEMFS), two runs
 engine_wasm_lane() {
     wasm_tools engine-wasm || return 0
@@ -646,6 +725,202 @@ stack_wasm_lane() {
     stack_lane stack-wasm "$node" --liftoff-only --stack-size=900 "$dir/stacktest.js"
 }
 
+# upstream_list VARIABLE: the words of main.mk's "VARIABLE += \" or
+# "VARIABLE = \" blocks, $(TOP) replaced by the source tree, -DX="" by -DX=
+upstream_list() {
+    awk -v name="$1" -v top="$sqlitesrc" '
+        $1 == name && ($2 == "+=" || $2 == "=") { on = 1; $1 = ""; $2 = "" }
+        on { line = $0; more = sub(/\\[ \t]*$/, "", line)
+             gsub(/\$\(TOP\)/, top, line); gsub(/=""/, "=", line)
+             n = split(line, w, /[ \t]+/); for (i = 1; i <= n; i++) if (w[i] != "") print w[i]
+             if (!more) on = 0 }' "$sqlitesrc/main.mk"
+}
+
+# the engine lanes' objects of sqlite3.c with the plugin's options:
+# $native_sqlite and, with --emsdk, $wasm_sqlite
+plugin_sqlite_objects() {
+    sqlite_object "$build/engine/sqlite" clang "" || return 1
+    native_sqlite=$sqlite_object
+    wasm_sqlite=
+    if test -n "$emsdk" && test -x "$emsdk/upstream/emscripten/emcc"; then
+        sqlite_object "$build/engine-wasm/sqlite" "$emsdk/upstream/emscripten/emcc" -m64 "$sqliteflags_wasm" || return 1
+        wasm_sqlite=$sqlite_object
+    fi
+}
+
+# upstream_run NAME EXPECT COMMAND...: runs a test program, its log under
+# $build/<lane>/NAME.log; the lane fails unless the log holds EXPECT and the
+# exit status is 0
+upstream_run() {
+    uname=$1 uexpect=$2
+    shift 2
+    ulog=$dir/$uname.log
+    ustart=$(date +%s)
+    ustatus=0
+    "$@" > "$ulog" 2>&1 || ustatus=$?
+    if test $ustatus = 0 && grep -q -- "$uexpect" "$ulog"; then
+        echo "-- $uname: $(grep -- "$uexpect" "$ulog" | tail -n 1 | tr -s ' ') ($(( $(date +%s) - ustart )) s)"
+    else
+        tail -n 5 "$ulog"
+        echo "-- $uname: FAILED (exit $ustatus; log $ulog)"
+        lstatus=1
+    fi
+}
+
+fuzzcheck_lane() {
+    echo "== fuzzcheck"
+    dir=$build/fuzzcheck
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    lstatus=0
+    wasm_optional
+    # the two harness files, patched (U1 3.8)
+    rm -rf "$dir/patched"
+    mkdir -p "$dir/patched/test"
+    cp "$sqlitesrc/test/fuzzcheck.c" "$sqlitesrc/test/fuzzinvariants.c" "$dir/patched/test/"
+    if ! (cd "$dir/patched" && patch -s -p1 --no-backup-if-mismatch < "$SRCDIR/tests/fixtures/fuzzcheck-casts.patch"); then
+        echo "== fuzzcheck: FAILED: tests/fixtures/fuzzcheck-casts.patch does not apply"
+        failed=1
+        return 0
+    fi
+    fuzzopt=$(upstream_list FUZZCHECK_OPT | tr '\n' ' ')
+    harness=$(upstream_list FUZZCHECK_SRC | grep -v '^sqlite3\.c$' \
+        | sed -e "s|^$sqlitesrc/test/fuzzcheck\.c\$|$dir/patched/test/fuzzcheck.c|" \
+              -e "s|^$sqlitesrc/test/fuzzinvariants\.c\$|$dir/patched/test/fuzzinvariants.c|")
+    case " $fuzzopt " in *" -DSQLITE_OSS_FUZZ "*) ;; *) echo "== fuzzcheck: FAILED: main.mk gives no FUZZCHECK_OPT"; failed=1; return 0 ;; esac
+    test "$(echo "$harness" | grep -c 'patched/test/')" = 2 || { echo "== fuzzcheck: FAILED: FUZZCHECK_SRC"; failed=1; return 0; }
+    harnessopt="-DSQLITE_OSS_FUZZ -DSQLITE_STATIC_RANDOMJSON -DSQLITE_DECIMAL_MAX_DIGIT=1000"
+    inc="-I$sqlite -I$sqlitesrc/test -I$sqlitesrc/ext/recover"
+    {
+        plugin_sqlite_objects &&
+        sqlite_object "$dir/native-upstream" clang "" "-O2 -g0 $fuzzopt" && up_native=$sqlite_object &&
+        compile "$dir/native-upstream/harness" clang "-O2 -g0 $fuzzopt $inc" $harness &&
+        clang -O2 -o "$dir/native-upstream/fuzzcheck" $up_native $objects -lm -lpthread &&
+        compile "$dir/native-plugin/harness" clang "-O2 -g0 $options $harnessopt $inc" $harness &&
+        clang -O2 -o "$dir/native-plugin/fuzzcheck" $native_sqlite $objects -lm &&
+        if test -n "$emcc" && test -n "$wasm_sqlite"; then
+            sqlite_object "$dir/wasm-upstream" "$emcc" -m64 "-O2 -g0 $fuzzopt" && up_wasm=$sqlite_object &&
+            compile "$dir/wasm-upstream/harness" "$emcc" "-O2 -g0 -m64 $fuzzopt $inc" $harness &&
+            "$emcc" -O2 $wasm_link -sNODERAWFS=1 -o "$dir/wasm-upstream/fuzzcheck.js" $up_wasm $objects &&
+            compile "$dir/wasm-plugin/harness" "$emcc" "-O2 -g0 -m64 $options $harnessopt $inc" $harness &&
+            "$emcc" -O2 $wasm_link -sNODERAWFS=1 -o "$dir/wasm-plugin/fuzzcheck.js" $wasm_sqlite $objects
+        fi
+    } > "$dir/build.log" 2>&1 || {
+        tail -n 30 "$dir/build.log"
+        echo "== fuzzcheck: FAILED (build)"
+        failed=1
+        return 0
+    }
+    echo "-- fuzzcheck: built in $(( $(date +%s) - t0 )) s"
+    expect="0 errors out of 46391 tests"
+    upstream_run native-upstream "$expect" "$dir/native-upstream/fuzzcheck" "$sqlitesrc"/test/fuzzdata[1-8].db
+    upstream_run native-plugin "$expect" "$dir/native-plugin/fuzzcheck" "$sqlitesrc"/test/fuzzdata[1-8].db
+    if test -n "$emcc"; then
+        upstream_run wasm-upstream "$expect" "$node" "$dir/wasm-upstream/fuzzcheck.js" "$sqlitesrc"/test/fuzzdata[1-8].db
+        upstream_run wasm-plugin "$expect" "$node" "$dir/wasm-plugin/fuzzcheck.js" "$sqlitesrc"/test/fuzzdata[1-8].db
+    else
+        echo "-- fuzzcheck: wasm skipped (no --emsdk)"
+    fi
+    for f in "$dir"/*.log; do
+        test "$f" = "$dir/build.log" || grep -h 'invariants checked' "$f" | sed "s|^|-- $(basename "$f" .log): |"
+    done
+    if test $lstatus = 0; then
+        echo "== fuzzcheck: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== fuzzcheck: FAILED"
+        failed=1
+    fi
+}
+
+sessionfuzz_lane() {
+    echo "== sessionfuzz"
+    dir=$build/sessionfuzz
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    lstatus=0
+    wasm_optional
+    pids=
+    clang -O2 -g0 $options -DOMIT_ZLIB -I"$sqlite" -o "$dir/sessionfuzz" "$sqlitesrc/test/sessionfuzz.c" -lm \
+        > "$dir/build-native.log" 2>&1 &
+    pids=$!
+    if test -n "$emcc"; then
+        "$emcc" -O2 -g0 -m64 $options -DOMIT_ZLIB -I"$sqlite" $wasm_link -sNODERAWFS=1 -o "$dir/sessionfuzz.js" \
+            "$sqlitesrc/test/sessionfuzz.c" > "$dir/build-wasm.log" 2>&1 &
+        pids="$pids $!"
+    fi
+    for pid in $pids; do
+        wait $pid || lstatus=1
+    done
+    if test $lstatus != 0; then
+        cat "$dir"/build-*.log | tail -n 30
+        echo "== sessionfuzz: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    echo "-- sessionfuzz: built in $(( $(date +%s) - t0 )) s"
+    upstream_run native " 0 crashes" "$dir/sessionfuzz" run "$sqlitesrc/test/sessionfuzz-data1.db"
+    if test -n "$emcc"; then
+        upstream_run wasm " 0 crashes" "$node" "$dir/sessionfuzz.js" run "$sqlitesrc/test/sessionfuzz-data1.db"
+    else
+        echo "-- sessionfuzz: wasm skipped (no --emsdk)"
+    fi
+    if test $lstatus = 0; then
+        echo "== sessionfuzz: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== sessionfuzz: FAILED"
+        failed=1
+    fi
+}
+
+speedtest1_lane() {
+    echo "== speedtest1"
+    dir=$build/speedtest1
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    lstatus=0
+    wasm_optional
+    {
+        plugin_sqlite_objects &&
+        compile "$dir/native" clang "-O2 -g0 $options -DSQLITE_OS_KV_OPTIONAL -I$sqlite" "$sqlitesrc/test/speedtest1.c" \
+            "$SRCDIR/tests/fixtures/speedtest1-shim.c" &&
+        clang -O2 -o "$dir/speedtest1" $native_sqlite $objects -lm &&
+        if test -n "$emcc" && test -n "$wasm_sqlite"; then
+            compile "$dir/wasm" "$emcc" "-O2 -g0 -m64 $options -DSQLITE_OS_KV_OPTIONAL -I$sqlite" \
+                "$sqlitesrc/test/speedtest1.c" "$SRCDIR/tests/fixtures/speedtest1-shim.c" &&
+            "$emcc" -O2 $wasm_link -sNODERAWFS=1 -o "$dir/speedtest1.js" $wasm_sqlite $objects
+        fi
+    } > "$dir/build.log" 2>&1 || {
+        tail -n 30 "$dir/build.log"
+        echo "== speedtest1: FAILED (build)"
+        failed=1
+        return 0
+    }
+    echo "-- speedtest1: built in $(( $(date +%s) - t0 )) s"
+    sets="--testset main,cte,rtree/20,orm,fp,json,star,app --verify --nosync"
+    rm -f "$dir"/speedtest1-*.db*
+    upstream_run native "TOTAL" "$dir/speedtest1" $sets "$dir/speedtest1-native.db"
+    if test -n "$emcc"; then
+        upstream_run wasm "TOTAL" "$node" "$dir/speedtest1.js" $sets "$dir/speedtest1-wasm.db"
+        hn=$(grep '^Verification Hash:' "$dir/native.log" || true)
+        hw=$(grep '^Verification Hash:' "$dir/wasm.log" || true)
+        if test -n "$hn" && test "$hn" = "$hw"; then
+            echo "-- speedtest1: $hn (native and wasm)"
+        else
+            echo "-- speedtest1: FAILED: the verification hashes differ: native '$hn', wasm '$hw'"
+            lstatus=1
+        fi
+    else
+        echo "-- speedtest1: wasm skipped (no --emsdk)"
+    fi
+    rm -f "$dir"/speedtest1-*.db*
+    if test $lstatus = 0; then
+        echo "== speedtest1: ok ($(( $(date +%s) - t0 )) s)"
+    else
+        echo "== speedtest1: FAILED"
+        failed=1
+    fi
+}
+
 cross_win_lane() {
     echo "== cross-win"
     if test -z "$mingw" || ! test -f "$mingw/clangarm64/include/windows.h"; then
@@ -703,6 +978,9 @@ for name in $lanes; do
     engine-wasm) engine_wasm_lane ;;
     stack-native) stack_native_lane ;;
     stack-wasm) stack_wasm_lane ;;
+    fuzzcheck) fuzzcheck_lane ;;
+    sessionfuzz) sessionfuzz_lane ;;
+    speedtest1) speedtest1_lane ;;
     *) engine_lane $name ;;
     esac
 done

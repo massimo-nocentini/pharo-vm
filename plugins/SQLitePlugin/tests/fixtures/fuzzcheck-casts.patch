@@ -1,0 +1,32 @@
+The three casts of U1 section 3.8 (SPEC 5.1, lane fuzzcheck), applied by
+tests/run-c-tests.sh with `patch -p1` to copies of SQLite 3.54.1's
+test/fuzzcheck.c and test/fuzzinvariants.c in the build directory: the
+harness passes a bare 0 where sqlite3_db_config reads an int*, and in
+wasm64 a variadic int takes 4 bytes where SQLite reads 8 (fuzzcheck then
+traps "memory access out of bounds").  SQLite itself is not changed.
+
+--- a/test/fuzzcheck.c
++++ b/test/fuzzcheck.c
+@@ -1260,7 +1260,7 @@
+   int v = 0;
+   sqlite3_db_config(db, iSetting, -1, &v);
+   v = !v;
+-  sqlite3_db_config(db, iSetting, v, 0);
++  sqlite3_db_config(db, iSetting, v, (int*)0);
+ }
+ 
+ /* Invoke this routine to run a single test case */
+--- a/test/fuzzinvariants.c
++++ b/test/fuzzinvariants.c
+@@ -210,9 +210,9 @@
+     ** query is ambiguous and do not report a fault.
+     */
+     sqlite3_db_config(db, SQLITE_DBCONFIG_REVERSE_SCANORDER, -1, &iOrigRSO);
+-    sqlite3_db_config(db, SQLITE_DBCONFIG_REVERSE_SCANORDER, !iOrigRSO, 0);
++    sqlite3_db_config(db, SQLITE_DBCONFIG_REVERSE_SCANORDER, !iOrigRSO, (int*)0);
+     sqlite3_prepare_v2(db, sqlite3_sql(pStmt), -1, &pCk, 0);
+-    sqlite3_db_config(db, SQLITE_DBCONFIG_REVERSE_SCANORDER, iOrigRSO, 0);
++    sqlite3_db_config(db, SQLITE_DBCONFIG_REVERSE_SCANORDER, iOrigRSO, (int*)0);
+     if( eVerbosity>=2 ){
+       char *zSql = sqlite3_expanded_sql(pCk);
+       printf("invariant-validity-check #2:\n%s\n", zSql);

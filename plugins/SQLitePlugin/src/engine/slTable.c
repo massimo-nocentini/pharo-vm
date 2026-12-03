@@ -221,6 +221,7 @@ sl_slot_new(int kind, void *obj, uint32_t parentA, uint32_t parentB)
 	s->columnsHash = 0;
 	s->rowsThisExecution = 0;
 	s->carriedUs = 0;
+	s->finished = 0;
 	if (parentA != 0) {
 		linkChild(parentA, index + 1, 0);
 	}
@@ -259,7 +260,7 @@ sl_slot_free(uint32_t index)
 	}
 	if (a != NULL) {
 		a->live[s->kind]--;
-		if (s->kind == SL_KIND_BACKUP) {
+		if (s->kind == SL_KIND_BACKUP && !s->finished) {
 			a->backupDestinations--;
 		}
 	}

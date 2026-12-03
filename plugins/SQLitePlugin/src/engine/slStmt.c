@@ -563,6 +563,56 @@ readRow(sqlite3 *db, sqlite3_stmt *st, uint32_t ncols, uint32_t textMode, uint32
 }
 
 SL_API int
+sl_value_of(sqlite3_value *v, sl_value *out)
+{
+	memset(out, 0, sizeof *out);
+	out->type = SL_NULL;
+	if (v == NULL) {
+		return 0;
+	}
+	switch (sqlite3_value_type(v)) {
+	case SQLITE_INTEGER:
+		out->type = SL_INTEGER;
+		out->i = sqlite3_value_int64(v);
+		break;
+	case SQLITE_FLOAT:
+		out->type = SL_FLOAT;
+		out->d = sqlite3_value_double(v);
+		break;
+	case SQLITE_TEXT: {
+		sl_utf8_scan_t scan;
+
+		out->type = SL_TEXT;
+		out->p = sqlite3_value_text(v);
+		out->n = (size_t)sqlite3_value_bytes(v);
+		if (out->p == NULL) {
+			return 1;
+		}
+		out->textClass = sl_utf8_scan(out->p, out->n, &scan);
+		out->chars = scan.chars;
+		if (out->textClass == SL_UTF8_INVALID) {
+			sl_stat[SL_STAT_UTF8_REPLACED] += scan.invalid;
+		}
+		break;
+	}
+	case SQLITE_BLOB:
+		out->type = SL_BLOB;
+		out->p = sqlite3_value_blob(v);
+		out->n = (size_t)sqlite3_value_bytes(v);
+		if (out->p == NULL) {
+			if (out->n != 0) {
+				return 1;
+			}
+			out->p = "";
+		}
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
+SL_API int
 sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out)
 {
 	sl_conn *c = NULL;

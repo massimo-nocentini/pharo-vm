@@ -13,7 +13,9 @@
  *     open, section 10 Q2), unless the filename is '' (a temporary database:
  *     plain VACUUM attaches one internally, so VACUUM keeps working while
  *     ATTACH of a file and VACUUM INTO are refused; slConn.c keeps SQLite's
- *     own limit at >= 1 for that);
+ *     own limit at >= 1 for that) or sqlite3_deserialize is running its own
+ *     "ATTACH x AS <schema>", which only reopens an existing schema in
+ *     memory (slBlob.c sets the connection's internalAttach around it);
  *   - ATTACH of a file: URI whose vfs= is not one of the VFS of SPEC 3.6 or
  *     that sets nolock (CS-M12: the same checks as at open; immutable=1 is
  *     allowed).  The URI is parsed as sqlite3ParseUri does (%HH escapes,
@@ -197,8 +199,8 @@ sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const c
 		}
 		return SQLITE_OK;
 	case SQLITE_ATTACH:
-		if (arg1 != NULL && arg1[0] == 0) {
-			return SQLITE_OK;          /* a temporary database (VACUUM's own) */
+		if ((arg1 != NULL && arg1[0] == 0) || c->internalAttach) {
+			return SQLITE_OK;          /* a temporary database (VACUUM's own), or sqlite3_deserialize's */
 		}
 		if (c->attached == 0) {
 			return SQLITE_DENY;

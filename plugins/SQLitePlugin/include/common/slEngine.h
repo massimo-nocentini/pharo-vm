@@ -331,6 +331,137 @@ SL_API int sl_reset(int64_t stmt, int clear);
    maxRows times it), or SL_E_* */
 SL_API int64_t sl_statement_columns(int64_t stmt);
 
+/*** Backups, blobs, images (SPEC 3.10.7; slBlob.c) ***/
+
+/* Bytes the engine hands to the glue: p[0, n) valid until the next engine
+   call; `owned' (not NULL) must be given back with sl_bytes_free once the
+   glue has copied them (a failed copy may simply call again: every call
+   that answers bytes is stateless, R12) */
+typedef struct {
+	const uint8_t *p;
+	size_t n;
+	void *owned;
+} sl_bytes;
+SL_API void sl_bytes_free(sl_bytes *b);
+
+/* A backup of src's schema sName into dst's schema dName: a backup handle
+   (parents dst and src); SQLite's code (its message is dst's last error);
+   SL_TABLE_FULL; SL_BACKUP_DESTINATION when either connection is already
+   the destination of a live backup; SL_E_OPTION when dst and src are the
+   same connection.  While the backup is live, dst refuses every call that
+   runs SQL or SQLite I/O with SL_BACKUP_DESTINATION (CS-M1); a backup is
+   no longer live once a step answered DONE or a fatal error (SQLite then
+   never touches dst again), or once it is released. */
+SL_API int64_t sl_backup_init(int64_t dst, const char *dName, int64_t src, const char *sName);
+typedef struct {
+	int64_t remaining;      /* sqlite3_backup_remaining */
+	int64_t pageCount;      /* sqlite3_backup_pagecount */
+	uint64_t elapsedUs;
+} sl_backup_info;
+/* sqlite3_backup_step of 1..1024 pages (else SL_E_OPTION): 0 more to copy,
+   101 DONE, 5 or 6 (retry later), another code */
+SL_API int sl_backup_step(int64_t backup, int64_t pages, sl_backup_info *out);
+
+/* sqlite3_blob_open: a blob handle (parent db), SQLite's code, SL_TABLE_FULL
+   or SL_BACKUP_DESTINATION */
+SL_API int64_t sl_blob_open(int64_t db, const char *schema, const char *table, const char *column, int64_t rowid,
+                            int writable);
+/* sqlite3_blob_read and _write of count bytes at offset: SQLite's code (1
+   past the end, 4 when the row changed: the blob must then be released),
+   SL_BACKUP_DESTINATION, or SL_E_RANGE when offset or count is negative or
+   offset + count exceeds INT_MAX (the glue checks its ByteArray) */
+SL_API int sl_blob_read(int64_t blob, int64_t offset, void *dst, int64_t count);
+SL_API int sl_blob_write(int64_t blob, int64_t offset, const void *src, int64_t count);
+/* reopen: sqlite3_blob_reopen(rowid) first (its code in *reopenCode, 0
+   without); *bytes = sqlite3_blob_bytes; answers 0, SL_BACKUP_DESTINATION
+   (for a reopen) or SL_E_* */
+SL_API int sl_blob_info(int64_t blob, int reopen, int64_t rowid, int *reopenCode, int64_t *bytes);
+
+/* The image of a schema (sqlite3_serialize): first without a copy (the live
+   buffer of a deserialized, memdb database), else a copy owned by out.  0,
+   SQLITE_NOMEM, SQLITE_ERROR (no such schema), SL_BACKUP_DESTINATION */
+SL_API int sl_serialize(int64_t db, const char *schema, sl_bytes *out);
+/* Replaces schema (main or an attached one) by a copy of p[0, n) in memory
+   (FREEONCLOSE | RESIZEABLE, + READONLY): sqlite3_deserialize's code
+   (SQLite owns the copy whatever it answers), SQLITE_ERROR for temp or a
+   schema the connection does not have (SQLite is not called), SQLITE_NOMEM,
+   SL_BACKUP_DESTINATION */
+SL_API int sl_deserialize(int64_t db, const char *schema, const uint8_t *p, size_t n, int readOnly);
+
+
+/*** Sessions and changesets (SPEC 3.10.8, 3.12; slSession.c) ***/
+
+/* A session on db's schema (parent db; changeset_size enabled): a session
+   handle, SQLite's code, SL_TABLE_FULL or SL_BACKUP_DESTINATION */
+SL_API int64_t sl_session_create(int64_t db, const char *schema);
+/* sqlite3session_attach (table NULL: every table) */
+SL_API int sl_session_attach(int64_t session, const char *table);
+typedef struct {
+	int enabled, indirect, isEmpty;
+	int64_t memoryUsed, changesetSize;
+} sl_session_info;
+/* enable and indirect: -1 query, 0, 1 (else SL_E_OPTION); 0 or SL_E_* */
+SL_API int sl_session_config(int64_t session, int enable, int indirect, sl_session_info *out);
+/* the session's changeset (or patchset): 0 and the bytes, SQLite's code,
+   SL_BACKUP_DESTINATION */
+SL_API int sl_session_changeset(int64_t session, int patchset, sl_bytes *out);
+/* sqlite3changeset_invert: 0 and the bytes, or SQLite's code (a patchset
+   cannot be inverted: 11) */
+SL_API int sl_changeset_invert(const uint8_t *p, size_t n, sl_bytes *out);
+/* a changegroup of count inputs (each a changeset, or each a patchset when
+   patchset is 1: an input of the other kind answers SQLITE_ERROR): 0 and
+   the combined bytes, or SQLite's code */
+SL_API int sl_changeset_combine(const sl_bytes *inputs, size_t count, int patchset, sl_bytes *out);
+
+enum { SL_OP_INSERT = 1, SL_OP_UPDATE = 2, SL_OP_DELETE = 3 };
+enum { SL_VALUE_OLD = 1, SL_VALUE_NEW = 2 };     /* the bits of sl_change.present[i] */
+typedef struct {
+	const char *table;
+	size_t tableBytes;
+	int op;                       /* SL_OP_* */
+	int indirect;
+	uint32_t ncols;
+	const sl_value *oldValues;    /* ncols values; an absent one is SL_NULL with its bit clear */
+	const sl_value *newValues;
+	const uint8_t *present;       /* ncols bytes of SL_VALUE_* bits */
+} sl_change;
+/* 0 stored, 1 no memory */
+typedef int (*sl_change_sink)(void *ctx, const sl_change *change);
+/* Decodes every change of a changeset or patchset, in order, into sink:
+   0, SQLite's code (a corrupt input: 11), SL_E_NOMEM (the sink refused;
+   stateless: the call may be repeated), SL_E_* */
+SL_API int sl_changeset_decode(const uint8_t *p, size_t n, sl_change_sink sink, void *ctx);
+
+/* apply flags (SQLITE_CHANGESETAPPLY_*), policies, conflict types */
+enum { SL_APPLY_NOSAVEPOINT = 1, SL_APPLY_INVERT = 2, SL_APPLY_IGNORENOOP = 4, SL_APPLY_FKNOACTION = 8,
+       SL_APPLY_ALL = 15 };
+enum { SL_POLICY_OMIT = 0, SL_POLICY_REPLACE = 1, SL_POLICY_ABORT = 2 };
+enum { SL_CONFLICT_DATA = 1, SL_CONFLICT_NOTFOUND = 2, SL_CONFLICT_CONFLICT = 3, SL_CONFLICT_CONSTRAINT = 4,
+       SL_CONFLICT_FOREIGN_KEY = 5 };
+/* the header flags of an apply */
+enum { SL_APPLIED_LOG_FULL = 1, SL_APPLIED_LOG_NOMEM = 2, SL_APPLIED_DEADLINE = 4,
+       SL_APPLIED_USER = 8 /* reserved: no signal handler, section 10 */ };
+/* logs one conflict (op SL_OP_*, 0 and table "" for a FOREIGN_KEY
+   conflict, which names no row): 0 stored, 1 the log is full, 2 no memory
+   (logging stops, the apply goes on) */
+typedef int (*sl_conflict_log)(void *ctx, int type, int op, const char *table, size_t tableBytes);
+typedef struct {
+	uint64_t conflicts, logged, elapsedUs;
+	uint32_t flags;               /* SL_APPLIED_* */
+	int autocommitBefore, autocommitAfter;
+} sl_apply_result;
+/* sqlite3changeset_apply_v2 on db: tables NULL (every table) or count
+   names (xFilter, compared as SQLite compares names); policy[1..5] for the
+   conflict types (SL_POLICY_*; REPLACE only for DATA and CONFLICT, else
+   SL_E_OPTION before anything runs); flags SL_APPLY_*; the deadline of
+   timeoutMs (0 none) bounds it through the progress handler.  Answers
+   SQLite's code (0, 4 when the policy aborted), SL_TIMEOUT (nothing is
+   left of the apply), SL_BACKUP_DESTINATION or SL_E_*. */
+SL_API int sl_changeset_apply(int64_t db, const uint8_t *p, size_t n, const char *const *tables, size_t count,
+                              const uint8_t policy[6], uint32_t flags, uint32_t timeoutMs, sl_conflict_log log,
+                              void *ctx, sl_apply_result *out);
+
+
 /*** UTF-8 (SPEC 3.11): validity is Unicode's Table 3-7 (no overlong forms,
      no surrogates, nothing above U+10FFFF, no truncated sequence); each
      byte of an invalid sequence decodes to one U+FFFD and counts as one

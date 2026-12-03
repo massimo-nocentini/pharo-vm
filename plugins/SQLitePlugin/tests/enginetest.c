@@ -19,7 +19,13 @@
  * VACUUM) and the extensions through the engine (work package 3); the
  * plugin's instr and replace against SQLite's on random inputs, the time
  * slice, the deadline and the long opcodes of CS-M10, CS-M11 and CS-m7
- * (work package 4).
+ * (work package 4); backups (the destination's refusal of CS-M1, pages,
+ * the source's writes carried), blobs, images (both serialize paths,
+ * read-only, corrupt, allocation failures of CS-M5), sessions and
+ * changesets (decode, invert, combine, every policy for every conflict
+ * type, the log, the filter, 200,000 inserts applied and cut by a
+ * timeout) and the cascade with children the engine made (work package
+ * 5).
  *
  * --measure adds the measurements of work package 4 (lane 88's slice
  * query, the overshoot of cut aggregates, the progress handler's cost,
@@ -2361,8 +2367,7 @@ testExtensions(void)
 }
 
 
-/*** instr and replace (SPEC 3.15, CS-M10): the plugin's against SQLite's ***/
-
+/* the tests' own generator: the same numbers on every platform (the digests) */
 static uint32_t fseed = 20261203u;
 
 static uint32_t
@@ -2371,6 +2376,668 @@ frand(uint32_t n)
 	fseed = fseed * 1103515245u + 12345u;
 	return (fseed >> 8) % n;
 }
+
+/*** Backups (SPEC 3.10.7, CS-M1, CS-m13) ***/
+
+static void
+testBackups(void)
+{
+	int64_t src, dst, other, b, before, blob, h;
+	sl_backup_info bi;
+	sl_bytes bytes;
+	sl_fetch_result r;
+	sl_apply_result ar;
+	sl_limits lim = limits(16, 0, 0, 0);
+	uint8_t policy[6] = { 0, 0, 0, 0, 0, 0 };
+	size_t tail;
+	int64_t err;
+	uint32_t info[8];
+	int rc, steps = 0;
+	Sink k;
+	char expected[256];
+	const char *s;
+
+	removeFile("bsrc.db");
+	src = openFile("bsrc.db", SL_OPEN_CREATE, NULL);
+	check(ex(src, "PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);"
+	              "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000)"
+	              " INSERT INTO t SELECT i, CAST(printf('%.*c', 1500, char(65 + i % 26)) AS BLOB) FROM c") == SQLITE_OK,
+	      "backup: setup");
+	dst = memoryDb();
+	other = memoryDb();
+	ex(dst, "CREATE TABLE old(x); INSERT INTO old VALUES(1); CREATE TABLE bl(id INTEGER PRIMARY KEY, x BLOB);"
+	        " INSERT INTO bl VALUES(1, x'00112233')");
+	before = prep(dst, "SELECT count(*) FROM old");
+	h = sl_session_create(dst, "main");          /* a session made before the backup */
+	check(isHandle(h) && sl_session_attach(h, "old") == 0, "backup: a session of the destination");
+	/* an open blob holds a read transaction: SQLite refuses a backup into its connection */
+	blob = sl_blob_open(dst, "main", "bl", "x", 1, 1);
+	check(sl_backup_init(dst, "main", src, "main") == SQLITE_ERROR, "backup: into a connection with an open blob");
+	sl_release(blob);
+	check(sl_backup_init(dst, "main", dst, "main") == SL_E_OPTION, "backup: dst = src refused");
+	b = sl_backup_init(dst, "main", src, "main");
+	check(isHandle(b), "backup: init answers %lld", (long long)b);
+	/* CS-m13: 0 and 1025 pages refused, nothing copied */
+	check(sl_backup_step(b, 0, &bi) == SL_E_OPTION && sl_backup_step(b, 1025, &bi) == SL_E_OPTION
+	      && sl_backup_step(b, -1, &bi) == SL_E_OPTION, "backup: pages 0, 1025, -1 refused");
+	rc = sl_backup_step(b, 100, &bi);
+	steps++;
+	check(rc == SQLITE_OK && bi.pageCount > 700 && bi.remaining == bi.pageCount - 100, "backup: first step %d, %lld of %lld",
+	      rc, (long long)bi.remaining, (long long)bi.pageCount);
+	/* CS-M1: the destination refuses everything that runs SQL or SQLite I/O */
+	check(sl_prepare(dst, (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info) == SL_BACKUP_DESTINATION,
+	      "backup destination: prepare");
+	sinkInit(&k);
+	check(sl_fetch(before, &lim, sinkRow, &k, &r) == SL_BACKUP_DESTINATION, "backup destination: a statement prepared before");
+	check(sl_bind_start(before, 0) == SL_BACKUP_DESTINATION && sl_reset(before, 0) == SL_BACKUP_DESTINATION,
+	      "backup destination: bind and reset");
+	check(sl_blob_open(dst, "main", "bl", "x", 1, 0) == SL_BACKUP_DESTINATION, "backup destination: blob open");
+	check(sl_serialize(dst, "main", &bytes) == SL_BACKUP_DESTINATION
+	      && sl_deserialize(dst, "main", (const uint8_t *)"x", 1, 0) == SL_BACKUP_DESTINATION,
+	      "backup destination: images");
+	check(sl_session_create(dst, "main") == SL_BACKUP_DESTINATION && sl_session_attach(h, NULL) == SL_BACKUP_DESTINATION
+	      && sl_session_changeset(h, 0, &bytes) == SL_BACKUP_DESTINATION, "backup destination: sessions");
+	sl_release(h);
+	check(sl_changeset_apply(dst, NULL, 0, NULL, 0, policy, 0, 0, NULL, NULL, &ar) == SL_BACKUP_DESTINATION,
+	      "backup destination: apply");
+	check(sl_backup_init(dst, "main", other, "main") == SL_BACKUP_DESTINATION
+	      && sl_backup_init(other, "main", dst, "main") == SL_BACKUP_DESTINATION, "backup destination: a second backup");
+	/* the source keeps working; its own writes are carried into the copy */
+	s = q(src, "INSERT INTO t VALUES(5000, x'AB')");
+	check(strcmp(s, "") == 0, "backup: a write through the source %s", s);
+	do {
+		rc = sl_backup_step(b, 100, &bi);
+		steps++;
+	} while (rc == SQLITE_OK && steps < 100);
+	check(rc == SQLITE_DONE && bi.remaining == 0, "backup: answers %d after %d steps", rc, steps);
+	dput(&answers, rc);
+	snprintf(expected, sizeof expected, "%s",
+	         q(src, "SELECT count(*), sum(length(v)), group_concat(hex(substr(v, 1, 2)), ',') FROM t WHERE id >= 1999"));
+	s = q(dst, "SELECT count(*), sum(length(v)), group_concat(hex(substr(v, 1, 2)), ',') FROM t WHERE id >= 1999");
+	check(strcmp(s, expected) == 0 && strcmp(s, "3|3001|5858,5959,AB;") == 0, "backup: after DONE %s (%s)", s,
+	      expected);
+	dstr(&answers, s);
+	/* DONE ends the refusal before the release */
+	rc = sl_fetch(before, &lim, sinkRow, &k, &r);
+	check(rc != SL_BACKUP_DESTINATION, "backup: the earlier statement after DONE answers %d", rc);
+	sinkFree(&k);
+	check(sl_release(b) == 1 && sl_release(b) == 0, "backup: release");
+	h = sl_session_create(dst, "main");
+	check(isHandle(h), "backup: a session on the destination afterwards");
+	sl_release(h);
+	sl_release(before);
+	sl_release(other);
+	sl_release(dst);
+	sl_release(src);
+	removeFile("bsrc.db");
+}
+
+
+/*** Blobs ***/
+
+static void
+testBlobs(void)
+{
+	int64_t db = memoryDb(), h, h2, ro, size;
+	uint8_t buf[8];
+	int code;
+	const char *s;
+
+	ex(db, "CREATE TABLE b(id INTEGER PRIMARY KEY, x BLOB, y TEXT);"
+	       "INSERT INTO b VALUES(1, x'0011223344', 'a'), (2, zeroblob(100), 'b')");
+	h = sl_blob_open(db, "main", "b", "x", 1, 1);
+	check(isHandle(h), "blob: open %lld", (long long)h);
+	check(sl_blob_info(h, 0, 0, &code, &size) == 0 && code == 0 && size == 5, "blob: 5 bytes");
+	memset(buf, 0, sizeof buf);
+	check(sl_blob_read(h, 0, buf, 5) == SQLITE_OK && memcmp(buf, "\x00\x11\x22\x33\x44", 5) == 0, "blob: read");
+	check(sl_blob_write(h, 3, "\xAA\xBB", 2) == SQLITE_OK && sl_blob_read(h, 2, buf, 3) == SQLITE_OK
+	      && memcmp(buf, "\x22\xAA\xBB", 3) == 0, "blob: write");
+	check(sl_blob_write(h, 5, "\x01", 1) == SQLITE_ERROR && sl_blob_read(h, 0, buf, 6) == SQLITE_ERROR,
+	      "blob: past the end answers 1");
+	check(sl_blob_read(h, -1, buf, 1) == SL_E_RANGE && sl_blob_read(h, 0, buf, -1) == SL_E_RANGE
+	      && sl_blob_read(h, INT64_C(2147483648), buf, 0) == SL_E_RANGE
+	      && sl_blob_write(h, INT64_C(2147483647), buf, 1) == SL_E_RANGE
+	      && sl_blob_read(h, 0, buf, INT64_C(4294967297)) == SL_E_RANGE, "blob: offsets past INT_MAX refused (CS-m13)");
+	check(sl_blob_info(h, 1, 2, &code, &size) == 0 && code == 0 && size == 100, "blob: reopen on row 2");
+	check(sl_blob_info(h, 1, 99, &code, &size) == 0 && code == SQLITE_ERROR, "blob: reopen on a missing row %d", code);
+	sl_release(h);
+	s = q(db, "SELECT hex(x) FROM b WHERE id = 1");
+	check(strcmp(s, "001122AABB;") == 0, "blob: the row %s", s);
+	dstr(&answers, s);
+	check(sl_blob_open(db, "main", "b", "nocolumn", 1, 0) == SQLITE_ERROR && sl_blob_open(db, "main", "b", "x", 99, 0)
+	      == SQLITE_ERROR, "blob: no such column, no such row");
+	/* the row changed: 4, then release */
+	h2 = sl_blob_open(db, "main", "b", "x", 1, 0);
+	q(db, "UPDATE b SET y = 'z' WHERE id = 1");
+	check(sl_blob_read(h2, 0, buf, 1) == SQLITE_ABORT, "blob: a changed row answers 4");
+	check(sl_release(h2) == 1, "blob: release after 4");
+	/* a read-only blob */
+	ro = sl_blob_open(db, "main", "b", "x", 2, 0);
+	check(sl_blob_write(ro, 0, "\x01", 1) == SQLITE_READONLY, "blob: read-only write answers 8");
+	sl_release(ro);
+	dput(&answers, SQLITE_ABORT);
+	sl_release(db);
+}
+
+
+/*** Images: serialize and deserialize (SPEC 3.10.7, CS-M5) ***/
+
+static void
+testImages(void)
+{
+	int64_t a = memoryDb(), d = memoryDb(), e, ro, f;
+	sl_bytes img, img2;
+	uint8_t *copy;
+	const char *s;
+	char expected[512];
+	int rc, n;
+
+	ex(a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1"
+	      " FROM c WHERE i < 3000) INSERT INTO t SELECT i, 'value ' || i FROM c");
+	snprintf(expected, sizeof expected, "%s", q(a, "SELECT count(*), sum(length(v)), max(v) FROM t"));
+	rc = sl_serialize(a, "main", &img);
+	check(rc == 0 && img.owned != NULL && img.n >= 4096 && img.n % 4096 == 0, "images: serialize %d (%zu bytes)", rc,
+	      img.n);
+	/* deserialize: ATTACH stays off, sqlite3_deserialize's own ATTACH passes the authorizer */
+	rc = sl_deserialize(d, "main", img.p, img.n, 0);
+	check(rc == 0, "images: deserialize answers %d", rc);
+	s = q(d, "SELECT count(*), sum(length(v)), max(v) FROM t");
+	check(strcmp(s, expected) == 0, "images: the copy %s", s);
+	dstr(&answers, s);
+	check(prepareCode(d, "ATTACH 'x.db' AS x") == SQLITE_AUTH, "images: ATTACH still refused");
+	s = q(d, "INSERT INTO t VALUES(5000, 'more')");
+	check(strcmp(s, "") == 0, "images: a deserialized database grows %s", s);
+	/* a memdb database: the live buffer, no C copy */
+	rc = sl_serialize(d, "main", &img2);
+	check(rc == 0 && img2.owned == NULL && img2.n >= img.n, "images: NOCOPY path %d (owned %p)", rc, img2.owned);
+	e = memoryDb();
+	check(sl_deserialize(e, "main", img2.p, img2.n, 0) == 0, "images: deserialize of the live buffer");
+	sl_bytes_free(&img2);
+	s = q(e, "SELECT count(*) FROM t");
+	check(strcmp(s, "3001;") == 0, "images: 3001 rows %s", s);
+	/* read-only */
+	ro = memoryDb();
+	check(sl_deserialize(ro, "main", img.p, img.n, 1) == 0, "images: read-only deserialize");
+	s = q(ro, "INSERT INTO t VALUES(6000, 'no')");
+	check(strcmp(s, "E8") == 0, "images: a write into a read-only image %s", s);
+	dstr(&answers, s);
+	/* a corrupt image deserializes, its first query answers 11 */
+	copy = malloc(img.n);
+	memcpy(copy, img.p, img.n);
+	memset(copy + 100, 0xFF, img.n - 100);
+	f = memoryDb();
+	check(sl_deserialize(f, "main", copy, img.n, 0) == 0, "images: a corrupt image deserializes");
+	s = q(f, "SELECT count(*) FROM t");
+	check(strcmp(s, "E11") == 0, "images: its first query %s", s);
+	dstr(&answers, s);
+	free(copy);
+	/* schemas: temp and unknown ones answer 1 without calling SQLite */
+	check(sl_deserialize(f, "nosuch", img.p, img.n, 0) == SQLITE_ERROR && sl_deserialize(f, "temp", img.p, img.n, 0)
+	      == SQLITE_ERROR && sl_serialize(f, "nosuch", &img2) == SQLITE_ERROR, "images: unknown schemas");
+	/* CS-M5: allocation failures at every point, one per call: no double free, no leak (ASan) */
+	for (n = 1; n <= 12; n++) {
+		int64_t g = memoryDb();
+
+		sl_test_force_alloc_failure(n, 0);
+		rc = sl_deserialize(g, "main", img.p, img.n, 0);
+		sl_test_force_alloc_failure(0, 0);
+		check(rc == 0 || rc == SQLITE_NOMEM, "images: deserialize with allocation %d failing answers %d", n, rc);
+		sl_release(g);
+	}
+	{
+		int64_t g = memoryDb(), prev = sl_set_heap_limit(1);
+
+		rc = sl_deserialize(g, "main", img.p, img.n, 0);
+		sl_set_heap_limit(prev);
+		check(rc == SQLITE_NOMEM, "images: deserialize under a 1-byte heap limit answers %d", rc);
+		sl_release(g);
+	}
+	/* an empty database serializes */
+	{
+		int64_t g = memoryDb();
+
+		check(sl_serialize(g, "main", &img2) == 0, "images: an empty database");
+		sl_bytes_free(&img2);
+		sl_release(g);
+	}
+	sl_bytes_free(&img);
+	sl_release(a);
+	sl_release(d);
+	sl_release(e);
+	sl_release(ro);
+	sl_release(f);
+}
+
+
+/*** Sessions and changesets (SPEC 3.10.8, 3.12) ***/
+
+static void
+valueText(Sink *k, const sl_value *v, int present)
+{
+	char b[64];
+
+	if (!present) {
+		put(k, "-", 1);
+		return;
+	}
+	switch (v->type) {
+	case SL_INTEGER: snprintf(b, sizeof b, "%lld", (long long)v->i); put(k, b, strlen(b)); break;
+	case SL_FLOAT: snprintf(b, sizeof b, "%.17g", v->d); put(k, b, strlen(b)); break;
+	case SL_TEXT: put(k, "'", 1); putEscaped(k, v->p, v->n); put(k, "'", 1); break;
+	case SL_BLOB: {
+		size_t j;
+
+		put(k, "x", 1);
+		for (j = 0; j < v->n; j++) {
+			snprintf(b, sizeof b, "%02X", ((const uint8_t *)v->p)[j]);
+			put(k, b, 2);
+		}
+		break;
+	}
+	default: put(k, "NULL", 4); break;
+	}
+}
+
+typedef struct {
+	Sink k;
+	int calls, refuseAt;
+} Decoded;
+
+static int
+decodeSink(void *ctx, const sl_change *ch)
+{
+	Decoded *d = ctx;
+	uint32_t i;
+
+	d->calls++;
+	if (d->refuseAt != 0 && d->calls == d->refuseAt) {
+		return 1;
+	}
+	put(&d->k, ch->table, ch->tableBytes);
+	put(&d->k, ch->op == SL_OP_INSERT ? " I" : ch->op == SL_OP_UPDATE ? " U" : ch->op == SL_OP_DELETE ? " D" : " ?", 2);
+	put(&d->k, ch->indirect ? "* " : " ", ch->indirect ? 2 : 1);
+	for (i = 0; i < ch->ncols; i++) {
+		if (i > 0) {
+			put(&d->k, ",", 1);
+		}
+		valueText(&d->k, &ch->oldValues[i], (ch->present[i] & SL_VALUE_OLD) != 0);
+		put(&d->k, ">", 1);
+		valueText(&d->k, &ch->newValues[i], (ch->present[i] & SL_VALUE_NEW) != 0);
+	}
+	put(&d->k, ";", 1);
+	return 0;
+}
+
+/* the decoded text of a changeset, or "E<code>" */
+static const char *
+decoded(const sl_bytes *b)
+{
+	static char out[4096];
+	Decoded d;
+	int rc;
+
+	memset(&d, 0, sizeof d);
+	sinkInit(&d.k);
+	rc = sl_changeset_decode(b->p, b->n, decodeSink, &d);
+	if (rc != 0) {
+		snprintf(out, sizeof out, "E%d", rc);
+	} else {
+		snprintf(out, sizeof out, "%s", d.k.text != NULL ? d.k.text : "");
+	}
+	sinkFree(&d.k);
+	return out;
+}
+
+typedef struct {
+	int capacity, used, failAt;
+	char entries[8][64];
+} Log;
+
+static int
+logSink(void *ctx, int type, int op, const char *table, size_t tableBytes)
+{
+	Log *l = ctx;
+
+	if (l->failAt != 0 && l->used + 1 == l->failAt) {
+		return 2;
+	}
+	if (l->used >= l->capacity) {
+		return 1;
+	}
+	snprintf(l->entries[l->used++], sizeof l->entries[0], "%d %d %.*s", type, op, (int)tableBytes, table);
+	return 0;
+}
+
+static const char *const sessionStart =
+	"CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, b INT);"
+	"INSERT INTO t VALUES(1, 'x', 10), (2, 'y', 20), (3, 'z', 30)";
+static const char *const sessionChanges =
+	"UPDATE t SET b = 11 WHERE id = 1; DELETE FROM t WHERE id = 2; INSERT INTO t VALUES(4, 'w', 40);"
+	"INSERT INTO t VALUES(5, 'v', 50)";
+
+/* applies cs to a new database made by setup with policy[type] = value: the answer, the rows, the log */
+static int
+applyCase(const sl_bytes *cs, const char *setup, int type, int value, char *rows, size_t size, Log *log,
+          sl_apply_result *ar)
+{
+	int64_t b = memoryDb();
+	uint8_t policy[6] = { 0, 2, 2, 2, 2, 2 };
+	int rc;
+
+	ex(b, setup);
+	policy[type] = (uint8_t)value;
+	memset(log, 0, sizeof *log);
+	log->capacity = 8;
+	rc = sl_changeset_apply(b, cs->p, cs->n, NULL, 0, policy, 0, 0, logSink, log, ar);
+	snprintf(rows, size, "%s", q(b, "SELECT group_concat(id || a || b, ',') FROM (SELECT * FROM t ORDER BY id)"));
+	sl_release(b);
+	return rc;
+}
+
+static void
+testSessions(void)
+{
+	int64_t a = memoryDb(), se, b, big;
+	sl_session_info si;
+	sl_bytes cs, ps, inv, cs2, comb, inputs[2];
+	sl_apply_result ar;
+	Log log;
+	char rows[512], setup[512];
+	const char *s;
+	int rc, value;
+	uint8_t policy[6] = { 0, 2, 2, 2, 2, 2 };
+
+	ex(a, sessionStart);
+	se = sl_session_create(a, "main");
+	check(isHandle(se), "session: create %lld", (long long)se);
+	check(sl_session_attach(se, NULL) == 0, "session: attach all");
+	check(sl_session_config(se, -1, -1, &si) == 0 && si.enabled && !si.indirect && si.isEmpty, "session: empty");
+	check(sl_session_config(se, 2, -1, &si) == SL_E_OPTION, "session: enable 2 refused");
+	ex(a, sessionChanges);
+	check(sl_session_config(se, -1, -1, &si) == 0 && !si.isEmpty && si.changesetSize > 0 && si.memoryUsed > 0,
+	      "session: %lld bytes of changeset, %lld of memory", (long long)si.changesetSize, (long long)si.memoryUsed);
+	check(sl_session_changeset(se, 0, &cs) == 0 && cs.n == (size_t)si.changesetSize, "session: the changeset %zu",
+	      cs.n);
+	s = decoded(&cs);
+	/* an UPDATE carries the primary key and the changed columns only */
+	check(strcmp(s, "t U 1>-,->-,10>11;t D 2>-,'y'>-,20>-;t I ->4,->'w',->40;t I ->5,->'v',->50;") == 0,
+	      "session: decode %s", s);
+	dstr(&answers, s);
+	check(sl_session_changeset(se, 1, &ps) == 0 && ps.n > 0 && ps.n < cs.n, "session: the patchset");
+	s = decoded(&ps);
+	/* a patchset: no old values but the primary key */
+	check(strcmp(s, "t U 1>-,->-,->11;t D 2>-,->-,->-;t I ->4,->'w',->40;t I ->5,->'v',->50;") == 0,
+	      "session: decode the patchset %s", s);
+	dstr(&answers, s);
+	/* invert */
+	check(sl_changeset_invert(cs.p, cs.n, &inv) == 0, "session: invert");
+	s = decoded(&inv);
+	check(strcmp(s, "t U 1>-,->-,11>10;t I ->2,->'y',->20;t D 4>-,'w'>-,40>-;t D 5>-,'v'>-,50>-;") == 0,
+	      "session: the inverse %s", s);
+	dstr(&answers, s);
+	check(sl_changeset_invert(ps.p, ps.n, &cs2) == SQLITE_CORRUPT, "session: a patchset cannot be inverted");
+	/* combine: the changeset and its inverse cancel out */
+	inputs[0] = cs;
+	inputs[1] = inv;
+	check(sl_changeset_combine(inputs, 2, 0, &comb) == 0, "session: combine");
+	s = decoded(&comb);
+	check(strcmp(s, "") == 0, "session: a changeset and its inverse combine to nothing: %s", s);
+	sl_bytes_free(&comb);
+	check(sl_changeset_combine(inputs, 2, 1, &comb) == SQLITE_ERROR, "session: changesets as patchsets refused");
+	inputs[1] = ps;
+	check(sl_changeset_combine(inputs, 2, 0, &comb) == SQLITE_ERROR, "session: a patchset among changesets refused");
+	/* more changes, then the combination of the two changesets */
+	ex(a, "UPDATE t SET b = 12 WHERE id = 1; DELETE FROM t WHERE id = 3");
+	check(sl_session_changeset(se, 0, &cs2) == 0, "session: the second changeset");
+	inputs[0] = cs;
+	inputs[1] = cs2;
+	check(sl_changeset_combine(inputs, 2, 0, &comb) == 0, "session: combine two");
+	s = decoded(&comb);
+	check(strcmp(s, "t U 1>-,->-,10>12;t D 2>-,'y'>-,20>-;t D 3>-,'z'>-,30>-;t I ->4,->'w',->40;t I ->5,->'v',->50;")
+	      == 0, "session: combined %s", s);
+	dstr(&answers, s);
+	sl_bytes_free(&comb);
+	sl_bytes_free(&cs2);
+	/* decode: the sink's refusal is SL_E_NOMEM and the call can be repeated; corrupt input answers a code */
+	{
+		Decoded d;
+		uint8_t junk[64];
+		int i, j, bad = 0;
+
+		memset(&d, 0, sizeof d);
+		sinkInit(&d.k);
+		d.refuseAt = 2;
+		check(sl_changeset_decode(cs.p, cs.n, decodeSink, &d) == SL_E_NOMEM, "session: decode refusal");
+		sinkFree(&d.k);
+		s = decoded(&cs);
+		check(strncmp(s, "t U", 3) == 0, "session: decode after a refusal %s", s);
+		for (i = 0; i < 2000; i++) {
+			memcpy(junk, cs.p, cs.n < sizeof junk ? cs.n : sizeof junk);
+			for (j = 0; j < 4; j++) {
+				junk[frand(sizeof junk)] = (uint8_t)frand(256);
+			}
+			memset(&d, 0, sizeof d);
+			sinkInit(&d.k);
+			rc = sl_changeset_decode(junk, cs.n < sizeof junk ? cs.n : sizeof junk, decodeSink, &d);
+			bad += rc != 0;
+			sinkFree(&d.k);
+		}
+		check(bad > 0, "session: random damage never detected");
+	}
+
+	/* apply: every policy for every conflict type (REPLACE refused where SQLite calls it misuse) */
+	snprintf(setup, sizeof setup, "%s;", sessionStart);
+	rc = applyCase(&cs, setup, 1, 0, rows, sizeof rows, &log, &ar);
+	check(rc == 0 && ar.conflicts == 0 && strcmp(rows, "1x11,3z30,4w40,5v50;") == 0, "apply: clean %d %s", rc, rows);
+	dstr(&answers, rows);
+	{
+		static const struct {
+			const char *extra;     /* run after sessionStart on the target */
+			int type;
+			const char *rows[3];   /* OMIT, REPLACE (NULL: refused), ABORT */
+		} cases[] = {
+			{ "UPDATE t SET b = 99 WHERE id = 1", SL_CONFLICT_DATA,
+			  { "1x99,3z30,4w40,5v50;", "1x11,3z30,4w40,5v50;", "1x99,2y20,3z30;" } },
+			{ "DELETE FROM t WHERE id = 2", SL_CONFLICT_NOTFOUND,
+			  { "1x11,3z30,4w40,5v50;", NULL, "1x10,3z30;" } },
+			{ "INSERT INTO t VALUES(4, 'q', 0)", SL_CONFLICT_CONFLICT,
+			  { "1x11,3z30,4q0,5v50;", "1x11,3z30,4w40,5v50;", "1x10,2y20,3z30,4q0;" } },
+			{ "INSERT INTO t VALUES(6, 'v', 0)", SL_CONFLICT_CONSTRAINT,
+			  { "1x11,3z30,4w40,6v0;", NULL, "1x10,2y20,3z30,6v0;" } },
+		};
+		size_t i;
+
+		for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+			snprintf(setup, sizeof setup, "%s; %s", sessionStart, cases[i].extra);
+			for (value = 0; value < 3; value++) {
+				rc = applyCase(&cs, setup, cases[i].type, value, rows, sizeof rows, &log, &ar);
+				if (cases[i].rows[value] == NULL) {
+					check(rc == SL_E_OPTION, "apply: REPLACE for type %d answers %d", cases[i].type, rc);
+					continue;
+				}
+				check(rc == (value == SL_POLICY_ABORT ? SQLITE_ABORT : 0) && ar.conflicts >= 1 && log.used >= 1
+				      && log.entries[0][0] == (char)('0' + cases[i].type) && strcmp(rows, cases[i].rows[value]) == 0,
+				      "apply: type %d policy %d answers %d, %llu conflicts, log '%s', rows %s", cases[i].type, value, rc,
+				      (unsigned long long)ar.conflicts, log.used ? log.entries[0] : "", rows);
+				dstr(&answers, rows);
+				dstr(&answers, log.used ? log.entries[0] : "");
+			}
+		}
+	}
+	/* FOREIGN_KEY: one conflict before the commit; OMIT commits, ABORT rolls back */
+	{
+		int64_t fa = memoryDb(), fse;
+		sl_bytes fcs;
+
+		ex(fa, "CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER PRIMARY KEY,"
+		       " p INTEGER REFERENCES parent(id)); INSERT INTO parent VALUES(7)");
+		fse = sl_session_create(fa, "main");
+		sl_session_attach(fse, "child");
+		ex(fa, "INSERT INTO child VALUES(1, 7)");
+		sl_session_changeset(fse, 0, &fcs);
+		for (value = 0; value < 3; value++) {
+			int64_t fb = memoryDb();
+			uint8_t pol[6] = { 0, 2, 2, 2, 2, 2 };
+
+			ex(fb, "PRAGMA foreign_keys = ON; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child("
+			       "id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id))");
+			pol[SL_CONFLICT_FOREIGN_KEY] = (uint8_t)value;
+			memset(&log, 0, sizeof log);
+			log.capacity = 8;
+			rc = sl_changeset_apply(fb, fcs.p, fcs.n, NULL, 0, pol, 0, 0, logSink, &log, &ar);
+			s = q(fb, "SELECT count(*) FROM child");
+			if (value == SL_POLICY_REPLACE) {
+				check(rc == SL_E_OPTION, "apply: REPLACE for FOREIGN_KEY answers %d", rc);
+			} else {
+				/* ABORT of a FOREIGN_KEY conflict answers SQLITE_CONSTRAINT, not SQLITE_ABORT */
+				check(rc == (value == SL_POLICY_ABORT ? SQLITE_CONSTRAINT : 0) && ar.conflicts == 1
+				      && strcmp(log.entries[0], "5 0 ") == 0 && strcmp(s, value == SL_POLICY_OMIT ? "1;" : "0;") == 0,
+				      "apply: FOREIGN_KEY policy %d answers %d, log '%s', %s rows", value, rc, log.entries[0], s);
+			}
+			dput(&answers, rc);
+			sl_release(fb);
+		}
+		sl_bytes_free(&fcs);
+		sl_release(fse);
+		sl_release(fa);
+	}
+	/* the log is bounded by its room; a failed allocation stops the logging only */
+	{
+		int64_t la = memoryDb(), lse, lb;
+		sl_bytes lcs;
+
+		ex(la, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)");
+		lse = sl_session_create(la, "main");
+		sl_session_attach(lse, NULL);
+		ex(la, "INSERT INTO t VALUES(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
+		sl_session_changeset(lse, 0, &lcs);
+		lb = memoryDb();
+		ex(lb, "CREATE TABLE t(id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)");
+		memset(&log, 0, sizeof log);
+		log.capacity = 2;
+		policy[SL_CONFLICT_CONFLICT] = SL_POLICY_OMIT;
+		rc = sl_changeset_apply(lb, lcs.p, lcs.n, NULL, 0, policy, 0, 0, logSink, &log, &ar);
+		check(rc == 0 && ar.conflicts == 5 && ar.logged == 2 && log.used == 2 && (ar.flags & SL_APPLIED_LOG_FULL) != 0,
+		      "apply: log full: %d, %llu conflicts, %llu logged, flags %#x", rc, (unsigned long long)ar.conflicts,
+		      (unsigned long long)ar.logged, ar.flags);
+		memset(&log, 0, sizeof log);
+		log.capacity = 8;
+		log.failAt = 2;
+		policy[SL_CONFLICT_CONFLICT] = SL_POLICY_REPLACE;
+		rc = sl_changeset_apply(lb, lcs.p, lcs.n, NULL, 0, policy, 0, 0, logSink, &log, &ar);
+		s = q(lb, "SELECT sum(v) FROM t");
+		check(rc == 0 && ar.conflicts == 5 && ar.logged == 1 && (ar.flags & SL_APPLIED_LOG_NOMEM) != 0
+		      && strcmp(s, "15;") == 0, "apply: a failed log entry: %d, %llu logged, flags %#x, sum %s", rc,
+		      (unsigned long long)ar.logged, ar.flags, s);
+		/* the table filter: other names apply nothing, the name (any case) applies */
+		{
+			static const char *const other[] = { "other" }, *const mine[] = { "T" };
+			int64_t lc = memoryDb();
+
+			ex(lc, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)");
+			rc = sl_changeset_apply(lc, lcs.p, lcs.n, other, 1, policy, 0, 0, NULL, NULL, &ar);
+			s = q(lc, "SELECT count(*) FROM t");
+			check(rc == 0 && strcmp(s, "0;") == 0, "apply: filtered out %s", s);
+			rc = sl_changeset_apply(lc, lcs.p, lcs.n, mine, 1, policy, 0, 0, NULL, NULL, &ar);
+			s = q(lc, "SELECT count(*) FROM t");
+			check(rc == 0 && strcmp(s, "5;") == 0, "apply: filtered in %s", s);
+			/* INVERT undoes it */
+			rc = sl_changeset_apply(lc, lcs.p, lcs.n, NULL, 0, policy, SL_APPLY_INVERT, 0, NULL, NULL, &ar);
+			s = q(lc, "SELECT count(*) FROM t");
+			check(rc == 0 && strcmp(s, "0;") == 0, "apply: INVERT %s", s);
+			check(sl_changeset_apply(lc, lcs.p, lcs.n, NULL, 0, policy, 16, 0, NULL, NULL, &ar) == SL_E_OPTION,
+			      "apply: an unknown flag refused");
+			sl_release(lc);
+		}
+		sl_bytes_free(&lcs);
+		sl_release(lb);
+		sl_release(lse);
+		sl_release(la);
+	}
+	/* 200,000 inserts (K G3): applied, and cut by a timeout leaving nothing */
+	big = memoryDb();
+	ex(big, "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT)");
+	{
+		int64_t bse = sl_session_create(big, "main"), target;
+		sl_bytes bcs;
+
+		sl_session_attach(bse, NULL);
+		check(ex(big, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200000)"
+		              " INSERT INTO big SELECT i, 'value ' || i FROM c") == SQLITE_OK, "apply: 200,000 inserts");
+		rc = sl_session_changeset(bse, 0, &bcs);
+		check(rc == 0 && bcs.n > 3000000, "apply: a changeset of %zu bytes (%d)", bcs.n, rc);
+		sl_release(bse);
+		printf("-- session: 200,000 inserts give a changeset of %zu bytes\n", bcs.n);
+		target = memoryDb();
+		ex(target, "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT)");
+		rc = sl_changeset_apply(target, bcs.p, bcs.n, NULL, 0, policy, 0, 5, NULL, NULL, &ar);
+		s = q(target, "SELECT count(*) FROM big");
+		check(rc == SL_TIMEOUT && strcmp(s, "0;") == 0 && ar.autocommitBefore == 1 && ar.autocommitAfter == 1
+		      && (ar.flags & SL_APPLIED_DEADLINE) != 0, "apply: cut by a 5 ms timeout: %d, %s rows, autocommit %d -> %d",
+		      rc, s, ar.autocommitBefore, ar.autocommitAfter);
+		dput(&answers, rc);
+		dstr(&answers, s);
+		printf("-- session: the apply cut at 5 ms after %.1f ms\n", (double)ar.elapsedUs / 1000.0);
+		rc = sl_changeset_apply(target, bcs.p, bcs.n, NULL, 0, policy, 0, 0, NULL, NULL, &ar);
+		s = q(target, "SELECT count(*), sum(length(v)) FROM big");
+		check(rc == 0 && strcmp(s, "200000|2288895;") == 0, "apply: 200,000 rows %d %s", rc, s);
+		dstr(&answers, s);
+		printf("-- session: the full apply took %.1f ms\n", (double)ar.elapsedUs / 1000.0);
+		sl_bytes_free(&bcs);
+		sl_release(target);
+	}
+	sl_release(big);
+	/* the session is a child of its connection */
+	b = memoryDb();
+	{
+		int64_t bse = sl_session_create(b, "main");
+
+		check(sl_release(b) == 1 && sl_check(bse, SL_KIND_SESSION) == SL_E_NOTFOUND, "session: closed with its connection");
+	}
+	sl_bytes_free(&cs);
+	sl_bytes_free(&ps);
+	sl_bytes_free(&inv);
+	sl_release(se);
+	sl_release(a);
+}
+
+
+/*** The close cascade with children made by the engine itself ***/
+
+static void
+testCascadeEngine(void)
+{
+	int64_t x = memoryDb(), y = memoryDb(), st, blob, se, bk;
+	uint64_t cascade0 = stat1(SL_STAT_CASCADE), bugs0 = stat1(SL_STAT_BUGS), fallbacks0 = stat1(SL_STAT_CLOSE_FALLBACKS);
+	sl_limits lim = limits(1, 0, 0, 0);
+	sl_fetch_result r;
+	sl_backup_info bi;
+	Sink k;
+
+	ex(x, "CREATE TABLE t(id INTEGER PRIMARY KEY, x BLOB); INSERT INTO t VALUES(1, x'0102'), (2, x'03')");
+	st = prep(x, "SELECT id FROM t");
+	sinkInit(&k);
+	check(sl_fetch(st, &lim, sinkRow, &k, &r) == SQLITE_ROW, "cascade (engine): mid-SELECT");
+	sinkFree(&k);
+	blob = sl_blob_open(x, "main", "t", "x", 1, 0);
+	se = sl_session_create(x, "main");
+	bk = sl_backup_init(y, "main", x, "main");          /* x is the source */
+	check(isHandle(blob) && isHandle(se) && isHandle(bk) && sl_backup_step(bk, 1, &bi) == SQLITE_OK,
+	      "cascade (engine): children");
+	check(sl_release(x) == 1, "cascade (engine): release X");
+	check(sl_check(st, SL_KIND_STATEMENT) == SL_E_NOTFOUND && sl_check(blob, SL_KIND_BLOB) == SL_E_NOTFOUND
+	      && sl_check(se, SL_KIND_SESSION) == SL_E_NOTFOUND && sl_check(bk, SL_KIND_BACKUP) == SL_E_NOTFOUND,
+	      "cascade (engine): children left");
+	check(stat1(SL_STAT_CASCADE) - cascade0 == 4 && stat1(SL_STAT_BUGS) == bugs0
+	      && stat1(SL_STAT_CLOSE_FALLBACKS) == fallbacks0, "cascade (engine): %llu closed",
+	      (unsigned long long)(stat1(SL_STAT_CASCADE) - cascade0));
+	/* Y, the destination, is free again */
+	check(strcmp(q(y, "SELECT 1"), "1;") == 0, "cascade (engine): the destination after its source closed");
+	sl_release(y);
+}
+
+
+/*** instr and replace (SPEC 3.15, CS-M10): the plugin's against SQLite's ***/
 
 typedef struct {
 	int type;                 /* SQLITE_NULL, _INTEGER, _FLOAT, _TEXT, _BLOB */
@@ -3013,6 +3680,11 @@ main(int argc, char **argv)
 	testStaleAndBackupDestination();
 	testFiles();
 	testExtensions();
+	testBackups();
+	testBlobs();
+	testImages();
+	testSessions();
+	testCascadeEngine();
 	testFunctions();
 	testTime();
 	if (measuring) {
