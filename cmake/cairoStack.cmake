@@ -1018,7 +1018,7 @@ patches (a DWrite/Direct2D glyph patch and cairo merge request 673), and
 the libraries those packages need.")
         set(SOURCES "\nFor Windows the sources are MSYS2's source packages of the packages
 above (the upstream archives, MSYS2's patches and build recipes, named
-with their SHA256 in pins.txt), attached to the release as well.")
+with their SHA256 in pins.txt), covered by the same offer.")
         if("poppler" IN_LIST features)
             # Poppler is no MSYS2 package here: build.sh --platform mingw built it
             file(STRINGS "${share}/manifest.txt" cxx REGEX "^tool c\\+\\+ ")
@@ -1032,7 +1032,7 @@ unpatched, from the upstream archive poppler-${POPPLER_VERSION}.tar.xz pinned by
 in pins.txt, with the compilers of the MSYS2 environment (${cxx}),
 against the packages above.")
             string(APPEND SOURCES "  Poppler's source is its upstream archive
-poppler-${POPPLER_VERSION}.tar.xz, in the same tar.")
+poppler-${POPPLER_VERSION}.tar.xz, pinned in pins.txt.")
         endif()
         if("git" IN_LIST features)
             # libssh2 and libgit2 are no MSYS2 packages here either
@@ -1042,7 +1042,7 @@ upstream archives pinned by SHA256 in pins.txt, with the patches of
 cmake/cairo-stack/patches/ that CAIRO-STACK.txt lists, against MSYS2's
 OpenSSL (libcrypto), zlib and PCRE2 above.")
             string(APPEND SOURCES "  The sources of libssh2 and libgit2 are their
-upstream archives and the patches, in the same tar.")
+upstream archives and the patches of cmake/cairo-stack/patches/.")
         endif()
         set(OPENSSL_VERSION "${pin_MSYS2_${PCS_ENV}_${_p}-openssl_VERSION}")
         set(SDL2_VERSION "${pin_MSYS2_${PCS_ENV}_${_p}-sdl2-compat_VERSION}")

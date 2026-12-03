@@ -34,7 +34,7 @@
 #       and archive name no package here: libffi-8.dll is core (the VM links
 #       it), and libarchive is not bundled on Windows.  With --sources <dir>, it also
 #       fetches and checks the source packages of those packages (the LGPL
-#       source assets of a release, U10) into <dir>; with --no-runtime-sources,
+#       sources that the notices' written offer covers) into <dir>; with --no-runtime-sources,
 #       not those of the runtime packages (gcc, winpthreads, libc++: about 350
 #       MB of the 450).
 #

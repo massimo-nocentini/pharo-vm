@@ -17,8 +17,7 @@
 # On a push to pharo-12, when the seven jobs, the batteries and Bloc jobs
 # and the cairo-stack job succeed, the zips are also published as the GitHub
 # release PharoVM-<version>, tagged at the commit built, with the batteries
-# and Bloc images and cairo-stack-sources.tar (the sources of the cairo
-# stack, below); other branches keep them as artifacts of their run.
+# and Bloc images; other branches keep them as artifacts of their run.
 #
 # The WebAssembly zip is what `make wasm` stages (docs/WebAssembly.md): the
 # site web/ and the node VM node/, built with libgit2 and the images of the
@@ -2173,15 +2172,11 @@ jobs:
   # The pins of the cairo stack (scripts/cairo-stack/check-pins.sh): well
   # formed, one version per library on every VM (the wasm pins of
   # cmake/emscripten/deps included), and every URL still answers (MSYS2
-  # removes superseded packages after a while).  Then the sources of the
-  # stack, which the release attaches next to the zips (decision U10, the
-  # source offer of THIRD-PARTY-NOTICES.cairo-stack.txt), each file checked
-  # against pins.txt: the pinned archives, MSYS2's source packages of the
-  # Windows closure (but those of the C/C++ runtime, under the GCC and LLVM
-  # runtime exceptions: about 350 MB), and cmake/cairo-stack and
-  # scripts/cairo-stack
+  # removes superseded packages after a while).  The release attaches no
+  # sources: the written offer of THIRD-PARTY-NOTICES.cairo-stack.txt covers
+  # them (docs/CairoStack.md, "Licences and sources")
   cairo-stack:
-    name: Cairo stack pins and sources
+    name: Cairo stack pins
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -2191,56 +2186,6 @@ jobs:
 
       - name: Check the pins
         run: sh scripts/cairo-stack/check-pins.sh
-
-      # The files are checked against pins.txt each time they are used, so a
-      # cached copy is as good as a download, and outlives the package's
-      # removal from MSYS2's repository while the cache lives
-      - name: Restore the downloads of the cairo stack
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/cairo-stack-dl
-          key: cairo-stack-sources-${{ hashFiles('cmake/cairo-stack/pins.txt') }}
-
-      - name: Gather the sources of the cairo stack
-        run: |
-          command -v zstd > /dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
-          pins=cmake/cairo-stack/pins.txt
-          dl="$RUNNER_TEMP/cairo-stack-dl"
-          out="$RUNNER_TEMP/cairo-stack-sources"
-          mkdir -p "$dl/archives" "$out/archives" "$out/msys2"
-          awk '!/^#/ && NF >= 7 && $1 != "mirror" && $1 != "native-ahead" && $1 !~ /^msys2/ { print $1, $3, $4, $5 }' "$pins" > "$RUNNER_TEMP/archives.txt"
-          test -s "$RUNNER_TEMP/archives.txt"
-          while read -r name sha file url; do
-            if [ ! -f "$dl/archives/$file" ]; then
-              mirror=$(awk -v n="$name" '$1 == "mirror" && $2 == n { print $3; exit }' "$pins")
-              curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dl/archives/$file" "$url" ||
-                { test -n "$mirror" && curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dl/archives/$file" "$mirror"; }
-            fi
-            echo "$sha  $dl/archives/$file" | sha256sum -c -
-            cp "$dl/archives/$file" "$out/archives/"
-          done < "$RUNNER_TEMP/archives.txt"
-          for env in ucrt64 clangarm64; do
-            sh scripts/cairo-stack/fetch-msys2.sh --env "$env" --prefix "$RUNNER_TEMP/msys2-$env" \
-              --work "$RUNNER_TEMP/msys2-$env-work" --downloads "$dl/msys2" \
-              --sources "$dl/msys2-sources" --no-runtime-sources
-          done
-          # (the cache is keyed by pins.txt: only pinned files are there)
-          cp "$dl/msys2-sources"/* "$out/msys2/"
-          mkdir -p "$out/cmake" "$out/scripts"
-          cp -R cmake/cairo-stack "$out/cmake/"
-          cp -R scripts/cairo-stack "$out/scripts/"
-          (cd "$out" && find . -type f | LC_ALL=C sort | xargs sha256sum) > "$RUNNER_TEMP/SHA256SUMS"
-          mv "$RUNNER_TEMP/SHA256SUMS" "$out/"
-          tar -cf "$RUNNER_TEMP/cairo-stack-sources.tar" -C "$RUNNER_TEMP" cairo-stack-sources
-          ls -l "$out/archives" "$out/msys2" "$RUNNER_TEMP/cairo-stack-sources.tar"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: cairo-stack-sources
-          path: ${{ runner.temp }}/cairo-stack-sources.tar
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
 
   # The site of the WebAssembly zip, deployed to GitHub Pages directly from
   # the workflow (Settings > Pages > Build and deployment > Source must be
@@ -2310,13 +2255,6 @@ jobs:
           path: artifacts
           skip-decompress: true
 
-      # The sources of the cairo stack (the cairo-stack job), attached to the
-      # release next to the zips
-      - uses: actions/download-artifact@v8
-        with:
-          name: cairo-stack-sources
-          path: sources
-
       # The batteries image (the batteries job), attached too, under the
       # version of the zips
       - uses: actions/download-artifact@v8
@@ -2346,8 +2284,6 @@ jobs:
           tags=$(ls zips | sed -E 's/-(Linux-[^-]+|Darwin-[^-]+|Windows-[^-]+|WebAssembly)-bin\.zip$//' | sort -u)
           test "$(echo "$tags" | wc -l)" -eq 1
           tag=$tags
-          ls -l sources
-          test -f sources/cairo-stack-sources.tar
           # (one artifact is saved in batteries itself, under its name or
           # another)
           image=$(find batteries -type f)
@@ -2361,9 +2297,9 @@ jobs:
           mv "$image" "extra/PharoBloc-${tag#PharoVM-}-Pharo15.zip"
           ls -l extra
           if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" zips/* extra/* sources/cairo-stack-sources.tar --clobber
+            gh release upload "$tag" zips/* extra/* --clobber
           else
-            gh release create "$tag" zips/* extra/* sources/cairo-stack-sources.tar \
+            gh release create "$tag" zips/* extra/* \
               --target "$GITHUB_SHA" \
               --title "$tag" \
               --notes "The Pharo VM built from $GITHUB_SHA ($GITHUB_REF_NAME) by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

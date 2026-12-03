@@ -546,7 +546,7 @@ cairo is under the GNU LGPL 2.1 or the MPL 1.1, and the VM's notices elect the L
   - With the cairo stack, the plugin is compiled with the stack's cairo.h, and the prototype check emits no reference to cairo.
   - Without the stack (`BUILD_BUNDLE=OFF`, `FEATURE_LIB_CAIRO=OFF`, FreeBSD, OpenBSD, MSVC, Cygwin) it declares those prototypes and structures itself (`cpCairo.h`).
   - Either way it binds at run time, through the VM's module loader, to the libcairo that the image's FFI loads. That is a separate, replaceable shared library of the VM's bundle.
-- **The bundle.** It carries cairo's licence (`LICENSE.cairo`), `THIRD-PARTY-NOTICES.cairo-stack.txt` with the licence elections and the LGPL source offer, and `CAIRO-STACK.txt`. Every GitHub release attaches `cairo-stack-sources.tar` with the sources of the stack (see `docs/CairoStack.md`, "Licences and sources").
+- **The bundle.** It carries cairo's licence (`LICENSE.cairo`), `THIRD-PARTY-NOTICES.cairo-stack.txt` with the licence elections and the LGPL source offer, and `CAIRO-STACK.txt`. The sources of the stack are provided through the notice's written offer (see `docs/CairoStack.md`, "Licences and sources").
 - **On WebAssembly** the plugin is linked with the `pharo_cairo` that the VM already links for the FFI. Its notices are in `THIRD-PARTY-NOTICES.txt`, which names each pinned archive by its SHA256 and offers the sources on request (see `docs/WebAssembly.md`).
 
 ## Pushing

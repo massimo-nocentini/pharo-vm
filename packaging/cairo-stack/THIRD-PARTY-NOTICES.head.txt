@@ -226,8 +226,12 @@ uses Windows' TLS (WinHTTP).
 @ENDIF@
 @IF offer@
 
-Complete corresponding source code (GPL).  The GitHub release that carries
-this VM attaches cairo-stack-sources.tar:
+Complete corresponding source code (GPL).  For at least three years from
+the date of this release, whoever distributed this build offers any third
+party, for a charge no more than the cost of physically performing source
+distribution, a complete machine-readable copy of the complete corresponding
+source code on a medium customarily used for software interchange; ask
+through @SOURCE_OFFER_URL@.  That source code is
 @ENDIF@
 @IF git@
 libgit2-@LIBGIT2_VERSION@.tar.gz, unmodified, with the patches that this build
@@ -240,12 +244,7 @@ the unmodified poppler-@POPPLER_VERSION@.tar.xz,
 and every other pinned source archive or MSYS2 source package of the
 libraries in this bundle (the C and C++ compiler runtime, a System Library,
 is not included), with cmake/cairo-stack/ and scripts/cairo-stack/, the
-scripts that control the build.  In addition, for at least three years from
-the date of this release, whoever distributed this build offers any third
-party, for a charge no more than the cost of physically performing source
-distribution, a complete machine-readable copy of that source code on a
-medium customarily used for software interchange; ask through
-@SOURCE_OFFER_URL@.
+scripts that control the build.
 @ENDIF@
 @IF poppler@
 
@@ -418,6 +417,7 @@ other library listed above is that of the pinned archive or package that
 CAIRO-STACK.txt names, which its SHA256 identifies, with the patches it
 lists, built as scripts/cairo-stack/ and cmake/cairoStack.cmake of the VM's
 repository say.
-Every GitHub release of the VM attaches it as cairo-stack-sources.tar (the
-pinned archives, cmake/cairo-stack/ and scripts/cairo-stack/).@SOURCES@
-They are also available on request from whoever distributed this build.
+It is the pinned archives (their URLs and SHA256 in pins.txt),
+cmake/cairo-stack/ and scripts/cairo-stack/.@SOURCES@
+For at least three years from the date of this release, they are available
+on request from whoever distributed this build.

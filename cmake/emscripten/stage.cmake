@@ -128,8 +128,7 @@ if(PHARO_WASM_HAS_POPPLER)
         "Public License version 3; the MIT License of the Pharo VM and the licences\n"
         "of the other libraries below permit that.  The complete corresponding source\n"
         "is the source of the Pharo VM at the commit of this build and the pinned\n"
-        "archives named below; the releases of the repository attach them\n"
-        "(cairo-stack-sources.tar), and they are available on request for three\n"
+        "archives named below; they are available on request for at least three\n"
         "years from whoever distributed this build.")
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PHARO_WASM_NOTICES_HEAD}")
