@@ -33,9 +33,12 @@
 # pinned, owning no DLL of the closure).
 #
 # Flags (target options come after the VM's -O2 and -g, so they win):
-#   -O2 -g0 natively, -Os -g0 on Emscripten (SPEC section 10, Q1: about
-#         +945 KB raw / +414 KB gzip per wasm VM instead of +1.5 MB at -O2)
-#   C_STANDARD 99 with C_EXTENSIONS OFF (-std=c99): sqlite3.c defines
+#   -O2 -g0 natively, -Os -g0 on Emscripten (SPEC section 10, Q1, whose
+#         estimate was +945 KB raw / +414 KB gzip per wasm VM instead of
+#         +1.5 MB at -O2; measured: +997,466 B raw / +433,307 B gzip for
+#         pharo-web.wasm, +1,045,426 / +455,961 for pharo.wasm, docs/SQLite.md)
+#   C_STANDARD 99 with C_EXTENSIONS OFF (-std=c99) for sqlite3.c only (the
+#         SQLitePlugin target, glue and engine, is gnu99): sqlite3.c defines
 #         _GNU_SOURCE itself under __GNUC__; nothing is included ahead of it
 #         (a forced <features.h> breaks mremap)
 #   hidden visibility for the STATIC library only (SQLITE_API stays empty):

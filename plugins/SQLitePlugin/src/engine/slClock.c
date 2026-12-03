@@ -5,7 +5,9 @@
  * (sl_test_clock_offset).
  */
 
-/* before any include: clock_gettime under -std=c99 */
+/* before any include: clock_gettime under -std=c99 (the C tests compile
+   the engine so; the CMake build compiles it with the glue under
+   -std=gnu99, where this is harmless) */
 #define _POSIX_C_SOURCE 200809L
 
 #include "slPrivate.h"

@@ -24,7 +24,9 @@
 # SHA3_256, the archive used must also have that SHA3-256 (sqlite.org
 # publishes only that hash; cmake/sqlite.cmake): checked after the SHA256,
 # on whichever file the function took, so a tampered file fails the SHA256
-# first.
+# first; its mismatch names where the archive came from and says that the
+# SHA256 matched, since then the SHA3-256 pin may be the wrong one.  Both
+# hashes must be 64 hexadecimal digits.
 #
 # PATCHES are applied, in their order, to the sources once unpacked, with
 # patch -p1 (GNU patch, which must be on the PATH).  The archive
@@ -75,6 +77,13 @@ function(pharo_wasm_dep_fetch name)
     if(NOT length EQUAL 64)
         message(FATAL_ERROR "pharo_wasm_dep_fetch(${name}): '${ARG_SHA256}' is not a SHA256")
     endif()
+    if(ARG_SHA3_256)
+        string(TOLOWER "${ARG_SHA3_256}" sha3)
+        string(LENGTH "${sha3}" length)
+        if(NOT sha3 MATCHES "^[0-9a-f]+$" OR NOT length EQUAL 64)
+            message(FATAL_ERROR "pharo_wasm_dep_fetch(${name}): '${ARG_SHA3_256}' is not a SHA3-256")
+        endif()
+    endif()
     if(ARG_FILE MATCHES "/" OR ARG_FILE MATCHES "\\\\")
         message(FATAL_ERROR "pharo_wasm_dep_fetch(${name}): FILE (${ARG_FILE}) is a file name, not a path")
     endif()
@@ -91,6 +100,7 @@ function(pharo_wasm_dep_fetch name)
         get_filename_component(dir "${WASM_DEPS_DIR}" ABSOLUTE)
         if(EXISTS "${dir}/${ARG_FILE}")
             set(archive "${dir}/${ARG_FILE}")
+            set(source "WASM_DEPS_DIR (${dir})")
             file(SHA256 "${archive}" hash)
             if(NOT hash STREQUAL sha256)
                 message(FATAL_ERROR "${archive} is not ${what}: its SHA256 is ${hash}, "
@@ -100,6 +110,7 @@ function(pharo_wasm_dep_fetch name)
     endif()
     if(NOT archive AND EXISTS "${downloads}/${ARG_FILE}")
         set(archive "${downloads}/${ARG_FILE}")
+        set(source "${downloads}, downloaded before")
         file(SHA256 "${archive}" hash)
         if(NOT hash STREQUAL sha256)
             message(STATUS "${archive} is not ${what} (SHA256 ${hash}): downloading it again")
@@ -132,13 +143,17 @@ function(pharo_wasm_dep_fetch name)
                 "not ${sha256}; ${offline}")
         endif()
         file(RENAME "${archive}.part" "${archive}")
+        set(source "${ARG_URL}, downloaded now")
     endif()
     if(ARG_SHA3_256)    # a second, independent hash of the same file (cmake/sqlite.cmake)
-        string(TOLOWER "${ARG_SHA3_256}" sha3)
         file(SHA3_256 "${archive}" hash3)
-        if(NOT sha3 MATCHES "^[0-9a-f]+$" OR NOT hash3 STREQUAL sha3)
-            message(FATAL_ERROR "${archive} is not ${what}: its SHA3-256 is ${hash3}, not ${ARG_SHA3_256}; "
-                "put the pinned archive in WASM_DEPS_DIR, or remove it from ${downloads} to download it")
+        if(NOT hash3 STREQUAL sha3)
+            # the SHA256 matched already: either both pins name another
+            # file, or the SHA3-256 pin itself is wrong (fetching the same
+            # file again cannot help)
+            message(FATAL_ERROR "${archive} (from ${source}) is not ${what}: its SHA256 matches the pin, but its "
+                "SHA3-256 is ${hash3}, not ${sha3}; check both pins against the publisher's page "
+                "(a SHA3-256 pin copied wrongly fails the same way with every copy of the archive)")
         endif()
     endif()
 

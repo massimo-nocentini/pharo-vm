@@ -473,7 +473,7 @@ The plugin's glue and engine are under the MIT License of the VM; sqlite.st is u
 
 ## What only CI or the user can verify
 
-- macOS x86_64 and arm64: the compile (with `sqlite3.c` and `slClock.c` under `-std=c99`), link and load of the plugin, file I/O, the locking styles per volume and `F_FULLFSYNC`; the CI step's `nm -gU` checks on a real dylib.
+- macOS x86_64 and arm64: the compile (`sqlite3.c` under `-std=c99`, the glue and the engine, `slClock.c` included, under `-std=gnu99`, unlike the C tests, which compile the engine with `-std=c99`), link and load of the plugin, file I/O, the locking styles per volume and `F_FULLFSYNC`; the CI step's `nm -gU` checks on a real dylib.
 - Windows x86_64 and arm64: the link and load of the DLL and its name (`SQLitePlugin.dll` or `libSQLitePlugin.dll`), file I/O and `LockFileEx` with antivirus and indexers, sharing modes, paths over 260 characters through `win32-longpath` and `\\?\`, and the DLL's export and import tables (only the objects are compiled here, by `cross-win`, and the CI step's grep was run on fixtures).
 - Linux aarch64; the glibc floor on the release runner and the glibc check on ubuntu-24.04-arm.
 - The browsers' worker stacks (Chrome, Firefox, Safari): the WebAssembly caps assume about 1 MB, as `node --liftoff-only --stack-size=900` models.
