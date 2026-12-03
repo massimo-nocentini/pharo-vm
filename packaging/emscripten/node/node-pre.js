@@ -19,3 +19,9 @@ Module['preRun'] = [].concat(Module['preRun'] || [], () => {
     return stream;
   };
 });
+
+// The SQLitePlugin reads this to tell the node VM from the web VM: the files
+// of this build are the host's (NODERAWFS: no fsync, no locks between
+// processes); the web VM, whose files are in MEMFS, does not set it, even
+// when node runs it (hostOfBuild in plugins/SQLitePlugin/src/common/SQLitePlugin.c).
+Module['pharoNodeRawFS'] = 1;

@@ -1,0 +1,19 @@
+SQLite 3.54.1 is in the public domain.
+
+The SQLitePlugin of this VM contains SQLite 3.54.1, the amalgamation of
+https://sqlite.org (sqlite-amalgamation-3540100.zip), whose sqlite3.h says
+
+    SQLITE_SOURCE_ID "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76"
+
+See https://sqlite.org/copyright.html.  In place of a legal notice, the
+first comment of sqlite3.h reads:
+
+    The author disclaims copyright to this source code.  In place of
+    a legal notice, here is a blessing:
+
+       May you do good and not evil.
+       May you find forgiveness for yourself and forgive others.
+       May you share freely, never taking more than you give.
+
+The plugin's own code (the glue and the engine in plugins/SQLitePlugin of the
+Pharo VM) is under the MIT License of the Pharo VM.

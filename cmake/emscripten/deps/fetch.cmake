@@ -3,7 +3,7 @@
 # cmake/emscripten/deps/CMakeLists.txt includes this file.  It defines
 #
 #     pharo_wasm_dep_fetch(<name> VERSION <version> URL <url> SHA256 <hash>
-#                          FILE <file> [LICENSES <path>...]
+#                          FILE <file> [SHA3_256 <hash>] [LICENSES <path>...]
 #                          [PATCHES <file.patch>...])
 #
 # which finds the archive <file>, the pinned release <version> of the
@@ -20,7 +20,11 @@
 # library.  Whatever its origin, the archive must have the SHA256 <hash>:
 # configure stops when it has another, with a message that names the file,
 # both hashes and WASM_DEPS_DIR.  A downloaded archive with another hash is
-# downloaded again once (it may be the one of an earlier pin).
+# downloaded again once (it may be the one of an earlier pin).  With
+# SHA3_256, the archive used must also have that SHA3-256 (sqlite.org
+# publishes only that hash; cmake/sqlite.cmake): checked after the SHA256,
+# on whichever file the function took, so a tampered file fails the SHA256
+# first.
 #
 # PATCHES are applied, in their order, to the sources once unpacked, with
 # patch -p1 (GNU patch, which must be on the PATH).  The archive
@@ -54,7 +58,7 @@ function(pharo_wasm_dep_patch dir patch what)
 endfunction()
 
 function(pharo_wasm_dep_fetch name)
-    cmake_parse_arguments(ARG "" "VERSION;URL;SHA256;FILE" "LICENSES;PATCHES" ${ARGN})
+    cmake_parse_arguments(ARG "" "VERSION;URL;SHA256;FILE;SHA3_256" "LICENSES;PATCHES" ${ARGN})
     if(ARG_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "pharo_wasm_dep_fetch(${name}): unexpected arguments ${ARG_UNPARSED_ARGUMENTS}")
     endif()
@@ -128,6 +132,14 @@ function(pharo_wasm_dep_fetch name)
                 "not ${sha256}; ${offline}")
         endif()
         file(RENAME "${archive}.part" "${archive}")
+    endif()
+    if(ARG_SHA3_256)    # a second, independent hash of the same file (cmake/sqlite.cmake)
+        string(TOLOWER "${ARG_SHA3_256}" sha3)
+        file(SHA3_256 "${archive}" hash3)
+        if(NOT sha3 MATCHES "^[0-9a-f]+$" OR NOT hash3 STREQUAL sha3)
+            message(FATAL_ERROR "${archive} is not ${what}: its SHA3-256 is ${hash3}, not ${ARG_SHA3_256}; "
+                "put the pinned archive in WASM_DEPS_DIR, or remove it from ${downloads} to download it")
+        endif()
     endif()
 
     # Unpacked (and patched), unless the archive of that hash is already,

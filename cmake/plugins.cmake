@@ -489,6 +489,42 @@ if(FEATURE_PLUGIN_PCRE2)
     set_target_properties(PCRE2Plugin PROPERTIES C_STANDARD 99)        # no C_VISIBILITY_PRESET here
 endif()
 
+# SQLitePlugin: SQLite 3.54.1 (cmake/sqlite.cmake), the amalgamation with FTS5, R*Tree, the math
+# functions and the session extension, single-threaded (THREADSAFE=0): statements step in batches of
+# rows on the VM thread, a progress handler enforces a timeout.  The Smalltalk side is sqlite.st
+# (plugins/SQLitePlugin/sqlite.st), docs/SQLite.md.  On by default on 64-bit targets, refused on
+# 32-bit (handles are SmallIntegers above 2^56).  The native tree of make wasm configures it too (it
+# builds only the VMMaker targets, not the plugin) and takes the archive from WASM_DEPS_DIR, else
+# sqlite.org.  C keeps the default visibility: the VM looks up the entry points; SQLite is hidden by
+# its static library's preset and the engine by SL_API.  The nine engine files exist from WP1 on (stubs
+# until their package fills them), so the list stays explicit.
+if(SIZEOF_VOID_P EQUAL 8)
+    set(pharo_sqlite_default ON)
+else()
+    set(pharo_sqlite_default OFF)
+endif()
+option(FEATURE_PLUGIN_SQLITE "Build the SQLitePlugin (SQLite, C)" ${pharo_sqlite_default})
+if(FEATURE_PLUGIN_SQLITE AND NOT SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "FEATURE_PLUGIN_SQLITE needs a 64-bit VM (void* is ${SIZEOF_VOID_P} bytes)")
+endif()
+if(FEATURE_PLUGIN_SQLITE)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite.cmake)
+    set(sl_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/SQLitePlugin)
+    add_vm_plugin(SQLitePlugin FALSE FALSE)              # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    target_sources(SQLitePlugin PRIVATE ${sl_dir}/src/engine/slEngine.c ${sl_dir}/src/engine/slTable.c
+        ${sl_dir}/src/engine/slConn.c ${sl_dir}/src/engine/slStmt.c ${sl_dir}/src/engine/slText.c
+        ${sl_dir}/src/engine/slBlob.c ${sl_dir}/src/engine/slSession.c ${sl_dir}/src/engine/slFunc.c
+        ${sl_dir}/src/engine/slClock.c)
+    target_compile_definitions(SQLitePlugin PRIVATE PHARO_SQLITE_VERSION="${PHARO_SQLITE_VERSION}")
+    target_link_libraries(SQLitePlugin PRIVATE pharo_sqlite)            # brings sqlite3.h and the options
+    target_include_directories(SQLitePlugin BEFORE PRIVATE ${sqlite_SOURCE_DIR})   # before any VM or system sqlite3.h
+    if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+        target_link_libraries(SQLitePlugin PRIVATE m)
+    endif()
+    target_compile_options(SQLitePlugin PRIVATE -O2)
+    set_target_properties(SQLitePlugin PROPERTIES C_STANDARD 99)        # no C_VISIBILITY_PRESET here (P-M1)
+endif()
+
 # CairoPlugin: Athens drawing through cairo without the FFI's callout, for the
 # package VM-Plugins-Primitives-Cairo of the submodule
 # plugins/UtilsPlugin/vm-plugins-primitives.st (docs/CairoPlugin.md).
