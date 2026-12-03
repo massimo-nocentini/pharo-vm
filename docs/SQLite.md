@@ -369,9 +369,9 @@ The plugin never sleeps inside SQLite (`sqlite3_busy_timeout`, which the authori
 **Only a retry that can succeed is made**:
 
 - never for `SQLITE_BUSY_SNAPSHOT` (517, a write on a stale WAL snapshot), and never when the header says that rows of this execution were delivered before the BUSY (a retried `INSERT ... RETURNING` delivered its rows twice);
-- from a step or an apply, only when the connection was in autocommit before the call (SQLite released its locks), or the statement is `BEGIN IMMEDIATE`, `BEGIN EXCLUSIVE`, `COMMIT`, `END` or `RELEASE`;
+- from a step or an apply, only when the connection was in autocommit before the call (SQLite released its locks), or its transaction holds no lock (`sqlite3_txn_state` NONE, read after the BUSY: nothing read or written yet, such as the first read of `transaction:` while another connection commits; SQLite gives back a lock that the busy statement failed to complete, so this is the state before the call), or the statement is `BEGIN IMMEDIATE`, `BEGIN EXCLUSIVE`, `COMMIT`, `END` or `RELEASE`;
 - from a prepare (a schema read) and a backup step, always;
-- otherwise (a write inside a deferred transaction that has read) `SQLiteBusy` comes at once with `mustRollback` true: `transaction:` rolls back, which releases its read lock, so that the other side's COMMIT can succeed. Two deferred transactions that both read and then write would otherwise wait for each other forever; **`immediateTransaction:` is the form for a read-modify-write**.
+- otherwise (a statement inside a deferred transaction that has read or written: `sqlite3_txn_state` READ or WRITE) `SQLiteBusy` comes at once with `mustRollback` true: `transaction:` rolls back, which releases its read lock, so that the other side's COMMIT can succeed. Two deferred transactions that both read and then write would otherwise wait for each other forever; **`immediateTransaction:` is the form for a read-modify-write**.
 - A statement that has result columns and writes (`... RETURNING`) runs to its end at its first fetch, inside `immediateTransaction:` in autocommit, its rows kept by the cursor.
 
 A transaction belongs to the connection, not to a process.
