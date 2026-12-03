@@ -429,6 +429,9 @@ function audit(js, srcdir, prims) {
     // (the PCRE2Plugin: PCRE2 10.49, both widths, PCRE2's interpreter; lane 87)
     if (/^FEATURE_PLUGIN_PCRE2:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('PCRE2Plugin');
+    // (the SQLitePlugin: SQLite 3.54.1 with FTS5, R*Tree, math, session; lane 88)
+    if (/^FEATURE_PLUGIN_SQLITE:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('SQLitePlugin');
     if (/^FEATURE_PLUGIN_MATRIX2X3:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('Matrix2x3Plugin');
     if (/^FEATURE_PLUGIN_BMPREADWRITER:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
