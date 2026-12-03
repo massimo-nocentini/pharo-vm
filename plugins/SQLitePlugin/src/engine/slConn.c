@@ -14,7 +14,8 @@
  * of SPEC 2.5; ATTACHED 0, so ATTACH and VACUUM INTO fail until the image
  * raises it, section 10 Q2), the busy handler (answers 0 at once: a sleep in
  * the VM thread could only expire), the progress handler every 1000 VM
- * opcodes and the authorizer of slFunc.c.
+ * opcodes, the authorizer of slFunc.c and its linear-time instr and replace
+ * (a failed registration answers SQLITE_NOMEM).
  *
  * ATTACHED: the plugin's value is 0 at open (section 10, Q2: no ATTACH, no
  * VACUUM INTO until the image raises it with allowAttach:), and the image
@@ -351,6 +352,13 @@ sl_open(const char *pathUtf8, uint32_t flags, const char *vfs)
 		sl_stat[SL_STAT_OPEN_FAILURES]++;
 		SL_LEAVE();
 		return SL_BAD_VALUE;
+	}
+	if (sl_register_functions(db) != SQLITE_OK) {
+		sqlite3_close(db);
+		sqlite3_free(c);
+		sl_stat[SL_STAT_OPEN_FAILURES]++;
+		SL_LEAVE();
+		return SQLITE_NOMEM;
 	}
 	sl_db_config_int(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
 	sl_db_config_int(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, NULL);

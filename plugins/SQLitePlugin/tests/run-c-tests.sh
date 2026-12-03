@@ -22,7 +22,8 @@
 #
 # Lanes (one build directory each under --build):
 #
-#   engine         clang -O2, tests/enginetest.c against the engine + sqlite3.c
+#   engine         clang -O2, tests/enginetest.c against the engine + sqlite3.c,
+#                  with --measure (work package 4's measurements, printed)
 #   engine-gcc     the same with gcc and -Wconversion
 #   engine-uchar   engine with -funsigned-char everywhere (AArch64's char)
 #   engine-asan    clang -O1 -g, ASan + UBSan (-fno-sanitize-recover=all),
@@ -34,8 +35,20 @@
 #                  run under the SDK's node twice: with NODERAWFS (the node
 #                  VM's file system, files under --build) and with MEMFS (the
 #                  web VM's, files under /tmp); the wasm defaults and clamps
-#                  apply; the answers must equal the native lanes'; needs
-#                  --emsdk
+#                  apply; the answers must equal the native lanes'; the
+#                  NODERAWFS run adds --measure (lane 88's slice query);
+#                  needs --emsdk
+#   stack-native   tests/stacktest.c (clang -O2, sqlite3.c as the engine
+#                  lane): the deep SQL shapes of SPEC 5.1 at the native
+#                  clamps, each on a thread with a 2 MiB stack under a guard
+#                  page (peaks printed); every case answers or fails cleanly;
+#                  then the control (a LIKE of 24,999 '%a' pairs at SQLite's
+#                  own defaults) must kill the process with a signal
+#   stack-wasm     the same, built as engine-wasm (sqlite3.c at -Os) and run
+#                  under the SDK's node --liftoff-only --stack-size=900 (the
+#                  browsers' worker model): the cases at the wasm clamps,
+#                  then the control (6,000 pairs) must trap with a
+#                  RangeError; needs --emsdk
 #   cross-win      compile only: clang --target=x86_64-w64-mingw32 and
 #                  --target=aarch64-w64-mingw32 with the MSYS2 clangarm64
 #                  headers of --mingw-headers (-nostdlibinc), -std=c99
@@ -130,7 +143,7 @@ case $fuzzseconds in
 ''|*[!0-9]*) echo "run-c-tests: --fuzz-seconds takes a number, not '$fuzzseconds'" >&2; exit 2 ;;
 esac
 
-all_lanes="engine engine-gcc engine-uchar engine-asan engine-wasm cross-win"
+all_lanes="engine engine-gcc engine-uchar engine-asan engine-wasm stack-native stack-wasm cross-win"
 # selected() matches whole comma-separated names: a blank or an empty name
 # would select nothing, and the run would pass with nothing run
 case $only in
@@ -346,7 +359,7 @@ for lane in $all_lanes; do
     else
         case $lane in
         cross-win) test -n "$mingw" || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
-        engine-wasm) test -n "$emsdk" || { echo "== engine-wasm skipped: no --emsdk"; continue; } ;;
+        engine-wasm|stack-wasm) test -n "$emsdk" || { echo "== $lane skipped: no --emsdk"; continue; } ;;
         esac
     fi
     lanes="$lanes $lane"
@@ -491,28 +504,41 @@ engine_lane() {
     fi
     echo "-- $name: built in $(( $(date +%s) - t0 )) s"
     rm -rf "$build/$name/files"
-    lane_run "$name" "$build/$name/$output" --dir "$build/$name/files"
+    if test $name = engine; then
+        lane_run "$name" "$build/$name/$output" --dir "$build/$name/files" --measure
+    else
+        lane_run "$name" "$build/$name/$output" --dir "$build/$name/files"
+    fi
+}
+
+# the shipped VMs' link settings (cmake/Emscripten.cmake): wasm64, an 8 MB
+# shadow stack placed first, so that an overflow traps
+wasm_link="-m64 -sMEMORY64=2 -sSTACK_SIZE=8MB -Wl,--stack-first -sINITIAL_MEMORY=32MB -sALLOW_MEMORY_GROWTH=1
+ -sMAXIMUM_MEMORY=4GB -sENVIRONMENT=node -sEXIT_RUNTIME=1"
+
+# wasm_tools LANE: $emcc and $node of --emsdk, or the lane fails
+wasm_tools() {
+    emcc=$emsdk/upstream/emscripten/emcc
+    if test -z "$emsdk" || ! test -x "$emcc"; then
+        echo "== $1: FAILED: --emsdk DIR with upstream/emscripten/emcc is required"
+        failed=1
+        return 1
+    fi
+    node=$(ls -d "$emsdk"/node/*/bin/node 2>/dev/null | sort -V | tail -n 1)
+    if ! test -x "$node"; then
+        echo "== $1: FAILED: no node in $emsdk/node"
+        failed=1
+        return 1
+    fi
 }
 
 # engine-wasm: one build, two links (NODERAWFS and MEMFS), two runs
 engine_wasm_lane() {
-    emcc=$emsdk/upstream/emscripten/emcc
-    if test -z "$emsdk" || ! test -x "$emcc"; then
-        echo "== engine-wasm: FAILED: --emsdk DIR with upstream/emscripten/emcc is required"
-        failed=1
-        return 0
-    fi
-    node=$(ls -d "$emsdk"/node/*/bin/node 2>/dev/null | sort -V | tail -n 1)
-    if ! test -x "$node"; then
-        echo "== engine-wasm: FAILED: no node in $emsdk/node"
-        failed=1
-        return 0
-    fi
+    wasm_tools engine-wasm || return 0
     dir=$build/engine-wasm
     mkdir -p "$dir"
     t0=$(date +%s)
-    link="-m64 -sMEMORY64=2 -sSTACK_SIZE=8MB -Wl,--stack-first -sINITIAL_MEMORY=32MB -sALLOW_MEMORY_GROWTH=1
- -sMAXIMUM_MEMORY=4GB -sENVIRONMENT=node -sEXIT_RUNTIME=1"
+    link=$wasm_link
     if ! { sqlite_object "$dir/sqlite" "$emcc" -m64 "$sqliteflags_wasm" && all=$sqlite_object &&
         compile "$dir/engine" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             $(engine_sources) && all="$all $objects" &&
@@ -529,8 +555,95 @@ engine_wasm_lane() {
     echo "-- engine-wasm: built in $(( $(date +%s) - t0 )) s ($(grep -c 'warning:' "$dir/build.log" || true) compiler warnings)"
     mkdir -p "$build/engine-wasm-noderawfs" "$build/engine-wasm-memfs"
     rm -rf "$build/engine-wasm-noderawfs/files"
-    lane_run engine-wasm-noderawfs "$node" "$dir/enginetest-noderawfs.js" --dir "$build/engine-wasm-noderawfs/files"
+    lane_run engine-wasm-noderawfs "$node" "$dir/enginetest-noderawfs.js" --dir "$build/engine-wasm-noderawfs/files" \
+        --measure
     lane_run engine-wasm-memfs "$node" "$dir/enginetest-memfs.js" --dir /tmp/sltest
+}
+
+# stack_report NAME STATUS: the lines of a stacktest log worth showing
+stack_report() {
+    grep -E '^(--|FAILED|[0-9]+ cases)' "$build/$1/run.log" || true
+}
+
+# stack_lane NAME RUN...: runs stacktest and its control (RUN is the command
+# before the program's arguments); the control must die (a signal natively,
+# a RangeError trap in node)
+stack_lane() {
+    name=$1
+    shift
+    echo "== $name"
+    start=$(date +%s)
+    sstatus=0
+    "$@" > "$build/$name/run.log" 2>&1 || sstatus=$?
+    stack_report "$name"
+    cstatus=0
+    "$@" --control > "$build/$name/control.log" 2>&1 || cstatus=$?
+    case $name in
+    stack-native)
+        if test $cstatus -ge 128; then
+            echo "-- control: the LIKE of 24,999 pairs at SQLite's defaults died with signal $((cstatus - 128)) (an overflow is seen)"
+        else
+            echo "-- control: FAILED: exit $cstatus, no signal: $(tail -n 1 "$build/$name/control.log")"
+            sstatus=1
+        fi ;;
+    stack-wasm)
+        if test $cstatus != 0 && grep -q 'RangeError: Maximum call stack size exceeded' "$build/$name/control.log"; then
+            echo "-- control: the LIKE of 6,000 pairs at SQLite's defaults trapped (RangeError, exit $cstatus)"
+        else
+            echo "-- control: FAILED: exit $cstatus without a RangeError: $(tail -n 1 "$build/$name/control.log")"
+            sstatus=1
+        fi ;;
+    esac
+    if test $sstatus = 0; then
+        echo "== $name: ok ($(( $(date +%s) - start )) s; log $build/$name/run.log)"
+    else
+        tail -n 20 "$build/$name/run.log"
+        echo "== $name: FAILED (log $build/$name/run.log)"
+        failed=1
+    fi
+}
+
+stack_native_lane() {
+    dir=$build/stack-native
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    # the engine lane's object of sqlite3.c (same compiler and flags)
+    if ! { sqlite_object "$build/engine/sqlite" clang "" && all=$sqlite_object &&
+        compile "$dir/engine" clang "-std=c99 -O2 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
+            $(engine_sources) && all="$all $objects" &&
+        compile "$dir" clang "-std=c99 -O2 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
+            "$SRCDIR/tests/stacktest.c" && all="$all $objects" &&
+        clang -O2 -o "$dir/stacktest" $all -lm -lpthread; } > "$dir/build.log" 2>&1; then
+        echo "== stack-native"
+        cat "$dir/build.log"
+        echo "== stack-native: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    echo "-- stack-native: built in $(( $(date +%s) - t0 )) s"
+    stack_lane stack-native "$dir/stacktest"
+}
+
+stack_wasm_lane() {
+    wasm_tools stack-wasm || return 0
+    dir=$build/stack-wasm
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    # the engine-wasm lane's object of sqlite3.c (-Os, as the VMs)
+    if ! { sqlite_object "$build/engine-wasm/sqlite" "$emcc" -m64 "$sqliteflags_wasm" && all=$sqlite_object &&
+        compile "$dir/engine" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
+            $(engine_sources) && all="$all $objects" &&
+        compile "$dir" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
+            "$SRCDIR/tests/stacktest.c" && all="$all $objects" &&
+        "$emcc" -O2 $wasm_link -o "$dir/stacktest.js" $all; } > "$dir/build.log" 2>&1; then
+        echo "== stack-wasm"
+        cat "$dir/build.log"
+        echo "== stack-wasm: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    echo "-- stack-wasm: built in $(( $(date +%s) - t0 )) s"
+    stack_lane stack-wasm "$node" --liftoff-only --stack-size=900 "$dir/stacktest.js"
 }
 
 cross_win_lane() {
@@ -588,6 +701,8 @@ for name in $lanes; do
     case $name in
     cross-win) cross_win_lane ;;
     engine-wasm) engine_wasm_lane ;;
+    stack-native) stack_native_lane ;;
+    stack-wasm) stack_wasm_lane ;;
     *) engine_lane $name ;;
     esac
 done

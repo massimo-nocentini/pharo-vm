@@ -4,7 +4,7 @@
  * sqlite3.h is included for the reference calls on the raw objects
  * (sl_test_raw) and for the constants.
  *
- *   enginetest --dir DIR
+ *   enginetest [--dir DIR] [--measure]
  *
  * DIR is an empty directory for the test's database files (created when
  * missing).  Parts: info and the option-set smoke (FTS5, R*Tree, math,
@@ -16,7 +16,14 @@
  * columns changed (CS-M2), table growth under a deadline (CS-M3), NULL text
  * (CS-M7), lost transactions (CS-M9), the stale cursor (CS-m5) and the
  * backup destination's refusal, files (journal modes, a spilling sort,
- * VACUUM) and the extensions through the engine (work package 3).
+ * VACUUM) and the extensions through the engine (work package 3); the
+ * plugin's instr and replace against SQLite's on random inputs, the time
+ * slice, the deadline and the long opcodes of CS-M10, CS-M11 and CS-m7
+ * (work package 4).
+ *
+ * --measure adds the measurements of work package 4 (lane 88's slice
+ * query, the overshoot of cut aggregates, the progress handler's cost,
+ * instr and replace against SQLite's), printed as "-- measure:" lines.
  *
  * The last lines printed are "answers <name> <digest> <count>" lines: a
  * digest of every answer that must not depend on the platform (statuses,
@@ -47,6 +54,7 @@
 
 /* hidden engine functions the tests call directly (same executable) */
 int sl_uri_refused(const char *uri);
+int64_t sl_clock_us(void);
 
 #define FLOATS_EXPECTED "1.5|1.0000000000000001e+300|1e-300|4.9406564584124654e-324|-0|3.4e+38|1.2000000000000001e-38;"
 
@@ -2353,18 +2361,628 @@ testExtensions(void)
 }
 
 
+/*** instr and replace (SPEC 3.15, CS-M10): the plugin's against SQLite's ***/
+
+static uint32_t fseed = 20261203u;
+
+static uint32_t
+frand(uint32_t n)
+{
+	fseed = fseed * 1103515245u + 12345u;
+	return (fseed >> 8) % n;
+}
+
+typedef struct {
+	int type;                 /* SQLITE_NULL, _INTEGER, _FLOAT, _TEXT, _BLOB */
+	uint8_t b[160];
+	int n;
+	int64_t i;
+	double d;
+} FArg;
+
+/* a random argument; with a needle, the haystack is built from copies of it */
+static void
+randomArg(FArg *a, const FArg *needle, int maxLength)
+{
+	static const uint8_t pool[] = { 'a', 'b', 'a', 'b', 0xC3, 0xA9, 0x80, 0x00, 0xE6, 0x97, 0xA5, 0xFF, 0xBF };
+	uint32_t t = frand(100);
+	int target = (int)frand((uint32_t)maxLength + 1);
+
+	memset(a, 0, sizeof *a);
+	a->type = t < 4 ? SQLITE_NULL : t < 8 ? SQLITE_INTEGER : t < 11 ? SQLITE_FLOAT : t < 75 ? SQLITE_TEXT : SQLITE_BLOB;
+	if (a->type == SQLITE_INTEGER) {
+		a->i = (int64_t)frand(2000) - 100;
+		return;
+	}
+	if (a->type == SQLITE_FLOAT) {
+		a->d = (double)frand(1000) / 8.0;
+		return;
+	}
+	while (a->n < target) {
+		if (needle != NULL && needle->n > 0 && frand(3) == 0) {
+			int k = frand(4) == 0 ? (int)frand((uint32_t)needle->n) + 1 : needle->n;   /* sometimes a prefix */
+
+			if (a->n + k > (int)sizeof a->b) {
+				break;
+			}
+			memcpy(a->b + a->n, needle->b, (size_t)k);
+			a->n += k;
+		} else {
+			a->b[a->n++] = pool[frand(sizeof pool)];
+		}
+	}
+}
+
+static void
+bindArg(sqlite3_stmt *st, int index, const FArg *a)
+{
+	switch (a->type) {
+	case SQLITE_INTEGER: sqlite3_bind_int64(st, index, a->i); break;
+	case SQLITE_FLOAT: sqlite3_bind_double(st, index, a->d); break;
+	case SQLITE_TEXT: sqlite3_bind_text(st, index, (const char *)a->b, a->n, SQLITE_TRANSIENT); break;
+	case SQLITE_BLOB: sqlite3_bind_blob(st, index, a->n == 0 ? "" : (const void *)a->b, a->n, SQLITE_TRANSIENT); break;
+	default: sqlite3_bind_null(st, index); break;
+	}
+}
+
+/* steps st once: a description of its answer (code, type, value or message) */
+static void
+answerOf(sqlite3_stmt *st, char *out, size_t size)
+{
+	int rc = sqlite3_step(st), type, n, i;
+	size_t w;
+	const uint8_t *p;
+
+	if (rc != SQLITE_ROW) {
+		snprintf(out, size, "E%d %s", rc, sqlite3_errmsg(sqlite3_db_handle(st)));
+		sqlite3_reset(st);
+		return;
+	}
+	type = sqlite3_column_type(st, 0);
+	if (type == SQLITE_INTEGER) {
+		snprintf(out, size, "I%lld", (long long)sqlite3_column_int64(st, 0));
+	} else if (type == SQLITE_NULL) {
+		snprintf(out, size, "N");
+	} else {
+		p = type == SQLITE_TEXT ? sqlite3_column_text(st, 0) : sqlite3_column_blob(st, 0);
+		n = sqlite3_column_bytes(st, 0);
+		w = (size_t)snprintf(out, size, "%c%d:", type == SQLITE_TEXT ? 'T' : 'B', n);
+		for (i = 0; i < n && w + 3 < size; i++) {
+			w += (size_t)snprintf(out + w, size - w, "%02x", p[i]);
+		}
+	}
+	sqlite3_reset(st);
+}
+
+static void
+stopFunction(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+	(void)argc;
+	(void)argv;
+	sqlite3_result_error_code(ctx, SQLITE_INTERRUPT);
+}
+
+static void
+testFunctions(void)
+{
+	int64_t db = memoryDb();
+	sqlite3 *ref = NULL;
+	sqlite3_stmt *mine[2], *theirs[2];
+	char a[1024], b[1024];
+	int round, i, differ = 0, matches = 0;
+	const char *s;
+
+	check(sqlite3_open_v2(":memory:", &ref, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK,
+	      "functions: reference connection");
+	sqlite3_prepare_v2(raw(db), "SELECT instr(?1, ?2)", -1, &mine[0], NULL);
+	sqlite3_prepare_v2(raw(db), "SELECT replace(?1, ?2, ?3)", -1, &mine[1], NULL);
+	sqlite3_prepare_v2(ref, "SELECT instr(?1, ?2)", -1, &theirs[0], NULL);
+	sqlite3_prepare_v2(ref, "SELECT replace(?1, ?2, ?3)", -1, &theirs[1], NULL);
+	/* round 0 with the default LENGTH, round 1 with 60 bytes (SQLITE_TOOBIG paths) */
+	for (round = 0; round < 2; round++) {
+		if (round == 1) {
+			sl_set_limit(db, SL_LIMIT_LENGTH, 60);
+			sqlite3_limit(ref, SQLITE_LIMIT_LENGTH, 60);
+		}
+		for (i = 0; i < 40000; i++) {
+			FArg x, y, z;
+			int f = (int)frand(2);
+
+			randomArg(&y, NULL, 6);
+			randomArg(&x, &y, round == 0 ? 120 : 70);
+			randomArg(&z, NULL, 12);
+			bindArg(mine[f], 1, &x);
+			bindArg(mine[f], 2, &y);
+			bindArg(theirs[f], 1, &x);
+			bindArg(theirs[f], 2, &y);
+			if (f == 1) {
+				bindArg(mine[f], 3, &z);
+				bindArg(theirs[f], 3, &z);
+			}
+			answerOf(mine[f], a, sizeof a);
+			answerOf(theirs[f], b, sizeof b);
+			if (strcmp(a, b) != 0) {
+				if (differ++ < 5) {
+					check(0, "functions: %s differs: plugin %s, SQLite %s", f ? "replace" : "instr", a, b);
+				}
+			} else {
+				checks++;
+			}
+			if (f == 0 && a[0] == 'I' && strcmp(a, "I0") != 0) {
+				matches++;
+			}
+			dstr(&answers, a);
+		}
+	}
+	check(differ == 0, "functions: %d answers differ from SQLite's", differ);
+	check(matches > 10000, "functions: only %d instr matches", matches);
+	for (i = 0; i < 2; i++) {
+		sqlite3_finalize(mine[i]);
+		sqlite3_finalize(theirs[i]);
+	}
+	sqlite3_close(ref);
+	sl_set_limit(db, SL_LIMIT_LENGTH, INT64_MAX);
+	/* named cases */
+	s = val(db, "SELECT instr('h\xc3\xa9llo', 'l'), instr(x'0102', x'02'), instr('abc', ''), instr(NULL, 'a') IS NULL,"
+	            " instr('ab', x'62'), instr(12345, 34), replace('aaaa', 'aa', 'b'), replace('abc', '', 'x'),"
+	            " replace('abc', 'b', NULL) IS NULL, replace('a\xc3\xa9\xc3\xa9', '\xc3\xa9', 'e')");
+	check(strcmp(s, "3|2|1|1|2|3|bb|abc|1|aee") == 0, "functions: named cases %s", s);
+	dstr(&answers, s);
+	/* deterministic and innocuous, as the built-ins: an index, a view and a trigger use them */
+	check(ex(db, "CREATE TABLE f(a TEXT); CREATE INDEX fi ON f(instr(a, 'x'));"
+	             "CREATE VIEW fv AS SELECT replace(a, 'x', 'y') AS r FROM f;"
+	             "CREATE TABLE g(b); CREATE TRIGGER ft AFTER INSERT ON f BEGIN INSERT INTO g VALUES(instr(new.a, 'x')); END;"
+	             "INSERT INTO f VALUES('abx'), ('x'), ('none')") == SQLITE_OK,
+	      "functions: index, view, trigger: %s", sqlite3_errmsg(raw(db)));
+	s = val(db, "SELECT (SELECT group_concat(r, ',') FROM fv), (SELECT group_concat(b, ',') FROM g),"
+	            " (SELECT count(*) FROM f WHERE instr(a, 'x') = 1)");
+	check(strcmp(s, "aby,y,none|3,1,0|1") == 0, "functions: through index, view and trigger %s", s);
+	s = val(db, "PRAGMA integrity_check");
+	check(strcmp(s, "ok") == 0, "functions: integrity with the index %s", s);
+	sl_release(db);
+}
+
+
+/*** Time slices and the deadline (SPEC 3.8, CS-M10, CS-M11, CS-m7) ***/
+
+static int64_t
+nowUs(void)
+{
+	return sl_clock_us();
+}
+
+/* prepares and fetches sql on db under a timeout (ms): the answer; *r the
+   header of the last call; *wallUs the time of the whole run */
+static int
+timed(int64_t db, const char *sql, uint32_t timeoutMs, sl_fetch_result *r, Sink *k, int64_t *wallUs)
+{
+	size_t tail;
+	int64_t err, h, t0 = nowUs();
+	uint32_t info[8];
+	sl_limits lim = limits(256, 0, 0, timeoutMs);
+	int rc;
+
+	memset(r, 0, sizeof *r);
+	h = sl_prepare(db, (const uint8_t *)sql, strlen(sql), 0, 0, timeoutMs, &tail, &err, info);
+	if (!isHandle(h)) {
+		*wallUs = nowUs() - t0;
+		return (int)h;
+	}
+	rc = drain(h, &lim, k, NULL, r);
+	*wallUs = nowUs() - t0;
+	sl_release(h);
+	return rc;
+}
+
+#define LONG_COUNT "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c"
+
+static void
+testTime(void)
+{
+	int64_t db = memoryDb(), st, wall, overs[5];
+	Sink ref, k;
+	sl_limits lim;
+	sl_fetch_result r;
+	sl_info_t info;
+	int rc, calls = 0, slices = 0, i, cap;
+	char *sql;
+	const char *s;
+
+	sl_info(&info);
+	cap = (int)info.limitCaps[SL_LIMIT_LIKE_PATTERN_LENGTH];
+	/* a slice ends a 200,000-row scan between rows; resuming gives the same rows */
+	check(ex(db, "CREATE TABLE s(a INTEGER, b TEXT); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c"
+	             " WHERE i < 200000) INSERT INTO s SELECT i, 'r' || i FROM c") == SQLITE_OK, "time: setup");
+	st = prep(db, "SELECT a, b FROM s ORDER BY a");
+	lim = limits(4096, 0, 0, 0);
+	sinkInit(&ref);
+	check(drain(st, &lim, &ref, NULL, NULL) == SQLITE_DONE && ref.rows == 200000, "time: reference %u rows", ref.rows);
+	lim = limits(4096, 0, 1, 0);
+	sinkInit(&k);
+	do {
+		rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+		calls++;
+		slices += (r.flags & SL_FETCH_SLICE) != 0;
+	} while (rc == SQLITE_ROW);
+	check(rc == SQLITE_DONE && k.len == ref.len && memcmp(k.text, ref.text, ref.len) == 0 && slices > 0
+	      && calls > slices, "time: sliced scan %d calls, %d slices, answer %d", calls, slices, rc);
+	printf("-- time: a 200,000-row scan with a 1 ms slice took %d calls (%d ended by the slice)\n", calls, slices);
+	sinkFree(&k);
+	sinkFree(&ref);
+	sl_release(st);
+
+	/* a timeout cuts an endless count (CS-M11) with TIMEOUT, within timeout + 100 ms; the
+	   overshoot of a cut scan stays under 1 ms natively (the median of 5) */
+	for (i = 0; i < 5; i++) {
+		sinkInit(&k);
+		rc = timed(db, LONG_COUNT, 30, &r, &k, &wall);
+		check(rc == SL_TIMEOUT && (r.flags & (SL_FETCH_DEADLINE | SL_FETCH_RESET)) == (SL_FETCH_DEADLINE | SL_FETCH_RESET)
+		      && r.callbacks > 0 && r.autocommitBefore == 1 && r.autocommitAfter == 1 && k.rows == 0
+		      && r.elapsedUs >= 30000 && wall < 130000,
+		      "time: endless count answers %d after %lld us (flags %#x)", rc, (long long)r.elapsedUs, r.flags);
+		overs[i] = (int64_t)r.elapsedUs - 30000;
+		sinkFree(&k);
+	}
+	for (i = 1; i < 5; i++) {          /* insertion sort: the median is overs[2] */
+		int64_t v = overs[i];
+		int j = i;
+
+		for (; j > 0 && overs[j - 1] > v; j--) {
+			overs[j] = overs[j - 1];
+		}
+		overs[j] = v;
+	}
+	printf("-- time: overshoot of a cut scan (30 ms timeout): median %lld us, max %lld us\n", (long long)overs[2],
+	       (long long)overs[4]);
+	if (!WASM) {
+		check(overs[2] < 1000, "time: the overshoot of a cut scan is %lld us", (long long)overs[2]);
+	}
+	dput(&answers, SL_TIMEOUT);
+
+	/* SQLITE_INTERRUPT that the deadline did not cause is never TIMEOUT */
+	sqlite3_create_function(raw(db), "stop", 0, SQLITE_UTF8, NULL, stopFunction, NULL, NULL);
+	sinkInit(&k);
+	rc = timed(db, "SELECT stop()", 1000, &r, &k, &wall);
+	check(rc == SQLITE_INTERRUPT && (r.flags & SL_FETCH_DEADLINE) == 0 && (r.flags & SL_FETCH_RESET) != 0,
+	      "time: an interrupt without the deadline answers %d (flags %#x)", rc, r.flags);
+	rc = timed(db, "SELECT stop()", 0, &r, &k, &wall);
+	check(rc == SQLITE_INTERRUPT, "time: an interrupt without a timeout answers %d", rc);
+	dput(&answers, rc);
+	sinkFree(&k);
+
+	/* a cut SELECT inside BEGIN leaves the transaction open */
+	ex(db, "BEGIN; INSERT INTO s VALUES(0, 'zero')");
+	sinkInit(&k);
+	rc = timed(db, LONG_COUNT, 20, &r, &k, &wall);
+	check(rc == SL_TIMEOUT && r.autocommitBefore == 0 && r.autocommitAfter == 0,
+	      "time: a cut SELECT in BEGIN answers %d, autocommit %d -> %d", rc, r.autocommitBefore, r.autocommitAfter);
+	sinkFree(&k);
+	s = q(db, "SELECT count(*) FROM s");
+	check(strcmp(s, "200001;") == 0, "time: the transaction still holds its row: %s", s);
+	check(ex(db, "ROLLBACK") == SQLITE_OK, "time: ROLLBACK after a cut SELECT");
+	dput(&answers, r.autocommitAfter);
+
+	/* CS-m7: after a TIMEOUT, a forced allocation failure and an SL_E_NOMEM exit, no deadline is left
+	   armed: SQL run on the connection outside the engine (which never arms it) completes */
+	sinkInit(&k);
+	rc = timed(db, LONG_COUNT, 5, &r, &k, &wall);
+	check(rc == SL_TIMEOUT, "time (CS-m7): first a timeout (%d)", rc);
+	sl_test_force_alloc_failure(1, 0);
+	timed(db, "SELECT count(*) FROM s", 50, &r, &k, &wall);      /* whatever it answers */
+	sl_test_force_alloc_failure(0, 0);
+	sinkFree(&k);
+	st = prep(db, "SELECT b FROM s ORDER BY a LIMIT 3");
+	sinkInit(&k);
+	k.refuseAt = 1;
+	lim = limits(16, 0, 0, 50);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SL_E_NOMEM, "time (CS-m7): the sink's refusal answers %d", rc);
+	sinkFree(&k);
+	sl_release(st);
+	s = val(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300000) SELECT count(*) FROM c");
+	check(strcmp(s, "300000") == 0, "time (CS-m7): a statement after them answers %s", s);
+	check(ex(db, "BEGIN; INSERT INTO s VALUES(-1, 'x'); ROLLBACK") == SQLITE_OK, "time (CS-m7): ROLLBACK runs");
+	dstr(&answers, s);
+	/* CS-m7: a schema load runs inside prepare, under its timeout */
+	{
+		int64_t fdb;
+		size_t tail;
+		int64_t err;
+		uint32_t info8[8];
+		char *ddl = malloc(64 * 1024), *p;
+		int t, c;
+		int64_t h;
+
+		removeFile("schema.db");
+		fdb = openFile("schema.db", SL_OPEN_CREATE, NULL);
+		ex(fdb, "BEGIN");
+		for (t = 0; t < 4000; t++) {
+			p = ddl;
+			p += sprintf(p, "CREATE TABLE t%d(", t);
+			for (c = 0; c < 30; c++) {
+				p += sprintf(p, "%sc%d INTEGER CHECK (c%d > 0) DEFAULT 1", c ? ", " : "", c, c);
+			}
+			sprintf(p, ")");
+			ex(fdb, ddl);
+		}
+		check(ex(fdb, "COMMIT") == SQLITE_OK, "time (CS-m7): the schema");
+		sl_release(fdb);
+		free(ddl);
+		fdb = openFile("schema.db", 0, NULL);
+		h = sl_prepare(fdb, (const uint8_t *)"SELECT count(*) FROM t1", 23, 0, 0, 1, &tail, &err, info8);
+		check(h == SL_TIMEOUT, "time (CS-m7): a schema load under a 1 ms timeout answers %lld", (long long)h);
+		dput(&answers, h);
+		h = sl_prepare(fdb, (const uint8_t *)"SELECT count(*) FROM t1", 23, 0, 0, 0, &tail, &err, info8);
+		check(isHandle(h), "time (CS-m7): then without a timeout %lld", (long long)h);
+		sl_release(h);
+		sl_release(fdb);
+		removeFile("schema.db");
+	}
+
+	/* CS-M10: the long opcodes under a 50 ms deadline */
+	{
+		static const char *const cases[] = {
+			/* instr and replace: linear now (SQLite's took 73.7 s and 72.4 s) */
+			"SELECT instr(printf('%.*c', 2000000, 'a'), printf('%.*c', 1000000, 'a') || 'b')",
+			"SELECT length(replace(printf('%.*c', 2000000, 'a'), printf('%.*c', 1000000, 'a') || 'b', 'x'))",
+			"SELECT instr(printf('%.*c', 1000000, 'a'), printf('%.*c', 500000, 'a') || 'b')",
+			"SELECT length(replace(printf('%.*c', 2000000, 'a'), 'aa', 'b'))",
+			NULL
+		};
+		static const char *const expected[] = { "0;", "2000000;", "0;", "1000000;" };
+
+		for (i = 0; cases[i] != NULL; i++) {
+			sinkInit(&k);
+			rc = timed(db, cases[i], 50, &r, &k, &wall);
+			check(rc == SQLITE_DONE && strcmp(k.text, expected[i]) == 0 && wall < 150000,
+			      "time (CS-M10): case %d answers %d (%s) after %lld us", i, rc, k.text != NULL ? k.text : "",
+			      (long long)wall);
+			printf("-- time: CS-M10 case %d: %lld us\n", i, (long long)wall);
+			dput(&answers, rc);
+			sinkFree(&k);
+		}
+	}
+	/* an endless filter with instr (a value per row, so that SQLite cannot hoist it): cut by the timeout */
+	sinkInit(&k);
+	rc = timed(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c"
+	               " WHERE instr(printf('%.*c', 100000, 'a') || i, 'ab')", 50, &r, &k, &wall);
+	check(rc == SL_TIMEOUT && wall < 150000, "time: an endless instr filter answers %d after %lld us", rc,
+	      (long long)wall);
+	sinkFree(&k);
+	/* LIKE and GLOB stay SQLite's (section 10, Q6): a pattern above the cap is refused; at the cap
+	   over 100,000 characters they end within timeout + 100 ms; the 1,000,000-character time is recorded */
+	sql = malloc(400000);
+	{
+		static const char *const ops[2][2] = { { "LIKE", "%" }, { "GLOB", "*" } };
+		int o, lengths[3];
+
+		lengths[0] = cap;
+		lengths[1] = cap + 1;
+		lengths[2] = 10000;
+		for (o = 0; o < 2; o++) {
+			int l;
+
+			for (l = 0; l < 3; l++) {
+				char *p = sql;
+				int j;
+
+				p += sprintf(p, "SELECT printf('%%.*c', 100000, 'a') %s '%s", ops[o][0], ops[o][1]);
+				for (j = 0; j < lengths[l] - 2; j++) {
+					*p++ = 'a';
+				}
+				sprintf(p, "b'");
+				sinkInit(&k);
+				rc = timed(db, sql, 50, &r, &k, &wall);
+				if (l == 0) {
+					check(rc == SQLITE_DONE && strcmp(k.text, "0;") == 0 && wall < 150000,
+					      "time: %s with a pattern of %d over 100,000 answers %d after %lld us", ops[o][0], lengths[l], rc,
+					      (long long)wall);
+					printf("-- time: %s at the cap (%d) over 100,000 characters: %lld us\n", ops[o][0], cap,
+					       (long long)wall);
+				} else {
+					check(rc == SQLITE_ERROR && wall < 150000, "time: %s with a pattern of %d answers %d", ops[o][0],
+					      lengths[l], rc);
+				}
+				dput(&answers, rc);
+				sinkFree(&k);
+			}
+			/* the bound at the cap: 1,000,000 characters (not interruptible: recorded) */
+			{
+				char *p = sql;
+				int j;
+
+				p += sprintf(p, "SELECT printf('%%.*c', 1000000, 'a') %s '%s", ops[o][0], ops[o][1]);
+				for (j = 0; j < cap - 2; j++) {
+					*p++ = 'a';
+				}
+				sprintf(p, "b'");
+				sinkInit(&k);
+				rc = timed(db, sql, 50, &r, &k, &wall);
+				check(rc == SQLITE_DONE && strcmp(k.text, "0;") == 0, "time: %s at the cap over 1,000,000 answers %d",
+				      ops[o][0], rc);
+				printf("-- time: %s at the cap (%d) over 1,000,000 characters: %lld us (%.2f ns per character x pattern"
+				       " character)\n", ops[o][0], cap, (long long)wall, (double)wall * 1000.0 / 1e6 / cap);
+				sinkFree(&k);
+			}
+		}
+	}
+	free(sql);
+	sl_release(db);
+}
+
+
+/*** Measurements for lane 88 and the docs (--measure; printed, never compared) ***/
+
+/* Measured 2026-12-03 on this host (x86_64, clang -O2; engine-wasm: emcc -m64,
+   sqlite3.c at -Os, node 24.19, NODERAWFS):
+   - lane 88's slice query: first call 271 ms natively, 414 ms in wasm (the
+     sort); the worst later call 2.0 ms in both (256 rows per call), so
+     lane 88's threshold is max(200 ms, 1.5 x 2.0 ms) = 200 ms;
+   - cut at 20/50/100/200 ms: count(DISTINCT) overshoots at most 0.6 ms
+     natively, 0.5 ms in wasm; the ORDER BY's sorter at most 3.3 ms
+     natively, 12.2 ms in wasm (count(DISTINCT) uncut: 1.66 s natively,
+     3.14 s in wasm);
+   - the progress handler (every 1000 opcodes) on a 3,000,000-row aggregate:
+     +0.0 % natively, +0.1 % in wasm; with a deadline armed (a clock read per
+     callback) +0.5 % and +1.5 %;
+   - instr + replace on 200,000 short rows: 54 ms against SQLite's 57 ms
+     natively, 116 ms against 104 ms in wasm. */
+
+static double
+ms(int64_t us)
+{
+	return (double)us / 1000.0;
+}
+
+static void
+measure(void)
+{
+	int64_t db, st, t0, first = 0, worst = 0, wall, base = INT64_MAX, armed = INT64_MAX, plain = INT64_MAX;
+	Sink k;
+	sl_limits lim;
+	sl_fetch_result r;
+	int rc, calls = 0, i;
+	uint64_t rows = 0;
+	const char *agg = "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3000000) SELECT sum(i) FROM c";
+
+	/* lane 88's slice step (SPEC 6.3): a 1,000,000-row file database built by one recursive CTE, its
+	   ORDER BY fetched with the platform's default slice, rows per batch and byte cap */
+	removeFile("slice.db");
+	db = openFile("slice.db", SL_OPEN_CREATE, NULL);
+	t0 = nowUs();
+	check(ex(db, "CREATE TABLE t(x INTEGER, r INTEGER);"
+	             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000)"
+	             " INSERT INTO t SELECT x, random() FROM c") == SQLITE_OK, "measure: the slice table");
+	printf("-- measure: the 1,000,000-row table built in %lld ms\n", (long long)((nowUs() - t0) / 1000));
+	st = prep(db, "SELECT x, r FROM t ORDER BY r");
+	lim = limits(256, 0, UINT32_MAX, 0);
+	sinkInit(&k);
+	t0 = nowUs();
+	do {
+		int64_t c0 = nowUs(), d;
+
+		rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+		d = nowUs() - c0;
+		if (calls == 0) {
+			first = d;
+		} else if (d > worst) {
+			worst = d;
+		}
+		calls++;
+		rows += r.rows;
+		if (k.len > (1u << 20)) {          /* keep the sink small */
+			k.len = 0;
+			k.text[0] = 0;
+		}
+	} while (rc == SQLITE_ROW);
+	check(rc == SQLITE_DONE && rows == 1000000, "measure: the slice query answers %d after %llu rows", rc,
+	      (unsigned long long)rows);
+	printf("-- measure: slice query (ORDER BY of 1,000,000 rows, slice %u ms): first call %.1f ms, worst later call"
+	       " %.1f ms over %d calls, total %lld ms\n", WASM ? 20u : 50u, ms(first), ms(worst), calls,
+	       (long long)((nowUs() - t0) / 1000));
+	printf("-- measure: lane 88 threshold max(200 ms, 1.5 x worst) = %.0f ms\n",
+	       1.5 * ms(worst) > 200.0 ? 1.5 * ms(worst) : 200.0);
+	sinkFree(&k);
+	sl_release(st);
+	/* the overshoot of a cut aggregate: the sort of the same table cut by short timeouts */
+	{
+		static const uint32_t timeouts[] = { 20, 50, 100, 200 };
+
+		for (i = 0; i < 4; i++) {
+			sinkInit(&k);
+			rc = timed(db, "SELECT x FROM t ORDER BY r", timeouts[i], &r, &k, &wall);
+			printf("-- measure: ORDER BY of 1,000,000 rows cut at %u ms: answer %d after %u rows, elapsed %.1f ms,"
+			       " overshoot %.1f ms\n", timeouts[i], rc, k.rows, ms((int64_t)r.elapsedUs),
+			       (double)ms((int64_t)r.elapsedUs) - timeouts[i]);
+			sinkFree(&k);
+			sinkInit(&k);
+			rc = timed(db, "SELECT count(DISTINCT r) FROM t", timeouts[i], &r, &k, &wall);
+			printf("-- measure: count(DISTINCT) of 1,000,000 rows cut at %u ms: answer %d, elapsed %.1f ms,"
+			       " overshoot %.1f ms\n", timeouts[i], rc, ms((int64_t)r.elapsedUs), (double)ms((int64_t)r.elapsedUs) - timeouts[i]);
+			sinkFree(&k);
+		}
+		sinkInit(&k);
+		rc = timed(db, "SELECT count(DISTINCT r) FROM t", 0, &r, &k, &wall);
+		printf("-- measure: count(DISTINCT) of 1,000,000 rows uncut: answer %d, %.1f ms\n", rc, ms((int64_t)r.elapsedUs));
+		sinkFree(&k);
+	}
+	sl_release(db);
+	removeFile("slice.db");
+
+	/* the progress handler's cost: an aggregate of 3,000,000 rows with a deadline armed (a clock read
+	   per callback), with the handler but no deadline, and without the handler; best of 3 */
+	for (i = 0; i < 3; i++) {
+		int64_t a = memoryDb();
+
+		sinkInit(&k);
+		timed(a, agg, 3600000, &r, &k, &wall);
+		armed = wall < armed ? wall : armed;
+		sinkFree(&k);
+		sinkInit(&k);
+		timed(a, agg, 0, &r, &k, &wall);
+		plain = wall < plain ? wall : plain;
+		sinkFree(&k);
+		sqlite3_progress_handler(raw(a), 0, NULL, NULL);
+		sinkInit(&k);
+		timed(a, agg, 0, &r, &k, &wall);
+		base = wall < base ? wall : base;
+		sinkFree(&k);
+		sl_release(a);
+	}
+	printf("-- measure: progress handler: %.1f ms without it, %.1f ms with it (%+.1f %%), %.1f ms with a deadline"
+	       " armed (%+.1f %%)\n", ms(base), ms(plain), 100.0 * (double)(plain - base) / (double)base,
+	       ms(armed), 100.0 * (double)(armed - base) / (double)base);
+
+	/* instr and replace: the plugin's against SQLite's on ordinary inputs (no pathological case) */
+	{
+		int64_t a = memoryDb();
+		sqlite3 *ref = NULL;
+		const char *setup = "CREATE TABLE w(s TEXT); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c"
+		                    " WHERE i < 200000) INSERT INTO w SELECT 'row ' || i || ' of the table, some text' FROM c";
+		const char *query = "SELECT sum(instr(s, '99')), sum(length(replace(s, 'e', 'EE'))) FROM w";
+		int64_t mine = INT64_MAX, theirs = INT64_MAX;
+		sqlite3_stmt *q1;
+
+		sqlite3_open_v2(":memory:", &ref, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+		ex(a, setup);
+		sqlite3_exec(ref, setup, NULL, NULL, NULL);
+		for (i = 0; i < 3; i++) {
+			int64_t t1 = nowUs();
+
+			sqlite3_prepare_v2(raw(a), query, -1, &q1, NULL);
+			sqlite3_step(q1);
+			sqlite3_finalize(q1);
+			t1 = nowUs() - t1;
+			mine = t1 < mine ? t1 : mine;
+			t1 = nowUs();
+			sqlite3_prepare_v2(ref, query, -1, &q1, NULL);
+			sqlite3_step(q1);
+			sqlite3_finalize(q1);
+			t1 = nowUs() - t1;
+			theirs = t1 < theirs ? t1 : theirs;
+		}
+		printf("-- measure: instr + replace over 200,000 short rows: plugin %.1f ms, SQLite's %.1f ms\n", ms(mine),
+		       ms(theirs));
+		sqlite3_close(ref);
+		sl_release(a);
+	}
+}
+
+
 int
 main(int argc, char **argv)
 {
-	int i;
+	int i, measuring = 0;
 	uint64_t s[SL_STAT_SLOTS];
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
 			dir = argv[++i];
+		} else if (strcmp(argv[i], "--measure") == 0) {
+			measuring = 1;
 		} else {
-			printf("usage: enginetest --dir DIR\n");
+			printf("usage: enginetest [--dir DIR] [--measure]\n");
 			return 2;
 		}
 	}
@@ -2395,6 +3013,11 @@ main(int argc, char **argv)
 	testStaleAndBackupDestination();
 	testFiles();
 	testExtensions();
+	testFunctions();
+	testTime();
+	if (measuring) {
+		measure();
+	}
 	sl_stats(s);
 	check(s[SL_STAT_BUGS] == 0, "stats: %llu plugin bugs", (unsigned long long)s[SL_STAT_BUGS]);
 	check(s[SL_STAT_CLOSE_FALLBACKS] == 0, "stats: %llu close fallbacks", (unsigned long long)s[SL_STAT_CLOSE_FALLBACKS]);

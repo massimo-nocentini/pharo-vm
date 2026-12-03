@@ -149,11 +149,12 @@ SL_API void sl_disarm(sl_conn *c);
 SL_API void sl_stmt_shutdown(void);               /* frees the row buffer */
 
 
-/*** The authorizer (slFunc.c, SPEC 3.15) ***/
+/*** The authorizer and the SQL functions (slFunc.c, SPEC 3.15) ***/
 
 SL_API int sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const char *dbName,
                         const char *trigger);
 SL_API int sl_uri_refused(const char *uri);       /* 1 when a file: URI sets a refused vfs= or nolock */
+SL_API int sl_register_functions(sqlite3 *db);    /* instr and replace in linear time: SQLite's code */
 
 
 /*** Typed configuration wrappers (slEngine.c, rule R10) ***/
