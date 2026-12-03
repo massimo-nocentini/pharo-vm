@@ -13,7 +13,16 @@
 #include "slEngine.h"
 #include "sqlite3.h"
 
-/* Defaults and caps per platform (SPEC 2.5, 3.8, 3.9, 3.10.1; section 10) */
+/* Defaults and caps per platform (SPEC 2.5, 3.8, 3.9, 3.10.1; section 10).
+   COLUMN and TRIGGER_DEPTH bound C recursions that EXPR_DEPTH does not: a
+   chain of distinct triggers or of foreign-key actions compiles one nested
+   Parse per level (codeRowTrigger), and a chain of virtual generated
+   columns codes every earlier column inside the next.  The two nest in each
+   other and in a view chain at EXPR_DEPTH, so the caps are chosen for the
+   three together: natively 399 triggers + 600 columns + 998 views peaked at
+   1.56 MB of a 2 MiB thread (tests/stacktest.c); on WebAssembly 199 + 300
+   + 248 fit in node --liftoff-only --stack-size=650, leaving 250 KB of the
+   900 KB model to the VM's own frames. */
 #define SL_PROGRESS_PERIOD    1000                       /* VM opcodes per progress callback */
 #define SL_DEFAULT_ROWS       256u
 #define SL_MAX_ROWS           4096u
@@ -27,6 +36,8 @@
 # define SL_CAP_SQL_LENGTH    (INT64_C(4) << 20)
 # define SL_CAP_EXPR_DEPTH    INT64_C(250)               /* 998 chained views need 800-850 KB of V8 stack */
 # define SL_CAP_LIKE_PATTERN  INT64_C(100)               /* section 10, Q6 */
+# define SL_CAP_COLUMN        INT64_C(300)               /* a generated-column chain of 854 overflowed 900 KB */
+# define SL_CAP_TRIGGER_DEPTH INT64_C(200)               /* a chain of 916 triggers overflowed 900 KB */
 #else
 # define SL_PLATFORM          "native"
 # define SL_TIME_SLICE_MS     50u
@@ -35,6 +46,8 @@
 # define SL_CAP_SQL_LENGTH    (INT64_C(16) << 20)
 # define SL_CAP_EXPR_DEPTH    INT64_C(1000)
 # define SL_CAP_LIKE_PATTERN  INT64_C(200)               /* section 10, Q6 */
+# define SL_CAP_COLUMN        INT64_C(600)               /* a generated-column chain of 1920 overflowed 2 MiB */
+# define SL_CAP_TRIGGER_DEPTH INT64_C(400)               /* with COLUMN, nested in each other and in a view chain */
 #endif
 
 /* One row per plugin limit index (slEngine.h): SQLite's SQLITE_LIMIT_*, the

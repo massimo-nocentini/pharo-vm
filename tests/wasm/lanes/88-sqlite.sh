@@ -45,8 +45,11 @@
 #            GLOB at the pattern cap of 100 and above it, the view chain at
 #            EXPR_DEPTH - 2 and above, the parser's depths, JSON 1000 levels,
 #            compound SELECTs of 500 terms, CTE chains and subquery nesting of
-#            250, 1000 and 4000, abs() nested, a recursive trigger 999 deep,
-#            FTS5 parentheses and expressions) through SQLite in the VM
+#            250, 1000 and 4000, abs() nested, a recursive trigger at
+#            TRIGGER_DEPTH and above it, chains of triggers, of foreign-key
+#            actions and of generated columns at the caps of 200 and 300 and
+#            above them, the three nested, FTS5 parentheses and expressions)
+#            through SQLite in the VM
 #            itself, under node --liftoff-only --stack-size=900
 #            (NODE_OPTIONS_WASM, the browsers' worker model of lane 30): each
 #            answers or fails with an SQLiteError, the expected answers as in
@@ -349,7 +352,7 @@ if run stack step stack '--liftoff-only --stack-size=900'; then
     line=$(grep '^SQLite stack: ' smoke.out | head -n 1)
     if test "$status" -ne 0 || test -z "$line"; then
 	fail stack "exit status $status: ${line:-no 'SQLite stack:' line} $(grep -E '^(FAILED|SQLite stack FAILED)' smoke.out | head -n 3 | tr '\n' ' ')"
-    elif test "x$line" != 'xSQLite stack: 29 cases, 0 failures, LIKE_PATTERN_LENGTH 100, EXPR_DEPTH 250'; then
+    elif test "x$line" != 'xSQLite stack: 37 cases, 0 failures, LIKE_PATTERN_LENGTH 100, EXPR_DEPTH 250, COLUMN 300, TRIGGER_DEPTH 200'; then
 	fail stack "$line"
     else
 	ok stack "${line#SQLite stack: }; --liftoff-only --stack-size=900"

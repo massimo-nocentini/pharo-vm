@@ -37,8 +37,10 @@
  * The limit indices map to SQLite's by name (SPEC 3.10.3, 3.10.4), with the
  * cap each value is clamped to and the value set at every open (SPEC 2.5;
  * section 10: LIKE_PATTERN_LENGTH 200 natively, 100 on Emscripten; ATTACHED
- * 0 at open, cap 10).  The caps not lowered by the plugin are SQLite's
- * compile-time maxima.
+ * 0 at open, cap 10; COLUMN 600 / 300 and TRIGGER_DEPTH 400 / 200, which
+ * bound C recursions, slPrivate.h).  The caps not lowered by the plugin are
+ * SQLite's compile-time maxima.  COMPOUND_SELECT 0 is set as 1: SQLite reads
+ * 0 there, and only there, as "no limit".
  */
 
 #include <string.h>
@@ -48,7 +50,7 @@
 SL_API const sl_limit_row sl_limit_table[SL_LIMIT_COUNT] = {
 	/* SL_LIMIT_LENGTH */              { SQLITE_LIMIT_LENGTH, SL_CAP_LENGTH, SL_CAP_LENGTH },
 	/* SL_LIMIT_SQL_LENGTH */          { SQLITE_LIMIT_SQL_LENGTH, SL_CAP_SQL_LENGTH, SL_CAP_SQL_LENGTH },
-	/* SL_LIMIT_COLUMN */              { SQLITE_LIMIT_COLUMN, 2000, 2000 },
+	/* SL_LIMIT_COLUMN */              { SQLITE_LIMIT_COLUMN, SL_CAP_COLUMN, SL_CAP_COLUMN },
 	/* SL_LIMIT_EXPR_DEPTH */          { SQLITE_LIMIT_EXPR_DEPTH, SL_CAP_EXPR_DEPTH, SL_CAP_EXPR_DEPTH },
 	/* SL_LIMIT_COMPOUND_SELECT */     { SQLITE_LIMIT_COMPOUND_SELECT, 500, 500 },
 	/* SL_LIMIT_VDBE_OP */             { SQLITE_LIMIT_VDBE_OP, 250000000, 250000000 },
@@ -56,7 +58,7 @@ SL_API const sl_limit_row sl_limit_table[SL_LIMIT_COUNT] = {
 	/* SL_LIMIT_ATTACHED */            { SQLITE_LIMIT_ATTACHED, 10, 0 },
 	/* SL_LIMIT_LIKE_PATTERN_LENGTH */ { SQLITE_LIMIT_LIKE_PATTERN_LENGTH, SL_CAP_LIKE_PATTERN, SL_CAP_LIKE_PATTERN },
 	/* SL_LIMIT_VARIABLE_NUMBER */     { SQLITE_LIMIT_VARIABLE_NUMBER, 32766, 32766 },
-	/* SL_LIMIT_TRIGGER_DEPTH */       { SQLITE_LIMIT_TRIGGER_DEPTH, 1000, 1000 },
+	/* SL_LIMIT_TRIGGER_DEPTH */       { SQLITE_LIMIT_TRIGGER_DEPTH, SL_CAP_TRIGGER_DEPTH, SL_CAP_TRIGGER_DEPTH },
 	/* SL_LIMIT_SCHEMA */              { SQLITE_LIMIT_SCHEMA, 10000000, 10000000 },
 	/* SL_LIMIT_TRIGGER_STEPS */       { SQLITE_LIMIT_TRIGGER_STEPS, 65000, 65000 },
 	/* SL_LIMIT_PARSER_DEPTH */        { SQLITE_LIMIT_PARSER_DEPTH, 2500, 2500 }
@@ -463,6 +465,8 @@ sl_set_limit(int64_t db, int index, int64_t value)
 		if (index == SL_LIMIT_ATTACHED) {
 			c->attached = v;
 			v = v < 1 ? 1 : v;
+		} else if (index == SL_LIMIT_COMPOUND_SELECT && v == 0) {
+			v = 1;         /* SQLite reads 0 as "no limit" here (and only here) */
 		}
 		sqlite3_limit(c->db, sl_limit_table[index].sqliteId, (int)v);
 	}

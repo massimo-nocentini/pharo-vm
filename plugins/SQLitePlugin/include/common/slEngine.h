@@ -327,7 +327,10 @@ typedef struct {
 	uint32_t execution;            /* [8] never 0 */
 } sl_fetch_result;
 /* The sink stores one row (ncols values, valid during the call only):
-   0 stored, 1 no memory (nothing of the row stored) */
+   0 stored, 1 no object memory (nothing of the row stored; the row stays
+   pending), SL_SINK_NO_BUFFER no C buffer from SQLite's heap (nothing
+   stored; the statement is reset and the call answers 7) */
+#define SL_SINK_NO_BUFFER 2
 typedef int (*sl_row_sink)(void *ctx, const sl_value *row, uint32_t ncols);
 /* Steps the statement and hands each row to sink, until DONE, an error,
    maxRows rows, the byte cap or the time slice (between rows).  Answers
@@ -335,7 +338,8 @@ typedef int (*sl_row_sink)(void *ctx, const sl_value *row, uint32_t ncols);
    reset), SL_TIMEOUT, SL_NEED_GC (k >= 1, a row pending), SL_BAD_UTF8,
    SL_BACKUP_DESTINATION, SL_COLUMNS_CHANGED (the row pending, the new
    column count in sl_statement_info), SL_STALE_CURSOR, SQLite's BUSY and
-   LOCKED codes (not reset), 7 for a TEXT or BLOB SQLite could not convert,
+   LOCKED codes (not reset), 7 for a TEXT or BLOB SQLite could not convert
+   or a buffer of the plugin's own that SQLite's heap refused (reset),
    another SQLite code (reset); SL_E_NOMEM when the sink refused the first
    row (pending; the call may be repeated); SL_E_* for misuse. */
 SL_API int sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out);

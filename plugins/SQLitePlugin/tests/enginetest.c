@@ -293,7 +293,11 @@ testInfo(void)
 	      && info.limitCaps[SL_LIMIT_LENGTH] == (WASM ? INT64_C(32) << 20 : INT64_C(256) << 20)
 	      && info.limitCaps[SL_LIMIT_SQL_LENGTH] == (WASM ? INT64_C(4) << 20 : INT64_C(16) << 20)
 	      && info.limitCaps[SL_LIMIT_ATTACHED] == 10 && info.limitsAtOpen[SL_LIMIT_ATTACHED] == 0
-	      && info.limitCaps[SL_LIMIT_PARSER_DEPTH] == 2500,
+	      && info.limitCaps[SL_LIMIT_PARSER_DEPTH] == 2500
+	      && info.limitCaps[SL_LIMIT_COLUMN] == (WASM ? 300 : 600) && info.limitsAtOpen[SL_LIMIT_COLUMN] == info.limitCaps[SL_LIMIT_COLUMN]
+	      && info.limitCaps[SL_LIMIT_TRIGGER_DEPTH] == (WASM ? 200 : 400)
+	      && info.limitsAtOpen[SL_LIMIT_TRIGGER_DEPTH] == info.limitCaps[SL_LIMIT_TRIGGER_DEPTH]
+	      && info.limitCaps[SL_LIMIT_COMPOUND_SELECT] == 500,
 	      "info: limit caps");
 	check(info.timeSliceMs == (WASM ? 20u : 50u) && info.defaultRows == 256 && info.maxRows == 4096
 	      && info.defaultByteCap == 1u << 20 && info.progressPeriod == 1000 && info.maxHandles == 1u << 20,
@@ -461,6 +465,20 @@ testOpen(void)
 	sl_set_limit(db, SL_LIMIT_PARSER_DEPTH, 2500);
 	check(sl_set_limit(db, SL_LIMIT_COUNT, 1) == SL_E_OPTION && sl_set_limit(db, -1, 1) == SL_E_OPTION,
 	      "limits: index out of range");
+	/* COMPOUND_SELECT 0 is SQLite's "no limit": the plugin sets 1 */
+	check(sl_set_limit(db, SL_LIMIT_COMPOUND_SELECT, 0) == 500 && sl_set_limit(db, SL_LIMIT_COMPOUND_SELECT, -1) == 1
+	      && sqlite3_limit(raw(db), SQLITE_LIMIT_COMPOUND_SELECT, -1) == 1, "limits: COMPOUND_SELECT 0 gives %d",
+	      sqlite3_limit(raw(db), SQLITE_LIMIT_COMPOUND_SELECT, -1));
+	rc = prepareCode(db, "SELECT 1 UNION SELECT 2");
+	check(rc == SQLITE_ERROR, "limits: a UNION under COMPOUND_SELECT 1 answers %d", rc);
+	dput(&answers, rc);
+	sl_set_limit(db, SL_LIMIT_COMPOUND_SELECT, 500);
+	/* COLUMN and TRIGGER_DEPTH: clamped to the platform's caps (C recursion) */
+	check(sl_set_limit(db, SL_LIMIT_COLUMN, 2000) == info.limitCaps[SL_LIMIT_COLUMN]
+	      && sl_set_limit(db, SL_LIMIT_COLUMN, -1) == info.limitCaps[SL_LIMIT_COLUMN]
+	      && sl_set_limit(db, SL_LIMIT_TRIGGER_DEPTH, 1000) == info.limitCaps[SL_LIMIT_TRIGGER_DEPTH]
+	      && sl_set_limit(db, SL_LIMIT_TRIGGER_DEPTH, -1) == info.limitCaps[SL_LIMIT_TRIGGER_DEPTH],
+	      "limits: COLUMN and TRIGGER_DEPTH raised");
 	check(sl_db_config(db, SL_CONFIG_FP_DIGITS, 3) == SL_E_OPTION && sl_db_config(db, SL_CONFIG_FP_DIGITS, 24) == SL_E_OPTION
 	      && sl_db_config(db, SL_CONFIG_FP_DIGITS, 10) == 10 && sl_db_config(db, SL_CONFIG_FP_DIGITS, 17) == 17,
 	      "db config: FP_DIGITS range");
@@ -474,7 +492,9 @@ testOpen(void)
 		static const char *const denied[] = {
 			"PRAGMA hard_heap_limit=100000", "PRAGMA hard_heap_limit", "PRAGMA soft_heap_limit=1",
 			"PRAGMA main.Hard_Heap_Limit=1", "PRAGMA mmap_size=268435456", "PRAGMA writable_schema=1",
-			"PRAGMA MMAP_SIZE", NULL
+			"PRAGMA MMAP_SIZE", "PRAGMA busy_timeout=3000", "PRAGMA main.busy_timeout(10)", "PRAGMA BUSY_TIMEOUT = 0",
+			"PRAGMA temp_store_directory='sltest'", "PRAGMA temp_store_directory", "PRAGMA data_store_directory=''",
+			"PRAGMA data_store_directory", NULL
 		};
 		sqlite3_int64 soft = sqlite3_soft_heap_limit64(-1);
 
@@ -485,8 +505,15 @@ testOpen(void)
 		}
 		check(sqlite3_hard_heap_limit64(-1) == info.heapCap && sqlite3_soft_heap_limit64(-1) == soft,
 		      "pragmas: the heap limits changed");
+		check(sqlite3_temp_directory == NULL, "pragmas: the temporary directory is set");
 		rc = prepareCode(db, "PRAGMA cache_size=100");
 		check(rc == SQLITE_OK, "pragmas: cache_size answers %d", rc);
+		{
+			const char *b = val(db, "PRAGMA busy_timeout");
+
+			check(strcmp(b, "0") == 0, "pragmas: reading busy_timeout answers %s", b);
+			dstr(&answers, b);
+		}
 	}
 
 	/* read-only */
@@ -825,8 +852,11 @@ testMemory(void)
 	rc = ex(db, "INSERT INTO t VALUES(randomblob(20000000))");
 	check(rc == SQLITE_NOMEM, "memory: a 20 MB insert under 8 MiB answers %d", rc);
 	dput(&answers, rc);
+	check(sqlite3_soft_heap_limit64(-1) == INT64_C(8) << 20, "memory: the soft limit is not the hard one");
 	check(sl_set_heap_limit(0) == INT64_C(8) << 20 && sqlite3_hard_heap_limit64(-1) == info.heapCap,
 	      "memory: 0 restores the cap");
+	check(sqlite3_soft_heap_limit64(-1) == info.heapCap, "memory: the soft limit stays at %lld after a restore",
+	      (long long)sqlite3_soft_heap_limit64(-1));
 	check(sl_set_heap_limit(INT64_MAX) == info.heapCap && sqlite3_hard_heap_limit64(-1) == info.heapCap,
 	      "memory: above the cap");
 	snprintf(sql, sizeof sql, "SELECT length(randomblob(%lld))", (long long)info.limitCaps[SL_LIMIT_LENGTH] + 1);
@@ -1910,6 +1940,95 @@ testBatches(void)
 	sl_release(db);
 }
 
+/* a sink that has no C buffer for the row (the glue's answer when SQLite's
+   heap refused one) */
+static int
+sinkNoBuffer(void *ctx, const sl_value *row, uint32_t ncols)
+{
+	(void)ctx;
+	(void)row;
+	(void)ncols;
+	return SL_SINK_NO_BUFFER;
+}
+
+/* the byte estimate of one row of sql, read in textMode */
+static uint64_t
+estimate(int64_t db, const char *sql, uint32_t textMode)
+{
+	int64_t st = prep(db, sql);
+	sl_limits lim = limits(1, 0, 0, 0);
+	sl_fetch_result r;
+	Sink k;
+	int rc;
+
+	lim.textMode = textMode;
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SQLITE_ROW && r.rows == 1, "estimate: %.40s answers %d", sql, rc);
+	sinkFree(&k);
+	sl_release(st);
+	return r.bytes;
+}
+
+/* SPEC 3.9: buffers of the plugin's own that SQLite's heap refuses answer
+   7 with the statement reset (never SL_E_NOMEM, which the image reads as
+   object memory); the byte estimate is what the glue builds */
+static void
+testOwnBuffers(void)
+{
+	int64_t db = memoryDb(), st;
+	sl_info_t info;
+	sl_limits lim = limits(4, 0, 0, 0);
+	sl_fetch_result r;
+	Sink k;
+	char *sql, *p;
+	unsigned nulls = sl_test_null_conversions();
+	uint32_t e0;
+	int i, n, rc;
+
+	/* the engine's row buffer: the widest row of the process (the COLUMN cap) */
+	sl_info(&info);
+	n = (int)info.limitCaps[SL_LIMIT_COLUMN];
+	sql = malloc((size_t)n * 8 + 16);
+	p = sql + sprintf(sql, "SELECT 1");
+	for (i = 2; i <= n; i++) {
+		p += sprintf(p, ", %d", i);
+	}
+	st = prep(db, sql);
+	sinkInit(&k);
+	sl_test_force_alloc_failure(1, 0);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	sl_test_force_alloc_failure(0, 0);
+	e0 = r.execution;
+	check(rc == SQLITE_NOMEM && r.rows == 0 && (r.flags & SL_FETCH_RESET) != 0 && (r.flags & SL_FETCH_PENDING) == 0
+	      && sl_test_null_conversions() == nulls, "own buffers: no row buffer answers %d, flags %#x", rc, r.flags);
+	dput(&answers, rc);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SQLITE_DONE && r.rows == 1 && k.text != NULL && strncmp(k.text, "1|2|3|", 6) == 0, "own buffers: then %d", rc);
+	sinkFree(&k);
+
+	/* the glue's buffer (its sink answers SL_SINK_NO_BUFFER): the same */
+	rc = sl_fetch(st, &lim, sinkNoBuffer, NULL, &r);
+	check(rc == SQLITE_NOMEM && r.rows == 0 && (r.flags & SL_FETCH_RESET) != 0 && (r.flags & SL_FETCH_ALLOCATION) == 0
+	      && r.autocommitBefore == 1 && r.autocommitAfter == 1 && r.execution != e0,
+	      "own buffers: the sink's NO_BUFFER answers %d, flags %#x", rc, r.flags);
+	dput(&answers, rc);
+	sl_release(st);
+	free(sql);
+
+	/* the estimate: UTF-8 bytes in raw mode; chars for ASCII and Latin-1;
+	   4 bytes per character of a WideString (U+FFFD per invalid byte) */
+	check(estimate(db, "SELECT printf('%.*c', 1000, 'a')", SL_TEXT_REPLACE) == 8 + 1000, "estimate: ASCII");
+	check(estimate(db, "SELECT printf('%.*c', 1000, char(233))", SL_TEXT_REPLACE) == 8 + 1000, "estimate: Latin-1");
+	check(estimate(db, "SELECT printf('%.*c', 1000, char(945))", SL_TEXT_REPLACE) == 8 + 4000, "estimate: wide");
+	check(estimate(db, "SELECT printf('%.*c', 1000, char(945))", SL_TEXT_STRICT) == 8 + 4000, "estimate: wide, strict");
+	check(estimate(db, "SELECT printf('%.*c', 1000, char(945))", SL_TEXT_RAW) == 8 + 2000, "estimate: raw");
+	check(estimate(db, "SELECT CAST(unhex(printf('%.*c', 2000, '8')) AS TEXT)", SL_TEXT_REPLACE) == 8 + 4000,
+	      "estimate: 1000 invalid bytes gives %llu",
+	      (unsigned long long)estimate(db, "SELECT CAST(unhex(printf('%.*c', 2000, '8')) AS TEXT)", SL_TEXT_REPLACE));
+	sl_release(db);
+}
+
 /* sql on db through the engine: the answer of one fetch call of up to 100 rows */
 static int
 fetchOnce(int64_t st, sl_fetch_result *r, Sink *k)
@@ -1941,6 +2060,12 @@ testBusy(void)
 	      "busy: insert answers %d in %llu us, flags %#x", rc, (unsigned long long)r.elapsedUs, r.flags);
 	dput(&answers, rc);
 	check(fetchOnce(ins, &r, &k) == SQLITE_BUSY, "busy: again");
+	/* PRAGMA busy_timeout cannot replace the plugin's busy handler: still at once */
+	rc = prepareCode(b, "PRAGMA busy_timeout = 3000");
+	check(rc == SQLITE_AUTH, "busy: PRAGMA busy_timeout answers %d", rc);
+	rc = fetchOnce(ins, &r, &k);
+	check(rc == SQLITE_BUSY && r.elapsedUs < 50000, "busy: after the pragma %d in %llu us", rc,
+	      (unsigned long long)r.elapsedUs);
 	ex(a, "COMMIT");
 	check(fetchOnce(ins, &r, &k) == SQLITE_DONE, "busy: after the commit");
 	sl_release(ins);
@@ -3668,6 +3793,7 @@ main(int argc, char **argv)
 	srand(7);
 	check(sl_init(UINT64_C(0xC0FFEE), SL_HOST_NATIVE) == 0, "init");
 	testInfo();
+	testOwnBuffers();     /* first: the widest row of the process */
 	testSmoke();
 	testOpen();
 	testUris();

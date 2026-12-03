@@ -1416,6 +1416,43 @@ checkStep(void)
 	      && fake_int_value(fake_slot(values, 2)) == 2, "the rows with the new column");
 	release(stmt);
 
+	/* more than 64 columns, and SQLite's heap refuses the C buffer of one
+	   row's objects: 7 with the statement reset and the header filled
+	   (autocommit, execution), as the engine answers for its own buffers;
+	   the next call starts again from the first row */
+	{
+		char sql[1200], *p = sql;
+		int k;
+		uint32_t execution;
+
+		p += sprintf(p, "CREATE TABLE w(c0");
+		for (k = 1; k < 65; k++) {
+			p += sprintf(p, ", c%d", k);
+		}
+		sprintf(p, ")");
+		RUN(db, sql);
+		RUN(db, "INSERT INTO w(c0) VALUES (1), (2), (3)");
+		stmt = prepare(db, "SELECT * FROM w ORDER BY c0");
+		values = array(65);
+		f = stepInto(stmt, values, 1, limitsNew(0, 0, 0, 0), header, wideProto());
+		execution = W(header)[8];
+		CHECK(f.returned && fake_int_value(f.value) == 100 && fake_int_value(fake_slot(values, 0)) == 1,
+		      "65 columns: the first row");
+		sl_test_force_alloc_failure(1, 0);
+		values = array(65);
+		f = stepInto(stmt, values, 1, limitsNew(0, 0, 0, 0), header, wideProto());
+		sl_test_force_alloc_failure(0, 0);
+		CHECK(f.returned && fake_int_value(f.value) == SL_SQLITE_NOMEM && W(header)[0] == 0
+		      && (W(header)[1] & SL_FETCH_RESET) && W(header)[4] == 1 && W(header)[5] == 1
+		      && W(header)[8] == execution + 1 && fake_slot(values, 0) == fakeNil,
+		      "65 columns without a C buffer: %lld, flags %x, autocommit %u/%u, execution %u",
+		      (long long)fake_int_value(f.value), W(header)[1], W(header)[4], W(header)[5], W(header)[8]);
+		f = stepInto(stmt, values, 1, limitsNew(0, 0, 0, 0), header, wideProto());
+		CHECK(f.returned && fake_int_value(f.value) == 100 && fake_int_value(fake_slot(values, 0)) == 1,
+		      "65 columns: the first row again after the reset");
+		release(stmt);
+	}
+
 	/* stale cursor and reset */
 	stmt = prepare(db, "SELECT x FROM c");
 	values = array(1);
@@ -1562,6 +1599,16 @@ checkBackupBlob(void)
 	CHECK(fake_size(r) == 2 && fake_int_value(fake_slot(r, 0)) == 0 && fake_int_value(fake_slot(r, 1)) == 100,
 	      "blob info");
 	a[1] = I(2);
+	/* the answer is allocated before the reopen: a failed allocation
+	   reopens nothing, and the retry (R12) answers the reopen's own code */
+	fake_set_budget(0, PrimErrNoMemory);
+	{
+		FakeAnswer f = call(pBlobInfo, 2, a);
+
+		fake_set_budget(-1, PrimErrNoMemory);
+		CHECK(!f.returned && f.code == PrimErrNoMemory, "blob info without memory fails with %lld",
+		      (long long)f.code);
+	}
 	r = answerOf(pBlobInfo, 2, a);
 	CHECK(fake_int_value(fake_slot(r, 0)) == 1, "reopen of a missing row: 1");
 	a[1] = bstr("1");
@@ -1762,6 +1809,14 @@ checkSessions(void)
 		CHECK(f.returned && fake_int_value(f.value) == 0, "apply filtered");
 	}
 	CHECK(fake_int_value(value1(other, "SELECT count(*) FROM s", 0)) == 0, "the filter kept s out");
+	/* an empty Array selects no table (nil is every table) */
+	a[2] = array(0);
+	{
+		FakeAnswer f = callStore(pChangesetApply, 8, a, a[6]);
+
+		CHECK(f.returned && fake_int_value(f.value) == 0, "apply with #()");
+	}
+	CHECK(fake_int_value(value1(other, "SELECT count(*) FROM s", 0)) == 0, "#() applies nothing");
 	/* the log's allocations refused: the apply goes on, the code is cleared (R11) */
 	a[2] = fakeNil;
 	RUN(other, "INSERT INTO s VALUES (1, 'x'), (2, 'y'), (3, 'z')");

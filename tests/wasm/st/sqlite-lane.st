@@ -48,11 +48,15 @@
  and GLOB at the pattern cap and one pair above it (refused), the view chain at EXPR_DEPTH - 2 and
  beyond it (refused), the parser's own depths, JSON 1000 levels, the compound SELECTs of 500 terms,
  CTE chains and FROM- and scalar-subquery nesting of 250, 1000 and 4000, abs() nested to
- EXPR_DEPTH - 2, a recursive trigger 999 deep, and FTS5's parentheses and long expressions.  Every
+ EXPR_DEPTH - 2, a recursive trigger at TRIGGER_DEPTH and one frame deeper (refused), chains of
+ distinct triggers and of ON DELETE CASCADE foreign keys at TRIGGER_DEPTH and above it (refused), a
+ chain of virtual generated columns at the COLUMN cap and above it (refused), the three nested (a
+ trigger chain whose last trigger reads the column chain through a view chain at EXPR_DEPTH - 2),
+ and FTS5's parentheses and long expressions.  Every
  case answers its rows or fails with an SQLiteError; an expected answer (DONE, or SQLITE_ERROR) is
  checked where stacktest.c checks one.  It prints a line per case and
 
-	SQLite stack: <cases> cases, <failures> failures, LIKE_PATTERN_LENGTH <n>, EXPR_DEPTH <n>
+	SQLite stack: <cases> cases, <failures> failures, LIKE_PATTERN_LENGTH <n>, EXPR_DEPTH <n>, COLUMN <n>, TRIGGER_DEPTH <n>
 
  The lane runs it with node --liftoff-only --stack-size=900 (NODE_OPTIONS_WASM): an overflow
  would trap the VM.
@@ -206,7 +210,7 @@ slice := [
 	Smalltalk snapshot: false andQuit: true ].
 
 stack := [
-	| fail caps likeCap depth cases repeat failures |
+	| fail caps likeCap depth columns triggers cases repeat failures triggerChain columnChain |
 	fail := [ :why |
 		out nextPutAll: 'SQLite stack FAILED '; nextPutAll: why; nextPutAll: lineEnd; flush.
 		Smalltalk exitFailure ].
@@ -214,6 +218,20 @@ stack := [
 	caps := primitives primInfo at: 17.
 	likeCap := caps at: 9.
 	depth := caps at: 4.
+	columns := caps at: 3.
+	triggers := caps at: 11.
+	"CREATE TABLE t0 .. tn, each insert into t(i - 1) inserting into ti"
+	triggerChain := [ :n | String streamContents: [ :s |
+		s nextPutAll: 'CREATE TABLE t0(x);'.
+		1 to: n do: [ :i |
+			s nextPutAll: 'CREATE TABLE t'; print: i; nextPutAll: '(x); CREATE TRIGGER g'; print: i;
+				nextPutAll: ' AFTER INSERT ON t'; print: i - 1; nextPutAll: ' BEGIN INSERT INTO t'; print: i;
+				nextPutAll: ' VALUES(new.x); END;' ] ] ].
+	"the columns g0 .. g(n-1) of CREATE TABLE c, each a virtual one of the previous"
+	columnChain := [ :n | String streamContents: [ :s |
+		s nextPutAll: 'CREATE TABLE c(g0'.
+		1 to: n - 1 do: [ :i | s nextPutAll: ', g'; print: i; nextPutAll: ' AS (g'; print: i - 1; nextPutAll: ' + 1)' ].
+		s nextPutAll: ')' ] ].
 	"{ pre. unit. n. mid. post }: pre, n copies of unit, mid, n copies of post"
 	repeat := [ :parts | | pre unit n mid post |
 		pre := parts first. unit := parts second. n := parts third. mid := parts fourth. post := parts fifth.
@@ -267,10 +285,47 @@ stack := [
 	#( 250 1000 4000 ) do: [ :n |
 		cases add: { 'scalar subquery nesting ' , n printString. nil. repeat value: { 'SELECT '. '(SELECT '. n. '1'. ')' }. 0 } ].
 	cases add: { 'abs(abs(...)) ' , (depth - 2) printString. nil. repeat value: { 'SELECT '. 'abs('. depth - 2. '1'. ')' }. 0 }.
+	#( 0 1 ) do: [ :k |
+		cases add: {
+			'recursive trigger of ' , (triggers - 1 + k) printString , ' frames'.
+			'PRAGMA recursive_triggers=1; CREATE TABLE t(n); CREATE TRIGGER tr AFTER INSERT ON t WHEN new.n < '
+				, (triggers + k) printString , ' BEGIN INSERT INTO t VALUES(new.n + 1); END;'.
+			'INSERT INTO t VALUES(1)'.
+			k = 0 ifTrue: [ 101 ] ifFalse: [ 1 ] } ].
+	{ triggers. triggers + 1 } do: [ :n |
+		cases add: {
+			'chain of ' , n printString , ' triggers'.
+			triggerChain value: n.
+			'INSERT INTO t0 VALUES(1)'.
+			n = triggers ifTrue: [ 101 ] ifFalse: [ 1 ] } ].
+	{ triggers. triggers + 1 } do: [ :n |
+		cases add: {
+			'ON DELETE CASCADE chain of ' , n printString.
+			String streamContents: [ :s |
+				s nextPutAll: 'PRAGMA foreign_keys=ON; CREATE TABLE t0(x INTEGER PRIMARY KEY); INSERT INTO t0 VALUES(1);'.
+				1 to: n do: [ :i |
+					s nextPutAll: 'CREATE TABLE t'; print: i; nextPutAll: '(x INTEGER PRIMARY KEY REFERENCES t';
+						print: i - 1; nextPutAll: '(x) ON DELETE CASCADE);' ] ].
+			'DELETE FROM t0'.
+			n = triggers ifTrue: [ 101 ] ifFalse: [ 1 ] } ].
 	cases add: {
-		'recursive trigger 999 deep'.
-		'PRAGMA recursive_triggers=1; CREATE TABLE t(n); CREATE TRIGGER tr AFTER INSERT ON t WHEN new.n < 999 BEGIN INSERT INTO t VALUES(new.n + 1); END;'.
-		'INSERT INTO t VALUES(1)'.
+		'generated-column chain of ' , columns printString.
+		(columnChain value: columns) , '; INSERT INTO c(g0) VALUES(1)'.
+		'SELECT g' , (columns - 1) printString , ' FROM c'.
+		101 }.
+	cases add: { 'generated-column chain of ' , (columns + 1) printString. nil. columnChain value: columns + 1. 1 }.
+	cases add: {
+		triggers printString , ' triggers, ' , (depth - 2) printString , ' views, ' , columns printString , ' columns'.
+		String streamContents: [ :s |
+			s nextPutAll: 'CREATE TABLE z(x);'; nextPutAll: (columnChain value: columns);
+				nextPutAll: '; INSERT INTO c(g0) VALUES(1); CREATE VIEW v0 AS SELECT g'; print: columns - 1;
+				nextPutAll: ' AS x FROM c LIMIT 1;'.
+			1 to: depth - 3 do: [ :i |
+				s nextPutAll: 'CREATE VIEW v'; print: i; nextPutAll: ' AS SELECT x FROM v'; print: i - 1; nextPutAll: ' LIMIT 1;' ].
+			s nextPutAll: (triggerChain value: triggers - 1);
+				nextPutAll: 'CREATE TRIGGER last AFTER INSERT ON t'; print: triggers - 1;
+				nextPutAll: ' BEGIN INSERT INTO z SELECT x FROM v'; print: depth - 3; nextPutAll: '; END;' ].
+		'INSERT INTO t0 VALUES(1)'.
 		101 }.
 	cases add: {
 		'FTS5 MATCH, 1000 nested parentheses'.
@@ -305,7 +360,9 @@ stack := [
 		nextPutAll: 'SQLite stack: '; print: cases size; nextPutAll: ' cases, ';
 		print: failures; nextPutAll: ' failures, LIKE_PATTERN_LENGTH ';
 		print: likeCap; nextPutAll: ', EXPR_DEPTH ';
-		print: depth; nextPutAll: lineEnd; flush.
+		print: depth; nextPutAll: ', COLUMN ';
+		print: columns; nextPutAll: ', TRIGGER_DEPTH ';
+		print: triggers; nextPutAll: lineEnd; flush.
 	failures = 0 ifFalse: [ Smalltalk exitFailure ].
 	Smalltalk snapshot: false andQuit: true ].
 

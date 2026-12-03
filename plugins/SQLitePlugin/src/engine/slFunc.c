@@ -9,6 +9,13 @@
  *     otherwise lower the process-wide heap limit for every connection
  *     (CS-M13); mmap is compiled out (SQLITE_MAX_MMAP_SIZE=0) and DEFENSIVE
  *     guards the schema, so the last two are belt and braces.
+ *   - PRAGMA temp_store_directory and data_store_directory (any value):
+ *     they set process-global directories (sqlite3_temp_directory, and on
+ *     Windows the base of relative paths) for every connection.
+ *   - PRAGMA busy_timeout with a value: sqlite3_busy_timeout would replace
+ *     the plugin's busy handler (which answers at once, SPEC 3.8) by
+ *     SQLite's, which sleeps inside the step, where no deadline cuts it;
+ *     reading it stays allowed.
  *   - ATTACH while the connection's ATTACHED value is 0 (the default at
  *     open, section 10 Q2), unless the filename is '' (a temporary database:
  *     plain VACUUM attaches one internally, so VACUUM keeps working while
@@ -187,14 +194,21 @@ sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const c
 {
 	const sl_conn *c = conn;
 
-	(void)arg2;
 	(void)dbName;
 	(void)trigger;
 	switch (action) {
 	case SQLITE_PRAGMA:
+		/* process-wide state (the heap limits, the temporary and data
+		   directories), memory-mapped I/O, schema edits, and a busy timeout
+		   that would replace sl_busy by SQLite's sleeping handler (the sleep
+		   runs inside the step, where no deadline can cut it); reading
+		   busy_timeout stays allowed */
 		if (arg1 != NULL
 		    && (sqlite3_stricmp(arg1, "hard_heap_limit") == 0 || sqlite3_stricmp(arg1, "soft_heap_limit") == 0
-		        || sqlite3_stricmp(arg1, "mmap_size") == 0 || sqlite3_stricmp(arg1, "writable_schema") == 0)) {
+		        || sqlite3_stricmp(arg1, "mmap_size") == 0 || sqlite3_stricmp(arg1, "writable_schema") == 0
+		        || sqlite3_stricmp(arg1, "temp_store_directory") == 0
+		        || sqlite3_stricmp(arg1, "data_store_directory") == 0
+		        || (arg2 != NULL && sqlite3_stricmp(arg1, "busy_timeout") == 0))) {
 			return SQLITE_DENY;
 		}
 		return SQLITE_OK;

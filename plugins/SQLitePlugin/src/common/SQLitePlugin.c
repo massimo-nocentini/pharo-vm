@@ -1473,6 +1473,9 @@ stepSink(void *ctx, const sl_value *row, uint32_t ncols)
 		x->bad = 1;
 		return 1;
 	}
+	if (x->oops == NULL) {
+		return SL_SINK_NO_BUFFER;   /* the engine resets the statement and answers 7 */
+	}
 	for (k = 0; k < ncols; k++) {
 		if (!(x->oops[k] = valueObject(&row[k], x->wideClass))) {
 			return 1;
@@ -1559,13 +1562,15 @@ primitiveStep(void)
 	x.wideClass = wideClass;
 	x.bad = 0;
 	x.oops = local;
-	if (ncols > LOCAL_OOPS && (x.oops = sl_alloc((size_t)ncols * sizeof(sqInt))) == NULL) {
-		memset(out, 0, sizeof out);
-		memcpy(header.base, out, sizeof out);
-		return answerInteger(SL_SQLITE_NOMEM);   /* SQLITE_NOMEM: no C memory for one row's objects */
+	if (ncols > LOCAL_OOPS) {
+		/* NULL when SQLite's heap refuses it: the sink then refuses the
+		   first row and the engine answers 7 with the statement reset and
+		   the header filled, as for any buffer of the plugin's own (SPEC
+		   3.9); a statement that answers no row needs no buffer */
+		x.oops = sl_alloc((size_t)ncols * sizeof(sqInt));
 	}
 	rc = sl_fetch(stmt, &l, stepSink, &x, &r);
-	if (x.oops != local) {
+	if (x.oops != local && x.oops != NULL) {
 		sl_free(x.oops);
 	}
 	sliceOver();
@@ -1807,6 +1812,12 @@ primitiveBlobInfo(void)
 	if (reopen && int64Of(arg(1), &rowid) != 1) {
 		return fail(PrimErrBadArgument);
 	}
+	/* the answer first: a reopen changes the blob (a failed one aborts it),
+	   so it must not run again when a retry follows a failed allocation
+	   (R12); instantiate runs no GC, so the oop stays valid */
+	if (!(result = instantiate(interpreterProxy->classArray(), 2))) {
+		return failAllocation();
+	}
 	rc = sl_blob_info(blob, reopen, rowid, &reopenCode, &bytes);
 	sliceOver();
 	if (isMisuse(rc)) {
@@ -1814,9 +1825,6 @@ primitiveBlobInfo(void)
 	}
 	if (rc != 0) {
 		return answerInteger(rc);
-	}
-	if (!(result = instantiate(interpreterProxy->classArray(), 2))) {
-		return failAllocation();
 	}
 	putInteger(result, 0, reopenCode);
 	putInteger(result, 1, bytes);
@@ -2227,7 +2235,7 @@ applyLog(void *ctx, int type, int op, const char *table, size_t tableBytes)
 		log: logArray header: headerWords
 	<primitive: 'primitiveChangesetApply' module: 'SQLitePlugin' error: ec>
 	aByteArray: the changeset (exactly a ByteArray).  namesOrNil: nil (every
-	table) or an Array of names (bytes).  policyBytes: a ByteArray of at
+	table) or an Array of names (bytes; #() selects none).  policyBytes: a ByteArray of at
 	least 6: [t] for the conflict type t = 1 DATA, 2 NOTFOUND, 3 CONFLICT, 4
 	CONSTRAINT, 5 FOREIGN_KEY: 0 OMIT, 1 REPLACE (DATA and CONFLICT only), 2
 	ABORT.  flags: bit0 NOSAVEPOINT, bit1 INVERT, bit2 IGNORENOOP, bit3
@@ -2302,11 +2310,14 @@ primitiveChangesetApply(void)
 		return fail(PrimErrBadArgument);
 	}
 	memset(&r, 0, sizeof r);
-	if (count != 0) {
-		if ((tables = sl_alloc(count * sizeof *tables)) == NULL) {
+	if (names != interpreterProxy->nilObject()) {
+		/* never NULL for an Array, even an empty one: NULL means every
+		   table, and #() selects none (the engine's filter then refuses
+		   every table) */
+		if ((tables = sl_alloc(count != 0 ? count * sizeof *tables : 1)) == NULL) {
 			return answerInteger(SL_SQLITE_NOMEM);
 		}
-		memset(tables, 0, count * sizeof *tables);
+		memset(tables, 0, count != 0 ? count * sizeof *tables : 1);
 		for (k = 0; k < count && rc == 0; k++) {
 			Text name;
 

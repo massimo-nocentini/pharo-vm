@@ -229,7 +229,12 @@ sl_set_heap_limit(int64_t bytes)
 		return SL_E_OPTION;
 	}
 	previous = sqlite3_hard_heap_limit64(-1);
-	sqlite3_hard_heap_limit64(bytes == 0 || bytes > SL_HEAP_CAP ? SL_HEAP_CAP : bytes);
+	bytes = bytes == 0 || bytes > SL_HEAP_CAP ? SL_HEAP_CAP : bytes;
+	sqlite3_hard_heap_limit64(bytes);
+	/* the hard limit lowers SQLite's soft limit and never raises it again:
+	   kept equal, else a lowered then restored limit leaves page caches
+	   and the sorter at the lowered size for the rest of the process */
+	sqlite3_soft_heap_limit64(bytes);
 	return previous;
 }
 

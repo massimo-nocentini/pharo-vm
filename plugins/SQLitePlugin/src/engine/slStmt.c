@@ -19,7 +19,10 @@
  * or changed names answer -8 with the row pending (a re-prepare with the
  * same names and types, e.g. after rebinding a LIKE pattern, is not a
  * change).  A TEXT or BLOB that SQLite cannot convert (NULL with NOMEM,
- * CS-M7) is not delivered: the statement is reset and the call answers 7.
+ * CS-M7) is not delivered: the statement is reset and the call answers 7;
+ * so is a row for which SQLite's heap refuses a buffer of the plugin's own
+ * (the engine's row values, or the glue's, whose sink answers
+ * SL_SINK_NO_BUFFER), since a GC of object memory cannot help there.
  * When the sink cannot allocate, the row stays pending: the call answers
  * the k rows and -2 NEED_GC, or with k = 0 fails (SL_E_NOMEM) after keeping
  * the time spent (R12).  BUSY and LOCKED are not reset (stepping again
@@ -475,7 +478,7 @@ smallFloat(double d)
 	       || (exponent == 896 && (bits & ((UINT64_C(1) << 52) - 1)) != 0);
 }
 
-enum { ROW_OK = 0, ROW_NOMEM_IN_SQLITE = 1, ROW_BAD_UTF8 = 2, ROW_NO_BUFFER = 3 };
+enum { ROW_OK = 0, ROW_NOMEM_IN_SQLITE = 1, ROW_BAD_UTF8 = 2, ROW_NO_BUFFER = 3, ROW_SINK_REFUSED = 4 };
 
 /* reads the current row into rowValues; *bytes gets its estimate */
 static int
@@ -523,14 +526,19 @@ readRow(sqlite3 *db, sqlite3_stmt *st, uint32_t ncols, uint32_t textMode, uint32
 			if (v->p == NULL) {             /* SQLite could not convert it (CS-M7) */
 				return ROW_NOMEM_IN_SQLITE;
 			}
-			estimate += v->n;
 			if (textMode == SL_TEXT_RAW) {
 				v->textClass = -1;
+				estimate += v->n;
 			} else {
 				sl_utf8_scan_t scan;
 
 				v->textClass = sl_utf8_scan(v->p, v->n, &scan);
 				v->chars = scan.chars;
+				/* what the glue builds: a ByteString of chars bytes, or
+				   4 bytes per code point of a WideString (U+FFFD for each
+				   invalid byte), up to 4 times the UTF-8 bytes */
+				estimate += v->textClass == SL_UTF8_WIDE || v->textClass == SL_UTF8_INVALID
+				            ? (uint64_t)scan.chars * 4 : (uint64_t)scan.chars;
 				if (v->textClass == SL_UTF8_INVALID) {
 					if (textMode == SL_TEXT_STRICT) {
 						*badColumn = i + 1;
@@ -688,9 +696,20 @@ sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fet
 			}
 		}
 		r = readRow(db, st, s->ncols, lim->textMode, &flags, &badColumn, &rowBytes);
-		if (r == ROW_NOMEM_IN_SQLITE) {         /* CS-M7: the row is not delivered */
+		if (r == ROW_OK) {
+			r = sink(ctx, rowValues, s->ncols);
+			r = r == 0 ? ROW_OK : r == SL_SINK_NO_BUFFER ? ROW_NO_BUFFER : ROW_SINK_REFUSED;
+			s = &sl_slots[index];
+		}
+		if (r == ROW_NOMEM_IN_SQLITE || r == ROW_NO_BUFFER) {
+			/* CS-M7: the row is not delivered.  ROW_NO_BUFFER: SQLite's
+			   heap (under the hard limit) refused a buffer of the plugin's
+			   own, the engine's row or the glue's, which a GC of object
+			   memory cannot help (SPEC 3.9) */
 #ifdef SL_TESTING
-			nullConversions++;
+			if (r == ROW_NOMEM_IN_SQLITE) {
+				nullConversions++;
+			}
 #endif
 			sqlite3_reset(st);
 			nextExecution(s);
@@ -706,8 +725,7 @@ sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fet
 			result = SL_BAD_UTF8;
 			goto done;
 		}
-		if (r != ROW_OK || sink(ctx, rowValues, s->ncols) != 0) {
-			s = &sl_slots[index];
+		if (r != ROW_OK) {                      /* ROW_SINK_REFUSED: object memory */
 			flags |= SL_FETCH_ALLOCATION | SL_FETCH_PENDING;
 			if (k > 0) {
 				sl_stat[SL_STAT_NEED_GC]++;

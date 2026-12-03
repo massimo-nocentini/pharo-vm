@@ -25,8 +25,15 @@
  * levels; and the shapes EXPR_DEPTH does not bound (CS-m12): compound
  * SELECTs of 500 terms (UNION ALL, UNION, EXCEPT, with and without ORDER
  * BY), CTE chains of 250, 1000 and 4000, FROM- and scalar-subquery nesting
- * of 250, 1000 and 4000, abs() nested to EXPR_DEPTH, a recursive trigger 999
- * deep, FTS5 parentheses and an FTS5 expression of 2000 terms.
+ * of 250, 1000 and 4000, abs() nested to EXPR_DEPTH, a recursive trigger at
+ * TRIGGER_DEPTH and one frame deeper (refused), FTS5 parentheses and an FTS5 expression of 2000 terms; and the C
+ * recursions that COLUMN and TRIGGER_DEPTH bound (slPrivate.h): a chain of
+ * distinct triggers and a chain of ON DELETE CASCADE foreign keys at the
+ * depth cap and one above it (refused), a chain of virtual generated
+ * columns at the COLUMN cap and above it (refused), and the three nested:
+ * a trigger chain at the cap whose last trigger reads the generated-column
+ * chain at the cap through a view chain at EXPR_DEPTH (views with LIMIT,
+ * so that none is flattened).
  */
 
 #if !defined(__EMSCRIPTEN__)
@@ -227,7 +234,7 @@ int
 main(int argc, char **argv)
 {
 	sl_info_t info;
-	int cap, depth, i, k, bad = 0;
+	int cap, depth, columns, triggers, i, k, bad = 0;
 	size_t worst = 0;
 	char label[64], *s, *p;
 
@@ -252,8 +259,10 @@ main(int argc, char **argv)
 	sl_info(&info);
 	cap = (int)info.limitCaps[SL_LIMIT_LIKE_PATTERN_LENGTH];
 	depth = (int)info.limitCaps[SL_LIMIT_EXPR_DEPTH];
-	printf("-- stack: platform %s, LIKE_PATTERN_LENGTH %d, EXPR_DEPTH %d%s\n", info.platform, cap, depth,
-	       WASM ? "" : ", 2 MiB thread stacks");
+	columns = (int)info.limitCaps[SL_LIMIT_COLUMN];
+	triggers = (int)info.limitCaps[SL_LIMIT_TRIGGER_DEPTH];
+	printf("-- stack: platform %s, LIKE_PATTERN_LENGTH %d, EXPR_DEPTH %d, COLUMN %d, TRIGGER_DEPTH %d%s\n",
+	       info.platform, cap, depth, columns, triggers, WASM ? "" : ", 2 MiB thread stacks");
 
 	/* LIKE and GLOB at the cap (cap/2 - 1 '%a' pairs and '%c'), and one pair more */
 	for (k = 0; k < 2; k++) {
@@ -342,10 +351,93 @@ main(int argc, char **argv)
 	}
 	snprintf(label, sizeof label, "abs(abs(...)) %d", depth - 2);
 	add(label, NULL, repeat("SELECT ", "abs(", depth - 2, "1", ")"), 0);
-	add("recursive trigger 999 deep",
-	    "PRAGMA recursive_triggers=1; CREATE TABLE t(n);"
-	    " CREATE TRIGGER tr AFTER INSERT ON t WHEN new.n < 999 BEGIN INSERT INTO t VALUES(new.n + 1); END;",
-	    "INSERT INTO t VALUES(1)", 101);
+	/* a recursive trigger runs in one interpreter loop (OP_Program), not
+	   C-recursively, but TRIGGER_DEPTH bounds its frames too (with the
+	   top-level statement's, TRIGGER_DEPTH), and one more is refused */
+	for (k = 0; k < 2; k++) {
+		char *setup = malloc(256);
+
+		snprintf(setup, 256, "PRAGMA recursive_triggers=1; CREATE TABLE t(n);"
+		         " CREATE TRIGGER tr AFTER INSERT ON t WHEN new.n < %d BEGIN INSERT INTO t VALUES(new.n + 1); END;",
+		         triggers + k);
+		snprintf(label, sizeof label, "recursive trigger of %d frames", triggers - 1 + k);
+		add(label, setup, (char *)"INSERT INTO t VALUES(1)", k ? 1 : 101);
+	}
+	/* chains of distinct triggers and of foreign-key actions: at the cap
+	   (the INSERT or DELETE of t0 compiles `n' nested programs) and one
+	   above it ("triggers nested too deep") */
+	for (k = 0; k < 2; k++) {
+		int n = k ? triggers + 1 : triggers;
+		char *setup = malloc((size_t)n * 160 + 64);
+
+		p = setup;
+		p += sprintf(p, "CREATE TABLE t0(x);");
+		for (i = 1; i <= n; i++) {
+			p += sprintf(p, "CREATE TABLE t%d(x); CREATE TRIGGER g%d AFTER INSERT ON t%d BEGIN INSERT INTO t%d VALUES(new.x); END;",
+			             i, i, i - 1, i);
+		}
+		snprintf(label, sizeof label, "chain of %d triggers", n);
+		add(label, setup, (char *)"INSERT INTO t0 VALUES(1)", k ? 1 : 101);
+	}
+	for (k = 0; k < 2; k++) {
+		int n = k ? triggers + 1 : triggers;
+		char *setup = malloc((size_t)n * 100 + 128);
+
+		p = setup;
+		p += sprintf(p, "PRAGMA foreign_keys=ON; CREATE TABLE t0(x INTEGER PRIMARY KEY); INSERT INTO t0 VALUES(1);");
+		for (i = 1; i <= n; i++) {
+			p += sprintf(p, "CREATE TABLE t%d(x INTEGER PRIMARY KEY REFERENCES t%d(x) ON DELETE CASCADE);", i, i - 1);
+		}
+		snprintf(label, sizeof label, "ON DELETE CASCADE chain of %d", n);
+		add(label, setup, (char *)"DELETE FROM t0", k ? 1 : 101);
+	}
+	/* a chain of virtual generated columns: at the cap, and above it (the
+	   CREATE TABLE fails: "too many columns") */
+	for (k = 0; k < 2; k++) {
+		int n = k ? columns + 1 : columns;
+		char *setup = malloc((size_t)n * 40 + 64), *q = malloc(64);
+
+		p = setup;
+		p += sprintf(p, "CREATE TABLE c(g0");
+		for (i = 1; i < n; i++) {
+			p += sprintf(p, ", g%d AS (g%d + 1)", i, i - 1);
+		}
+		sprintf(p, ")");
+		if (k) {
+			snprintf(label, sizeof label, "generated-column chain of %d", n);
+			add(label, NULL, setup, 1);
+		} else {
+			strcat(setup, "; INSERT INTO c(g0) VALUES(1)");
+			sprintf(q, "SELECT g%d FROM c", n - 1);
+			snprintf(label, sizeof label, "generated-column chain of %d", n);
+			add(label, setup, q, 101);
+		}
+	}
+	/* the three nested: triggers to the cap, the last one reading the
+	   generated-column chain through the view chain */
+	{
+		size_t size = (size_t)(triggers + columns + depth) * 160 + 512;
+		char *setup = malloc(size);
+
+		p = setup;
+		p += sprintf(p, "CREATE TABLE z(x); CREATE TABLE c(g0");
+		for (i = 1; i < columns; i++) {
+			p += sprintf(p, ", g%d AS (g%d + 1)", i, i - 1);
+		}
+		p += sprintf(p, "); INSERT INTO c(g0) VALUES(1); CREATE VIEW v0 AS SELECT g%d AS x FROM c LIMIT 1;", columns - 1);
+		for (i = 1; i < depth - 2; i++) {
+			p += sprintf(p, "CREATE VIEW v%d AS SELECT x FROM v%d LIMIT 1;", i, i - 1);
+		}
+		p += sprintf(p, "CREATE TABLE t0(x);");
+		for (i = 1; i < triggers; i++) {
+			p += sprintf(p, "CREATE TABLE t%d(x); CREATE TRIGGER g%d AFTER INSERT ON t%d BEGIN INSERT INTO t%d VALUES(new.x); END;",
+			             i, i, i - 1, i);
+		}
+		sprintf(p, "CREATE TRIGGER last AFTER INSERT ON t%d BEGIN INSERT INTO z SELECT x FROM v%d; END;", triggers - 1,
+		        depth - 3);
+		snprintf(label, sizeof label, "%d triggers, %d views, %d columns", triggers, depth - 2, columns);
+		add(label, setup, (char *)"INSERT INTO t0 VALUES(1)", 101);
+	}
 	add("FTS5 MATCH, 1000 nested parentheses", "CREATE VIRTUAL TABLE f USING fts5(c); INSERT INTO f VALUES('a b')",
 	    repeat("SELECT * FROM f WHERE f MATCH '", "(", 1000, "a", ")"), 1);
 	strcat(cases[ncases - 1].sql, "'");
