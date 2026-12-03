@@ -3342,6 +3342,273 @@ testFunctions(void)
 	sl_release(db);
 }
 
+/*** unhex, trim, ltrim and rtrim with a set (c-engine-2): the plugin's against SQLite's ***/
+
+typedef struct {
+	int type;
+	uint8_t b[4200];
+	int n;
+	int64_t i;
+	double d;
+} SArg;
+
+typedef struct {
+	const char *b;
+	int n;
+} Token;
+
+/* ASCII, hex digits, characters of 2 to 4 bytes, lone first bytes and 10xxxxxx bytes, overlong and
+   surrogate forms, 0xFF, 0 */
+static const Token setTokens[] = {
+	{ "a", 1 }, { "b", 1 }, { " ", 1 }, { "-", 1 }, { "0", 1 }, { "7", 1 }, { "f", 1 }, { "A", 1 },
+	{ "\xc3\xa9", 2 }, { "\xc3", 1 }, { "\xa9", 1 }, { "\x80", 1 }, { "\xbf", 1 }, { "\xe6\x97\xa5", 3 },
+	{ "\xf0\x9f\x98\x80", 4 }, { "\xc0\x80", 2 }, { "\xed\xa0\x80", 3 }, { "\xff", 1 }, { "\xc3\xa9\xa9", 3 },
+	{ "\xc3\xc3", 2 }, { "\xc2\x80", 2 }, { "\xe0\x80\x80", 3 }, { "", 1 } /* a 0 byte */, { "\xfe\xbf", 2 },
+};
+
+static void
+sAppend(SArg *a, const void *b, int n, int max)
+{
+	if (a->n + n <= max) {
+		memcpy(a->b + a->n, b, (size_t)n);
+		a->n += n;
+	}
+}
+
+/* a random set (Y) of up to `tokens' tokens */
+static void
+randomSet(SArg *a, int tokens, int max)
+{
+	uint32_t t = frand(100);
+	int target = (int)frand((uint32_t)tokens + 1), k;
+
+	a->type = SQLITE_NULL;
+	a->n = 0;
+	a->i = 0;
+	a->d = 0.0;
+	a->type = t < 3 ? SQLITE_NULL : t < 6 ? SQLITE_INTEGER : t < 8 ? SQLITE_FLOAT : t < 85 ? SQLITE_TEXT : SQLITE_BLOB;
+	if (a->type == SQLITE_INTEGER) {
+		a->i = (int64_t)frand(300) - 50;
+		return;
+	}
+	if (a->type == SQLITE_FLOAT) {
+		a->d = (double)frand(400) / 4.0;
+		return;
+	}
+	for (k = 0; k < target; k++) {
+		const Token *x = &setTokens[frand(sizeof setTokens / sizeof setTokens[0])];
+
+		if (frand(6) == 0) {
+			/* a first byte with a run of 10xxxxxx bytes of its own length */
+			int run = (int)frand(6) + 1, r;
+
+			sAppend(a, "\xe2", 1, max);
+			for (r = 0; r < run; r++) {
+				sAppend(a, frand(2) ? "\xa9" : "\x81", 1, max);
+			}
+		} else {
+			sAppend(a, x->b, x->n, max);
+		}
+	}
+}
+
+/* the characters of a set as the function splits it: trim with SQLITE_SKIP_UTF8 up to the first 0
+   byte, unhex with Utf8Read over every byte; answers their count, starts in at[] and lengths in len[] */
+static int
+setCharacters(const SArg *set, int forHex, int *at, int *len, int max)
+{
+	int i = 0, n = 0;
+
+	if (set->type != SQLITE_TEXT && set->type != SQLITE_BLOB) {
+		return 0;
+	}
+	while (i < set->n && n < max && (forHex || set->b[i] != 0)) {
+		int from = i;
+
+		if (set->b[i++] >= 0xC0) {
+			while (i < set->n && (set->b[i] & 0xC0) == 0x80) {
+				i++;
+			}
+		}
+		at[n] = from;
+		len[n++] = i - from;
+	}
+	return n;
+}
+
+/* a random X for a set: for trim, characters of the set, a middle of tokens and runs of 10xxxxxx
+   bytes, characters of the set again; for unhex, pairs of hex digits with characters of the set
+   between them, sometimes a single digit or a token */
+static void
+randomSetInput(SArg *a, const SArg *set, int forHex, int max)
+{
+	static const char hexDigits[] = "0123456789abcdefABCDEF";
+	static int at[4200], len[4200];
+	uint32_t t = frand(100);
+	int nChars = setCharacters(set, forHex, at, len, 4200), target = (int)frand((uint32_t)max + 1), part;
+
+	a->type = SQLITE_NULL;
+	a->n = 0;
+	a->i = 0;
+	a->d = 0.0;
+	a->type = t < 3 ? SQLITE_NULL : t < 6 ? SQLITE_INTEGER : t < 8 ? SQLITE_FLOAT : t < 85 ? SQLITE_TEXT : SQLITE_BLOB;
+	if (a->type == SQLITE_INTEGER) {
+		a->i = forHex ? (int64_t)frand(1000000) : (int64_t)frand(100000) - 100;
+		return;
+	}
+	if (a->type == SQLITE_FLOAT) {
+		a->d = (double)frand(4000) / 8.0;
+		return;
+	}
+	for (part = 0; part < 3 && a->n < target; part++) {
+		int pieces = (int)frand(1 + (uint32_t)target / 3), k;
+
+		for (k = 0; k < pieces && a->n < target; k++) {
+			uint32_t what = frand(20);
+
+			if (forHex ? what < 9 : part != 1 && what < 17) {
+				if (forHex) {
+					char pair[2];
+
+					pair[0] = hexDigits[frand(sizeof hexDigits - 1)];
+					pair[1] = hexDigits[frand(sizeof hexDigits - 1)];
+					sAppend(a, pair, 2, max);
+				} else if (nChars > 0) {
+					int c = (int)frand((uint32_t)nChars);
+
+					sAppend(a, set->b + at[c], len[c], max);
+				}
+			} else if (forHex && what < 18 && nChars > 0) {
+				int c = (int)frand((uint32_t)nChars);
+
+				sAppend(a, set->b + at[c], len[c], max);
+			} else if (forHex && what == 18) {
+				sAppend(a, &hexDigits[frand(sizeof hexDigits - 1)], 1, max);
+			} else if (frand(4) == 0) {
+				int run = (int)frand(9), r;
+
+				if (frand(2)) {
+					sAppend(a, "\xe2", 1, max);
+				}
+				for (r = 0; r < run; r++) {
+					sAppend(a, frand(2) ? "\xa9" : "\x81", 1, max);
+				}
+			} else {
+				const Token *x = &setTokens[frand(sizeof setTokens / sizeof setTokens[0])];
+
+				sAppend(a, x->b, x->n, max);
+			}
+		}
+	}
+}
+
+static void
+bindSArg(sqlite3_stmt *st, int index, const SArg *a)
+{
+	switch (a->type) {
+	case SQLITE_INTEGER: sqlite3_bind_int64(st, index, a->i); break;
+	case SQLITE_FLOAT: sqlite3_bind_double(st, index, a->d); break;
+	case SQLITE_TEXT: sqlite3_bind_text(st, index, (const char *)a->b, a->n, SQLITE_TRANSIENT); break;
+	case SQLITE_BLOB: sqlite3_bind_blob(st, index, a->n == 0 ? "" : (const void *)a->b, a->n, SQLITE_TRANSIENT); break;
+	default: sqlite3_bind_null(st, index); break;
+	}
+}
+
+static void
+testSetFunctions(void)
+{
+	static const char *const names[4] = { "unhex", "trim", "ltrim", "rtrim" };
+	static char a[20000], b[20000];
+	static SArg x, y;
+	int64_t db = memoryDb();
+	sqlite3 *ref = NULL;
+	sqlite3_stmt *mine[4], *theirs[4];
+	int round, i, f, differ = 0, nonNull[4] = { 0, 0, 0, 0 }, changed[4] = { 0, 0, 0, 0 }, calls = 0;
+	const char *s;
+	char sql[64];
+
+	check(sqlite3_open_v2(":memory:", &ref, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK,
+	      "set functions: reference connection");
+	for (f = 0; f < 4; f++) {
+		snprintf(sql, sizeof sql, "SELECT %s(?1, ?2)", names[f]);
+		sqlite3_prepare_v2(raw(db), sql, -1, &mine[f], NULL);
+		sqlite3_prepare_v2(ref, sql, -1, &theirs[f], NULL);
+	}
+	/* round 0: short inputs, the default LENGTH; round 1: LENGTH 60 (SQLITE_TOOBIG of trim's table
+	   from 6 characters on); round 2: long inputs (X up to 4,000 bytes, Y up to 400) */
+	for (round = 0; round < 3; round++) {
+		int count = round == 2 ? 3000 : 50000;
+
+		if (round == 1) {
+			sl_set_limit(db, SL_LIMIT_LENGTH, 60);
+			sqlite3_limit(ref, SQLITE_LIMIT_LENGTH, 60);
+		} else if (round == 2) {
+			sl_set_limit(db, SL_LIMIT_LENGTH, INT64_MAX);
+			sqlite3_limit(ref, SQLITE_LIMIT_LENGTH, (int)sl_set_limit(db, SL_LIMIT_LENGTH, -1));
+		}
+		for (i = 0; i < count; i++) {
+			f = (int)frand(4);
+			randomSet(&y, round == 2 ? 120 : 8, round == 2 ? 400 : 40);
+			randomSetInput(&x, &y, f == 0, round == 2 ? 4000 : round == 1 ? 70 : 150);
+			bindSArg(mine[f], 1, &x);
+			bindSArg(mine[f], 2, &y);
+			bindSArg(theirs[f], 1, &x);
+			bindSArg(theirs[f], 2, &y);
+			answerOf(mine[f], a, sizeof a);
+			answerOf(theirs[f], b, sizeof b);
+			calls++;
+			if (strcmp(a, b) != 0) {
+				if (differ++ < 5) {
+					check(0, "set functions: %s differs: plugin %s, SQLite %s", names[f], a, b);
+				}
+			} else {
+				checks++;
+			}
+			if (a[0] != 'N' && a[0] != 'E') {
+				nonNull[f]++;
+			}
+			if (a[0] == 'T' && x.type == SQLITE_TEXT && atoi(a + 1) != x.n) {
+				changed[f]++;
+			}
+			dstr(&answers, a);
+		}
+	}
+	check(differ == 0, "set functions: %d of %d answers differ from SQLite's", differ, calls);
+	/* the random inputs reach every path: blobs answered, texts trimmed */
+	check(nonNull[0] > 3000 && changed[1] > 10000 && changed[2] > 5000 && changed[3] > 5000,
+	      "set functions: %d unhex blobs, %d/%d/%d trimmed", nonNull[0], changed[1], changed[2], changed[3]);
+	printf("-- set functions: %d calls equal to SQLite's (%d unhex blobs, %d/%d/%d texts trimmed)\n", calls - differ,
+	       nonNull[0], changed[1], changed[2], changed[3]);
+	for (f = 0; f < 4; f++) {
+		sqlite3_finalize(mine[f]);
+		sqlite3_finalize(theirs[f]);
+	}
+	sqlite3_close(ref);
+	sl_set_limit(db, SL_LIMIT_LENGTH, INT64_MAX);
+	/* named cases (SQLite's documentation and func.c's comments); the one-argument forms stay SQLite's */
+	s = val(db, "SELECT hex(unhex('AB CD', ' ')), unhex('A BCD', ' ') IS NULL, hex(unhex('ABCD')),"
+	            " unhex('AB CD') IS NULL, hex(unhex('-ab-cd-', '-')), unhex('abc', '') IS NULL,"
+	            " unhex(NULL, '') IS NULL, unhex('ab', NULL) IS NULL, hex(unhex('ab\xc3\xa9" "cd', '\xc3\xa9')),"
+	            " trim('xxabxx', 'x'), ltrim('xxabxx', 'x'), rtrim('xxabxx', 'x'), trim('  ab  '),"
+	            " trim('\xc3\xa9" "a\xc3\xa9', '\xc3\xa9'), trim('abc', '') , trim(NULL, 'a') IS NULL,"
+	            " trim('abc', NULL) IS NULL, typeof(trim(x'616263', 'a')), trim(12321, 1)");
+	check(strcmp(s, "ABCD|1|ABCD|1|ABCD|1|1|1|ABCD|ab|abxx|xxab|ab|a|abc|1|1|text|232") == 0,
+	      "set functions: named cases %s", s);
+	dstr(&answers, s);
+	/* deterministic and innocuous, as the built-ins: an index, a view and a trigger use them */
+	check(ex(db, "CREATE TABLE sf(a TEXT); CREATE INDEX sfi ON sf(trim(a, 'x'));"
+	             "CREATE VIEW sfv AS SELECT unhex(a, 'x') AS u FROM sf;"
+	             "CREATE TABLE sg(b); CREATE TRIGGER sft AFTER INSERT ON sf BEGIN INSERT INTO sg VALUES(rtrim(new.a, 'x')); END;"
+	             "INSERT INTO sf VALUES('x0a'), ('ffx'), ('none')") == SQLITE_OK,
+	      "set functions: index, view, trigger: %s", sqlite3_errmsg(raw(db)));
+	s = val(db, "SELECT (SELECT group_concat(iif(u IS NULL, '-', hex(u)), ',') FROM sfv), (SELECT group_concat(b, ',') FROM sg),"
+	            " (SELECT count(*) FROM sf WHERE trim(a, 'x') = 'ff')");
+	check(strcmp(s, "0A,FF,-|x0a,ff,none|1") == 0, "set functions: through index, view and trigger %s", s);
+	s = val(db, "PRAGMA integrity_check");
+	check(strcmp(s, "ok") == 0, "set functions: integrity with the index %s", s);
+	sl_release(db);
+}
+
 
 /*** Time slices and the deadline (SPEC 3.8, CS-M10, CS-M11, CS-m7) ***/
 
@@ -3527,9 +3794,26 @@ testTime(void)
 			"SELECT length(replace(printf('%.*c', 2000000, 'a'), printf('%.*c', 1000000, 'a') || 'b', 'x'))",
 			"SELECT instr(printf('%.*c', 1000000, 'a'), printf('%.*c', 500000, 'a') || 'b')",
 			"SELECT length(replace(printf('%.*c', 2000000, 'a'), 'aa', 'b'))",
+			/* unhex, trim, ltrim and rtrim with a set: linear now (c-engine-2; the reviewer's inputs:
+			   SQLite's ltrim took 117.8 s with |X| = 200,000, its unhex 8.0 s at 100,000) */
+			"SELECT length(ltrim(printf('%.*c', 200000, 'a'), printf('%.*c', 200000, 'b') || 'a'))",
+			"SELECT length(rtrim(printf('%.*c', 200000, 'a'), printf('%.*c', 200000, 'b') || 'a'))",
+			"SELECT length(trim(printf('%.*c', 200000, 'a'), printf('%.*c', 200000, 'b') || 'a'))",
+			"SELECT length(unhex(printf('%.*c', 200000, 'z'), printf('%.*c', 200000, 'y') || 'z'))",
+			"SELECT length(unhex(replace(hex(zeroblob(49999)),'0','z'), replace(hex(zeroblob(49999)),'0','y')||'z'))",
+			"SELECT length(ltrim(replace(hex(zeroblob(49999)),'0','z'), replace(hex(zeroblob(4000)),'0','y')||'z'))",
+			"SELECT length(trim(replace(hex(zeroblob(49999)),'0','z'), replace(hex(zeroblob(4000)),'0','y')||'z'))",
+			"SELECT length(rtrim(replace(hex(zeroblob(49999)),'0','z'), replace(hex(zeroblob(4000)),'0','y')||'z'))",
+			/* sets of longer characters (SQLite's compared every one before the last): 50,000 x 'é'
+			   against 40,000 x '日' then 'é'; 50,000 x '日' against 40,000 x '€' then '日' */
+			"SELECT length(trim(replace(hex(zeroblob(50000)), '00', '\xc3\xa9'),"
+			" replace(hex(zeroblob(40000)), '00', '\xe6\x97\xa5') || '\xc3\xa9'))",
+			"SELECT length(unhex(replace(hex(zeroblob(50000)), '00', '\xe6\x97\xa5'),"
+			" replace(hex(zeroblob(40000)), '00', '\xe2\x82\xac') || '\xe6\x97\xa5'))",
 			NULL
 		};
-		static const char *const expected[] = { "0;", "2000000;", "0;", "1000000;" };
+		static const char *const expected[] = { "0;", "2000000;", "0;", "1000000;", "0;", "0;", "0;", "0;", "0;",
+		                                        "0;", "0;", "0;", "0;", "0;" };
 
 		for (i = 0; cases[i] != NULL; i++) {
 			sinkInit(&k);
@@ -3763,6 +4047,27 @@ measure(void)
 		}
 		printf("-- measure: instr + replace over 200,000 short rows: plugin %.1f ms, SQLite's %.1f ms\n", ms(mine),
 		       ms(theirs));
+		/* trim, ltrim, rtrim and unhex with a set (c-engine-2) on the same rows */
+		query = "SELECT sum(length(trim(s, 'rw'))), sum(length(ltrim(s, 'or'))), sum(length(rtrim(s, 'xet'))),"
+		        " sum(length(unhex(hex(s) || ' 0a', ' '))) FROM w";
+		mine = theirs = INT64_MAX;
+		for (i = 0; i < 3; i++) {
+			int64_t t1 = nowUs();
+
+			sqlite3_prepare_v2(raw(a), query, -1, &q1, NULL);
+			sqlite3_step(q1);
+			sqlite3_finalize(q1);
+			t1 = nowUs() - t1;
+			mine = t1 < mine ? t1 : mine;
+			t1 = nowUs();
+			sqlite3_prepare_v2(ref, query, -1, &q1, NULL);
+			sqlite3_step(q1);
+			sqlite3_finalize(q1);
+			t1 = nowUs() - t1;
+			theirs = t1 < theirs ? t1 : theirs;
+		}
+		printf("-- measure: trim + ltrim + rtrim + unhex with sets over 200,000 short rows: plugin %.1f ms,"
+		       " SQLite's %.1f ms\n", ms(mine), ms(theirs));
 		sqlite3_close(ref);
 		sl_release(a);
 	}
@@ -3820,6 +4125,7 @@ main(int argc, char **argv)
 	testSessions();
 	testCascadeEngine();
 	testFunctions();
+	testSetFunctions();
 	testTime();
 	if (measuring) {
 		measure();
