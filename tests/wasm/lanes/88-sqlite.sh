@@ -29,7 +29,8 @@
 #            node VM's pre-js only), persistence 'noFsync', the default time
 #            slice of 20 ms, the heap limit cap and current value of 64 MiB,
 #            the limit caps of WebAssembly (LENGTH 32 MiB, SQL_LENGTH 4 MiB,
-#            EXPR_DEPTH 250, LIKE_PATTERN_LENGTH 100, ...), SQLite host #node
+#            EXPR_DEPTH 250, LIKE_PATTERN_LENGTH 100, COLUMN 300,
+#            TRIGGER_DEPTH 200, ...), SQLite host #node
 #            and persistence #noFsync, and no default timeout (nil);
 #   suite    tests/wasm/st/sqlite-lane.st runs the package SQLite-Tests: no
 #            failure and no error, the plugin 'emscripten' #node #noFsync;
@@ -337,7 +338,7 @@ if ! test -f "$loaded/Pharo.image"; then
 fi
 
 fresh info "$loaded"
-expect info "#(1 'emscripten' 'node' 'noFsync' 20 67108864 67108864 #(33554432 4194304 2000 250 500 250000000 1000 10 100 32766 1000 10000000 65000 2500) #node #noFsync nil)" \
+expect info "#(1 'emscripten' 'node' 'noFsync' 20 67108864 67108864 #(33554432 4194304 300 250 500 250000000 1000 10 100 32766 200 10000000 65000 2500) #node #noFsync nil)" \
     $P eval "| i | i := SQLitePrimitives primInfo. { i first. i at: 5. i at: 6. i at: 7. i at: 14. i at: 15. i at: 16. i at: 17. SQLite host. SQLite persistence. SQLiteLimits default timeout }"
 
 fresh suite "$loaded"
