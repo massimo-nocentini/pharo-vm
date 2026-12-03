@@ -110,7 +110,7 @@ echo "image: $(basename "$IMAGE_ZIP") as $WORK/image/$NAME.image"
 echo "vm: $vm ($("$vm" --version 2>/dev/null | head -n 1))"
 
 # the local checkouts given to load.st
-for key in ROASSAL VMPLUGINSPRIMITIVES SIMDJSON SIMDUTF SIMDCSV TIMSORT PCRE2 LIBPANGOCAIRO LIBPOPPLER CMARK \
+for key in ROASSAL VMPLUGINSPRIMITIVES SIMDJSON SIMDUTF SIMDCSV TIMSORT PCRE2 SQLITE LIBPANGOCAIRO LIBPOPPLER CMARK \
     CONTAINERSESSENTIALS CONTAINERSCATEGORY DELIMCC MATERIALICONS; do
     repository=
     eval "repository=\${BATTERIES_$key:-}"

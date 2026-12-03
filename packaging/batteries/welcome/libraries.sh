@@ -13,11 +13,13 @@
 # The rows, in this order:
 #
 #   - the libraries compiled into the plugins on every platform: simdjson,
-#     simdutf, cmark-gfm, simdcsv, timsort.c and pcre2, from their
+#     simdutf, cmark-gfm, simdcsv, timsort.c, pcre2 and sqlite, from their
 #     cmake/<name>.cmake (version and archive URL; the extension of the
 #     archive from the URL), with their plugin; the PCRE2Plugin's pcre2 is
 #     a copy of its own of the cairo stack's PCRE2, whose row says where
-#     that one is (GLib, libgit2);
+#     that one is (GLib, libgit2); sqlite's link text is
+#     sqlite-<version>.zip, the archive itself being
+#     sqlite-amalgamation-<7 digits>.zip;
 #   - the cairo stack, from cmake/cairo-stack/pins.txt, in its order: the
 #     version and archive of the source line, its patches counted, the
 #     platforms that build it (Linux, macOS; Windows when it is a mingw
@@ -71,14 +73,17 @@ cmake_pin() {
 table() {
     echo '| Library | Version | Source | Where |'
     echo '|:---|:---|:---|:---|'
-    # name, cmake file, variable prefix, where it is compiled in
+    # name, cmake file, variable prefix, where it is compiled in (no pathname
+    # expansion of the rows: R*Tree)
+    set -f
     for row in \
         "simdjson simdjson PHARO_SIMDJSON SimdJSONPlugin, libSimdJSONFFI" \
         "simdutf simdutf PHARO_SIMDUTF SimdUTFPlugin" \
         "cmark-gfm cmark PHARO_CMARK CMarkPlugin" \
         "simdcsv simdcsv PHARO_SIMDCSV SimdCSVPlugin" \
         "timsort.c timsort PHARO_TIMSORT TimSortPlugin (CPython's listsort)" \
-        "pcre2 pcre2 PHARO_PCRE2 PCRE2Plugin (8 and 32 bits, the JIT)"
+        "pcre2 pcre2 PHARO_PCRE2 PCRE2Plugin (8 and 32 bits, the JIT)" \
+        "sqlite sqlite PHARO_SQLITE SQLitePlugin (FTS5, R*Tree, math, session)"
     do
         set -- $row
         name=$1 file=$2 prefix=$3
@@ -94,6 +99,7 @@ table() {
         esac
         echo "| $name | $1 | [$name-$1$ext]($2) | $into |"
     done
+    set +f
     awk '
         BEGIN {
             split("freetype FreeType expat Expat glib GLib fribidi FriBidi harfbuzz HarfBuzz pango Pango " \

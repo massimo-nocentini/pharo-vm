@@ -31,6 +31,7 @@ Open this page again with **Help > Batteries**.
 | [SimdUTF](https://github.com/massimo-nocentini/simdutf.st) | UTF-8, UTF-16, UTF-32 and Latin-1 transcoding and validation, and base64 |
 | [TimSort](https://github.com/massimo-nocentini/timsort.st) | CPython's stable, adaptive sort |
 | [PCRE2](https://github.com/massimo-nocentini/pcre2.st) | Regular expressions with PCRE2's own syntax: ByteStrings and WideStrings matched in place, without conversion, by its JIT natively |
+| [SQLite](https://github.com/massimo-nocentini/sqlite.st) | SQLite 3.54.1 in the VM, with FTS5, R*Tree, JSON, the math functions and changesets: rows in batches, transactions, backups, blobs, and a timeout per connection |
 | [VM plugins' primitives](https://github.com/massimo-nocentini/vm-plugins-primitives.st) | Fused multiply-add, strtok, de Casteljau, and the generators of Knuth and Vigna |
 
 ### Network
@@ -54,13 +55,14 @@ SimdJSONReader fromString: '{"answer": [42, true, null]}'.
 SimdCSV rowsFrom: (String lf join: { 'a,b' . '1,2' }).
 #( 3 1 2 ) copy timSort.
 'due 2026-12-02' pcre2Substitute: '(\d+)-(\d+)-(\d+)' with: '$3/$2/$1'.
+SQLite open: ':memory:' do: [ :db | db valueOf: 'SELECT sum(value) FROM json_each(''[1, 2, 39]'')' ].
 ```
 
 ## The VM
 
 ### New plugins
 
-- **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
+- **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **SQLitePlugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
 - **CairoPlugin**: Athens' calls of cairo as primitives (its image side is opt-in)
 - **WebDisplayPlugin**, **WebHostPlugin**, **WebFetchPlugin** and **WebSocketPlugin**, for the browser
 
@@ -82,6 +84,7 @@ Every library that the VM bundles or compiles in, with its version and the archi
 | simdcsv | a9494a8 | [simdcsv-a9494a8.tar.gz](https://github.com/geofflangdale/simdcsv/archive/a9494a85c83525bb42ba368d8f9bcf3acf53a8d1.tar.gz) | SimdCSVPlugin |
 | timsort.c | fd70381 | [timsort.c-fd70381.tar.gz](https://github.com/massimo-nocentini/timsort.c/archive/fd70381039da47507984b9c1306914828871afbf.tar.gz) | TimSortPlugin (CPython's listsort) |
 | pcre2 | 10.49 | [pcre2-10.49.tar.bz2](https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2) | PCRE2Plugin (8 and 32 bits, the JIT) |
+| sqlite | 3.54.1 | [sqlite-3.54.1.zip](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip) | SQLitePlugin (FTS5, R*Tree, math, session) |
 | zlib | 1.4 | [zlib-1.4.tar.gz](https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz) | Linux, macOS; Windows: MSYS2 1.4-2 |
 | bzip2 | 1.0.8 | [bzip2-1.0.8.tar.gz](https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz) | Linux, macOS; Windows: MSYS2 1.0.8-4 |
 | libpng | 1.6.59 | [libpng-1.6.59.tar.gz](https://download.sourceforge.net/libpng/libpng-1.6.59.tar.gz) | Linux, macOS; Windows: MSYS2 1.6.59-2 |

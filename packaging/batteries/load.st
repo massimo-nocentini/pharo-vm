@@ -12,6 +12,7 @@
 	SimdCSV              github://massimo-nocentini/simdcsv.st:master/src        default
 	TimSort              github://massimo-nocentini/timsort.st:master/src        default
 	PCRE2                github://massimo-nocentini/pcre2.st:master/src          default (Core and Tests)
+	SQLite               github://massimo-nocentini/sqlite.st:master/src         default (Core and Tests)
 	WebFetch             github://massimo-nocentini/web-fetch.st:master/src      default Zinc ZincTests WebSocket
 	LibPangoCairo        github://massimo-nocentini/libpangocairo.st:master/src  default
 	LibPoppler           github://massimo-nocentini/libpoppler.st:master/src     default
@@ -47,8 +48,8 @@ Environment:
 	BATTERIES_HOME           the directory of this script, which the script cannot find by itself
 	BATTERIES_<KEY>          the repository of a project instead of the one above, any Metacello repository
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
-	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, WEBFETCH, LIBPANGOCAIRO, LIBPOPPLER,
-	                         CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS
+	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, WEBFETCH, LIBPANGOCAIRO,
+	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
@@ -87,6 +88,7 @@ projects := {
 	{ 'SIMDCSV'. 'SimdCSV'. 'github://massimo-nocentini/simdcsv.st:master/src'. #( 'default' ) }.
 	{ 'TIMSORT'. 'TimSort'. 'github://massimo-nocentini/timsort.st:master/src'. #( 'default' ) }.
 	{ 'PCRE2'. 'PCRE2'. 'github://massimo-nocentini/pcre2.st:master/src'. #( 'default' ) }.
+	{ 'SQLITE'. 'SQLite'. 'github://massimo-nocentini/sqlite.st:master/src'. #( 'default' ) }.
 	{ 'WEBFETCH'. 'WebFetch'. 'github://massimo-nocentini/web-fetch.st:master/src'. #( 'default' 'Zinc' 'ZincTests' 'WebSocket' ) }.
 	{ 'LIBPANGOCAIRO'. 'LibPangoCairo'. 'github://massimo-nocentini/libpangocairo.st:master/src'. #( 'default' ) }.
 	{ 'LIBPOPPLER'. 'LibPoppler'. 'github://massimo-nocentini/libpoppler.st:master/src'. #( 'default' ) }.
