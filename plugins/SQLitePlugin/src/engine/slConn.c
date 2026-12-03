@@ -451,6 +451,23 @@ sl_connection_info(int64_t db, sl_conn_info_t *out)
 	return 0;
 }
 
+/* attach-limit0-prepared-stmt: the authorizer runs at prepare time only, and
+   SQLite's own ATTACHED limit stays at max(1, value), so an ATTACH prepared
+   while files could be attached would still run once they no longer can.
+   When the plugin's switch goes from open (grant and ATTACHED above 0) to
+   shut, the authorizer is set again, which expires every statement of the
+   connection (advisory: a running one runs to its end; the others are
+   prepared again at their next step, and an ATTACH is then refused).
+   Taking the grant back changes the ATTACH switches in db->flags, which
+   expires them too, but not when the switches were already off. */
+static void
+sl_attach_shut(sl_conn *c, int wasOpen)
+{
+	if (wasOpen && (c->attachGrant == 0 || c->attached == 0)) {
+		sqlite3_set_authorizer(c->db, sl_authorize, c);
+	}
+}
+
 SL_API int64_t
 sl_set_limit(int64_t db, int index, int64_t value)
 {
@@ -469,8 +486,11 @@ sl_set_limit(int64_t db, int index, int64_t value)
 		int64_t v = value > sl_limit_table[index].cap ? sl_limit_table[index].cap : value;
 
 		if (index == SL_LIMIT_ATTACHED) {
+			int wasOpen = c->attachGrant > 0 && c->attached > 0;
+
 			v = v > c->attachGrant ? c->attachGrant : v;     /* never above allowAttach:'s grant */
 			c->attached = v;
+			sl_attach_shut(c, wasOpen);
 			v = v < 1 ? 1 : v;
 		} else if (index == SL_LIMIT_COMPOUND_SELECT && v == 0) {
 			v = 1;         /* SQLite reads 0 as "no limit" here (and only here) */
@@ -498,7 +518,7 @@ sl_db_config(int64_t db, int option, int64_t value)
 			return SL_E_OPTION;
 		}
 		if (value >= 0) {
-			int on = value > 0;
+			int on = value > 0, wasOpen = c->attachGrant > 0 && c->attached > 0;
 
 			if (sl_db_config_int(c->db, SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, on, NULL) != SQLITE_OK
 			    || sl_db_config_int(c->db, SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, on, NULL) != SQLITE_OK) {
@@ -506,6 +526,7 @@ sl_db_config(int64_t db, int option, int64_t value)
 			}
 			c->attachGrant = value;
 			c->attached = value;
+			sl_attach_shut(c, wasOpen);
 			sqlite3_limit(c->db, SQLITE_LIMIT_ATTACHED, value < 1 ? 1 : (int)value);
 		}
 		return c->attachGrant;

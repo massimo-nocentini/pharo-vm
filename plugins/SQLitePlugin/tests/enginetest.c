@@ -453,6 +453,43 @@ testOpen(void)
 		check(rc == SQLITE_ERROR, "hardening: a second ATTACH under the grant 1 answers %d", rc);
 		dput(&answers, rc);
 		check(ex(db, "DETACH o") == SQLITE_OK, "hardening: DETACH");
+		/* attach-limit0-prepared-stmt: the authorizer runs at prepare time; an ATTACH prepared while the
+		   switch was open is expired when the ATTACHED limit goes to 0, or the grant to 0 with both ATTACH
+		   switches already off (no db->flags change), and its step prepares it again: refused.  Another
+		   statement prepared before is prepared again too, and answers as before */
+		{
+			sqlite3_stmt *st = NULL, *other = NULL;
+			int i2;
+
+			for (i2 = 0; i2 < 2; i2++) {
+				snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
+				if (i2 == 1) {
+					sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, 0);
+					sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, 0);
+				}
+				rc = sqlite3_prepare_v2(raw(db), sql, -1, &st, NULL);
+				check(rc == SQLITE_OK && sqlite3_prepare_v2(raw(db), "SELECT max(x) FROM t", -1, &other, NULL) == SQLITE_OK,
+				      "hardening: prepared ATTACH %d answers %d %s", i2, rc, sqlite3_errmsg(raw(db)));
+				if (i2 == 0) {
+					check(sl_set_limit(db, SL_LIMIT_ATTACHED, 0) == 1, "hardening: prepared ATTACH, limit 0");
+				} else {
+					check(sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 0) == 0, "hardening: prepared ATTACH, grant 0");
+				}
+				rc = sqlite3_step(st);
+				s = val(db, "SELECT group_concat(name) FROM pragma_database_list");
+				check(rc == SQLITE_AUTH && strcmp(s, "main") == 0, "hardening: prepared ATTACH %d steps %d, databases %s",
+				      i2, rc, s);
+				rc = sqlite3_step(other);
+				check(rc == SQLITE_ROW && sqlite3_column_int(other, 0) == 1, "hardening: prepared SELECT %d steps %d", i2,
+				      rc);
+				sqlite3_finalize(st);
+				sqlite3_finalize(other);
+				st = other = NULL;
+				/* back to the grant 1 and the limit 1 (both switches on) */
+				check(sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 1) == 1 && sl_set_limit(db, SL_LIMIT_ATTACHED, -1) == 1,
+				      "hardening: the grant 1 again");
+			}
+		}
 		/* the limit can be lowered and raised again, never above the grant */
 		check(sl_set_limit(db, SL_LIMIT_ATTACHED, 0) == 1, "hardening: ATTACHED lowered to 0");
 		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
