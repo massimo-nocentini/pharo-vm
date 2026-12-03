@@ -13,7 +13,8 @@
  *   2. a handle: a SmallInteger whose kind is the  PrimErrBadArgument
  *      one the primitive takes, and live           PrimErrNotFound
  *   3. the kinds of the objects (exact classes for PrimErrBadArgument
- *      ByteArray and Array arguments), one level
+ *      ByteArray, Array and WordArray arguments,
+ *      and for the TEXT a bind takes), one level
  *      down for bind, combine and apply; an object
  *      the primitive writes differs from every
  *      other argument (R8); no 0 unit in SQL or a
@@ -441,11 +442,15 @@ unitsOf(sqInt oop, int bytesTaken, int wordsTaken, Units *u)
 	return u->units == 0 || u->base != NULL;
 }
 
-/* A words object (an input or output word array) */
+/* A word array, input or output: a WordArray exactly (glue-2).  The proxy
+   has no classWordArray, so the class is checked by its name
+   (isMemberOf: the exact class, no subclass); any other words object (a
+   BoxedFloat64, a WideSymbol, a Bitmap, a WideString) is refused, since the
+   glue would overwrite it. */
 static int
 wordsAt(int i, Units *u)
 {
-	return unitsOf(arg(i), 0, 1, u);
+	return unitsOf(arg(i), 0, 1, u) && interpreterProxy->isMemberOf(arg(i), (char *)"WordArray");
 }
 
 /* A ByteArray exactly (PCRE2 glue-2) */
@@ -1164,7 +1169,7 @@ primitiveSetHeapLimit(void)
 	all-ASCII ByteString or ByteSymbol is passed as it is, other Strings are
 	encoded to UTF-8 in C.  offset: 0, or > 0 only for a ByteArray, at most
 	its size.  flags: bit0 PERSISTENT, bit1 NO_VTAB, bit2 FROM_DDL.  ms: the
-	deadline of a schema load (0 none).  infoWords: mutable words of at
+	deadline of a schema load (0 none).  infoWords: a mutable WordArray of at
 	least 8 units, distinct from sql, written at return: [0] tail offset
 	(bytes for a ByteArray, characters for a String), [1] error offset
 	(same unit; 16rFFFFFFFF none), [2] column count, [3] parameter count,
@@ -1363,6 +1368,16 @@ parameterOf(sqInt oop, sl_value *v)
 		v->n = u.units;
 		return 1;
 	}
+	/* TEXT from the four string classes only (glue-3): ByteString (the
+	   proxy's classString), ByteSymbol, WideString, WideSymbol (by name: the
+	   proxy has no class for them); a WordArray, a Bitmap or another bytes
+	   class is a misuse */
+	if (u.words ? !interpreterProxy->isMemberOf(oop, (char *)"WideString")
+	                  && !interpreterProxy->isMemberOf(oop, (char *)"WideSymbol")
+	            : cls != interpreterProxy->classString()
+	                  && !interpreterProxy->isMemberOf(oop, (char *)"ByteSymbol")) {
+		return 0;
+	}
 	v->type = SL_TEXT;
 	v->enc = u.words ? SL_ENC_UTF32 : SL_ENC_LATIN1;
 	v->p = u.base;
@@ -1377,7 +1392,7 @@ parameterOf(sqInt oop, sl_value *v)
 	Integers, Floats, ByteStrings, ByteSymbols, WideStrings, WideSymbols and
 	ByteArrays (anything else: PrimErrBadArgument).  kindsOrNil: nil or a
 	ByteArray of that size: 0 by class, 1 a ByteArray bound as UTF-8 TEXT
-	after validation.  infoWords: mutable words of at least 2 units,
+	after validation.  infoWords: a mutable WordArray of at least 2 units,
 	distinct from the others, written at return: [0] the 1-based index of
 	the parameter that stopped the bind (0 none), [1] the reason (2 an
 	Integer outside int64, 3 NaN, 4 a code point UTF-8 cannot hold, 5
@@ -1497,11 +1512,11 @@ stepSink(void *ctx, const sl_value *row, uint32_t ncols)
 	Fetch up to maxRows (1..4096) rows into values (a mutable Array of at
 	least maxRows x the statement's column count, a new one for every
 	call), row r (0-based) in slots r * ncols + 1 .. (r + 1) * ncols.
-	limitsWords (words, >= 8 units, read at entry): [0] byte cap (0 the
+	limitsWords (a WordArray, >= 8 units, read at entry): [0] byte cap (0 the
 	default), [1] time slice ms (0 none, 16rFFFFFFFF the default), [2] the
 	remaining timeout ms (0 none), [3] text mode (0 replace, 1 strict, 2
 	raw), [4] the execution the cursor started with (0 do not check),
-	[5..7] 0.  headerWords (mutable words, >= 10 units, written at return):
+	[5..7] 0.  headerWords (a mutable WordArray, >= 10 units, written at return):
 	[0] rows written, [1] flags, [2] elapsed us, [3] estimated bytes, [4]
 	autocommit before, [5] after, [6] the column of a strict-mode UTF-8
 	error, [7] progress callbacks, [8] the execution counter, [9] 0.
@@ -1660,7 +1675,7 @@ primitiveBackupInit(void)
 
 /*	SQLitePrimitives class>>primBackupStep: backup pages: n header: headerWords
 	<primitive: 'primitiveBackupStep' module: 'SQLitePlugin' error: ec>
-	n: 1..1024 pages.  headerWords (mutable words, >= 4 units, written at
+	n: 1..1024 pages.  headerWords (a mutable WordArray, >= 4 units, written at
 	return): [0] remaining, [1] page count, [2] elapsed us, [3] 0.  Answer
 	0 (more to copy), 101 DONE, 5/6 (retry later), or another code. */
 EXPORT(sqInt)
@@ -2243,7 +2258,7 @@ applyLog(void *ctx, int type, int op, const char *table, size_t tableBytes)
 	logArray: a mutable Array (possibly empty) that receives an entry
 	{ conflict type. operation ('insert', 'update', 'delete', or nil for a
 	FOREIGN_KEY conflict). table name } per conflict while it has room.
-	headerWords (mutable words, >= 6 units, written at return): [0]
+	headerWords (a mutable WordArray, >= 6 units, written at return): [0]
 	conflicts seen, [1] entries logged, [2] elapsed us, [3] flags (bit0 the
 	log was full, bit1 an entry could not be allocated, bit2 the deadline
 	fired), [4] autocommit before, [5] after.  logArray and headerWords

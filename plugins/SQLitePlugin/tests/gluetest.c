@@ -207,6 +207,34 @@ wideProto(void)
 }
 
 /* The limits words of step and apply */
+/* glue-2: words objects of n units that are not WordArrays (n is ignored for the BoxedFloat64, always
+   2 words): the glue must refuse each as a word array, PrimErrBadArgument, even immutable (the
+   class comes before the immutability) */
+#define WRONG_WORDS 7
+static const char *const wrongWordsNames[WRONG_WORDS] = { "a WideSymbol", "a WideString", "a Bitmap", "an IntegerArray",
+	                                                        "a Float32Array", "a BoxedFloat64", "an immutable WideSymbol" };
+
+static sqInt
+wrongWords(int which, size_t n)
+{
+	static const sqInt *const classes[5] = { &fakeWideSymbol, &fakeWideString, &fakeBitmap, &fakeIntegerArray,
+	                                         &fakeFloat32Array };
+	sqInt oop;
+	size_t i;
+
+	if (which == 5) {
+		return fake_boxed_float(1.0e295);
+	}
+	oop = fake_new(*classes[which == 6 ? 0 : which], n);
+	for (i = 0; i < n; i++) {
+		((uint32_t *)fake_body(oop))[i] = 'a' + (uint32_t)i % 26;
+	}
+	if (which == 6) {
+		fake_set_immutable(oop, 1);
+	}
+	return oop;
+}
+
 static sqInt
 limitsNew(uint32_t slice, uint32_t timeout, uint32_t mode, uint32_t execution)
 {
@@ -1026,6 +1054,14 @@ checkPrepare(void)
 	a[5] = words(8);
 	fake_set_immutable(a[5], 1);
 	EXPECT_FAIL(pPrepare, 6, a, PrimErrNoModification, "info immutable");
+	{
+		int k;
+
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[5] = wrongWords(k, 8);
+			EXPECT_FAIL(pPrepare, 6, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+	}
 	a[1] = wstr("SELECT 1");
 	a[5] = a[1];
 	EXPECT_FAIL(pPrepare, 6, a, PrimErrBadArgument, "info is the SQL (R8)");
@@ -1215,6 +1251,49 @@ checkBind(void)
 			EXPECT_FAIL(pBind, 4, a, PrimErrBadArgument, what[k]);
 		}
 	}
+	/* TEXT only from ByteString, ByteSymbol, WideString and WideSymbol (glue-3) */
+	{
+		sqInt refused[6], accepted[4];
+		const char *what[6] = { "a WordArray as TEXT", "a Bitmap as TEXT", "an IntegerArray as TEXT",
+		                        "a bytes subclass of ByteString as TEXT", "a DoubleByteArray as TEXT",
+		                        "a LargePositiveInteger above int64 is no TEXT" };
+		const char *ok[4] = { "a ByteString", "a ByteSymbol", "a WideString", "a WideSymbol" };
+		int k;
+
+		refused[0] = fake_words(fakeWordArray, (const uint32_t *)"A\0\0\0B\0\0\0", 2);
+		refused[1] = fake_words(fakeBitmap, (const uint32_t *)"A\0\0\0B\0\0\0", 2);
+		refused[2] = fake_words(fakeIntegerArray, (const uint32_t *)"A\0\0\0B\0\0\0", 2);
+		refused[3] = fake_bytes(fakeMyString, "ab", 2);
+		refused[4] = fake_new(fakeDoubleByteArray, 2);
+		refused[5] = fake_large(nine, 9, 0);
+		for (k = 0; k < 5; k++) {
+			vals[1] = refused[k];
+			a[1] = fake_array(fakeArray, vals, 3);
+			EXPECT_FAIL(pBind, 4, a, PrimErrBadArgument, what[k]);
+		}
+		vals[1] = refused[5];
+		a[1] = fake_array(fakeArray, vals, 3);
+		EXPECT_INT(pBind, 4, a, SL_BAD_VALUE, what[5]);
+		accepted[0] = bstr("ab");
+		accepted[1] = fake_bytes(fakeByteSymbol, "ab", 2);
+		accepted[2] = wstr("ab");
+		accepted[3] = fake_words(fakeWideSymbol, (const uint32_t *)"a\0\0\0b\0\0\0", 2);
+		vals[2] = fakeNil;
+		for (k = 0; k < 4; k++) {
+			int64_t check = prepare(db, "SELECT typeof(?1) || ?1");
+			sqInt one[1], rows = fakeNil;
+			size_t n = 0;
+
+			vals[1] = accepted[k];
+			a[1] = fake_array(fakeArray, vals, 3);
+			EXPECT_INT(pBind, 4, a, 0, ok[k]);
+			one[0] = accepted[k];
+			CHECK(bindWith(check, fake_array(fakeArray, one, 1), fakeNil, words(2)) == 0, "%s binds", ok[k]);
+			stepAll(check, 16, 0, &rows, &n);
+			CHECK(n == 1 && isString(fake_slot(rows, 0), "textab"), "%s binds as TEXT", ok[k]);
+			release(check);
+		}
+	}
 	vals[1] = I(2);
 	vals[2] = I(3);
 	a[1] = fake_array(fakeArray, vals, 2);
@@ -1227,6 +1306,14 @@ checkBind(void)
 	a[3] = words(2);
 	fake_set_immutable(a[3], 1);
 	EXPECT_FAIL(pBind, 4, a, PrimErrNoModification, "info immutable");
+	{
+		int k;
+
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[3] = wrongWords(k, 2);
+			EXPECT_FAIL(pBind, 4, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+	}
 	a[3] = info;
 	a[0] = I(db);
 	EXPECT_FAIL(pBind, 4, a, PrimErrBadArgument, "a connection as the statement");
@@ -1359,6 +1446,23 @@ checkStep(void)
 	a[4] = words(10);
 	fake_set_immutable(a[4], 1);
 	EXPECT_FAIL(pStep, 6, a, PrimErrNoModification, "header immutable");
+	{
+		int k;
+
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[4] = wrongWords(k, 10);
+			EXPECT_FAIL(pStep, 6, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+		a[4] = words(10);
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[3] = wrongWords(k, 8);
+			if (k != 5) {
+				memset(fake_body(a[3]), 0, 8 * 4);
+			}
+			EXPECT_FAIL(pStep, 6, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+		a[3] = limitsNew(0, 0, 0, 0);
+	}
 	a[4] = words(10);
 	fake_set_immutable(a[1], 1);
 	EXPECT_FAIL(pStep, 6, a, PrimErrNoModification, "values immutable");
@@ -1518,6 +1622,14 @@ checkBackupBlob(void)
 	a[2] = words(4);
 	fake_set_immutable(a[2], 1);
 	EXPECT_FAIL(pBackupStep, 3, a, PrimErrNoModification, "header immutable");
+	{
+		int k;
+
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[2] = wrongWords(k, 4);
+			EXPECT_FAIL(pBackupStep, 3, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+	}
 	a[2] = header;
 	EXPECT_INT(pBackupStep, 3, a, 101, "1024 pages: DONE");
 	CHECK(W(header)[0] == 0, "nothing remains");
@@ -1791,6 +1903,24 @@ checkSessions(void)
 	EXPECT_FAIL(pChangesetApply, 8, a, PrimErrBadArgument, "header == limits (R8)");
 	a[7] = words(5);
 	EXPECT_FAIL(pChangesetApply, 8, a, PrimErrBadArgument, "header of 5 words");
+	{
+		int k;
+		sqInt limits = a[5];
+
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[7] = wrongWords(k, 6);
+			EXPECT_FAIL(pChangesetApply, 8, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+		a[7] = header;
+		for (k = 0; k < WRONG_WORDS; k++) {
+			a[5] = wrongWords(k, 8);
+			if (k != 5) {
+				memset(fake_body(a[5]), 0, 8 * 4);
+			}
+			EXPECT_FAIL(pChangesetApply, 8, a, PrimErrBadArgument, wrongWordsNames[k]);
+		}
+		a[5] = limits;
+	}
 	a[7] = header;
 	fake_set_immutable(a[6], 1);
 	EXPECT_FAIL(pChangesetApply, 8, a, PrimErrNoModification, "log immutable");
@@ -1906,7 +2036,7 @@ checkAliasing(void)
 	a[1] = fake_array(fakeArray, &w, 1);
 	a[2] = fakeNil;
 	a[3] = w;
-	CHECK(intAnswer(pBind, 4, a) == 0, "info inside the values (not the same object) binds");
+	EXPECT_FAIL(pBind, 4, a, PrimErrBadArgument, "info inside the values: a WordArray is no TEXT (glue-3)");
 	a[1] = array(1);
 	a[2] = barray("\0", 1);
 	a[3] = a[2];

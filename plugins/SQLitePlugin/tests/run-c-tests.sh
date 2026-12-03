@@ -131,7 +131,9 @@
 #       nilObject trueObject falseObject getThisSessionID majorVersion
 #       minorVersion failed classLargePositiveInteger
 #       classLargeNegativeInteger classFloat isFloatObject floatValueOf
-#       slotSizeOf fetchPointerofObject floatObjectOf), floatObjectOf exactly
+#       slotSizeOf fetchPointerofObject floatObjectOf, and isMemberOf for
+#       the exact classes the proxy has no accessor for: WordArray,
+#       ByteSymbol, WideString, WideSymbol), floatObjectOf exactly
 #       once and on the line of the isSmallFloatValue test (it allocates in
 #       eden otherwise); never malloc, calloc, realloc, free, alloca, getenv,
 #       printf, fprintf, nor the eden-only allocators
@@ -320,7 +322,8 @@ rules() {
  integerObjectOf isBytes isWords byteSizeOf firstIndexableField fetchClassOf isOopImmutable
  instantiateClassindexableSize storePointerofObjectwithValue classArray classString classByteArray nilObject
  trueObject falseObject getThisSessionID majorVersion minorVersion failed classLargePositiveInteger
- classLargeNegativeInteger classFloat isFloatObject floatValueOf slotSizeOf fetchPointerofObject floatObjectOf"
+ classLargeNegativeInteger classFloat isFloatObject floatValueOf slotSizeOf fetchPointerofObject floatObjectOf
+ isMemberOf"
     for f in $(code_lines "$glue" | no_strings | grep -o 'interpreterProxy->[A-Za-z0-9_]*' | sed 's/.*->//' | sort -u); do
         case " $(echo $allowed) " in
         *" $f "*) ;;

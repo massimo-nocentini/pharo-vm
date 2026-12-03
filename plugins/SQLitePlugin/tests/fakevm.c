@@ -522,6 +522,15 @@ fFetchClassOf(sqInt oop)
 	return objectOf(oop, "fetchClassOf") ? ((Obj *)oop)->cls : fakeNil;
 }
 
+/* the VM's is:MemberOf:, which compares the name of the exact class */
+static sqInt
+fIsMemberOf(sqInt oop, char *className)
+{
+	sqInt cls = isImmediateOop(oop) ? fake_class_of(oop) : objectOf(oop, "isMemberOf") ? ((Obj *)oop)->cls : 0;
+
+	return cls != 0 && fake_is_object(cls) && ((Obj *)cls)->name != NULL && strcmp(((Obj *)cls)->name, className) == 0;
+}
+
 static sqInt
 fFetchPointerofObject(sqInt index, sqInt oop)
 {
@@ -838,6 +847,7 @@ fake_init(void)
 	proxy.stackValue = fStackValue;
 	proxy.byteSizeOf = fByteSizeOf;
 	proxy.fetchClassOf = fFetchClassOf;
+	proxy.isMemberOf = fIsMemberOf;
 	proxy.fetchPointerofObject = fFetchPointerofObject;
 	proxy.firstIndexableField = fFirstIndexableField;
 	proxy.methodArgumentCount = fMethodArgumentCount;
