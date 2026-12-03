@@ -1,18 +1,22 @@
 /* slEngine.c -- the SQLitePlugin's engine: the module's life cycle (sl_init,
- * sl_shutdown) and what primitiveInfo answers (sl_info).  Statistics, the
- * heap limit primitive and the typed configuration wrappers of SPEC 3.4
- * (rule R10: the only file that names sqlite3_db_config, sqlite3_config and
- * sqlite3session_object_config) come with work packages 2 to 6.
+ * sl_shutdown), what primitiveInfo and primitiveStatistics answer (sl_info,
+ * sl_stats), the hard heap limit (sl_set_heap_limit) and the typed
+ * configuration wrappers of SPEC 3.4: this is the only file that names
+ * sqlite3_db_config, sqlite3_config and sqlite3session_object_config (rule
+ * R10), so that no call passes a bare int where SQLite reads a pointer (in
+ * wasm64 a variadic int takes 4 bytes and SQLite reads 8).
  *
  * sl_init, once per load: sqlite3_initialize(), then the process-wide hard
  * heap limit at its cap (1 GiB natively, 64 MiB on Emscripten, SPEC 3.9:
- * over it SQLite answers SQLITE_NOMEM), and the host of the build that the
- * glue detected (SPEC 3.13).  No signal handler is installed (SPEC section
- * 10, Q5).  sqlite3_config is never called after sqlite3_initialize.
+ * over it SQLite answers SQLITE_NOMEM), the host of the build that the glue
+ * detected (SPEC 3.13), and the handle table's nonce from the seed.  No
+ * signal handler is installed (SPEC section 10, Q5).  sqlite3_config is
+ * never called after sqlite3_initialize (it would answer SQLITE_MISUSE);
+ * test builds wrap SQLite's allocator before it, to force failures.
  *
- * sl_shutdown, at unload only (it never runs at exit): sqlite3_shutdown(),
- * which the next load undoes with sqlite3_initialize.  The close cascade of
- * every open connection (SPEC 3.5) comes before it from work package 2 on.
+ * sl_shutdown, at unload only (it never runs at exit): every connection is
+ * closed with its cascade (SPEC 3.5), the table is freed, then
+ * sqlite3_shutdown(), which the next load undoes with sqlite3_initialize.
  */
 
 #include <string.h>
@@ -24,9 +28,92 @@
 #endif
 
 SL_API int sl_host = SL_HOST_NATIVE;
+SL_API uint64_t sl_stat[SL_STAT_SLOTS];
+#ifdef SL_TESTING
+SL_API unsigned sl_depth, sl_nested;
+#endif
 
 static int initialised;
-static uint64_t loadSeed;	/* the handle nonce and generations of slTable.c (work package 2) */
+
+
+/*** Typed wrappers (rule R10) ***/
+
+SL_API int
+sl_db_config_int(sqlite3 *db, int op, int value, int *out)
+{
+	return sqlite3_db_config(db, op, (int)value, (int *)out);
+}
+
+
+#ifdef SL_TESTING
+/*** A failing allocator for the tests: SQLite's own, with the n-th call
+     of xMalloc or xRealloc answering NULL when armed ***/
+
+static sqlite3_mem_methods original;
+static int failCountdown, failSticky, failing;
+
+static int
+shouldFail(void)
+{
+	if (failing) {
+		return 1;
+	}
+	if (failCountdown > 0 && --failCountdown == 0) {
+		failing = failSticky;
+		return 1;
+	}
+	return 0;
+}
+
+static void *
+testMalloc(int n)
+{
+	return shouldFail() ? NULL : original.xMalloc(n);
+}
+
+static void *
+testRealloc(void *p, int n)
+{
+	return shouldFail() ? NULL : original.xRealloc(p, n);
+}
+
+SL_API void
+sl_test_force_alloc_failure(int n, int sticky)
+{
+	failCountdown = n;
+	failSticky = sticky;
+	failing = 0;
+}
+
+SL_API unsigned
+sl_test_reentrancy_check(void)
+{
+	return sl_nested;
+}
+
+static void
+installTestAllocator(void)
+{
+	static int installed;
+	sqlite3_mem_methods m;
+
+	if (installed) {
+		return;
+	}
+	if (sqlite3_config(SQLITE_CONFIG_GETMALLOC, (sqlite3_mem_methods *)&original) != SQLITE_OK) {
+		return;
+	}
+	m = original;
+	m.xMalloc = testMalloc;
+	m.xRealloc = testRealloc;
+	if (sqlite3_config(SQLITE_CONFIG_MALLOC, (sqlite3_mem_methods *)&m) == SQLITE_OK) {
+		installed = 1;
+	}
+}
+#endif
+
+
+/*** The module ***/
 
 SL_API int
 sl_init(uint64_t seed, int host)
@@ -36,12 +123,15 @@ sl_init(uint64_t seed, int host)
 	if (initialised) {
 		return 0;
 	}
+#ifdef SL_TESTING
+	installTestAllocator();
+#endif
 	if ((rc = sqlite3_initialize()) != SQLITE_OK) {
 		return rc;
 	}
 	sqlite3_hard_heap_limit64(SL_HEAP_CAP);
 	sl_host = host == SL_HOST_NODE || host == SL_HOST_WEB ? host : SL_HOST_NATIVE;
-	loadSeed = seed;
+	sl_table_init(seed);
 	initialised = 1;
 	return 0;
 }
@@ -52,6 +142,8 @@ sl_shutdown(void)
 	if (!initialised) {
 		return;
 	}
+	sl_release_all();
+	sl_table_free();
 	sqlite3_shutdown();
 	initialised = 0;
 }
@@ -100,5 +192,36 @@ sl_info(sl_info_t *out)
 	out->maxHandles = SL_MAX_HANDLES;
 	vfs = sqlite3_vfs_find(NULL);
 	out->defaultVfs = vfs != NULL && vfs->zName != NULL ? vfs->zName : "";
-	(void)loadSeed;
+}
+
+SL_API void
+sl_stats(uint64_t out[SL_STAT_SLOTS])
+{
+	uint32_t i;
+	sqlite3_int64 used = sqlite3_memory_used(), high = sqlite3_memory_highwater(0);
+
+	memcpy(out, sl_stat, sizeof sl_stat);
+	for (i = 0; i < SL_KINDS; i++) {
+		out[SL_STAT_CONNECTIONS + i] = 0;
+	}
+	for (i = 0; i < sl_slot_count; i++) {
+		if (sl_slots[i].live) {
+			out[SL_STAT_CONNECTIONS + sl_slots[i].kind]++;
+		}
+	}
+	out[SL_STAT_MEMORY_USED] = (uint64_t)(used < 0 ? 0 : used);
+	out[SL_STAT_MEMORY_HIGHWATER] = (uint64_t)(high < 0 ? 0 : high);
+}
+
+SL_API int64_t
+sl_set_heap_limit(int64_t bytes)
+{
+	int64_t previous;
+
+	if (bytes < 0) {       /* sqlite3_hard_heap_limit64(< 0) would only query */
+		return SL_E_OPTION;
+	}
+	previous = sqlite3_hard_heap_limit64(-1);
+	sqlite3_hard_heap_limit64(bytes == 0 || bytes > SL_HEAP_CAP ? SL_HEAP_CAP : bytes);
+	return previous;
 }

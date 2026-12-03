@@ -110,7 +110,160 @@ SL_API void sl_shutdown(void);
 SL_API void sl_info(sl_info_t *out);
 SL_API const char *sl_compile_option(int index);   /* NULL past the last */
 
-/* The connections, statements, blobs, backups, sessions and text helpers of
-   SPEC 3.14 come with work packages 2 to 6. */
+/*** Handles (SPEC 3.3) ***/
+
+/* A handle is a SmallInteger
+     (1 << 56) | kind << 57 | nonce << 40 | generation << 20 | index
+   (index 20 bits, generation 20 bits, nonce 16 bits, kind 3 bits): always
+   >= 2^56 and < 2^60, never equal to a status.  A handle of another kind
+   than the call takes, or a SmallInteger that is not a handle at all,
+   answers SL_E_KIND; a stale, freed, forged or previous-load handle
+   SL_E_NOTFOUND. */
+enum {
+	SL_KIND_CONNECTION = 0,
+	SL_KIND_STATEMENT = 1,
+	SL_KIND_BLOB = 2,
+	SL_KIND_BACKUP = 3,
+	SL_KIND_SESSION = 4,
+	SL_KINDS = 5
+};
+
+/* The plugin's open flags (SPEC 3.10.3), mapped to SQLITE_OPEN_*; every
+   connection is opened with SQLITE_OPEN_EXRESCODE.  Read-only together with
+   create, or any other bit, answers SL_E_OPTION. */
+enum {
+	SL_OPEN_READONLY = 1,     /* else read-write */
+	SL_OPEN_CREATE = 2,
+	SL_OPEN_URI = 4,
+	SL_OPEN_MEMORY = 8,
+	SL_OPEN_NOFOLLOW = 16,
+	SL_OPEN_ALL = 31
+};
+
+/* The plugin's db-config indices (SPEC 3.10.3), mapped by name in slConn.c */
+enum {
+	SL_CONFIG_ENABLE_FKEY = 0, SL_CONFIG_ENABLE_TRIGGER = 1, SL_CONFIG_ENABLE_VIEW = 2,
+	SL_CONFIG_DEFENSIVE = 3, SL_CONFIG_TRUSTED_SCHEMA = 4, SL_CONFIG_ENABLE_ATTACH_CREATE = 5,
+	SL_CONFIG_ENABLE_ATTACH_WRITE = 6, SL_CONFIG_FP_DIGITS = 7, SL_CONFIG_ENABLE_COMMENTS = 8,
+	SL_CONFIG_COUNT = 9
+};
+
+/* What primitiveStatistics answers (SPEC 3.10.2), slot by slot */
+enum {
+	SL_STAT_CONNECTIONS = 0, SL_STAT_STATEMENTS, SL_STAT_BLOBS, SL_STAT_BACKUPS, SL_STAT_SESSIONS,
+	SL_STAT_OPENS, SL_STAT_OPEN_FAILURES, SL_STAT_PREPARES, SL_STAT_FETCHES, SL_STAT_ROWS,
+	SL_STAT_SLICES, SL_STAT_TIMEOUTS, SL_STAT_BUSY, SL_STAT_NEED_GC, SL_STAT_NO_MEMORY,
+	SL_STAT_UTF8_REPLACED, SL_STAT_STALE, SL_STAT_CASCADE, SL_STAT_CLOSE_FALLBACKS, SL_STAT_BUGS,
+	SL_STAT_MEMORY_USED, SL_STAT_MEMORY_HIGHWATER,
+	SL_STAT_SLOTS = 22
+};
+SL_API void sl_stats(uint64_t out[SL_STAT_SLOTS]);
+
+/* The process-wide hard heap limit (SPEC 3.9): 0 sets the cap, a value
+   above the cap is clamped to it, a negative one answers SL_E_OPTION;
+   otherwise the answer is the previous limit */
+SL_API int64_t sl_set_heap_limit(int64_t bytes);
+
+/*** Connections (SPEC 3.5, 3.6, 3.10.3) ***/
+
+/* A connection handle, or SQLite's code of a failed open (the connection is
+   closed again; its message is sqlite3_errstr's), SL_TABLE_FULL,
+   SL_BAD_VALUE (a URI chose a refused VFS or nolock=1), SQLITE_NOMEM, or
+   SL_E_OPTION (flags, or a VFS name outside the list of SPEC 3.6).
+   pathUtf8 is NUL-terminated; vfs is NULL (the default VFS) or a name. */
+SL_API int64_t sl_open(const char *pathUtf8, uint32_t flags, const char *vfs);
+
+/* 1 when a live object was released (a connection with the close cascade of
+   SPEC 3.5), 0 otherwise: never an error, for any value */
+SL_API int sl_release(int64_t h);
+
+/* Closes every connection (with its cascade) and draws a new nonce, so that
+   every handle is stale afterwards; answers the connections closed */
+SL_API int sl_release_all(void);
+
+/* 0 when h is a live handle of that kind, else SL_E_KIND or SL_E_NOTFOUND */
+SL_API int sl_check(int64_t h, int kind);
+
+/* sqlite3_errcode, sqlite3_extended_errcode, sqlite3_errmsg (UTF-8, valid
+   until the connection's next call) and sqlite3_error_offset (-1 none) */
+typedef struct {
+	int code;
+	int extendedCode;
+	const char *message;
+	size_t messageBytes;
+	int offset;
+} sl_error_t;
+SL_API int sl_last_error(int64_t db, sl_error_t *out);   /* 0 or SL_E_* */
+
+/* sqlite3_errstr(code); NULL when code is outside INT_MIN..INT_MAX */
+SL_API const char *sl_errstr(int64_t code);
+
+typedef struct {
+	int64_t changes, totalChanges, lastInsertRowid;
+	int autocommit;            /* 1 or 0 */
+	int txnState;              /* sqlite3_txn_state(db, NULL): 0..2 */
+	int readOnly;              /* sqlite3_db_readonly(db, "main"): -1, 0, 1 */
+	const char *filename;      /* sqlite3_db_filename(db, "main"): "" for memory */
+	int64_t cacheUsed;         /* SQLITE_DBSTATUS_CACHE_USED */
+	uint32_t live[SL_KINDS];   /* live children by kind ([0] unused) */
+} sl_conn_info_t;
+SL_API int sl_connection_info(int64_t db, sl_conn_info_t *out);   /* 0 or SL_E_* */
+
+/* The previous value of limit `index' (SL_LIMIT_*); value < 0 only queries,
+   a value above the cap of SPEC 2.5 is clamped to it (in 64 bits) */
+SL_API int64_t sl_set_limit(int64_t db, int index, int64_t value);
+
+/* The value in effect of db-config `option' (SL_CONFIG_*); value < 0 only
+   queries; the switches take 0 or 1, FP_DIGITS 4..23 (else SL_E_OPTION) */
+SL_API int64_t sl_db_config(int64_t db, int option, int64_t value);
+
+/*** UTF-8 (SPEC 3.11): validity is Unicode's Table 3-7 (no overlong forms,
+     no surrogates, nothing above U+10FFFF, no truncated sequence); each
+     byte of an invalid sequence decodes to one U+FFFD and counts as one
+     character.  Pure functions: no handle, no state. ***/
+
+enum {
+	SL_UTF8_ASCII = 0,      /* every byte < 0x80 */
+	SL_UTF8_LATIN1 = 1,     /* valid, every code point <= 0xFF */
+	SL_UTF8_WIDE = 2,       /* valid, a code point > 0xFF */
+	SL_UTF8_INVALID = 3     /* invalid bytes (each a U+FFFD: wide) */
+};
+typedef struct {
+	size_t chars;           /* characters as the decoder counts them */
+	size_t invalid;         /* bytes replaced by U+FFFD */
+} sl_utf8_scan_t;
+SL_API int sl_utf8_scan(const uint8_t *p, size_t n, sl_utf8_scan_t *out);       /* the class */
+/* the decoders answer the characters written; decode_latin1 only for the
+   classes ASCII and LATIN1, decode_wide for any */
+SL_API size_t sl_utf8_decode_latin1(const uint8_t *p, size_t n, uint8_t *dst);
+SL_API size_t sl_utf8_decode_wide(const uint8_t *p, size_t n, uint32_t *dst);
+/* bytes of the UTF-8 encoding of n Latin-1 characters, and the encoding */
+SL_API size_t sl_utf8_size_latin1(const uint8_t *s, size_t n);
+SL_API size_t sl_utf8_encode_latin1(const uint8_t *s, size_t n, uint8_t *dst);
+/* bytes of the UTF-8 encoding of n code points, or -1 when one is a
+   surrogate or above 0x10FFFF (*bad gets its index); then the encoding */
+SL_API int64_t sl_utf8_size_wide(const uint32_t *s, size_t n, size_t *bad);
+SL_API size_t sl_utf8_encode_wide(const uint32_t *s, size_t n, uint8_t *dst);
+/* the index of the first byte of the first invalid sequence, n when valid */
+SL_API size_t sl_utf8_validate(const uint8_t *p, size_t n);
+/* the characters whose first byte is in [a, b) when decoding from a (the
+   last sequence may end after b); the caller checks a <= b <= n */
+SL_API size_t sl_utf8_count(const uint8_t *p, size_t n, size_t a, size_t b);
+
+#ifdef SL_TESTING
+/* Test builds only (-DSL_TESTING; the VM build never defines it) */
+SL_API void sl_test_force_alloc_failure(int n, int sticky);   /* the n-th next SQLite allocation fails (0: none);
+                                                                 sticky: every one after it too */
+SL_API unsigned sl_test_reentrancy_check(void);               /* nested engine calls seen */
+SL_API void sl_test_clock_offset(int64_t us);                 /* added to the engine's clock */
+SL_API void sl_test_set_max_handles(uint32_t n);              /* 0 restores 2^20 */
+SL_API void *sl_test_raw(int64_t h);                          /* the sqlite3 or sqlite3_* object of a live handle */
+/* adopts a raw SQLite object into the table as a child of parentA (and of
+   parentB, a backup's source): a handle, or SL_E_* / SL_TABLE_FULL */
+SL_API int64_t sl_test_adopt(int kind, void *object, int64_t parentA, int64_t parentB);
+SL_API uint32_t sl_test_table_size(void);
+SL_API uint32_t sl_test_nonce(void);
+#endif
+
 
 #endif /* SL_ENGINE_H */

@@ -3,6 +3,8 @@
  * (rule R2): the amalgamation directory comes first on the include path
  * (cmake/sqlite.cmake), with the compile options of pharo_sqlite, so the
  * engine sees the API sqlite3.c was compiled with.
+ *
+ * Every identifier here is hidden (SL_API) and starts with sl_ / SL_.
  */
 
 #ifndef SL_PRIVATE_H
@@ -47,5 +49,113 @@ SL_API extern const sl_limit_row sl_limit_table[SL_LIMIT_COUNT];
 
 /* The host given to sl_init (SL_HOST_*) */
 SL_API extern int sl_host;
+
+/* The engine's statistics (slEngine.h SL_STAT_*; the live counts and the
+   memory slots are computed when read) */
+SL_API extern uint64_t sl_stat[SL_STAT_SLOTS];
+
+/* Test builds count engine calls that nest (SPEC 3.4: single-threaded by
+   contract, the progress handler excepted) */
+#ifdef SL_TESTING
+SL_API extern unsigned sl_depth, sl_nested;
+# define SL_ENTER() do { if (sl_depth++ != 0) { sl_nested++; } } while (0)
+# define SL_LEAVE() do { sl_depth--; } while (0)
+#else
+# define SL_ENTER() do { } while (0)
+# define SL_LEAVE() do { } while (0)
+#endif
+
+
+/*** The per-connection block (SPEC 3.3, CS-M3) ***/
+
+/* Allocated with sqlite3_malloc64 at open, never moved, freed after
+   sqlite3_close.  The busy and progress handlers and the authorizer get a
+   pointer to it, never a pointer into the handle table (which moves when it
+   grows). */
+typedef struct {
+	sqlite3 *db;
+	int64_t deadlineUs;          /* 0: no deadline armed */
+	int deadlineFired;           /* the progress handler stopped a statement */
+	uint32_t callbacks;          /* progress callbacks since the call was armed */
+	int64_t current;             /* the statement being fetched (0 none) */
+	uint32_t live[SL_KINDS];     /* live children by kind */
+	uint32_t backupDestinations; /* live backups writing into this connection */
+	int uri;                     /* opened with SL_OPEN_URI */
+	uint32_t index;              /* its slot */
+} sl_conn;
+
+
+/*** The handle table (slTable.c, SPEC 3.3) ***/
+
+typedef struct {
+	void *obj;                   /* sl_conn for a connection, else the SQLite object */
+	uint32_t generation;         /* 20 bits, never 0 */
+	uint8_t kind;
+	uint8_t live;
+	/* links: slot index + 1, 0 = none.  A child is on its parent A's list
+	   through nextA/prevA and, for a backup, on its source's (parent B's)
+	   list through nextB/prevB. */
+	uint32_t parentA, parentB;
+	uint32_t firstChild;
+	uint32_t nextA, prevA, nextB, prevB;
+	uint32_t nextFree;
+	/* per-statement state (SPEC 3.7; slStmt.c) */
+	uint32_t ncols;
+	uint32_t execution;          /* incremented at every reset and bind, never 0 */
+	int reprepares;              /* the last SQLITE_STMTSTATUS_REPREPARE */
+	uint8_t pending;             /* a stepped row not delivered yet */
+	uint64_t columnsHash;        /* of the column names and declared types */
+	uint64_t rowsThisExecution;
+	uint64_t carriedUs;          /* time of failed attempts (R12) */
+} sl_slot;
+
+SL_API extern sl_slot *sl_slots;
+SL_API extern uint32_t sl_slot_count;
+
+SL_API void sl_table_init(uint64_t seed);
+SL_API void sl_table_free(void);
+SL_API void sl_table_new_nonce(void);
+SL_API uint32_t sl_table_nonce(void);
+SL_API int sl_table_reserve(void);           /* 0, SL_TABLE_FULL or SQLITE_NOMEM */
+/* a new handle of `kind' for obj (parents: slot index + 1, or 0), after a
+   successful sl_table_reserve; never fails then */
+SL_API int64_t sl_slot_new(int kind, void *obj, uint32_t parentA, uint32_t parentB);
+/* the slot index of a live handle of `kind', or SL_E_KIND / SL_E_NOTFOUND */
+SL_API int64_t sl_slot_find(int64_t h, int kind);
+SL_API int64_t sl_slot_find_any(int64_t h);  /* any kind */
+SL_API void sl_slot_free(uint32_t index);    /* unlinks; the object is released already */
+SL_API uint32_t sl_child_first(uint32_t index);
+SL_API uint32_t sl_child_next(uint32_t index, uint32_t child);   /* children: index + 1, 0 = end */
+SL_API uint64_t sl_random(void);
+
+
+/*** Connections (slConn.c) ***/
+
+/* the sl_conn of a live connection handle, or NULL with *err set */
+SL_API sl_conn *sl_conn_find(int64_t db, int *err);
+SL_API sl_conn *sl_conn_of(uint32_t index);       /* the connection slot of a child's parent A */
+SL_API void sl_release_index(uint32_t index);     /* any kind: the object, then the slot */
+SL_API int sl_vfs_allowed(const char *name, size_t length);   /* 1 for the VFS names of SPEC 3.6 */
+SL_API int sl_progress(void *conn);
+SL_API int sl_busy(void *conn, int count);
+SL_API void sl_arm(sl_conn *c, int64_t stmt, uint32_t timeoutMs);
+SL_API void sl_disarm(sl_conn *c);
+
+
+/*** The authorizer (slFunc.c, SPEC 3.15) ***/
+
+SL_API int sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const char *dbName,
+                        const char *trigger);
+SL_API int sl_uri_refused(const char *uri);       /* 1 when a file: URI sets a refused vfs= or nolock */
+
+
+/*** Typed configuration wrappers (slEngine.c, rule R10) ***/
+
+SL_API int sl_db_config_int(sqlite3 *db, int op, int value, int *out);
+
+
+/*** The clock (slClock.c) ***/
+
+SL_API int64_t sl_clock_us(void);                 /* monotonic microseconds */
 
 #endif /* SL_PRIVATE_H */

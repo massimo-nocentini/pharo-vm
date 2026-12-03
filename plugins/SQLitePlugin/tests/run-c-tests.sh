@@ -1,0 +1,546 @@
+#!/bin/sh
+# run-c-tests.sh - C-level tests of the SQLitePlugin: its engine (src/engine,
+# with SQLite 3.54.1, the amalgamation's sqlite3.c) and the static rules of
+# its sources (SPEC.md 5.1 of the implementation; docs/SQLite.md).
+#
+#   sh plugins/SQLitePlugin/tests/run-c-tests.sh --sqlite DIR|ARCHIVE
+#       [--sqlite-src DIR|ARCHIVE] [--vm-build DIR] [--emsdk DIR]
+#       [--mingw-headers DIR] [--build DIR] [--only LIST] [--fuzz-seconds N]
+#
+# The script compiles sqlite3.c itself in every lane, exactly as
+# cmake/sqlite.cmake does (never a build system of the archives): one
+# translation unit with the options of the block set(pharo_sqlite_options
+# ...) of cmake/sqlite.cmake, read from that file (rule R6), and
+#   -std=c99 -O2 -g0 -fPIC -fvisibility=hidden
+# (sanitizer lanes add their flags; the uchar lane -funsigned-char).  The
+# strict warning set applies to the plugin's own files only (SQLite warns
+# under -Wextra): -Wall -Wextra -pedantic -Werror with -Wshorten-64-to-32
+# for clang, -Wconversion for gcc.  Every lane defines -DSL_TESTING for the
+# engine (its test hooks); the VM build never does.  An object of sqlite3.c
+# is reused from the build directory while its compiler, flags and source
+# are the same (a stamp file next to it).
+#
+# Lanes (one build directory each under --build):
+#
+#   engine         clang -O2, tests/enginetest.c against the engine + sqlite3.c
+#   engine-gcc     the same with gcc and -Wconversion
+#   engine-uchar   engine with -funsigned-char everywhere (AArch64's char)
+#   engine-asan    clang -O1 -g, ASan + UBSan (-fno-sanitize-recover=all),
+#                  sqlite3.c included, ASAN_OPTIONS=detect_leaks=1
+#   cross-win      compile only: clang --target=x86_64-w64-mingw32 and
+#                  --target=aarch64-w64-mingw32 with the MSYS2 clangarm64
+#                  headers of --mingw-headers (-nostdlibinc), -std=c99
+#                  -fdeclspec -mms-bitfields -D_MT -DWIN32_LEAN_AND_MEAN
+#                  -D_WIN32_WINNT=0x0600, tests/fixtures/pthread_time.h for
+#                  winpthreads' missing header: sqlite3.c and the engine
+#                  (the strict set on the engine); no object may carry an
+#                  '-export:' directive in .drectve (llvm-readobj
+#                  --coff-directives): SQLITE_API stays empty, so nothing of
+#                  SQLite is dllexported.  The glue comes with work package 6
+#
+# Every engine lane prints "answers <name> <digest> <count>" lines: digests
+# of every answer that must not depend on the platform.  They must be equal
+# in every lane of a run.
+#
+# The static rules (R), checked first:
+#
+#   R2  sqlite3.h is included only by src/engine/slPrivate.h among the
+#       plugin's sources (src/, include/), and sqlite3ext.h by none
+#   R3  no VM header in src/engine nor include/common
+#   R4  none of sqlite3_column_text16 sqlite3_column_bytes16
+#       sqlite3_bind_text16 SQLITE_STATIC printf fprintf puts abort exit
+#       _exit sqlite3_load_extension sqlite3_interrupt sqlite3_busy_timeout
+#       sqlite3_close_v2 in the code of the plugin's sources (comments and
+#       strings removed), except one sqlite3_close_v2 on a line marked
+#       "R4:" (the close fallback of SPEC 3.5)
+#   R6  the option list (read from cmake/sqlite.cmake: the lanes use it)
+#       holds every always-defined option of SPEC 2.2 and none of the
+#       never-defined ones; no plugin source defines an SQLITE_ option and
+#       cmake/plugins.cmake passes none
+#   R7  src/common holds exactly one .c file, SQLitePlugin.c
+#   R10 sqlite3_db_config, sqlite3_config and sqlite3session_object_config
+#       are named only in src/engine/slEngine.c (typed wrappers)
+#   R13 no function that holds the marker "R13: owned by SQLite" calls
+#       sqlite3_free (a buffer given to SQLite is SQLite's, whatever it
+#       answers)
+#   V   the --sqlite tree is the pin: the SHA256 of sqlite3.c and sqlite3.h
+#       equal tests/fixtures/sqlite-sources.sha256
+#
+# Options:
+#   --sqlite DIR|ARCHIVE  an SQLite 3.54.1 amalgamation directory, or the
+#                  pinned archive (sqlite-amalgamation-3540100.zip, its SHA256
+#                  checked against cmake/sqlite.cmake, unpacked under --build);
+#                  default: the tree the --vm-build tree fetched
+#   --sqlite-src DIR|ARCHIVE  the full source tree (sqlite-src-3540100.zip),
+#                  for the lanes of work package 5; accepted, unused yet
+#   --vm-build DIR a configured native VM tree
+#   --emsdk DIR    the Emscripten SDK (later lanes); default: $EMSDK
+#   --mingw-headers DIR  MSYS2's mingw-w64 headers, DIR/clangarm64/include
+#                  (cross-win); default: $SQLITE_MINGW_HEADERS; without it
+#                  cross-win is skipped unless --only names it
+#   --build DIR    where to build (kept and reused); default: a temporary
+#                  directory, removed at the end
+#   --only LIST    comma-separated lanes and R, without blanks or empty
+#                  names; default: R and every lane that can run here
+#   --fuzz-seconds N  seconds of fuzzing (lane fuzz, work package 6)
+#
+# Nothing is written outside the build directory.  Exits 1 when a lane or a
+# rule fails, 2 on a usage error.
+
+set -e
+
+SQLITE_VERSION=3.54.1
+SQLITE_DIGITS=3540100
+
+SRCDIR=$(cd "$(dirname "$0")/.." && pwd)
+REPO=$(cd "$SRCDIR/../.." && pwd)
+sqlite= sqlitesrc= vmbuild= emsdk=${EMSDK:-} mingw=${SQLITE_MINGW_HEADERS:-} build= only= fuzzseconds=60
+while test $# -gt 0; do
+    case $1 in
+    --sqlite|--sqlite-src|--vm-build|--emsdk|--mingw-headers|--build|--only|--fuzz-seconds)
+        if test $# -lt 2; then
+            echo "run-c-tests: $1 needs a value" >&2
+            exit 2
+        fi ;;
+    esac
+    case $1 in
+    --sqlite) sqlite=$2; shift ;;
+    --sqlite-src) sqlitesrc=$2; shift ;;
+    --vm-build) vmbuild=$2; shift ;;
+    --emsdk) emsdk=$2; shift ;;
+    --mingw-headers) mingw=$2; shift ;;
+    --build) build=$2; shift ;;
+    --only) only=$2; shift ;;
+    --fuzz-seconds) fuzzseconds=$2; shift ;;
+    *) echo "run-c-tests: unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+case $fuzzseconds in
+''|*[!0-9]*) echo "run-c-tests: --fuzz-seconds takes a number, not '$fuzzseconds'" >&2; exit 2 ;;
+esac
+
+all_lanes="engine engine-gcc engine-uchar engine-asan cross-win"
+# selected() matches whole comma-separated names: a blank or an empty name
+# would select nothing, and the run would pass with nothing run
+case $only in
+*[[:space:]]*|,*|*,|*,,*)
+    echo "run-c-tests: --only takes names separated by commas, without blanks or empty names, not '$only'" >&2
+    exit 2 ;;
+esac
+for name in $(echo "$only" | tr ',' ' '); do
+    case " R $all_lanes " in
+    *" $name "*) ;;
+    *) echo "run-c-tests: unknown lane $name (R $all_lanes)" >&2; exit 2 ;;
+    esac
+done
+
+selected() {
+    test -z "$only" || case ",$only," in *",$1,"*) true ;; *) false ;; esac
+}
+
+failed=0
+
+# Prints the lines of the files that are code: comments (/* */ and //) and
+# preprocessor lines removed, as FILE:LINE: TEXT
+code_lines() {
+    awk '{ line = $0
+           while (1) {
+               if (incomment) { e = index(line, "*/"); if (!e) { line = ""; break }
+                                line = substr(line, e + 2); incomment = 0 }
+               s = index(line, "/*"); d = index(line, "//")
+               if (d && (!s || d < s)) { line = substr(line, 1, d - 1); break }
+               if (!s) break
+               rest = substr(line, s + 2); line = substr(line, 1, s - 1); incomment = 1
+               e = index(rest, "*/"); if (e) { line = line " " substr(rest, e + 2); incomment = 0 } else break
+           }
+           if (line ~ /^[ \t]*#/) next
+           print FILENAME ":" FNR ": " line }' "$@"
+}
+
+# Strips the string and character literals of code_lines' output
+no_strings() {
+    sed -e 's/"\([^"\\]\|\\.\)*"/""/g' -e "s/'\\([^'\\\\]\\|\\\\.\\)*'/''/g"
+}
+
+plugin_sources() {
+    find "$SRCDIR/src" "$SRCDIR/include" -type f \( -name '*.c' -o -name '*.h' -o -name '*.inc' \) | sort
+}
+
+# The options of cmake/sqlite.cmake, one per line (rule R6)
+cmake_options() {
+    awk '/^set\(pharo_sqlite_options$/ { on = 1; next } on && /^\)/ { exit } on { print $1 }' "$REPO/cmake/sqlite.cmake"
+}
+always_options="SQLITE_THREADSAFE=0 SQLITE_DEFAULT_MEMSTATUS=1 SQLITE_MAX_EXPR_DEPTH=1000 SQLITE_MAX_MMAP_SIZE=0
+ SQLITE_OMIT_LOAD_EXTENSION"
+never_options="SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_MAX_EXPR_DEPTH=0 SQLITE_OMIT_PROGRESS_CALLBACK SQLITE_OMIT_UTF16
+ SQLITE_OMIT_JSON SQLITE_OMIT_DECLTYPE SQLITE_ENABLE_STMT_SCANSTATUS SQLITE_DEBUG SQLITE_DEFAULT_UNIX_VFS"
+
+rules() {
+    sources=$(plugin_sources)
+    bad=0
+    # R2: sqlite3.h in slPrivate.h only, sqlite3ext.h nowhere
+    for f in $sources; do
+        case ${f#"$SRCDIR"/} in
+        src/engine/slPrivate.h)
+            grep -q '^#include "sqlite3\.h"$' "$f" || { echo "R2: $f does not include sqlite3.h"; bad=1; }
+            continue ;;
+        esac
+        if grep -n '#include *[<"]sqlite3\(ext\)\?\.h[>"]' "$f"; then
+            echo "R2: $f includes sqlite3.h"
+            bad=1
+        fi
+    done
+    if grep -n '#include *[<"]sqlite3ext\.h[>"]' $sources; then
+        echo "R2: sqlite3ext.h included"
+        bad=1
+    fi
+    # R3: no VM header in the engine
+    for f in $(find "$SRCDIR/src/engine" "$SRCDIR/include" -type f | sort); do
+        if grep -n '#include *[<"]\(sq[A-Za-z]*\|virtualMachine\|interp\|pharovm/[A-Za-z]*\|vmCallback\|cointerp\|pharo\|exportDefinition\)\.h[>"]' "$f"; then
+            echo "R3: $f includes a VM header"
+            bad=1
+        fi
+    done
+    # R4: forbidden names, one marked close_v2
+    hits=$(code_lines $sources | no_strings \
+        | grep -E '(^|[^A-Za-z0-9_])(sqlite3_column_text16|sqlite3_column_bytes16|sqlite3_bind_text16|SQLITE_STATIC|printf|fprintf|puts|abort|exit|_exit|sqlite3_load_extension|sqlite3_interrupt|sqlite3_busy_timeout|sqlite3_close_v2)([^A-Za-z0-9_]|$)' || true)
+    marked=0
+    if test -n "$hits"; then
+        echo "$hits" | while IFS= read -r hit; do
+            file=${hit%%:*}
+            rest=${hit#*:}
+            line=${rest%%:*}
+            raw=$(sed -n "${line}p" "$file")
+            case $hit in
+            *sqlite3_close_v2*)
+                case $raw in *"R4:"*) continue ;; esac ;;
+            esac
+            echo "R4: $hit"
+        done > "$build/r4.txt"
+        if test -s "$build/r4.txt"; then
+            cat "$build/r4.txt"
+            bad=1
+        fi
+        marked=$(echo "$hits" | grep -c 'sqlite3_close_v2' || true)
+    fi
+    test "$marked" -le 1 || { echo "R4: $marked sqlite3_close_v2 calls (one marked fallback allowed)"; bad=1; }
+    # R6: the option list
+    options=$(cmake_options)
+    test -n "$options" || { echo "R6: no set(pharo_sqlite_options ...) block in cmake/sqlite.cmake"; bad=1; }
+    for o in $always_options; do
+        echo "$options" | grep -qx "$o" || { echo "R6: $o is not in cmake/sqlite.cmake's options"; bad=1; }
+    done
+    for o in $never_options; do
+        if echo "$options" | grep -qx "$o"; then
+            echo "R6: $o is in cmake/sqlite.cmake's options"
+            bad=1
+        fi
+    done
+    if grep -n -E '#[ \t]*define[ \t]+SQLITE_[A-Z_]+' $sources; then
+        echo "R6: a plugin source defines an SQLITE_ option"
+        bad=1
+    fi
+    if awk '/^if\(FEATURE_PLUGIN_SQLITE\)$/ { on = 1 } on { print } on && /^endif\(\)$/ { exit }' "$REPO/cmake/plugins.cmake" \
+            | grep -n -E -- '-DSQLITE_|[( ]SQLITE_[A-Z_]+='; then
+        echo "R6: cmake/plugins.cmake passes an SQLITE_ option"
+        bad=1
+    fi
+    # R7: one .c in src/common
+    test "$(cd "$SRCDIR/src/common" && echo *.c)" = SQLitePlugin.c || { echo "R7: src/common:" $(ls "$SRCDIR/src/common"); bad=1; }
+    # R10: the variadic configuration functions in slEngine.c only
+    if code_lines $sources | no_strings | grep -v "^$SRCDIR/src/engine/slEngine.c:" \
+            | grep -E '(^|[^A-Za-z0-9_])(sqlite3_db_config|sqlite3_config|sqlite3session_object_config)([^A-Za-z0-9_]|$)'; then
+        echo "R10: a variadic configuration call outside slEngine.c"
+        bad=1
+    fi
+    # R13: no sqlite3_free in a function that gives a buffer to SQLite
+    r13=$(for f in $sources; do
+        awk -v file="$f" '
+            /^\{/ { body = 1; marked = 0; frees = ""; next }
+            body && /^\}/ { if (marked && frees != "") print file ": a function with the R13 marker frees at line(s)" frees; body = 0; next }
+            body { if (index($0, "R13: owned by SQLite")) marked++
+                   line = $0; sub(/\/\*.*\*\//, "", line)
+                   if (line ~ /sqlite3_free[ \t]*\(/) frees = frees " " FNR }
+            END { }' "$f"
+    done)
+    if test -n "$r13"; then
+        echo "$r13" | sed 's/^/R13: /'
+        bad=1
+    fi
+    nr13=$(grep -c 'R13: owned by SQLite' $sources /dev/null | awk -F: '{ n += $NF } END { print n + 0 }')
+    # V: the pin
+    if test -n "$sqlite"; then
+        if ! (cd "$sqlite" && sha256sum -c --quiet "$SRCDIR/tests/fixtures/sqlite-sources.sha256"); then
+            echo "V: $sqlite differs from the pinned sources"
+            bad=1
+        fi
+    fi
+    if test $bad = 0; then
+        echo "R2 R3 R4 R6 R7 R10 R13 ($nr13 marked calls)${sqlite:+ V} ok"
+    else
+        echo "R FAILED"
+        failed=1
+    fi
+}
+
+# the build directory
+if test -n "$build"; then
+    mkdir -p "$build"
+    build=$(cd "$build" && pwd)
+else
+    build=$(mktemp -d "${TMPDIR:-/tmp}/sltest.XXXXXX")
+    trap 'rm -rf "$build"' EXIT
+fi
+
+# the SQLite tree: a directory, the pinned archive, or the VM tree's
+if test -z "$sqlite" && test -n "$vmbuild"; then
+    sqlite=$vmbuild/deps/sqlite/sqlite-amalgamation-$SQLITE_DIGITS
+fi
+if test -n "$sqlite" && test -f "$sqlite"; then
+    want=$(sed -n 's/^set(PHARO_SQLITE_SHA256 \([0-9a-f]*\))$/\1/p' "$REPO/cmake/sqlite.cmake")
+    have=$(sha256sum "$sqlite" | cut -d' ' -f1)
+    if test -z "$want" || test "$have" != "$want"; then
+        echo "run-c-tests: $sqlite is not the pinned archive (SHA256 $have, cmake/sqlite.cmake pins $want)" >&2
+        exit 2
+    fi
+    archive=$(cd "$(dirname "$sqlite")" && pwd)/$(basename "$sqlite")
+    rm -rf "$build/sqlite-src"
+    mkdir -p "$build/sqlite-src"
+    (cd "$build/sqlite-src" && cmake -E tar xf "$archive")
+    sqlite=$build/sqlite-src/sqlite-amalgamation-$SQLITE_DIGITS
+fi
+if test -n "$sqlite"; then
+    if ! test -f "$sqlite/sqlite3.c" || ! test -f "$sqlite/sqlite3.h"; then
+        echo "run-c-tests: $sqlite is not an SQLite amalgamation (no sqlite3.c and sqlite3.h)" >&2
+        exit 2
+    fi
+    sqlite=$(cd "$sqlite" && pwd)
+    if ! grep -q "^#define SQLITE_VERSION  *\"$SQLITE_VERSION\"" "$sqlite/sqlite3.h"; then
+        echo "run-c-tests: $sqlite is not SQLite $SQLITE_VERSION" >&2
+        exit 2
+    fi
+fi
+
+rules_failed=0
+if selected R; then
+    rules
+    rules_failed=$failed
+fi
+
+# the lanes to run
+lanes=
+for lane in $all_lanes; do
+    if test -n "$only"; then
+        selected $lane || continue
+    else
+        case $lane in
+        cross-win) test -n "$mingw" || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
+        esac
+    fi
+    lanes="$lanes $lane"
+done
+if test -z "$lanes"; then
+    if ! selected R; then
+        echo "run-c-tests: --only $only selects no lane and no rule" >&2
+        exit 2
+    fi
+    test $failed = 0 && echo "run-c-tests: all lanes passed" || echo "run-c-tests: FAILED"
+    exit $failed
+fi
+if test $rules_failed != 0; then
+    echo "run-c-tests: FAILED (the rules)"
+    exit 1
+fi
+if test -z "$sqlite"; then
+    echo "run-c-tests: --sqlite DIR|ARCHIVE (or --vm-build) is required" >&2
+    exit 2
+fi
+
+options=$(cmake_options | sed 's/^/-D/' | tr '\n' ' ')
+engine_files="slEngine slTable slConn slStmt slText slBlob slSession slFunc slClock"
+sqliteflags="-std=c99 -O2 -g0 -fPIC -fvisibility=hidden $options"
+enginc="-I$SRCDIR/include/common -I$sqlite"
+strict="-Wall -Wextra -pedantic -Werror"
+asan="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+
+# compile DIR CC "FLAGS" SOURCE...: each source into DIR/<name>.o, in
+# parallel; the objects in $objects
+compile() {
+    cdir=$1 ccompiler=$2 cflags=$3
+    shift 3
+    objects=
+    pids=
+    mkdir -p "$cdir"
+    for source in "$@"; do
+        object=$cdir/$(basename "$source" .c).o
+        $ccompiler $cflags -c "$source" -o "$object" &
+        pids="$pids $!"
+        objects="$objects $object"
+    done
+    cstatus=0
+    for pid in $pids; do
+        wait $pid || cstatus=1
+    done
+    return $cstatus
+}
+
+# sqlite_object DIR CC "EXTRA FLAGS": DIR/sqlite3.o, compiled with
+# cmake/sqlite.cmake's options, reused while the compiler, the flags and
+# sqlite3.c are the same; the object in $sqlite_object
+sqlite_object() {
+    sdir=$1 scc=$2 sextra=$3
+    mkdir -p "$sdir"
+    stamp="$($scc --version 2>&1 | head -n 1) | $sqliteflags $sextra | $(sha256sum "$sqlite/sqlite3.c" | cut -d' ' -f1)"
+    sqlite_object=$sdir/sqlite3.o
+    if test -f "$sqlite_object" && test -f "$sdir/sqlite3.stamp" && test "$(cat "$sdir/sqlite3.stamp")" = "$stamp"; then
+        return 0
+    fi
+    rm -f "$sqlite_object" "$sdir/sqlite3.stamp"
+    $scc $sqliteflags $sextra -I"$sqlite" -c "$sqlite/sqlite3.c" -o "$sqlite_object" || return 1
+    echo "$stamp" > "$sdir/sqlite3.stamp"
+}
+
+engine_sources() {
+    for f in $engine_files; do
+        echo "$SRCDIR/src/engine/$f.c"
+    done
+}
+
+# lane_build NAME CC "OPT" "STRICT" "SQLITE EXTRA" "LINK" OUTPUT
+lane_build() {
+    name=$1 ccc=$2 opt=$3 strictness=$4 sextra=$5 link=$6 output=$7
+    dir=$build/$name
+    sqlite_object "$dir/sqlite" "$ccc" "$sextra" || return 1
+    all=$sqlite_object
+    compile "$dir/engine" "$ccc" "-std=c99 $opt $strictness -DSL_TESTING $options $enginc" $(engine_sources) || return 1
+    all="$all $objects"
+    compile "$dir" "$ccc" "-std=c99 $opt $strictness -DSL_TESTING $options $enginc" "$SRCDIR/tests/enginetest.c" || return 1
+    $ccc $opt -o "$dir/$output" $objects $all $link
+}
+
+answers=
+answers_lane=
+# lane_run NAME COMMAND...: runs a lane's test and compares its answers
+lane_run() {
+    name=$1
+    shift
+    echo "== $name"
+    log=$build/$name/run.log
+    start=$(date +%s)
+    rstatus=0
+    "$@" > "$log" 2>&1 || rstatus=$?
+    grep -v '^answers ' "$log" | grep -E '^(--|FAILED|[0-9]+ checks)' || true
+    mine=$(grep '^answers ' "$log" || true)
+    if test -z "$mine"; then
+        echo "-- no answers printed"
+        rstatus=1
+    elif test -z "$answers"; then
+        answers=$mine
+        answers_lane=$name
+        echo "-- $(echo "$mine" | tr '\n' ' ')"
+    elif test "$mine" != "$answers"; then
+        echo "-- the answers differ from $answers_lane's:"
+        echo "   $answers_lane: $answers"
+        echo "   $name: $mine"
+        rstatus=1
+    else
+        echo "-- answers equal to $answers_lane's"
+    fi
+    if test $rstatus = 0; then
+        echo "== $name: ok ($(( $(date +%s) - start )) s; log $log)"
+    else
+        tail -n 20 "$log"
+        echo "== $name: FAILED (log $log)"
+        failed=1
+    fi
+}
+
+engine_lane() {
+    name=$1
+    case $name in
+    engine) set -- clang -O2 "$strict -Wshorten-64-to-32" "" -lm ;;
+    engine-gcc) set -- gcc -O2 "$strict -Wconversion" "" -lm ;;
+    engine-uchar) set -- clang "-O2 -funsigned-char" "$strict -Wshorten-64-to-32" -funsigned-char -lm ;;
+    engine-asan) set -- clang "-O1 -g $asan" "$strict" "-O1 -g $asan" "$asan -lm" ;;
+    esac
+    lcc=$1 lopt=$2 lstrict=$3 lsextra=$4 llink=$5
+    output=enginetest
+    mkdir -p "$build/$name"
+    t0=$(date +%s)
+    if ! lane_build "$name" "$lcc" "$lopt" "$lstrict" "$lsextra" "$llink" $output > "$build/$name/build.log" 2>&1; then
+        echo "== $name"
+        cat "$build/$name/build.log"
+        echo "== $name: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    echo "-- $name: built in $(( $(date +%s) - t0 )) s"
+    rm -rf "$build/$name/files"
+    lane_run "$name" "$build/$name/$output" --dir "$build/$name/files"
+}
+
+cross_win_lane() {
+    echo "== cross-win"
+    if test -z "$mingw" || ! test -f "$mingw/clangarm64/include/windows.h"; then
+        echo "== cross-win: FAILED: --mingw-headers DIR with DIR/clangarm64/include/windows.h is required"
+        failed=1
+        return 0
+    fi
+    readobj=$(command -v llvm-readobj || ls /usr/bin/llvm-readobj-* 2>/dev/null | sort -V | tail -n 1)
+    if test -z "$readobj"; then
+        echo "== cross-win: FAILED: no llvm-readobj (for --coff-directives)"
+        failed=1
+        return 0
+    fi
+    ok=1
+    for target in x86_64-w64-mingw32 aarch64-w64-mingw32; do
+        dir=$build/cross-win/$target
+        win="--target=$target -nostdlibinc -isystem $SRCDIR/tests/fixtures -isystem $mingw/clangarm64/include -fdeclspec
+ -mms-bitfields -D_MT -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0600"
+        mkdir -p "$dir"
+        if ! { sqlite_object "$dir/sqlite" clang "$win" && all=$sqlite_object &&
+            compile "$dir/engine" clang "-std=c99 -O2 $win $strict $options $enginc" $(engine_sources) &&
+            all="$all $objects"; } > "$dir/build.log" 2>&1; then
+            cat "$dir/build.log"
+            echo "-- $target: FAILED (compile)"
+            ok=0
+            continue
+        fi
+        nobj=$(echo $all | wc -w)
+        warnings=$(grep -c 'warning:' "$dir/build.log" || true)
+        exports=
+        for o in $all; do
+            if "$readobj" --coff-directives "$o" | grep -q -- '-export:'; then
+                exports="$exports $(basename "$o")"
+            fi
+        done
+        if test -n "$exports"; then
+            echo "-- $target: FAILED: '-export:' in .drectve of" $exports
+            ok=0
+        else
+            echo "-- $target: $nobj objects (sqlite3.c, the engine), $warnings warnings, no -export:"
+        fi
+    done
+    if test $ok = 1; then
+        echo "== cross-win: ok"
+    else
+        echo "== cross-win: FAILED"
+        failed=1
+    fi
+}
+
+export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1} UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
+for name in $lanes; do
+    case $name in
+    cross-win) cross_win_lane ;;
+    *) engine_lane $name ;;
+    esac
+done
+
+if test $failed = 0; then
+    echo "run-c-tests: all lanes passed"
+else
+    echo "run-c-tests: FAILED"
+fi
+exit $failed
