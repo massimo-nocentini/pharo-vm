@@ -145,12 +145,13 @@ enum {
 	SL_OPEN_ALL = 31
 };
 
-/* The plugin's db-config indices (SPEC 3.10.3), mapped by name in slConn.c */
+/* The plugin's db-config indices (SPEC 3.10.3), mapped by name in slConn.c;
+   ALLOW_ATTACH is the plugin's own (docs-api-6): the ATTACH grant, 0..10 */
 enum {
 	SL_CONFIG_ENABLE_FKEY = 0, SL_CONFIG_ENABLE_TRIGGER = 1, SL_CONFIG_ENABLE_VIEW = 2,
 	SL_CONFIG_DEFENSIVE = 3, SL_CONFIG_TRUSTED_SCHEMA = 4, SL_CONFIG_ENABLE_ATTACH_CREATE = 5,
 	SL_CONFIG_ENABLE_ATTACH_WRITE = 6, SL_CONFIG_FP_DIGITS = 7, SL_CONFIG_ENABLE_COMMENTS = 8,
-	SL_CONFIG_COUNT = 9
+	SL_CONFIG_ALLOW_ATTACH = 9, SL_CONFIG_COUNT = 10
 };
 
 /* What primitiveStatistics answers (SPEC 3.10.2), slot by slot */
@@ -218,11 +219,15 @@ typedef struct {
 SL_API int sl_connection_info(int64_t db, sl_conn_info_t *out);   /* 0 or SL_E_* */
 
 /* The previous value of limit `index' (SL_LIMIT_*); value < 0 only queries,
-   a value above the cap of SPEC 2.5 is clamped to it (in 64 bits) */
+   a value above the cap of SPEC 2.5 is clamped to it (in 64 bits), and
+   ATTACHED also to the connection's ATTACH grant (SL_CONFIG_ALLOW_ATTACH) */
 SL_API int64_t sl_set_limit(int64_t db, int index, int64_t value);
 
 /* The value in effect of db-config `option' (SL_CONFIG_*); value < 0 only
-   queries; the switches take 0 or 1, FP_DIGITS 4..23 (else SL_E_OPTION) */
+   queries; the switches take 0 or 1, FP_DIGITS 4..23, ALLOW_ATTACH 0..10
+   (else SL_E_OPTION).  ALLOW_ATTACH n is the only way to ATTACH files (and
+   VACUUM INTO): it sets the grant, the ATTACHED limit to n and both ATTACH
+   switches to n > 0; 0 takes the grant back */
 SL_API int64_t sl_db_config(int64_t db, int option, int64_t value);
 
 /*** Statements (SPEC 3.7, 3.10.5, 3.10.6) ***/

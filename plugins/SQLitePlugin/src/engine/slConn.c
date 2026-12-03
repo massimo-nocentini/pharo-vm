@@ -17,13 +17,17 @@
  * opcodes, the authorizer of slFunc.c and its linear-time instr and replace
  * (a failed registration answers SQLITE_NOMEM).
  *
- * ATTACHED: the plugin's value is 0 at open (section 10, Q2: no ATTACH, no
- * VACUUM INTO until the image raises it with allowAttach:), and the image
- * reads and sets that value; but SQLite's own SQLITE_LIMIT_ATTACHED is kept
- * at max(1, value), because plain VACUUM attaches a temporary database ('')
- * and fails under a limit of 0.  While the value is 0 the authorizer refuses
- * every ATTACH but that of '' (VACUUM's own, or a temporary database), so
- * ATTACH of a file and VACUUM INTO answer 23 SQLITE_AUTH.  The handlers get the connection's
+ * ATTACH (section 10, Q2; docs-api-6): the db-config option ALLOW_ATTACH,
+ * which the image's allowAttach: sets, is the only switch.  Its value, the
+ * grant (0 at open, at most 10), also sets the ATTACHED limit to it and both
+ * ATTACH switches to grant > 0.  The ATTACHED limit can be lowered and
+ * raised again, but never above the grant: a limit alone (limitAt:put:,
+ * limits:) cannot turn ATTACH on.  SQLite's own SQLITE_LIMIT_ATTACHED is
+ * kept at max(1, value), because plain VACUUM attaches a temporary database
+ * ('') and fails under a limit of 0.  While the grant or the value is 0 the
+ * authorizer refuses every ATTACH but that of '' (VACUUM's own, or a
+ * temporary database), so ATTACH of a file and VACUUM INTO answer 23
+ * SQLITE_AUTH.  The handlers get the connection's
  * sl_conn block, which never moves (CS-M3).  No signal handler (section 10,
  * Q5): a running step stops only at a deadline the image armed.
  *
@@ -64,11 +68,12 @@ SL_API const sl_limit_row sl_limit_table[SL_LIMIT_COUNT] = {
 	/* SL_LIMIT_PARSER_DEPTH */        { SQLITE_LIMIT_PARSER_DEPTH, 2500, 2500 }
 };
 
-/* the db-config indices of slEngine.h; FP_DIGITS is the only non-switch */
+/* the db-config indices of slEngine.h; FP_DIGITS is the only non-switch of
+   SQLite's, ALLOW_ATTACH the plugin's own (no SQLite id) */
 static const int configIds[SL_CONFIG_COUNT] = {
 	SQLITE_DBCONFIG_ENABLE_FKEY, SQLITE_DBCONFIG_ENABLE_TRIGGER, SQLITE_DBCONFIG_ENABLE_VIEW,
 	SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_TRUSTED_SCHEMA, SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE,
-	SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, SQLITE_DBCONFIG_FP_DIGITS, SQLITE_DBCONFIG_ENABLE_COMMENTS
+	SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, SQLITE_DBCONFIG_FP_DIGITS, SQLITE_DBCONFIG_ENABLE_COMMENTS, 0
 };
 
 /* The VFS a connection may use (SPEC 3.6, DEFAULT-8): the default, the
@@ -373,6 +378,7 @@ sl_open(const char *pathUtf8, uint32_t flags, const char *vfs)
 	   limit stays >= 1, or plain VACUUM, which attaches a temporary
 	   database, fails with "too many attached databases - max 0" */
 	c->attached = sl_limit_table[SL_LIMIT_ATTACHED].atOpen;
+	c->attachGrant = 0;
 	sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 1);
 	c->db = db;
 	c->uri = (flags & SL_OPEN_URI) != 0;
@@ -463,6 +469,7 @@ sl_set_limit(int64_t db, int index, int64_t value)
 		int64_t v = value > sl_limit_table[index].cap ? sl_limit_table[index].cap : value;
 
 		if (index == SL_LIMIT_ATTACHED) {
+			v = v > c->attachGrant ? c->attachGrant : v;     /* never above allowAttach:'s grant */
 			c->attached = v;
 			v = v < 1 ? 1 : v;
 		} else if (index == SL_LIMIT_COMPOUND_SELECT && v == 0) {
@@ -484,6 +491,24 @@ sl_db_config(int64_t db, int option, int64_t value)
 	}
 	if (option < 0 || option >= SL_CONFIG_COUNT) {
 		return SL_E_OPTION;
+	}
+	if (option == SL_CONFIG_ALLOW_ATTACH) {
+		/* the grant: the only way to ATTACH files; it sets the limit and both switches */
+		if (value > sl_limit_table[SL_LIMIT_ATTACHED].cap) {
+			return SL_E_OPTION;
+		}
+		if (value >= 0) {
+			int on = value > 0;
+
+			if (sl_db_config_int(c->db, SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, on, NULL) != SQLITE_OK
+			    || sl_db_config_int(c->db, SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, on, NULL) != SQLITE_OK) {
+				return SL_E_OPTION;
+			}
+			c->attachGrant = value;
+			c->attached = value;
+			sqlite3_limit(c->db, SQLITE_LIMIT_ATTACHED, value < 1 ? 1 : (int)value);
+		}
+		return c->attachGrant;
 	}
 	if (option == SL_CONFIG_FP_DIGITS) {
 		/* SQLite takes 4..23 (it ignores 3 silently, CS-m10); 0 only queries */

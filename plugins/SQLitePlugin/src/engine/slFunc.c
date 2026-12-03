@@ -16,8 +16,9 @@
  *     the plugin's busy handler (which answers at once, SPEC 3.8) by
  *     SQLite's, which sleeps inside the step, where no deadline cuts it;
  *     reading it stays allowed.
- *   - ATTACH while the connection's ATTACHED value is 0 (the default at
- *     open, section 10 Q2), unless the filename is '' (a temporary database:
+ *   - ATTACH while the connection's ATTACH grant (allowAttach:, the only
+ *     switch: docs-api-6) or its ATTACHED value, never above the grant, is 0
+ *     (both are at open, section 10 Q2), unless the filename is '' (a temporary database:
  *     plain VACUUM attaches one internally, so VACUUM keeps working while
  *     ATTACH of a file and VACUUM INTO are refused; slConn.c keeps SQLite's
  *     own limit at >= 1 for that) or sqlite3_deserialize is running its own
@@ -225,8 +226,8 @@ sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const c
 		if ((arg1 != NULL && arg1[0] == 0) || c->internalAttach) {
 			return SQLITE_OK;          /* a temporary database (VACUUM's own), or sqlite3_deserialize's */
 		}
-		if (c->attached == 0) {
-			return SQLITE_DENY;
+		if (c->attachGrant == 0 || c->attached == 0) {
+			return SQLITE_DENY;          /* allowAttach: is the only switch; a limit alone opens nothing */
 		}
 		if (arg1 == NULL) {
 			return c->uri ? SQLITE_DENY : SQLITE_OK;

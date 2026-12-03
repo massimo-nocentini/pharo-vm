@@ -423,29 +423,66 @@ testOpen(void)
 		check(rc == SQLITE_ERROR, "hardening: UPDATE sqlite_schema answers %d", rc);
 		dput(&answers, rc);
 
-		/* ATTACHED 1, the switches still off: an existing file attaches read-only, no new file */
-		check(sl_set_limit(db, SL_LIMIT_ATTACHED, 1) == 0, "hardening: ATTACHED was not 0");
+		/* docs-api-6: ALLOW_ATTACH (allowAttach:) is the only switch.  Neither the ATTACHED limit nor the
+		   two ATTACH switches open anything without it: the limit stays at the grant (0), and ATTACH of an
+		   existing file and VACUUM INTO are still refused */
+		check(sl_set_limit(db, SL_LIMIT_ATTACHED, 5) == 0 && sl_set_limit(db, SL_LIMIT_ATTACHED, -1) == 0,
+		      "hardening: the ATTACHED limit is raised without a grant: %lld",
+		      (long long)sl_set_limit(db, SL_LIMIT_ATTACHED, -1));
+		check(sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, 1) == 1
+		      && sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, 1) == 1, "hardening: switches on");
+		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
+		rc = ex(db, sql);
+		check(rc == SQLITE_AUTH, "hardening: ATTACH with the limit and switches, no grant, answers %d", rc);
+		dput(&answers, rc);
+		snprintf(sql, sizeof sql, "VACUUM INTO '%s'", path("vac.db"));
+		rc = ex(db, sql);
+		check(rc == SQLITE_AUTH && access(path("vac.db"), F_OK) != 0, "hardening: VACUUM INTO without a grant answers %d",
+		      rc);
+		sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, 0);
+		sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, 0);
+		/* the grant 1: the limit 1 and both switches on */
+		check(sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, -1) == 0 && sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 1) == 1
+		      && sl_set_limit(db, SL_LIMIT_ATTACHED, -1) == 1 && sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, -1) == 1
+		      && sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, -1) == 1, "hardening: the grant 1");
+		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
+		check(ex(db, sql) == SQLITE_OK && ex(db, "INSERT INTO o.t VALUES(2)") == SQLITE_OK,
+		      "hardening: write after allowAttach %s", sqlite3_errmsg(raw(db)));
 		snprintf(sql, sizeof sql, "ATTACH '%s' AS n", path("new.db"));
 		rc = ex(db, sql);
-		check(rc == SQLITE_CANTOPEN && access(path("new.db"), F_OK) != 0, "hardening: ATTACH new (1) answers %d", rc);
+		check(rc == SQLITE_ERROR, "hardening: a second ATTACH under the grant 1 answers %d", rc);
+		dput(&answers, rc);
+		check(ex(db, "DETACH o") == SQLITE_OK, "hardening: DETACH");
+		/* the limit can be lowered and raised again, never above the grant */
+		check(sl_set_limit(db, SL_LIMIT_ATTACHED, 0) == 1, "hardening: ATTACHED lowered to 0");
+		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
+		rc = ex(db, sql);
+		check(rc == SQLITE_AUTH, "hardening: ATTACH under the grant 1 and the limit 0 answers %d", rc);
+		check(sl_set_limit(db, SL_LIMIT_ATTACHED, 7) == 0 && sl_set_limit(db, SL_LIMIT_ATTACHED, -1) == 1,
+		      "hardening: ATTACHED raised to the grant, not above");
+		/* the switches without ATTACH_WRITE: an existing file attaches read-only, no new file */
+		sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, 0);
+		sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, 0);
+		snprintf(sql, sizeof sql, "ATTACH '%s' AS n", path("new.db"));
+		rc = ex(db, sql);
+		check(rc == SQLITE_CANTOPEN && access(path("new.db"), F_OK) != 0, "hardening: ATTACH new (read-only) answers %d",
+		      rc);
 		dput(&answers, rc);
 		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
-		check(ex(db, sql) == SQLITE_OK, "hardening: ATTACH existing (1) answers %s", sqlite3_errmsg(raw(db)));
-		s = val(db, "SELECT x FROM o.t");
+		check(ex(db, sql) == SQLITE_OK, "hardening: ATTACH existing (read-only) answers %s", sqlite3_errmsg(raw(db)));
+		s = val(db, "SELECT max(x) FROM o.t");
 		check(strcmp(s, "42") == 0, "hardening: o.t %s", s);
 		rc = ex(db, "INSERT INTO o.t VALUES(2)");
 		check(rc == SQLITE_READONLY, "hardening: a write into the attached file answers %d", rc);
 		dput(&answers, rc);
 		check(ex(db, "DETACH o") == SQLITE_OK, "hardening: DETACH");
-		/* allowAttach-like: ATTACH_CREATE and ATTACH_WRITE on */
-		check(sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, 1) == 1
-		      && sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, 1) == 1, "hardening: switches on");
+		/* the grant taken back: everything off again; above 10 refused */
+		check(sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 11) == SL_E_OPTION
+		      && sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 0) == 0 && sl_set_limit(db, SL_LIMIT_ATTACHED, -1) == 0,
+		      "hardening: the grant 0");
 		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
-		check(ex(db, sql) == SQLITE_OK && ex(db, "INSERT INTO o.t VALUES(2)") == SQLITE_OK && ex(db, "DETACH o") == 0,
-		      "hardening: write after allowAttach %s", sqlite3_errmsg(raw(db)));
-		sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_CREATE, 0);
-		sl_db_config(db, SL_CONFIG_ENABLE_ATTACH_WRITE, 0);
-		sl_set_limit(db, SL_LIMIT_ATTACHED, 0);
+		rc = ex(db, sql);
+		check(rc == SQLITE_AUTH, "hardening: ATTACH after the grant 0 answers %d", rc);
 	}
 
 	/* limits: clamped in 64 bits, never raised above the cap (CS-m13, CS-m9) */
@@ -458,8 +495,10 @@ testOpen(void)
 	check(sl_set_limit(db, SL_LIMIT_LIKE_PATTERN_LENGTH, 50000) == info.limitCaps[SL_LIMIT_LIKE_PATTERN_LENGTH]
 	      && sl_set_limit(db, SL_LIMIT_LIKE_PATTERN_LENGTH, -1) == info.limitCaps[SL_LIMIT_LIKE_PATTERN_LENGTH],
 	      "limits: LIKE_PATTERN_LENGTH raised");
-	check(sl_set_limit(db, SL_LIMIT_ATTACHED, 11) == 0 && sl_set_limit(db, SL_LIMIT_ATTACHED, 0) == 10,
-	      "limits: ATTACHED above 10");
+	sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 10);
+	check(sl_set_limit(db, SL_LIMIT_ATTACHED, 3) == 10 && sl_set_limit(db, SL_LIMIT_ATTACHED, 11) == 3
+	      && sl_set_limit(db, SL_LIMIT_ATTACHED, 0) == 10, "limits: ATTACHED above 10");
+	sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 0);
 	check(sl_set_limit(db, SL_LIMIT_PARSER_DEPTH, 100) == 2500 && sl_set_limit(db, SL_LIMIT_PARSER_DEPTH, -1) == 100,
 	      "limits: PARSER_DEPTH 100");
 	sl_set_limit(db, SL_LIMIT_PARSER_DEPTH, 2500);
@@ -611,7 +650,7 @@ testUris(void)
 	snprintf(uri, sizeof uri, "file:%s", path("main.db"));
 	db = sl_open(uri, SL_OPEN_URI, NULL);
 	check(isHandle(db), "uri attach: open %lld", (long long)db);
-	sl_set_limit(db, SL_LIMIT_ATTACHED, 2);
+	sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 2);
 	for (i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
 		if (strchr(cases[i].query, '#') != NULL || cases[i].query[0] == 0) {
 			continue;
@@ -627,7 +666,7 @@ testUris(void)
 	check(rc == SQLITE_AUTH, "uri attach: a bound filename on a URI connection answers %d", rc);
 	sl_release(db);
 	db = openFile("main.db", 0, NULL);
-	sl_set_limit(db, SL_LIMIT_ATTACHED, 2);
+	sl_db_config(db, SL_CONFIG_ALLOW_ATTACH, 2);
 	rc = prepareCode(db, "ATTACH ? AS a");
 	check(rc == SQLITE_OK, "uri attach: a bound filename without the URI flag answers %d", rc);
 	sl_release(db);

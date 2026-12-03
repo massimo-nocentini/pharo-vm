@@ -94,8 +94,10 @@ typedef struct {
 	uint32_t live[SL_KINDS];     /* live children by kind */
 	uint32_t backupDestinations; /* live backups writing into this connection */
 	int uri;                     /* opened with SL_OPEN_URI */
-	int64_t attached;            /* the plugin's ATTACHED limit (0 at open: no ATTACH of a file); SQLite's
-	                                own limit is max(1, attached), see slConn.c */
+	int64_t attached;            /* the plugin's ATTACHED limit (0 at open: no ATTACH of a file), never above
+	                                attachGrant; SQLite's own limit is max(1, attached), see slConn.c */
+	int64_t attachGrant;         /* SL_CONFIG_ALLOW_ATTACH (0 at open): the authorizer refuses ATTACH of a
+	                                file while it is 0, whatever the limit */
 	uint32_t index;              /* its slot */
 	int internalAttach;          /* sl_deserialize's own ATTACH is running (the authorizer allows it) */
 } sl_conn;

@@ -1098,8 +1098,8 @@ primitiveConnectionInfo(void)
 /*	SQLitePrimitives class>>primSetLimit: db index: i value: v
 	<primitive: 'primitiveSetLimit' module: 'SQLitePlugin' error: ec>
 	i: the plugin's limit index 0..13 (SPEC 3.10.3); v: a SmallInteger,
-	< 0 only queries, above the cap clamped to it.  Answer the previous
-	value. */
+	< 0 only queries, above the cap clamped to it (ATTACHED also to the
+	ATTACH grant of primDbConfig 9).  Answer the previous value. */
 EXPORT(sqInt)
 primitiveSetLimit(void)
 {
@@ -1120,9 +1120,11 @@ primitiveSetLimit(void)
 	<primitive: 'primitiveDbConfig' module: 'SQLitePlugin' error: ec>
 	i: 0 ENABLE_FKEY 1 ENABLE_TRIGGER 2 ENABLE_VIEW 3 DEFENSIVE
 	4 TRUSTED_SCHEMA 5 ENABLE_ATTACH_CREATE 6 ENABLE_ATTACH_WRITE
-	7 FP_DIGITS 8 ENABLE_COMMENTS; v < 0 only queries; the switches take 0
-	or 1, FP_DIGITS 4..23 (else PrimErrBadArgument).  Answer the value in
-	effect. */
+	7 FP_DIGITS 8 ENABLE_COMMENTS 9 ALLOW_ATTACH (the plugin's own: the
+	ATTACH grant, which also sets the ATTACHED limit and both ATTACH
+	switches); v < 0 only queries; the switches take 0 or 1, FP_DIGITS
+	4..23, ALLOW_ATTACH 0..10 (else PrimErrBadArgument).  Answer the value
+	in effect. */
 EXPORT(sqInt)
 primitiveDbConfig(void)
 {
