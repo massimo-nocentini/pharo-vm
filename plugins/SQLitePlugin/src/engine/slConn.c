@@ -14,7 +14,15 @@
  * of SPEC 2.5; ATTACHED 0, so ATTACH and VACUUM INTO fail until the image
  * raises it, section 10 Q2), the busy handler (answers 0 at once: a sleep in
  * the VM thread could only expire), the progress handler every 1000 VM
- * opcodes and the authorizer of slFunc.c.  The handlers get the connection's
+ * opcodes and the authorizer of slFunc.c.
+ *
+ * ATTACHED: the plugin's value is 0 at open (section 10, Q2: no ATTACH, no
+ * VACUUM INTO until the image raises it with allowAttach:), and the image
+ * reads and sets that value; but SQLite's own SQLITE_LIMIT_ATTACHED is kept
+ * at max(1, value), because plain VACUUM attaches a temporary database ('')
+ * and fails under a limit of 0.  While the value is 0 the authorizer refuses
+ * every ATTACH but that of '' (VACUUM's own, or a temporary database), so
+ * ATTACH of a file and VACUUM INTO answer 23 SQLITE_AUTH.  The handlers get the connection's
  * sl_conn block, which never moves (CS-M3).  No signal handler (section 10,
  * Q5): a running step stops only at a deadline the image armed.
  *
@@ -351,6 +359,11 @@ sl_open(const char *pathUtf8, uint32_t flags, const char *vfs)
 	for (i = 0; i < SL_LIMIT_COUNT; i++) {
 		sqlite3_limit(db, sl_limit_table[i].sqliteId, (int)sl_limit_table[i].atOpen);
 	}
+	/* the ATTACHED gate is the authorizer's (see the header): SQLite's own
+	   limit stays >= 1, or plain VACUUM, which attaches a temporary
+	   database, fails with "too many attached databases - max 0" */
+	c->attached = sl_limit_table[SL_LIMIT_ATTACHED].atOpen;
+	sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 1);
 	c->db = db;
 	c->uri = (flags & SL_OPEN_URI) != 0;
 	sqlite3_busy_handler(db, sl_busy, c);
@@ -434,11 +447,15 @@ sl_set_limit(int64_t db, int index, int64_t value)
 	if (index < 0 || index >= SL_LIMIT_COUNT) {
 		return SL_E_OPTION;
 	}
-	previous = sqlite3_limit(c->db, sl_limit_table[index].sqliteId, -1);
+	previous = index == SL_LIMIT_ATTACHED ? (int)c->attached : sqlite3_limit(c->db, sl_limit_table[index].sqliteId, -1);
 	if (value >= 0) {
 		/* clamped in 64 bits before the cast (CS-m13): 2^32 + 5 must not become 5 */
 		int64_t v = value > sl_limit_table[index].cap ? sl_limit_table[index].cap : value;
 
+		if (index == SL_LIMIT_ATTACHED) {
+			c->attached = v;
+			v = v < 1 ? 1 : v;
+		}
 		sqlite3_limit(c->db, sl_limit_table[index].sqliteId, (int)v);
 	}
 	return previous;

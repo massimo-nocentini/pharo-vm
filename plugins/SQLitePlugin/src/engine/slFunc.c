@@ -10,6 +10,11 @@
  *     otherwise lower the process-wide heap limit for every connection
  *     (CS-M13); mmap is compiled out (SQLITE_MAX_MMAP_SIZE=0) and DEFENSIVE
  *     guards the schema, so the last two are belt and braces.
+ *   - ATTACH while the connection's ATTACHED value is 0 (the default at
+ *     open, section 10 Q2), unless the filename is '' (a temporary database:
+ *     plain VACUUM attaches one internally, so VACUUM keeps working while
+ *     ATTACH of a file and VACUUM INTO are refused; slConn.c keeps SQLite's
+ *     own limit at >= 1 for that);
  *   - ATTACH of a file: URI whose vfs= is not one of the VFS of SPEC 3.6 or
  *     that sets nolock (CS-M12: the same checks as at open; immutable=1 is
  *     allowed).  The URI is parsed as sqlite3ParseUri does (%HH escapes,
@@ -19,8 +24,6 @@
  *     refused.  A filename that is not a string literal (ATTACH ? AS x)
  *     reaches the authorizer as NULL: refused on a connection opened with
  *     the URI flag, where it could be a URI, allowed otherwise.
- *     SQLITE_LIMIT_ATTACHED 0 still blocks every ATTACH until the image
- *     raises it (allowAttach:); the authorizer matters after that.
  * The cost is one call per authorized action at prepare time, none at step.
  */
 
@@ -169,6 +172,12 @@ sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const c
 		}
 		return SQLITE_OK;
 	case SQLITE_ATTACH:
+		if (arg1 != NULL && arg1[0] == 0) {
+			return SQLITE_OK;          /* a temporary database (VACUUM's own) */
+		}
+		if (c->attached == 0) {
+			return SQLITE_DENY;
+		}
 		if (arg1 == NULL) {
 			return c->uri ? SQLITE_DENY : SQLITE_OK;
 		}

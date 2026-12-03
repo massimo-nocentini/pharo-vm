@@ -27,6 +27,15 @@
 #   engine-uchar   engine with -funsigned-char everywhere (AArch64's char)
 #   engine-asan    clang -O1 -g, ASan + UBSan (-fno-sanitize-recover=all),
 #                  sqlite3.c included, ASAN_OPTIONS=detect_leaks=1
+#   engine-wasm    emcc -m64 (the shipped VMs' ABI): sqlite3.c at -Os -g0 as
+#                  cmake/sqlite.cmake compiles it on Emscripten, the engine at
+#                  -O2 with the strict set, linked with -sMEMORY64=2
+#                  -sSTACK_SIZE=8MB -Wl,--stack-first (the VMs' settings) and
+#                  run under the SDK's node twice: with NODERAWFS (the node
+#                  VM's file system, files under --build) and with MEMFS (the
+#                  web VM's, files under /tmp); the wasm defaults and clamps
+#                  apply; the answers must equal the native lanes'; needs
+#                  --emsdk
 #   cross-win      compile only: clang --target=x86_64-w64-mingw32 and
 #                  --target=aarch64-w64-mingw32 with the MSYS2 clangarm64
 #                  headers of --mingw-headers (-nostdlibinc), -std=c99
@@ -74,7 +83,8 @@
 #   --sqlite-src DIR|ARCHIVE  the full source tree (sqlite-src-3540100.zip),
 #                  for the lanes of work package 5; accepted, unused yet
 #   --vm-build DIR a configured native VM tree
-#   --emsdk DIR    the Emscripten SDK (later lanes); default: $EMSDK
+#   --emsdk DIR    the Emscripten SDK (engine-wasm); default: $EMSDK; without
+#                  it engine-wasm is skipped unless --only names it
 #   --mingw-headers DIR  MSYS2's mingw-w64 headers, DIR/clangarm64/include
 #                  (cross-win); default: $SQLITE_MINGW_HEADERS; without it
 #                  cross-win is skipped unless --only names it
@@ -120,7 +130,7 @@ case $fuzzseconds in
 ''|*[!0-9]*) echo "run-c-tests: --fuzz-seconds takes a number, not '$fuzzseconds'" >&2; exit 2 ;;
 esac
 
-all_lanes="engine engine-gcc engine-uchar engine-asan cross-win"
+all_lanes="engine engine-gcc engine-uchar engine-asan engine-wasm cross-win"
 # selected() matches whole comma-separated names: a blank or an empty name
 # would select nothing, and the run would pass with nothing run
 case $only in
@@ -336,6 +346,7 @@ for lane in $all_lanes; do
     else
         case $lane in
         cross-win) test -n "$mingw" || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
+        engine-wasm) test -n "$emsdk" || { echo "== engine-wasm skipped: no --emsdk"; continue; } ;;
         esac
     fi
     lanes="$lanes $lane"
@@ -359,7 +370,9 @@ fi
 
 options=$(cmake_options | sed 's/^/-D/' | tr '\n' ' ')
 engine_files="slEngine slTable slConn slStmt slText slBlob slSession slFunc slClock"
+# cmake/sqlite.cmake: -O2 -g0 and PIC natively, -Os -g0 on Emscripten
 sqliteflags="-std=c99 -O2 -g0 -fPIC -fvisibility=hidden $options"
+sqliteflags_wasm="-std=c99 -Os -g0 -fvisibility=hidden $options"
 enginc="-I$SRCDIR/include/common -I$sqlite"
 strict="-Wall -Wextra -pedantic -Werror"
 asan="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
@@ -385,19 +398,20 @@ compile() {
     return $cstatus
 }
 
-# sqlite_object DIR CC "EXTRA FLAGS": DIR/sqlite3.o, compiled with
-# cmake/sqlite.cmake's options, reused while the compiler, the flags and
-# sqlite3.c are the same; the object in $sqlite_object
+# sqlite_object DIR CC "EXTRA FLAGS" [BASE FLAGS]: DIR/sqlite3.o, compiled
+# with cmake/sqlite.cmake's options and flags ($sqliteflags unless given),
+# reused while the compiler, the flags and sqlite3.c are the same; the
+# object in $sqlite_object
 sqlite_object() {
-    sdir=$1 scc=$2 sextra=$3
+    sdir=$1 scc=$2 sextra=$3 sbase=${4:-$sqliteflags}
     mkdir -p "$sdir"
-    stamp="$($scc --version 2>&1 | head -n 1) | $sqliteflags $sextra | $(sha256sum "$sqlite/sqlite3.c" | cut -d' ' -f1)"
+    stamp="$($scc --version 2>&1 | head -n 1) | $sbase $sextra | $(sha256sum "$sqlite/sqlite3.c" | cut -d' ' -f1)"
     sqlite_object=$sdir/sqlite3.o
     if test -f "$sqlite_object" && test -f "$sdir/sqlite3.stamp" && test "$(cat "$sdir/sqlite3.stamp")" = "$stamp"; then
         return 0
     fi
     rm -f "$sqlite_object" "$sdir/sqlite3.stamp"
-    $scc $sqliteflags $sextra -I"$sqlite" -c "$sqlite/sqlite3.c" -o "$sqlite_object" || return 1
+    $scc $sbase $sextra -I"$sqlite" -c "$sqlite/sqlite3.c" -o "$sqlite_object" || return 1
     echo "$stamp" > "$sdir/sqlite3.stamp"
 }
 
@@ -480,6 +494,45 @@ engine_lane() {
     lane_run "$name" "$build/$name/$output" --dir "$build/$name/files"
 }
 
+# engine-wasm: one build, two links (NODERAWFS and MEMFS), two runs
+engine_wasm_lane() {
+    emcc=$emsdk/upstream/emscripten/emcc
+    if test -z "$emsdk" || ! test -x "$emcc"; then
+        echo "== engine-wasm: FAILED: --emsdk DIR with upstream/emscripten/emcc is required"
+        failed=1
+        return 0
+    fi
+    node=$(ls -d "$emsdk"/node/*/bin/node 2>/dev/null | sort -V | tail -n 1)
+    if ! test -x "$node"; then
+        echo "== engine-wasm: FAILED: no node in $emsdk/node"
+        failed=1
+        return 0
+    fi
+    dir=$build/engine-wasm
+    mkdir -p "$dir"
+    t0=$(date +%s)
+    link="-m64 -sMEMORY64=2 -sSTACK_SIZE=8MB -Wl,--stack-first -sINITIAL_MEMORY=32MB -sALLOW_MEMORY_GROWTH=1
+ -sMAXIMUM_MEMORY=4GB -sENVIRONMENT=node -sEXIT_RUNTIME=1"
+    if ! { sqlite_object "$dir/sqlite" "$emcc" -m64 "$sqliteflags_wasm" && all=$sqlite_object &&
+        compile "$dir/engine" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
+            $(engine_sources) && all="$all $objects" &&
+        compile "$dir" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
+            "$SRCDIR/tests/enginetest.c" && all="$all $objects" &&
+        "$emcc" -O2 $link -sNODERAWFS=1 -o "$dir/enginetest-noderawfs.js" $all &&
+        "$emcc" -O2 $link -o "$dir/enginetest-memfs.js" $all; } > "$dir/build.log" 2>&1; then
+        echo "== engine-wasm"
+        cat "$dir/build.log"
+        echo "== engine-wasm: FAILED (build)"
+        failed=1
+        return 0
+    fi
+    echo "-- engine-wasm: built in $(( $(date +%s) - t0 )) s ($(grep -c 'warning:' "$dir/build.log" || true) compiler warnings)"
+    mkdir -p "$build/engine-wasm-noderawfs" "$build/engine-wasm-memfs"
+    rm -rf "$build/engine-wasm-noderawfs/files"
+    lane_run engine-wasm-noderawfs "$node" "$dir/enginetest-noderawfs.js" --dir "$build/engine-wasm-noderawfs/files"
+    lane_run engine-wasm-memfs "$node" "$dir/enginetest-memfs.js" --dir /tmp/sltest
+}
+
 cross_win_lane() {
     echo "== cross-win"
     if test -z "$mingw" || ! test -f "$mingw/clangarm64/include/windows.h"; then
@@ -534,6 +587,7 @@ export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1} UBSAN_OPTIONS=${UBSAN_OPTION
 for name in $lanes; do
     case $name in
     cross-win) cross_win_lane ;;
+    engine-wasm) engine_wasm_lane ;;
     *) engine_lane $name ;;
     esac
 done

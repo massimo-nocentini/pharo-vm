@@ -61,7 +61,8 @@ enum {
 	SL_E_RANGE = -1003,     /* an offset or count out of range -> PrimErrBadIndex */
 	SL_E_OPTION = -1004,    /* an option bit or a number out of range -> PrimErrBadArgument */
 	SL_E_BUFFER = -1005,    /* a destination too small -> PrimErrBadArgument */
-	SL_E_ALIAS = -1006      /* an output that is also an input -> PrimErrBadArgument */
+	SL_E_ALIAS = -1006,     /* an output that is also an input -> PrimErrBadArgument */
+	SL_E_NOMEM = -1007      /* no row could be built, the row stays pending -> PrimErrNoMemory (R12) */
 };
 
 /* SQLite's storage classes */
@@ -217,6 +218,119 @@ SL_API int64_t sl_set_limit(int64_t db, int index, int64_t value);
    queries; the switches take 0 or 1, FP_DIGITS 4..23 (else SL_E_OPTION) */
 SL_API int64_t sl_db_config(int64_t db, int option, int64_t value);
 
+/*** Statements (SPEC 3.7, 3.10.5, 3.10.6) ***/
+
+/* A value: a column of a row (sl_fetch gives them to the sink), or a
+   parameter (sl_bind) */
+enum { SL_BAD = 0 };          /* binds: a value the glue could not convert; i is the reason (2 or 4) */
+enum {
+	SL_ENC_UTF8 = 0,      /* TEXT binds: p holds n bytes of UTF-8 (the glue's ASCII strings) */
+	SL_ENC_LATIN1 = 1,    /* n bytes of Latin-1 (a ByteString, ByteSymbol) */
+	SL_ENC_UTF32 = 2      /* n 32-bit code points (a WideString, WideSymbol) */
+};
+typedef struct {
+	int type;             /* SL_INTEGER, SL_FLOAT, SL_TEXT, SL_BLOB, SL_NULL (or SL_BAD for a bind) */
+	int textClass;        /* rows: the SL_UTF8_* class of a TEXT, -1 in raw mode (a ByteArray) */
+	int enc;              /* binds: SL_ENC_* of a TEXT */
+	int64_t i;
+	double d;
+	const void *p;
+	size_t n;             /* bytes; 32-bit units for SL_ENC_UTF32 */
+	size_t chars;         /* rows: the characters of a TEXT (SL_UTF8_* counting) */
+} sl_value;
+
+/* The plugin's prepare flags (SPEC 3.7), mapped to SQLITE_PREPARE_* */
+enum { SL_PREPARE_PERSISTENT = 1, SL_PREPARE_NO_VTAB = 2, SL_PREPARE_FROM_DDL = 4, SL_PREPARE_ALL = 7 };
+
+/* Prepares the statement at sql[from, len): a statement handle; 0 when the
+   rest holds no statement; SQLite's code; SL_TIMEOUT (the schema load ran
+   past timeoutMs, 0 = none); SL_TABLE_FULL; SL_BACKUP_DESTINATION; SL_E_*.
+   *tail is the byte offset (from sql) where the next statement starts,
+   *errOffset the byte offset of an error (from sql; -1 none); info[2..5]
+   get the column count, the parameter count, read-only and isexplain
+   (info[0], [1], [6], [7] are 0: the glue writes the offsets in its unit).
+   The SQL is copied by SQLite.  A 0 byte ends the SQL for SQLite (the glue
+   refuses it before, CS-M14). */
+SL_API int64_t sl_prepare(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t flags,
+                          uint32_t timeoutMs, size_t *tail, int64_t *errOffset, uint32_t info[8]);
+
+typedef struct {
+	uint32_t columns;     /* sqlite3_column_count: the count the next rows use */
+	uint32_t parameters;
+	int busy, readOnly, isExplain;
+} sl_stmt_info_t;
+SL_API int sl_statement_info(int64_t stmt, sl_stmt_info_t *out);   /* 0 or SL_E_* */
+enum { SL_STMT_SQL = 0, SL_STMT_COLUMN_NAME = 1, SL_STMT_DECLTYPE = 2, SL_STMT_PARAMETER_NAME = 3 };
+/* UTF-8 owned by SQLite, valid until the statement's next call; NULL for
+   none (an expression's declared type, an anonymous parameter, an index
+   out of range; a column name only without memory).  Parameter indices
+   are 1-based, column indices 0-based. */
+SL_API const char *sl_statement_text(int64_t stmt, int what, int index, size_t *bytes);
+/* sqlite3_expanded_sql (free it with sl_free), NULL when SQLite cannot */
+SL_API char *sl_expanded_sql(int64_t stmt, size_t *bytes);
+SL_API void sl_free(void *p);
+
+/* Starts a bind: the statement is reset, its bindings cleared, its
+   pending row and rows of this execution dropped, its execution counter
+   incremented (SPEC 3.7).  0, SL_BACKUP_DESTINATION, or SL_E_OPTION when
+   count is not the parameter count. */
+SL_API int sl_bind_start(int64_t stmt, int count);
+/* Binds parameter index (1-based) as SPEC 3.12: kind 0 by the value's
+   type, kind 1 an SL_BLOB bound as TEXT after UTF-8 validation.  0, SQLite's
+   code (25 RANGE, 18 TOOBIG, 7 NOMEM), SL_BAD_VALUE (*reason 2 an integer
+   outside int64, 3 NaN, 4 a code point not representable in UTF-8) or
+   SL_BAD_UTF8 (*reason 5).  On any answer but 0 the statement is reset and
+   its bindings are cleared (nothing stays bound).  Text the engine
+   re-encodes goes to SQLite in a buffer SQLite owns from the call on. */
+SL_API int sl_bind(int64_t stmt, int index, const sl_value *v, int kind, int *reason);
+
+/* The rows of one fetch call (SPEC 3.10.6) */
+enum { SL_TEXT_REPLACE = 0, SL_TEXT_STRICT = 1, SL_TEXT_RAW = 2 };
+typedef struct {
+	uint32_t maxRows;     /* 1..4096 */
+	uint64_t byteCap;     /* 0: the default, 1 MiB */
+	uint32_t sliceMs;     /* 0: none; UINT32_MAX: the platform default */
+	uint32_t timeoutMs;   /* the remaining time of this execution; 0: none */
+	uint32_t textMode;    /* SL_TEXT_* */
+	uint32_t execution;   /* 0, or the execution the cursor started with */
+} sl_limits;
+enum {
+	SL_FETCH_SLICE = 1, SL_FETCH_BYTE_CAP = 2, SL_FETCH_MAX_ROWS = 4, SL_FETCH_PENDING = 8,
+	SL_FETCH_DEADLINE = 16, SL_FETCH_ALLOCATION = 32, SL_FETCH_REPLACED = 64, SL_FETCH_RESET = 128,
+	SL_FETCH_BUSY_AFTER_ROWS = 256, SL_FETCH_USER = 512 /* reserved: no signal handler, section 10 */
+};
+typedef struct {
+	uint32_t rows;                 /* header [0] */
+	uint32_t flags;                /* [1] SL_FETCH_* */
+	uint64_t elapsedUs;            /* [2] (with the time of failed attempts, R12) */
+	uint64_t bytes;                /* [3] */
+	int autocommitBefore;          /* [4] */
+	int autocommitAfter;           /* [5] */
+	uint32_t utf8Column;           /* [6] 1-based, strict mode */
+	uint32_t callbacks;            /* [7] progress callbacks in this call */
+	uint32_t execution;            /* [8] never 0 */
+} sl_fetch_result;
+/* The sink stores one row (ncols values, valid during the call only):
+   0 stored, 1 no memory (nothing of the row stored) */
+typedef int (*sl_row_sink)(void *ctx, const sl_value *row, uint32_t ncols);
+/* Steps the statement and hands each row to sink, until DONE, an error,
+   maxRows rows, the byte cap or the time slice (between rows).  Answers
+   SQLITE_ROW (k >= 1, more may follow), SQLITE_DONE (the statement was
+   reset), SL_TIMEOUT, SL_NEED_GC (k >= 1, a row pending), SL_BAD_UTF8,
+   SL_BACKUP_DESTINATION, SL_COLUMNS_CHANGED (the row pending, the new
+   column count in sl_statement_info), SL_STALE_CURSOR, SQLite's BUSY and
+   LOCKED codes (not reset), 7 for a TEXT or BLOB SQLite could not convert,
+   another SQLite code (reset); SL_E_NOMEM when the sink refused the first
+   row (pending; the call may be repeated); SL_E_* for misuse. */
+SL_API int sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out);
+/* sqlite3_reset's code (it repeats the last step's error), or
+   SL_BACKUP_DESTINATION; clears the pending row, increments the execution;
+   with clear also sqlite3_clear_bindings */
+SL_API int sl_reset(int64_t stmt, int clear);
+/* the column count of the next rows (the values array of a fetch holds
+   maxRows times it), or SL_E_* */
+SL_API int64_t sl_statement_columns(int64_t stmt);
+
 /*** UTF-8 (SPEC 3.11): validity is Unicode's Table 3-7 (no overlong forms,
      no surrogates, nothing above U+10FFFF, no truncated sequence); each
      byte of an invalid sequence decodes to one U+FFFD and counts as one
@@ -263,6 +377,7 @@ SL_API void *sl_test_raw(int64_t h);                          /* the sqlite3 or 
 SL_API int64_t sl_test_adopt(int kind, void *object, int64_t parentA, int64_t parentB);
 SL_API uint32_t sl_test_table_size(void);
 SL_API uint32_t sl_test_nonce(void);
+SL_API unsigned sl_test_null_conversions(void);               /* rows refused for a NULL TEXT/BLOB (CS-M7) */
 #endif
 
 

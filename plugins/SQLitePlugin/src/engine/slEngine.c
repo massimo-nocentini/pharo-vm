@@ -144,6 +144,7 @@ sl_shutdown(void)
 	}
 	sl_release_all();
 	sl_table_free();
+	sl_stmt_shutdown();
 	sqlite3_shutdown();
 	initialised = 0;
 }

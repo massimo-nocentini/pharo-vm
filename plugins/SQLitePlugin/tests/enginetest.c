@@ -7,10 +7,16 @@
  *   enginetest --dir DIR
  *
  * DIR is an empty directory for the test's database files (created when
- * missing).  Parts (work package 2): info and the option-set smoke (FTS5,
- * R*Tree, math, JSON, mmap compiled out), open and hardening, URIs, pragmas,
- * limits and db-config, handles, the close cascade, memory, mmap and a file
- * truncated under a cursor, the UTF-8 helpers.
+ * missing).  Parts: info and the option-set smoke (FTS5, R*Tree, math,
+ * JSON, mmap compiled out), open and hardening, URIs, pragmas, limits and
+ * db-config, handles, the close cascade, memory, mmap and a file truncated
+ * under a cursor, the UTF-8 helpers (work package 2); prepare (scripts,
+ * tails, error offsets, NUL), binds (ownership, CS-M5), values, batches and
+ * the pending row (a sink that refuses the n-th allocation), busy (CS-M8),
+ * columns changed (CS-M2), table growth under a deadline (CS-M3), NULL text
+ * (CS-M7), lost transactions (CS-M9), the stale cursor (CS-m5) and the
+ * backup destination's refusal, files (journal modes, a spilling sort,
+ * VACUUM) and the extensions through the engine (work package 3).
  *
  * The last lines printed are "answers <name> <digest> <count>" lines: a
  * digest of every answer that must not depend on the platform (statuses,
@@ -22,6 +28,7 @@
 # define _POSIX_C_SOURCE 200809L	/* truncate, mkdir */
 #endif
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +47,10 @@
 
 /* hidden engine functions the tests call directly (same executable) */
 int sl_uri_refused(const char *uri);
+
+#define FLOATS_EXPECTED "1.5|1.0000000000000001e+300|1e-300|4.9406564584124654e-324|-0|3.4e+38|1.2000000000000001e-38;"
+
+#define LIVE (WASM ? 1000 : 2000)
 
 static int failures, checks;
 static const char *dir = NULL;
@@ -370,17 +381,23 @@ testOpen(void)
 
 		snprintf(sql, sizeof sql, "ATTACH '%s' AS n", path("new.db"));
 		rc = ex(db, sql);
-		check(rc == SQLITE_ERROR && strstr(sqlite3_errmsg(raw(db)), "too many attached databases - max 0") != NULL,
-		      "hardening: ATTACH of a new file answers %d %s", rc, sqlite3_errmsg(raw(db)));
+		check(rc == SQLITE_AUTH, "hardening: ATTACH of a new file answers %d %s", rc, sqlite3_errmsg(raw(db)));
 		dput(&answers, rc);
 		check(access(path("new.db"), F_OK) != 0, "hardening: ATTACH created new.db");
 		snprintf(sql, sizeof sql, "ATTACH '%s' AS o", path("other.db"));
 		rc = ex(db, sql);
-		check(rc == SQLITE_ERROR, "hardening: ATTACH of an existing file answers %d", rc);
+		check(rc == SQLITE_AUTH, "hardening: ATTACH of an existing file answers %d", rc);
 		dput(&answers, rc);
 		snprintf(sql, sizeof sql, "VACUUM INTO '%s'", path("vac.db"));
 		rc = ex(db, sql);
-		check(rc == SQLITE_ERROR && access(path("vac.db"), F_OK) != 0, "hardening: VACUUM INTO answers %d", rc);
+		check(rc == SQLITE_AUTH && access(path("vac.db"), F_OK) != 0, "hardening: VACUUM INTO answers %d", rc);
+		dput(&answers, rc);
+		/* plain VACUUM attaches a temporary database: it keeps working */
+		rc = ex(db, "VACUUM");
+		check(rc == SQLITE_OK, "hardening: VACUUM answers %d %s", rc, sqlite3_errmsg(raw(db)));
+		rc = ex(db, "ATTACH '' AS tmp1");
+		check(rc == SQLITE_OK && ex(db, "DETACH tmp1") == SQLITE_OK, "hardening: ATTACH of a temporary database answers %d",
+		      rc);
 		dput(&answers, rc);
 		rc = ex(db, "PRAGMA writable_schema=ON");
 		check(rc == SQLITE_AUTH, "hardening: writable_schema answers %d", rc);
@@ -638,25 +655,27 @@ testHandles(void)
 	free(many);
 	sl_test_set_max_handles(0);
 
-	/* growth to 2,000 live objects; release-all picks a new nonce */
-	many = malloc(2000 * sizeof *many);
-	for (i = 0; i < 2000; i++) {
+	/* growth to 2,000 live connections (1,000 on wasm: a connection takes about
+	   58 KB of the 64 MiB heap cap there, and the 1,120th open answers 7);
+	   release-all picks a new nonce */
+	many = malloc(LIVE * sizeof *many);
+	for (i = 0; i < LIVE; i++) {
 		many[i] = sl_open(":memory:", 0, NULL);
 		if (!isHandle(many[i])) {
 			check(0, "handles: open %d answers %lld", i, (long long)many[i]);
 			break;
 		}
 	}
-	check(sl_test_table_size() >= 2000 && stat1(SL_STAT_CONNECTIONS) == 2000, "handles: 2000 live, table %u",
-	      sl_test_table_size());
-	for (i = 0; i < 2000; i += 97) {
+	check(sl_test_table_size() >= LIVE && stat1(SL_STAT_CONNECTIONS) == LIVE, "handles: %d live, table %u",
+	      LIVE, sl_test_table_size());
+	for (i = 0; i < LIVE; i += 97) {
 		check(sl_check(many[i], SL_KIND_CONNECTION) == 0, "handles: %d not live after growth", i);
 	}
 	nonce = sl_test_nonce();
 	for (i = 0; i < 4; i++) {
-		hs[i] = many[i * 500];
+		hs[i] = many[i * (LIVE / 4)];
 	}
-	check(sl_release_all() == 2000, "handles: release-all");
+	check(sl_release_all() == LIVE, "handles: release-all");
 	check(sl_test_nonce() != nonce && sl_test_nonce() != 0, "handles: nonce %u then %u", nonce, sl_test_nonce());
 	for (i = 0; i < 4; i++) {
 		check(sl_check(hs[i], SL_KIND_CONNECTION) == SL_E_NOTFOUND, "handles: stale after release-all");
@@ -1088,6 +1107,1252 @@ testText(void)
 }
 
 
+/*** Statements (work package 3): a C sink, as the glue's but building text ***/
+
+typedef struct {
+	char *text;               /* the rows: values separated by '|', rows ended by ';' */
+	size_t len, cap;
+	uint32_t rows;
+	int allocations;          /* values the glue would allocate: TEXT, BLOB, LargeInteger, boxed Float */
+	int refuseAt;             /* the allocation to refuse (one shot; 0 none) */
+	int sawEmptyText;
+	int64_t lastInt;          /* sortedness check of the spilling ORDER BY */
+	int sorted;
+} Sink;
+
+static void
+sinkInit(Sink *k)
+{
+	memset(k, 0, sizeof *k);
+	k->sorted = 1;
+	k->lastInt = INT64_MIN;
+}
+
+static void
+sinkFree(Sink *k)
+{
+	free(k->text);
+	memset(k, 0, sizeof *k);
+}
+
+static void
+put(Sink *k, const char *s, size_t n)
+{
+	if (k->len + n + 1 > k->cap) {
+		k->cap = (k->len + n + 1) * 2 + 256;
+		k->text = realloc(k->text, k->cap);
+		if (k->text == NULL) {
+			printf("out of memory\n");
+			exit(2);
+		}
+	}
+	memcpy(k->text + k->len, s, n);
+	k->len += n;
+	k->text[k->len] = 0;
+}
+
+static void
+putEscaped(Sink *k, const uint8_t *p, size_t n)
+{
+	size_t i;
+	char b[8];
+
+	for (i = 0; i < n; i++) {
+		if (p[i] < 0x20 || p[i] == '|' || p[i] == ';' || p[i] == '\\') {
+			snprintf(b, sizeof b, "\\x%02x", p[i]);
+			put(k, b, 4);
+		} else {
+			put(k, (const char *)p + i, 1);
+		}
+	}
+}
+
+static int
+smallFloatTest(double d)
+{
+	uint64_t bits;
+	uint32_t e;
+
+	memcpy(&bits, &d, sizeof bits);
+	e = (uint32_t)(bits >> 52) & 0x7FF;
+	return (e >= 897 && e <= 1151) || (bits << 1) == 0 || (e == 896 && (bits & ((UINT64_C(1) << 52) - 1)) != 0);
+}
+
+static int
+sinkRow(void *ctx, const sl_value *row, uint32_t ncols)
+{
+	Sink *k = ctx;
+	size_t mark = k->len;
+	uint32_t i;
+	char b[64];
+
+	for (i = 0; i < ncols; i++) {
+		const sl_value *v = &row[i];
+		int allocates = v->type == SL_TEXT || v->type == SL_BLOB
+		                || (v->type == SL_INTEGER && (v->i < -(INT64_C(1) << 60) || v->i >= INT64_C(1) << 60))
+		                || (v->type == SL_FLOAT && !smallFloatTest(v->d));
+
+		if (allocates) {
+			k->allocations++;
+			if (k->refuseAt != 0 && k->allocations == k->refuseAt) {
+				k->refuseAt = 0;
+				k->len = mark;
+				if (k->text != NULL) {
+					k->text[mark] = 0;
+				}
+				return 1;
+			}
+		}
+		if (i > 0) {
+			put(k, "|", 1);
+		}
+		switch (v->type) {
+		case SL_INTEGER:
+			snprintf(b, sizeof b, "%lld", (long long)v->i);
+			put(k, b, strlen(b));
+			if (ncols == 1) {
+				if (v->i < k->lastInt) {
+					k->sorted = 0;
+				}
+				k->lastInt = v->i;
+			}
+			break;
+		case SL_FLOAT:
+			snprintf(b, sizeof b, "%.17g", v->d);
+			put(k, b, strlen(b));
+			break;
+		case SL_TEXT:
+			if (v->n == 0) {
+				k->sawEmptyText = 1;
+			}
+			if (v->textClass < 0) {            /* raw mode */
+				put(k, "raw:", 4);
+				putEscaped(k, v->p, v->n);
+			} else if (v->textClass == SL_UTF8_INVALID) {   /* decode with U+FFFD, re-encode */
+				uint32_t *w = malloc((v->chars + 1) * sizeof *w);
+				uint8_t *u = malloc(v->chars * 4 + 1);
+				size_t m = sl_utf8_decode_wide(v->p, v->n, w);
+
+				check(m == v->chars, "sink: %zu characters decoded, %zu announced", m, v->chars);
+				m = sl_utf8_encode_wide(w, m, u);
+				putEscaped(k, u, m);
+				free(w);
+				free(u);
+			} else {
+				putEscaped(k, v->p, v->n);
+			}
+			break;
+		case SL_BLOB: {
+			size_t j;
+
+			put(k, "x'", 2);
+			for (j = 0; j < v->n; j++) {
+				snprintf(b, sizeof b, "%02X", ((const uint8_t *)v->p)[j]);
+				put(k, b, 2);
+			}
+			put(k, "'", 1);
+			break;
+		}
+		default:
+			put(k, "NULL", 4);
+			break;
+		}
+	}
+	put(k, ";", 1);
+	k->rows++;
+	return 0;
+}
+
+static sl_limits
+limits(uint32_t maxRows, uint64_t byteCap, uint32_t sliceMs, uint32_t timeoutMs)
+{
+	sl_limits l;
+
+	memset(&l, 0, sizeof l);
+	l.maxRows = maxRows;
+	l.byteCap = byteCap;
+	l.sliceMs = sliceMs;
+	l.timeoutMs = timeoutMs;
+	return l;
+}
+
+/* fetches until the statement is done or fails: the last answer; NEED_GC
+   and SL_E_NOMEM are called again, as the glue and the VM do */
+static int
+drain(int64_t stmt, const sl_limits *lim, Sink *k, int *calls, sl_fetch_result *last)
+{
+	int rc = 0, n = 0;
+	sl_fetch_result r;
+
+	for (n = 0; n < 10000000; n++) {
+		rc = sl_fetch(stmt, lim, sinkRow, k, &r);
+		if (calls != NULL) {
+			(*calls)++;
+		}
+		if (last != NULL) {
+			*last = r;
+		}
+		if (rc != SQLITE_ROW && rc != SL_NEED_GC && rc != SL_E_NOMEM) {
+			break;
+		}
+	}
+	return rc;
+}
+
+/* prepares sql (one statement) on db: a handle, or 0 after a failed check */
+static int64_t
+prep(int64_t db, const char *sql)
+{
+	size_t tail;
+	int64_t err;
+	uint32_t info[8];
+	int64_t h = sl_prepare(db, (const uint8_t *)sql, strlen(sql), 0, 0, 0, &tail, &err, info);
+
+	check(isHandle(h), "prepare %.60s answers %lld", sql, (long long)h);
+	return isHandle(h) ? h : 0;
+}
+
+/* runs sql through the engine: the rows as the sink writes them, or "E<code>" */
+static const char *
+q(int64_t db, const char *sql)
+{
+	static char out[8192];
+	size_t tail;
+	int64_t err;
+	uint32_t info[8];
+	int64_t h = sl_prepare(db, (const uint8_t *)sql, strlen(sql), 0, 0, 0, &tail, &err, info);
+	sl_limits lim = limits(4096, 0, 0, 0);
+	Sink k;
+	int rc;
+
+	if (!isHandle(h)) {
+		snprintf(out, sizeof out, "E%lld", (long long)h);
+		return out;
+	}
+	sinkInit(&k);
+	rc = drain(h, &lim, &k, NULL, NULL);
+	sl_release(h);
+	if (rc != SQLITE_DONE) {
+		snprintf(out, sizeof out, "E%d", rc);
+	} else {
+		snprintf(out, sizeof out, "%s", k.text != NULL ? k.text : "");
+	}
+	sinkFree(&k);
+	return out;
+}
+
+static int
+bindOne(int64_t stmt, int index, sl_value v, int kind, int *reason)
+{
+	return sl_bind(stmt, index, &v, kind, reason);
+}
+
+static sl_value
+vInt(int64_t i)
+{
+	sl_value v;
+
+	memset(&v, 0, sizeof v);
+	v.type = SL_INTEGER;
+	v.i = i;
+	return v;
+}
+
+static sl_value
+vFloat(double d)
+{
+	sl_value v;
+
+	memset(&v, 0, sizeof v);
+	v.type = SL_FLOAT;
+	v.d = d;
+	return v;
+}
+
+static sl_value
+vText(const void *p, size_t n, int enc)
+{
+	sl_value v;
+
+	memset(&v, 0, sizeof v);
+	v.type = SL_TEXT;
+	v.p = p;
+	v.n = n;
+	v.enc = enc;
+	return v;
+}
+
+static sl_value
+vBlob(const void *p, size_t n)
+{
+	sl_value v;
+
+	memset(&v, 0, sizeof v);
+	v.type = SL_BLOB;
+	v.p = p;
+	v.n = n;
+	return v;
+}
+
+/* binds v as ?1 of stmt and fetches one row: the row's text, or "E<answer>" */
+static const char *
+bindAndRead(int64_t stmt, sl_value v, int kind, int *answer, int *reason)
+{
+	static char out[1024];
+	sl_limits lim = limits(16, 0, 0, 0);
+	Sink k;
+	int rc;
+
+	*answer = sl_bind_start(stmt, 1);
+	if (*answer == 0) {
+		*answer = sl_bind(stmt, 1, &v, kind, reason);
+	}
+	sinkInit(&k);
+	rc = drain(stmt, &lim, &k, NULL, NULL);
+	snprintf(out, sizeof out, rc == SQLITE_DONE ? "%s" : "E", k.text != NULL ? k.text : "");
+	sinkFree(&k);
+	return out;
+}
+
+
+/*** Prepare (SPEC 3.7, 3.10.5) ***/
+
+/* walks a script from byte 0: the statements' rows; *count the statements */
+static void
+walk(int64_t db, const uint8_t *sql, size_t len, Sink *k, int *count, size_t *tails, int maxTails)
+{
+	size_t from = 0, tail;
+	int64_t err, h;
+	uint32_t info[8];
+	int guard = 0;
+
+	*count = 0;
+	while (guard++ < 1000) {
+		sl_limits lim = limits(256, 0, 0, 0);
+
+		h = sl_prepare(db, sql, len, from, 0, 0, &tail, &err, info);
+		if (h == 0) {
+			if (tail == from || tail >= len) {       /* nothing more (CS-M14: tail == from at a NUL) */
+				break;
+			}
+			from = tail;
+			continue;
+		}
+		if (!isHandle(h)) {
+			check(0, "walk: prepare at %zu answers %lld", from, (long long)h);
+			break;
+		}
+		check(tail > from, "walk: the tail %zu does not advance past %zu", tail, from);
+		drain(h, &lim, k, NULL, NULL);
+		sl_release(h);
+		if (*count < maxTails) {
+			tails[*count] = tail;
+		}
+		(*count)++;
+		from = tail;
+	}
+	check(guard < 1000, "walk: no end");
+}
+
+static void
+testPrepare(void)
+{
+	int64_t db = memoryDb(), h, err;
+	size_t tail, tails[8];
+	uint32_t info[8];
+	Sink k;
+	int count;
+	const char *s;
+	sl_error_t e;
+
+	ex(db, "CREATE TABLE t(i INTEGER, s TEXT); INSERT INTO t VALUES(1, 'a')");
+	/* scripts walked by offset */
+	sinkInit(&k);
+	s = " ;; SELECT 1; SELECT 2 -- c";
+	walk(db, (const uint8_t *)s, strlen(s), &k, &count, tails, 8);
+	check(count == 2 && strcmp(k.text, "1;2;") == 0 && tails[0] == 13, "prepare: script %d statements, %s, tail %zu", count,
+	      k.text, tails[0]);
+	dput(&answers, count);
+	dstr(&answers, k.text);
+	sinkFree(&k);
+	h = sl_prepare(db, (const uint8_t *)"-- only a comment", 17, 0, 0, 0, &tail, &err, info);
+	check(h == 0 && tail == 17, "prepare: a comment answers %lld, tail %zu", (long long)h, tail);
+	h = sl_prepare(db, (const uint8_t *)"  /* c */ ;", 11, 0, 0, 0, &tail, &err, info);
+	check(h == 0, "prepare: a comment and a semicolon answer %lld", (long long)h);
+	/* error offsets (U1 3.4), plus from */
+	h = sl_prepare(db, (const uint8_t *)"SELECT 1 FROM t WHERE i = = 2", 29, 0, 0, 0, &tail, &err, info);
+	check(h == SQLITE_ERROR && err == 26, "prepare: '= =' answers %lld at %lld", (long long)h, (long long)err);
+	dput(&answers, err);
+	h = sl_prepare(db, (const uint8_t *)"SELECT nocol FROM t", 19, 0, 0, 0, &tail, &err, info);
+	check(h == SQLITE_ERROR && err == 7, "prepare: nocol answers %lld at %lld", (long long)h, (long long)err);
+	h = sl_prepare(db, (const uint8_t *)"SELECT 1; SELECT nocol FROM t", 29, 10, 0, 0, &tail, &err, info);
+	check(h == SQLITE_ERROR && err == 17 && tail == 29, "prepare: from 10 answers %lld at %lld", (long long)h,
+	      (long long)err);
+	dput(&answers, err);
+	h = sl_prepare(db, (const uint8_t *)"SELECT \"nocol\" FROM t", 21, 0, 0, 0, &tail, &err, info);
+	check(h == SQLITE_ERROR && sl_last_error(db, &e) == 0 && strstr(e.message, "single-quotes") != NULL,
+	      "prepare: DQS=0 message %s", e.message);
+	/* Latin-1 and WideString scripts: byte tails converted to characters */
+	{
+		static const uint8_t latin1[] = "SELECT 'caf\xe9'; SELECT 'na\xefve'";
+		static const uint32_t wide[] = { 'S', 'E', 'L', 'E', 'C', 'T', ' ', '\'', 0x65E5, 0x672C, '\'', ';', ' ',
+		                                 'S', 'E', 'L', 'E', 'C', 'T', ' ', '2' };
+		uint8_t utf8[128];
+		size_t n = sl_utf8_encode_latin1(latin1, sizeof latin1 - 1, utf8);
+
+		sinkInit(&k);
+		walk(db, utf8, n, &k, &count, tails, 8);
+		check(count == 2 && sl_utf8_count(utf8, n, 0, tails[0]) == 14 && strcmp(k.text, "caf\xc3\xa9;na\xc3\xafve;") == 0,
+		      "prepare: Latin-1 script %d %s", count, k.text);
+		dstr(&answers, k.text);
+		sinkFree(&k);
+		n = sl_utf8_encode_wide(wide, sizeof wide / sizeof wide[0], utf8);
+		sinkInit(&k);
+		walk(db, utf8, n, &k, &count, tails, 8);
+		check(count == 2 && sl_utf8_count(utf8, n, 0, tails[0]) == 12, "prepare: wide script %d tail %zu", count,
+		      tails[0]);
+		dstr(&answers, k.text);
+		sinkFree(&k);
+	}
+	/* NUL (CS-M14): the tail stands still at the NUL, the walker stops */
+	{
+		static const uint8_t nul[] = "SELECT 1;\0SELECT 2";
+
+		sinkInit(&k);
+		walk(db, nul, sizeof nul - 1, &k, &count, tails, 8);
+		check(count == 1 && tails[0] == 9 && strcmp(k.text, "1;") == 0, "prepare: NUL script %d", count);
+		h = sl_prepare(db, nul, sizeof nul - 1, 9, 0, 0, &tail, &err, info);
+		check(h == 0 && tail == 9, "prepare: at the NUL answers %lld tail %zu", (long long)h, tail);
+		sinkFree(&k);
+	}
+	/* info words and misuse */
+	h = sl_prepare(db, (const uint8_t *)"SELECT 1, 2", 11, 0, 0, 0, &tail, &err, info);
+	check(isHandle(h) && info[2] == 2 && info[3] == 0 && info[4] == 1 && info[5] == 0, "prepare: info of SELECT");
+	sl_release(h);
+	h = sl_prepare(db, (const uint8_t *)"INSERT INTO t VALUES(?, ?)", 26, 0, SL_PREPARE_PERSISTENT, 0, &tail, &err, info);
+	check(isHandle(h) && info[2] == 0 && info[3] == 2 && info[4] == 0, "prepare: info of INSERT");
+	sl_release(h);
+	h = sl_prepare(db, (const uint8_t *)"EXPLAIN QUERY PLAN SELECT 1", 27, 0, 0, 0, &tail, &err, info);
+	check(isHandle(h) && info[5] == 2, "prepare: EXPLAIN QUERY PLAN %u", info[5]);
+	sl_release(h);
+	check(sl_prepare(db, (const uint8_t *)"SELECT 1", 8, 0, 8, 0, &tail, &err, info) == SL_E_OPTION, "prepare: flag 8");
+	check(sl_prepare(db, (const uint8_t *)"SELECT 1", 8, 9, 0, 0, &tail, &err, info) == SL_E_RANGE, "prepare: from > len");
+	check(sl_prepare(db ^ (INT64_C(1) << 20), (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info) == SL_E_NOTFOUND,
+	      "prepare: stale connection");
+	h = sl_prepare(db, (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info);
+	check(sl_prepare(h, (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info) == SL_E_KIND, "prepare: a statement as db");
+	check(sl_check(h, SL_KIND_STATEMENT) == 0 && sl_check(h, SL_KIND_CONNECTION) == SL_E_KIND, "prepare: kind");
+	sl_release(h);
+	/* statement info */
+	h = prep(db, "SELECT i AS n, s, i + 1 FROM t WHERE i = ?1 OR s = :r OR s = @s OR s = $b OR i = ?");
+	{
+		sl_stmt_info_t si;
+		size_t bytes;
+		const char *t;
+		char *x;
+		int reason;
+
+		check(sl_statement_info(h, &si) == 0 && si.columns == 3 && si.parameters == 5 && si.readOnly == 1 && si.busy == 0,
+		      "info: %u columns %u parameters", si.columns, si.parameters);
+		t = sl_statement_text(h, SL_STMT_COLUMN_NAME, 0, &bytes);
+		check(t != NULL && strcmp(t, "n") == 0 && bytes == 1, "info: column name");
+		t = sl_statement_text(h, SL_STMT_DECLTYPE, 0, &bytes);
+		check(t != NULL && strcmp(t, "INTEGER") == 0, "info: declared type");
+		check(sl_statement_text(h, SL_STMT_DECLTYPE, 2, &bytes) == NULL, "info: an expression has no type");
+		check(sl_statement_text(h, SL_STMT_COLUMN_NAME, 3, &bytes) == NULL, "info: column 3");
+		t = sl_statement_text(h, SL_STMT_PARAMETER_NAME, 1, &bytes);
+		check(t != NULL && strcmp(t, "?1") == 0, "info: ?1");
+		t = sl_statement_text(h, SL_STMT_PARAMETER_NAME, 3, &bytes);
+		check(t != NULL && strcmp(t, "@s") == 0, "info: @s");
+		check(sl_statement_text(h, SL_STMT_PARAMETER_NAME, 5, &bytes) == NULL, "info: anonymous ?");
+		t = sl_statement_text(h, SL_STMT_SQL, 0, &bytes);
+		check(t != NULL && strncmp(t, "SELECT i AS n", 13) == 0, "info: SQL");
+		check(sl_bind_start(h, 5) == 0 && bindOne(h, 1, vInt(7), 0, &reason) == 0, "info: bind");
+		x = sl_expanded_sql(h, &bytes);
+		check(x != NULL && strstr(x, "i = 7") != NULL, "info: expanded %s", x != NULL ? x : "NULL");
+		sl_free(x);
+		check(sl_statement_columns(h) == 3, "info: columns");
+	}
+	sl_release(h);
+	/* TABLE_FULL at a lowered maximum */
+	{
+		uint32_t size = sl_test_table_size();
+		int64_t *hs = malloc((size + 1) * sizeof *hs);
+		uint32_t n = 0;
+
+		sl_test_set_max_handles(size);
+		while (n <= size && isHandle(hs[n] = sl_prepare(db, (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info))) {
+			n++;
+		}
+		check(n < size && hs[n] == SL_TABLE_FULL, "prepare: TABLE_FULL after %u answers %lld", n, (long long)hs[n]);
+		dput(&answers, hs[n]);
+		while (n > 0) {
+			sl_release(hs[--n]);
+		}
+		free(hs);
+		sl_test_set_max_handles(0);
+	}
+	sl_release(db);
+}
+
+
+/*** Binds (SPEC 3.12, CS-M5) ***/
+
+static void
+testBinds(void)
+{
+	int64_t db = memoryDb(), st, two;
+	int answer, reason;
+	const char *s;
+	sl_info_t info;
+
+	sl_info(&info);
+	st = prep(db, "SELECT ?1, typeof(?1)");
+	{
+		static const int64_t ints[] = { INT64_MIN, INT64_MAX, (INT64_C(1) << 60) - 1, INT64_C(1) << 60, -(INT64_C(1) << 60),
+		                                0, -1 };
+		static const char *const texts[] = { "-9223372036854775808|integer;", "9223372036854775807|integer;",
+		                                     "1152921504606846975|integer;", "1152921504606846976|integer;",
+		                                     "-1152921504606846976|integer;", "0|integer;", "-1|integer;" };
+		int i;
+
+		for (i = 0; i < 7; i++) {
+			s = bindAndRead(st, vInt(ints[i]), 0, &answer, &reason);
+			check(answer == 0 && strcmp(s, texts[i]) == 0, "binds: %lld reads %s", (long long)ints[i], s);
+			dstr(&answers, s);
+		}
+	}
+	s = bindAndRead(st, vFloat((double)NAN), 0, &answer, &reason);
+	check(answer == SL_BAD_VALUE && reason == 3 && strcmp(s, "NULL|null;") == 0, "binds: NaN answers %d reason %d, %s",
+	      answer, reason, s);
+	dput(&answers, answer);
+	s = bindAndRead(st, vFloat(1.0 / 0.0), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "inf|real;") == 0, "binds: +Inf reads %s", s);
+	s = bindAndRead(st, vFloat(-1.0 / 0.0), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "-inf|real;") == 0, "binds: -Inf reads %s", s);
+	s = bindAndRead(st, vFloat(1.5), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "1.5|real;") == 0, "binds: 1.5 reads %s", s);
+	{
+		int64_t r = memoryDb(), ins, sel;
+		Sink k;
+		sl_limits lim = limits(16, 0, 0, 0);
+
+		ex(r, "CREATE TABLE r(x REAL)");
+		ins = prep(r, "INSERT INTO r VALUES(?1)");
+		sl_bind_start(ins, 1);
+		bindOne(ins, 1, vFloat(-0.0), 0, &reason);
+		sinkInit(&k);
+		check(drain(ins, &lim, &k, NULL, NULL) == SQLITE_DONE, "binds: -0.0 insert");
+		sinkFree(&k);
+		sel = prep(r, "SELECT x, typeof(x) FROM r");
+		sinkInit(&k);
+		drain(sel, &lim, &k, NULL, NULL);
+		check(strcmp(k.text, "0|real;") == 0, "binds: -0.0 in a REAL column reads %s", k.text);
+		dstr(&answers, k.text);
+		sinkFree(&k);
+		sl_release(r);
+	}
+	/* text: UTF-8 with a NUL, Latin-1, UTF-32 */
+	sl_release(st);
+	st = prep(db, "SELECT hex(?1), typeof(?1), length(CAST(?1 AS BLOB))");
+	s = bindAndRead(st, vText("ab\0cd", 5, SL_ENC_UTF8), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "6162006364|text|5;") == 0, "binds: text with NUL reads %s", s);
+	s = bindAndRead(st, vText("caf\xe9", 4, SL_ENC_LATIN1), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "636166C3A9|text|5;") == 0, "binds: Latin-1 reads %s", s);
+	dstr(&answers, s);
+	s = bindAndRead(st, vText("cafe", 4, SL_ENC_LATIN1), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "63616665|text|4;") == 0, "binds: ASCII reads %s", s);
+	{
+		static const uint32_t w[] = { 0x65E5, 0x672C, 0x1F600 }, sur[] = { 'a', 0xD800 }, big[] = { 0x110000 };
+
+		s = bindAndRead(st, vText(w, 3, SL_ENC_UTF32), 0, &answer, &reason);
+		check(answer == 0 && strcmp(s, "E697A5E69CACF09F9880|text|10;") == 0, "binds: UTF-32 reads %s", s);
+		dstr(&answers, s);
+		s = bindAndRead(st, vText(sur, 2, SL_ENC_UTF32), 0, &answer, &reason);
+		check(answer == SL_BAD_VALUE && reason == 4, "binds: a surrogate answers %d reason %d", answer, reason);
+		s = bindAndRead(st, vText(big, 1, SL_ENC_UTF32), 0, &answer, &reason);
+		check(answer == SL_BAD_VALUE && reason == 4 && strcmp(s, "|null|NULL;") == 0, "binds: 0x110000 answers %d, %s",
+		      answer, s);
+		dput(&answers, answer);
+		s = bindAndRead(st, vText(w, 0, SL_ENC_UTF32), 0, &answer, &reason);
+		check(answer == 0 && strcmp(s, "|text|0;") == 0, "binds: empty UTF-32 reads %s", s);
+	}
+	/* ByteArrays: a BLOB, or UTF-8 TEXT after validation (kind 1) */
+	s = bindAndRead(st, vBlob("\x00\xff", 2), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "00FF|blob|2;") == 0, "binds: blob reads %s", s);
+	s = bindAndRead(st, vBlob(NULL, 0), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "|blob|0;") == 0, "binds: empty blob reads %s", s);
+	s = bindAndRead(st, vBlob("\xc3\xa9", 2), 1, &answer, &reason);
+	check(answer == 0 && strcmp(s, "C3A9|text|2;") == 0, "binds: kind 1 reads %s", s);
+	s = bindAndRead(st, vBlob("a\xc3", 2), 1, &answer, &reason);
+	check(answer == SL_BAD_UTF8 && reason == 5, "binds: invalid kind 1 answers %d reason %d", answer, reason);
+	dput(&answers, answer);
+	check(sl_bind_start(st, 1) == 0 && bindOne(st, 1, vInt(1), 1, &reason) == SL_E_OPTION
+	      && bindOne(st, 1, vInt(1), 2, &reason) == SL_E_OPTION, "binds: kinds");
+	{
+		sl_value bad;
+
+		memset(&bad, 0, sizeof bad);
+		bad.type = SL_BAD;
+		bad.i = 2;
+		s = bindAndRead(st, bad, 0, &answer, &reason);
+		check(answer == SL_BAD_VALUE && reason == 2, "binds: an integer outside int64 answers %d reason %d", answer, reason);
+	}
+	check(sl_bind_start(st, 2) == SL_E_OPTION, "binds: parameter count mismatch");
+	sl_release(st);
+	st = prep(db, "SELECT length(zeroblob(?1)), typeof(zeroblob(?1))");
+	s = bindAndRead(st, vInt(1000), 0, &answer, &reason);
+	check(answer == 0 && strcmp(s, "1000|blob;") == 0, "binds: zeroblob(?) reads %s", s);
+	sl_release(st);
+	/* nothing stays bound after a failure */
+	two = prep(db, "SELECT ?1, ?2");
+	check(sl_bind_start(two, 2) == 0 && bindOne(two, 1, vInt(5), 0, &reason) == 0
+	      && bindOne(two, 2, vFloat((double)NAN), 0, &reason) == SL_BAD_VALUE, "binds: the second fails");
+	{
+		Sink k;
+		sl_limits lim = limits(16, 0, 0, 0);
+
+		sinkInit(&k);
+		drain(two, &lim, &k, NULL, NULL);
+		check(strcmp(k.text, "NULL|NULL;") == 0, "binds: after a failed bind %s", k.text);
+		sinkFree(&k);
+	}
+	/* ownership (CS-M5): an owned buffer refused by SQLite is freed once (ASan) */
+	{
+		static const char latin[] = "\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9";
+		static const uint32_t wide[20] = { 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5 };
+
+		check(sl_bind_start(two, 2) == 0 && bindOne(two, 99, vText(latin, 20, SL_ENC_LATIN1), 0, &reason) == SQLITE_RANGE,
+		      "ownership: index 99 answers 25");
+		check(sl_bind_start(two, 2) == 0 && bindOne(two, 0, vText(wide, 20, SL_ENC_UTF32), 0, &reason) == SQLITE_RANGE,
+		      "ownership: index 0 answers 25");
+		sl_set_limit(db, SL_LIMIT_LENGTH, 10);     /* SQLite makes it 30, its SQLITE_MIN_LENGTH */
+		check(sl_set_limit(db, SL_LIMIT_LENGTH, -1) == 30, "ownership: LENGTH 10 gives %lld",
+		      (long long)sl_set_limit(db, SL_LIMIT_LENGTH, -1));
+		check(sl_bind_start(two, 2) == 0 && bindOne(two, 1, vText(latin, 20, SL_ENC_LATIN1), 0, &reason) == SQLITE_TOOBIG,
+		      "ownership: Latin-1 over LENGTH answers 18");
+		check(sl_bind_start(two, 2) == 0 && bindOne(two, 1, vText(wide, 20, SL_ENC_UTF32), 0, &reason) == SQLITE_TOOBIG,
+		      "ownership: UTF-32 over LENGTH answers 18");
+		sl_bind_start(two, 2);
+		answer = bindOne(two, 1, vText("0123456789012345678901234567890123456789", 40, SL_ENC_UTF8), 0, &reason);
+		check(answer == SQLITE_TOOBIG, "ownership: UTF-8 over LENGTH answers %d", answer);
+		dput(&answers, SQLITE_TOOBIG);
+		sl_set_limit(db, SL_LIMIT_LENGTH, info.limitCaps[SL_LIMIT_LENGTH]);
+	}
+	sl_release(two);
+	sl_release(db);
+}
+
+
+/*** Values (SPEC 3.11) ***/
+
+static void
+testValues(void)
+{
+	int64_t db = memoryDb(), st;
+	Sink k;
+	sl_limits lim = limits(16, 0, 0, 0);
+	sl_fetch_result r;
+	const char *s;
+	int rc;
+	uint64_t replaced0 = stat1(SL_STAT_UTF8_REPLACED);
+
+	s = q(db, "SELECT 1, -1152921504606846976, 1152921504606846975, 1152921504606846976, 9223372036854775807,"
+	          " -9223372036854775808, 9223372036854775807 + 1, typeof(9223372036854775807 + 1), 0.0 / 0.0");
+	check(strcmp(s, "1|-1152921504606846976|1152921504606846975|1152921504606846976|9223372036854775807|"
+	                "-9223372036854775808|9.2233720368547758e+18|real|NULL;") == 0, "values: integers %s", s);
+	dstr(&answers, s);
+	s = q(db, "SELECT 1.5, 1e300, 1e-300, 4.9406564584124654e-324, -0.0, 3.4e38, 1.2e-38");
+	check(strcmp(s, FLOATS_EXPECTED) == 0, "values: floats %s", s);
+	dstr(&answers, s);
+	s = q(db, "SELECT CAST(x'6162006364' AS TEXT), x'', zeroblob(3), NULL, 'caf\xc3\xa9', '\xe6\x97\xa5'");
+	check(strcmp(s, "ab\\x00cd|x''|x'000000'|NULL|caf\xc3\xa9|\xe6\x97\xa5;") == 0, "values: text and blobs %s", s);
+	dstr(&answers, s);
+	/* classes and character counts */
+	st = prep(db, "SELECT 'abc', 'caf\xc3\xa9', '\xe6\x97\xa5\xe6\x9c\xac', CAST(x'61fffe62c3' AS TEXT)");
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SQLITE_DONE && r.rows == 1 && (r.flags & SL_FETCH_REPLACED) != 0
+	      && strcmp(k.text, "abc|caf\xc3\xa9|\xe6\x97\xa5\xe6\x9c\xac|a\xef\xbf\xbd\xef\xbf\xbd" "b\xef\xbf\xbd;") == 0,
+	      "values: replace mode answers %d flags %#x %s", rc, r.flags, k.text);
+	check(stat1(SL_STAT_UTF8_REPLACED) - replaced0 == 3, "values: %llu bytes replaced",
+	      (unsigned long long)(stat1(SL_STAT_UTF8_REPLACED) - replaced0));
+	dstr(&answers, k.text);
+	sinkFree(&k);
+	sl_release(st);
+	/* strict mode: -5 with the column, the rows before it valid, the statement reset */
+	st = prep(db, "SELECT x, 'ok' FROM (SELECT 'a' AS x UNION ALL SELECT CAST(x'ff' AS TEXT) UNION ALL SELECT 'c')");
+	lim.textMode = SL_TEXT_STRICT;
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SL_BAD_UTF8 && r.rows == 1 && r.utf8Column == 1 && (r.flags & SL_FETCH_RESET) != 0
+	      && strcmp(k.text, "a|ok;") == 0, "values: strict answers %d after %u rows, column %u", rc, r.rows, r.utf8Column);
+	dput(&answers, rc);
+	sinkFree(&k);
+	/* raw mode: bytes */
+	lim.textMode = SL_TEXT_RAW;
+	sinkInit(&k);
+	rc = drain(st, &lim, &k, NULL, NULL);
+	check(rc == SQLITE_DONE && strcmp(k.text, "raw:a|raw:ok;raw:\xff|raw:ok;raw:c|raw:ok;") == 0, "values: raw mode %s",
+	      k.text);
+	dstr(&answers, k.text);
+	sinkFree(&k);
+	lim.textMode = 3;
+	check(sl_fetch(st, &lim, sinkRow, &k, &r) == SL_E_OPTION, "values: text mode 3");
+	sl_release(st);
+	sl_release(db);
+}
+
+
+/*** Batches, the pending row, DONE and BUSY (SPEC 3.7) ***/
+
+static const char *batchSetup =
+	"CREATE TABLE b(a INTEGER, b INTEGER, c REAL, d TEXT, e TEXT, f BLOB);"
+	"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) "
+	"INSERT INTO b SELECT i, i + 2305843009213693952, i * 1e300, 'row' || i, char(233, 945 + i % 20), "
+	"CASE WHEN i % 5 = 0 THEN NULL ELSE CAST(printf('%016d', i) AS BLOB) END FROM n";
+
+static void
+testBatches(void)
+{
+	int64_t db = memoryDb(), st;
+	Sink ref, k;
+	sl_limits lim;
+	sl_fetch_result r;
+	static const uint32_t rows[] = { 1, 16, 256, 4096 };
+	static const uint64_t caps[] = { 1, 100, 10000, 0 };
+	int i, j, rc, calls;
+	uint32_t e0;
+
+	check(ex(db, batchSetup) == SQLITE_OK, "batches: setup %s", sqlite3_errmsg(raw(db)));
+	st = prep(db, "SELECT * FROM b ORDER BY a");
+	lim = limits(4096, 0, 0, 0);
+	sinkInit(&ref);
+	check(drain(st, &lim, &ref, NULL, NULL) == SQLITE_DONE && ref.rows == 1000, "batches: reference %u rows", ref.rows);
+	dstr(&answers, ref.text);
+	for (i = 0; i < 4; i++) {
+		for (j = 0; j < 4; j++) {
+			calls = 0;
+			lim = limits(rows[i], caps[j], 0, 0);
+			sinkInit(&k);
+			rc = drain(st, &lim, &k, &calls, &r);
+			check(rc == SQLITE_DONE && k.len == ref.len && memcmp(k.text, ref.text, ref.len) == 0,
+			      "batches: %u rows, cap %llu differ", rows[i], (unsigned long long)caps[j]);
+			if (caps[j] == 1) {
+				check(calls == 1001, "batches: cap 1 took %d calls", calls);     /* a row larger than the cap comes alone */
+			}
+			dput(&answers, calls);
+			sinkFree(&k);
+		}
+	}
+	/* DONE resets: the next fetch starts again; the execution counter moves, never 0 */
+	lim = limits(10, 0, 0, 0);
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	e0 = r.execution;
+	check(rc == SQLITE_ROW && r.rows == 10 && (r.flags & SL_FETCH_MAX_ROWS) != 0 && e0 != 0
+	      && strncmp(k.text, ref.text, k.len) == 0, "batches: restart after DONE");
+	sinkFree(&k);
+	sl_reset(st, 0);
+	sinkInit(&k);
+	check(sl_fetch(st, &lim, sinkRow, &k, &r) == SQLITE_ROW && r.execution == e0 + 1, "batches: reset moves the execution");
+	sinkFree(&k);
+	sl_release(st);
+	sinkFree(&ref);
+
+	/* the sink refusing the n-th allocation of a 3-row x 6-column batch:
+	   no row lost or duplicated, NEED_GC with k >= 1, SL_E_NOMEM with k = 0 */
+	st = prep(db, "SELECT * FROM b ORDER BY a LIMIT 3");
+	lim = limits(3, 0, 0, 0);
+	sinkInit(&ref);
+	drain(st, &lim, &ref, NULL, NULL);
+	{
+		int needGc = 0, noMemory = 0, n;
+
+		for (n = 1; n <= 16; n++) {
+			int guard = 0;
+
+			sinkInit(&k);
+			k.refuseAt = n;
+			do {
+				rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+				if (rc == SL_NEED_GC) {
+					needGc++;
+					check(r.rows >= 1 && (r.flags & SL_FETCH_PENDING) != 0, "pending: NEED_GC with %u rows", r.rows);
+				} else if (rc == SL_E_NOMEM) {
+					noMemory++;
+				}
+			} while (rc != SQLITE_DONE && guard++ < 20);
+			check(rc == SQLITE_DONE && k.len == ref.len && strcmp(k.text, ref.text) == 0, "pending: refusing %d: %s", n,
+			      k.text);
+			sinkFree(&k);
+		}
+		check(needGc == 10 && noMemory == 5, "pending: %d NEED_GC, %d failures", needGc, noMemory);
+		dput(&answers, needGc);
+		dput(&answers, noMemory);
+	}
+	sinkFree(&ref);
+	sl_release(st);
+	sl_release(db);
+}
+
+/* sql on db through the engine: the answer of one fetch call of up to 100 rows */
+static int
+fetchOnce(int64_t st, sl_fetch_result *r, Sink *k)
+{
+	sl_limits lim = limits(100, 0, 0, 0);
+
+	return sl_fetch(st, &lim, sinkRow, k, r);
+}
+
+static void
+testBusy(void)
+{
+	int64_t a, b, ins, sel, com, ret;
+	sl_fetch_result r;
+	Sink k;
+	int rc;
+	const char *s;
+
+	/* rollback journal: a writer's BEGIN IMMEDIATE, the other's insert answers 5 at once, not reset */
+	removeFile("busy.db");
+	a = openFile("busy.db", SL_OPEN_CREATE, NULL);
+	b = openFile("busy.db", 0, NULL);
+	ex(a, "CREATE TABLE t(x)");
+	ex(a, "BEGIN IMMEDIATE");
+	ins = prep(b, "INSERT INTO t VALUES(1)");
+	sinkInit(&k);
+	rc = fetchOnce(ins, &r, &k);
+	check(rc == SQLITE_BUSY && r.elapsedUs < 50000 && (r.flags & SL_FETCH_RESET) == 0 && (r.flags & SL_FETCH_BUSY_AFTER_ROWS) == 0,
+	      "busy: insert answers %d in %llu us, flags %#x", rc, (unsigned long long)r.elapsedUs, r.flags);
+	dput(&answers, rc);
+	check(fetchOnce(ins, &r, &k) == SQLITE_BUSY, "busy: again");
+	ex(a, "COMMIT");
+	check(fetchOnce(ins, &r, &k) == SQLITE_DONE, "busy: after the commit");
+	sl_release(ins);
+
+	/* CS-M8 (a): INSERT ... RETURNING of 3 rows whose commit is busy: bit 8 */
+	ex(b, "BEGIN; SELECT count(*) FROM t");
+	ret = prep(a, "INSERT INTO t VALUES (1),(2),(3) RETURNING x");
+	rc = fetchOnce(ret, &r, &k);
+	check(rc == SQLITE_BUSY && r.rows == 3 && (r.flags & SL_FETCH_BUSY_AFTER_ROWS) != 0 && r.autocommitBefore == 1,
+	      "busy: RETURNING answers %d after %u rows, flags %#x", rc, r.rows, r.flags);
+	dput(&answers, rc);
+	dput(&answers, r.rows);
+	ex(b, "COMMIT");
+	sl_release(ret);
+	sinkFree(&k);
+
+	/* CS-M8 (c): two deferred transactions that both read then write */
+	ex(a, "BEGIN; SELECT count(*) FROM t");
+	ex(b, "BEGIN; SELECT count(*) FROM t");
+	ins = prep(b, "INSERT INTO t VALUES(9)");
+	com = prep(b, "COMMIT");
+	sel = prep(a, "INSERT INTO t VALUES(8)");
+	sinkInit(&k);
+	check(fetchOnce(ins, &r, &k) == SQLITE_DONE, "deadlock: b's insert");
+	check(fetchOnce(sel, &r, &k) == SQLITE_BUSY && r.autocommitBefore == 0, "deadlock: a's insert");
+	check(fetchOnce(com, &r, &k) == SQLITE_BUSY, "deadlock: b's commit");
+	check(fetchOnce(sel, &r, &k) == SQLITE_BUSY, "deadlock: a's insert again");
+	check(fetchOnce(com, &r, &k) == SQLITE_BUSY, "deadlock: b's commit again");
+	sl_reset(sel, 0);         /* as transaction: does before its ROLLBACK */
+	check(ex(a, "ROLLBACK") == SQLITE_OK, "deadlock: a's rollback");
+	check(fetchOnce(com, &r, &k) == SQLITE_DONE && r.autocommitAfter == 1, "deadlock: b commits after a's rollback");
+	s = q(a, "SELECT group_concat(x) FROM t");
+	/* the RETURNING rows were rolled back when their statement was released after its busy commit */
+	check(strcmp(s, "1,9;") == 0, "deadlock: rows %s", s);
+	dstr(&answers, s);
+	sinkFree(&k);
+	sl_release(ins);
+	sl_release(com);
+	sl_release(sel);
+	sl_release(a);
+	sl_release(b);
+
+	/* WAL: a reader keeps its snapshot during a write, sees the commit after; CS-M8 (b): 517 */
+	removeFile("wal.db");
+	a = openFile("wal.db", SL_OPEN_CREATE, NULL);
+	b = openFile("wal.db", 0, NULL);
+	s = q(a, "PRAGMA journal_mode=WAL");
+	check(strcmp(s, "wal;") == 0, "wal: journal mode %s", s);
+	ex(a, "CREATE TABLE t(x); INSERT INTO t VALUES(1)");
+	ex(b, "BEGIN");
+	s = q(b, "SELECT count(*) FROM t");
+	check(strcmp(s, "1;") == 0, "wal: b reads %s", s);
+	check(ex(a, "INSERT INTO t VALUES(2)") == SQLITE_OK, "wal: a writes during b's read");
+	s = q(b, "SELECT count(*) FROM t");
+	check(strcmp(s, "1;") == 0, "wal: b keeps its snapshot: %s", s);
+	ins = prep(b, "INSERT INTO t VALUES(3)");
+	sinkInit(&k);
+	for (rc = 0; rc < 3; rc++) {
+		int answer = fetchOnce(ins, &r, &k);
+
+		check(answer == SQLITE_BUSY_SNAPSHOT, "wal: a write on a stale snapshot answers %d (try %d)", answer, rc + 1);
+		dput(&answers, answer);
+	}
+	sinkFree(&k);
+	sl_release(ins);
+	ex(b, "ROLLBACK");
+	s = q(b, "SELECT count(*) FROM t");
+	check(strcmp(s, "2;") == 0, "wal: b reads the commit afterwards: %s", s);
+	sl_release(a);
+	sl_release(b);
+}
+
+
+/*** Review cases of revision 2 (CS-M2, CS-M3, CS-M7, CS-M9, CS-m5, CS-M1's refusal) ***/
+
+static void
+testColumnsChanged(void)
+{
+	int64_t a = memoryDb(), st, b;
+	Sink k;
+	sl_fetch_result r;
+	sl_limits lim = limits(10, 0, 0, 0);
+	int rc, i, reason;
+	size_t bytes;
+	const char *s;
+
+	/* ALTER TABLE ADD COLUMN on the same connection, between prepare and the first step */
+	ex(a, "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 2),(3, 4)");
+	st = prep(a, "SELECT * FROM t");
+	ex(a, "ALTER TABLE t ADD COLUMN c DEFAULT 'n'");
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SL_COLUMNS_CHANGED && r.rows == 0 && (r.flags & SL_FETCH_PENDING) != 0 && sl_statement_columns(st) == 3,
+	      "columns: ADD COLUMN answers %d, %lld columns", rc, (long long)sl_statement_columns(st));
+	dput(&answers, rc);
+	rc = drain(st, &lim, &k, NULL, NULL);
+	check(rc == SQLITE_DONE && strcmp(k.text, "1|2|n;3|4|n;") == 0, "columns: then %s", k.text);
+	dstr(&answers, k.text);
+	sinkFree(&k);
+	/* RENAME COLUMN: same count, other names */
+	ex(a, "ALTER TABLE t RENAME COLUMN a TO z");
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	s = sl_statement_text(st, SL_STMT_COLUMN_NAME, 0, &bytes);
+	check(rc == SL_COLUMNS_CHANGED && s != NULL && strcmp(s, "z") == 0, "columns: RENAME answers %d, %s", rc, s);
+	check(drain(st, &lim, &k, NULL, NULL) == SQLITE_DONE && k.rows == 2, "columns: rows after RENAME");
+	sinkFree(&k);
+	sl_release(st);
+	/* a re-prepare with the same names and types (a LIKE pattern rebound) is not a change */
+	ex(a, "CREATE TABLE l(a, b); INSERT INTO l VALUES(1, 'xa'),(2, 'ya'),(3, 'xya')");
+	st = prep(a, "SELECT a FROM l WHERE b LIKE ?1 ORDER BY a");
+	for (i = 0; i < 4; i++) {
+		static const char *const pattern[] = { "x%", "y%", "xy%", "%a" };
+		static const char *const expected[] = { "1;3;", "2;", "3;", "1;2;3;" };
+
+		sl_bind_start(st, 1);
+		bindOne(st, 1, vText(pattern[i], strlen(pattern[i]), SL_ENC_UTF8), 0, &reason);
+		sinkInit(&k);
+		rc = drain(st, &lim, &k, NULL, NULL);
+		check(rc == SQLITE_DONE && strcmp(k.text, expected[i]) == 0, "columns: LIKE %s answers %d, %s", pattern[i], rc,
+		      k.text);
+		sinkFree(&k);
+	}
+	sl_release(st);
+	sl_release(a);
+	/* three columns added by another connection */
+	removeFile("cc.db");
+	a = openFile("cc.db", SL_OPEN_CREATE, NULL);
+	b = openFile("cc.db", 0, NULL);
+	ex(a, "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 2)");
+	st = prep(a, "SELECT * FROM t");
+	ex(b, "ALTER TABLE t ADD COLUMN c; ALTER TABLE t ADD COLUMN d; ALTER TABLE t ADD COLUMN e DEFAULT 5");
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SL_COLUMNS_CHANGED && r.rows == 0 && sl_statement_columns(st) == 5, "columns: other connection answers %d",
+	      rc);
+	rc = drain(st, &lim, &k, NULL, NULL);
+	check(rc == SQLITE_DONE && strcmp(k.text, "1|2|NULL|NULL|5;") == 0, "columns: other connection then %s", k.text);
+	sinkFree(&k);
+	sl_release(st);
+	sl_release(a);
+	sl_release(b);
+}
+
+static void
+testGrowthUnderDeadline(void)
+{
+	int64_t x = memoryDb(), y = memoryDb(), st, *many;
+	Sink k;
+	sl_fetch_result r;
+	sl_limits lim = limits(100, 0, 0, 10000);
+	int rc, i, n = 0;
+	uint32_t size0 = sl_test_table_size();
+
+	st = prep(x, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200000) SELECT i FROM c");
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SQLITE_ROW && r.rows == 100, "growth: first batch");
+	n = (int)size0 + 100 > 2000 ? (int)size0 + 100 : 2000;     /* enough to make the table grow */
+	many = malloc((size_t)n * sizeof *many);
+	for (i = 0; i < n; i++) {
+		many[i] = prep(y, "SELECT 1");
+	}
+	check(sl_test_table_size() > size0, "growth: the table did not grow (%u)", sl_test_table_size());
+	lim = limits(4096, 0, 1, 10000);
+	rc = drain(st, &lim, &k, NULL, &r);
+	check(rc == SQLITE_DONE && k.rows == 200000 && k.sorted, "growth: %u rows after the growth, answer %d", k.rows, rc);
+	dput(&answers, k.rows);
+	sinkFree(&k);
+	for (i = 0; i < n; i++) {
+		sl_release(many[i]);
+	}
+	free(many);
+	sl_release(st);
+	sl_release(x);
+	sl_release(y);
+}
+
+static void
+testNullText(void)
+{
+	int64_t db, st, prev;
+	unsigned nulls;
+	Sink k;
+	sl_fetch_result r;
+	sl_limits lim = limits(10, 0, 0, 0);
+	int rc;
+
+	removeFile("u16.db");
+	db = openFile("u16.db", SL_OPEN_CREATE, NULL);
+	check(ex(db, "PRAGMA encoding='UTF-16le'; CREATE TABLE t(a); INSERT INTO t VALUES('x');"
+	             "INSERT INTO t VALUES(printf('%.*c', 12000000, 'x'))") == SQLITE_OK,
+	      "null text: setup %s", sqlite3_errmsg(raw(db)));
+	prev = sl_set_heap_limit(INT64_C(64) << 20);
+	st = prep(db, "SELECT a, a, a FROM t ORDER BY rowid");
+	sinkInit(&k);
+	nulls = sl_test_null_conversions();
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(sl_test_null_conversions() == nulls + 1, "null text (CS-M7): the step failed, not the conversion");
+	check(rc == SQLITE_NOMEM && r.rows == 1 && !k.sawEmptyText && strcmp(k.text, "x|x|x;") == 0
+	      && (r.flags & SL_FETCH_RESET) != 0, "null text (CS-M7): answers %d after %u rows%s", rc, r.rows,
+	      k.sawEmptyText ? ", an empty text delivered" : "");
+	dput(&answers, rc);
+	sinkFree(&k);
+	sl_release(st);
+	sl_set_heap_limit(prev);
+	sl_release(db);
+	removeFile("u16.db");
+}
+
+static void
+testLostTransaction(void)
+{
+	int64_t db, st, prev;
+	Sink k;
+	sl_fetch_result r;
+	sl_limits lim = limits(10, 0, 0, 0);
+	int rc;
+	const char *s;
+
+	removeFile("lt.db");
+	db = openFile("lt.db", SL_OPEN_CREATE, NULL);
+	ex(db, "CREATE TABLE t(x)");
+	/* a timeout inside BEGIN rolls back the whole transaction */
+	ex(db, "BEGIN; INSERT INTO t VALUES(1)");
+	st = prep(db, "INSERT INTO t WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 50000000) SELECT i FROM c");
+	lim.timeoutMs = 20;
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SL_TIMEOUT && r.autocommitBefore == 0 && r.autocommitAfter == 1
+	      && (r.flags & (SL_FETCH_DEADLINE | SL_FETCH_RESET)) == (SL_FETCH_DEADLINE | SL_FETCH_RESET) && r.callbacks > 0,
+	      "lost (timeout): answers %d, autocommit %d -> %d, flags %#x", rc, r.autocommitBefore, r.autocommitAfter, r.flags);
+	dput(&answers, rc);
+	s = q(db, "SELECT count(*) FROM t");
+	check(strcmp(s, "0;") == 0, "lost (timeout): %s rows", s);
+	sl_release(st);
+	lim.timeoutMs = 0;
+	/* single-row NOMEM loses it, multi-row NOMEM keeps it */
+	prev = sl_set_heap_limit(INT64_C(8) << 20);
+	ex(db, "BEGIN; INSERT INTO t VALUES(1)");
+	st = prep(db, "INSERT INTO t VALUES(randomblob(20000000))");
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SQLITE_NOMEM && r.autocommitBefore == 0 && r.autocommitAfter == 1, "lost (NOMEM, one row): %d, %d -> %d",
+	      rc, r.autocommitBefore, r.autocommitAfter);
+	sl_release(st);
+	ex(db, "BEGIN; INSERT INTO t VALUES(1)");
+	st = prep(db, "INSERT INTO t SELECT randomblob(20000000)");
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SQLITE_NOMEM && r.autocommitBefore == 0 && r.autocommitAfter == 0, "lost (NOMEM, SELECT): %d, %d -> %d",
+	      rc, r.autocommitBefore, r.autocommitAfter);
+	dput(&answers, r.autocommitAfter);
+	sl_release(st);
+	ex(db, "ROLLBACK");
+	sl_set_heap_limit(prev);
+	/* single-row FULL loses it */
+	ex(db, "DELETE FROM t; VACUUM; PRAGMA max_page_count=60");
+	ex(db, "BEGIN; INSERT INTO t VALUES(1)");
+	st = prep(db, "INSERT INTO t VALUES(randomblob(400000))");
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check((rc & 0xFF) == SQLITE_FULL && r.autocommitBefore == 0 && r.autocommitAfter == 1, "lost (FULL): %d, %d -> %d", rc,
+	      r.autocommitBefore, r.autocommitAfter);
+	dput(&answers, rc);
+	sl_release(st);
+	sinkFree(&k);
+	sl_release(db);
+}
+
+static void
+testStaleAndBackupDestination(void)
+{
+	int64_t x = memoryDb(), z = memoryDb(), st, before, backup;
+	Sink k;
+	sl_fetch_result r;
+	sl_limits lim = limits(1, 0, 0, 0);
+	size_t tail;
+	int64_t err;
+	uint32_t info[8], e;
+	int rc, reason;
+	sqlite3_backup *raw0;
+
+	ex(x, "CREATE TABLE t(a); INSERT INTO t VALUES(1),(2),(3)");
+	/* a rebind between two fetches makes the cursor stale (CS-m5) */
+	st = prep(x, "SELECT a FROM t WHERE a > ?1 ORDER BY a");
+	sl_bind_start(st, 1);
+	bindOne(st, 1, vInt(0), 0, &reason);
+	sinkInit(&k);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	e = r.execution;
+	check(rc == SQLITE_ROW && e != 0, "stale: first fetch");
+	lim.execution = e;
+	check(sl_fetch(st, &lim, sinkRow, &k, &r) == SQLITE_ROW, "stale: same execution");
+	sl_bind_start(st, 1);
+	bindOne(st, 1, vInt(1), 0, &reason);
+	rc = sl_fetch(st, &lim, sinkRow, &k, &r);
+	check(rc == SL_STALE_CURSOR && r.rows == 0 && k.rows == 2, "stale: after a rebind answers %d", rc);
+	dput(&answers, rc);
+	lim.execution = 0;
+	check(sl_fetch(st, &lim, sinkRow, &k, &r) == SQLITE_ROW && strcmp(k.text, "1;2;2;") == 0, "stale: a new cursor %s",
+	      k.text);
+	sinkFree(&k);
+	sl_release(st);
+	/* the destination of a live backup refuses every statement call (CS-M1) */
+	before = prep(x, "SELECT a FROM t");
+	raw0 = sqlite3_backup_init(raw(x), "main", raw(z), "main");
+	backup = sl_test_adopt(SL_KIND_BACKUP, raw0, x, z);
+	check(isHandle(backup), "backup destination: adopt");
+	check(sl_prepare(x, (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info) == SL_BACKUP_DESTINATION,
+	      "backup destination: prepare");
+	sinkInit(&k);
+	check(sl_fetch(before, &lim, sinkRow, &k, &r) == SL_BACKUP_DESTINATION && k.rows == 0, "backup destination: fetch");
+	check(sl_reset(before, 1) == SL_BACKUP_DESTINATION && sl_bind_start(before, 0) == SL_BACKUP_DESTINATION,
+	      "backup destination: reset and bind");
+	{
+		int64_t onSource = sl_prepare(z, (const uint8_t *)"SELECT 1", 8, 0, 0, 0, &tail, &err, info);
+
+		check(isHandle(onSource), "backup source: prepare answers %lld", (long long)onSource);
+		sl_release(onSource);
+	}
+	sl_release(backup);
+	check(sl_fetch(before, &lim, sinkRow, &k, &r) == SQLITE_ROW, "backup destination: after the backup");
+	sinkFree(&k);
+	sl_release(before);
+	sl_release(x);
+	sl_release(z);
+	dput(&answers, SL_BACKUP_DESTINATION);
+}
+
+
+/*** Files and extensions through the engine ***/
+
+static void
+testFiles(void)
+{
+	/* DEFENSIVE refuses journal_mode=OFF: the mode stays delete */
+	static const char *const modes[] = { "delete", "truncate", "persist", "memory", "wal", "off" };
+	static const char *const answered[] = { "delete", "truncate", "persist", "memory", "wal", "delete" };
+	int i;
+	char name[64], sql[128];
+	const char *s;
+	int64_t db, st;
+	Sink k;
+	sl_limits lim;
+
+	for (i = 0; i < 6; i++) {
+		snprintf(name, sizeof name, "jm-%s.db", modes[i]);
+		removeFile(name);
+		db = openFile(name, SL_OPEN_CREATE, NULL);
+		snprintf(sql, sizeof sql, "PRAGMA journal_mode=%s", modes[i]);
+		s = q(db, sql);
+		check(strncmp(s, answered[i], strlen(answered[i])) == 0, "files: journal mode %s answers %s", modes[i], s);
+		dstr(&answers, s);
+		check(strcmp(q(db, "CREATE TABLE t(x)"), "") == 0 && strcmp(q(db, "BEGIN"), "") == 0
+		      && strcmp(q(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100) INSERT INTO t SELECT i FROM c"), "") == 0
+		      && strcmp(q(db, "COMMIT"), "") == 0, "files: %s writes", modes[i]);
+		sl_release(db);
+		db = openFile(name, 0, NULL);
+		s = q(db, "PRAGMA integrity_check");
+		check(strcmp(s, "ok;") == 0, "files: %s integrity %s", modes[i], s);
+		s = q(db, "SELECT count(*), sum(x) FROM t");
+		check(strcmp(s, "100|5050;") == 0, "files: %s rows %s", modes[i], s);
+		dstr(&answers, s);
+		sl_release(db);
+	}
+	/* a spilling ORDER BY with a 512 KiB cache, then VACUUM */
+	removeFile("sort.db");
+	db = openFile("sort.db", SL_OPEN_CREATE, NULL);
+	q(db, "PRAGMA cache_size=-512");
+	q(db, "CREATE TABLE s(x INTEGER, pad TEXT)");
+	q(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100000) "
+	      "INSERT INTO s SELECT (i * 7919) % 100003, printf('%.40c', 'p') FROM c");
+	st = prep(db, "SELECT x FROM s ORDER BY x");
+	lim = limits(4096, 0, 0, 0);
+	sinkInit(&k);
+	check(drain(st, &lim, &k, NULL, NULL) == SQLITE_DONE && k.rows == 100000 && k.sorted, "files: spilling sort %u rows",
+	      k.rows);
+	sinkFree(&k);
+	sl_release(st);
+	s = q(db, "VACUUM");
+	check(strcmp(s, "") == 0, "files: VACUUM %s", s);
+	s = q(db, "PRAGMA integrity_check");
+	check(strcmp(s, "ok;") == 0, "files: integrity after VACUUM %s", s);
+	sl_release(db);
+	removeFile("sort.db");
+}
+
+static void
+testExtensions(void)
+{
+	int64_t db = memoryDb();
+	const char *s;
+
+	q(db, "CREATE VIRTUAL TABLE d USING fts5(body, tokenize='porter unicode61')");
+	q(db, "INSERT INTO d VALUES('he was running home'),('she runs fast'),('a walk')");
+	s = q(db, "SELECT rowid, highlight(d, 0, '[', ']') FROM d WHERE d MATCH 'run' ORDER BY rowid");
+	check(strcmp(s, "1|he was [running] home;2|she [runs] fast;") == 0, "extensions: fts5 %s", s);
+	dstr(&answers, s);
+	s = q(db, "SELECT count(*) FROM d WHERE d MATCH 'run' AND bm25(d) < 0");
+	check(strcmp(s, "2;") == 0, "extensions: bm25 %s", s);
+	q(db, "CREATE VIRTUAL TABLE g USING fts5(body, tokenize='trigram')");
+	q(db, "INSERT INTO g VALUES('Smalltalk is talking'),('nothing')");
+	s = q(db, "SELECT body FROM g WHERE body LIKE '%talk%'");
+	check(strcmp(s, "Smalltalk is talking;") == 0, "extensions: trigram %s", s);
+	q(db, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)");
+	q(db, "INSERT INTO r VALUES(1, 0, 10),(2, 20, 30)");
+	s = q(db, "SELECT id FROM r WHERE x1 >= 5 AND x0 <= 25 ORDER BY id");
+	check(strcmp(s, "1;2;") == 0, "extensions: rtree %s", s);
+	s = q(db, "SELECT sqrt(2), pi(), log10(100), mod(7, 3), json_extract('[1,{\"a\":2}]', '$[1].a')");
+	check(strcmp(s, "1.4142135623730951|3.1415926535897931|2|1|2;") == 0, "extensions: math and json %s", s);
+	dstr(&answers, s);
+	sl_release(db);
+	/* a UTF-16 database file made by this build reads */
+	removeFile("u16f.db");
+	db = openFile("u16f.db", SL_OPEN_CREATE, NULL);
+	q(db, "PRAGMA encoding='UTF-16le'");
+	q(db, "CREATE TABLE t(a)");
+	q(db, "INSERT INTO t VALUES('h\xc3\xa9llo \xe6\x97\xa5\xe6\x9c\xac')");
+	sl_release(db);
+	db = openFile("u16f.db", SL_OPEN_READONLY, NULL);
+	s = q(db, "SELECT a, length(a) FROM t");
+	check(strcmp(s, "h\xc3\xa9llo \xe6\x97\xa5\xe6\x9c\xac|8;") == 0, "extensions: UTF-16 file %s", s);
+	s = q(db, "PRAGMA encoding");
+	check(strcmp(s, "UTF-16le;") == 0, "extensions: encoding %s", s);
+	sl_release(db);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -1118,6 +2383,18 @@ main(int argc, char **argv)
 	testMemory();
 	testMmap();
 	testText();
+	testPrepare();
+	testBinds();
+	testValues();
+	testBatches();
+	testBusy();
+	testColumnsChanged();
+	testGrowthUnderDeadline();
+	testNullText();
+	testLostTransaction();
+	testStaleAndBackupDestination();
+	testFiles();
+	testExtensions();
 	sl_stats(s);
 	check(s[SL_STAT_BUGS] == 0, "stats: %llu plugin bugs", (unsigned long long)s[SL_STAT_BUGS]);
 	check(s[SL_STAT_CLOSE_FALLBACKS] == 0, "stats: %llu close fallbacks", (unsigned long long)s[SL_STAT_CLOSE_FALLBACKS]);

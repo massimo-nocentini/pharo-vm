@@ -81,6 +81,8 @@ typedef struct {
 	uint32_t live[SL_KINDS];     /* live children by kind */
 	uint32_t backupDestinations; /* live backups writing into this connection */
 	int uri;                     /* opened with SL_OPEN_URI */
+	int64_t attached;            /* the plugin's ATTACHED limit (0 at open: no ATTACH of a file); SQLite's
+	                                own limit is max(1, attached), see slConn.c */
 	uint32_t index;              /* its slot */
 } sl_conn;
 
@@ -140,6 +142,11 @@ SL_API int sl_progress(void *conn);
 SL_API int sl_busy(void *conn, int count);
 SL_API void sl_arm(sl_conn *c, int64_t stmt, uint32_t timeoutMs);
 SL_API void sl_disarm(sl_conn *c);
+
+
+/*** Statements (slStmt.c) ***/
+
+SL_API void sl_stmt_shutdown(void);               /* frees the row buffer */
 
 
 /*** The authorizer (slFunc.c, SPEC 3.15) ***/
