@@ -494,6 +494,59 @@ jobs:
           fi
           grep -q ' primitiveScan$' <<<"$exported" || { echo "libPCRE2Plugin.so does not export primitiveScan"; exit 1; }
 
+      # The SQLitePlugin (C, cmake/sqlite.cmake): SQLite 3.54.1 (FTS5,
+      # R*Tree, math, session; THREADSAFE=0), static and hidden, with an
+      # engine of its own.  tests/ci-load.st (on the VMMaker image, no
+      # package: it compiles its own primitive methods) checks primitiveInfo
+      # and its compile options, opens a file database in SQLITE_PROBE_DIR
+      # (the file system and its locks are what differ per platform; the
+      # directory is made first, or the open answers 14), writes and reads
+      # Latin-1 and wide text in a transaction, switches to WAL and back,
+      # runs FTS5 and sqrt, checks that ATTACH is refused, stops a
+      # time-sliced endless CTE after 3 calls (no call over 1 s) and checks
+      # a released handle.  The licence must be in the zip, next to the
+      # plugin, and be SQLite's (not another notice of the same name); the
+      # plugin must export its primitives and none of SQLite's or the
+      # engine's names, import no sqlite3_ name (a system libsqlite3) and no
+      # pthread_ one (THREADSAFE=0), and need no newer glibc than the VM and
+      # its libraries already do.  The tables are read into variables first:
+      # grep -q in a pipe under pipefail could fail the condition by a
+      # SIGPIPE
+      - name: Load the SQLitePlugin of the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() { "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SQLitePlugin/tests/ci-load.st; }
+          mkdir -p "$RUNNER_TEMP/sqlite-probe"
+          SQLITE_PROBE_DIR="$RUNNER_TEMP/sqlite-probe" probe | tee "$RUNNER_TEMP/sqlite.txt"
+          grep -q '^SQLitePlugin native 3\.54\.1 1 ok' "$RUNNER_TEMP/sqlite.txt"
+          for f in libSQLitePlugin.so LICENSE.sqlite-plugin; do
+            test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
+          done
+          first=$(head -n 1 "$RUNNER_TEMP/vm/lib/LICENSE.sqlite-plugin")
+          test "$first" = 'SQLite 3.54.1 is in the public domain.' || { echo "LICENSE.sqlite-plugin starts with '$first'"; exit 1; }
+          exported=$(nm -D --defined-only "$RUNNER_TEMP/vm/lib/libSQLitePlugin.so")
+          if grep -Eq ' (sqlite3|sqlite3session|sqlite3changeset|sqlite3changegroup|sl)_' <<<"$exported"; then
+            grep -E ' (sqlite3|sqlite3session|sqlite3changeset|sqlite3changegroup|sl)_' <<<"$exported" | head -n 20
+            echo "libSQLitePlugin.so exports names of SQLite or the engine"; exit 1
+          fi
+          grep -q ' primitiveStep$' <<<"$exported" || { echo "libSQLitePlugin.so does not export primitiveStep"; exit 1; }
+          imported=$(nm -D --undefined-only "$RUNNER_TEMP/vm/lib/libSQLitePlugin.so")
+          if grep -Eq ' (sqlite3_|pthread_)' <<<"$imported"; then
+            grep -E ' (sqlite3_|pthread_)' <<<"$imported" | head -n 20
+            echo "libSQLitePlugin.so imports names of SQLite or pthread"; exit 1
+          fi
+          # the newest GLIBC_ version a file needs (none for a script)
+          glibc() { objdump -T "$1" 2>/dev/null | { grep -o 'GLIBC_[0-9.]*' || true; } | sort -uV | tail -n 1; }
+          plugin=$(glibc "$RUNNER_TEMP/vm/lib/libSQLitePlugin.so")
+          floor=$(for f in "$RUNNER_TEMP/vm/pharo" "$RUNNER_TEMP/vm/lib/pharo" "$RUNNER_TEMP/vm/lib/"*.so*; do
+                    case "$f" in *libSQLitePlugin.so) ;; *) glibc "$f" ;; esac
+                  done | sort -uV | tail -n 1)
+          test -n "$plugin" && test -n "$floor" || { echo "no GLIBC_ versions read"; exit 1; }
+          newest=$(printf '%s\n%s\n' "$plugin" "$floor" | sort -V | tail -n 1)
+          test "$newest" = "$floor" || { echo "libSQLitePlugin.so needs $plugin, the VM and its libraries only $floor"; exit 1; }
+          echo "libSQLitePlugin.so needs $plugin, the VM and its libraries $floor"
+
       # The CairoPlugin (C, and the C++ engine of the SimdUTFPlugin for its
       # text, cmake/plugins.cmake): bound to the libcairo of the zip that the
       # image's FFI loads (one library, the same instance), it must draw a
@@ -1018,6 +1071,38 @@ jobs:
             echo "libPCRE2Plugin.dylib exports names of PCRE2, sljit or the engine"; exit 1
           fi
           grep -q ' _primitiveScan$' <<<"$exported" || { echo "libPCRE2Plugin.dylib does not export primitiveScan"; exit 1; }
+
+      # As on Linux: the probe with a file database in SQLITE_PROBE_DIR (the
+      # unix VFS with macOS's locking styles, docs/SQLite.md), the plugin in
+      # Contents/MacOS/Plugins and SQLite's licence in Contents/Resources;
+      # no exported name of SQLite or the engine and no imported sqlite3_
+      # name (the system's libsqlite3); Mach-O names carry a leading
+      # underscore.  The glibc check is Linux's only
+      - name: Load the SQLitePlugin of the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() { "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SQLitePlugin/tests/ci-load.st; }
+          mkdir -p "$RUNNER_TEMP/sqlite-probe"
+          SQLITE_PROBE_DIR="$RUNNER_TEMP/sqlite-probe" probe | tee "$RUNNER_TEMP/sqlite.txt"
+          grep -q '^SQLitePlugin native 3\.54\.1 1 ok' "$RUNNER_TEMP/sqlite.txt"
+          dylib=$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libSQLitePlugin.dylib
+          test -f "$dylib" || { echo "missing libSQLitePlugin.dylib"; exit 1; }
+          licence=$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/LICENSE.sqlite-plugin
+          test -f "$licence" || { echo "missing LICENSE.sqlite-plugin"; exit 1; }
+          first=$(head -n 1 "$licence")
+          test "$first" = 'SQLite 3.54.1 is in the public domain.' || { echo "LICENSE.sqlite-plugin starts with '$first'"; exit 1; }
+          exported=$(nm -gU "$dylib")
+          if grep -Eq ' _+(sqlite3|sqlite3session|sqlite3changeset|sqlite3changegroup|sl)_' <<<"$exported"; then
+            grep -E ' _+(sqlite3|sqlite3session|sqlite3changeset|sqlite3changegroup|sl)_' <<<"$exported" | head -n 20
+            echo "libSQLitePlugin.dylib exports names of SQLite or the engine"; exit 1
+          fi
+          grep -q ' _primitiveStep$' <<<"$exported" || { echo "libSQLitePlugin.dylib does not export primitiveStep"; exit 1; }
+          imported=$(nm -u "$dylib")
+          if grep -Eq '(^| )_+sqlite3_' <<<"$imported"; then
+            grep -E '(^| )_+sqlite3_' <<<"$imported" | head -n 20
+            echo "libSQLitePlugin.dylib imports names of SQLite"; exit 1
+          fi
 
       # As on Linux: the CairoPlugin bound to the libcairo of the zip (the
       # pinned cairo), in Contents/MacOS/Plugins with the other plugins, and
@@ -1599,6 +1684,28 @@ jobs:
           $first = Get-Content "$vm\LICENSE.pcre2-plugin" -TotalCount 1
           if ($first -ne 'PCRE2 Licence') { "LICENSE.pcre2-plugin starts with '$first'"; exit 1 }
 
+      # As on Linux, with the same PATH, on x64 and on arm64: the probe with
+      # a file database in SQLITE_PROBE_DIR (the win32 VFS, LockFileEx),
+      # made first.  The plugin is SQLitePlugin.dll, or libSQLitePlugin.dll
+      # as MinGW names it, with SQLite's licence next to it
+      - name: Load the SQLitePlugin of the zip
+        shell: pwsh
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\sqlite-probe" | Out-Null
+          $env:SQLITE_PROBE_DIR = "$env:RUNNER_TEMP\sqlite-probe"
+          $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SQLitePlugin/tests/ci-load.st
+          $code = $LASTEXITCODE
+          $out | Set-Content "$env:RUNNER_TEMP\sqlite.txt"
+          $out
+          if ($code -ne 0) { exit $code }
+          if (-not ($out -match '^SQLitePlugin native 3\.54\.1 1 ok')) { exit 1 }
+          if (-not ((Test-Path "$vm\SQLitePlugin.dll") -or (Test-Path "$vm\libSQLitePlugin.dll"))) { "missing SQLitePlugin.dll"; exit 1 }
+          if (-not (Test-Path "$vm\LICENSE.sqlite-plugin")) { "missing LICENSE.sqlite-plugin"; exit 1 }
+          $first = Get-Content "$vm\LICENSE.sqlite-plugin" -TotalCount 1
+          if ($first -ne 'SQLite 3.54.1 is in the public domain.') { "LICENSE.sqlite-plugin starts with '$first'"; exit 1 }
+
       # The tables of the DLL (MSYS2's shell, LLVM's objdump of clang:p, else
       # binutils'): it exports primitiveScan, and neither exports nor imports
       # a name of PCRE2, sljit or the engine (a forgotten PCRE2_STATIC would
@@ -1617,6 +1724,24 @@ jobs:
             echo "$(basename "$dll") exports or imports names of PCRE2, sljit or the engine"; exit 1
           fi
           grep -q 'primitiveScan' <<<"$tables" || { echo "$(basename "$dll") does not export primitiveScan"; exit 1; }
+
+      # The tables of the SQLitePlugin's DLL, as the PCRE2Plugin's: it
+      # exports primitiveStep, and neither exports nor imports a name of
+      # SQLite or the engine (a wrong SQLITE_API would dllexport SQLite's
+      # API; an import would mean a system DLL such as winsqlite3.dll)
+      - name: Check the exports of the SQLitePlugin
+        run: |
+          set -euo pipefail
+          t=$(cygpath -u "$RUNNER_TEMP")
+          dll=$t/vm/SQLitePlugin.dll
+          test -f "$dll" || dll=$t/vm/libSQLitePlugin.dll
+          objdump=$(command -v llvm-objdump || command -v objdump) || { echo "no objdump"; exit 1; }
+          tables=$("$objdump" -p "$dll")
+          if grep -Eq '\b(sqlite3|sqlite3session|sqlite3changeset|sqlite3changegroup|sl)_' <<<"$tables"; then
+            grep -E '\b(sqlite3|sqlite3session|sqlite3changeset|sqlite3changegroup|sl)_' <<<"$tables" | head -n 20
+            echo "$(basename "$dll") exports or imports names of SQLite or the engine"; exit 1
+          fi
+          grep -q '\bprimitiveStep\b' <<<"$tables" || { echo "$(basename "$dll") does not export primitiveStep"; exit 1; }
 
       # As on Linux, with the same PATH: the CairoPlugin (CairoPlugin.dll, or
       # libCairoPlugin.dll as MinGW names it) bound to the libcairo of the
@@ -1880,10 +2005,11 @@ jobs:
       # plugins/SimdUTFPlugin/simdutf.st, plugins/TimSortPlugin/timsort.st,
       # plugins/UtilsPlugin/vm-plugins-primitives.st,
       # plugins/CMarkPlugin/cmark-gfm.st,
-      # plugins/SimdCSVPlugin/simdcsv.st and
-      # plugins/PCRE2Plugin/pcre2.st, the Smalltalk code that lanes 68, 69,
-      # 71, 73, 74, 75, 77, 79 and 87 of wasm-check load; 74 the packages of
-      # the CairoPlugin, from vm-plugins-primitives.st too)
+      # plugins/SimdCSVPlugin/simdcsv.st,
+      # plugins/PCRE2Plugin/pcre2.st and
+      # plugins/SQLitePlugin/sqlite.st, the Smalltalk code that lanes 68,
+      # 69, 71, 73, 74, 75, 77, 79, 87 and 88 of wasm-check load; 74 the
+      # packages of the CairoPlugin, from vm-plugins-primitives.st too)
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
