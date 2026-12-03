@@ -196,8 +196,14 @@ suites do: [ :packageName |
 				, result passedCount printString , ' skipped ' , result skippedCount printString , ' failed '
 				, result failureCount printString , ' errors ' , result errorCount printString , ' ('
 				, (ms // 1000) printString , ' s)'.
-			result failures do: [ :each | problems add: 'failure ' , each printString ].
-			result errors do: [ :each | problems add: 'error ' , each printString ].
+			"(each failure and error with its message, from running the test once more: or that it passed then)"
+			(result failures asArray , result errors asArray) do: [ :each |
+				| kind message |
+				kind := (result failures includes: each) ifTrue: [ 'failure ' ] ifFalse: [ 'error ' ].
+				message := [ each runCase. 'passed when run again' ]
+					on: TestFailure , Error
+					do: [ :exception | exception class name , ': ' , (exception messageText ifNil: [ '' ]) asString ].
+				problems add: kind , each printString , ' (' , message , ')' ].
 			(mode = 'native' and: [ result runCount = 0 ]) ifTrue: [
 				problems add: packageName , ' ran no test (' , result skippedCount printString , ' skipped)' ].
 			run := run + result runCount.
