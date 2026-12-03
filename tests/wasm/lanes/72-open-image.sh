@@ -9,7 +9,7 @@
 # why (not a zip or not a whole one, damaged or encrypted entries, other
 # methods, a split zip, no image or several, a 32-bit image or none), and
 # the drops of files on a page.  It zips and opens the stock image of the
-# build too (WASM_DIR/image/stock), and so the zips of WASM_DIR/downloads
+# build too (WASM_DIR/image/stock), and so the Pharo*.zip of WASM_DIR/downloads
 # and those that OPEN_ZIPS names (paths separated by colons, such as Pharo
 # downloads of files.pharo.org).  It needs no VM, and is stopped after
 # WASM_CHECK_TIMEOUT (120) seconds.

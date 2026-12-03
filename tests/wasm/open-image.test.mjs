@@ -12,7 +12,7 @@
 // another method, a split zip, no image or several, a 32-bit image or none.
 // Then the drops of files on a page, on an EventTarget.  With WASM_DIR, it
 // also zips the stock image of the build (WASM_DIR/image/stock) as
-// files.pharo.org does, and opens it; and so every zip of WASM_DIR/downloads
+// files.pharo.org does, and opens it; and so every Pharo*.zip of WASM_DIR/downloads
 // and of OPEN_ZIPS (paths separated by colons, such as the Pharo 12 and 15
 // downloads of files.pharo.org).  Prints every check and their count, and
 // exits with status 1 if any fails.  Lane 72
@@ -271,7 +271,9 @@ else console.log('# skip: no WASM_DIR/image/stock/Pharo.image');
 
 const zips = [];
 if (wasmDir && fs.existsSync(path.join(wasmDir, 'downloads')))
-  for (const f of fs.readdirSync(path.join(wasmDir, 'downloads'))) if (f.endsWith('.zip')) zips.push(path.join(wasmDir, 'downloads', f));
+  // (only the Pharo images: the other archives there are those of the
+  // dependencies, such as sqlite-amalgamation-*.zip, which hold no image)
+  for (const f of fs.readdirSync(path.join(wasmDir, 'downloads'))) if (/^Pharo.*\.zip$/.test(f)) zips.push(path.join(wasmDir, 'downloads', f));
 for (const f of (process.env.OPEN_ZIPS || '').split(':').filter(Boolean)) zips.push(path.resolve(f));
 for (const z of zips) await check('a Pharo zip: ' + z, async () => {
   const t0 = performance.now();
