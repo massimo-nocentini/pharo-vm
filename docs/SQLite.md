@@ -420,26 +420,26 @@ Its lanes:
 | `fuzz` | `tests/fuzz_engine.c`, libFuzzer with ASan and UBSan: random SQL from a small grammar and random bytes, random binds, limits, text modes, batch sizes, slices and forced allocation failures, random changesets |
 | `cross-win` | compile only, `clang --target=x86_64-w64-mingw32` and `aarch64-w64-mingw32` with MSYS2's headers: `sqlite3.c`, the engine, the glue after `windowsNames.h`; no `.drectve` export in any object |
 
-The run of 2026-12-03 with `--sqlite-src`, `--emsdk`, `--mingw-headers` and `--vm-build` (Linux x86_64, clang 18, gcc, Emscripten 6.0.10) passed every lane in 324 s:
+The run of 2026-12-03 with `--sqlite-src`, `--emsdk`, `--mingw-headers` and `--vm-build` (Linux x86_64, clang 18, gcc, Emscripten 6.0.10) passed every lane in 331 s (the rerun after the decisions of 2026-12-03: fast `unhex`/`trim`, exact classes, the ATTACH grant):
 
 - the static rules R1 to R7, R10, R13 and V;
-- `engine` 1,203,938 checks, `engine-gcc`, `engine-uchar` and `engine-asan` 1,203,931 each, `engine-wasm` 1,203,779 (NODERAWFS) and 1,203,772 (MEMFS) (the rerun after the review fixes), 0 failures, the digests of the answers equal in every lane;
+- `engine` 1,306,966 checks, `engine-gcc`, `engine-uchar` and `engine-asan` 1,306,959 each, `engine-wasm` 1,306,807 (NODERAWFS) and 1,306,800 (MEMFS), 0 failures (103,000 calls of `unhex`/`trim`/`ltrim`/`rtrim` equal to SQLite's in each), the digests of the answers equal in every lane;
 - `stack-native` and `stack-wasm`: 37 cases each, 0 failures (the deepest native case 1,561,248 bytes of 2 MiB, the three nested chains); both controls overflowed (signal 11; RangeError);
 - `fuzzcheck`: 0 errors out of 46,391 tests in each of its four builds (native and WebAssembly, upstream's options and the plugin's, 8 to 18 s each);
 - `sessionfuzz`: 339 cases, 0 crashes, natively and on WebAssembly;
 - `speedtest1`: the same verification hash natively and on WebAssembly (14.4 s and 41.4 s);
-- `glue`: `gluetest` 223,993 checks (shared) and 224,066 (builtin), 0 failures, each with 100,000 random calls;
+- `glue`: `gluetest` 224,533 checks (shared) and 224,606 (builtin), 0 failures, each with 100,000 random calls;
 - `symbols`: exactly the 72 names, no SQLite or pthread import, GLIBC_2.38, for the plugin of the test and the one of the VM build;
-- `fuzz`: 58,095 runs in 61 s, clean;
+- `fuzz`: 51,727 runs in 61 s, clean;
 - `cross-win`: x86_64 and aarch64, `sqlite3.c`, the engine and the glue, 0 warnings, the DLL glue's object exporting exactly the 72 names.
 
-The Smalltalk tests, `SQLite-Tests`: 191 tests in 19 classes (`SQLiteOpenTest`, `SQLiteValuesTest`, `SQLiteStatementTest`, `SQLiteCursorTest`, `SQLiteTransactionTest`, `SQLiteTimeoutTest`, `SQLiteBusyTest`, `SQLiteConcurrencyTest`, `SQLiteLifecycleTest`, `SQLitePersistenceTest`, `SQLiteBackupTest`, `SQLiteBlobTest`, `SQLiteSerializeTest`, `SQLiteSessionTest`, `SQLiteExtensionsTest`, `SQLiteChecklistTest` (the behaviours that Pharo-SQLite3's tests check, rewritten for this API), `SQLitePrimitiveContractTest`, `SQLitePackageTest`, `SQLiteUnavailableTest`).
+The Smalltalk tests, `SQLite-Tests`: 195 tests in 19 classes (`SQLiteOpenTest`, `SQLiteValuesTest`, `SQLiteStatementTest`, `SQLiteCursorTest`, `SQLiteTransactionTest`, `SQLiteTimeoutTest`, `SQLiteBusyTest`, `SQLiteConcurrencyTest`, `SQLiteLifecycleTest`, `SQLitePersistenceTest`, `SQLiteBackupTest`, `SQLiteBlobTest`, `SQLiteSerializeTest`, `SQLiteSessionTest`, `SQLiteExtensionsTest`, `SQLiteChecklistTest` (the behaviours that Pharo-SQLite3's tests check, rewritten for this API), `SQLitePrimitiveContractTest`, `SQLitePackageTest`, `SQLiteUnavailableTest`).
 Every connection of the tests has a timeout of 10 s and a busy timeout of 1 s, and every wait and retry loop has a deadline: the test watchdog of Pharo cannot stop a test while the VM is inside a primitive.
 `SQLitePackageTest` checks that no method of an `SQLite*` package sends one of the 17 selectors whose literals the regex override tests of vm-plugins-primitives.st harvest as patterns, so that SQL, LIKE and GLOB literals never reach Rx.
 `sh plugins/SQLitePlugin/tests/run-st-tests.sh <vm-dir> <image>` loads `Core Tests` into a copy of the image and runs them, with `SQLITE_EXPECT_PLUGIN=yes|no` (yes by default when `<vm-dir>` or its `lib/` has the plugin, so that a run where everything skipped cannot pass), and leaves a JUnit file.
-On 2026-12-03, with the native VM of this branch, on copies of Pharo 12, 13, 14 and 15 images: 191 run and 191 passed on each (about 7 s); with a VM without the plugin (`SQLITE_EXPECT_PLUGIN=no`), 18 passed and 173 skipped ("SQLitePlugin not available") on each.
+On 2026-12-03, with the native VM of this branch, on copies of Pharo 12, 13, 14 and 15 images: 195 run and 195 passed on each (about 9 s); with a VM without the plugin (`SQLITE_EXPECT_PLUGIN=no`), 18 passed and 177 skipped ("SQLitePlugin not available") on each.
 
-Lane 88 of `make wasm-check` runs the probe, the load, `SQLite-Tests`, the 40 MiB export and import, the deep shapes, the slice and timeout checks in the node VM and the tests again in pharo-web (docs/WebAssembly.md): on 2026-12-03 its 9 checks passed in 21 s (189 tests run and 2 skipped, in node and in pharo-web; the 40 MiB database exported in 219 ms and imported in 23 ms in node; 37 deep shapes; the slice's slowest later call 3 ms against the threshold of 200 ms; `count(DISTINCT)` cut after 102 ms by a timeout of 100 ms), after a `make wasm-check` of 21 min whose other 37 lanes passed (83-bloc skipped: no Bloc image).
+Lane 88 of `make wasm-check` runs the probe, the load, `SQLite-Tests`, the 40 MiB export and import, the deep shapes, the slice and timeout checks in the node VM and the tests again in pharo-web (docs/WebAssembly.md): on 2026-12-03 its 9 checks passed in 21 s (189 tests run and 2 skipped, in node and in pharo-web; the 40 MiB database exported in 219 ms and imported in 23 ms in node; 37 deep shapes; the slice's slowest later call 3 ms against the threshold of 200 ms; `count(DISTINCT)` cut after 102 ms by a timeout of 100 ms), after a `make wasm-check` of 21 min whose other 37 lanes passed (83-bloc skipped: no Bloc image); rerun alone after the decisions of the same day (an incremental `make wasm`), 9 checks in 23 s, 193 tests run and 2 skipped in each VM, `count(DISTINCT)` cut after 101 ms.
 
 ## Benchmarks
 
