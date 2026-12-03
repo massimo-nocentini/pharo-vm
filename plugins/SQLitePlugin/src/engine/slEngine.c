@@ -232,3 +232,59 @@ sl_set_heap_limit(int64_t bytes)
 	sqlite3_hard_heap_limit64(bytes == 0 || bytes > SL_HEAP_CAP ? SL_HEAP_CAP : bytes);
 	return previous;
 }
+
+
+/*** The glue's C buffers (SPEC 3.9: they come from SQLite's allocator, so
+     the hard heap limit counts them; the glue itself never calls malloc,
+     rule R1).  sl_free (slStmt.c) gives them back. ***/
+
+SL_API void *
+sl_alloc(size_t n)
+{
+	return n > (size_t)INT64_MAX ? NULL : sqlite3_malloc64(n == 0 ? 1 : (sqlite3_uint64)n);
+}
+
+SL_API int
+sl_text_utf8(const void *units, size_t n, int enc, uint8_t **out, size_t *bytes)
+{
+	int64_t size;
+	size_t bad = 0;
+	uint8_t *buffer;
+
+	*out = NULL;
+	*bytes = 0;
+	if (units == NULL && n != 0) {
+		return SL_E_OPTION;
+	}
+	switch (enc) {
+	case SL_ENC_UTF8:
+		size = (int64_t)n;
+		break;
+	case SL_ENC_LATIN1:
+		size = (int64_t)sl_utf8_size_latin1(units, n);
+		break;
+	case SL_ENC_UTF32:
+		if ((size = sl_utf8_size_wide(units, n, &bad)) < 0) {
+			return SL_BAD_VALUE;
+		}
+		break;
+	default:
+		return SL_E_OPTION;
+	}
+	if ((buffer = sl_alloc((size_t)size + 1)) == NULL) {
+		return SQLITE_NOMEM;
+	}
+	if (enc == SL_ENC_UTF8) {
+		if (n != 0) {
+			memcpy(buffer, units, n);
+		}
+	} else if (enc == SL_ENC_LATIN1) {
+		sl_utf8_encode_latin1(units, n, buffer);
+	} else {
+		sl_utf8_encode_wide(units, n, buffer);
+	}
+	buffer[size] = 0;
+	*out = buffer;
+	*bytes = (size_t)size;
+	return 0;
+}

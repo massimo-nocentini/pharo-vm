@@ -8,10 +8,14 @@
  * (SL_BACKUP_DESTINATION, CS-M1: using the destination between two steps
  * made the next sqlite3_backup_step dereference NULL); a backup init in
  * either role on such a connection is refused too.  A step that answers
- * DONE or a fatal error ends that: SQLite then never touches the
- * destination again (sqlite3_backup_step returns the sticky code at once),
- * so the slot is marked finished and the destination is usable before the
- * image releases the handle.  A step copies 1..1024 pages: a whole database
+ * DONE or a fatal error ends that: the engine calls sqlite3_backup_finish at
+ * once and keeps the slot as a finished husk that answers the same code,
+ * remaining and page count to later steps, so the destination is usable
+ * before the image releases the handle.  Finishing later would not be safe:
+ * sqlite3_backup_finish rolls back the destination's B-tree (p->pDest) even
+ * after DONE, and a deserialize (or a DETACH) of that schema in between
+ * frees it (heap-use-after-free under ASan, found by gluetest's random
+ * calls in work package 6).  A step copies 1..1024 pages: a whole database
  * in one call (-1) would be one uninterruptible call with no progress
  * callback (CS-m13, CS-m14); 1024 pages are at most 64 MiB.
  *
@@ -116,15 +120,27 @@ sl_backup_step(int64_t backup, int64_t pages, sl_backup_info *out)
 	}
 	start = sl_clock_us();
 	s = &sl_slots[index];
+	if (s->finished) {           /* finished by an earlier step: its answer again */
+		out->remaining = s->backupRemaining;
+		out->pageCount = s->backupPages;
+		SL_LEAVE();
+		return s->backupCode;
+	}
 	rc = sqlite3_backup_step(s->obj, (int)pages);
 	out->remaining = sqlite3_backup_remaining(s->obj);
 	out->pageCount = sqlite3_backup_pagecount(s->obj);
-	out->elapsedUs = (uint64_t)(sl_clock_us() - start);
-	if (fatal(rc) && !s->finished) {
-		/* DONE or an error: SQLite never touches the destination again */
+	if (fatal(rc)) {
+		/* DONE or an error: finished now, while the destination is as the
+		   backup left it (see the header) */
+		sqlite3_backup_finish(s->obj);
+		s->obj = NULL;
 		s->finished = 1;
+		s->backupCode = rc;
+		s->backupRemaining = out->remaining;
+		s->backupPages = out->pageCount;
 		sl_conn_of((uint32_t)index)->backupDestinations--;
 	}
+	out->elapsedUs = (uint64_t)(sl_clock_us() - start);
 	SL_LEAVE();
 	return rc;
 }

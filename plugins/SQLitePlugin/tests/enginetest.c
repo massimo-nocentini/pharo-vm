@@ -2461,6 +2461,14 @@ testBackups(void)
 	rc = sl_fetch(before, &lim, sinkRow, &k, &r);
 	check(rc != SL_BACKUP_DESTINATION, "backup: the earlier statement after DONE answers %d", rc);
 	sinkFree(&k);
+	/* the backup was finished at DONE: replacing the destination's schema
+	   before the release is safe (WP6: sqlite3_backup_finish would have
+	   rolled back the freed B-tree), and a later step answers DONE again */
+	check(sl_serialize(dst, "main", &bytes) == 0, "backup: serialize the destination after DONE");
+	check(sl_deserialize(dst, "main", bytes.p, bytes.n, 0) == 0, "backup: deserialize into the destination after DONE");
+	sl_bytes_free(&bytes);
+	rc = sl_backup_step(b, 10, &bi);
+	check(rc == SQLITE_DONE && bi.remaining == 0 && bi.pageCount > 700, "backup: a step after DONE answers %d", rc);
 	check(sl_release(b) == 1 && sl_release(b) == 0, "backup: release");
 	h = sl_session_create(dst, "main");
 	check(isHandle(h), "backup: a session on the destination afterwards");

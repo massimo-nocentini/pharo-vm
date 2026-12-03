@@ -111,8 +111,11 @@ typedef struct {
 	uint64_t rowsThisExecution;
 	uint64_t carriedUs;          /* time of failed attempts (R12) */
 	/* per-backup state (slBlob.c) */
-	uint8_t finished;            /* a step answered DONE or a fatal error: no longer counted by its
-	                                destination's backupDestinations */
+	uint8_t finished;            /* a step answered DONE or a fatal error: sqlite3_backup_finish was
+	                                called (obj is NULL), no longer counted by its destination's
+	                                backupDestinations; later steps answer the three values below */
+	int backupCode;
+	int64_t backupRemaining, backupPages;
 } sl_slot;
 
 SL_API extern sl_slot *sl_slots;

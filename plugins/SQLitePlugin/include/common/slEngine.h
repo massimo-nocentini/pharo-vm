@@ -54,6 +54,10 @@ enum {
 	SL_INTERNAL = -99
 };
 
+/* SQLITE_NOMEM, which the glue answers when the engine has no C memory for
+   a copy (slEngine.h names no SQLite constant otherwise) */
+enum { SL_SQLITE_NOMEM = 7 };
+
 /* Misuse, mapped by the glue to primitive failures (SPEC 3.2) */
 enum {
 	SL_E_NOTFOUND = -1001,  /* stale, freed or forged handle -> PrimErrNotFound */
@@ -185,6 +189,9 @@ SL_API int sl_release_all(void);
 /* 0 when h is a live handle of that kind, else SL_E_KIND or SL_E_NOTFOUND */
 SL_API int sl_check(int64_t h, int kind);
 
+/* 1 when name[0, length) is a VFS name a connection may use (SPEC 3.6) */
+SL_API int sl_vfs_allowed(const char *name, size_t length);
+
 /* sqlite3_errcode, sqlite3_extended_errcode, sqlite3_errmsg (UTF-8, valid
    until the connection's next call) and sqlite3_error_offset (-1 none) */
 typedef struct {
@@ -269,6 +276,15 @@ SL_API const char *sl_statement_text(int64_t stmt, int what, int index, size_t *
 /* sqlite3_expanded_sql (free it with sl_free), NULL when SQLite cannot */
 SL_API char *sl_expanded_sql(int64_t stmt, size_t *bytes);
 SL_API void sl_free(void *p);
+/* C memory for the glue (SPEC 3.9: from SQLite's allocator, counted by the
+   hard heap limit; the glue never calls malloc, rule R1): NULL when there
+   is none; give it back with sl_free */
+SL_API void *sl_alloc(size_t n);
+/* A NUL-terminated UTF-8 copy of n units of text (SL_ENC_UTF8: bytes
+   copied as they are; SL_ENC_LATIN1: Latin-1 bytes; SL_ENC_UTF32: code
+   points) in *out (sl_free it), *bytes without the NUL: 0, SL_BAD_VALUE (a
+   surrogate or a value above 0x10FFFF), SQLITE_NOMEM (7) or SL_E_OPTION */
+SL_API int sl_text_utf8(const void *units, size_t n, int enc, uint8_t **out, size_t *bytes);
 
 /* Starts a bind: the statement is reset, its bindings cleared, its
    pending row and rows of this execution dropped, its execution counter

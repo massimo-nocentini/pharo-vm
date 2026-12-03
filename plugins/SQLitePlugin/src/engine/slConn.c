@@ -187,7 +187,7 @@ sl_release_index(uint32_t index)
 		sqlite3_blob_close(obj);
 		break;
 	case SL_KIND_BACKUP:
-		sqlite3_backup_finish(obj);
+		sqlite3_backup_finish(obj);  /* NULL (a no-op) once a step finished it */
 		break;
 	case SL_KIND_SESSION:
 		sqlite3session_delete(obj);
