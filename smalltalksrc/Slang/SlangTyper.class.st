@@ -36,10 +36,16 @@ SlangTyper >> addTypesFor: node inMethod: method to: typeSet [
 			^ expr arguments inject: false into: [ :asYetUntyped :block | 
 				  asYetUntyped
 				  | (self addTypesFor: block inMethod: method to: typeSet) ] ].
-		(codeGenerator returnTypeForSend: expr in: method ifNil: nil)
+		"While types are inferred, a type yet to be inferred (of a method, or of a local typed
+		 from one) is not known yet: wait for it (see CCodeGenerator>>type:ifAsYetUntyped:)."
+		(codeGenerator
+			 type: [ codeGenerator returnTypeForSend: expr in: method ifNil: nil ]
+			 ifAsYetUntyped: [ ^ true ]
+			 includingLocals: true)
 			ifNil: [ 
-				^ (codeGenerator methodNamed: expr selector) notNil and: [ 
-					  expr selector ~~ method selector ] ]
+				^ ((codeGenerator methodNamed: expr selector) notNil and: [ 
+					  expr selector ~~ method selector ]) or: [
+					  codeGenerator isAsYetUntyped: expr in: method includingLocals: true ] ]
 			ifNotNil: [ :type | 
 				typeSet add: type.
 				^ false ] ].
@@ -71,56 +77,47 @@ SlangTyper >> codeGenerator: aCCodeGenerator [
 ]
 
 { #category : 'type inference' }
+SlangTyper >> giveUpStuckMethodsIn: allMethods [
+	"A pass of the fixed-point iteration inferred no return type.  Stop waiting for the untyped
+	 methods that wait for no other untyped method, or only for untyped methods that wait for
+	 them in turn (a cycle): their return types cannot be inferred (they get the default type at
+	 the end), so their uses take the default type, as they did before
+	 CCodeGenerator>>type:ifAsYetUntyped:, and the methods waiting for them can go on.  Answer
+	 if there were any.  Which methods these are does not depend on the order of allMethods."
+
+	| untyped waits reach stuck |
+	untyped := IdentitySet withAll: (allMethods select: [ :m |
+			            m returnType isNil and: [
+				            (codeGenerator isUninferableMethod: m) not ] ]).
+	untyped isEmpty ifTrue: [ ^ false ].
+	waits := IdentityDictionary new.
+	untyped do: [ :m |
+		waits at: m put: (self untypedMethodsSentBy: m among: untyped) ].
+	reach := IdentityDictionary new.
+	untyped do: [ :m |
+		| reached toVisit |
+		reached := IdentitySet new.
+		toVisit := OrderedCollection withAll: (waits at: m).
+		[ toVisit isEmpty ] whileFalse: [
+			| next |
+			next := toVisit removeFirst.
+			(reached includes: next) ifFalse: [
+				reached add: next.
+				toVisit addAll: (waits at: next) ] ].
+		reach at: m put: reached ].
+	stuck := untyped select: [ :m |
+		         (reach at: m) allSatisfy: [ :other |
+			         (reach at: other) includes: m ] ].
+	codeGenerator addUninferableMethods: stuck.
+	^ stuck notEmpty
+]
+
+{ #category : 'type inference' }
 SlangTyper >> inferReturnTypeFromReturnsOf: aMethod [
 	"Attempt to infer the return type of the receiver from returns in the parse tree."
 
-	"this for determining which returns have which return types:"
-
-	"aCodeGen
-		pushScope: declarations
-		while: [parseTree
-				nodesSelect: [:n| n isReturn]
-				thenCollect: [:n| | s |
-					s := Set new.
-					self addTypesFor: n expression to: s in: aCodeGen.
-					{n. s}]]"
-
-	codeGenerator maybeBreakForTestToInline: aMethod selector in: aMethod.
-	aMethod returnType ifNotNil: [ ^ self ].
-	codeGenerator pushScope: aMethod while: [
-		| hasReturn returnTypes |
-		hasReturn := false.
-		returnTypes := Set new.
-		"Debug:
-			 (| rettypes |
-			  rettypes := Dictionary new.
-			  parseTree nodesDo:
-				[:node|
-				node isReturn ifTrue:
-					[| types |
-					 self addTypesFor: node expression to: (types := Set new) in: aCodeGen.
-					 rettypes at: node expression put: types]].
-			  rettypes)"
-		aMethod parseTree nodesDo: [ :node |
-			node isReturn ifTrue: [
-				hasReturn := true.
-				"If we encounter a send of an as-yet-untyped method then abort,
-					  retrying and computing the type when that method is fully typed."
-				(self
-					 addTypesFor: node expression
-					 inMethod: aMethod
-					 to: returnTypes) ifTrue: [ ^ self ] ] ].
-		returnTypes remove: #implicit ifAbsent: [  ].
-		returnTypes := codeGenerator harmonizeReturnTypesIn: returnTypes.
-		hasReturn
-			ifTrue: [
-				returnTypes size > 1 ifTrue: [
-					self throwConflictExceptionIn: aMethod with: returnTypes ].
-				returnTypes size = 1 ifTrue: [
-					aMethod returnType: returnTypes anyOne ] ]
-			ifFalse: [
-				aMethod returnType:
-					(codeGenerator implicitReturnTypeFor: aMethod selector) ] ]
+	(self returnTypeInferredFor: aMethod) ifNotNil: [ :type |
+		aMethod returnType: type ]
 ]
 
 { #category : 'type inference' }
@@ -155,12 +152,7 @@ SlangTyper >> inferTypesForImplicitlyTypedVariablesAndMethods [
 	"Iterate over all methods, inferring #void return types, until we reach a fixed point."
 
 	| allMethods |
-	allMethods := codeGenerator apiMethods
-		              ifNil: [ codeGenerator methods ]
-		              ifNotNil: [
-			              (Set withAll: codeGenerator methods)
-				              addAll: codeGenerator apiMethods;
-				              yourself ].
+	allMethods := self methodsToType.
 	"Make an initial pass to assign the return types of all simple methods that return constants,
 	 or those that have explicit return types."
 	allMethods do: [ :m |
@@ -169,14 +161,26 @@ SlangTyper >> inferTypesForImplicitlyTypedVariablesAndMethods [
 		(m returnType isNil and: [ m isReturnConstant ]) ifTrue: [
 			self inferReturnTypeOf: m ] ].
 
-	"now iterate until we reach a fixed point"
-	[
-	| changedReturnType |
-	changedReturnType := false.
-	allMethods do: [ :m |
-		self inferTypesForImplicitlyTypedVariablesIn: m.
-		(self inferReturnTypeOf: m) ifTrue: [ changedReturnType := true ] ].
-	changedReturnType ] whileTrue.
+	"now iterate until we reach a fixed point.  The result must not depend on the order in which
+	 allMethods enumerates the methods (with API methods it is a Set of TMethods, ordered by
+	 their identity hashes, which change from run to run), or two generations of the same
+	 sources differ.  Hence each pass reads only the return types known when it starts (the
+	 ones it infers are set at its end) and, while iterating, a type yet to be inferred is
+	 waited for, not replaced by the default type (see CCodeGenerator>>type:ifAsYetUntyped:).
+	 When a pass infers nothing, the untyped methods that wait for no other method still to
+	 be inferred stop being waited for (see giveUpStuckMethodsIn:): as before, their uses
+	 then take the default type."
+	codeGenerator inferringTypesDuring: [
+		[
+		| inferredReturnTypes |
+		inferredReturnTypes := IdentityDictionary new.
+		allMethods do: [ :m |
+			self inferTypesForImplicitlyTypedVariablesIn: m.
+			(self returnTypeInferredFor: m) ifNotNil: [ :type |
+				inferredReturnTypes at: m put: type ] ].
+		inferredReturnTypes keysAndValuesDo: [ :m :type | m returnType: type ].
+		inferredReturnTypes notEmpty or: [
+			self giveUpStuckMethodsIn: allMethods ] ] whileTrue ].
 
 	"Type all as-yet-untyped methods as the default"
 	codeGenerator methods do: [ :m |
@@ -223,14 +227,23 @@ SlangTyper >> inferTypesForImplicitlyTypedVariablesIn: aMethod [
 			 (aMethod allLocals includes: (var := node variable name)) and: [ 
 				 (alreadyExplicitlyTypedOrNotToBeTyped includes: var) not ] ]) 
 			ifTrue: [ "don't be fooled by previously inferred types"
-				type := self
-					        tryExtractTypeFromAssignmentNode: node
-					        inMethod: aMethod.
+				| waitsForAType |
+				waitsForAType := false.
+				type := codeGenerator
+					        type: [
+						        self
+							        tryExtractTypeFromAssignmentNode: node
+							        inMethod: aMethod ]
+					        ifAsYetUntyped: [
+						        waitsForAType := true.
+						        nil ].
 				type
 					ifNil: [ "Further, if the type derives from an as-yet-untyped method, we must defer."
 						alreadyExplicitlyTypedOrNotToBeTyped add: var.
-						(node expression isSend and: [ 
-							 (codeGenerator methodNamed: node expression selector) notNil ]) 
+						(waitsForAType or: [
+							 (node expression isSend and: [ 
+								  (codeGenerator methodNamed: node expression selector) notNil ]) or: [
+								 codeGenerator isAsYetUntyped: node expression in: aMethod ] ]) 
 							ifTrue: [ newDeclarations removeKey: var ifAbsent: nil ] ]
 					ifNotNil: [ "Merge simple types (but *don't* merge untyped vars); complex types must be defined by the programmer.""If untyped, then cannot type the variable yet. A subsequent assignment may assign a subtype of what this type ends up being"
 						(codeGenerator isSimpleType: type) ifTrue: [ 
@@ -292,6 +305,51 @@ SlangTyper >> mergeTypeOf: var in: aDictionary with: newType method: tMethod [
 ]
 
 { #category : 'type inference' }
+SlangTyper >> methodsToType [
+	"The methods whose return types and locals are inferred: the code generator's methods and
+	 its API methods, in no particular order."
+
+	^ codeGenerator apiMethods
+		  ifNil: [ codeGenerator methods ]
+		  ifNotNil: [
+			  (Set withAll: codeGenerator methods)
+				  addAll: codeGenerator apiMethods;
+				  yourself ]
+]
+
+{ #category : 'type inference' }
+SlangTyper >> returnTypeInferredFor: aMethod [
+	"Answer the return type of aMethod inferred from the returns in its parse tree, or nil if
+	 aMethod already has one or if it cannot be inferred yet."
+
+	codeGenerator maybeBreakForTestToInline: aMethod selector in: aMethod.
+	aMethod returnType ifNotNil: [ ^ nil ].
+	^ codeGenerator pushScope: aMethod while: [
+		  | hasReturn returnTypes |
+		  hasReturn := false.
+		  returnTypes := Set new.
+		  aMethod parseTree nodesDo: [ :node |
+			  node isReturn ifTrue: [
+				  hasReturn := true.
+				  "If we encounter a send of an as-yet-untyped method then abort,
+					  retrying and computing the type when that method is fully typed."
+				  (self
+					   addTypesFor: node expression
+					   inMethod: aMethod
+					   to: returnTypes) ifTrue: [ ^ nil ] ] ].
+		  returnTypes remove: #implicit ifAbsent: [  ].
+		  returnTypes := codeGenerator harmonizeReturnTypesIn: returnTypes.
+		  hasReturn
+			  ifTrue: [
+				  returnTypes size > 1 ifTrue: [
+					  self throwConflictExceptionIn: aMethod with: returnTypes ].
+				  returnTypes size = 1
+					  ifTrue: [ returnTypes anyOne ]
+					  ifFalse: [ nil ] ]
+			  ifFalse: [ codeGenerator implicitReturnTypeFor: aMethod selector ] ]
+]
+
+{ #category : 'type inference' }
 SlangTyper >> signedTypeForIntegralType: aCTypeString [
 	(aCTypeString beginsWith: 'unsigned ') ifTrue:
 		[^aCTypeString allButFirst: 8].
@@ -338,4 +396,17 @@ SlangTyper >> tryExtractTypeFromAssignmentNode: node inMethod: aMethod [
 				   ifFalse: [ node expression ])
 				  typeFrom: codeGenerator
 				  in: aMethod ]
+]
+
+{ #category : 'type inference' }
+SlangTyper >> untypedMethodsSentBy: aTMethod among: untypedMethods [
+	"Answer the methods of untypedMethods, other than aTMethod, that aTMethod sends."
+
+	| sent |
+	sent := IdentitySet new.
+	aTMethod parseTree nodesDo: [ :node |
+		(node isSend and: [ node selector ~~ aTMethod selector ]) ifTrue: [
+			(codeGenerator anyMethodNamed: node selector) ifNotNil: [ :method |
+				(untypedMethods includes: method) ifTrue: [ sent add: method ] ] ] ].
+	^ sent
 ]

@@ -43,7 +43,10 @@ Class {
 		'castTranslationDict',
 		'castAsArgumentTranslationDict',
 		'wordSize',
-		'structInstanceVariableTranslations'
+		'structInstanceVariableTranslations',
+		'asYetUntypedDefaults',
+		'asYetUntypedLocals',
+		'uninferableMethods'
 	],
 	#classVars : [
 		'NoRegParmsInAssertVMs'
@@ -400,6 +403,14 @@ CCodeGenerator >> addVariablesInVerbatimCIn: aCCodeSendNode to: aCollection [
 	tokens := aCCodeSendNode arguments first value findTokens: separators.
 	aCollection addAll:
 		(tokens select: [ :token | token first isLetter ]) asSet
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> addUninferableMethods: aCollectionOfTMethods [
+	"While types are inferred, note methods whose return types SlangTyper gave up inferring:
+	 they are no longer waited for (see isAsYetUntypedSend:in:)."
+
+	uninferableMethods addAll: aCollectionOfTMethods
 ]
 
 { #category : 'utilities' }
@@ -982,6 +993,16 @@ CCodeGenerator >> declaredConstants [
 CCodeGenerator >> defaultType [
 	
 	^ #int
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> defaultTypeFor: aNode in: aTMethod [
+	"The type of aNode when it has none.  While types are inferred (see inferringTypesDuring:),
+	 also count the defaults taken for a node whose type is yet to be inferred (see type:ifAsYetUntyped:)."
+
+	(asYetUntypedDefaults notNil and: [ self isAsYetUntyped: aNode in: aTMethod ])
+		ifTrue: [ asYetUntypedDefaults := asYetUntypedDefaults + 1 ].
+	^ self defaultType
 ]
 
 { #category : 'compile-time-options' }
@@ -3108,6 +3129,21 @@ CCodeGenerator >> inferTypes [
 		inferTypes
 ]
 
+{ #category : 'type inference' }
+CCodeGenerator >> inferringTypesDuring: aBlock [
+	"Evaluate aBlock, SlangTyper's fixed-point iteration: while it runs, a type that is yet to be
+	 inferred is not replaced by the default type (see type:ifAsYetUntyped:)."
+
+	| savedCount savedUninferable |
+	savedCount := asYetUntypedDefaults.
+	savedUninferable := uninferableMethods.
+	asYetUntypedDefaults := 0.
+	uninferableMethods := IdentitySet new.
+	^ aBlock ensure: [
+		  asYetUntypedDefaults := savedCount.
+		  uninferableMethods := savedUninferable ]
+]
+
 { #category : 'automatic-localization' }
 CCodeGenerator >> initAutoLocalizationOfVariablesIn: selector [
 	"Create local variable versions of variables to localize. Add them in locals of the method described by selector."
@@ -3445,6 +3481,68 @@ CCodeGenerator >> isActualType: actualTypeOrNil compatibleWithFormalType: formal
 	 snd for testing, it breaks e.g. the BitBltPlugin."
 	^(actualType first = $u) = (formalType first = $u)
 	  or: [actualTypeOrNil isNil] 
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> isAsYetUntyped: aNode in: aTMethod [
+	"See isAsYetUntyped:in:includingLocals:; the locals as type:ifAsYetUntyped:includingLocals: asked."
+
+	^ self
+		  isAsYetUntyped: aNode
+		  in: aTMethod
+		  includingLocals: asYetUntypedLocals == true
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> isAsYetUntyped: aNode in: aTMethod includingLocals: localsToo [
+	"While types are inferred (see inferringTypesDuring:), answer if the type of aNode may still
+	 become known: if aNode sends a method other than aTMethod whose return type is yet to be
+	 inferred or, if localsToo, if it reads a local of aTMethod that is yet to be typed from such
+	 a send (see isAsYetUntypedLocal:in:).  Outside type inference, answer false."
+
+	asYetUntypedDefaults ifNil: [ ^ false ].
+	aNode nodesDo: [ :node |
+		(self isAsYetUntypedSend: node in: aTMethod) ifTrue: [ ^ true ].
+		(localsToo and: [
+			 node isVariable and: [ self isAsYetUntypedLocal: node name in: aTMethod ] ])
+			ifTrue: [ ^ true ] ].
+	^ false
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> isAsYetUntypedLocal: aName in: aTMethod [
+	"Answer if aName is a local of aTMethod that has no type yet and is assigned a send of a
+	 method whose return type is yet to be inferred (SlangTyper types it once that method is typed)."
+
+	(aTMethod isNil
+		 or: [ (aTMethod declarations includesKey: aName)
+		 or: [ (aTMethod allLocals includes: aName) not ] ]) ifTrue: [ ^ false ].
+	aTMethod parseTree nodesDo: [ :node |
+		(node isAssignment and: [ node variable name = aName ]) ifTrue: [
+			node expression nodesDo: [ :subnode |
+				(self isAsYetUntypedSend: subnode in: aTMethod) ifTrue: [ ^ true ] ] ] ].
+	^ false
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> isAsYetUntypedSend: aNode in: aTMethod [
+	"Answer if aNode sends a method other than aTMethod whose return type is not known yet
+	 but may still be inferred."
+
+	^ aNode isSend and: [
+		  (aTMethod isNil or: [ aNode selector ~~ aTMethod selector ]) and: [
+			  (self anyMethodNamed: aNode selector)
+				  ifNil: [ false ]
+				  ifNotNil: [ :method |
+					  method returnType isNil and: [
+						  (self isUninferableMethod: method) not ] ] ] ]
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> isUninferableMethod: aTMethod [
+	"Answer if SlangTyper gave up inferring the return type of aTMethod (see addUninferableMethods:)."
+
+	^ uninferableMethods notNil and: [ uninferableMethods includes: aTMethod ]
 ]
 
 { #category : 'inlining' }
@@ -5036,6 +5134,36 @@ CCodeGenerator >> suppressAsmLabelsWhile: aBlock [
 CCodeGenerator >> translationMethodClass [
 	"return the class used to produce C translation methods from MethodNodes"
 	^TMethod
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> type: typeBlock ifAsYetUntyped: untypedBlock [
+
+	^ self type: typeBlock ifAsYetUntyped: untypedBlock includingLocals: false
+]
+
+{ #category : 'type inference' }
+CCodeGenerator >> type: typeBlock ifAsYetUntyped: untypedBlock includingLocals: localsToo [
+	"Answer the type typeBlock computes.  While types are inferred (see inferringTypesDuring:),
+	 answer instead the value of untypedBlock if computing that type took the default type for
+	 a node whose type is yet to be inferred (see isAsYetUntyped:in:): SlangTyper then waits
+	 for that type rather than committing to a guess, which would make the inferred types
+	 depend on the order in which it visits the methods.  localsToo also waits for the locals
+	 that are yet to be typed from such a node."
+
+	| savedCount savedLocals type |
+	asYetUntypedDefaults ifNil: [ ^ typeBlock value ].
+	savedCount := asYetUntypedDefaults.
+	savedLocals := asYetUntypedLocals.
+	asYetUntypedDefaults := 0.
+	asYetUntypedLocals := localsToo.
+	^ [
+	  type := typeBlock value.
+	  asYetUntypedDefaults > 0
+		  ifTrue: [ untypedBlock value ]
+		  ifFalse: [ type ] ] ensure: [
+		  asYetUntypedDefaults := savedCount.
+		  asYetUntypedLocals := savedLocals ]
 ]
 
 { #category : 'type inference' }

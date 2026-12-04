@@ -539,7 +539,7 @@ TParseNode >> tMethod [
 TParseNode >> typeFrom: aCodeGenerator in: aTMethod [
 	"This is the default type in case of doubt"
 	^(self typeOrNilFrom: aCodeGenerator in: aTMethod)
-		ifNil: [ aCodeGenerator defaultType ]
+		ifNil: [ aCodeGenerator defaultTypeFor: self in: aTMethod ]
 ]
 
 { #category : 'type inference' }
