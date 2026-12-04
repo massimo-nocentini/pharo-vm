@@ -4008,8 +4008,9 @@ StackInterpreterPrimitives >> ptEnterInterpreterFromCallback: aPointer [
 	<returnTypeC: #sqInt>
 	<var: #aPointer type: #'void *'>
 	<var: #vmCallbackContext type: #'VMCallbackContext *'>
+	<var: #primitiveState declareC: 'sqInt primitiveState[5]'>
 	
-	| vmCallbackContext suspendedProcess |
+	| vmCallbackContext suspendedProcess primitiveState |
 	
 	vmCallbackContext := self 
 		cCode: [self cCoerce: aPointer to: #'VMCallbackContext *'] 
@@ -4017,8 +4018,33 @@ StackInterpreterPrimitives >> ptEnterInterpreterFromCallback: aPointer [
 
 	"I am the entry point when arriving for a callback"
 	
-	vmCallbackContext savedPrimFunctionPointer: primitiveFunctionPointer.	
-	self saveCStackStateForCallbackContext: vmCallbackContext.		
+	vmCallbackContext savedPrimFunctionPointer: primitiveFunctionPointer.
+	"Save the state of the primitive that calls back that the callback overwrites and that
+	 the primitive (methodReturnValue: & co. pop argumentCount + 1 slots) and the primitive
+	 return or failure paths (retryPrimitiveOnFailure, activateNewMethod,
+	 ceActivateFailingPrimitiveMethod:) read after it returns.  ptExitInterpreterToCallback:
+	 restores them.  framePointer, stackPointer, instructionPointer, stackPage and method
+	 are restored by the process switch back to the suspended process.
+	 They are saved in this method's own C frame, which lives until the callback returns
+	 (the interpreter runs below it, and ptExitInterpreterToCallback: longjmps over it),
+	 linked from callbackPrimitiveStates, not in the VMCallbackContext: that struct is
+	 allocated by the code that calls back (ThreadedFFI, or a plugin, compiled against its
+	 own copy of vmCallback.h), so it must keep its size.  Not on the Smalltalk stack either:
+	 a method with a small frame may have filled 16 of the 17 slots past the receiver of a
+	 small context when it calls the primitive, and newMethod (below) takes the last one.
+	 0: the next outer state, 1: the VMCallbackContext, 2: argumentCount, 3: primFailCode,
+	 4: metaAccessorDepth"
+	self cCode: [] inSmalltalk: [ primitiveState := CArrayAccessor on: (Array new: 5) ].
+	primitiveState at: 0 put: (self cCoerceSimple: callbackPrimitiveStates to: #sqInt).
+	primitiveState at: 1 put: (self cCoerceSimple: vmCallbackContext to: #sqInt).
+	primitiveState at: 2 put: argumentCount.
+	primitiveState at: 3 put: primFailCode.
+	primitiveState at: 4 put: metaAccessorDepth.
+	callbackPrimitiveStates := primitiveState.
+	self saveCStackStateForCallbackContext: vmCallbackContext.
+	"The callback starts with no primitive failure pending (e.g. activateCoggedNewMethod:
+	 would reap a pending code into the first method with a primitive it activates)."
+	primFailCode := 0.
 	
 	"We need to preserve newMethod explicitly since it is not activated yet
 	and therefore no context has been created for it. If the caller primitive
@@ -4041,8 +4067,9 @@ StackInterpreterPrimitives >> ptExitInterpreterToCallback: aPointer [
 	<returnTypeC: #sqInt>
 	<var: #aPointer type: #'void *'>
 	<var: #vmCallbackContext type: #'VMCallbackContext *'>
+	<var: #primitiveState type: #'sqInt *'>
 
-	| vmCallbackContext suspendedProcess |
+	| vmCallbackContext suspendedProcess primitiveState |
 
 	vmCallbackContext := self 
 		cCode: [self cCoerce: aPointer to: #'VMCallbackContext *']
@@ -4054,8 +4081,20 @@ StackInterpreterPrimitives >> ptExitInterpreterToCallback: aPointer [
 	
 	newMethod := self popStack.
 	
-	self restoreCStackStateForCallbackContext: vmCallbackContext.			
+	self restoreCStackStateForCallbackContext: vmCallbackContext.
 	primitiveFunctionPointer := vmCallbackContext savedPrimFunctionPointer.
+	"The sends of the callback overwrote these: restore the ones of the primitive that called
+	 back, saved by the ptEnterInterpreterFromCallback: of vmCallbackContext (the innermost
+	 one unless callbacks return out of order), and unlink that state and any inner one,
+	 whose C frames the longjmp below leaves"
+	primitiveState := callbackPrimitiveStates.
+	[ primitiveState notNil and: [ (primitiveState at: 1) ~= (self cCoerceSimple: vmCallbackContext to: #sqInt) ] ]
+		whileTrue: [ primitiveState := self cCoerceSimple: (primitiveState at: 0) to: #'sqInt *' ].
+	primitiveState notNil ifTrue: [
+		callbackPrimitiveStates := self cCoerceSimple: (primitiveState at: 0) to: #'sqInt *'.
+		argumentCount := primitiveState at: 2.
+		primFailCode := primitiveState at: 3.
+		metaAccessorDepth := primitiveState at: 4 ].
 	
 	self siglong: vmCallbackContext trampoline jmp: 1.
 

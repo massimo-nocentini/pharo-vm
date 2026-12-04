@@ -193,6 +193,9 @@ maxExtSemTabSizeSet
 metaAccessorDepth
 	- Spur, the accessor depth of a primitive being invoked by one of the meta primitive primitives, primitiveDoPrimitiveWithArgs and primitiveDoNamedPrimitiveWithArgs
 
+callbackPrimitiveStates
+	- the innermost of the primitive states saved by ptEnterInterpreterFromCallback: (argumentCount, primFailCode and metaAccessorDepth of a primitive that calls back into the image), each a small array on the C stack of its ptEnterInterpreterFromCallback: that also points to the next outer one; ptExitInterpreterToCallback: restores and unlinks it
+
 metaclassNumSlots
 	- teh size of a Metaclass instanc, set at startup, used for debug printing
 
@@ -367,6 +370,7 @@ Class {
 		'tempOop',
 		'tempOop2',
 		'metaAccessorDepth',
+		'callbackPrimitiveStates',
 		'theUnknownShort',
 		'imageFloatsBigEndian',
 		'maxExtSemTabSizeSet',
@@ -600,6 +604,7 @@ If ffi is put as a separate header, slang will sort the header and put it outsid
 	aCCodeGenerator
 		var: #reenterInterpreter
 		declareC: 'jmp_buf reenterInterpreter; /* private export */'.
+	aCCodeGenerator var: #callbackPrimitiveStates type: #'sqInt *'.
 
 	aCCodeGenerator removeVariable: #libFFI.
 	LibFFIConstants classVariables do: [ :e |
