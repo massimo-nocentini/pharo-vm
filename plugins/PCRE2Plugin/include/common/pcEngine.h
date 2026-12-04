@@ -195,7 +195,8 @@ PC_API int     pc_scan(int64_t handle, const pc_text *subject, size_t start, uin
      [3] (grow dest to at least [3] + [5]), [6] the offset in the
      replacement of a replacement error, [7] W, [8] flags (PC_H_*), [9]
      phase (0 matching, 1 the tail only), [10] the resume flag (reserved,
-     0), [11] 0.
+     0), [11] the elapsed microseconds of the call (the monotonic clock
+     of the scan header's [7]; ignored on input).
    The image starts with [0] = the start offset, [2] = where the copy of
    the subject starts (the start offset, or 0 to keep the prefix), every
    other word 0.  A NOTEMPTY_ATSTART in options applies at [0] like the

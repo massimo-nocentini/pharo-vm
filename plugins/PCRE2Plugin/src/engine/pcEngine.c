@@ -1078,6 +1078,7 @@ pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint3
 	uint32_t *widenedSubject = NULL, *widenedReplacement = NULL;
 	uint8_t *guarded = NULL;
 	size_t liveBefore, count0;
+	uint64_t t0;
 	int status;
 
 	if (dest == NULL && destUnits != 0) {
@@ -1088,6 +1089,7 @@ pc_substitute(int64_t handle, const pc_text *subject, const pc_text *repl, uint3
 		return status;
 	}
 	enter();
+	t0 = pc_now_us();
 	pc_stat[PC_ST_CALLS]++;
 	resolveLimits(limits, &lim);
 	memset(&args, 0, sizeof args);
@@ -1172,7 +1174,13 @@ done:
 	stateOut[8] = st.flags;
 	stateOut[9] = st.phase;
 	stateOut[10] = 0;	/* the resume flag: reserved, always 0 (SPEC section 10) */
-	stateOut[11] = 0;
+	{
+		/* the elapsed microseconds of the call, as the scan header's [7]:
+		   the image sums them for its timeout (the monotonic clock) */
+		uint64_t elapsed = pc_now_us() - t0;
+
+		stateOut[11] = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+	}
 	leave();
 	return status;
 }

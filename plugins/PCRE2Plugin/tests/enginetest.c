@@ -2269,6 +2269,8 @@ typedef struct {
 	int calls, overflows, incomplete;
 	uint32_t flags;
 	uint32_t state[12];
+	uint64_t elapsedUs;             /* the sum of the state's [11] over the calls */
+	uint32_t incompleteMinUs;       /* the shortest [11] of an INCOMPLETE answer (UINT32_MAX: none) */
 } SubRun;
 
 /* a whole substitution as the image drives it: dest starts with `initial`
@@ -2284,6 +2286,7 @@ substAll(int64_t h, const pc_text *s, const pc_text *r, uint32_t options, const 
 	uint8_t *dest;
 
 	memset(run, 0, sizeof *run);
+	run->incompleteMinUs = UINT32_MAX;
 	out->u = NULL;
 	out->n = 0;
 	if (pc_handle_info(h, &width, &mode, &pairs) != 0) {
@@ -2302,6 +2305,7 @@ substAll(int64_t h, const pc_text *s, const pc_text *r, uint32_t options, const 
 		}
 		memcpy(run->state, st, sizeof st);
 		run->flags |= st[8];
+		run->elapsedUs += st[11];
 		if (status == PC_FULL) {
 			size_t want = (size_t)st[3] + st[5];
 			uint8_t *bigger;
@@ -2318,6 +2322,9 @@ substAll(int64_t h, const pc_text *s, const pc_text *r, uint32_t options, const 
 			cap = want;
 		} else if (status == PC_INCOMPLETE) {
 			run->incomplete++;
+			if (st[11] < run->incompleteMinUs) {
+				run->incompleteMinUs = st[11];
+			}
 		} else {
 			break;
 		}
@@ -2584,8 +2591,14 @@ testSubstituteSpecific(Digest *d)
 		check(status == PC_END && usame(&got, &ref) && run.incomplete > 0 && run.state[4] == (n + 2) / 3,
 		      "substitute: 1 ms slices: %d, %d INCOMPLETE, %d OVERFLOW, %u substitutions", status, run.incomplete,
 		      run.overflows, run.state[4]);
-		printf("-- substitute: \\d+ over %zu units with 1 ms slices: %d calls, %d INCOMPLETE, %d OVERFLOW\n", n,
-		       run.calls, run.incomplete, run.overflows);
+		/* the state's [11]: the elapsed microseconds of each call, on the
+		   clock of the slices, so an INCOMPLETE call lasted its slice */
+		check(run.incompleteMinUs >= 1000 && run.elapsedUs >= (uint64_t)run.incomplete * 1000,
+		      "substitute: 1 ms slices: the shortest INCOMPLETE call says %u us, %llu us in all", run.incompleteMinUs,
+		      (unsigned long long)run.elapsedUs);
+		printf("-- substitute: \\d+ over %zu units with 1 ms slices: %d calls, %d INCOMPLETE, %d OVERFLOW,"
+		       " %llu us in the calls\n", n, run.calls, run.incomplete, run.overflows,
+		       (unsigned long long)run.elapsedUs);
 		dput(d, status);
 		free(got.u);
 		free(ref.u);
