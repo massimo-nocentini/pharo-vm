@@ -26,7 +26,18 @@
  *   G8  small      free, free-all, name table, error message, UTF-8 count
  *                  and skip, budgets
  *   G9  random     random arguments for every primitive: a valid failure
- *                  code or an answer, never a protocol error
+ *                  code or an answer, never a protocol error, and never a
+ *                  write into an object of a class the image never passes
+ *                  as an output (a Symbol, a Bitmap, a BoxedFloat64, a
+ *                  LargePositiveInteger)
+ *   G10 classes    glue-2: every object a primitive writes is of the exact
+ *                  class the image passes (info, buffer, state: WordArray;
+ *                  dest: ByteString or ByteArray for an 8-bit code,
+ *                  WideString for a 32-bit one); any other class of the
+ *                  right format and size (WideSymbol, ByteSymbol, Bitmap,
+ *                  BoxedFloat64, LargePositiveInteger, a subclass) is `bad
+ *                  argument` at step 3, before the integers and offsets,
+ *                  with nothing written
  *
  * A failing call must answer, allocate and store nothing, and leave every
  * argument as it was (the bodies are compared byte for byte).  Prints
@@ -985,14 +996,14 @@ checkAliasing(void)
 	int64_t h32 = compile(wstr("a"), 2, 0), h8 = compile(bstr("a"), 0, 0);
 
 	section = "G7 aliasing";
-	s32 = wordsNew(16);	/* a words subject (all 0) */
+	s32 = fake_new(fakeWideString, 16);	/* a words subject (all 0), a valid dest class too */
 	substArgs(a, h32, s32, wstr("b"), 0, limits, state, state);
 	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "dest == stateWords");
-	substArgs(a, h32, state, wstr("b"), 0, limits, wordsNew(8), state);
+	substArgs(a, h32, state, wstr("b"), 0, limits, fake_new(fakeWideString, 8), state);
 	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "a words subject that is also stateWords");
-	substArgs(a, h32, s32, state, 0, limits, wordsNew(8), state);
+	substArgs(a, h32, s32, state, 0, limits, fake_new(fakeWideString, 8), state);
 	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "a replacement that is also stateWords");
-	substArgs(a, h32, s32, wstr("b"), 0, state, wordsNew(8), state);
+	substArgs(a, h32, s32, wstr("b"), 0, state, fake_new(fakeWideString, 8), state);
 	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "limitsWords that is also stateWords");
 	substArgs(a, h32, s32, wstr("b"), 0, limits, s32, state);
 	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "dest == subject");
@@ -1175,12 +1186,158 @@ checkSmall(void)
 }
 
 
+/*** G10 exact classes of the outputs (glue-2) ***/
+
+/* A words object of class cls and n units, filled with a mark; a
+   BoxedFloat64 is made by fake_boxed_float and pretends n units, so that
+   only its class can refuse it */
+static sqInt
+wordsOfClass(sqInt cls, size_t n)
+{
+	sqInt oop;
+
+	if (cls == fakeBoxedFloat) {
+		oop = fake_boxed_float(1.0e300);
+		fake_pretend_bytes(oop, n * 4);
+		return oop;
+	}
+	oop = fake_new(cls, n);
+	memset(fake_body(oop), 0, n * 4);
+	return oop;
+}
+
+static void
+checkClasses(void)
+{
+	/* the words classes refused for info, buffer, state and a 32-bit dest
+	   (each of format 10, the format of a WordArray and a WideString) */
+	sqInt wordClasses[5], byteClasses[3], a[7], limits = limitsNew(0xFFFFFFFFu, 0), ctx = context(5, 0, 1);
+	sqInt subject, repl, dest, state, buffer, wideSymbolClass;
+	int64_t h8, h32;
+	size_t k;
+	char what[128];
+
+	section = "G10 classes";
+	wideSymbolClass = fakeWideSymbol;
+	wordClasses[0] = wideSymbolClass;
+	wordClasses[1] = fakeBitmap;
+	wordClasses[2] = fakeIntegerArray;
+	wordClasses[3] = fakeBoxedFloat;
+	wordClasses[4] = fakeFloat32Array;
+	byteClasses[0] = fakeByteSymbol;
+	byteClasses[1] = fakeLargePositiveInteger;
+	byteClasses[2] = fakeMyString;
+
+	/* compile's info: a WordArray exactly */
+	for (k = 0; k < 5; k++) {
+		a[0] = bstr("(a)(b)");
+		a[1] = I(0);
+		a[2] = I(0);
+		a[3] = ctx;
+		a[4] = wordsOfClass(wordClasses[k], 16);
+		snprintf(what, sizeof what, "a %s as info", fake_class_name(wordClasses[k]));
+		EXPECT_FAIL(pCompile, 5, a, PrimErrBadArgument, what);
+		a[4] = fake_new(fakeWideString, 16);
+		EXPECT_FAIL(pCompile, 5, a, PrimErrBadArgument, "a WideString as info");
+	}
+	/* the class is step 3: before the mode (step 4) */
+	a[1] = I(9);
+	a[4] = wordsOfClass(wideSymbolClass, 16);
+	EXPECT_FAIL(pCompile, 5, a, PrimErrBadArgument, "a WideSymbol info before mode 9");
+	a[1] = I(0);
+	a[4] = wordsNew(16);
+	CHECK(intAnswer(pCompile, 5, a) >= ((sqInt)1 << 56), "a WordArray as info");
+
+	/* scan's buffer: a WordArray exactly */
+	h8 = compile(bstr("\\d"), 0, 0);
+	h32 = compile(wstr("\\d"), 2, 0);
+	for (k = 0; k < 5; k++) {
+		buffer = wordsOfClass(wordClasses[k], 12 + 16);
+		scanArgs(a, h8, bstr("a1b2"), 0, 0, limits, 8, buffer);
+		snprintf(what, sizeof what, "a %s as the scan buffer", fake_class_name(wordClasses[k]));
+		EXPECT_FAIL(pScan, 7, a, PrimErrBadArgument, what);
+		/* before a bad start and a bad header [8] (step 4) */
+		a[2] = I(99);
+		EXPECT_FAIL(pScan, 7, a, PrimErrBadArgument, "a buffer of another class before a bad start");
+	}
+	buffer = fake_new(fakeWideString, 12 + 16);
+	scanArgs(a, h32, wstr("a1b2"), 0, 0, limits, 8, buffer);
+	EXPECT_FAIL(pScan, 7, a, PrimErrBadArgument, "a WideString as the scan buffer");
+	buffer = wordsNew(12 + 16);
+	scanArgs(a, h32, wstr("a1b2"), 0, 0, limits, 8, buffer);
+	CHECK(intAnswer(pScan, 7, a) == 0 && W(buffer)[0] == 2, "a WordArray as the scan buffer");
+
+	/* substitute's state: a WordArray exactly */
+	subject = bstr("a1b2");
+	repl = bstr("-");
+	for (k = 0; k < 5; k++) {
+		state = wordsOfClass(wordClasses[k], 12);
+		substArgs(a, h8, subject, repl, S_GLOBAL, limits, fake_new(fakeByteString, 16), state);
+		snprintf(what, sizeof what, "a %s as the state", fake_class_name(wordClasses[k]));
+		EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, what);
+	}
+	state = fake_new(fakeWideString, 12);
+	substArgs(a, h8, subject, repl, S_GLOBAL, limits, fake_new(fakeByteString, 16), state);
+	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "a WideString as the state");
+
+	/* the 8-bit dest: a ByteString or a ByteArray exactly */
+	for (k = 0; k < 3; k++) {
+		dest = k == 1 ? fake_large((const uint8_t *)"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10", 13, 0)
+		              : fake_bytes(byteClasses[k], "0123456789abcdefghij", 20);
+		state = wordsNew(12);
+		substArgs(a, h8, subject, repl, S_GLOBAL, limits, dest, state);
+		snprintf(what, sizeof what, "a %s as the 8-bit dest", fake_class_name(byteClasses[k]));
+		EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, what);
+		W(state)[9] = 2;	/* a bad state is step 4 */
+		EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "an 8-bit dest of another class before a bad state");
+	}
+	{
+		sqInt accepted[2];
+
+		accepted[0] = fakeByteString;
+		accepted[1] = fakeByteArray;
+		for (k = 0; k < 2; k++) {
+			dest = fake_new(accepted[k], 16);
+			state = wordsNew(12);
+			substArgs(a, h8, subject, repl, S_GLOBAL, limits, dest, state);
+			CHECK(intAnswer(pSubst, 7, a) == 0 && W(state)[3] == 4 && memcmp(fake_body(dest), "a-b-", 4) == 0,
+			      "a %s as the 8-bit dest", fake_class_name(accepted[k]));
+		}
+	}
+
+	/* the 32-bit dest: a WideString exactly */
+	for (k = 0; k < 5; k++) {
+		dest = wordsOfClass(wordClasses[k], 16);
+		state = wordsNew(12);
+		substArgs(a, h32, wstr("a1b2"), wstr("-"), S_GLOBAL, limits, dest, state);
+		snprintf(what, sizeof what, "a %s as the 32-bit dest", fake_class_name(wordClasses[k]));
+		EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, what);
+	}
+	dest = wordsNew(16);
+	state = wordsNew(12);
+	substArgs(a, h32, wstr("a1b2"), wstr("-"), S_GLOBAL, limits, dest, state);
+	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "a WordArray as the 32-bit dest");
+	dest = fake_new(fakeWideString, 16);
+	substArgs(a, h32, wstr("a1b2"), wstr("-"), S_GLOBAL, limits, dest, state);
+	CHECK(intAnswer(pSubst, 7, a) == 0 && W(state)[3] == 4 && W(dest)[1] == '-', "a WideString as the 32-bit dest");
+
+	/* a read-only object of a refused class is still `bad argument` (step 3
+	   before step 5) */
+	dest = fake_bytes(fakeByteSymbol, "0123456789abcdef", 16);
+	fake_set_immutable(dest, 1);
+	substArgs(a, h8, subject, repl, S_GLOBAL, limits, dest, wordsNew(12));
+	EXPECT_FAIL(pSubst, 7, a, PrimErrBadArgument, "a read-only ByteSymbol as the 8-bit dest");
+	CHECK(answerOf(pFree, 1, (a[0] = I(h8), a)) == fakeTrueObject, "free h8");
+	CHECK(answerOf(pFree, 1, (a[0] = I(h32), a)) == fakeTrueObject, "free h32");
+}
+
+
 /*** G9 random ***/
 
 static sqInt
 randomObject(int64_t h8, int64_t h32)
 {
-	switch (below(14)) {
+	switch (below(19)) {
 	case 0: return I((sqInt)below(10) - 2);
 	case 1: return I(h8);
 	case 2: return I(h32);
@@ -1194,7 +1351,12 @@ randomObject(int64_t h8, int64_t h32)
 	case 10: return fakeNil;
 	case 11: return limitsNew(below(2) ? 0xFFFFFFFFu : 0, below(8));
 	case 12: return I((sqInt)next() >> 4);
-	default: return fake_character(below(300));
+	case 13: return fake_character(below(300));
+	case 14: return wordsOfClass(fakeWideSymbol, below(80));
+	case 15: return fake_bytes(fakeByteSymbol, "a1b2a1b2a1b2a1b2", below(17));
+	case 16: return wordsOfClass(fakeBitmap, below(80));
+	case 17: return fake_boxed_float(1.0e300);	/* its own 2 words: a subject reads them */
+	default: return fake_large((const uint8_t *)"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", 16, 0);
 	}
 }
 
@@ -1212,6 +1374,7 @@ checkRandom(long rounds)
 		int k = (int)below(9), i;
 		sqInt a[7];
 		FakeAnswer f;
+		Snap s;
 
 		for (i = 0; i < nargs[k]; i++) {
 			a[i] = randomObject(h8, h32);
@@ -1219,7 +1382,22 @@ checkRandom(long rounds)
 				fake_set_immutable(a[i] & 7 ? fakeNil : a[i], 1);
 			}
 		}
+		/* the objects of the classes the image never passes as an output */
+		{
+			sqInt kept[7];
+			int n = 0;
+
+			for (i = 0; i < nargs[k]; i++) {
+				if (fake_is_object(a[i]) && (fake_class_of(a[i]) == fakeWideSymbol || fake_class_of(a[i]) == fakeByteSymbol
+				                             || fake_class_of(a[i]) == fakeBitmap || fake_class_of(a[i]) == fakeBoxedFloat
+				                             || fake_class_of(a[i]) == fakeLargePositiveInteger)) {
+					kept[n++] = a[i];
+				}
+			}
+			snap(&s, n, kept);
+		}
 		f = call(prims[k], nargs[k], a);
+		CHECK(unchanged(&s), "primitive %d wrote into a Symbol, a Bitmap, a BoxedFloat64 or a LargePositiveInteger", k);
 		CHECK(f.returned || f.code == PrimErrBadArgument || f.code == PrimErrBadIndex || f.code == PrimErrNotFound
 		      || f.code == PrimErrNoModification, "primitive %d: failure %lld", k, (long long)f.code);
 		if (prims[k] == pCompile && f.returned && fake_is_int(f.value) && fake_int_value(f.value) >= ((sqInt)1 << 56)) {
@@ -1250,6 +1428,7 @@ main(int argc, char **argv)
 	checkSubstitute();
 	checkAliasing();
 	checkSmall();
+	checkClasses();
 	checkRandom(rounds);
 	section = "G1 module";
 	CHECK(shutdown() == 1, "shutdownModule");

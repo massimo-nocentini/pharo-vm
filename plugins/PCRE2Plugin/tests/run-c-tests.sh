@@ -110,7 +110,8 @@
 #       byteSizeOf firstIndexableField fetchClassOf isOopImmutable
 #       instantiateClassindexableSize storePointerofObjectwithValue
 #       classArray classString classByteArray nilObject trueObject
-#       falseObject getThisSessionID, and majorVersion minorVersion (in
+#       falseObject getThisSessionID isMemberOf (the exact classes of the
+#       objects a primitive writes), and majorVersion minorVersion (in
 #       setInterpreter); never an allocator that may collect or abort
 #       (floatObjectOf signed64BitIntegerFor positive64BitIntegerFor
 #       stringForCString methodReturnString clone pushRemappableOop) nor
@@ -262,7 +263,7 @@ rules() {
     allowed="methodArgumentCount stackValue primitiveFailFor methodReturnValue isIntegerObject integerValueOf
  integerObjectOf isBytes isWords byteSizeOf firstIndexableField fetchClassOf isOopImmutable
  instantiateClassindexableSize storePointerofObjectwithValue classArray classString classByteArray nilObject
- trueObject falseObject getThisSessionID majorVersion minorVersion"
+ trueObject falseObject getThisSessionID majorVersion minorVersion isMemberOf"
     for f in $(code_lines "$glue" | no_strings | grep -o 'interpreterProxy->[A-Za-z0-9_]*' | sed 's/.*->//' | sort -u); do
         case " $(echo $allowed) " in
         *" $f "*) ;;

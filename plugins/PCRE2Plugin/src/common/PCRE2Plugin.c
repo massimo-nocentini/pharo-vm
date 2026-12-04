@@ -12,8 +12,9 @@
  *   1. the argument count                       PrimErrBadNumArgs
  *   2. the handle is a SmallInteger             PrimErrBadArgument
  *      and a live code                          PrimErrNotFound
- *   3. the kinds of the objects, and every object the primitive writes
- *      differs from every other argument (R8)    PrimErrBadArgument
+ *   3. the kinds of the objects, the exact class of every object the
+ *      primitive writes (glue-2), and every object it writes differs
+ *      from every other argument (R8)            PrimErrBadArgument
  *   4. the integers are SmallIntegers in range  PrimErrBadArgument
  *      offsets and resume state in range        PrimErrBadIndex
  *   5. the destinations are mutable             PrimErrNoModification
@@ -225,6 +226,37 @@ static int
 wordsOf(sqInt oop, size_t min, Units *u)
 {
 	return unitsOf(oop, 0, 1, u) && u->units >= min;
+}
+
+/* An output word array (compile's info, scan's buffer, substitute's
+   state): a WordArray exactly, of at least min units (glue-2, as
+   SQLitePlugin's wordsAt).  The proxy has no classWordArray, so the class
+   is checked by its name (isMemberOf: the exact class, no subclass); any
+   other words object (a WideSymbol, a BoxedFloat64, a Bitmap, a WideString)
+   is refused, since the glue would overwrite it. */
+static int
+wordArrayOf(sqInt oop, size_t min, Units *u)
+{
+	return wordsOf(oop, min, u) && interpreterProxy->isMemberOf(oop, (char *)"WordArray");
+}
+
+/* Substitute's destination, of the classes the image makes (glue-2): for
+   an 8-bit code a ByteString or a ByteArray exactly (never a ByteSymbol or
+   a LargePositiveInteger, which the glue would corrupt), for a 32-bit code
+   a WideString exactly (never a WideSymbol, a BoxedFloat64, a WordArray) */
+static int
+destinationOf(sqInt oop, int width, Units *u)
+{
+	sqInt cls;
+
+	if (width == 32) {
+		return unitsOf(oop, 0, 1, u) && interpreterProxy->isMemberOf(oop, (char *)"WideString");
+	}
+	if (!unitsOf(oop, 1, 0, u)) {
+		return 0;
+	}
+	cls = interpreterProxy->fetchClassOf(oop);
+	return cls == interpreterProxy->classString() || cls == interpreterProxy->classByteArray();
 }
 
 /* A pattern, subject or replacement for the engine */
@@ -453,8 +485,8 @@ primitiveStatistics(void)
 	3 utf32; options: PCRE2's compile option bits the plugin allows;
 	contextWords: a words object of at least 8 units (newline, bsr, max
 	pattern length, parentheses nesting limit, extra options, JIT, 0, 0);
-	infoWords: a mutable words object of at least 16 units, distinct from
-	pattern and contextWords, written at return.  Answer a handle
+	infoWords: a mutable WordArray (exactly) of at least 16 units, distinct
+	from pattern and contextWords, written at return.  Answer a handle
 	(>= 2^56), or a status: 1 over budget, 2 table full, 3 not
 	representable, PCRE2's compile error 101..220, or a negative UTF code. */
 EXPORT(sqInt)
@@ -471,7 +503,7 @@ primitiveCompile(void)
 	}
 	if (!unitsOf(interpreterProxy->stackValue(4), 1, 1, &pattern)
 	    || !wordsOf(interpreterProxy->stackValue(1), PC_CONTEXT_WORDS, &context)
-	    || !unitsOf(interpreterProxy->stackValue(0), 0, 1, &info)
+	    || !wordArrayOf(interpreterProxy->stackValue(0), 0, &info)
 	    || info.oop == pattern.oop || info.oop == context.oop) {
 		return fail(PrimErrBadArgument);
 	}
@@ -507,8 +539,8 @@ primitiveCompile(void)
 	code units): the records from buffer[12] (pairs of offsets per match),
 	the header buffer[0..11] written at return (its slots [6], window size,
 	and [8], resume flag, are read at entry).  limitsWords: a words object of
-	at least 8 units, read at entry.  buffer: a mutable words object of at
-	least 12 + maxMatches * 2 * pairs units, distinct from subject and
+	at least 8 units, read at entry.  buffer: a mutable WordArray (exactly)
+	of at least 12 + maxMatches * 2 * pairs units, distinct from subject and
 	limitsWords.  Answer 0 END, 1 FULL, 2 INCOMPLETE, or a negative PCRE2
 	code. */
 EXPORT(sqInt)
@@ -530,7 +562,7 @@ primitiveScan(void)
 	}
 	if (!unitsOf(interpreterProxy->stackValue(5), 1, 1, &subject)
 	    || !wordsOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &limits)
-	    || !wordsOf(interpreterProxy->stackValue(0), PC_HEADER_WORDS, &buffer)
+	    || !wordArrayOf(interpreterProxy->stackValue(0), PC_HEADER_WORDS, &buffer)
 	    || buffer.oop == subject.oop || buffer.oop == limits.oop
 	    || (width == 8 && subject.words)) {
 		return fail(PrimErrBadArgument);
@@ -566,9 +598,10 @@ primitiveScan(void)
 		into: dest state: stateWords
 	<primitive: 'primitiveSubstitute' module: 'PCRE2Plugin' error: ec>
 	Replace the matches of the code in subject with PCRE2's expansion of
-	replacement, into dest (bytes for an 8-bit code, words for a 32-bit
-	one), resuming from stateWords (a mutable words object of at least 12
-	units, read at entry, written at return).  dest and stateWords differ
+	replacement, into dest (a ByteString or a ByteArray for an 8-bit code, a
+	WideString for a 32-bit one, exactly), resuming from stateWords (a
+	mutable WordArray, exactly, of at least 12 units, read at entry, written
+	at return).  dest and stateWords differ
 	from each other and from every other argument.  Answer 0 END (dest[0,
 	state[3]) is the result), 1 OVERFLOW (grow dest to at least state[3] +
 	state[5], keep what is written, call again), 2 INCOMPLETE (call again),
@@ -591,8 +624,8 @@ primitiveSubstitute(void)
 	if (!unitsOf(interpreterProxy->stackValue(5), 1, 1, &subject)
 	    || !unitsOf(interpreterProxy->stackValue(4), 1, 1, &replacement)
 	    || !wordsOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &limits)
-	    || !unitsOf(interpreterProxy->stackValue(1), width == 8, width == 32, &dest)
-	    || !wordsOf(interpreterProxy->stackValue(0), PC_STATE_WORDS, &state)
+	    || !destinationOf(interpreterProxy->stackValue(1), width, &dest)
+	    || !wordArrayOf(interpreterProxy->stackValue(0), PC_STATE_WORDS, &state)
 	    || dest.oop == subject.oop || dest.oop == replacement.oop || dest.oop == limits.oop
 	    || dest.oop == state.oop || state.oop == subject.oop || state.oop == replacement.oop
 	    || state.oop == limits.oop || (width == 8 && (subject.words || replacement.words))) {
