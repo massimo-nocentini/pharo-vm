@@ -126,7 +126,7 @@ A code is compiled for one mode, and a regex compiles one code per mode, lazily,
 | mode | library | the plugin adds | subjects |
 |---|---|---|---|
 | 0 Latin-1 | 8-bit | `NEVER_UTF` | ByteString, ByteSymbol, ByteArray (raw bytes): one byte one character |
-| 1 UTF-8 | 8-bit | `UTF` | `PCRE2Utf8` (a ByteArray of UTF-8, kept read-only) |
+| 1 UTF-8 | 8-bit | `UTF` | `PCRE2Utf8` (a private read-only copy of a ByteArray of UTF-8) |
 | 2 wide | 32-bit | `NEVER_UTF` | WideString, WideSymbol: every 32-bit value is a character |
 | 3 UTF-32 | 32-bit | `UTF` | WideString with `utf32: true`; a subject with values that are not code points is matched again in mode 2 |
 
@@ -194,6 +194,8 @@ The answer is a handle, `(1 << 56) | nonce16 << 40 | generation20 << 20 | index2
 `start` from 0 to the subject's size (`bad index`). `options`: `NOTBOL NOTEOL NOTEMPTY NOTEMPTY_ATSTART NO_JIT ANCHORED ENDANCHORED`, kept for every `pcre2_match` of the call (only `NOTEMPTY_ATSTART` changes between matches); everything else (`PARTIAL_*`, `NO_UTF_CHECK`, ...) is `bad argument`.
 `limitsWords` (at least 8 words): [0] the match limit, [1] the depth limit, [2] the heap limit (KiB), [3] the time slice (ms: 0 none, `16rFFFFFFFF` the default), [4] the JIT stack maximum (KiB), [5] flags (bit0 no JIT, bit1 no windows, bit2 the subject was validated), [6] and [7] 0; a 0 in [0], [1], [2] or [4] is the default.
 The validated flag is honoured only for a code in a UTF mode, a read-only subject and (mode 1) a start on a character boundary; otherwise PCRE2 checks the subject as usual. It is never an error.
+**The flag is a promise that the plugin cannot verify**: that an earlier call checked these very units and that nothing changed them since. PCRE2 then runs with `NO_UTF_CHECK`, and a subject that is not valid UTF makes it read outside the subject and, in mode 1, outside its Unicode tables (the 8-bit library looks up `GET_UCD` without a bound: one call crashes the VM). So forging the flag in a direct call of `PCRE2Primitives`, or changing a subject between the calls of a search, is unsafe, as any misuse of a primitive is.
+pcre2.st sets it only for units that no other object references, so that the image side can never let the checked units change: a `PCRE2Utf8` keeps a private read-only copy of its bytes from its creation (`bytes` answers a copy, its matches keep the `PCRE2Utf8`), so a search sets the flag from its second call; in mode 3 the operation goes on with its own read-only copy of the WideString after the first call, and sets the flag from the call after the one that checked the copy (the third). Reaching those private units by reflection and changing them is the same misuse.
 `max` from 1 to 65535; `buffer` a mutable words object of at least `12 + max * 2 * pairs` words (`pairs` = captures + 1).
 The header, `buffer[0..11]`: [0] the matches written; [1] the next start; [2] the next options (0 or `NOTEMPTY_ATSTART`); [3] pairs; [4] flags (bit0 JIT code ran, bit1 a JIT stack retry, bit2 the interpreter fallback, bit3 the subject widened, bit4 windows, bit5 a budget refusal, bit6 the UTF check skipped by the validated flag); [5] the offset of a UTF error; [6] the window size (in and out: the image passes back the value of the previous call of the same search, 0 at its start); [7] the elapsed microseconds; [8] reserved, 0 in and out (another value is `bad index`); [9] the window retries of the call; [10] and [11] 0.
 The records follow from `buffer[12]`: `pairs` (start, end) pairs per match.
@@ -336,7 +338,7 @@ Found while testing the plugin, to report upstream:
 - Without JIT code (WebAssembly, `PHARO_PCRE2_NO_JIT`) a search is cut only between matches (see Blocking and time slices): use `PCRE2MatchContext strict` for untrusted input.
 - `invalidUtf: #skip` (`MATCH_INVALID_UTF`) makes the interpreter check the subject again at every match: a find-all costs O(n x matches) without the JIT (3.9 s for 32,768 matches in 256 KiB).
 - In modes 0 and 2 (ByteStrings, and WideStrings by default) group names must be ASCII and `\N{U+hhhh}` is refused: use `\x{hhhh}`, or a WideString pattern with `utf32: true` (a ByteString pattern is compiled in mode 0 at once, whatever `utf32:` says).
-- A subject whose units change during a search (between its calls) is outside the contract; a writable UTF subject is checked again at each call.
+- A subject whose units change during a search (between its calls) is outside the contract, but for a ByteString made a WideString, which goes on in mode 2 (`PCRE2ScanOperation`); a UTF subject cannot change in this way, since the image matches a private copy of it (above: the validated flag).
 - macOS, Windows and Linux aarch64 are not run here (below).
 
 ## What only CI or the user can verify
