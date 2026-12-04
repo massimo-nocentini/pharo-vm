@@ -88,9 +88,12 @@ WASM_DEBUG ?= 0
 WASM_SJLJ ?= wasm
 WASM_WEB_MEMORY64 ?= 2
 WASM_NODE_MEMORY64 ?= 2
-# the fast interpreter (src/emscripten/fastinterp) or the generated one, and
-# the narrowing of the addresses of the linked modules (NARROW or OFF)
+# the fast interpreter (src/emscripten/fastinterp) or the generated one, with
+# the fast one also a web VM of the generated (upstream) one, which the pages
+# run when the user chooses it (pharo-web-stock: WASM_STOCK_INTERP), and the
+# narrowing of the addresses of the linked modules (NARROW or OFF)
 WASM_FAST_INTERP ?= ON
+WASM_STOCK_INTERP ?= ON
 WASM_TUNE ?= NARROW
 WASM_STACK_SIZE ?= 8MB
 WASM_INITIAL_MEMORY ?= 32MB
@@ -392,6 +395,7 @@ WASM_CMAKE_FLAGS = \
   -DWASM_WEB_MEMORY64=$(WASM_WEB_MEMORY64) \
   -DWASM_NODE_MEMORY64=$(WASM_NODE_MEMORY64) \
   -DWASM_FAST_INTERP=$(WASM_FAST_INTERP) \
+  -DWASM_STOCK_INTERP=$(WASM_STOCK_INTERP) \
   -DWASM_TUNE=$(WASM_TUNE) \
   -DWASM_STACK_SIZE=$(WASM_STACK_SIZE) \
   -DWASM_INITIAL_MEMORY=$(WASM_INITIAL_MEMORY) \
@@ -451,6 +455,7 @@ $(W)/config.make: FORCE | $(W)/.make-wasm
 	  echo "WASM_WEB_MEMORY64 = $(WASM_WEB_MEMORY64)"; \
 	  echo "WASM_NODE_MEMORY64 = $(WASM_NODE_MEMORY64)"; \
 	  echo "WASM_FAST_INTERP = $(WASM_FAST_INTERP)"; \
+	  echo "WASM_STOCK_INTERP = $(WASM_STOCK_INTERP)"; \
 	  echo "WASM_TUNE = $(WASM_TUNE)"; \
 	  echo "WASM_STACK_SIZE = $(WASM_STACK_SIZE)"; \
 	  echo "WASM_INITIAL_MEMORY = $(WASM_INITIAL_MEMORY)"; \
@@ -573,14 +578,16 @@ wasm-check: wasm
 # (WASM_FFI=OFF) skips, git.spec.mjs libgit2, which only a build with
 # WASM_LIBGIT2=ON has, and pango.spec.mjs Pango (WASM_PANGO), with Poppler
 # and an image of the site with their bindings, the batteries image (it
-# skips itself without them).
+# skips itself without them), and interpreter.spec.mjs the upstream
+# interpreter's module (WASM_STOCK_INTERP with WASM_FAST_INTERP, the default:
+# manifest.stockModule).
 # web/manifest.json says what the build has.
 wasm-check-browser: wasm
 	@if test -z "$$PLAYWRIGHT_MODULE" && ! (cd $(SRCDIR)/tests/wasm/lib && \
 	    $(NODE) -e 'require.resolve("playwright")') >/dev/null 2>&1; then \
 	  echo "make wasm-check-browser: the browser specs need Playwright: set PLAYWRIGHT_MODULE (and BROWSERS), e.g." >&2; \
 	  echo "  PLAYWRIGHT_MODULE=/path/to/node_modules/playwright BROWSERS=chromium,firefox make wasm-check-browser" >&2; \
-	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, world.spec.mjs, ffi.spec.mjs, git.spec.mjs and pango.spec.mjs)" >&2; \
+	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, world.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
 	  exit 1; \
 	fi
 	$(NODE) $(SRCDIR)/tests/wasm/page.spec.mjs $(W)/web
@@ -604,6 +611,12 @@ wasm-check-browser: wasm
 	  $(NODE) $(SRCDIR)/tests/wasm/git.spec.mjs $(W)/web; \
 	else \
 	  echo "skip git.spec.mjs: $(W)/web/manifest.json has no libgit2 (WASM_LIBGIT2=OFF, the default, or WASM_FFI=OFF)"; \
+	fi
+	@if grep -q '"stockModule"' $(W)/web/manifest.json; then \
+	  echo "$(NODE) $(SRCDIR)/tests/wasm/interpreter.spec.mjs $(W)/web"; \
+	  $(NODE) $(SRCDIR)/tests/wasm/interpreter.spec.mjs $(W)/web; \
+	else \
+	  echo "skip interpreter.spec.mjs: $(W)/web/manifest.json has no stockModule (WASM_FAST_INTERP=OFF or WASM_STOCK_INTERP=OFF)"; \
 	fi
 	@if grep -q '"libpango-1.0.so.0"' $(W)/web/manifest.json; then \
 	  echo "$(NODE) $(SRCDIR)/tests/wasm/pango.spec.mjs $(W)/web"; \

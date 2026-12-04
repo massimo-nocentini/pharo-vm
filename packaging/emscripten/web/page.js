@@ -4,10 +4,13 @@
 // for the message protocol), renders its output, and handles input,
 // history, Stop, Save, Save as, Download, Open, Images, Delete and the
 // theme.  No dependencies but open-image.js, vm-storage.js, catalog.js,
-// git-proxy.js, network-setting.js and images.js.
+// git-proxy.js, network-setting.js, interpreter-setting.js and images.js.
 //
 // - pharo-web.wasm is compiled once here and handed to every worker, so
-//   Restart only instantiates it.  A generation number per worker drops
+//   Restart only instantiates it.  With the upstream interpreter chosen
+//   (Settings, or ?vm=stock: interpreter-setting.js) it is
+//   pharo-web-stock.wasm, and the worker imports pharo-web-stock.js (its
+//   URL says ?vm=stock); a VM runs the choice of when it starts.  A generation number per worker drops
 //   the messages of a worker that was replaced.
 // - Output is buffered and rendered once per animation frame, then acked
 //   to the worker (which pauses the VM above 1 MiB unacked).  A hidden page
@@ -163,6 +166,7 @@
   }
 
   const GitProxy = window.PharoGitProxy, Network = window.PharoNetwork, Catalog = window.PharoCatalog, Storage = window.PharoStorage;
+  const Interp = window.PharoInterpreter;
 
   // The image of the VM: {slot}, {fresh: id} or {} (the worker's choice),
   // the name of its slot, and the site's manifest (for Images; null until
@@ -178,7 +182,12 @@
   // the images saved in this browser (vm-storage.js), for Images
   let slots = null;
   try { slots = Storage.open(); } catch (e) { slots = null; }
-  const query = c => c && c.slot ? '?slot=' + encodeURIComponent(c.slot) : c && c.fresh ? '?fresh=' + encodeURIComponent(c.fresh) : '';
+  // ?slot= or ?fresh=, and the ?vm= that chose the interpreter for this page (interpreter-setting.js)
+  const query = c => {
+    const parts = c && c.slot ? ['slot=' + encodeURIComponent(c.slot)] : c && c.fresh ? ['fresh=' + encodeURIComponent(c.fresh)] : [];
+    if (Interp.urlChoice()) parts.push('vm=' + Interp.urlChoice());
+    return parts.length ? '?' + parts.join('&') : '';
+  };
   // The image chosen is the one that the URL and the link to the world say
   function setChoice(choice) {
     current = choice || {};
@@ -462,20 +471,30 @@
     } catch (e) { return false; }
   }
 
-  // pharo-web.wasm, compiled once for every worker of the page: the
-  // Console's, and the notebook's (PharoPage.wasmModule).  A failure is
-  // forgotten, and the next call fetches it again; in a browser without
-  // memory64 it is that of a build that needs it (WASM_WEB_MEMORY64=1),
-  // and no VM can run here (PharoPage.unavailable).
+  // pharo-web.wasm (pharo-web-stock.wasm for the upstream interpreter),
+  // compiled once for every worker of the page: the Console's, and the
+  // notebook's (PharoPage.wasmModule).  A failure is forgotten, and the
+  // next call fetches it again; in a browser without memory64 it is that of
+  // a build that needs it (WASM_WEB_MEMORY64=1), and no VM can run here
+  // (PharoPage.unavailable).  wasmChoice is the interpreter of the last
+  // one asked for: the worker that runs it imports its script (workerUrl).
+  let wasmChoice = null;
   function wasmModule() {
-    if (!wasmP) {
-      const p = wasmP = compileWasm('pharo-web.wasm' + Q);
+    const choice = Interp.effective(manifest);
+    if (!wasmP || wasmChoice !== choice) {
+      wasmChoice = choice;
+      const p = wasmP = compileWasm(Interp.wasmFile(choice) + Q);
       p.catch(() => {
         if (wasmP === p) wasmP = null;
         if (!hasMemory64()) noMemory64 = true;
       });
     }
     return wasmP;
+  }
+  // the URL of a worker for the module that wasmModule() gave last
+  function workerUrl() {
+    const extra = Interp.workerQuery(wasmChoice || Interp.effective(manifest));
+    return 'vm-worker.js' + Q + (extra ? (Q ? '&' : '?') + extra : '');
   }
 
   const HTTP_HINT = 'This page must be served over HTTP, for example with "make wasm-serve".';
@@ -519,12 +538,14 @@
       mod = await wasmModule();
     } catch (e) {
       if (g === gen)
-        fatal('Could not load pharo-web.wasm: ' + ((e && e.message) || e) + '\n' + (hasMemory64() ? HTTP_HINT : NO_MEMORY64));
+        fatal('Could not load ' + Interp.wasmFile(wasmChoice) + ': ' + ((e && e.message) || e) + '\n' +
+              (wasmChoice === 'stock' ? 'If this site has no upstream interpreter, choose the fast one in Settings.\n' : '') +
+              (hasMemory64() ? HTTP_HINT : NO_MEMORY64));
       return;
     }
     if (g !== gen) return;
     let w;
-    try { w = new Worker('vm-worker.js' + Q); }
+    try { w = new Worker(workerUrl()); }
     catch (e) { fatal('Could not start the VM worker: ' + ((e && e.message) || e) + '\n' + HTTP_HINT); return; }
     worker = w;
     w.onmessage = e => { if (g === gen) onWorker(e.data); };
@@ -612,6 +633,9 @@
     if (m.storageError) note('Note: ' + m.storageError + '.');
     gitHttp = !!m.gitHttp;
     gitProxyDefault = m.gitProxyDefault || '';
+    if (wasmChoice === 'stock')
+      note('This VM runs the upstream interpreter, the one that VMMaker generates (Settings' +
+           (Interp.urlChoice() ? ', or ?vm= of this URL' : '') + ').');
     if (m.network === false)
       note('Network access is off for Smalltalk code (Settings).');
     else if (gitHttp && m.gitProxy)
@@ -1025,8 +1049,10 @@
       $('network-enabled').checked = Network.read();
       // (before ready the manifest knows)
       $('git-settings').hidden = !(gitHttp || (manifest && manifest.git && manifest.gitHttp));
+      openInterpreter();
     },
     onSave: () => {
+      saveInterpreter();
       const on = $('network-enabled').checked;
       if (on === Network.read()) return;
       const kept = Network.write(on);
@@ -1036,6 +1062,26 @@
     },
   });
   const openSettings = () => gitSettings.open();
+  // The interpreter (interpreter-setting.js): shown only for a build that has
+  // the upstream one; a change holds for the VMs that start after it
+  function openInterpreter() {
+    $('interpreter-settings').hidden = !(manifest && manifest.stockModule);
+    const choice = Interp.stored();
+    $('interpreter-fast').checked = choice !== 'stock';
+    $('interpreter-stock').checked = choice === 'stock';
+  }
+  function saveInterpreter() {
+    if ($('interpreter-settings').hidden) return;
+    const choice = $('interpreter-stock').checked ? 'stock' : 'fast';
+    if (choice === Interp.stored()) return;
+    const kept = Interp.write(choice);
+    const url = Interp.urlChoice();
+    note('The ' + Interp.label(choice) + ' interpreter is chosen: it runs from the next start' +
+         (url && url !== choice ? ', but the ?vm= of this URL chooses the ' + Interp.label(url) + ' one for this page.' : '.'));
+    showNotice('The ' + Interp.label(choice) + ' interpreter runs from the next start.' +
+               (kept ? '' : ' This browser cannot keep the setting: it holds for this session only.'),
+               'Restart', restart, 15000);
+  }
   $('settings').addEventListener('click', openSettings);
   // the Settings of another tab
   GitProxy.onChange(value => {
@@ -1316,8 +1362,8 @@
     Q, BUILD, store, touch, HTTP_HINT, countLines, siteKey,
     // null, or why no VM can run in this page (then none is started)
     unavailable: () => unavailable || (noMemory64 ? NO_MEMORY64 : null),
-    wasmModule,                         // Promise<WebAssembly.Module>, compiled once
-    workerUrl: 'vm-worker.js' + Q,
+    wasmModule,                         // Promise<WebAssembly.Module>, compiled once per interpreter
+    workerUrl,                          // () => the URL of a worker for the module that wasmModule() gave last
     gitProxy: () => GitProxy.initValue(),   // null for the site's default, '' for none, or the URL
     bootChoice: () => Object.assign({}, current),   // the image of the Console: {slot}, {fresh} or {}
     network: () => Network.read(),      // whether Smalltalk code may use the network

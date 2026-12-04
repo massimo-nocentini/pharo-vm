@@ -157,7 +157,7 @@
     if (kernel) return kernel;
     if (unavailable() || !K) return null;
     kernel = K.create({
-      createWorker: () => new Worker(P.workerUrl),
+      createWorker: () => new Worker(P.workerUrl()),
       getModule: () => P.wasmModule(),  // the Console's: compiled once
       // (asked at each start: the Console may run another image by then)
       init: () => Object.assign({ manifestUrl: 'manifest.json' + P.Q, build: P.BUILD, persist: true, gitProxy: P.gitProxy(),

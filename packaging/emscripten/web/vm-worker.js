@@ -289,12 +289,17 @@
 // mode).
 //
 // The worker URL's ?v= query (the build id) is passed on to every script.
+// Its ?vm=stock imports pharo-web-stock.js, the VM with the upstream
+// interpreter (interpreter-setting.js), instead of pharo-web.js: the page
+// gives the worker the module of the same one (init.wasmModule).
 
 'use strict';
 
-const V = new URLSearchParams(self.location.search).get('v') || '';
+const params = new URLSearchParams(self.location.search);
+const V = params.get('v') || '';
 const q = V ? '?v=' + encodeURIComponent(V) : '';
-importScripts('pharo-web.js' + q, 'vm-driver.js' + q, 'vm-storage.js' + q, 'catalog.js' + q);
+importScripts((params.get('vm') === 'stock' ? 'pharo-web-stock.js' : 'pharo-web.js') + q,
+              'vm-driver.js' + q, 'vm-storage.js' + q, 'catalog.js' + q);
 
 // A zero-delay macrotask: setTimeout(f, 0) is clamped to 4 ms once nested.
 const ch = new MessageChannel();

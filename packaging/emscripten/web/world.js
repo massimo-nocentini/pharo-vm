@@ -146,6 +146,7 @@
   } catch (e) { /* no storage: follow the system */ }
 
   const GitProxy = window.PharoGitProxy, Network = window.PharoNetwork, Catalog = window.PharoCatalog, Storage = window.PharoStorage;
+  const Interp = window.PharoInterpreter;
   // The proxy of git's HTTP requests, as another page changes it (Settings
   // of the Console, or of another world)
   GitProxy.onChange(value => { if (worker) worker.postMessage({ type: 'gitProxy', gitProxy: value }); });
@@ -281,7 +282,12 @@
     noticeAction = null;
   }
   // The Console, on the image of this page
-  const query = c => c && c.slot ? '?slot=' + encodeURIComponent(c.slot) : c && c.fresh ? '?fresh=' + encodeURIComponent(c.fresh) : '';
+  // ?slot= or ?fresh=, and the ?vm= that chose the interpreter for this page (interpreter-setting.js)
+  const query = c => {
+    const parts = c && c.slot ? ['slot=' + encodeURIComponent(c.slot)] : c && c.fresh ? ['fresh=' + encodeURIComponent(c.fresh)] : [];
+    if (Interp.urlChoice()) parts.push('vm=' + Interp.urlChoice());
+    return parts.length ? '?' + parts.join('&') : '';
+  };
   const consoleHref = () => 'index.html' + query(current);
   const CONSOLE = { label: 'Open the Console', get href() { return consoleHref(); } };
   // The image chosen is the one that the URL and the link to the Console say
@@ -296,7 +302,7 @@
 
   // ---- the VM's worker
 
-  let wasmP = null;
+  let wasmP = null, wasmChoice = null;      // the compiled module, and its interpreter (interpreter-setting.js)
   function compileWasm(url) {
     return (async () => {
       if (WebAssembly.compileStreaming) {
@@ -374,11 +380,15 @@
     updateControls();
     updateStatus();
     let mod;
+    const vmChoice = Interp.effective(manifest);
+    if (wasmChoice !== vmChoice) { wasmP = null; wasmChoice = vmChoice; }
     try {
-      mod = await (wasmP || (wasmP = compileWasm('pharo-web.wasm' + Q)));
+      mod = await (wasmP || (wasmP = compileWasm(Interp.wasmFile(vmChoice) + Q)));
     } catch (e) {
       wasmP = null;
-      if (g === gen) fatal('Could not load pharo-web.wasm: ' + ((e && e.message) || e) + '\n' + HTTP_HINT, 'Restart', spawn);
+      if (g === gen) fatal('Could not load ' + Interp.wasmFile(vmChoice) + ': ' + ((e && e.message) || e) + '\n' +
+                           (vmChoice === 'stock' ? 'If this site has no upstream interpreter, choose the fast one in Settings.\n' : '') +
+                           HTTP_HINT, 'Restart', spawn);
       return;
     }
     if (g !== gen) return;
@@ -389,7 +399,8 @@
     let offscreen, w;
     try {
       offscreen = c.transferControlToOffscreen();
-      w = new Worker('vm-worker.js' + Q);
+      const extra = Interp.workerQuery(vmChoice);
+      w = new Worker('vm-worker.js' + Q + (extra ? (Q ? '&' : '?') + extra : ''));
     } catch (e) {
       fatal('Could not start the VM worker: ' + ((e && e.message) || e) + '\n' + HTTP_HINT, 'Restart', spawn);
       return;
@@ -533,6 +544,9 @@
       notes.push("This image's .sources (" + m.sourcesMissing + ') is not on this site any more: ' +
                  'the source of system methods shows decompiled.');
     if (m.storageError) notes.push('Note: ' + m.storageError + '.');
+    if (wasmChoice === 'stock')
+      notes.push('This VM runs the upstream interpreter, the one that VMMaker generates (Settings' +
+                 (Interp.urlChoice() ? ', or ?vm= of this URL' : '') + ').');
     const note = notes.filter(Boolean).join(' ');
     if (m.preparing) {
       // a stock image: OSWindow-Web is filed in, and the image saved
@@ -1256,8 +1270,21 @@
     onOpen: () => {
       $('network-enabled').checked = Network.read();
       $('git-settings').hidden = !(manifest && manifest.git && manifest.gitHttp);
+      $('interpreter-settings').hidden = !(manifest && manifest.stockModule);
+      const choice = Interp.stored();
+      $('interpreter-fast').checked = choice !== 'stock';
+      $('interpreter-stock').checked = choice === 'stock';
     },
     onSave: () => {
+      if (!$('interpreter-settings').hidden) {
+        const choice = $('interpreter-stock').checked ? 'stock' : 'fast';
+        if (choice !== Interp.stored()) {
+          const kept = Interp.write(choice), url = Interp.urlChoice();
+          showNotice('The ' + Interp.label(choice) + ' interpreter runs from the next start' +
+                     (url && url !== choice ? ', but the ?vm= of this URL chooses the ' + Interp.label(url) + ' one for this page.' : '.') +
+                     (kept ? '' : ' This browser cannot keep the setting: it holds for this page only.'), 'Restart', spawn, 15000);
+        }
+      }
       const on = $('network-enabled').checked;
       if (on === Network.read()) return;
       const kept = Network.write(on);

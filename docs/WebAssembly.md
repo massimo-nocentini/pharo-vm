@@ -92,7 +92,7 @@ It needs no special headers (no COOP or COEP, since nothing uses SharedArrayBuff
   `NODE` selects the node binary, and `NODE_OPTIONS_WASM` gives it options.
   Next to it are `THIRD-PARTY-NOTICES.txt` and the empty placeholders of the libraries of the FFI (`libcairo.so.2`, and `libgit2.so.1.4.4` with libgit2, `libglib-2.0.so.0`, `libgobject-2.0.so.0`, `libpango-1.0.so.0`, `libpangocairo-1.0.so.0`, `libfontconfig.so.1` and `libpangoft2-1.0.so.0` with Pango, `libpoppler-glib.so.8` with Poppler; see The FFI), and with Pango, in `fonts/`, the fonts of Pango and Poppler with their `fonts.conf`, which the launcher gives fontconfig in `FONTCONFIG_FILE` (unless the environment gives one).
 - `build-wasm/web/`: the static site.
-  It holds the Console page (`index.html`), the web VM (`pharo-web.js`, the factory `createPharoVM`, and `pharo-web.wasm`), the scripts of the pages and of the workers (see The web pages), the default image, its `.changes` and its `.sources`, gzipped, in `image/`, those of each extra image in `image/<id>/`, the `WASM_EXTRA_SOURCES` in `image/sources/`, the Smalltalk scripts of the pages in `st/`, `THIRD-PARTY-NOTICES.txt`, which the pages link to, and `manifest.json`, which lists the files the worker loads and says what the build has (`ffi`, `fonts`, `git`, `gitHttp`, `gitProxyDefault`, `world`, `libraries`, `webPackage`), with the catalog of its images (`images`, `imageId`, `extraSources`; see The web pages).
+  It holds the Console page (`index.html`), the web VM (`pharo-web.js`, the factory `createPharoVM`, and `pharo-web.wasm`), the same VM with the upstream interpreter (`pharo-web-stock.js` and `pharo-web-stock.wasm`, `WASM_STOCK_INTERP`), the scripts of the pages and of the workers (see The web pages), the default image, its `.changes` and its `.sources`, gzipped, in `image/`, those of each extra image in `image/<id>/`, the `WASM_EXTRA_SOURCES` in `image/sources/`, the Smalltalk scripts of the pages in `st/`, `THIRD-PARTY-NOTICES.txt`, which the pages link to, and `manifest.json`, which lists the files the worker loads and says what the build has (`ffi`, `fonts`, `git`, `gitHttp`, `gitProxyDefault`, `interpreter`, `stockModule`, `world`, `libraries`, `webPackage`), with the catalog of its images (`images`, `imageId`, `extraSources`; see The web pages).
   The pages load every file with the build id in its URL (`?v=<id>`), so a new build is never mixed with a cached one.
   The browser downloads about 25 MB for the image it starts, and nothing of the others: an image of about 55 MB (15.4 MB gzipped), the 43 MB `.sources` (7.6 MB gzipped), and `pharo-web.wasm`, 2.4 MB in the default build (837 KB gzipped).
 - `build-wasm/web/world.html`: the world page.
@@ -158,7 +158,7 @@ Output streams as the VM writes it, and the terminal keeps the last 20000 lines.
   Ctrl+D on an empty line ends the session (after asking), and Ctrl+L clears the terminal.
 - When two tabs run the same saved image, the last one to save wins.
   The other tab says that its image was replaced ("Another tab has replaced the image saved in this browser ('<name>')"), and stops storing its `.changes` until it saves again; tabs on different saved images never interfere.
-- Settings says whether Smalltalk code may use the network, for fetch, WebSockets, git and sockets (on by default, see `docs/WebFetch.md` and `docs/WebSocket.md`): while it is on, the WebSockets of an image talk to their servers with the cookies that this browser holds for them; and, when the VM has the smart-HTTP transport of libgit2 (`WASM_LIBGIT2=ON`), holds the CORS proxy of git's requests: the site's default, none, or a proxy of your own (see libgit2).
+- Settings says whether Smalltalk code may use the network, for fetch, WebSockets, git and sockets (on by default, see `docs/WebFetch.md` and `docs/WebSocket.md`): while it is on, the WebSockets of an image talk to their servers with the cookies that this browser holds for them; and, when the VM has the smart-HTTP transport of libgit2 (`WASM_LIBGIT2=ON`), holds the CORS proxy of git's requests: the site's default, none, or a proxy of your own (see libgit2); and, when the build has it (`WASM_STOCK_INTERP`), chooses the interpreter that the VMs run: the fast one, or the upstream one (see Faster interpreters).
   A note at the start says where git's requests go ("Git requests go through the proxy at <origin> (this site's default)").
 - For screen readers, a live region next to the status pill says how the VM goes: loading, starting, ready, and how it ended.
 
@@ -313,7 +313,7 @@ With cairo, Athens draws too: Roassal, the Canvas view of the Inspector, Epicea'
   The stock image of the build was unpacked, prepared and painted in 4.3 s (Chromium) and 5.0 s (Firefox) after it was chosen.
 - The Console button opens the Console page, on the image that runs.
   When the world has not drawn 30 s after the VM started, or the VM ended before it drew, the notice points to the Console, which can run the image or delete it.
-- Settings, as in the Console: whether Smalltalk code may use the network and, when the VM has the smart-HTTP transport of libgit2, the git proxy (see libgit2), which this browser keeps for every page.
+- Settings, as in the Console: whether Smalltalk code may use the network, when the VM has the smart-HTTP transport of libgit2 the git proxy (see libgit2), and the interpreter, which this browser keeps for every page.
   The first git request of a VM through the site's public default says once that the proxy sees what is cloned, and a request that failed says why; both notices have a Settings button.
 
 The first frame came 1.4 s (Chromium) to 2.0 s (Firefox) after the page was first opened on localhost, nothing cached, and a key took 40 to 57 ms (median) to reach the canvas.
@@ -322,7 +322,7 @@ The first frame came 1.4 s (Chromium) to 2.0 s (Firefox) after the page was firs
 
 `make wasm-check-browser` runs the Playwright specs of the pages (see Tests).
 Without Playwright (`PLAYWRIGHT_MODULE`, or a `playwright` package that node finds from `tests/wasm/lib`) it fails, and says so.
-It skips, and says why, `tests/wasm/world.spec.mjs` on a build without the world image, `ffi.spec.mjs` without the FFI, `git.spec.mjs` without libgit2, and `pango.spec.mjs` without Pango or an image of the site with its bindings: `web/manifest.json` says what the build has.
+It skips, and says why, `tests/wasm/world.spec.mjs` on a build without the world image, `ffi.spec.mjs` without the FFI, `git.spec.mjs` without libgit2, `interpreter.spec.mjs` without the upstream interpreter's module, and `pango.spec.mjs` without Pango or an image of the site with its bindings: `web/manifest.json` says what the build has.
 `make wasm-clean` removes the WebAssembly build (`build-wasm/cmake`, `node`, `web` and `tests-run`), and keeps the generated sources, the images and the downloads, the image zip and the archives of the libraries.
 `make wasm-distclean` also removes `build-wasm/host`, `build-wasm/image` and the recorded settings, and, with `WASM_CLEAN_DOWNLOADS=1`, `build-wasm/downloads`.
 
@@ -335,7 +335,7 @@ The WebAssembly tree can also be configured with CMake alone, from sources gener
     cmake --build build-wasm-cmake
 
 It stages `node/` and `web/` in its build directory, or in `WASM_STAGE_DIR`, and downloads the archives of the libraries into `downloads/` there.
-Its cache variables are the settings `WASM_SJLJ`, `WASM_WEB_MEMORY64`, `WASM_NODE_MEMORY64`, `WASM_FAST_INTERP`, `WASM_TUNE`, `WASM_STACK_SIZE`, `WASM_INITIAL_MEMORY`, `WASM_MAXIMUM_MEMORY`, `WASM_OLD_SPACE_BASE`, `WASM_SLICE_MS`, `WASM_WORLD`, `WASM_FFI`, `WASM_FREETYPE`, `WASM_CAIRO`, `WASM_CAIRO_PDF`, `WASM_LIBGIT2`, `WASM_LIBGIT2_HTTP`, `WASM_IMAGE_ZIP`, `WASM_IMAGE_ID`, `WASM_EXTRA_IMAGES` and `WASM_EXTRA_SOURCES` (CMake lists there, separated by `;`, of absolute paths), `WASM_GIT_PROXY`, `WASM_DEPS_DIR` and `WASM_HOST_PHARO` below, `CMAKE_BUILD_TYPE` (`Debug` for `WASM_DEBUG=1`), `WASM_STAGE_DIR`, `NODE_JS_EXECUTABLE`, the node that stages `web/`, and `PHARO_WASM_PYTHON3`, the python3 that makes the fast interpreter (by default `EMSDK_PYTHON`, or the `python3` of the PATH, at each configure).
+Its cache variables are the settings `WASM_SJLJ`, `WASM_WEB_MEMORY64`, `WASM_NODE_MEMORY64`, `WASM_FAST_INTERP`, `WASM_STOCK_INTERP`, `WASM_TUNE`, `WASM_STACK_SIZE`, `WASM_INITIAL_MEMORY`, `WASM_MAXIMUM_MEMORY`, `WASM_OLD_SPACE_BASE`, `WASM_SLICE_MS`, `WASM_WORLD`, `WASM_FFI`, `WASM_FREETYPE`, `WASM_CAIRO`, `WASM_CAIRO_PDF`, `WASM_LIBGIT2`, `WASM_LIBGIT2_HTTP`, `WASM_IMAGE_ZIP`, `WASM_IMAGE_ID`, `WASM_EXTRA_IMAGES` and `WASM_EXTRA_SOURCES` (CMake lists there, separated by `;`, of absolute paths), `WASM_GIT_PROXY`, `WASM_DEPS_DIR` and `WASM_HOST_PHARO` below, `CMAKE_BUILD_TYPE` (`Debug` for `WASM_DEBUG=1`), `WASM_STAGE_DIR`, `NODE_JS_EXECUTABLE`, the node that stages `web/`, and `PHARO_WASM_PYTHON3`, the python3 that makes the fast interpreter (by default `EMSDK_PYTHON`, or the `python3` of the PATH, at each configure).
 `WASM_HOST_PHARO` has no default there, so the world image is prepared only when it is given.
 Two more are options for developers of the FFI, which `make wasm` does not give: `WASM_FFI_LIBC_ALL=ON` lists every function of the C library in the registry, not only those the images call (about 100 KB more of gzipped wasm), and `WASM_FFI_TEST_LIBRARY=ON` links the library of the FFI tests into the web VM too, as it always is into the node VM.
 
@@ -363,6 +363,7 @@ To keep two builds, give each its own `WASM_BUILDDIR`:
   `1` is memory64, where a stray pointer traps rather than wrapping around into the memory, and the Console says so in a browser without it.
   A 32-bit memory holds at most 4 GB, whatever `WASM_MAXIMUM_MEMORY` says.
 - `WASM_FAST_INTERP`: `ON` (the default) builds the fast interpreter of `src/emscripten/fastinterp`, `OFF` the generated one alone (see Faster interpreters).
+- `WASM_STOCK_INTERP`: with `WASM_FAST_INTERP=ON`, `ON` (the default) also builds `pharo-web-stock`, the web VM with the generated interpreter, which the pages run when the user chooses it (see Faster interpreters); `OFF` leaves it out.
 - `WASM_TUNE`: `NARROW` (the default) computes the addresses of the linked modules that have a 32-bit memory in 32 bits, `OFF` leaves them as they are (see Faster interpreters); a Debug build is never tuned.
 - `WASM_STACK_SIZE`: the C stack (default `8MB`); FreeType's autofitter needs more than Emscripten's default of 64 KB.
 - `WASM_INITIAL_MEMORY`, `WASM_MAXIMUM_MEMORY`: the linear memory, its initial size (default `32MB`) and its maximum (default `4GB`); it grows between them.
@@ -474,6 +475,14 @@ The speed against the build of before, both with libgit2, Pango and Poppler (202
 | node VM, node 25.2.1 | 1.72 (1.70 to 1.72) | 1.47 (1.45 to 1.48) |
 
 The VMs start in the same time (the node VM 40 ms sooner); `pharo-web.wasm` is 24 KB larger (12 KB with `gzip -9`), and `pharo.wasm` 394 KB (49 KB).
+
+The site has both interpreters (`WASM_STOCK_INTERP=ON`, the default): besides `pharo-web.wasm`, the build links `pharo-web-stock`, the same web VM with the generated interpreter (the upstream one, which the native VMs run) in front of the same library, and stages it as `pharo-web-stock.js` and `pharo-web-stock.wasm` (`manifest.stockModule`).
+The Settings of the Console and of the world page choose which one the VMs run, the fast one by default (`packaging/emscripten/web/interpreter-setting.js`): this browser keeps the choice, it holds for the VMs that start after it (Restart), and a URL may choose for its own page with `?vm=stock` or `?vm=fast`, which the page keeps in the URLs that it rewrites and in its links to the other page.
+The page then compiles that module's `.wasm`, and the worker, whose URL says `vm=stock`, imports its `.js`; the Notebook's VM takes the Console's choice, and the Console and the world page say, when a VM starts, that it runs the upstream interpreter.
+It is there to compare the two, and to tell whether a problem comes from the fast interpreter: both run the same images, and an image saved with one opens with the other.
+Only a page that chooses it downloads it: 4.90 MB with `gzip -9`, against 4.91 MB for `pharo-web.wasm` (2026-12-04); the site holds both.
+A loop of 3,000,000 additions took 148 to 153 ms on it in Chromium 156, against 102 to 105 ms on the fast one (`tests/wasm/interpreter.spec.mjs`, which prints it).
+Lane 10 checks its link and its signatures, and lane 60 runs `tests/wasm/vm-harness.js` on it too (`PHARO_WEB_MODULE=pharo-web-stock`).
 
 The fast interpreter repeats what the generated one does, so a change of `smalltalksrc` that changes the generated code of what it repeats must be made there too, and the build stops until it is:
 
@@ -860,7 +869,7 @@ The files of `web/`, from `packaging/emscripten/web`:
 - `index.html`, the Console page, and `page.js`, which drives its VM; `notebook.js`, its Notebook tab, with `notebook-lib.js` (the Markdown renderer, the sanitizer of markup, the `.json` format), `notebook-st.js` (what is Smalltalk: the brackets, the highlighter, the `.st` format, the example) and `nb-kernel.js` (the client of the kernel).
 - `world.html` and `world.js`, the world page, with `keymap.js` (the keys of the page as the keycodes, scancodes and modifiers of SDL2, which OSWindow numbers them as) and `display-worker.js` (the display of the WebDisplayPlugin, in the worker).
 - `vm-worker.js`, the worker of every VM, with `vm-driver.js` (the slices, the stdio devices and `/dev/nbevents`), `vm-storage.js` (the saved images in IndexedDB, which the pages read too) and `catalog.js` (the images of the site, from the manifest, for the worker and the pages); `open-image.js`, which reads the images of the user's own; `images.js`, the Images dialog, and `git-proxy.js`, the git proxy of Settings and its dialog, which the Console and the world page share; `pharo-logo.png`.
-- `pharo-web.js` and `pharo-web.wasm`, the VM; `manifest.json`; `THIRD-PARTY-NOTICES.txt`; `image/`, the images, their `.changes` and `.sources`, gzipped; `st/`, `web-repl.st`, `web-notebook.st`, `web-libgit.st`, `web-bootstrap.st` and `OSWindow-Web.st`.
+- `pharo-web.js` and `pharo-web.wasm`, the VM; `pharo-web-stock.js` and `pharo-web-stock.wasm`, the VM with the upstream interpreter (`WASM_STOCK_INTERP`); `manifest.json`; `THIRD-PARTY-NOTICES.txt`; `image/`, the images, their `.changes` and `.sources`, gzipped; `st/`, `web-repl.st`, `web-notebook.st`, `web-libgit.st`, `web-bootstrap.st` and `OSWindow-Web.st`.
 
 `manifest.json` (`packaging/emscripten/tools/stage.mjs` says every key) lists the files of the default image in `files`, and the catalog of the site's images in `images`, also when there is one: for each its `id`, `label` ("Pharo 13.1"; an extra image whose label an image before it has, the default one first, gets its id after it, "Pharo 15 (batteries)"), `pharo` ("13.1", from the name of its `.sources`), `pharoBuild` (from the name of its zip), `world` and `webPackage`, and its `files`; the default one has `default: true`, and `imageId` is its id.
 The images are sorted by release, the default one first among those of its release, then by id.

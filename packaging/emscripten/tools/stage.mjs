@@ -3,6 +3,7 @@
 //   node stage.mjs --out <web dir> --module <pharo-web.js> --stock-image <dir>
 //        --web-package <OSWebDriver.class.st>
 //        [--web <dir>] [--memory64 1|2] [--git <sha>] [--ffi 0|1]
+//        [--interpreter fast|stock] [--stock-module <pharo-web-stock.js>]
 //        [--fonts freetype|bitmap] [--libgit2 0|1] [--libgit2-http 0|1]
 //        [--notices <file>] [--st <file>]... [--library-file <name>]...
 //        [--world-image <dir> [--world-st <file>]...]
@@ -24,6 +25,9 @@
 //                              with @BUILD@ replaced by the build id in the
 //                              text files (for ?v=@BUILD@ cache busting)
 //   pharo-web.js, .wasm        the web module (--module)
+//   pharo-web-stock.js, .wasm  the web module with the generated (upstream)
+//                              interpreter (--stock-module, from
+//                              WASM_STOCK_INTERP), when the build has one
 //   THIRD-PARTY-NOTICES.txt    the licences of the libraries in the VM
 //                              (--notices, which stage.cmake assembles),
 //                              copied unchanged; index.html and world.html
@@ -82,6 +86,9 @@
 //          or fragment, a bare origin with its /), "" for none; only with
 //          gitHttp
 //   image  the name of the image to boot, "Pharo.image"
+//   interpreter  the interpreter of pharo-web.js: "fast" (WASM_FAST_INTERP,
+//          src/emscripten/fastinterp) or "stock" (the generated one)
+//          (--interpreter)
 //   imageId  the id of the default image in images: --image-id, else
 //          p<major> of the name of its .sources (p15 for
 //          Pharo15.0-64bit-b85960f.sources), else "default"
@@ -107,6 +114,10 @@
 //          before the boot, for the image to find the library there as a
 //          file (FFIUnix64LibraryFinder); the VM has it built in
 //   st     ["st/<file>", ...]: each file is at that url, and goes to /pharo/st
+//   stockModule  "pharo-web-stock.js" when the build has the web module of
+//          the generated interpreter (--stock-module): the pages load it
+//          instead of pharo-web.js when the user chooses it (Settings, or
+//          ?vm=stock: interpreter-setting.js); no key without one
 //   webPackage  the version of the package OSWindow-Web of this build, an
 //          integer: OSWebDriver class>>packageVersion, read from
 //          --web-package, the source of the class.  The worker prepares
@@ -184,9 +195,11 @@ const idAndDir = (name, value) => {
 
 const parseArguments = (argv) => {
   const options = { st: [], worldSt: [], libraries: [], memory64: '2', git: '', ffi: '0', fonts: 'bitmap',
+                    interpreter: 'fast', stockModule: '',
                     libgit2: '0', libgit2Http: '0', imageId: '', worldDefault: '', gitProxyDefault: '',
                     extraImages: [], extraWorldImages: [], extraSources: [] };
   const single = { '--out': 'out', '--web': 'web', '--module': 'module', '--memory64': 'memory64',
+                   '--interpreter': 'interpreter', '--stock-module': 'stockModule',
                    '--git': 'git', '--ffi': 'ffi', '--fonts': 'fonts', '--notices': 'notices',
                    '--libgit2': 'libgit2', '--libgit2-http': 'libgit2Http',
                    '--stock-image': 'stockImage', '--web-package': 'webPackage', '--world-image': 'worldImage',
@@ -212,6 +225,12 @@ const parseArguments = (argv) => {
   for (const required of ['out', 'module', 'stockImage', 'webPackage'])
     if (!options[required]) fail(`--${required.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())} is missing`);
   if (!/^[12]$/.test(options.memory64)) fail(`--memory64 must be 1 or 2, not ${options.memory64}`);
+  if (!/^(fast|stock)$/.test(options.interpreter)) fail(`--interpreter must be fast or stock, not ${options.interpreter}`);
+  if (options.stockModule && options.interpreter !== 'fast')
+    fail('--stock-module goes with --interpreter fast: pharo-web.js has the generated interpreter already');
+  if (options.stockModule && basename(options.stockModule) !== 'pharo-web-stock.js')
+    fail(`--stock-module must name pharo-web-stock.js, not ${basename(options.stockModule)}`);
+  if (options.stockModule && !existsSync(options.stockModule)) fail(`--stock-module ${options.stockModule} does not exist`);
   if (!/^[01]$/.test(options.ffi)) fail(`--ffi must be 0 or 1, not ${options.ffi}`);
   if (!/^(freetype|bitmap)$/.test(options.fonts)) fail(`--fonts must be freetype or bitmap, not ${options.fonts}`);
   if (!/^[01]$/.test(options.libgit2)) fail(`--libgit2 must be 0 or 1, not ${options.libgit2}`);
@@ -422,6 +441,11 @@ const main = async () => {
   const module = resolve(options.module);
   entries.push([basename(module), module, 'copy']);
   entries.push([basename(module).replace(/\.js$/, '.wasm'), module.replace(/\.js$/, '.wasm'), 'copy']);
+  if (options.stockModule) {
+    const stock = resolve(options.stockModule);
+    entries.push([basename(stock), stock, 'copy']);
+    entries.push([basename(stock).replace(/\.js$/, '.wasm'), stock.replace(/\.js$/, '.wasm'), 'copy']);
+  }
   // (copied: the licence texts are staged as they are, without @BUILD@)
   if (options.notices) entries.push([NOTICES, resolve(options.notices), 'copy']);
   else process.stderr.write(`stage.mjs: warning: no --notices, web/ goes without the ${NOTICES} that the pages link\n`);
@@ -541,10 +565,12 @@ const main = async () => {
     ...(gitHttp ? { gitProxyDefault: options.gitProxyDefault } : {}),
     image: IMAGE,
     imageId: first.id,
+    interpreter: options.interpreter,
     images,
     libraries: options.libraries,
     memory64: Number(options.memory64),
     st: entries.filter(([rel]) => rel.startsWith('st/')).map(([rel]) => rel).sort(),
+    ...(options.stockModule ? { stockModule: basename(options.stockModule) } : {}),
     webPackage,
     world,
     worldImageId: worldId,

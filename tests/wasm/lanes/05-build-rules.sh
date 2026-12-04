@@ -35,8 +35,10 @@
 #     every build,
 #     world.spec.mjs only for a build with the image of the world,
 #     ffi.spec.mjs only for one with the FFI,
-#     git.spec.mjs only for one with libgit2, and pango.spec.mjs only for
-#     one with Pango (the placeholder libpango-1.0.so.0 in its manifest);
+#     git.spec.mjs only for one with libgit2, interpreter.spec.mjs only for
+#     one with the module of the upstream interpreter (stockModule), and
+#     pango.spec.mjs only for one with Pango (the placeholder
+#     libpango-1.0.so.0 in its manifest);
 #   - a class of OSWindow-Web that comes, goes or changes prepares the image
 #     of the world again (and one that goes breaks nothing), and so does an
 #     edit of web-libgit.st, which the preparation evaluates, and nothing
@@ -52,6 +54,11 @@
 #   - download.cmake, as a script, unpacks a zip given without URL and
 #     SHA256 (an extra image) once, recording it in its stamp, and wants a
 #     URL without a zip;
+#   - stage.mjs stages pharo-web-stock.js and .wasm as they are with
+#     --stock-module, names it in manifest.stockModule and says
+#     manifest.interpreter, removes an earlier one without it, and refuses a
+#     bad --interpreter, a --stock-module with --interpreter stock, one of
+#     another name, and one that does not exist;
 #   - stage.mjs stages the catalog of images: the default one at its URLs of
 #     before, an extra one (a copy of it as p99, and the image that
 #     download.cmake unpacked) under image/<id>/, with the paths, labels,
@@ -231,6 +238,7 @@ echo 'console.log("world.spec.mjs " + process.argv[2])' >"$src/tests/wasm/world.
 echo 'console.log("ffi.spec.mjs " + process.argv[2])' >"$src/tests/wasm/ffi.spec.mjs"
 echo 'console.log("git.spec.mjs " + process.argv[2])' >"$src/tests/wasm/git.spec.mjs"
 echo 'console.log("pango.spec.mjs " + process.argv[2])' >"$src/tests/wasm/pango.spec.mjs"
+echo 'console.log("interpreter.spec.mjs " + process.argv[2])' >"$src/tests/wasm/interpreter.spec.mjs"
 mkdir -p "$T/vmmaker"
 : >"$T/vmmaker/VMMaker.image"
 
@@ -569,6 +577,10 @@ if grep -q "^git.spec.mjs" "$T/make.out" || ! grep -q "^skip git.spec.mjs" "$T/m
     cat "$T/make.out"
     fail "$step: git.spec.mjs ran, or no skip was reported"
 fi
+if grep -q "^interpreter.spec.mjs" "$T/make.out" || ! grep -q "^skip interpreter.spec.mjs" "$T/make.out"; then
+    cat "$T/make.out"
+    fail "$step: interpreter.spec.mjs ran without a stockModule, or no skip was reported"
+fi
 step="wasm-check-browser, with the image of the world and the FFI, no libgit2"
 printf '{\n  "world": true,\n  "ffi": true,\n  "git": false\n}\n' >"$W/web/manifest.json"
 PLAYWRIGHT_MODULE=$T/playwright wmake -o wasm wasm-check-browser
@@ -585,10 +597,10 @@ if grep -q "^pango.spec.mjs" "$T/make.out" || ! grep -q "^skip pango.spec.mjs" "
     cat "$T/make.out"
     fail "$step: pango.spec.mjs ran, or no skip was reported"
 fi
-step="wasm-check-browser, with the image of the world, the FFI, libgit2 and Pango"
-printf '{\n  "world": true,\n  "ffi": true,\n  "git": true,\n  "libraries": [\n    "libcairo.so.2",\n    "libpango-1.0.so.0"\n  ]\n}\n' >"$W/web/manifest.json"
+step="wasm-check-browser, with the image of the world, the FFI, libgit2, Pango and the upstream interpreter"
+printf '{\n  "world": true,\n  "ffi": true,\n  "git": true,\n  "libraries": [\n    "libcairo.so.2",\n    "libpango-1.0.so.0"\n  ],\n  "stockModule": "pharo-web-stock.js"\n}\n' >"$W/web/manifest.json"
 PLAYWRIGHT_MODULE=$T/playwright wmake -o wasm wasm-check-browser
-for spec in page notebook webfetch websocket world ffi git pango; do
+for spec in page notebook webfetch websocket world ffi git interpreter pango; do
     grep -q "^$spec.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: $spec.spec.mjs did not run"; }
 done
 if grep -q "^skip " "$T/make.out"; then cat "$T/make.out"; fail "$step: a spec was skipped"; fi
@@ -813,6 +825,9 @@ echo "legacy sources" >"$sg/legacy/Pharo15.0-64bit-4e572fe.sources"
 echo "other sources 15" >"$sg/bad/$v15"
 echo "var createPharoVM;" >"$sg/module/pharo-web.js"
 echo "wasm" >"$sg/module/pharo-web.wasm"
+echo "var createPharoVM; /* stock */" >"$sg/module/pharo-web-stock.js"
+echo "stock wasm" >"$sg/module/pharo-web-stock.wasm"
+cp "$sg/module/pharo-web-stock.js" "$sg/module/other.js"
 echo "<!-- @BUILD@ -->" >"$sg/site/index.html"
 # stage WANT-STATUS ARG...: stage.mjs into sg/out with the default image and
 # ARG..., its output into sg/stage.out
@@ -859,6 +874,24 @@ CHECK
 manifest() {
     "$NODE" "$sg/check.cjs" "$sg/out" "$@" >"$sg/check.out" 2>&1 || { cat "$sg/check.out"; fail "$step: $1"; }
 }
+
+step="stage.mjs, the module of the upstream interpreter (WASM_STOCK_INTERP)"
+stage ok --git-proxy-default= --interpreter fast --stock-module "$sg/module/pharo-web-stock.js"
+manifest 'm.interpreter === "fast" && m.stockModule === "pharo-web-stock.js"'
+cmp -s "$sg/out/pharo-web-stock.js" "$sg/module/pharo-web-stock.js" && cmp -s "$sg/out/pharo-web-stock.wasm" "$sg/module/pharo-web-stock.wasm" ||
+    fail "$step: pharo-web-stock.js and .wasm are not staged as they are"
+step="stage.mjs, without it (pharo-web-stock.js and .wasm go)"
+stage ok --git-proxy-default= --interpreter fast
+manifest 'm.interpreter === "fast" && !("stockModule" in m)'
+test ! -e "$sg/out/pharo-web-stock.js" && test ! -e "$sg/out/pharo-web-stock.wasm" || fail "$step: an earlier stock module is left"
+step="stage.mjs, the module of the upstream interpreter, refused"
+stage_refused "--interpreter must be fast or stock" --git-proxy-default= --interpreter slow
+stage_refused "--stock-module goes with --interpreter fast" --git-proxy-default= --interpreter stock --stock-module "$sg/module/pharo-web-stock.js"
+stage_refused "--stock-module must name pharo-web-stock.js" --git-proxy-default= --stock-module "$sg/module/other.js"
+stage_refused "does not exist" --git-proxy-default= --stock-module "$sg/module/missing/pharo-web-stock.js"
+step="stage.mjs, an interpreter of the generated code (WASM_FAST_INTERP=OFF)"
+stage ok --git-proxy-default= --interpreter stock
+manifest 'm.interpreter === "stock" && !("stockModule" in m)'
 
 step="stage.mjs, one image"
 stage ok --git-proxy-default=

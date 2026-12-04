@@ -34,6 +34,7 @@ set(WASM_SJLJ "wasm" CACHE STRING "setjmp/longjmp of the VM: wasm (WebAssembly e
 set(WASM_WEB_MEMORY64 "2" CACHE STRING "Memory of pharo-web: 2 (32-bit memory, 64-bit pointers) or 1 (memory64)")
 set(WASM_NODE_MEMORY64 "2" CACHE STRING "Memory of the node VM: 2 (32-bit memory, 64-bit pointers) or 1 (memory64)")
 option(WASM_FAST_INTERP "The fast interpreter of src/emscripten/fastinterp in front of the generated one (needs python3)" ON)
+option(WASM_STOCK_INTERP "With WASM_FAST_INTERP, also a web VM with the generated (upstream) interpreter: pharo-web-stock, which the pages load when the user chooses it" ON)
 set(WASM_TUNE "NARROW" CACHE STRING "Tune the modules that have a 32-bit memory after the link: NARROW (32-bit address arithmetic, packaging/emscripten/tools/wasm-narrow.mjs) or OFF")
 set(WASM_STACK_SIZE "8MB" CACHE STRING "Size of the C stack")
 set(WASM_INITIAL_MEMORY "32MB" CACHE STRING "Initial size of the memory; it must hold the stack and the data")
@@ -205,6 +206,8 @@ if(NOT PHARO_WASM_VM_SOURCE_COUNT EQUAL 1 OR NOT EXISTS "${VMSOURCEFILES}")
         "set GENERATED_SOURCE_DIR to the directory holding generated/64")
 endif()
 pharo_wasm_check_markers(${VMSOURCEFILES})
+# The generated interpreter as it is, for pharo-web-stock (WASM_STOCK_INTERP)
+set(PHARO_WASM_STOCK_INTERP_SOURCE ${VMSOURCEFILES})
 # WASM_FAST_INTERP: src/emscripten/fastinterp in front of the generated
 # interpreter, which fastInterpreter.py rewrites (it stops the build when the
 # generated code is not the one that it repeats).  When only the web VM has a
@@ -244,6 +247,15 @@ if(WASM_FAST_INTERP)
     set(VMSOURCEFILES ${PHARO_WASM_FAST_INTERP_SOURCE})
 endif()
 pharo_wasm_primitive_table(PHARO_WASM_VM_PRIMITIVES SOURCE ${VMSOURCEFILES} TABLE vm_exports MARKERS)
+# WASM_STOCK_INTERP: pharo-web-stock links the generated interpreter in front
+# of the library (whose object of the fast one is then not needed), the same
+# way as pharo_web_interpreter below.  Only when the web VM has the fast one.
+set(PHARO_WASM_HAS_STOCK_WEB OFF)
+if(WASM_FAST_INTERP AND WASM_STOCK_INTERP)
+    set(PHARO_WASM_HAS_STOCK_WEB ON)
+    pharo_wasm_primitive_table(PHARO_WASM_STOCK_VM_PRIMITIVES SOURCE ${PHARO_WASM_STOCK_INTERP_SOURCE}
+        TABLE vm_exports MARKERS NAME vm_primitives_stock)
+endif()
 set(VMSOURCEFILES ${PHARO_WASM_VM_PRIMITIVES})
 if(WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
     # both VMs have a 32-bit memory: one object, with 32-bit addresses
@@ -473,6 +485,29 @@ macro(add_third_party_dependencies_per_platform)
     set_target_properties(pharo-web PROPERTIES LINK_DEPENDS "${PHARO_WASM_HOST_SCRIPTS};${PHARO_WASM_FONT_FILES}")
     if(WASM_WEB_MEMORY64 STREQUAL "2")
         pharo_wasm_tune(pharo-web)
+    endif()
+
+    # pharo-web-stock: pharo-web with the generated interpreter (WASM_STOCK_INTERP)
+    if(PHARO_WASM_HAS_STOCK_WEB)
+        add_executable(pharo-web-stock ${VM_FRONTEND_SOURCES})
+        add_library(pharo_web_stock_interpreter OBJECT ${PHARO_WASM_STOCK_VM_PRIMITIVES})
+        target_compile_definitions(pharo_web_stock_interpreter PRIVATE
+            $<TARGET_PROPERTY:${VM_LIBRARY_NAME},COMPILE_DEFINITIONS>)
+        if(FEATURE_FFI)
+            target_compile_definitions(pharo_web_stock_interpreter PRIVATE "ffi_call=emscriptenFFICall")
+        endif()
+        target_include_directories(pharo_web_stock_interpreter PRIVATE $<TARGET_PROPERTY:${VM_LIBRARY_NAME},INCLUDE_DIRECTORIES>)
+        target_compile_options(pharo_web_stock_interpreter PRIVATE $<TARGET_PROPERTY:${VM_LIBRARY_NAME},COMPILE_OPTIONS>)
+        target_sources(pharo-web-stock PRIVATE $<TARGET_OBJECTS:pharo_web_stock_interpreter>)
+        target_link_libraries(pharo-web-stock ${VM_LIBRARY_NAME} ${PHARO_WASM_BUILTIN_PLUGINS})
+        if(FEATURE_FFI)
+            target_link_libraries(pharo-web-stock pharo_ffi_registry_web)
+        endif()
+        pharo_wasm_link_executable(pharo-web-stock ${PHARO_WASM_WEB_LINK_FLAGS})
+        set_target_properties(pharo-web-stock PROPERTIES LINK_DEPENDS "${PHARO_WASM_HOST_SCRIPTS};${PHARO_WASM_FONT_FILES}")
+        if(WASM_WEB_MEMORY64 STREQUAL "2")
+            pharo_wasm_tune(pharo-web-stock)
+        endif()
     endif()
 
     # The stock image, the image of the world (needs WASM_HOST_PHARO), then

@@ -347,6 +347,7 @@ set(PHARO_WASM_STAGE_ARGUMENTS
     --out "${PHARO_WASM_WEB_DIR}"
     --web "${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/web"
     --module "$<TARGET_FILE:pharo-web>"
+    --interpreter $<IF:$<BOOL:${WASM_FAST_INTERP}>,fast,stock>
     --memory64 ${WASM_WEB_MEMORY64}
     --git "${PharoVM_VERSION_GIT_SHA}"
     --ffi ${PHARO_WASM_STAGE_FFI}
@@ -373,6 +374,9 @@ foreach(PHARO_WASM_EXTRA_ID IN LISTS WASM_EXTRA_IMAGE_IDS)
             --extra-world-image "${PHARO_WASM_EXTRA_ID}=${WASM_EXTRA_WEB_DIR_${PHARO_WASM_EXTRA_ID}}")
     endif()
 endforeach()
+if(PHARO_WASM_HAS_STOCK_WEB)
+    list(APPEND PHARO_WASM_STAGE_ARGUMENTS --stock-module "$<TARGET_FILE:pharo-web-stock>")
+endif()
 # (compared with "", since an id such as 0, n or off is false to if())
 if(NOT WASM_IMAGE_ID STREQUAL "")
     list(APPEND PHARO_WASM_STAGE_ARGUMENTS --image-id "${WASM_IMAGE_ID}")
@@ -400,6 +404,9 @@ add_custom_target(wasm-web-stage ALL
     COMMENT "Staging ${PHARO_WASM_WEB_DIR}"
     VERBATIM)
 add_dependencies(wasm-web-stage pharo-web wasm-stock-image)
+if(PHARO_WASM_HAS_STOCK_WEB)
+    add_dependencies(wasm-web-stage pharo-web-stock)
+endif()
 if(TARGET wasm-web-image)
     add_dependencies(wasm-web-stage wasm-web-image)
 endif()

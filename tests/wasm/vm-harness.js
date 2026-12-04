@@ -2,14 +2,17 @@
 //
 // usage: node [v8 flags] vm-harness.js WEB_DIR IMAGE_DIR
 //
-// WEB_DIR holds pharo-web.js and pharo-web.wasm (build-wasm/web), IMAGE_DIR
+// WEB_DIR holds pharo-web.js and pharo-web.wasm (build-wasm/web), or the
+// module that PHARO_WEB_MODULE names (pharo-web-stock: the upstream
+// interpreter of WASM_STOCK_INTERP), IMAGE_DIR
 // the stock image with its .changes and .sources (build-wasm/image/stock).
 // Every session boots a copy of the image in MEMFS as the Console page does:
 // /pharo/Pharo.image with the arguments of vmArgs('console'), which file in
 // packaging/emscripten/st/web-repl.st of this tree.  Prints every case and
 // their count, and exits with status 1 if any fails.  Lane 60
 // (tests/wasm/lanes/60-vm-harness.sh) runs it once in default node and once
-// with "--liftoff-only --stack-size=900".
+// with "--liftoff-only --stack-size=900", then, when the build has it, once
+// on pharo-web-stock in default node.
 
 'use strict';
 const crypto = require('crypto');
@@ -20,10 +23,12 @@ const zlib = require('zlib');
 const webDir = path.resolve(process.argv[2] || 'build-wasm/web');
 const imageDir = path.resolve(process.argv[3] || path.join(webDir, '..', 'image', 'stock'));
 const srcDir = path.join(__dirname, '..', '..');
-const createPharoVM = require(path.join(webDir, 'pharo-web.js'));
+const MODULE = process.env.PHARO_WEB_MODULE || 'pharo-web';
+if (!/^pharo-web(-stock)?$/.test(MODULE)) throw new Error('PHARO_WEB_MODULE must be pharo-web or pharo-web-stock, not ' + MODULE);
+const createPharoVM = require(path.join(webDir, MODULE + '.js'));
 const Driver = require(path.join(srcDir, 'packaging', 'emscripten', 'web', 'vm-driver.js'));
 const { WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED } = Driver;
-const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, 'pharo-web.wasm')));
+const wasmModule = new WebAssembly.Module(fs.readFileSync(path.join(webDir, MODULE + '.wasm')));
 const replSource = fs.readFileSync(path.join(srcDir, 'packaging', 'emscripten', 'st', 'web-repl.st'));
 const ENGINE_ERRORS = /RuntimeError|RangeError|Aborted|unreachable|signature_mismatch|unsupported syscall/;
 

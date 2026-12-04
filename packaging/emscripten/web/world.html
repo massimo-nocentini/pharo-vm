@@ -11,11 +11,14 @@
   Open gives (open-image.js), which the worker prepares for the world when
   it lacks OSWindow-Web.  Images (images.js) lists them all, Save as keeps
   a copy under another name, and Settings (network-setting.js,
-  git-proxy.js) says whether Smalltalk code may use the network and holds
-  the CORS proxy of git's requests, as the Console's does.  On a first visit to a
+  git-proxy.js, interpreter-setting.js) says whether Smalltalk code may use
+  the network, holds the CORS proxy of git's requests and, for a build that
+  has it (manifest.stockModule), chooses the upstream interpreter, as the
+  Console's does.  On a first visit to a
   site of several images, the Images dialog opens as the launcher, and no
   VM starts until an image is chosen.  The URL says which image runs, as
-  ?slot= or ?fresh= (nothing else of it is read).  The build (stage.mjs)
+  ?slot= or ?fresh=, and may choose the interpreter for this page, as
+  ?vm=stock or ?vm=fast (nothing else of it is read).  The build (stage.mjs)
   replaces the BUILD placeholder, in the pharo-build meta tag and the URLs
   below, with a build id, which the page passes as ?v= on every script,
   worker and .wasm URL.  No external resources: it must be served over
@@ -504,6 +507,14 @@ button { font: inherit; color: inherit; }
     <p class="state" id="git-proxy-state" aria-live="polite"></p>
     <p class="about" id="git-proxy-about">Iceberg's https:// clones, fetches, pulls and pushes, and Metacello's github:// loads, go to this CORS proxy: each request goes to the proxy's URL followed by the host and the path of the repository, such as github.com/pharo-project/pharo.git. The proxy sees the code and any credentials that pass through it, so choose only one that you run or trust: the user name and token that a push asks for go only through My proxy, or straight to the host with None, never through the site's default. With None, the requests go to the repository itself, which works only for a server that lets this page in (CORS). <span id="git-proxy-about-default"></span>This browser keeps your choice; a link cannot set it.</p>
     </div>
+    <div class="group" id="interpreter-settings" hidden>
+    <fieldset>
+      <legend>Interpreter</legend>
+      <label class="choice"><input type="radio" name="interpreter" id="interpreter-fast" value="fast" aria-describedby="interpreter-about" checked><span>Fast: this site's interpreter</span></label>
+      <label class="choice"><input type="radio" name="interpreter" id="interpreter-stock" value="stock" aria-describedby="interpreter-about"><span>Upstream: the interpreter that VMMaker generates, as the native VMs have it</span></label>
+    </fieldset>
+    <p class="about" id="interpreter-about">The fast interpreter runs Pharo about 1.2 to 1.9 times as fast, depending on the browser. The upstream one is there to compare them, or to tell whether a problem comes from the fast one. Both run the same images: an image saved with one opens with the other. A change holds for the VMs that start after it (Restart). This browser keeps your choice; a link can choose for its own page only, with ?vm=stock or ?vm=fast.</p>
+    </div>
     <div class="actions">
       <button class="btn" id="settings-cancel" type="button">Cancel</button>
       <button class="btn primary" id="settings-save" type="submit">Save</button>
@@ -518,6 +529,7 @@ button { font: inherit; color: inherit; }
 <script src="catalog.js?v=@BUILD@"></script>
 <script src="git-proxy.js?v=@BUILD@"></script>
 <script src="network-setting.js?v=@BUILD@"></script>
+<script src="interpreter-setting.js?v=@BUILD@"></script>
 <script src="images.js?v=@BUILD@"></script>
 <script src="world.js?v=@BUILD@"></script>
 </body>

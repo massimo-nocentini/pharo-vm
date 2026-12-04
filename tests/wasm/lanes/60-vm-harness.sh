@@ -12,7 +12,10 @@
 # exit and at a crash.  It runs once with node's default engine, then once
 # with Liftoff only and a 900 KB stack: --liftoff-only, as --liftoff
 # --no-wasm-tier-up still lets V8's dynamic tiering move hot functions to
-# TurboFan.  An engine-level failure on its stderr fails the lane too.
+# TurboFan.  Then, when the build has pharo-web-stock (the upstream
+# interpreter, WASM_STOCK_INTERP), it runs once more on that module in the
+# default engine (PHARO_WEB_MODULE).  An engine-level failure on its stderr
+# fails the lane too.
 # Each run is stopped after 600 s.
 #
 # Environment (from make wasm-check): NODE, WASM_DIR, SRCDIR, TEST_DIR.
@@ -31,11 +34,20 @@ for f in "$WASM_DIR/web/pharo-web.js" "$WASM_DIR/web/pharo-web.wasm"; do
 done
 
 failures=0
-for engine in default liftoff; do
+runs="default liftoff"
+if test -f "$WASM_DIR/web/pharo-web-stock.js" && test -f "$WASM_DIR/web/pharo-web-stock.wasm"; then
+    runs="$runs stock"
+else
+    echo "60-vm-harness: no pharo-web-stock in $WASM_DIR/web (WASM_STOCK_INTERP=OFF, or WASM_FAST_INTERP=OFF): its run is skipped"
+fi
+for engine in $runs; do
     if test $engine = liftoff; then flags="--liftoff-only --stack-size=900"; else flags=; fi
-    echo "60-vm-harness: $engine engine${flags:+ ($flags)}"
+    if test $engine = stock; then module=pharo-web-stock; else module=pharo-web; fi
+    echo "60-vm-harness: $engine engine${flags:+ ($flags)}, $module"
     err=$TEST_DIR/60-vm-harness-$engine.err
     status=0
+    PHARO_WEB_MODULE=$module
+    export PHARO_WEB_MODULE
     limit 600 "$NODE" $flags "$SRCDIR/tests/wasm/vm-harness.js" \
         "$WASM_DIR/web" "$WASM_DIR/image/stock" 2>"$err" || status=$?
     if test "$status" -eq 124; then

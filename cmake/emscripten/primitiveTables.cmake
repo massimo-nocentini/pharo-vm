@@ -8,12 +8,14 @@
 #
 # This support file defines the following functions
 #
-#     pharo_wasm_primitive_table(<outVar> SOURCE <file> TABLE <X>_exports [MARKERS])
+#     pharo_wasm_primitive_table(<outVar> SOURCE <file> TABLE <X>_exports [MARKERS] [NAME <name>])
 #         Adds a custom command generating ${CMAKE_BINARY_DIR}/wasm/prims/<X>_primitives.c,
 #         a translation unit that #includes <file> and defines <X>_primitives,
 #         and sets <outVar> to its path.  The generated file is compiled
 #         instead of <file>.  MARKERS, for the interpreter, also requires the
-#         Emscripten hooks of the Slang sources.
+#         Emscripten hooks of the Slang sources.  NAME names the file
+#         <name>.c instead, for a second translation unit of the same table
+#         (the stock interpreter of pharo-web-stock, WASM_STOCK_INTERP).
 #
 #     pharo_wasm_write_builtin_header(<header> TABLES <X>...)
 #         Writes <header>, which defines pluginExports (vm_exports,
@@ -30,7 +32,7 @@
 set(PHARO_WASM_PRIMITIVE_TABLE_GENERATOR "${CMAKE_CURRENT_LIST_DIR}/genPrimitiveTable.cmake")
 
 function(pharo_wasm_primitive_table outVar)
-    cmake_parse_arguments(ARG "MARKERS" "SOURCE;TABLE" "" ${ARGN})
+    cmake_parse_arguments(ARG "MARKERS" "SOURCE;TABLE;NAME" "" ${ARGN})
     if(ARG_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "pharo_wasm_primitive_table: unexpected arguments ${ARG_UNPARSED_ARGUMENTS}")
     endif()
@@ -42,6 +44,12 @@ function(pharo_wasm_primitive_table outVar)
     endif()
     get_filename_component(source "${ARG_SOURCE}" ABSOLUTE)
     string(REGEX REPLACE "_exports$" "_primitives" name "${ARG_TABLE}")
+    if(ARG_NAME)
+        if(NOT ARG_NAME MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")
+            message(FATAL_ERROR "pharo_wasm_primitive_table: NAME must be a plain file name, not '${ARG_NAME}'")
+        endif()
+        set(name "${ARG_NAME}")
+    endif()
     set(output "${CMAKE_BINARY_DIR}/wasm/prims/${name}.c")
     set(markers "")
     if(ARG_MARKERS)

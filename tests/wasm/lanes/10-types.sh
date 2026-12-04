@@ -75,7 +75,9 @@ case $generator in
         echo "FAIL 10-types: no wasm CMake tree in $WASM_DIR/cmake, so the links cannot be checked"
         failures=$((failures + 1)) ;;
     *Makefiles*|*Ninja*)
-        for target in pharo pharo-web; do
+        targets="pharo pharo-web"
+        if test -f "$WASM_DIR/web/pharo-web-stock.wasm"; then targets="$targets pharo-web-stock"; fi
+        for target in $targets; do
             link=$(link_command $target)
             if test -z "$link"; then
                 echo "FAIL 10-types: no link command for $target in the $generator tree $WASM_DIR/cmake"
@@ -92,7 +94,7 @@ case $generator in
         failures=$((failures + 1)) ;;
 esac
 
-for module in "$WASM_DIR/node/pharo.wasm" "$WASM_DIR/web/pharo-web.wasm"; do
+for module in "$WASM_DIR/node/pharo.wasm" "$WASM_DIR/web/pharo-web.wasm" "$WASM_DIR/web/pharo-web-stock.wasm"; do
     test -f "$module" || continue
     stubs=$(grep -a -o 'signature_mismatch:[A-Za-z0-9_$]*' "$module" | sort -u)
     if test -n "$stubs"; then
