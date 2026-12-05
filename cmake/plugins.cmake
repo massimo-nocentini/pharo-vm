@@ -111,9 +111,11 @@ endif()
 # smalltalksrc/VMMaker by scripts/plugins/regen.sh.  It reads only inside its
 # objects whatever the data (inflate reads HTTP bodies and zip files), and
 # fails where the Smalltalk code would not answer the same, which then runs
-# instead.  ON on Emscripten, OFF elsewhere, where it is not built by the
-# release and has not been tested beyond compiling (docs/WebAssembly.md).
-option(FEATURE_PLUGIN_ZIP "Build the ZipPlugin (inflate, deflate, CRC-32 and Adler-32 of the Compression package)" ${pharo_classic_plugins_default})
+# instead.  ON everywhere: a builtin on Emscripten (docs/WebAssembly.md),
+# natively an external plugin, libZipPlugin in the zip, without which gzip
+# runs in Smalltalk (the 46.8 MB .sources of Pharo 15 on Linux x86_64: gzip
+# 19.6 s, gunzip 2.8 s; with the plugin 2.0 s and 1.5 s).
+option(FEATURE_PLUGIN_ZIP "Build the ZipPlugin (inflate, deflate, CRC-32 and Adler-32 of the Compression package)" ON)
 if(FEATURE_PLUGIN_ZIP)
     add_vm_plugin(ZipPlugin FALSE FALSE)                # globs src/common/*.c; a builtin STATIC lib on Emscripten
 endif()

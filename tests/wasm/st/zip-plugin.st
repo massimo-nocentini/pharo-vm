@@ -373,6 +373,10 @@ cases := {
 	'matchCount above litCount' -> {[:z | z instVarNamed: 'matchCount' put: 5]. [:z | z position - 1]. 4096. nil}.
 	'hashValue' -> {[:z | z instVarNamed: 'hashValue' put: 40000]. [:z | z position - 1]. 4096. nil}.
 	'hash entry ahead' -> {[:z | (z instVarNamed: 'hashHead') at: 7 put: 50]. [:z | z position - 1]. 4096. nil}.
+	'hash tail entry ahead' -> {[:z | (z instVarNamed: 'hashTail') at: 9 put: 50]. [:z | z position - 1]. 4096. nil}.
+	'hash entry of 32 bits' -> {[:z | (z instVarNamed: 'hashHead') at: 3 put: 16rFFFFFFFF]. [:z | z position - 1]. 4096. nil}.
+	'hash entry at blockPosition' -> {[:z | z instVarNamed: 'blockPosition' put: 1000. (z instVarNamed: 'hashTail') at: 7 put: 1000]. [:z | z position - 1]. 4096. nil}.
+	'valid entries below blockPosition' -> {[:z | z instVarNamed: 'blockPosition' put: 1000. (z instVarNamed: 'hashHead') at: 7 put: 520. (z instVarNamed: 'hashTail') at: 9 put: 500]. [:z | z position - 1]. 4096. nil}.
 	'distances are the hash tail' -> {[:z | z instVarNamed: 'distances' put: (z instVarNamed: 'hashTail')]. [:z | z position - 1]. 4096. nil}.
 	'chain of 40000' -> {[:z | ]. [:z | z position - 1]. 40000. nil}.
 	'literals of words' -> {[:z | z instVarNamed: 'literals' put: (WordArray new: 32768)]. [:z | z position - 1]. 4096. nil}.
@@ -386,7 +390,7 @@ cases do: [:c | | z before answer res |
 	z := mkz value: c value first.
 	before := snapshot value: z.
 	answer := pr value: z value: #deflateBlock:chainLength:goodMatch: value: {c value second value: z. c value third. 258}.
-	c key = 'valid'
+	(c key beginsWith: 'valid')
 		ifTrue: [(answer == true or: [answer == false]) ifFalse: [bad add: c key -> answer]]
 		ifFalse: [(refused value: answer) ifFalse: [bad add: c key -> #answered].
 			(snapshot value: z) = before ifFalse: [bad add: c key -> #changed].

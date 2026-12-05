@@ -461,13 +461,26 @@ deflateBlockchainLengthgoodMatch(sqInt _lastIndex, sqInt _chainLength, sqInt _go
 	inserted so far. Then every match is before the position it is compared 
 	with. - A chain is followed chainLength times at most: the levels of Pharo 
 	15 use 4096 at most; 
-	longer ones are left to the Smalltalk code, which can be interrupted. */
+	longer ones are left to the Smalltalk code, which can be interrupted. 
+	The tables are checked without an early exit, so that the C compiler makes 
+	vector code of the 
+	loops: with an exit at the first bad entry, the scan of their 64K entries 
+	took 23 us per call, 
+	more than the Smalltalk code takes to gzip 100 bytes. Every entry is 0 or 
+	below blockPosition 
+	exactly when the largest one is below blockPosition (or is 0, when 
+	blockPosition is 0). The 
+	bitwise or of the entries is at least the largest one: when it is below 
+	already, as in the 
+	first block of every stream (whose tables are all 0), one pass of the 
+	cheapest code suffices. */
 /* DeflatePlugin>>#deflateStateIsValidUpTo:chainLength: */
 static sqInt
 deflateStateIsValidUpTochainLength(sqInt _lastIndex, sqInt _chainLength)
 {
-	sqInt _entry;
+	unsigned int _bits;
 	sqInt _i;
+	unsigned int _maxEntry;
 
 	if (!((zipHashValue >= 0) && (zipHashValue <= DeflateHashMask))) {
 		return 0;
@@ -487,19 +500,24 @@ deflateStateIsValidUpTochainLength(sqInt _lastIndex, sqInt _chainLength)
 	if (!((_lastIndex < zipPosition) && ((zipPosition <= zipCollectionSize) && ((((_lastIndex + DeflateMaxMatch) + 2) <= zipCollectionSize) && ((zipCollectionSize <= (DeflateWindowSize * 2)) && (_chainLength <= DeflateWindowSize)))))) {
 		return 0;
 	}
+	_bits = 0;
 	for (_i = 0; _i < DeflateHashTableSize; _i += 1) {
-		_entry = zipHashHead[_i];
-		if (!((_entry == 0) || (_entry < zipBlockPos))) {
-			return 0;
-		}
+		_bits = _bits | (zipHashHead[_i]);
 	}
 	for (_i = 0; _i < DeflateWindowSize; _i += 1) {
-		_entry = zipHashTail[_i];
-		if (!((_entry == 0) || (_entry < zipBlockPos))) {
-			return 0;
-		}
+		_bits = _bits | (zipHashTail[_i]);
 	}
-	return 1;
+	if (_bits < (((zipBlockPos < 1) ? 1 : zipBlockPos))) {
+		return 1;
+	}
+	_maxEntry = 0;
+	for (_i = 0; _i < DeflateHashTableSize; _i += 1) {
+		_maxEntry = ((_maxEntry < (zipHashHead[_i])) ? zipHashHead[_i] : _maxEntry);
+	}
+	for (_i = 0; _i < DeflateWindowSize; _i += 1) {
+		_maxEntry = ((_maxEntry < (zipHashTail[_i])) ? zipHashTail[_i] : _maxEntry);
+	}
+	return _maxEntry < (((zipBlockPos < 1) ? 1 : zipBlockPos));
 }
 /*	Determine the inst size of the class above InflateStream by 
 	looking for the first class whose inst size is less than 13. 
