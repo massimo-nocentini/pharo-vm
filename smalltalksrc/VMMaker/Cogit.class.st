@@ -847,7 +847,13 @@ Cogit class >> initializeNumTrampolines [
 { #category : 'class initialization' }
 Cogit class >> initializePrimitiveTable [
 	"Initialize the table of primitive generators.  This does not include normal primitives implemented in the coInterpreter.
-	 N.B. primitives that don't have an explicit arg count (the integer following the generator) may be variadic."
+	 N.B. primitives that don't have an explicit arg count (the integer following the generator) may be variadic.
+	 A primitive that may run Smalltalk code before it returns (a plugin primitive or an FFI callout that calls back
+	 into the image), or that may compact the code zone, is marked #maycallback: machine code then calls its C
+	 routine with cePrimReturnEnterCogCode as the return address (compileInterpreterPrimitiveMayCallBack:flags:),
+	 because the compaction may move or free the method that called it.  So are the meta primitives 118 and 218,
+	 which run another primitive (the debugger's Context>>tryNamedPrimitiveIn:for:withArgs: & co.).
+	 The perform primitives need no mark: executeNewMethod never returns to the machine code that called them."
 	"SimpleStackBasedCogit initializePrimitiveTable"
 	MaxCompiledPrimitiveIndex := self objectRepresentationClass wordSize = 8
 										ifTrue: [659]
@@ -987,7 +993,7 @@ Cogit class >> initializePrimitiveTable [
 		"(115 primitiveChangeClass)"					"Blue Book: primitiveOopsLeft"
 		"(116 primitiveFlushCacheByMethod)"
 		(117 genNonImplementedPrimitive -1 #maycallback) "primitiveExternalCall"
-		"(118 primitiveDoPrimitiveWithArgs)"
+		(118 genNonImplementedPrimitive -1 #maycallback) "primitiveDoPrimitiveWithArgs: runs any primitive, e.g. 218, which may call back"
 		"(119 primitiveFlushCacheSelective)"
 		(120 genNonImplementedPrimitive -1 #maycallback) "primitiveFFICall"
 
@@ -1044,7 +1050,7 @@ Cogit class >> initializePrimitiveTable [
 		
 		(216 genNonImplementedPrimitive -1 #maycallback) "primitive method xray"
 
-		"(218 primitiveDoNamedPrimitiveWithArgs)"
+		(218 genNonImplementedPrimitive -1 #maycallback) "primitiveDoNamedPrimitiveWithArgs: runs a plugin primitive, which may call back"
 		"(219 primitiveFail)"	"reserved for Cog primitives"
 
 		"(220 primitiveFail)"		"reserved for Cog primitives"
