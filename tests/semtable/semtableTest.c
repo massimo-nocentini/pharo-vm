@@ -1,0 +1,175 @@
+/* semtableTest.c: the external semaphore table grows while other threads signal it.
+ *
+ * Built and run by run.sh (under ThreadSanitizer and under AddressSanitizer).  It
+ * compiles src/common/sqExternalSemaphores.c into itself (SEMTABLE_SOURCE, by default
+ * the file of this tree), with stubs for the few VM functions that file calls, so it
+ * needs no VM, image or configured build.  It is compiled with NDEBUG, as the VM is.
+ *
+ * Each round empties the table, gives it 8 entries, starts the signalling threads,
+ * which call signalSemaphoreWithIndex() with the indices 1..2048 over and over, and
+ * grows the table 8 times on the main thread (the VM thread), from 8 to 2048 entries,
+ * as primitive 49 (vmParameterAt: 49 put:) does when the image enlarges its
+ * ExternalSemaphoreTable.  After the threads are joined, doSignalExternalSemaphores()
+ * must deliver exactly one signal per call that answered 1, to its index: none lost
+ * in the copy of a realloc, none written into the freed table.
+ *
+ *   semtableTest [rounds [threads]]     defaults 300 and 2
+ *
+ * Exit status 0 when every round delivers every signal, 1 otherwise.  The sanitizers
+ * report a race (TSan) or a use after free (ASan) on their own.
+ */
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef SEMTABLE_SOURCE
+# define SEMTABLE_SOURCE "../../src/common/sqExternalSemaphores.c"
+#endif
+#include SEMTABLE_SOURCE
+
+#define FirstSize 8
+#define Grows 8
+#define LastSize (FirstSize << Grows)
+
+/* The VM functions that sqExternalSemaphores.c calls. */
+
+usqInt
+highBit(usqInt v)
+{
+	usqInt bit = 0;
+
+	while (v) { bit++; v >>= 1; }
+	return bit;
+}
+
+sqInt forceInterruptCheck(void) { return 0; }
+void aioInterruptPoll(void) {}
+
+static long delivered[LastSize + 1];
+
+sqInt
+doSignalSemaphoreWithIndex(sqInt index)
+{
+	if (index < 1 || index > LastSize) {
+		fprintf(stderr, "doSignalSemaphoreWithIndex(%ld): out of range\n", (long)index);
+		exit(1);
+	}
+	delivered[index]++;
+	return 0;
+}
+
+sqInt getExternalSemaphoreWithIndex(sqInt index) { return index; }
+void doWaitSemaphore(sqInt semaphore) { (void)semaphore; }
+void logAssert(const char *file, const char *function, int line, char *msg)
+{
+	fprintf(stderr, "assert failed: %s:%d %s: %s\n", file, line, function, msg);
+	exit(1);
+}
+
+/* The signalling threads. */
+
+static atomic_int stop;
+static atomic_long progress;
+
+typedef struct {
+	long sent[LastSize + 1];
+} Sender;
+
+static void *
+signaller(void *arg)
+{
+	Sender *s = arg;
+	int i;
+
+	while (!atomic_load(&stop))
+		for (i = 1; i <= LastSize; i++)
+			if (signalSemaphoreWithIndex(i)) {
+				s->sent[i]++;
+				atomic_fetch_add(&progress, 1);
+			}
+	return NULL;
+}
+
+/* Empties the table between rounds, on the main thread, with no signaller running. */
+static void
+resetTable(void)
+{
+	free(signalRequests);
+	signalRequests = 0;
+	numSignalRequests = 0;
+	ioSetMaxExtSemTableSize(FirstSize);
+}
+
+/* Waits until the signallers have signalled a few more times, so that every grow
+ * finds them inside signalSemaphoreWithIndex. */
+static void
+letThemSignal(void)
+{
+	long target = atomic_load(&progress) + 64;
+
+	while (atomic_load(&progress) < target)
+		;
+}
+
+int
+main(int argc, char **argv)
+{
+	int rounds = argc > 1 ? atoi(argv[1]) : 300;
+	int nthreads = argc > 2 ? atoi(argv[2]) : 2;
+	pthread_t *threads = calloc(nthreads, sizeof(pthread_t));
+	Sender *senders = calloc(nthreads, sizeof(Sender));
+	long totalSent = 0;
+	int round, t, g, i, bad = 0;
+
+	if (!threads || !senders || rounds < 1 || nthreads < 1) {
+		fprintf(stderr, "usage: %s [rounds [threads]]\n", argv[0]);
+		return 2;
+	}
+	ioVMThread = ioCurrentOSThread();
+	ioInitExternalSemaphores();
+
+	for (round = 0; round < rounds && !bad; round++) {
+		resetTable();
+		memset(senders, 0, nthreads * sizeof(Sender));
+		memset(delivered, 0, sizeof delivered);
+		atomic_store(&stop, 0);
+		for (t = 0; t < nthreads; t++)
+			if (pthread_create(&threads[t], NULL, signaller, &senders[t])) {
+				perror("pthread_create");
+				return 2;
+			}
+		for (g = 1; g <= Grows; g++) {
+			letThemSignal();
+			ioSetMaxExtSemTableSize(FirstSize << g);
+		}
+		letThemSignal();
+		atomic_store(&stop, 1);
+		for (t = 0; t < nthreads; t++)
+			pthread_join(threads[t], NULL);
+
+		if (ioGetMaxExtSemTableSize() != LastSize) {
+			fprintf(stderr, "round %d: table size %d, expected %d\n", round, ioGetMaxExtSemTableSize(), LastSize);
+			bad = 1;
+		}
+		doSignalExternalSemaphores(LastSize);
+		for (i = 1; i <= LastSize; i++) {
+			long sent = 0;
+
+			for (t = 0; t < nthreads; t++)
+				sent += senders[t].sent[i];
+			totalSent += sent;
+			if (delivered[i] != sent) {
+				if (bad < 10)
+					fprintf(stderr, "round %d: index %d signalled %ld times, delivered %ld\n",
+							round, i, sent, delivered[i]);
+				bad++;
+			}
+		}
+	}
+	printf("semtableTest: %d rounds, %d signalling threads, %d grows each (%d to %d entries), %ld signals: %s\n",
+			round, nthreads, Grows, FirstSize, LastSize, totalSent, bad ? "LOST OR MISPLACED SIGNALS" : "all delivered");
+	return bad ? 1 : 0;
+}

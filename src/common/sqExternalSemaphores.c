@@ -84,17 +84,28 @@ ioGetMaxExtSemTableSize(void) { return numSignalRequests; }
 
 usqInt highBit(usqInt);
 
-/* Setting this at any time other than start-up can potentially lose requests.
- * i.e. during the realloc new storage is allocated, the old contents are copied
- * and then pointersd are switched.  Requests occurring during copying won't
- * be seen if they occur to indices already copied.
- * We could make this safer in the linux case by disabling interrupts, but
- * there is little point.  The intended use is to set the table to some adequate
- * maximum at start-up and avoid locking altogether.
+#if !defined(_WIN32)
+static void blockAsynchronousSignals(sigset_t *savedMask);
+static void restoreSignalMask(sigset_t *savedMask);
+#endif
+
+/* The table grows on the VM thread at start-up and whenever the image enlarges its
+ * ExternalSemaphoreTable (vmParameterAt: 49 put:), while other threads and signal
+ * handlers may be signalling it.  The realloc moves the table, so it holds
+ * requestMutex with the asynchronous signals blocked (see blockAsynchronousSignals),
+ * as signalSemaphoreWithIndex does while it reads the table's address and size and
+ * bumps an entry: a signal is either counted in the old table before it is copied,
+ * or in the new one, never written into freed memory nor lost.  If the realloc fails the table
+ * keeps its size (callers read it back with ioGetMaxExtSemTableSize).  Only the VM
+ * thread writes signalRequests and numSignalRequests, so it reads them unlocked.
  */
 void
 ioSetMaxExtSemTableSize(int n)
 {
+#if !defined(_WIN32)
+	sigset_t savedMask;
+#endif
+
 #if COGMTVM
   /* initialization is a little different in MT. Hack around assert for now */
   if (getVMOSThread())
@@ -103,20 +114,32 @@ ioSetMaxExtSemTableSize(int n)
 		assert(ioOSThreadsEqual(ioCurrentOSThread(),getVMOSThread()));
 	if (numSignalRequests < n) {
 		int sz = 1 << highBit(n-1);
+		SignalRequest *grown;
 		assert(sz >= n);
-		signalRequests = realloc(signalRequests, sz * sizeof(SignalRequest));
-		memset(signalRequests + numSignalRequests,
-				0,
-				(sz - numSignalRequests) * sizeof(SignalRequest));
-		numSignalRequests = sz;
+#if !defined(_WIN32)
+		blockAsynchronousSignals(&savedMask);
+#endif
+		requestMutex->wait(requestMutex);
+		grown = realloc(signalRequests, sz * sizeof(SignalRequest));
+		if (grown) {
+			memset(grown + numSignalRequests,
+					0,
+					(sz - numSignalRequests) * sizeof(SignalRequest));
+			signalRequests = grown;
+			numSignalRequests = sz;
+		}
+		requestMutex->signal(requestMutex);
+#if !defined(_WIN32)
+		restoreSignalMask(&savedMask);
+#endif
 	}
 }
 
 void
 ioInitExternalSemaphores(void)
 {
-	ioSetMaxExtSemTableSize(INITIAL_EXT_SEM_TABLE_SIZE);
 	requestMutex = platform_semaphore_new(1);
+	ioSetMaxExtSemTableSize(INITIAL_EXT_SEM_TABLE_SIZE);
 }
 
 // This is defined here as there is no common interface for unix AIO and windows AIO
@@ -175,15 +198,24 @@ signalSemaphoreWithIndex(sqInt index)
 #endif
 
 	/* An index of zero should be and is silently ignored. */
-	assert(index >= 0 && index <= numSignalRequests);
-
-	if ((unsigned)i >= numSignalRequests)
+	if (i < 0)
 		return 0;
 
 #if !defined(_WIN32)
 	blockAsynchronousSignals(&savedMask);
 #endif
 	requestMutex->wait(requestMutex);
+
+	/* The table's size and address are read under requestMutex: the VM thread may be
+	 * growing it (ioSetMaxExtSemTableSize). */
+	assert(index <= numSignalRequests);
+	if (i >= numSignalRequests) {
+		requestMutex->signal(requestMutex);
+#if !defined(_WIN32)
+		restoreSignalMask(&savedMask);
+#endif
+		return 0;
+	}
 
 	sqLowLevelMFence();
 	signalRequests[i].requests += 1;
@@ -218,9 +250,9 @@ int isPendingSemaphores(){
  * Answer whether a context switch occurred.
  * Note we no longer ensure the lock table has at least minTableSize elements.
  * Instead its size is settable at startup from a value in the image header via
- * ioSetMaxExtSemTableSize.  This avoids locks on the table while it grows
- * (although a lock-free implementation is possible, if tricky).  So for the
- * moment externalSemaphoreTableSize is not used.
+ * ioSetMaxExtSemTableSize, which also grows it later under requestMutex.  The
+ * entries are read here without the lock: this runs on the VM thread, the only one
+ * that moves the table.  externalSemaphoreTableSize bounds the indices scanned.
  */
 sqInt
 doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
