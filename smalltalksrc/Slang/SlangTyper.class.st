@@ -3,7 +3,8 @@ Class {
 	#superclass : 'Object',
 	#instVars : [
 		'codeGenerator',
-		'stopOnErrors'
+		'stopOnErrors',
+		'returnTypeChecker'
 	],
 	#category : 'Slang-TypeInference',
 	#package : 'Slang',
@@ -182,6 +183,10 @@ SlangTyper >> inferTypesForImplicitlyTypedVariablesAndMethods [
 		inferredReturnTypes notEmpty or: [
 			self giveUpStuckMethodsIn: allMethods ] ] whileTrue ].
 
+	"Record the returns before transformReturns changes them (see SlangReturnTypeChecker)"
+	returnTypeChecker := SlangReturnTypeChecker on: codeGenerator.
+	codeGenerator methods do: [ :m | returnTypeChecker recordReturnsOf: m ].
+
 	"Type all as-yet-untyped methods as the default"
 	codeGenerator methods do: [ :m |
 		m returnType ifNil: [
@@ -192,7 +197,10 @@ SlangTyper >> inferTypesForImplicitlyTypedVariablesAndMethods [
 
 	"Make a final pass to type anything assigned from the default type"
 	allMethods do: [ :m |
-		self inferTypesForImplicitlyTypedVariablesIn: m ]
+		self inferTypesForImplicitlyTypedVariablesIn: m ].
+
+	"Report the returns that disagree with the return types (only reads the methods)"
+	returnTypeChecker check
 ]
 
 { #category : 'type inference' }
@@ -361,6 +369,13 @@ SlangTyper >> signedTypeForIntegralType: aCTypeString [
 	
 	self error: 'unknown type'.
 	^#long
+]
+
+{ #category : 'accessing' }
+SlangTyper >> returnTypeMismatches [
+	"The return type mismatches found by inferTypes (see SlangReturnTypeChecker>>#check)."
+
+	^ returnTypeChecker ifNotNil: [ :checker | checker mismatches ]
 ]
 
 { #category : 'accessing' }
