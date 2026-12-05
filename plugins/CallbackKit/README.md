@@ -1,0 +1,64 @@
+# CallbackKit
+
+The callback kit lets a plugin's C code ask the image a question in the middle of a primitive (a SQL
+function, a collation, a regex callout) and use the answer synchronously. Its design is Phase 2 SPEC
+section 4; the user documentation (`docs/CallbackKit.md`) comes with WP-E1.
+
+v1 has one backend, the **coroutine** (DC-1). The library call runs on a C stack of its own. When the
+library calls back, the stack switches back to the primitive, and the primitive answers the operation
+object. The image evaluates the request in the caller's Process and sends the same primitive again
+with the answer, which switches back into the library. The switch is hand-written for x86-64 System V
+and AArch64 (Linux, macOS), and uses Fibers on Windows x64 and arm64. Emscripten and 32-bit targets have
+no backend, and neither does a process with a shadow stack (CET, GCS) or one run with
+`PHARO_CBK_BACKEND=none`; there every operation fails with `PrimErrUnsupported`.
+
+## Files
+
+| file | what |
+|---|---|
+| `include/cbk.h` | engine side, no VM header: `cbk_call`, `cbk_value` (NIL BOOL INT FLOAT UTF8 LATIN1 UCS4 BYTES INTS), the answers, `cbk_kind_config`, `cbk_set_timed`, `cbk_image_us` |
+| `include/cbkGlue.h` | glue side: `cbk_init`, `cbk_run`, `cbk_release`, `cbk_destination`, `cbk_object_of`, `cbk_value_of`, `cbk_abort`, `CBK_PRIMITIVES` (`primitiveCallbackClose`, `primitiveCallbackInfo`), the op slot layout |
+| `src/core/cbkCore.c` | the table of 64 live ops (R-K9), packed ids (SPEC 5.3) with a FIFO of free slots, request numbering (DC-34), the answer buffer, the clock, the thread check (R-K8), unload refusal |
+| `src/coro/` | TimSort's `src/coro` generalised to a size per stack (`cbkCoroPosix.c`, `cbkCoroX64.c`, `cbkCoroA64.c`, `cbkCoroFibers.c`); TimSort keeps its own copy (DC-37) |
+| `src/glue/cbkGlue.c` | `cbk_run`, the request objects made on the operation's stack (R-K3), conversions both ways, `op.buffers`, the two primitives |
+| `tests/kittest.c`, `tests/fakevm.[ch]` | the C tests, over a fake VM that refuses any proxy call R-K2 forbids on a kit stack |
+| `tests/run-c-tests.sh` | lanes `core coro coro-asan cross-win wasm` and the rules |
+
+`cmake/plugins.cmake` builds the kit as one static library, position-independent and with hidden
+visibility (`PharoCallbackKit`, in `build/callbackkit`, outside the packages). A plugin links it with
+`pharo_add_callback_kit(<plugin>)`. Each native plugin gets its own copy of the tables and stacks. On
+Emscripten the builtin plugins share one copy, which has no backend.
+
+The test vehicle is `plugins/CallbackKitTestPlugin`. Its primitives are callN, callArgs, nest, depth,
+sink, wrong thread, and WP-D0's probe step. `tests/kitstack.st` runs the WP-D1 proofs on a real VM,
+and `probe/probe.st` times the kit call.
+
+## Rules for a plugin that uses the kit (SPEC 4.2)
+
+- R-K1: keep no oop and no `firstIndexableField` pointer in C across `cbk_call`. Destinations are
+  re-read from `op.buffers` with `cbk_destination` after every switch.
+- R-K2: code on a kit stack may call only the proxy functions listed in `cbkGlue.h`. Mark that code
+  with `CBK_KIT_STACK_BEGIN` / `CBK_KIT_STACK_END` comments; the rules lane checks it, and
+  `--kit-stack-files` adds a plugin's files.
+- R-K6: a library handle with a live op is busy (`cbk_handle_busy`). Its close, reset and finalize are
+  refused.
+- Give callback-capable primitives accessor depth 2: a destination or an answer forwarded by a
+  `become:` during a callback then fails the resend with `PrimErrBadArgument`, the VM follows the
+  forwarders, and it sends the primitive again.
+- Bad answers fail the resend with `PrimErrCallbackError` (20, `#'callback error'`) and leave the op
+  pending, so the image signals `CallbackKitBadAnswer` and its unwind closes the op. The 65th live op
+  fails with `PrimErrLimitExceeded` (15).
+- A request whose objects cannot be made answers the op with `requestArgs` set to the bytes it needs (a
+  SmallInteger) and `requestSeq` unchanged. The image collects, grows memory if needed (as
+  `Behavior>>handleFailingBasicNew:` does) and sends the primitive again.
+- A closed op keeps its now dead id, so a later send with it fails with `PrimErrNotFound`. A finished
+  op is fresh again (id 0).
+
+## Running the tests
+
+```
+sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build <configured native VM tree> \
+    --emsdk <emsdk> --mingw-headers <MSYS2 headers dir with clangarm64/include>
+```
+
+Only CI can run the AArch64 switch with BTI, Windows Fibers (cross-win only compiles them), and macOS.

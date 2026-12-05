@@ -328,29 +328,71 @@ if(FEATURE_PLUGIN_TIMSORT)
     endif()
 endif()
 
-# CallbackKitTestPlugin: the test vehicle of the callback kit (Phase 2 SPEC
-# 4.2, DC-15).  WP-D0's skeleton holds the cost probe of SPEC 4.6 on
-# TimSort's coroutine switch (its src/coro stacks, compiled here again with
-# hidden visibility, as TimSortPlugin and libTimSortFFI each do); WP-D1
-# replaces them with plugins/CallbackKit.  Native 64-bit only for now (the
-# Emscripten builtin that answers "unavailable" comes with WP-D1).
-if(SIZEOF_VOID_P EQUAL 8 AND NOT EMSCRIPTEN)
+# The callback kit (plugins/CallbackKit; Phase 2 SPEC 4.2): lets a plugin's
+# C code ask the image in the middle of a primitive (a SQL function, a
+# collation, a regex callout) by running the library call on a C stack of its
+# own (the coroutine backend: the hand-written switch of x86-64 System V and
+# AArch64, Fibers on Windows; none on Emscripten and 32-bit targets, where
+# every operation is refused).  One static library, position-independent and
+# with hidden visibility (DC-4), that each plugin using it links:
+# pharo_add_callback_kit(<plugin>).  Natively every plugin gets its own copy
+# of the kit's tables and stacks; on Emscripten the builtin plugins share one
+# (the kit has no backend there).  The library goes to build/callbackkit,
+# outside build/vm, which the packages copy whole.  Tests:
+# plugins/CallbackKit/tests/run-c-tests.sh
+set(PHARO_CALLBACK_KIT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/plugins/CallbackKit)
+function(pharo_add_callback_kit TARGET)
+    if(NOT TARGET PharoCallbackKit)
+        set(cbk_sources ${PHARO_CALLBACK_KIT_DIR}/src/core/cbkCore.c ${PHARO_CALLBACK_KIT_DIR}/src/glue/cbkGlue.c)
+        if(NOT EMSCRIPTEN)
+            # every .c of src/coro, each compiling only for its own targets
+            file(GLOB cbk_coro_sources CONFIGURE_DEPENDS ${PHARO_CALLBACK_KIT_DIR}/src/coro/*.c)
+            list(APPEND cbk_sources ${cbk_coro_sources})
+        endif()
+        add_library(PharoCallbackKit STATIC ${cbk_sources})
+        set_target_properties(PharoCallbackKit PROPERTIES
+            POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden C_STANDARD 99
+            ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/build/callbackkit)
+        target_include_directories(PharoCallbackKit PUBLIC ${PHARO_CALLBACK_KIT_DIR}/include)
+        target_compile_options(PharoCallbackKit PRIVATE -O2 -g0)
+        # the glue includes the VM's headers
+        if(BUILD_VM_CORE_STATIC AND NOT EMSCRIPTEN)
+            target_include_directories(PharoCallbackKit PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/pharovm
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/pharovm/common ${CMAKE_CURRENT_SOURCE_DIR}/include/pharovm/unix
+                ${CMAKE_CURRENT_BINARY_DIR}/build/include/pharovm/ ${PHARO_CURRENT_GENERATED}/vm/include)
+        else()
+            target_link_libraries(PharoCallbackKit PRIVATE ${VM_LIBRARY_NAME})
+        endif()
+        if(UNIX AND NOT EMSCRIPTEN)
+            find_package(Threads REQUIRED)              # pthread_self, pthread_equal (R-K8)
+            target_link_libraries(PharoCallbackKit PUBLIC Threads::Threads)
+        endif()
+    endif()
+    target_link_libraries(${TARGET} PRIVATE PharoCallbackKit)
+endfunction()
+
+# CallbackKitTestPlugin: the test vehicle of the callback kit (SPEC 4.2,
+# DC-15): bodies that call back (callN, callArgs, nest, depth, sink, wrong
+# thread) and WP-D0's cost probe; the image's CallbackKit-Tests run on it.
+# ON on every 64-bit target: an external plugin natively, a builtin on
+# Emscripten, whose operations all fail with PrimErrUnsupported (no backend
+# there), so that the wasm lanes prove the refusal.  Refused on 32-bit
+# targets (its answers hold SmallIntegers above 2^30)
+if(SIZEOF_VOID_P EQUAL 8)
     set(pharo_cbkit_test_default ON)
 else()
     set(pharo_cbkit_test_default OFF)
 endif()
 option(FEATURE_PLUGIN_CALLBACKKIT_TEST "Build the CallbackKitTestPlugin (the callback kit's test vehicle)" ${pharo_cbkit_test_default})
-if(FEATURE_PLUGIN_CALLBACKKIT_TEST AND (EMSCRIPTEN OR NOT SIZEOF_VOID_P EQUAL 8))
-    message(FATAL_ERROR "FEATURE_PLUGIN_CALLBACKKIT_TEST needs a native 64-bit VM")
+if(FEATURE_PLUGIN_CALLBACKKIT_TEST AND NOT SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "FEATURE_PLUGIN_CALLBACKKIT_TEST needs a 64-bit VM (void* is ${SIZEOF_VOID_P} bytes)")
 endif()
 if(FEATURE_PLUGIN_CALLBACKKIT_TEST)
-    set(ckt_ts_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/TimSortPlugin)
-    add_vm_plugin(CallbackKitTestPlugin FALSE FALSE)
-    target_sources(CallbackKitTestPlugin PRIVATE
-        ${ckt_ts_dir}/src/coro/tsCoroPosix.c ${ckt_ts_dir}/src/coro/tsCoroX64.c
-        ${ckt_ts_dir}/src/coro/tsCoroA64.c ${ckt_ts_dir}/src/coro/tsCoroFibers.c)
-    target_include_directories(CallbackKitTestPlugin PRIVATE ${ckt_ts_dir}/include/common ${ckt_ts_dir}/src/coro)
-    target_compile_options(CallbackKitTestPlugin PRIVATE -O3 -g0)
+    add_vm_plugin(CallbackKitTestPlugin FALSE FALSE)    # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    pharo_add_callback_kit(CallbackKitTestPlugin)
+    target_compile_options(CallbackKitTestPlugin PRIVATE -O2 -g0)
+    set_target_properties(CallbackKitTestPlugin PROPERTIES C_STANDARD 99)
 endif()
 
 # UtilsPlugin: the fused multiply-add of Floats, the splitting of byte

@@ -1,4 +1,5 @@
-"WP-D0 (Phase 2 SPEC 4.6): the cost of one kit call on the coroutine.
+"WP-D0 (Phase 2 SPEC 4.6): the cost of one kit call on the coroutine
+ (since WP-D1 on plugins/CallbackKit itself).
  A headless script for a Pharo 13-15 image on a VM with the
  CallbackKitTestPlugin; it saves nothing.  Defines the probe's own
  operation class (the slot layout and the loop of SPEC 4.3; WP-D2 makes
@@ -24,7 +25,7 @@ n := (env at: 'PROBE_N' ifAbsent: [ '1000000' ]) asNumber.
 	install.
 (Object << #CKProbePrimitives) package: 'CallbackKitProbe'; install.
 #( 'initialize
-	id := 0. requestSeq := 0. answerSeq := 0'
+	id := 0. requestSeq := 0. answerSeq := 0. wideProto := WideString new'
 'registry: anArray
 	registry := anArray'
 'primitives: aClass
@@ -75,7 +76,7 @@ kit := [ :calls :aBlock | | stmt o res |
 	stmt := prims primProbeOpen: calls.
 	o := (Smalltalk at: #CKProbeOperation) new registry: { aBlock }; primitives: prims; yourself.
 	res := [ o run: [ prims primProbeStep: stmt into: values max: 1 limits: lim header: hdr wide: wide op: o ] ]
-		ensure: [ prims primProbeClose: stmt ].
+		ensure: [ o id = 0 ifFalse: [ o close ]. prims primProbeClose: stmt ].
 	res ].
 
 report value: 'info' value: prims primCallbackInfo.
@@ -86,7 +87,7 @@ prims primProbeClose: h.
 report value: '3 calls (101)' value: (kit value: 3 value: [ :i | i ]).
 report value: 'header calls (3)' value: (hdr at: 1).
 report value: 'wrong answer (-4)' value: (kit value: 3 value: [ :i | i + 1 ]).
-report value: 'non-integer answer (-4)' value: (kit value: 3 value: [ :i | 'x' ]).
+report value: 'non-integer answer (#''callback error'': the kit refuses it, the op is closed)' value: (kit value: 3 value: [ :i | 'x' ]).
 report value: 'error in the block, caught by the caller' value: ([ kit value: 3 value: [ :i | i = 2 ifTrue: [ 1 / 0 ]. i ] ] on: ZeroDivide do: [ :ex | ex class name ]).
 report value: 'live ops after the unwind (0)' value: (prims primCallbackInfo at: 2).
 report value: 'resumable error, resumed (101)' value: ([ kit value: 3 value: [ :i | (Warning signal: 'w') ifNil: [ i ] ifNotNil: [ :x | x ] ] ] on: Warning do: [ :ex | ex resume: nil ]).
@@ -100,7 +101,7 @@ report value: 'wrong answer number (#''inappropriate operation'')' value: (prims
 report value: 'statement busy: close refused' value: (prims primProbeClose: h).
 report value: 'op close (-3 aborted)' value: op close.
 report value: 'op close again (nil, idempotent)' value: op close.
-report value: 'stale op id (#''not found'')' value: ([ | o2 | o2 := (Smalltalk at: #CKProbeOperation) new. o2 instVarNamed: 'id' put: (1 bitShift: 56) + 12345. prims primProbeStep: h into: values max: 1 limits: lim header: hdr wide: wide op: o2 ] value).
+report value: 'stale op id (#''not found'')' value: ([ | o2 | o2 := (Smalltalk at: #CKProbeOperation) new. o2 instVarNamed: 'id' put: (1 bitShift: 56) + 12345. o2 instVarNamed: 'wideProto' put: WideString new. prims primProbeStep: h into: values max: 1 limits: lim header: hdr wide: wide op: o2 ] value).
 report value: 'statement closed (0)' value: (prims primProbeClose: h).
 report value: 'GC-heavy block, 300000 calls (101)' value: (kit value: 300000 value: [ :i | (Array new: 100) size + i - 100 ]).
 report value: 'info' value: prims primCallbackInfo.

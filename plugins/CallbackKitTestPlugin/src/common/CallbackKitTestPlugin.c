@@ -1,57 +1,85 @@
 /* CallbackKitTestPlugin.c -- the test vehicle of the callback kit (Phase 2
- * SPEC 4.2, DC-15).  This is the skeleton of WP-D0: the cost probe of SPEC
- * 4.6, which measures one kit call before the kit is written.  WP-D1 moves
- * the op table, the ids, the request numbering and the switch into
- * plugins/CallbackKit (cbk.h, cbkGlue.h) and completes this plugin (callN,
- * callArgs, nest, depth) on top of it.
+ * SPEC 4.2, DC-15, DC-16): primitives whose bodies call back through
+ * plugins/CallbackKit, for the kit's C tests (tests/kittest.c drives them
+ * over a fake VM), the image's CallbackKit-Tests and -Benchmarks
+ * (vm-plugins-primitives.st), and the proofs of WP-D1 on the real VMs
+ * (tests/kitstack.st).  Natively an external plugin; on Emscripten a
+ * builtin whose operations all fail with PrimErrUnsupported (the kit has no
+ * backend there: CallbackKitUnavailable in the image).
  *
- * The probe: primitiveProbeStep has the arity, the argument checks and the
- * answer of SQLitePlugin's primitiveStep, plus the op argument of DC-7:
+ * Every primitive that calls back takes a CallbackKitOperation as its last
+ * argument (DC-7) and is run by CallbackKitOperation>>run: (SPEC 4.3): it
+ * answers the op while a request waits for its answer.  Requests carry the
+ * tag given (the image's registry index of the block).  Accessor depth 2
+ * (op, its slots, op.buffers' slots), so that a destination or an answer
+ * forwarded by a become: during a callback is followed and the primitive
+ * run again (cbkGlue.c).
  *
- *   CallbackKitTestPrimitives class>>primProbeStep: stmt into: values
- *       max: maxRows limits: limitsWords header: headerWords wide: wideProto
- *       op: anOpOrNil
+ *   primCallN: n tag: tag op: op
+ *       n callbacks (0 .. 2^40) of {i}, i = 1 .. n, each answering an
+ *       Integer of int64; answers the sum of the answers (wrapping).  The
+ *       kit call of the benchmarks (M1).
+ *   primCallArgs: case tag: tag accept: accept op: op
+ *       one callback with the values of case (0: every kind of cbk_value
+ *       with its edges, the list of kitCases below; 1: none; 2: an INTS of
+ *       1000 int64s; 3: 300 LATIN1 strings), answered with any value of a
+ *       kind in accept (a set of 1 << cbk_kind); answers {kind. value}: the
+ *       C value of the answer converted back into an object (the round trip
+ *       of both conversions).
+ *   primNest: depth fanout: k tag: tag op: op
+ *       k callbacks of {depth. j}, j = 1 .. k, whose answers (Integers) it
+ *       sums; the block may run primNest: again (a nested operation)
+ *   primDepth: bytes tag: tag op: op
+ *       recurses in C down to about bytes of its stack (at most the stack
+ *       size less 32 KiB), calls back {bytes} at the bottom (proxy calls
+ *       there), and answers {answer. stack bytes used. stack size}
+ *   primSink: n into: values tag: tag every: k bigBytes: b op: op
+ *       writes n new objects into values (a destination kept in op.buffers
+ *       and re-read for every element: R-K1), on the operation's stack: a
+ *       LargePositiveInteger 2^62 + i, a BoxedFloat64 i * 1e-300, a
+ *       ByteString 's<i>' and an Array {i}, in turn; after every k elements
+ *       it calls back {i. a ByteArray of b zero bytes} (the request made on
+ *       the stack too: old space grows for a large b), whose answer must be
+ *       i; answers n
+ *   primWrongThread: tag op: op
+ *       a thread calls cbk_call on the operation (CBK_WRONG_THREAD, the
+ *       operation untouched), then the body calls back {2}; answers {the
+ *       thread's status. the answer}
+ *   primProbeOpen: calls / primProbeClose: stmt / primProbeStep: stmt
+ *       into: values max: maxRows limits: limitsWords header: headerWords
+ *       wide: wideProto op: anOpOrNil
+ *       WP-D0's cost probe on the kit: the step has SQLitePlugin's
+ *       primitiveStep arity, argument checks and answer; with nil as the op
+ *       it answers 101 after the checks (today's primitive), else it calls
+ *       back calls times ({i}, tag 1), the destinations values and header
+ *       kept in op.buffers; a probe statement with a live op is busy
+ *       (R-K6: its close is refused).  calls + 2^41 opens a timed
+ *       statement, whose ops count cbk_image_us (cbk_set_timed), as
+ *       SQLite's step will when a timeout: is set.
+ *   primCallbackClose: op, primCallbackInfo: the kit's (CBK_PRIMITIVES).
  *
- * stmt is a probe statement of primitiveProbeOpen (a packed id, SPEC 5.3)
- * whose body calls back n times with the request {i} (i = 1 .. n, tag 1)
- * and checks that every answer is i.  With nil as the op, the primitive
- * runs only the checks and answers 101 (DONE) at once: the cost of today's
- * primitive.  With a CallbackKitOperation (the slot layout of SPEC 4.3) the
- * body runs on a coroutine stack of its own; each request is an Array made
- * in C on that stack and stored in the op with its tag and its sequence
- * number, then the stack switches back and the primitive answers the op.
- * The image evaluates the request (CallbackKitOperation>>run:, SPEC 4.3)
- * and sends the same primitive again, with every argument checked again,
- * which reads the answer and its sequence number from the op and switches
- * into the body.  At the end the header (read from op.buffers, R-K1) gets
- * the calls made, and the primitive answers 101 (or -3 aborted, -4 a wrong
- * answer).
- *
- * The coroutine is TimSort's switch (plugins/TimSortPlugin/src/coro: the
- * stacks of tsCoroPosix.c over tsCoroX64.c / tsCoroA64.c, Fibers on
- * Windows), compiled into this plugin with hidden visibility, 256 KiB per
- * stack (TS_CORO_STACK_SIZE, the test plugin's size of DC-9) and two stacks
- * cached.  Where it has no switch (Emscripten, 32-bit, a shadow stack, or
- * PHARO_CBK_BACKEND=none, DC-3) a call with an op fails with
- * PrimErrUnsupported; the nil path works everywhere.
- *
- * Proxy calls on the kit stack (R-K2): instantiateClassindexableSize,
- * storePointerofObjectwithValue, integerObjectOf only.  No oop is kept in C
- * across a switch: the op object of the current invocation is in a static
- * that the glue sets before every resume and clears after it. */
+ * The code that runs on an operation's stack (the bodies) is between the
+ * CBK_KIT_STACK_BEGIN and CBK_KIT_STACK_END markers: the kit's rules lane
+ * checks its proxy calls (R-K2). */
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <time.h>
 
 #include "sqConfig.h"			/* Configuration options */
 #include "virtualMachine.h"		/* The virtual machine proxy definition */
 #include "sqPlatformSpecific.h"	/* Platform specific definitions (EXPORT) */
 
-#include "tsCoro.h"			/* TS_CORO_SUPPORTED */
-#if TS_CORO_SUPPORTED
-# include "tsCoroSwitch.h"		/* ts_stack: TimSort's switch */
+#include "cbkGlue.h"
+
+#if CBK_CORO_SUPPORTED
+# if defined(_WIN32)
+#  include <windows.h>
+# else
+#  include <pthread.h>
+# endif
 #endif
 
 #ifdef SQUEAK_BUILTIN_PLUGIN
@@ -71,123 +99,34 @@ static const char *moduleName =
 
 EXPORT(const char*) getModuleName(void);
 EXPORT(sqInt) initialiseModule(void);
+EXPORT(sqInt) primitiveCallArgs(void);
 EXPORT(sqInt) primitiveCallbackClose(void);
 EXPORT(sqInt) primitiveCallbackInfo(void);
+EXPORT(sqInt) primitiveCallN(void);
+EXPORT(sqInt) primitiveDepth(void);
+EXPORT(sqInt) primitiveNest(void);
 EXPORT(sqInt) primitiveProbeClose(void);
 EXPORT(sqInt) primitiveProbeOpen(void);
 EXPORT(sqInt) primitiveProbeStep(void);
+EXPORT(sqInt) primitiveSink(void);
+EXPORT(sqInt) primitiveWrongThread(void);
 EXPORT(sqInt) setInterpreter(struct VirtualMachine *anInterpreter);
 EXPORT(sqInt) shutdownModule(void);
 
 
 /*** Constants ***/
 
-/* The slots of a CallbackKitOperation (SPEC 4.3, DC-8), 0-based */
-enum {
-	OP_ID = 0, OP_PRIMITIVES, OP_BUFFERS, OP_REQUEST_TAG, OP_REQUEST_ARGS, OP_REQUEST_SEQ,
-	OP_ANSWER, OP_ANSWER_SEQ, OP_WIDE_PROTO, OP_REGISTRY, OP_SESSION, OP_SLOTS
-};
-#define OP_LAYOUT_VERSION 1
-
-/* The answers of a kit call (cbk.h of SPEC 4.2) */
-enum { CBK_OK = 0, CBK_ABORT = 1, CBK_WRONG_THREAD = 3, CBK_TOO_DEEP = 4, CBK_BAD_ANSWER = 5, CBK_UNAVAILABLE = 6 };
+#define STACK_SIZE (256 * 1024)		/* DC-9: the test plugin's stacks */
+#define MAX_CALLS (((int64_t)1) << 40)
+#define MAX_STATEMENTS 16
+#define SMALLINTEGER_MAX ((((sqInt)1) << 60) - 1)
+#define SMALLINTEGER_MIN (-(((sqInt)1) << 60))
 
 /* The answers of the probe step (SQLite's codes where they exist) */
 enum { STEP_DONE = 101, STEP_ABORTED = -3, STEP_BAD_ANSWER = -4 };
 
-#define MAX_OPS 64			/* R-K9, DC-11 */
-#define MAX_STATEMENTS 16
-#define STACK_CACHE 2			/* DC-9 */
-#define MAX_CALLS (((int64_t)1) << 40)
 
-
-/*** Packed ids (SPEC 5.3): (1 << 56) | nonce16 << 40 | generation20 << 20 | index20 ***/
-
-static uint64_t nonce;			/* 16 bits, drawn at load */
-
-static uint64_t
-loadSeed(void)
-{
-	uint64_t z = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ull;
-	int local = 0;
-
-	z ^= (uint64_t)clock() << 17;
-	z ^= (uint64_t)interpreterProxy->getThisSessionID() * 0xD6E8FEB86659FD93ull;
-	z ^= (uint64_t)(uintptr_t)&interpreterProxy;
-	z ^= (uint64_t)(uintptr_t)&local << 11;
-	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-	z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-	return z ^ (z >> 31);
-}
-
-static int64_t
-packId(uint32_t generation, uint32_t index)
-{
-	return (int64_t)((1ull << 56) | (nonce << 40) | ((uint64_t)(generation & 0xFFFFF) << 20) | (index & 0xFFFFF));
-}
-
-/* The index of id in a table of size entries whose generations are gens,
-   or -1 */
-static int
-unpackId(int64_t id, const uint32_t *gens, const int *live, int size)
-{
-	uint64_t u = (uint64_t)id;
-	uint32_t index = (uint32_t)(u & 0xFFFFF);
-
-	if ((u >> 56) != 1 || ((u >> 40) & 0xFFFF) != nonce || index >= (uint32_t)size || !live[index]
-	    || ((u >> 20) & 0xFFFFF) != (gens[index] & 0xFFFFF)) {
-		return -1;
-	}
-	return (int)index;
-}
-
-
-/*** Probe statements ***/
-
-typedef struct {
-	int64_t calls;			/* the callbacks of one execution */
-	int busy;			/* an op of it is live (R-K6) */
-} Statement;
-
-static Statement statements[MAX_STATEMENTS];
-static uint32_t statementGens[MAX_STATEMENTS];
-static int statementLive[MAX_STATEMENTS];
-
-
-/*** Ops ***/
-
-typedef struct {
-	int64_t id;
-	int statement;			/* index into statements */
-	int64_t calls;			/* callbacks to make */
-	int64_t made;			/* callbacks answered */
-	int64_t seq;			/* the number of the pending request (DC-34) */
-	int64_t answer;
-	int answerOk;			/* the answer was a SmallInteger */
-	int pending;			/* a request waits for its answer */
-	int aborting;
-	int finished;
-	int result;
-#if TS_CORO_SUPPORTED
-	ts_stack *stack;
-#endif
-} Op;
-
-static Op ops[MAX_OPS];
-static uint32_t opGens[MAX_OPS];
-static int opLive[MAX_OPS];
-static int liveOps;
-static uint64_t totalCalls, totalAborts;
-static int backendCoroutine;		/* 1: the switch works here */
-static sqInt currentOpOop;		/* the op object of the running invocation, else 0 */
-
-#if TS_CORO_SUPPORTED
-static ts_stack *stackCache[STACK_CACHE];
-static int stacksCached;
-#endif
-
-
-/*** Arguments and answers (SQLitePlugin's glue helpers) ***/
+/*** Arguments and answers ***/
 
 static sqInt
 fail(sqInt code)
@@ -229,225 +168,496 @@ rangeAt(int i, sqInt lo, sqInt hi, sqInt *value)
 	return smallIntegerAt(i, value) && *value >= lo && *value <= hi;
 }
 
-/* A live probe statement, as SQLite's handleAt */
-static int
-statementAt(int i, int *index)
-{
-	sqInt v;
-
-	if (!smallIntegerAt(i, &v)) {
-		fail(PrimErrBadArgument);
-		return 0;
-	}
-	*index = unpackId((int64_t)v, statementGens, statementLive, MAX_STATEMENTS);
-	if (*index < 0) {
-		fail(PrimErrNotFound);
-		return 0;
-	}
-	return 1;
-}
-
-typedef struct {
-	sqInt oop;
-	void *base;
-	size_t units;
-} Units;
-
-/* A WordArray exactly, as SQLite's wordsAt */
-static int
-wordsAt(int i, Units *u)
-{
-	sqInt oop = arg(i);
-
-	u->oop = oop;
-	if (interpreterProxy->isIntegerObject(oop) || !interpreterProxy->isWords(oop)) {
-		return 0;
-	}
-	u->units = (size_t)interpreterProxy->byteSizeOf(oop) / 4;
-	u->base = interpreterProxy->firstIndexableField(oop);
-	return (u->units == 0 || u->base != NULL) && interpreterProxy->isMemberOf(oop, (char *)"WordArray");
-}
-
 static int
 isArray(sqInt oop)
 {
-	return !interpreterProxy->isIntegerObject(oop) && interpreterProxy->fetchClassOf(oop) == interpreterProxy->classArray();
-}
-
-/* An empty words object whose class is not Float nor String, as SQLite's
-   wideProtoAt */
-static int
-wideProtoAt(int i, sqInt *cls)
-{
-	sqInt oop = arg(i);
-
-	if (interpreterProxy->isIntegerObject(oop) || !interpreterProxy->isWords(oop)
-	    || interpreterProxy->byteSizeOf(oop) != 0) {
-		return 0;
-	}
-	*cls = interpreterProxy->fetchClassOf(oop);
-	return *cls != interpreterProxy->classFloat() && *cls != interpreterProxy->classString();
+	return interpreterProxy->isPointers(oop) && interpreterProxy->fetchClassOf(oop) == interpreterProxy->classArray();
 }
 
 static sqInt
 answerInteger(int64_t value)
 {
-	return interpreterProxy->methodReturnValue(interpreterProxy->integerObjectOf((sqInt)value));
+	cbk_value v;
+	sqInt oop;
+
+	v.kind = CBK_INT;
+	v.u.i = value;
+	oop = cbk_object_of(&v);
+	if (!oop) {
+		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
+	}
+	return interpreterProxy->methodReturnValue(oop);
 }
 
-/* An op object: a pointer object with at least the slots of the layout */
+/* The op argument (the last): not nil (these primitives always call back) */
 static int
-isOp(sqInt oop)
+opAt(int i)
 {
-	return !interpreterProxy->isIntegerObject(oop) && interpreterProxy->isPointers(oop)
-	    && interpreterProxy->slotSizeOf(oop) >= OP_SLOTS;
+	if (arg(i) == interpreterProxy->nilObject()) {
+		fail(PrimErrBadArgument);
+		return 0;
+	}
+	return 1;
+}
+
+/* After cbk_run: CBK_RUN_FAILED (answer 0: the failure is set),
+   CBK_RUN_PENDING (answer the op) */
+static int
+runOver(sqInt rc, sqInt *ret)
+{
+	if (rc == CBK_RUN_FAILED) {
+		*ret = 0;
+		return 1;
+	}
+	if (rc == CBK_RUN_PENDING) {
+		*ret = cbk_return_pending(0);
+		return 1;
+	}
+	return 0;
 }
 
 
-/*** The coroutine ***/
+/*** The bodies (on the operations' stacks) ***/
 
-#if TS_CORO_SUPPORTED
+/* CBK_KIT_STACK_BEGIN */
 
-/* The kit call, on the op's stack: the request {value} under tag, then back
-   to the primitive, which answers the op; the next send of the primitive
-   resumes here with the answer */
+typedef struct {
+	int32_t tag;
+	int64_t n;
+	int64_t sum;
+} CallNState;
+
 static int
-kitCall(Op *c, int32_t tag, int64_t value, int64_t *answer)
+callNBody(cbk_op *op, void *s)
 {
-	sqInt args;
+	CallNState *st = s;
+	cbk_value arg, answer;
+	int64_t i;
+	int rc;
 
-	if (c->aborting) {
-		return CBK_ABORT;
+	arg.kind = CBK_INT;
+	for (i = 1; i <= st->n; i++) {
+		arg.u.i = i;
+		rc = cbk_call(op, st->tag, &arg, 1, CBK_ACCEPT(CBK_INT), &answer);
+		if (rc != CBK_OK) {
+			return rc;
+		}
+		st->sum = (int64_t)((uint64_t)st->sum + (uint64_t)answer.u.i);
 	}
-	args = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 1);
-	if (args == 0 || interpreterProxy->failed()) {
-		c->aborting = 1;
-		return CBK_ABORT;
-	}
-	interpreterProxy->storePointerofObjectwithValue(0, args, interpreterProxy->integerObjectOf((sqInt)value));
-	c->seq++;
-	interpreterProxy->storePointerofObjectwithValue(OP_REQUEST_TAG, currentOpOop, interpreterProxy->integerObjectOf(tag));
-	interpreterProxy->storePointerofObjectwithValue(OP_REQUEST_ARGS, currentOpOop, args);
-	interpreterProxy->storePointerofObjectwithValue(OP_REQUEST_SEQ, currentOpOop, interpreterProxy->integerObjectOf((sqInt)c->seq));
-	c->pending = 1;
-	ts_stack_yield(c->stack);
-	c->pending = 0;
-	if (c->aborting) {
-		return CBK_ABORT;
-	}
-	totalCalls++;
-	if (!c->answerOk) {
-		return CBK_BAD_ANSWER;
-	}
-	*answer = c->answer;
 	return CBK_OK;
 }
 
-/* The body of a probe step: n callbacks of {i}, each answered i */
+/* The values of primCallArgs: case 0 */
+static const uint8_t utf8Wide[] = "h\xC3\xA9llo \xE2\x82\xAC \xF0\x9F\x98\x80";	/* héllo € 😀 */
+static const uint8_t utf8Latin[] = "caf\xC3\xA9";				/* café: a ByteString */
+static const uint8_t utf8Invalid[] = { 'a', 0xFF, 0xC3, 'b', 0xED, 0xA0, 0x80, 0xF4, 0x90, 0x80, 0x80, 0xC0, 0xAF };
+static const uint8_t latin1[] = { 'c', 'a', 'f', 0xE9 };
+static const uint32_t ucs4Wide[] = { 0x41, 0x10FFFF, 0x110000, 0xFFFFFFFFu, 0xD800 };
+static const uint32_t ucs4Byte[] = { 0x41, 0xE9 };
+static const uint8_t bytes3[] = { 0, 1, 255 };
+static const int64_t ints4[] = { 0, -1, INT64_MAX, INT64_MIN, ((int64_t)1 << 60) - 1, -((int64_t)1 << 60), (int64_t)1 << 60 };
+
+#define KIT_CASE0 29
+#define KIT_CASE2 1000
+#define KIT_CASE3 300
+
+typedef struct {
+	int32_t tag;
+	int kase;
+	uint32_t accept;
+	int status;
+	cbk_value answer;	/* points into the op's answer buffer: valid until cbk_release */
+} CallArgsState;
+
 static void
-probeMain(ts_stack *s)
+setCase0(cbk_value *v, double nan, double inf)
 {
-	Op *c = s->job;
-	int64_t i, a = 0;
+	int k = 0;
+
+	memset(v, 0, KIT_CASE0 * sizeof *v);
+	v[k++].kind = CBK_NIL;
+	v[k].kind = CBK_BOOL; v[k++].u.i = 1;
+	v[k].kind = CBK_BOOL; v[k++].u.i = 0;
+	v[k].kind = CBK_INT; v[k++].u.i = 42;
+	v[k].kind = CBK_INT; v[k++].u.i = INT64_MAX;
+	v[k].kind = CBK_INT; v[k++].u.i = INT64_MIN;
+	v[k].kind = CBK_INT; v[k++].u.i = ((int64_t)1 << 60) - 1;	/* the largest SmallInteger */
+	v[k].kind = CBK_INT; v[k++].u.i = (int64_t)1 << 60;		/* the smallest LargePositiveInteger */
+	v[k].kind = CBK_FLOAT; v[k++].u.d = 1.5;
+	v[k].kind = CBK_FLOAT; v[k++].u.d = nan;
+	v[k].kind = CBK_FLOAT; v[k++].u.d = inf;
+	v[k].kind = CBK_FLOAT; v[k++].u.d = -inf;
+	v[k].kind = CBK_FLOAT; v[k++].u.d = -0.0;
+	v[k].kind = CBK_FLOAT; v[k++].u.d = 0.0;
+	v[k].kind = CBK_FLOAT; v[k++].u.d = 1e300;			/* boxed */
+	v[k].kind = CBK_UTF8; v[k].u.s.p = utf8Wide; v[k++].u.s.n = sizeof utf8Wide - 1;
+	v[k].kind = CBK_UTF8; v[k].u.s.p = "ascii"; v[k++].u.s.n = 5;
+	v[k].kind = CBK_UTF8; v[k].u.s.p = utf8Latin; v[k++].u.s.n = sizeof utf8Latin - 1;
+	v[k].kind = CBK_UTF8; v[k].u.s.p = utf8Invalid; v[k++].u.s.n = sizeof utf8Invalid;
+	v[k].kind = CBK_UTF8; v[k].u.s.p = ""; v[k++].u.s.n = 0;
+	v[k].kind = CBK_LATIN1; v[k].u.s.p = latin1; v[k++].u.s.n = sizeof latin1;
+	v[k].kind = CBK_LATIN1; v[k].u.s.p = ""; v[k++].u.s.n = 0;
+	v[k].kind = CBK_UCS4; v[k].u.s.p = ucs4Wide; v[k++].u.s.n = 5;
+	v[k].kind = CBK_UCS4; v[k].u.s.p = ucs4Byte; v[k++].u.s.n = 2;
+	v[k].kind = CBK_UCS4; v[k].u.s.p = ucs4Byte; v[k++].u.s.n = 0;
+	v[k].kind = CBK_BYTES; v[k].u.s.p = bytes3; v[k++].u.s.n = 3;
+	v[k].kind = CBK_BYTES; v[k].u.s.p = bytes3; v[k++].u.s.n = 0;
+	v[k].kind = CBK_INTS; v[k].u.s.p = ints4; v[k++].u.s.n = 7;
+	v[k].kind = CBK_INTS; v[k].u.s.p = ints4; v[k++].u.s.n = 0;
+}
+
+static int
+callArgsBody(cbk_op *op, void *s)
+{
+	CallArgsState *st = s;
+	cbk_value args[KIT_CASE3];
+	int64_t ints[KIT_CASE2];
+	char names[KIT_CASE3][16];
+	int n = 0, k;
+	volatile double zero = 0.0;
+
+	switch (st->kase) {
+	case 0:
+		setCase0(args, zero / zero, 1.0 / zero);
+		n = KIT_CASE0;
+		break;
+	case 1:
+		n = 0;
+		break;
+	case 2:
+		for (k = 0; k < KIT_CASE2; k++) {
+			ints[k] = (int64_t)k * 0x0123456789ABLL - (k % 2 ? INT64_MAX / 3 : 0);
+		}
+		args[0].kind = CBK_INTS;
+		args[0].u.s.p = ints;
+		args[0].u.s.n = KIT_CASE2;
+		n = 1;
+		break;
+	default:
+		for (k = 0; k < KIT_CASE3; k++) {
+			snprintf(names[k], sizeof names[k], "a%d", k);
+			args[k].kind = CBK_LATIN1;
+			args[k].u.s.p = names[k];
+			args[k].u.s.n = strlen(names[k]);
+		}
+		n = KIT_CASE3;
+		break;
+	}
+	st->status = cbk_call(op, st->tag, args, n, st->accept, &st->answer);
+	return st->status;
+}
+
+typedef struct {
+	int32_t tag;
+	int64_t depth, fanout, sum;
+} NestState;
+
+static int
+nestBody(cbk_op *op, void *s)
+{
+	NestState *st = s;
+	cbk_value args[2], answer;
+	int64_t j;
+	int rc;
+
+	args[0].kind = CBK_INT;
+	args[0].u.i = st->depth;
+	args[1].kind = CBK_INT;
+	for (j = 1; j <= st->fanout; j++) {
+		args[1].u.i = j;
+		rc = cbk_call(op, st->tag, args, 2, CBK_ACCEPT(CBK_INT), &answer);
+		if (rc != CBK_OK) {
+			return rc;
+		}
+		st->sum += answer.u.i;
+	}
+	return CBK_OK;
+}
+
+typedef struct {
+	int32_t tag;
+	int64_t bytes;
+	int64_t chunk;
+	int64_t answer;
+	size_t used;
+} DepthState;
+
+/* Recurses until about remaining bytes of the stack are used, then calls
+   back; each frame keeps st->chunk bytes alive (a size the compiler cannot
+   know: it cannot shrink the frame), their lowest and highest written,
+   non-zero (the high-water mark sees them) */
+static int
+descend(cbk_op *op, DepthState *st, int64_t remaining)
+{
+	volatile unsigned char *frame = __builtin_alloca((size_t)st->chunk);
+	cbk_value arg, answer;
+	int rc;
+
+	frame[0] = (unsigned char)(remaining | 1);
+	frame[st->chunk - 1] = frame[0];
+	if (remaining > st->chunk) {
+		rc = descend(op, st, remaining - st->chunk);
+		return rc + (frame[st->chunk - 1] != frame[0]);
+	}
+	arg.kind = CBK_INT;
+	arg.u.i = st->bytes;
+	rc = cbk_call(op, st->tag, &arg, 1, CBK_ACCEPT(CBK_INT), &answer);
+	if (rc == CBK_OK) {
+		st->answer = answer.u.i;
+	}
+	return rc;
+}
+
+static int
+depthBody(cbk_op *op, void *s)
+{
+	DepthState *st = s;
+	int rc = descend(op, st, st->bytes);
+
+	st->used = cbk_stack_bytes_used(op);
+	return rc;
+}
+
+typedef struct {
+	int32_t tag;
+	int64_t n, every, big, written;
+} SinkState;
+
+/* The element i (1-based) of primSink:, a new object, or 0 */
+static sqInt
+sinkElement(int64_t i)
+{
+	cbk_value v;
+	char text[32];
+	sqInt array;
+
+	switch (i % 4) {
+	case 1:
+		v.kind = CBK_INT;
+		v.u.i = ((int64_t)1 << 62) + i;
+		return cbk_object_of(&v);
+	case 2:
+		v.kind = CBK_FLOAT;
+		v.u.d = (double)i * 1e-300;
+		return cbk_object_of(&v);
+	case 3:
+		snprintf(text, sizeof text, "s%lld", (long long)i);
+		v.kind = CBK_LATIN1;
+		v.u.s.p = text;
+		v.u.s.n = strlen(text);
+		return cbk_object_of(&v);
+	default:
+		array = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 1);
+		if (array == 0 || interpreterProxy->failed()) {
+			return 0;
+		}
+		interpreterProxy->storePointerofObjectwithValue(0, array, interpreterProxy->integerObjectOf((sqInt)i));
+		return array;
+	}
+}
+
+static int
+sinkBody(cbk_op *op, void *s)
+{
+	SinkState *st = s;
+	cbk_value args[2], answer;
+	unsigned char *zeros = NULL;
+	sqInt values, element;
+	int64_t i;
 	int rc = CBK_OK;
 
-	for (i = 1; i <= c->calls; i++) {
-		rc = kitCall(c, 1, i, &a);
-		if (rc != CBK_OK) {
+	if (st->big > 0 && (zeros = calloc(1, (size_t)st->big)) == NULL) {
+		cbk_abort(op, PrimErrNoCMemory);
+		return CBK_ABORT;
+	}
+	for (i = 1; i <= st->n; i++) {
+		element = sinkElement(i);
+		if (!element) {
+			cbk_abort(op, PrimErrNoMemory);
+			rc = CBK_ABORT;
 			break;
 		}
-		if (a != i) {
-			rc = CBK_BAD_ANSWER;
+		/* the destination, re-read from op.buffers for every element */
+		values = cbk_destination(op, 0);
+		if (!interpreterProxy->isPointers(values) || interpreterProxy->slotSizeOf(values) < st->n) {
+			cbk_abort(op, PrimErrBadArgument);
+			rc = CBK_ABORT;
 			break;
 		}
-		c->made++;
-	}
-	c->result = rc == CBK_OK ? STEP_DONE : rc == CBK_ABORT ? STEP_ABORTED : STEP_BAD_ANSWER;
-	if (rc == CBK_ABORT) {
-		totalAborts++;
-	}
-	c->finished = 1;
-}
-
-static ts_stack *
-stackGet(void)
-{
-	if (stacksCached > 0) {
-		return stackCache[--stacksCached];
-	}
-	return ts_stack_new(probeMain);
-}
-
-static void
-stackPut(ts_stack *s)
-{
-	if (stacksCached < STACK_CACHE) {
-		stackCache[stacksCached++] = s;
-	} else {
-		ts_stack_delete(s);
-	}
-}
-
-#endif /* TS_CORO_SUPPORTED */
-
-static Op *
-opNew(int statement)
-{
-	int k;
-
-	for (k = 0; k < MAX_OPS; k++) {
-		if (!opLive[k]) {
-			Op *c = &ops[k];
-
-			memset(c, 0, sizeof *c);
-#if TS_CORO_SUPPORTED
-			c->stack = stackGet();
-			if (c->stack == NULL) {
-				return NULL;
+		interpreterProxy->storePointerofObjectwithValue((sqInt)(i - 1), values, element);
+		st->written = i;
+		if (st->every > 0 && i % st->every == 0) {
+			args[0].kind = CBK_INT;
+			args[0].u.i = i;
+			args[1].kind = CBK_BYTES;
+			args[1].u.s.p = zeros;
+			args[1].u.s.n = (size_t)(st->big > 0 ? st->big : 0);
+			rc = cbk_call(op, st->tag, args, 2, CBK_ACCEPT(CBK_INT), &answer);
+			if (rc != CBK_OK) {
+				break;
 			}
-			c->stack->job = c;
-#endif
-			opGens[k]++;
-			opLive[k] = 1;
-			liveOps++;
-			c->id = packId(opGens[k], (uint32_t)k);
-			c->statement = statement;
-			c->calls = statements[statement].calls;
-			statements[statement].busy = 1;
-			return c;
+			if (answer.u.i != i) {
+				rc = CBK_BAD_ANSWER;
+				break;
+			}
 		}
 	}
+	free(zeros);
+	return rc;
+}
+
+typedef struct {
+	int32_t tag;
+	int threadStatus;
+	int64_t answer;
+	cbk_op *op;
+} WrongThreadState;
+
+#if CBK_CORO_SUPPORTED
+# if defined(_WIN32)
+static DWORD WINAPI
+otherThread(LPVOID p)
+# else
+static void *
+otherThread(void *p)
+# endif
+{
+	WrongThreadState *st = p;
+	cbk_value arg, answer;
+
+	arg.kind = CBK_INT;
+	arg.u.i = 1;
+	st->threadStatus = cbk_call(st->op, st->tag, &arg, 1, CBK_ACCEPT(CBK_INT), &answer);
+# if defined(_WIN32)
+	return 0;
+# else
 	return NULL;
+# endif
 }
+#endif
 
-static void
-opFree(Op *c)
+static int
+wrongThreadBody(cbk_op *op, void *s)
 {
-	int k = (int)(c - ops);
+	WrongThreadState *st = s;
+	cbk_value arg, answer;
+	int rc;
 
-#if TS_CORO_SUPPORTED
-	if (c->stack) {
-		stackPut(c->stack);
+	st->op = op;
+	st->threadStatus = -1;
+#if CBK_CORO_SUPPORTED
+# if defined(_WIN32)
+	{
+		HANDLE t = CreateThread(NULL, 0, otherThread, st, 0, NULL);
+
+		if (t != NULL) {
+			WaitForSingleObject(t, INFINITE);
+			CloseHandle(t);
+		}
 	}
+# else
+	{
+		pthread_t t;
+
+		if (pthread_create(&t, NULL, otherThread, st) == 0) {
+			pthread_join(t, NULL);
+		}
+	}
+# endif
 #endif
-	statements[c->statement].busy = 0;
-	memset(c, 0, sizeof *c);
-	opLive[k] = 0;
-	liveOps--;
+	arg.kind = CBK_INT;
+	arg.u.i = 2;
+	rc = cbk_call(op, st->tag, &arg, 1, CBK_ACCEPT(CBK_INT), &answer);
+	if (rc == CBK_OK) {
+		st->answer = answer.u.i;
+	}
+	return rc;
 }
 
-/* Runs the op until its next request or its end, the op object being oop */
-static void
-opResume(Op *c, sqInt oop)
+/* The probe statement's body: calls callbacks of {i}, tag 1, each answered
+   i */
+typedef struct {
+	int statement;
+	int timed;
+	int64_t calls, made;
+} ProbeState;
+
+static int
+probeBody(cbk_op *op, void *s)
 {
-#if TS_CORO_SUPPORTED
-	currentOpOop = oop;
-	ts_stack_resume(c->stack);
-	currentOpOop = 0;
-#else
-	(void)c;
-	(void)oop;
-#endif
+	ProbeState *st = s;
+	cbk_value arg, answer;
+	int64_t i;
+	int rc;
+
+	if (st->timed) {
+		cbk_set_timed(op, 1);
+	}
+	arg.kind = CBK_INT;
+	for (i = 1; i <= st->calls; i++) {
+		arg.u.i = i;
+		rc = cbk_call(op, 1, &arg, 1, CBK_ACCEPT(CBK_INT), &answer);
+		if (rc != CBK_OK) {
+			return rc == CBK_ABORT ? STEP_ABORTED : STEP_BAD_ANSWER;
+		}
+		if (answer.u.i != i) {
+			return STEP_BAD_ANSWER;
+		}
+		st->made++;
+	}
+	return STEP_DONE;
+}
+
+/* CBK_KIT_STACK_END */
+
+
+/*** Kinds ***/
+
+static const cbk_kind_config callNKind = { "test callN", STACK_SIZE, sizeof(CallNState), 0, 0 };
+static const cbk_kind_config callArgsKind = { "test callArgs", STACK_SIZE, sizeof(CallArgsState), 0, 0 };
+static const cbk_kind_config nestKind = { "test nest", STACK_SIZE, sizeof(NestState), 0, 0 };
+static const cbk_kind_config depthKind = { "test depth", STACK_SIZE, sizeof(DepthState), 0, 0 };
+static const cbk_kind_config sinkKind = { "test sink", STACK_SIZE, sizeof(SinkState), 1u << 1, 0 };
+static const cbk_kind_config wrongThreadKind = { "test wrong thread", STACK_SIZE, sizeof(WrongThreadState), 0, 0 };
+static const cbk_kind_config probeKind = { "test probe step", STACK_SIZE, sizeof(ProbeState), (1u << 1) | (1u << 4), 0 };
+static const cbk_kind_config *const allKinds[] = {
+	&callNKind, &callArgsKind, &nestKind, &depthKind, &sinkKind, &wrongThreadKind, &probeKind
+};
+
+
+/*** Probe statements ***/
+
+static int64_t statementCalls[MAX_STATEMENTS];
+static int statementTimed[MAX_STATEMENTS];
+static uint32_t statementGens[MAX_STATEMENTS];
+static int statementLive[MAX_STATEMENTS];
+static uint64_t statementNonce;
+
+static int64_t
+statementId(int k)
+{
+	return (int64_t)(((uint64_t)1 << 56) | (statementNonce << 40) | ((uint64_t)(statementGens[k] & 0xFFFFF) << 20) | (uint64_t)k);
+}
+
+/* A live probe statement at argument i into *k (its handle is its id) */
+static int
+statementAt(int i, int *k)
+{
+	sqInt v;
+	uint64_t u;
+
+	if (!smallIntegerAt(i, &v)) {
+		fail(PrimErrBadArgument);
+		return 0;
+	}
+	u = (uint64_t)v;
+	*k = (int)(u & 0xFFFFF);
+	if ((u >> 56) != 1 || ((u >> 40) & 0xFFFF) != statementNonce || *k >= MAX_STATEMENTS || !statementLive[*k]
+	    || ((u >> 20) & 0xFFFFF) != (statementGens[*k] & 0xFFFFF)) {
+		fail(PrimErrNotFound);
+		return 0;
+	}
+	return 1;
 }
 
 
@@ -462,49 +672,238 @@ getModuleName(void)
 EXPORT(sqInt)
 initialiseModule(void)
 {
-	const char *backend = getenv("PHARO_CBK_BACKEND");
-
-	nonce = loadSeed() & 0xFFFF;
-#if TS_CORO_SUPPORTED
-	backendCoroutine = ts_stack_setup(1);
-#else
-	backendCoroutine = 0;
-#endif
-	if (backend != NULL && strcmp(backend, "none") == 0) {
-		backendCoroutine = 0;		/* DC-3 */
-	}
+	statementNonce = ((uint64_t)time(NULL) ^ (uint64_t)clock() ^ (uint64_t)(uintptr_t)&statementNonce) & 0xFFFF;
+	cbk_declare_kinds(allKinds, (int)(sizeof allKinds / sizeof allKinds[0]));
 	return 1;
 }
 
-/* Refused while an op is live: its stack runs this plugin's code */
+/* Refused while an operation is live: its stack runs this plugin's code */
 EXPORT(sqInt)
 shutdownModule(void)
 {
-	if (liveOps > 0) {
-		return 0;
-	}
-#if TS_CORO_SUPPORTED
-	while (stacksCached > 0) {
-		ts_stack_delete(stackCache[--stacksCached]);
-	}
-#endif
-	return 1;
+	return cbk_shutdown();
 }
 
 EXPORT(sqInt)
 setInterpreter(struct VirtualMachine *anInterpreter)
 {
 	interpreterProxy = anInterpreter;
-	return interpreterProxy->majorVersion() == VM_PROXY_MAJOR
-	    && interpreterProxy->minorVersion() >= VM_PROXY_MINOR;
+	if (interpreterProxy->majorVersion() != VM_PROXY_MAJOR || interpreterProxy->minorVersion() < VM_PROXY_MINOR) {
+		return 0;
+	}
+	return cbk_init(interpreterProxy);
 }
+
+CBK_PRIMITIVES
 
 
 /*** Primitives ***/
 
+/*	primCallN: n tag: tag op: op */
+EXPORT(sqInt)
+primitiveCallN(void)
+{
+	CallNState st;
+	sqInt n, tag, ret;
+	int result;
+
+	if (!argCount(3) || !opAt(2)) {
+		return 0;
+	}
+	if (!rangeAt(0, 0, MAX_CALLS, &n) || !rangeAt(1, INT32_MIN, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	memset(&st, 0, sizeof st);
+	st.n = n;
+	st.tag = (int32_t)tag;
+	if (runOver(cbk_run(&callNKind, 0, 0, callNBody, &st, &result), &ret)) {
+		return ret;
+	}
+	st = *(CallNState *)cbk_state(cbk_finished());
+	cbk_release();
+	if (result != CBK_OK) {
+		return fail(PrimErrInappropriate);
+	}
+	return answerInteger(st.sum);
+}
+
+/*	primCallArgs: case tag: tag accept: accept op: op */
+EXPORT(sqInt)
+primitiveCallArgs(void)
+{
+	CallArgsState st, *f;
+	sqInt kase, tag, accept, ret, pair, value;
+	int result;
+
+	if (!argCount(4) || !opAt(3)) {
+		return 0;
+	}
+	if (!rangeAt(0, 0, 3, &kase) || !rangeAt(1, INT32_MIN, INT32_MAX, &tag)
+	    || !rangeAt(2, 0, CBK_ACCEPT_ANY, &accept)) {
+		return fail(PrimErrBadArgument);
+	}
+	memset(&st, 0, sizeof st);
+	st.kase = (int)kase;
+	st.tag = (int32_t)tag;
+	st.accept = (uint32_t)accept;
+	if (runOver(cbk_run(&callArgsKind, 0, 0, callArgsBody, &st, &result), &ret)) {
+		return ret;
+	}
+	f = cbk_state(cbk_finished());
+	if (result != CBK_OK) {
+		cbk_release();
+		return fail(PrimErrInappropriate);
+	}
+	/* the answer back into an object (its bytes are the op's until the release) */
+	if (!(value = cbk_object_of(&f->answer))
+	    || !(pair = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 2))
+	    || interpreterProxy->failed()) {
+		cbk_release();
+		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
+	}
+	interpreterProxy->storePointerofObjectwithValue(0, pair, interpreterProxy->integerObjectOf(f->answer.kind));
+	interpreterProxy->storePointerofObjectwithValue(1, pair, value);
+	cbk_release();
+	return interpreterProxy->methodReturnValue(pair);
+}
+
+/*	primNest: depth fanout: k tag: tag op: op */
+EXPORT(sqInt)
+primitiveNest(void)
+{
+	NestState st;
+	sqInt depth, fanout, tag, ret;
+	int result;
+
+	if (!argCount(4) || !opAt(3)) {
+		return 0;
+	}
+	if (!rangeAt(0, 0, 1 << 20, &depth) || !rangeAt(1, 0, 1 << 20, &fanout)
+	    || !rangeAt(2, INT32_MIN, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	memset(&st, 0, sizeof st);
+	st.depth = depth;
+	st.fanout = fanout;
+	st.tag = (int32_t)tag;
+	if (runOver(cbk_run(&nestKind, 0, 0, nestBody, &st, &result), &ret)) {
+		return ret;
+	}
+	st = *(NestState *)cbk_state(cbk_finished());
+	cbk_release();
+	if (result != CBK_OK) {
+		return fail(PrimErrInappropriate);
+	}
+	return answerInteger(st.sum);
+}
+
+/*	primDepth: bytes tag: tag op: op */
+EXPORT(sqInt)
+primitiveDepth(void)
+{
+	DepthState st;
+	sqInt bytes, tag, ret, triple;
+	int result;
+
+	if (!argCount(3) || !opAt(2)) {
+		return 0;
+	}
+	if (!rangeAt(0, 0, STACK_SIZE - 32 * 1024, &bytes) || !rangeAt(1, INT32_MIN, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	memset(&st, 0, sizeof st);
+	st.bytes = bytes;
+	st.chunk = 4096;
+	st.tag = (int32_t)tag;
+	if (runOver(cbk_run(&depthKind, 0, 0, depthBody, &st, &result), &ret)) {
+		return ret;
+	}
+	st = *(DepthState *)cbk_state(cbk_finished());
+	cbk_release();
+	if (result != CBK_OK) {
+		return fail(PrimErrInappropriate);
+	}
+	triple = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 3);
+	if (!triple || interpreterProxy->failed()) {
+		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
+	}
+	interpreterProxy->storePointerofObjectwithValue(0, triple, interpreterProxy->integerObjectOf((sqInt)st.answer));
+	interpreterProxy->storePointerofObjectwithValue(1, triple, interpreterProxy->integerObjectOf((sqInt)st.used));
+	interpreterProxy->storePointerofObjectwithValue(2, triple, interpreterProxy->integerObjectOf(STACK_SIZE));
+	return interpreterProxy->methodReturnValue(triple);
+}
+
+/*	primSink: n into: values tag: tag every: k bigBytes: b op: op */
+EXPORT(sqInt)
+primitiveSink(void)
+{
+	SinkState st;
+	sqInt n, tag, every, big, ret;
+	int result;
+
+	if (!argCount(6) || !opAt(5)) {
+		return 0;
+	}
+	if (!rangeAt(0, 0, 1 << 24, &n) || !isArray(arg(1)) || interpreterProxy->slotSizeOf(arg(1)) < n
+	    || !rangeAt(2, INT32_MIN, INT32_MAX, &tag) || !rangeAt(3, 0, 1 << 24, &every)
+	    || !rangeAt(4, 0, 1 << 28, &big)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (interpreterProxy->isOopImmutable(arg(1))) {
+		return fail(PrimErrNoModification);
+	}
+	memset(&st, 0, sizeof st);
+	st.n = n;
+	st.tag = (int32_t)tag;
+	st.every = every;
+	st.big = big;
+	if (runOver(cbk_run(&sinkKind, 0, 0, sinkBody, &st, &result), &ret)) {
+		return ret;
+	}
+	st = *(SinkState *)cbk_state(cbk_finished());
+	cbk_release();
+	if (result != CBK_OK) {
+		return fail(PrimErrInappropriate);
+	}
+	return answerInteger(st.written);
+}
+
+/*	primWrongThread: tag op: op */
+EXPORT(sqInt)
+primitiveWrongThread(void)
+{
+	WrongThreadState st;
+	sqInt tag, ret, pair;
+	int result;
+
+	if (!argCount(2) || !opAt(1)) {
+		return 0;
+	}
+	if (!rangeAt(0, INT32_MIN, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	memset(&st, 0, sizeof st);
+	st.tag = (int32_t)tag;
+	if (runOver(cbk_run(&wrongThreadKind, 0, 0, wrongThreadBody, &st, &result), &ret)) {
+		return ret;
+	}
+	st = *(WrongThreadState *)cbk_state(cbk_finished());
+	cbk_release();
+	if (result != CBK_OK) {
+		return fail(PrimErrInappropriate);
+	}
+	pair = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 2);
+	if (!pair || interpreterProxy->failed()) {
+		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
+	}
+	interpreterProxy->storePointerofObjectwithValue(0, pair, interpreterProxy->integerObjectOf(st.threadStatus));
+	interpreterProxy->storePointerofObjectwithValue(1, pair, interpreterProxy->integerObjectOf((sqInt)st.answer));
+	return interpreterProxy->methodReturnValue(pair);
+}
+
 /*	primProbeOpen: calls
 	A probe statement whose every execution calls back calls times
-	(0 .. 2^40); answer its id */
+	(0 .. 2^40; plus 2^41: a timed statement); answers its id */
 EXPORT(sqInt)
 primitiveProbeOpen(void)
 {
@@ -514,16 +913,16 @@ primitiveProbeOpen(void)
 	if (!argCount(1)) {
 		return 0;
 	}
-	if (!rangeAt(0, 0, MAX_CALLS, &calls)) {
+	if (!rangeAt(0, 0, 2 * MAX_CALLS + MAX_CALLS, &calls) || (calls >= MAX_CALLS + 1 && calls < 2 * MAX_CALLS)) {
 		return fail(PrimErrBadArgument);
 	}
 	for (k = 0; k < MAX_STATEMENTS; k++) {
 		if (!statementLive[k]) {
 			statementGens[k]++;
 			statementLive[k] = 1;
-			statements[k].calls = calls;
-			statements[k].busy = 0;
-			return answerInteger(packId(statementGens[k], (uint32_t)k));
+			statementTimed[k] = calls >= 2 * MAX_CALLS;
+			statementCalls[k] = calls >= 2 * MAX_CALLS ? calls - 2 * MAX_CALLS : calls;
+			return answerInteger(statementId(k));
 		}
 	}
 	return fail(PrimErrNoCMemory);
@@ -539,11 +938,46 @@ primitiveProbeClose(void)
 	if (!argCount(1) || !statementAt(0, &k)) {
 		return 0;
 	}
-	if (statements[k].busy) {
+	if (cbk_handle_busy((uint64_t)statementId(k))) {
 		return fail(PrimErrInappropriate);
 	}
 	statementLive[k] = 0;
 	return answerInteger(0);
+}
+
+typedef struct {
+	sqInt oop;
+	void *base;
+	size_t units;
+} Units;
+
+/* A WordArray exactly, as SQLite's wordsAt */
+static int
+wordsAt(int i, Units *u)
+{
+	sqInt oop = arg(i);
+
+	u->oop = oop;
+	if (!interpreterProxy->isWords(oop)) {
+		return 0;
+	}
+	u->units = (size_t)interpreterProxy->byteSizeOf(oop) / 4;
+	u->base = interpreterProxy->firstIndexableField(oop);
+	return (u->units == 0 || u->base != NULL) && interpreterProxy->isMemberOf(oop, (char *)"WordArray");
+}
+
+/* An empty words object whose class is not Float nor String, as SQLite's
+   wideProtoAt */
+static int
+wideProtoAt(int i, sqInt *cls)
+{
+	sqInt oop = arg(i);
+
+	if (!interpreterProxy->isWords(oop) || interpreterProxy->byteSizeOf(oop) != 0) {
+		return 0;
+	}
+	*cls = interpreterProxy->fetchClassOf(oop);
+	return *cls != interpreterProxy->classFloat() && *cls != interpreterProxy->classString();
 }
 
 /*	primProbeStep: stmt into: values max: maxRows limits: limitsWords
@@ -554,12 +988,12 @@ primitiveProbeClose(void)
 EXPORT(sqInt)
 primitiveProbeStep(void)
 {
-	sqInt values, wideClass, maxRows, op, idOop, seqOop, ans, buffers;
+	sqInt values, wideClass, maxRows, ret, h;
 	Units limits, header;
 	uint32_t lim[8], out[10];
 	size_t slots;
 	int stmt, result;
-	Op *c;
+	ProbeState st, *f;
 
 	if (!argCount(7) || !statementAt(0, &stmt)) {
 		return 0;
@@ -583,154 +1017,30 @@ primitiveProbeStep(void)
 		return fail(PrimErrBadArgument);
 	}
 	memset(out, 0, sizeof out);
-	op = arg(6);
-	if (op == interpreterProxy->nilObject()) {
+	if (arg(6) == interpreterProxy->nilObject()) {
 		/* today's path: no kit */
 		memcpy(header.base, out, sizeof out);
 		return answerInteger(STEP_DONE);
 	}
-	if (!backendCoroutine) {
-		return fail(PrimErrUnsupported);
-	}
-	if (!isOp(op) || op == values || op == header.oop || op == limits.oop || op == arg(5)) {
+	if (arg(6) == values || arg(6) == header.oop || arg(6) == limits.oop || arg(6) == arg(5)) {
 		return fail(PrimErrBadArgument);
 	}
-	idOop = interpreterProxy->fetchPointerofObject(OP_ID, op);
-	if (!interpreterProxy->isIntegerObject(idOop)) {
-		return fail(PrimErrBadArgument);
-	}
-	if (interpreterProxy->integerValueOf(idOop) == 0) {
-		/* a fresh op: its destinations go into op.buffers */
-		if (statements[stmt].busy) {
-			return fail(PrimErrInappropriate);
-		}
-		buffers = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 2);
-		if (buffers == 0 || interpreterProxy->failed()) {
-			return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
-		}
-		c = opNew(stmt);
-		if (c == NULL) {
-			return fail(liveOps >= MAX_OPS ? PrimErrNoCMemory : PrimErrNoMemory);	/* WP-D1: CBK_TOO_DEEP */
-		}
-		interpreterProxy->storePointerofObjectwithValue(0, buffers, values);
-		interpreterProxy->storePointerofObjectwithValue(1, buffers, header.oop);
-		interpreterProxy->storePointerofObjectwithValue(OP_BUFFERS, op, buffers);
-		interpreterProxy->storePointerofObjectwithValue(OP_ID, op, interpreterProxy->integerObjectOf((sqInt)c->id));
-	} else {
-		/* a live op: the answer of its pending request */
-		int k = unpackId((int64_t)interpreterProxy->integerValueOf(idOop), opGens, opLive, MAX_OPS);
-
-		if (k < 0) {
-			return fail(PrimErrNotFound);
-		}
-		c = &ops[k];
-		if (c->statement != stmt || !c->pending) {
-			return fail(PrimErrInappropriate);
-		}
-		seqOop = interpreterProxy->fetchPointerofObject(OP_ANSWER_SEQ, op);
-		if (!interpreterProxy->isIntegerObject(seqOop) || (int64_t)interpreterProxy->integerValueOf(seqOop) != c->seq) {
-			return fail(PrimErrInappropriate);
-		}
-		ans = interpreterProxy->fetchPointerofObject(OP_ANSWER, op);
-		c->answerOk = interpreterProxy->isIntegerObject(ans);
-		c->answer = c->answerOk ? (int64_t)interpreterProxy->integerValueOf(ans) : 0;
-	}
-	opResume(c, op);
-	if (!c->finished) {
-		return interpreterProxy->methodReturnValue(op);
+	memset(&st, 0, sizeof st);
+	st.statement = stmt;
+	st.timed = statementTimed[stmt];
+	st.calls = statementCalls[stmt];
+	if (runOver(cbk_run(&probeKind, 0, (uint64_t)statementId(stmt), probeBody, &st, &result), &ret)) {
+		return ret;
 	}
 	/* the end: the header is the one of op.buffers (R-K1) */
-	buffers = interpreterProxy->fetchPointerofObject(OP_BUFFERS, op);
-	out[0] = (uint32_t)(c->made > UINT32_MAX ? UINT32_MAX : c->made);
-	if (isArray(buffers) && interpreterProxy->slotSizeOf(buffers) == 2) {
-		sqInt h = interpreterProxy->fetchPointerofObject(1, buffers);
-
-		if (!interpreterProxy->isIntegerObject(h) && interpreterProxy->isWords(h)
-		    && interpreterProxy->byteSizeOf(h) >= (sqInt)sizeof out) {
-			memcpy(interpreterProxy->firstIndexableField(h), out, sizeof out);
-		}
+	f = cbk_state(cbk_finished());
+	out[0] = (uint32_t)(f->made > UINT32_MAX ? UINT32_MAX : f->made);
+	h = cbk_destination(cbk_finished(), 1);
+	if (interpreterProxy->isWords(h) && interpreterProxy->byteSizeOf(h) >= (sqInt)sizeof out) {
+		memcpy(interpreterProxy->firstIndexableField(h), out, sizeof out);
 	}
-	result = c->result;
-	interpreterProxy->storePointerofObjectwithValue(OP_ID, op, interpreterProxy->integerObjectOf(0));
-	interpreterProxy->storePointerofObjectwithValue(OP_BUFFERS, op, interpreterProxy->nilObject());
-	opFree(c);
+	cbk_release();
 	return answerInteger(result);
-}
-
-/*	primCallbackClose: anOp
-	Resumes a live op with aborts until its body returns, frees it and sets
-	its id to 0; answers its result, or nil when it was not live
-	(idempotent) */
-EXPORT(sqInt)
-primitiveCallbackClose(void)
-{
-	sqInt op, idOop;
-	int k, result;
-	Op *c;
-
-	if (!argCount(1)) {
-		return 0;
-	}
-	op = arg(0);
-	if (!isOp(op)) {
-		return fail(PrimErrBadArgument);
-	}
-	idOop = interpreterProxy->fetchPointerofObject(OP_ID, op);
-	if (!interpreterProxy->isIntegerObject(idOop)) {
-		return fail(PrimErrBadArgument);
-	}
-	k = unpackId((int64_t)interpreterProxy->integerValueOf(idOop), opGens, opLive, MAX_OPS);
-	if (k < 0) {
-		return interpreterProxy->methodReturnValue(interpreterProxy->nilObject());
-	}
-	c = &ops[k];
-	c->aborting = 1;
-	while (!c->finished) {
-		opResume(c, op);
-	}
-	result = c->result;
-	interpreterProxy->storePointerofObjectwithValue(OP_ID, op, interpreterProxy->integerObjectOf(0));
-	interpreterProxy->storePointerofObjectwithValue(OP_BUFFERS, op, interpreterProxy->nilObject());
-	opFree(c);
-	return answerInteger(result);
-}
-
-/*	primCallbackInfo
-	{backend name. live ops. max live ops. calls. aborts. stack size.
-	 op layout version} */
-EXPORT(sqInt)
-primitiveCallbackInfo(void)
-{
-	const char *name = backendCoroutine ? "coroutine" : "none";
-	sqInt info, str;
-	size_t n = strlen(name);
-
-	if (!argCount(0)) {
-		return 0;
-	}
-	str = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classString(), (sqInt)n);
-	if (str == 0 || interpreterProxy->failed()) {
-		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
-	}
-	memcpy(interpreterProxy->firstIndexableField(str), name, n);
-	interpreterProxy->pushRemappableOop(str);
-	info = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 7);
-	str = interpreterProxy->popRemappableOop();
-	if (info == 0 || interpreterProxy->failed()) {
-		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
-	}
-	interpreterProxy->storePointerofObjectwithValue(0, info, str);
-	interpreterProxy->storePointerofObjectwithValue(1, info, interpreterProxy->integerObjectOf(liveOps));
-	interpreterProxy->storePointerofObjectwithValue(2, info, interpreterProxy->integerObjectOf(MAX_OPS));
-	interpreterProxy->storePointerofObjectwithValue(3, info, interpreterProxy->integerObjectOf((sqInt)totalCalls));
-	interpreterProxy->storePointerofObjectwithValue(4, info, interpreterProxy->integerObjectOf((sqInt)totalAborts));
-#if TS_CORO_SUPPORTED
-	interpreterProxy->storePointerofObjectwithValue(5, info, interpreterProxy->integerObjectOf(TS_CORO_STACK_SIZE));
-#else
-	interpreterProxy->storePointerofObjectwithValue(5, info, interpreterProxy->integerObjectOf(0));
-#endif
-	interpreterProxy->storePointerofObjectwithValue(6, info, interpreterProxy->integerObjectOf(OP_LAYOUT_VERSION));
-	return interpreterProxy->methodReturnValue(info);
 }
 
 
@@ -740,11 +1050,17 @@ static char _m[] = "CallbackKitTestPlugin";
 void* CallbackKitTestPlugin_exports[][3] = {
 	{(void*)_m, "getModuleName", (void*)getModuleName},
 	{(void*)_m, "initialiseModule", (void*)initialiseModule},
+	{(void*)_m, "primitiveCallArgs\000\002", (void*)primitiveCallArgs},
 	{(void*)_m, "primitiveCallbackClose\000\000", (void*)primitiveCallbackClose},
 	{(void*)_m, "primitiveCallbackInfo\000\000", (void*)primitiveCallbackInfo},
+	{(void*)_m, "primitiveCallN\000\002", (void*)primitiveCallN},
+	{(void*)_m, "primitiveDepth\000\002", (void*)primitiveDepth},
+	{(void*)_m, "primitiveNest\000\002", (void*)primitiveNest},
 	{(void*)_m, "primitiveProbeClose\000\000", (void*)primitiveProbeClose},
 	{(void*)_m, "primitiveProbeOpen\000\000", (void*)primitiveProbeOpen},
-	{(void*)_m, "primitiveProbeStep\000\000", (void*)primitiveProbeStep},
+	{(void*)_m, "primitiveProbeStep\000\002", (void*)primitiveProbeStep},
+	{(void*)_m, "primitiveSink\000\002", (void*)primitiveSink},
+	{(void*)_m, "primitiveWrongThread\000\002", (void*)primitiveWrongThread},
 	{(void*)_m, "setInterpreter", (void*)setInterpreter},
 	{(void*)_m, "shutdownModule\000\377", (void*)shutdownModule},
 	{NULL, NULL, NULL}
@@ -752,10 +1068,16 @@ void* CallbackKitTestPlugin_exports[][3] = {
 
 #else /* ifdef SQ_BUILTIN_PLUGIN */
 
+EXPORT(signed char) primitiveCallArgsAccessorDepth = 2;
 EXPORT(signed char) primitiveCallbackCloseAccessorDepth = 0;
 EXPORT(signed char) primitiveCallbackInfoAccessorDepth = 0;
+EXPORT(signed char) primitiveCallNAccessorDepth = 2;
+EXPORT(signed char) primitiveDepthAccessorDepth = 2;
+EXPORT(signed char) primitiveNestAccessorDepth = 2;
 EXPORT(signed char) primitiveProbeCloseAccessorDepth = 0;
 EXPORT(signed char) primitiveProbeOpenAccessorDepth = 0;
-EXPORT(signed char) primitiveProbeStepAccessorDepth = 0;
+EXPORT(signed char) primitiveProbeStepAccessorDepth = 2;
+EXPORT(signed char) primitiveSinkAccessorDepth = 2;
+EXPORT(signed char) primitiveWrongThreadAccessorDepth = 2;
 
 #endif /* ifdef SQUEAK_BUILTIN_PLUGIN */
