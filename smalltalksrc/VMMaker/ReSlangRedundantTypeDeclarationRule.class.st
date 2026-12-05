@@ -6,6 +6,14 @@ Class {
 	#tag : 'Slang'
 }
 
+{ #category : 'accessing' }
+ReSlangRedundantTypeDeclarationRule class >> ruleName [
+	"ReAbstractRule class>>#ruleName is a subclass responsibility: rebuilding the settings tree
+	(SystemSettingsPersistence, when the image starts under another computerUUID) asks every rule for it"
+
+	^ 'Type declaration for missing local'
+]
+
 { #category : 'testing - interest' }
 ReSlangRedundantTypeDeclarationRule class >> checksNode [
 
@@ -24,5 +32,5 @@ ReSlangRedundantTypeDeclarationRule >> basicCheck: aNode [
 { #category : 'accessing' }
 ReSlangRedundantTypeDeclarationRule >> name [
 
-	^ 'Type declaration for missing local'
+	^ self class ruleName
 ]
