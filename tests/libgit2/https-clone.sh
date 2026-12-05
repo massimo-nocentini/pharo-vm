@@ -12,7 +12,10 @@
 #      a test CA made here signed, with SSL_CERT_FILE naming that CA: the HEAD
 #      of the clone is the commit of the served repository;
 #   3. local-https-untrusted: the same server without SSL_CERT_FILE: a
-#      certificate error (libgit2 patch P1 of the cairo stack).
+#      certificate error (libgit2 patch P1 of the cairo stack).  Only a
+#      libgit2 with P1 (the 1.9.7 of this repository's VMs) passes it: an
+#      unpatched one (the 1.4.4 of the files.pharo.org VMs) accepts the
+#      certificate, the clone succeeds and this case fails.
 # An image whose layouts of the LGit structures are those of another libgit2
 # (a 408-byte LGitCloneOptions, computed under libgit2 1.4 to 1.8, under
 # the 1.9 of this VM) aborts in free() in some of them: git_clone_options_init
