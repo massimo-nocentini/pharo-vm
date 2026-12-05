@@ -52,7 +52,11 @@
 //     src/ffi but those of src/ffi/worker (the threaded FFI), each with its
 //     accessor depth: then the lookups find them as dlsym does natively.
 //     Without the FFI, none of them is in the tables but the stand-in
-//     primitiveInitilizeCallbacks of src/emscripten/emscriptenSupport.c.
+//     primitiveInitilizeCallbacks of src/emscripten/emscriptenSupport.c;
+//   - the named primitives that the image's side of a feature needs are in
+//     the tables as primitives, whatever the sources say: with the
+//     AsyncJobsPlugin (lane 89), its eight primitives and primitiveMayWait of
+//     the WebHostPlugin (VMServices class>>#mayWait).
 //
 // Usage: node prim-audit.mjs [--srcdir <dir>] [--prims <dir>] <build-wasm/node/pharo.js>
 // where the source tree <dir> defaults to the one holding this script, and
@@ -74,6 +78,13 @@ const IN_TREE_PLUGINS = [
     'B2DPlugin', 'BitBltPlugin', 'DSAPrims', 'FileAttributesPlugin', 'FilePlugin',
     'FloatArrayPlugin', 'JPEGReaderPlugin', 'JPEGReadWriter2Plugin', 'LargeIntegers',
     'LocalePlugin', 'MiscPrimitivePlugin', 'NewFilePlugin', 'SocketPlugin',
+];
+
+// The primitives of the AsyncJobsPlugin (plugins/AsyncJobsPlugin/README.md),
+// all called by the image by name.
+const ASYNC_JOBS_PRIMITIVES = [
+    'primitiveCancel', 'primitiveConfigure', 'primitiveDiscard', 'primitiveInfo',
+    'primitiveNextFinished', 'primitiveRunSlice', 'primitiveState', 'primitiveSubmitProbe',
 ];
 
 const ENGINE_ERRORS = /RuntimeError|RangeError|Aborted|unreachable|signature_mismatch|unsupported syscall/;
@@ -570,12 +581,33 @@ function audit(js, srcdir, prims) {
         if (!source.conditional && listed.has(where.split(' ')[0]) && !firstRow.has(where))
             failures.push(`${where}: carries an accessor depth in ${source.table}, but is not in the builtin tables`);
 
+    // The named primitives that the image's side of a feature calls, by name:
+    // the checks above only compare the tables with the sources they were made
+    // from, so a row dropped from a hand-written table, and from its source,
+    // would pass them.  Each must be in the tables as a primitive (an accessor
+    // depth in its source).
+    const required = [];
+    // (the asynchronous jobs, lane 89: the AsyncJobsPlugin's primitives,
+    // which the package AsyncJobs of vm-plugins-primitives.st and
+    // tests/async/ci-load.st call, and primitiveMayWait of the WebHostPlugin,
+    // behind VMServices class>>#mayWait: without it a wait inside an FFI
+    // callback would never end, since no step runs until the callback returns)
+    if (expected.has('AsyncJobsPlugin'))
+        required.push(...ASYNC_JOBS_PRIMITIVES.map((name) => `AsyncJobsPlugin ${name}`),
+            'WebHostPlugin primitiveMayWait');
+    for (const where of required)
+        if (!firstRow.has(where))
+            failures.push(`${where}: needed by the image, but not in the builtin tables`);
+        else if (!depths.has(where))
+            failures.push(`${where}: needed by the image as a primitive, but its source gives it no accessor depth`);
+
     if (failures.length === 0)
         console.log(`prim-audit: ${basename(wasm)}: ${rows.length} rows in ${modules.size} modules, `
             + `${trampolines} through void trampolines, ${depthChecked} primitives with an accessor depth `
             + `all () -> (), ${typed} typed exports, ${lookups.length} lookups as listed, `
             + `every table index >= ${TABLE_BASE}, no fpcast-emu wrappers, `
-            + (ffi ? `the ${support.size} support primitives of src/ffi` : 'no FFI'));
+            + (ffi ? `the ${support.size} support primitives of src/ffi` : 'no FFI')
+            + (required.length > 0 ? `, the ${required.length} primitives the image needs by name` : ''));
     return failures;
 }
 
