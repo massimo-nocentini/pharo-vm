@@ -36,6 +36,12 @@ fi
 VM=$1 IMAGE=$2 FILEIN=${3:-}
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 2
 test -f "$IMAGE" || { echo "FAIL: no $IMAGE" >&2; exit 2; }
+# The cases run in the work directory: the three paths become absolute
+# (a VM without a slash stays a command of PATH)
+absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+case $VM in */*) VM=$(absolute "$VM") ;; esac
+IMAGE=$(absolute "$IMAGE")
+test -z "$FILEIN" || FILEIN=$(absolute "$FILEIN")
 W=$(mktemp -d "${TMPDIR:-/tmp}/https-clone.XXXXXX") || exit 2
 fail=0
 cp "$IMAGE" "$W/test.image" && cp "${IMAGE%.image}.changes" "$W/test.changes" || exit 2
