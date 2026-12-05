@@ -5126,6 +5126,34 @@ StackInterpreter >> elementsPerPrintOopLine [
 	^5
 ]
 
+{ #category : 'initialization' }
+StackInterpreter >> emptyTheCalloutChain [
+	"A snapshot taken inside a same-thread callout saved the chain of the processes suspended in
+	 callouts (special object SuspendedProcessInCallout, linked through NextLinkIndex by
+	 pushSameThreadCalloutSuspendedProcess:). Their C frames do not exist in this session, so the
+	 chain is stale: start empty, and unlink its processes too, since addLastLink:toList: expects
+	 the NextLinkIndex of a process that the image resumes to be nil. The walk stops at anything
+	 that cannot be a Process, and terminates on a cycle (each link is nil once visited).
+	 nil needs no store check, wherever the special objects array and the processes are."
+	<inline: false>
+	| process next |
+	process := objectMemory splObj: SuspendedProcessInCallout.
+	[ process ~= objectMemory nilObject
+	  and: [ (objectMemory isNonImmediate: process)
+	  and: [ (objectMemory isPointersNonImm: process)
+	  and: [ (objectMemory numSlotsOf: process) > NextLinkIndex ] ] ] ] whileTrue: [
+		next := objectMemory fetchPointer: NextLinkIndex ofObject: process.
+		objectMemory
+			storePointerUnchecked: NextLinkIndex
+			ofObject: process
+			withValue: objectMemory nilObject.
+		process := next ].
+	objectMemory
+		storePointerUnchecked: SuspendedProcessInCallout
+		ofObject: objectMemory specialObjectsOop
+		withValue: objectMemory nilObject
+]
+
 { #category : 'frame access' }
 StackInterpreter >> encodeFrameFieldHasContext: hasContext "<Boolean>" isBlock: isBlock "<Boolean>" numArgs: numArgs [
 	"For ``fast'' temporary access (ok, to mitigate slower temp access) we need
@@ -7588,13 +7616,7 @@ StackInterpreter >> initializeInterpreter: bytesToShift [
 	
 	"Initialize Interpreter state before starting execution of a new image."
 	objectMemory initializeObjectMemory: bytesToShift.
-	"A snapshot taken inside a same-thread callout saved the chain of the processes suspended in
-	 callouts. Their C frames do not exist in this session, so the chain is stale: start empty.
-	 nil needs no store check, wherever the special objects array is."
-	objectMemory
-		storePointerUnchecked: SuspendedProcessInCallout
-		ofObject: objectMemory specialObjectsOop
-		withValue: objectMemory nilObject.
+	self emptyTheCalloutChain.
 	self checkAssumedCompactClasses.
 	self initializeExtraClassInstVarIndices.
 	method := newMethod := objectMemory nilObject.
