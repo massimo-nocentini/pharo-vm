@@ -853,7 +853,13 @@ Cogit class >> initializePrimitiveTable [
 	 routine with cePrimReturnEnterCogCode as the return address (compileInterpreterPrimitiveMayCallBack:flags:),
 	 because the compaction may move or free the method that called it.  So are the meta primitives 118 and 218,
 	 which run another primitive (the debugger's Context>>tryNamedPrimitiveIn:for:withArgs: & co.).
-	 The perform primitives need no mark: executeNewMethod never returns to the machine code that called them."
+	 The perform primitives need no mark: executeNewMethod never returns to the machine code that called them.
+	 #maycallback needs a generator (table:from: keeps only the rows whose generator is implemented), hence
+	 genNonImplementedPrimitive: it answers UnimplementedPrimitive, and compilePrimitive then compiles the call of
+	 the interpreter primitive as for no row, with the flags of the row.  A row with a generator also makes
+	 initialMethodUsageCount answer 3 instead of 2 for the methods of that primitive: their machine code survives
+	 more code-zone compactions, like that of the compiled primitives (so for 73, 117, 118, 120, 160, 173, 216
+	 and 218)."
 	"SimpleStackBasedCogit initializePrimitiveTable"
 	MaxCompiledPrimitiveIndex := self objectRepresentationClass wordSize = 8
 										ifTrue: [659]
@@ -8121,7 +8127,9 @@ Cogit >> initialMegamorphicICUsageCount [
 Cogit >> initialMethodUsageCount [
 	"Answer a usage count that reflects likely long-term usage.
 	 Answer 1 for non-primitives or quick primitives (inst var accessors),
-	 2 for methods with interpreter primitives, and 3 for compiled primitives."
+	 2 for methods with interpreter primitives, and 3 for compiled primitives
+	 and for the interpreter primitives whose row in the primitive table has a
+	 generator (genNonImplementedPrimitive, for #maycallback: e.g. 117, 118, 120, 218)."
 	(primitiveIndex = 1
 	 or: [coInterpreter isQuickPrimitiveIndex: primitiveIndex]) ifTrue:
 		[^1].
