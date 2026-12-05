@@ -616,6 +616,39 @@ if(FEATURE_ASYNC_JOBS)
     set_target_properties(AsyncJobsPlugin PROPERTIES C_STANDARD 99)
 endif()
 
+# ZstdPlugin: zstd 1.6.0 (cmake/zstd.cmake, the cairo stack's pin, compiled
+# in hidden), compression and decompression in one call up to 256 KiB and
+# as asynchronous jobs of the VM core above (natively on its pool, with
+# zstd's own workers on request; on Emscripten in vm_resume, single-threaded).
+# Hand-written C, the Smalltalk side is zstd.st; natively an external plugin
+# that links libPharoVMCore for the async_* functions, a builtin on
+# Emscripten.  On by default on 64-bit targets with the asynchronous jobs,
+# refused on 32-bit (handles are SmallIntegers above 2^56).  The native tree
+# of make wasm configures it too (it builds only the VMMaker targets, not the
+# plugin) and takes the archive from WASM_DEPS_DIR, else GitHub, as PCRE2's.
+# C keeps the default visibility: the VM looks up the entry points; zstd is
+# hidden by its static library's preset and definitions.
+if(SIZEOF_VOID_P EQUAL 8 AND FEATURE_ASYNC_JOBS)
+    set(pharo_zstd_default ON)
+else()
+    set(pharo_zstd_default OFF)
+endif()
+option(FEATURE_PLUGIN_ZSTD "Build the ZstdPlugin (zstd compression on the asynchronous jobs, C)" ${pharo_zstd_default})
+if(FEATURE_PLUGIN_ZSTD AND NOT SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "FEATURE_PLUGIN_ZSTD needs a 64-bit VM (void* is ${SIZEOF_VOID_P} bytes)")
+endif()
+if(FEATURE_PLUGIN_ZSTD AND NOT FEATURE_ASYNC_JOBS)
+    message(FATAL_ERROR "FEATURE_PLUGIN_ZSTD needs FEATURE_ASYNC_JOBS (the ZstdPlugin's jobs run on the VM core's pool)")
+endif()
+if(FEATURE_PLUGIN_ZSTD)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/zstd.cmake)
+    add_vm_plugin(ZstdPlugin FALSE FALSE)               # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    target_compile_definitions(ZstdPlugin PRIVATE PHARO_ZSTD_VERSION="${PHARO_ZSTD_VERSION}")
+    target_link_libraries(ZstdPlugin PRIVATE pharo_zstd)    # brings zstd.h and its definitions
+    target_compile_options(ZstdPlugin PRIVATE -O2)
+    set_target_properties(ZstdPlugin PROPERTIES C_STANDARD 99)          # no C_VISIBILITY_PRESET here
+endif()
+
 # UnixOSProcessPlugin (it needs fork(), which Emscripten has not)
 if(NOT WIN AND NOT EMSCRIPTEN)
     add_vm_plugin(UnixOSProcessPlugin FALSE FALSE)
