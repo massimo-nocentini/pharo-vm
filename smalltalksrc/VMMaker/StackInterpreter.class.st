@@ -7588,6 +7588,13 @@ StackInterpreter >> initializeInterpreter: bytesToShift [
 	
 	"Initialize Interpreter state before starting execution of a new image."
 	objectMemory initializeObjectMemory: bytesToShift.
+	"A snapshot taken inside a same-thread callout saved the chain of the processes suspended in
+	 callouts. Their C frames do not exist in this session, so the chain is stale: start empty.
+	 nil needs no store check, wherever the special objects array is."
+	objectMemory
+		storePointerUnchecked: SuspendedProcessInCallout
+		ofObject: objectMemory specialObjectsOop
+		withValue: objectMemory nilObject.
 	self checkAssumedCompactClasses.
 	self initializeExtraClassInstVarIndices.
 	method := newMethod := objectMemory nilObject.
