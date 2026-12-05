@@ -79,6 +79,7 @@ Instance Variables
 	statScavenges				<Integer>
 	statShrinkMemory			<Integer>
 	totalFreeOldSpace			<Integer>
+	totalFreeOldSpaceBeforeGC	<Integer>
 	trueObj						<Integer oop>
 	unscannedEphemerons		<SpurContiguousObjStack>
 	weaklingStack				<Integer objStack oop>
@@ -243,6 +244,13 @@ statCoalesces statCompactPassCount statFGCDeltaUsecs statFullGCUsecs statFullGCs
 
 totalFreeOldSpace
 	- the total free space on the free lists
+
+totalFreeOldSpaceBeforeGC
+	- totalFreeOldSpace when the current or most recent global GC started: the free space that
+	  the mutator left unused since the global GC before (free space only shrinks between global
+	  GCs, but when old space grows).  A global GC gives back to the OS at most that much
+	  (attemptToShrink), so that the space it reclaims, which the mutator just used, stays mapped
+	  for it to use again.
 	
 trueObj
 	- the oop of the false object; must be the third object in oldSpace
@@ -587,6 +595,7 @@ Class {
 		'extraRoots',
 		'lowSpaceThreshold',
 		'totalFreeOldSpace',
+		'totalFreeOldSpaceBeforeGC',
 		'maxOldSpaceSize',
 		'gcPhaseInProgress',
 		'gcStartUsecs',
@@ -708,6 +717,7 @@ SpurMemoryManager class >> declareCVarsIn: aCCodeGenerator [
 		var: #heapGrowthToSizeGCRatio type: #float;
 		var: #heapSizeAtPreviousGC type: #usqInt;
 		var: #totalFreeOldSpace type: #usqInt;
+		var: #totalFreeOldSpaceBeforeGC type: #usqInt;
 		var: #maxOldSpaceSize type: #usqInt.
 	aCCodeGenerator var: #oldSpaceUsePriorToScavenge type: #sqLong.
 	aCCodeGenerator
@@ -2717,12 +2727,21 @@ SpurMemoryManager >> atLeastClassIndexHalfHeader: obj [
 SpurMemoryManager >> attemptToShrink [
 	"Attempt to shrink memory after successfully reclaiming lots of memory.
 	 If there's enough memory to shrink then be sure to attept to shrink by
-	 at least growHeaqdroom because segments are typically of that size."
+	 at least growHeaqdroom because segments are typically of that size.
+	 But never give back more than the free space that the mutator left unused
+	 since the previous global GC (totalFreeOldSpaceBeforeGC): what this GC
+	 reclaimed was in use, so the mutator will likely need as much again before
+	 the next global GC.  Unmapping it only to map and fault in fresh pages again
+	 (and, in WebAssembly, to zero them again) made a loop of large allocations
+	 (e.g. collect: of 1e6 elements, which grows old space in primitiveNewWithArg)
+	 pay for fresh memory on most allocations.  Space that stays unused for a
+	 whole cycle is still given back, at the next global GC."
 
 	(totalFreeOldSpace > shrinkThreshold and: [
 			 totalFreeOldSpace > growHeadroom and: [
 					 segmentManager shrinkObjectMemory:
-						 (totalFreeOldSpace - growHeadroom max: growHeadroom) ] ])
+						 ((totalFreeOldSpace - growHeadroom max: growHeadroom)
+							  min: totalFreeOldSpaceBeforeGC) ] ])
 		ifTrue: [ statistics incrementShrinkMemory ]
 ]
 
@@ -6297,6 +6316,9 @@ SpurMemoryManager >> globalGarbageCollect [
 
 	"self validateObjectMemory."
 	
+	"The free space the mutator left unused since the previous global GC (see attemptToShrink)."
+	totalFreeOldSpaceBeforeGC := totalFreeOldSpace.
+
 	"Mark objects /before/ scavenging, to empty the rememberedTable of unmarked roots."
 	self markObjects: true.
 	gcMarkEndUsecs := coInterpreter ioUTCMicrosecondsNow.
@@ -6927,7 +6949,7 @@ SpurMemoryManager >> initialize [
 
 	remapBuffer := Array new: RemapBufferSize.
 	remapBufferCount := extraRootCount := 0. "see below"
-	freeListsMask := totalFreeOldSpace := lowSpaceThreshold := 0.
+	freeListsMask := totalFreeOldSpace := totalFreeOldSpaceBeforeGC := lowSpaceThreshold := 0.
 	checkForLeaks := 0.
 	needGCFlag := signalLowSpace := marking := heapInitialized := false.
 	becomeEffectsFlags := gcPhaseInProgress := 0.

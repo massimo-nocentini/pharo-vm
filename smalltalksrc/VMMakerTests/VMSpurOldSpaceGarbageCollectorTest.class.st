@@ -811,8 +811,62 @@ VMSpurOldSpaceGarbageCollectorTest >> testGrowOldSpace [
 		assert: freespace2 - (memory bytesInObject: anObjectOop)
 		equals: memory totalFreeOldSpace.
 
+	"The object, garbage now, used the new segment since the previous global GC: the next one
+	 keeps the segment (attemptToShrink), and the one after, since nothing used it, gives it back"
+	memory fullGC.
+	self assert: freespace2 equals: memory totalFreeOldSpace.
 	memory fullGC.
 	self assert: freespace equals: memory totalFreeOldSpace
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testFullGCGivesBackTheGrownSpaceThatStayedUnused [
+	"Old space grew, but nothing used the new segment before the next global GC: that GC gives it back"
+
+	| freespace segments shrinks |
+	memory fullGC.
+	freespace := memory totalFreeOldSpace.
+	segments := memory segmentManager numSegments.
+	self assert: (memory growOldSpaceByAtLeast: freespace callingOperation: 'test') notNil.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	shrinks := memory statShrinkMemory.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments.
+	self assert: memory totalFreeOldSpace equals: freespace.
+	self assert: memory statShrinkMemory equals: shrinks + 1
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testFullGCKeepsTheGrownSpaceThatTheMutatorUsed [
+	"Old space grew and the mutator filled the new segment with objects that are garbage at the
+	 next global GC.  That GC keeps the segment, for the mutator will likely need the space again
+	 (unmapping it made a loop of large allocations fault in fresh pages on most of them); the
+	 global GC after it, since nothing used the segment in between, gives it back."
+
+	| freespace segments shrinks count |
+	memory fullGC.
+	freespace := memory totalFreeOldSpace.
+	segments := memory segmentManager numSegments.
+	self assert: (memory growOldSpaceByAtLeast: freespace callingOperation: 'test') notNil.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	count := 0.
+	[ (self newOldSpaceObjectWithSlots: 1000) notNil ] whileTrue: [ count := count + 1 ].
+	self assert: count * 1000 * memory wordSize > freespace. "the objects used the new segment"
+	shrinks := memory statShrinkMemory.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	self assert: memory statShrinkMemory equals: shrinks.
+	self assert: memory totalFreeOldSpace > freespace.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments.
+	self assert: memory totalFreeOldSpace equals: freespace.
+	self assert: memory statShrinkMemory equals: shrinks + 1
 ]
 
 { #category : 'ephemerons' }
