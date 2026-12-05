@@ -33,6 +33,12 @@ The test vehicle is `plugins/CallbackKitTestPlugin`. Its primitives are callN, c
 sink, wrong thread, and WP-D0's probe step. `tests/kitstack.st` runs the WP-D1 proofs on a real VM,
 and `probe/probe.st` times the kit call.
 
+The image's half is the package `CallbackKit` of the submodule `plugins/UtilsPlugin/vm-plugins-primitives.st`
+(group `Callbacks`): `CallbackKitOperation` (the op object, whose `run:` is the loop of SPEC 4.3),
+`CallbackKitRegistry`, `CallbackKit` (backends, sessions) and the errors. Its tests, `CallbackKit-Tests`
+(group `CallbacksTests`), run over the CallbackKitTestPlugin; `tests/callbackkit/restart.st` checks a
+real save and restart inside blocks (run it twice on a copy of an image that has both packages).
+
 ## Rules for a plugin that uses the kit (SPEC 4.2)
 
 - R-K1: keep no oop and no `firstIndexableField` pointer in C across `cbk_call`. Destinations are
