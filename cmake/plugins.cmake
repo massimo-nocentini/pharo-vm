@@ -328,6 +328,31 @@ if(FEATURE_PLUGIN_TIMSORT)
     endif()
 endif()
 
+# CallbackKitTestPlugin: the test vehicle of the callback kit (Phase 2 SPEC
+# 4.2, DC-15).  WP-D0's skeleton holds the cost probe of SPEC 4.6 on
+# TimSort's coroutine switch (its src/coro stacks, compiled here again with
+# hidden visibility, as TimSortPlugin and libTimSortFFI each do); WP-D1
+# replaces them with plugins/CallbackKit.  Native 64-bit only for now (the
+# Emscripten builtin that answers "unavailable" comes with WP-D1).
+if(SIZEOF_VOID_P EQUAL 8 AND NOT EMSCRIPTEN)
+    set(pharo_cbkit_test_default ON)
+else()
+    set(pharo_cbkit_test_default OFF)
+endif()
+option(FEATURE_PLUGIN_CALLBACKKIT_TEST "Build the CallbackKitTestPlugin (the callback kit's test vehicle)" ${pharo_cbkit_test_default})
+if(FEATURE_PLUGIN_CALLBACKKIT_TEST AND (EMSCRIPTEN OR NOT SIZEOF_VOID_P EQUAL 8))
+    message(FATAL_ERROR "FEATURE_PLUGIN_CALLBACKKIT_TEST needs a native 64-bit VM")
+endif()
+if(FEATURE_PLUGIN_CALLBACKKIT_TEST)
+    set(ckt_ts_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/TimSortPlugin)
+    add_vm_plugin(CallbackKitTestPlugin FALSE FALSE)
+    target_sources(CallbackKitTestPlugin PRIVATE
+        ${ckt_ts_dir}/src/coro/tsCoroPosix.c ${ckt_ts_dir}/src/coro/tsCoroX64.c
+        ${ckt_ts_dir}/src/coro/tsCoroA64.c ${ckt_ts_dir}/src/coro/tsCoroFibers.c)
+    target_include_directories(CallbackKitTestPlugin PRIVATE ${ckt_ts_dir}/include/common ${ckt_ts_dir}/src/coro)
+    target_compile_options(CallbackKitTestPlugin PRIVATE -O3 -g0)
+endif()
+
 # UtilsPlugin: the fused multiply-add of Floats, the splitting of byte
 # strings (strtok_r), the points of Bezier curves (de Casteljau) and Knuth's
 # lagged Fibonacci generator of fractions (his rng-double.c, unchanged in
