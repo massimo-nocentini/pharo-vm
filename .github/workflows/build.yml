@@ -103,6 +103,10 @@
 # packaging/bloc/src, loaded by packaging/bloc/build.sh, in a job of its own
 # made as the batteries job.
 #
+# The https-clone job runs tests/libgit2/https-clone.sh on the batteries and
+# Bloc images with the VM of each Linux zip: Iceberg's https clone against a
+# local TLS server, without the network (docs/CairoStack.md).
+#
 # <version> comes from `git describe` (cmake/versionExtraction.cmake), so
 # every job checks out the whole history and fetches the release tags of
 # pharo-project/pharo-vm, which a fork may not have.
@@ -1992,6 +1996,14 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/$(basename "$PHARO15_URL")" "$PHARO15_URL"
           echo "$PHARO15_SHA256  $RUNNER_TEMP/$(basename "$PHARO15_URL")" | sha256sum -c -
 
+      # The Tonel source of VM-Plugins-Primitives-Overrides-LibGit, which
+      # packaging/bloc/load.st files in (the layouts of the LGit structures
+      # computed again when the image starts under another libgit2)
+      - name: Check out vm-plugins-primitives.st
+        run: |
+          git submodule update --init -- plugins/UtilsPlugin/vm-plugins-primitives.st
+          git -C plugins/UtilsPlugin/vm-plugins-primitives.st log -1 --format='vm-plugins-primitives.st %h %s'
+
       # <version> as for the batteries image
       - name: Build the Bloc image
         run: |
@@ -2006,6 +2018,95 @@ jobs:
           path: dist/PharoBloc-*-Pharo15.zip
           archive: false
           if-no-files-found: error
+
+  # The https clone of tests/libgit2/https-clone.sh, through Iceberg, on the
+  # batteries and Bloc images of the jobs above with the VM of each Linux zip
+  # (libgit2 1.9), without the network: a closed port (a libgit2 error, not
+  # an abort), a local smart-HTTP server over TLS (python3 and git
+  # http-backend) whose test CA (openssl) SSL_CERT_FILE trusts (the clone's
+  # HEAD), the same server untrusted (a certificate error), and before them
+  # the size of LGitCloneOptions in the image against the size the libgit2 of
+  # the zip writes.  The images are built on the VM of files.pharo.org, whose
+  # libgit2 is 1.4: their LGit structures keep the layouts of 1.4 (a 408-byte
+  # LGitCloneOptions for the 416 bytes of 1.9, and the VM aborts in free())
+  # unless they have the override VM-Plugins-Primitives-Overrides-LibGit of
+  # vm-plugins-primitives.st, which computes them again at the first start
+  # under 1.9: the batteries image loads it with the group Overrides of
+  # master, the Bloc image files it in from the submodule
+  # plugins/UtilsPlugin/vm-plugins-primitives.st (docs/CairoStack.md)
+  https-clone:
+    name: HTTPS clone ${{ matrix.arch }}
+    needs: [linux, batteries, bloc]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The zip of the Linux job of this architecture and the two images,
+      # zips uploaded as they are
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoVM-*-Linux-${{ matrix.arch }}-bin.zip
+          path: ${{ runner.temp }}/zips/vm
+          skip-decompress: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoBatteries-*-Pharo15.zip
+          path: ${{ runner.temp }}/zips/batteries
+          skip-decompress: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoBloc-*-Pharo15.zip
+          path: ${{ runner.temp }}/zips/bloc
+          skip-decompress: true
+
+      # (each artifact is saved in its directory, under its name or another:
+      # take the one file)
+      - name: Unpack the VM and the images
+        run: |
+          for name in vm batteries bloc; do
+            zip=$(find "$RUNNER_TEMP/zips/$name" -type f)
+            test -n "$zip"
+            test "$(echo "$zip" | wc -l)" -eq 1
+            unzip -q "$zip" -d "$RUNNER_TEMP/$name"
+          done
+          "$RUNNER_TEMP/vm/pharo" --version
+          ls "$RUNNER_TEMP"/batteries/*.image "$RUNNER_TEMP"/bloc/*.image
+
+      - name: Check the tools of the test
+        run: |
+          python3 --version
+          openssl version
+          git --version
+          test -x "$(git --exec-path)/git-http-backend"
+
+      - name: Clone over https on the batteries image
+        shell: bash
+        run: |
+          status=0
+          sh tests/libgit2/https-clone.sh "$RUNNER_TEMP/vm/pharo" "$(echo "$RUNNER_TEMP"/batteries/*.image)" > "$RUNNER_TEMP/batteries.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/batteries.txt"
+          { grep '^\(ok\|FAIL\)[ :]' "$RUNNER_TEMP/batteries.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} batteries: /" >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+      - name: Clone over https on the Bloc image
+        shell: bash
+        run: |
+          status=0
+          sh tests/libgit2/https-clone.sh "$RUNNER_TEMP/vm/pharo" "$(echo "$RUNNER_TEMP"/bloc/*.image)" > "$RUNNER_TEMP/bloc.txt" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/bloc.txt"
+          { grep '^\(ok\|FAIL\)[ :]' "$RUNNER_TEMP/bloc.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} Bloc: /" >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   wasm:
     name: WebAssembly
@@ -2274,7 +2375,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/pharo-12'
-    needs: [linux, macos, windows, wasm, batteries, bloc, cairo-stack]
+    needs: [linux, macos, windows, wasm, batteries, bloc, https-clone, cairo-stack]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
