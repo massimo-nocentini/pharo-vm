@@ -34,6 +34,8 @@ typedef struct ModuleEntry {
 static ModuleEntry *intrinsicsModule = NULL;
 static ModuleEntry *firstModule = NULL;
 struct VirtualMachine *sqGetInterpreterProxy(void);
+/* the VM's own, StackInterpreter>>#moduleUnloaded: (see ioUnloadModule) */
+extern void moduleUnloaded(char *aModuleName);
 
 static void *
 findLoadedModule(char *pluginName)
@@ -511,8 +513,17 @@ ioUnloadModule(char *moduleName)
 			/* Lookup moduleUnloaded: from the plugin */
 			void *fn = findFunctionIn("moduleUnloaded", temp);
 			if(fn) {
-				/* call it */
-				((sqInt (*) (char *))fn)(entry->name);
+				/* call it with its own type.  The VM's own (StackInterpreter>>
+				   #moduleUnloaded:) answers void, those of the plugins sqInt; and a
+				   module without one finds the VM's, as the lookup falls back to the
+				   VM's exports (dlsym natively, getModuleSymbol on Emscripten).  A
+				   WebAssembly indirect call traps unless the callee has exactly the
+				   type of the call: called as sqInt, the VM's one stopped every
+				   unloadModule: of a loaded module in the web VMs */
+				if(fn == (void *)moduleUnloaded)
+					moduleUnloaded(entry->name);
+				else
+					((sqInt (*) (char *))fn)(entry->name);
 			}
 		}
 		temp = temp->next;
