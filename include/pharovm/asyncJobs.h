@@ -5,6 +5,9 @@
  * (and with threads: 0) a slice runner on the VM thread runs them.  On
  * completion the core appends {clientKey, state, value} to a completion ring
  * and signals the ONE external semaphore the image registered for the pool.
+ * It signals when the ring goes from empty to non-empty, so the image drains
+ * it until async_next_finished answers 0 before it waits again: a record
+ * appended after that drain signals, one appended before it is drained.
  * src/common/sqAsyncJobs.c is the implementation; tests/async its tests.
  *
  * The contract of a step function (the plugin author's):
@@ -117,7 +120,7 @@ ASYNC_API(void *)  async_finished_state(AsyncOwner *owner, int64_t id, int *stat
                                                                  /* the plugin's state of a finished job of this owner, else NULL */
 ASYNC_API(int)     async_discard(int64_t id);                    /* release now if finished, else cancel and release when the
                                                                     step returns; 1, or -1 not found */
-ASYNC_API(int)     async_next_finished(int64_t *triples, int max); /* {clientKey, state, value} x n; answers n */
+ASYNC_API(int)     async_next_finished(int64_t *triples, int max); /* {clientKey, state, value} x n; answers n (0: empty) */
 ASYNC_API(int)     async_configure(int threads, int64_t semaphoreIndex); /* -1 leaves a value unchanged; answers the
                                                                     threads, or -1 for a bad value */
 ASYNC_API(int)     async_info(int64_t *slots, int n);            /* the ASYNC_INFO_* slots below; answers how many */

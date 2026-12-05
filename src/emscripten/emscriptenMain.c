@@ -22,6 +22,13 @@
  *  - VM_SLEEPING: the image is idle; resume after vm_wakeup_ms() at the
  *    latest, or as soon as there is input for it;
  *  - VM_EXITED: interpret() returned.
+ * After a slice that did not exit, vm_resume() runs the steps of the
+ * asynchronous jobs of plugins (include/pharovm/asyncJobs.h), which have no
+ * thread here: for one slice when the image sleeps, for a quarter of one
+ * after a busy slice; then a sleeping VM is answered VM_BUSY, so that the
+ * host resumes it at once (the image takes the records of the jobs that
+ * finished, and the steps left go on after the next slice).  A vm_resume()
+ * thus lasts at most a slice, the share and one step.
  * When the VM exits, in any slice, exit() does not return to vm_resume() at
  * all: it unwinds to the host as an ExitStatus that carries the status
  * (emscriptenExit() below flushes the C streams first).
@@ -37,6 +44,9 @@
 
 #include "pharovm/pharo.h"
 #include "pharovm/pharoClient.h"
+#if FEATURE_ASYNC_JOBS
+# include "pharovm/asyncJobs.h"
+#endif
 
 #include <emscripten.h>
 #include <emscripten/stack.h>
@@ -172,6 +182,26 @@ exitFromVMMain(int status)
 	emscripten_force_exit(status);
 }
 
+#if FEATURE_ASYNC_JOBS
+/* After a slice: the steps of the asynchronous jobs (see the top).  The
+ * share is the whole slice when the image sleeps, a quarter of it when it is
+ * busy, so that a busy image keeps 4/5 of the CPU */
+static void
+runAsyncJobs(void)
+{
+	double shareMs;
+
+	if (state == VM_EXITED || !async_pending())
+		return;
+	shareMs = state == VM_SLEEPING ? sliceMs : sliceMs / 4;
+	async_run_slice((int64_t)(shareMs * 1e6));
+	if (state == VM_SLEEPING)
+		state = VM_BUSY;
+}
+#else
+# define runAsyncJobs() ((void)0)
+#endif
+
 /* Run the next slice; answer how it ended.  Only the host may call this, and
  * never from inside a slice.
  */
@@ -192,6 +222,7 @@ vm_resume(void)
 		return state = VM_EXITED;
 	}
 	endSlice();
+	runAsyncJobs();
 	return state;
 }
 

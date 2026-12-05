@@ -607,11 +607,17 @@ ownerRemove(Job *job)
 
 /* The job leaves the queues for good: its state, its record in the ring,
  * the next job of its lane.  Answers whether the pool's semaphore must be
- * signalled (after the unlock). */
+ * signalled (after the unlock): only when the ring was empty, since the
+ * image drains it until async_next_finished answers 0 before it waits again
+ * (a record appended after that drain finds the ring empty and signals;
+ * one appended before it is drained with it).  One signal per batch instead
+ * of one per job: a signal costs the worker about 0.4 us and wakes the VM
+ * thread from poll(). */
 static int
 finish(Job *job, int state, int64_t value)
 {
 	Record *record;
+	int wasEmpty = ringCount == 0;
 
 	if (ATOMIC_LOAD(&job->state) == ASYNC_RUNNING)
 		runningCount -= 1;
@@ -634,7 +640,7 @@ finish(Job *job, int state, int64_t value)
 		ringHighWater = ringCount;
 	job->inRing = 1;
 	laneAdvance(job);
-	return poolSemaphore > 0;
+	return wasEmpty && poolSemaphore > 0;
 }
 
 /* VM thread: the plugin's release of a finished job, once; the slot is
@@ -827,12 +833,11 @@ workerMain(void *argument)
 	setThreadName(self->index);
 	LOCK();
 	for (;;) {
-		Job *job = NULL;
+		/* the lock is held here */
+		Job *job = self->index < targetThreads ? runPop() : NULL;
 		int answer, cancelSeen, signal;
 		int64_t semaphore;
 
-		if (self->index < targetThreads)
-			job = runPop();
 		if (!job) {
 			self->woken = 0;
 			if (self->index < targetThreads) {
@@ -848,16 +853,24 @@ workerMain(void *argument)
 		}
 		startSteps(job);
 		UNLOCK();
-		answer = runSteps(job, self->index, &cancelSeen);
-		LOCK();
-		signal = stepsEnded(job, answer, cancelSeen);
-		assert(signal >= 0);
-		semaphore = poolSemaphore;
-		if (signal > 0) {
-			UNLOCK();
-			signalPool(semaphore);
+		do {
+			answer = runSteps(job, self->index, &cancelSeen);
 			LOCK();
-		}
+			signal = stepsEnded(job, answer, cancelSeen);
+			assert(signal >= 0);
+			job = NULL;
+			if (signal > 0) {
+				/* the next job is taken in the same hold of the lock, and
+				 * the semaphore signalled after the unlock */
+				semaphore = poolSemaphore;
+				if (self->index < targetThreads && (job = runPop()))
+					startSteps(job);
+				UNLOCK();
+				signalPool(semaphore);
+				if (!job)
+					LOCK();
+			}
+		} while (job);
 	}
 	return NULL;
 }

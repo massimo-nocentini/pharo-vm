@@ -1050,6 +1050,56 @@ caseThreadAttributes(void)
 	endCase();
 }
 
+/* Every record is announced: the semaphore is signalled when the ring goes
+ * from empty to non-empty, and a waiter that drains until it is empty
+ * before it waits never sleeps while records wait (no timed fallback here:
+ * a wait of 5 s fails the case) */
+static void
+caseWakeups(void)
+{
+	enum { JOBS = 20000, IN_FLIGHT = 64 };
+	AsyncOwner *owner = async_owner_new("test");
+	static int64_t ids[JOBS];
+	int64_t triples[3 * 16];
+	long seen = signals(), waits = 0;
+	int submitted = 0, done = 0;
+
+	threads(4);
+	while (done < JOBS) {
+		int n;
+
+		while (submitted < JOBS && submitted - done < IN_FLIGHT) {
+			ids[submitted] = submit(owner, newState(submitted % 3 ? K_NOOP : K_COUNT), 0, NULL);
+			CHECK(ids[submitted] > 0);
+			submitted += 1;
+		}
+		/* drain until empty, in small batches */
+		while ((n = async_next_finished(triples, 16)) > 0)
+			for (int i = 0; i < n; i++) {
+				CHECK_EQ(triples[3 * i + 1], ASYNC_DONE);
+				done += 1;
+			}
+		if (done < submitted) {
+			struct timespec ts;
+
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_sec += 5;
+			pthread_mutex_lock(&signalLock);
+			while (signalCount == seen)
+				CHECK(pthread_cond_timedwait(&signalled, &signalLock, &ts) == 0);
+			seen = signalCount;
+			pthread_mutex_unlock(&signalLock);
+			waits += 1;
+		}
+	}
+	for (int i = 0; i < JOBS; i++)
+		CHECK_EQ(async_discard(ids[i]), 1);
+	printf("   (wakeups: %d jobs, %ld waits, %ld signals)\n", JOBS, waits, seen);
+	async_owner_shutdown(owner);
+	releases = 0;
+	endCase();
+}
+
 static volatile int maskedOk;
 static void
 maskedProbe(void *arg)
@@ -1490,6 +1540,7 @@ static const Case cases[] = {
 	{ "slice-deadlines", caseSliceDeadlines },
 #if ASYNC_THREADS
 	{ "shutdown", caseShutdown },
+	{ "wakeups", caseWakeups },
 	{ "threads-zero", caseThreadsZeroAndBack },
 	{ "thread-attributes", caseThreadAttributes },
 	{ "call-masked", caseCallMasked },

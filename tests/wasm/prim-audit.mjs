@@ -37,7 +37,8 @@
 //     FEATURE_PLUGIN_MATRIX2X3 on, BMPReadWriterPlugin when it turns
 //     FEATURE_PLUGIN_BMPREADWRITER on, ZipPlugin when it turns
 //     FEATURE_PLUGIN_ZIP on, MD5Plugin when it turns
-//     FEATURE_PLUGIN_MD5 on, and CairoPlugin
+//     FEATURE_PLUGIN_MD5 on, AsyncJobsPlugin when it turns
+//     FEATURE_ASYNC_JOBS on, and CairoPlugin
 //     when it turns FEATURE_PLUGIN_CAIRO on and its PHARO_CAIRO_PLUGIN_BUILT
 //     is not OFF (a build without pharo_cairo, WASM_CAIRO=OFF, leaves the
 //     plugin out whatever the cached option says); never
@@ -440,6 +441,9 @@ function audit(js, srcdir, prims) {
         expected.add('ZipPlugin');
     if (/^FEATURE_PLUGIN_MD5:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('MD5Plugin');
+    // (the AsyncJobsPlugin: the generic primitives of the asynchronous jobs)
+    if (/^FEATURE_ASYNC_JOBS:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('AsyncJobsPlugin');
     if (/^FEATURE_PLUGIN_CAIRO:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText)
         && !/^PHARO_CAIRO_PLUGIN_BUILT:INTERNAL=(OFF|FALSE|NO|N|0)$/mi.test(cacheText))
         expected.add('CairoPlugin');

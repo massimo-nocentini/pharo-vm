@@ -602,6 +602,20 @@ if(FEATURE_PLUGIN_CAIRO)
     endif()
 endif()
 
+# AsyncJobsPlugin: the generic primitives of the asynchronous jobs of the
+# VM core (include/pharovm/asyncJobs.h, src/common/sqAsyncJobs.c): the pool's
+# configuration and statistics, the completion ring, the states, cancels and
+# discards of every plugin's jobs, the slice runner of threads: 0, and probe
+# jobs (noop, spin, sleep, fail) for the tests, the benchmarks and the CI
+# probe (tests/async/ci-load.st).  Hand-written C; natively an external
+# plugin that links libPharoVMCore for the async_* functions, a builtin on
+# Emscripten, where vm_resume() runs the steps between the slices.  Built
+# whenever the core has the jobs (FEATURE_ASYNC_JOBS, ON by default)
+if(FEATURE_ASYNC_JOBS)
+    add_vm_plugin(AsyncJobsPlugin FALSE FALSE)          # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    set_target_properties(AsyncJobsPlugin PROPERTIES C_STANDARD 99)
+endif()
+
 # UnixOSProcessPlugin (it needs fork(), which Emscripten has not)
 if(NOT WIN AND NOT EMSCRIPTEN)
     add_vm_plugin(UnixOSProcessPlugin FALSE FALSE)
