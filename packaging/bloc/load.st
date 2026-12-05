@@ -21,11 +21,22 @@ After the project, the two packages of src/ are installed:
 	PharoBloc-Welcome  the window that the image shows the first time that it is opened with a display, itself a
 	                   space of Bloc with Toplo's widgets (PharoBlocWelcome)
 
+Then the package VM-Plugins-Primitives-Overrides-LibGit of vm-plugins-primitives.st is filed in from its Tonel
+source, the submodule plugins/UtilsPlugin/vm-plugins-primitives.st of this repository (or BLOC_VMPLUGINSPRIMITIVES):
+the override of LGitLibrary>>#initializeStructures, which computes the layouts of the LGit structures again when
+the image starts under another libgit2 than the one they were computed for.  The image is built on a VM whose
+libgit2 is 1.4 and runs on the VMs of this repository, whose libgit2 is 1.9: without it, its 408-byte
+LGitCloneOptions gets the 416 bytes of git_clone_options_init of 1.9, and the first https clone aborts the VM in
+free() (docs/CairoStack.md; tests/libgit2/https-clone.sh).
+
 Environment:
 	BATTERIES_HOME           the directory of this script, which the script cannot find by itself
 	BLOC_TOPLO               the repository of Toplo instead of the one above, any Metacello repository
 	                         (github://pharo-graphics/Toplo:dev/src, tonel:///<checkout>/src for a local checkout)
 	BLOC_TOPLO_GROUPS        its groups, separated by blanks, instead of default
+	BLOC_VMPLUGINSPRIMITIVES the src directory of a checkout of vm-plugins-primitives.st, instead of the one of the
+	                         submodule (which must then be checked out: git submodule update --init --
+	                         plugins/UtilsPlugin/vm-plugins-primitives.st)
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
 
@@ -38,7 +49,7 @@ one known, and one line per repository gives what was loaded:
 	Bloc loaded Toplo on Pharo <version> ok"
 
 | environment out lineEnd line fail home repository groups remoteType remoteTypeBefore providerBefore
-  repositoriesBefore undeclaredBefore newUndeclared warnings started |
+  repositoriesBefore undeclaredBefore newUndeclared warnings started primitives |
 environment := OSEnvironment current.
 out := Stdio stdout.
 lineEnd := OSPlatform current lineEnding.
@@ -102,6 +113,24 @@ line value: 'Bloc: loaded Toplo in ' , ((Time millisecondClockValue - started) /
 		on: Error
 		do: [ :error | fail value: name , ': ' , error class name , ': ' , (error messageText ifNil: [ '' ]) asString ] ].
 (Smalltalk at: #PharoBlocWelcome) install.
+
+"BEGIN libgit2 layouts.  The override of LGitLibrary>>#initializeStructures (VM-Plugins-Primitives-Overrides-LibGit
+ of vm-plugins-primitives.st, Pharo 13 to 15), from its Tonel source: its class initialize computes the layouts for
+ the libgit2 of this VM, and every start under another libgit2 computes them again"
+primitives := (environment at: 'BLOC_VMPLUGINSPRIMITIVES' ifAbsent: [ '' ]) trimBoth
+	ifEmpty: [ home parent parent parent / 'plugins' / 'UtilsPlugin' / 'vm-plugins-primitives.st' / 'src' ]
+	ifNotEmpty: [ :path | path asFileReference ].
+(primitives / 'VM-Plugins-Primitives-Overrides-LibGit') exists ifFalse: [
+	fail value: 'no VM-Plugins-Primitives-Overrides-LibGit in ' , primitives pathString
+		, ' (git submodule update --init -- plugins/UtilsPlugin/vm-plugins-primitives.st, or BLOC_VMPLUGINSPRIMITIVES)' ].
+[ (TonelReader on: primitives fileName: 'VM-Plugins-Primitives-Overrides-LibGit') snapshot install ]
+	on: Error
+	do: [ :error | fail value: 'VM-Plugins-Primitives-Overrides-LibGit: ' , error class name , ': ' , (error messageText ifNil: [ '' ]) asString ].
+(LGitLibrary >> #initializeStructures) package name = 'VM-Plugins-Primitives-Overrides-LibGit'
+	ifFalse: [ fail value: 'LGitLibrary>>#initializeStructures is not the one of VM-Plugins-Primitives-Overrides-LibGit' ].
+line value: 'Bloc: installed VM-Plugins-Primitives-Overrides-LibGit from ' , primitives pathString , ', layouts of libgit2 '
+	, ((Smalltalk at: #VMPrimitiveLibGitOverrides) structuresVersion ifNil: [ 'none (no libgit2)' ] ifNotNil: [ :version | '.' join: (version collect: [ :each | each printString ]) ]).
+"END libgit2 layouts"
 
 #( #BlElement #BlSpace #AeCanvas #AeCairoLibrary #AeHarfbuzzLibrary #ToButton #ToLabel #AlbEditorElement #PharoBlocMorphicForm
 	#PharoBlocWelcome )

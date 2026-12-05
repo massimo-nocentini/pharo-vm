@@ -332,7 +332,7 @@ Between steps the image runs: rows come back in batches, so a long scan returns 
 
 Two settings, passed in each call:
 
-- **the time slice** (`timeSlice:`, by default **50 ms natively, 20 ms on WebAssembly**; 0 none) ends a batch **between rows**, never inside a step and never interrupting: the cursor stays resumable, and yields to the other processes after a batch that the slice ended. A batch also ends at `rowsPerBatch` rows (256 by default, at most 4096) and at the byte cap (1 MiB).
+- **the time slice** (`timeSlice:`, by default **50 ms natively, 20 ms on WebAssembly**; 0 none) ends a batch **between rows**, never inside a step and never interrupting: the cursor stays resumable, and yields to the other processes after a batch that the slice ended. A batch also ends at `rowsPerBatch` rows (256 by default, at most 4096) and at the byte cap (1 MiB). A cursor whose first pull is `nextBatch` (as lazy sequences read it), and `valueOf:`, start smaller: the first call fetches `firstBatchRows` rows (16 by default, 1 to 4096), each later call twice as many, up to `rowsPerBatch` (16, 32, 64, 128, then 256), so that reading only the first rows (a lazy `take: 10`, or `valueOf:` of a query with many rows) does not pay for a whole batch: 0.066 to 0.013 ms natively, 0.32 to 0.15 ms on WebAssembly. A cursor first read by `next`, `atEnd` or `do:`, `rowsOf:` and `execute:` keep full batches from the first call.
 - **the timeout** (`timeout:` on a connection, its statements inheriting it, or on `SQLiteLimits`; **nil by default: no timeout anywhere**, native, node or web, as plain SQLite): the time that one execution of a statement may spend in SQLite, from its first fetch after a reset to its end, summed over its calls (the time the image spends between batches does not count). The image passes the time that remains in each call; a progress handler, called every 1000 VM opcodes (one check every 11 µs natively, 17 µs on WebAssembly), reads the clock only while a deadline is armed and, past it, makes SQLite stop with `SQLITE_INTERRUPT`, which the plugin reports as TIMEOUT only when its own deadline fired. `SQLiteTimeout` is signalled; a budget used up between two batches signals it without a call.
 
 So **a call lasts at most the slice plus one step** of SQLite, and a step lasts at most the timeout (if one is set) plus the longest single opcode, which no progress callback interrupts.
@@ -457,7 +457,7 @@ On 2026-12-03, Pharo 15, Linux x86_64, Intel Xeon Gold 6238R at 2.20 GHz, SQLite
 | an FTS5 query (`alpha AND beta NOT gamma`) over 20,000 documents of 12 words | 1.0 ms per query | 2.15 ms |
 
 Most of the time per row is the image's (building the rows, the calls); the plugin answers a whole batch in one call.
-256 rows per batch stays the default on WebAssembly too: 4096 is not faster.
+256 rows per batch stays the default on WebAssembly too: 4096 is not faster. The first batches of a cursor first read by `nextBatch` grow from 16 rows (`firstBatchRows`): a full scan read so costs the same as in full batches (0.985x to 1.003x), a scan of 100 rows read to its end by `nextBatch` 7 to 8 % more (3 calls instead of 1).
 
 ## Licences
 

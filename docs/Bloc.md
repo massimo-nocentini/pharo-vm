@@ -39,6 +39,7 @@ On a native VM nothing changes: Bloc opens its spaces in windows of their own th
 is `packaging/batteries/build.sh` ([Batteries.md](Batteries.md)) with the `load.st` and `smoke.st` of `packaging/bloc`, whose lines begin with `Bloc`, and the image named `Pharo15-bloc`: the same arguments, steps and environment.
 `load.st` loads Toplo with Epicea off, as its install page does, clones by HTTPS (`BATTERIES_ICEBERG_REMOTE`), installs the two packages, checks the classes and that no load left a new Undeclared variable but `BlLazyElement` (Album v0.12.0 names it in `AlbTextAdornmentAttributeTaskItRenderingStrategy>>#affect:in:`, which nothing calls; Bloc v3.1.0 has it no more), and prints the commits of the clones.
 `BLOC_TOPLO` gives another repository of Toplo (`github://pharo-graphics/Toplo:dev/src`, `tonel://<checkout>/src`), `BLOC_TOPLO_GROUPS` other groups than `default`.
+`load.st` then files in, from its Tonel source, the package `VM-Plugins-Primitives-Overrides-LibGit` of vm-plugins-primitives.st (the submodule `plugins/UtilsPlugin/vm-plugins-primitives.st`, which must be checked out: `git submodule update --init -- plugins/UtilsPlugin/vm-plugins-primitives.st`; or `BLOC_VMPLUGINSPRIMITIVES`, the `src` of another checkout), and fails without it: the override of `LGitLibrary>>#initializeStructures`, which computes the layouts of the LGit structures again when the image starts under another libgit2. The image is built on a VM whose libgit2 is 1.4 and runs on the VMs of this repository, whose libgit2 is 1.9: without it the first https clone aborts the VM ([CairoStack.md](CairoStack.md), Images that ran an older libgit2).
 
 `smoke.st` checks the classes, the welcome window pending and the method of `PharoBloc-Web`; draws with Alexandrie an element, a Toplo button, the pane of the welcome window and into a `PharoBlocMorphicForm`; and runs 23 test packages, 2625 tests, with no failure and no error.
 They are those that pass both natively and in the node VM without a display, on the image of the zip; the others fail for reasons that are not the image's:
@@ -48,12 +49,13 @@ They are those that pass both natively and in the node VM without a display, on 
 - Alexandrie-Blur-Tests and Alexandrie-Harfbuzz-Tests: they read fonts and images of the clone of Alexandrie (`pharo-local/iceberg/pharo-graphics/Alexandrie/tests`), which the build has and the zip has not.
 - Bloc-Alexandrie-Tests: a pixel match; Bloc-Tests: focus and settling tests that fail now and then without a display.
 
-The job of GitHub Actions, `bloc`, runs it as the batteries job does, with the VM v12.0.6-beta of files.pharo.org, which has the cairo, FreeType, HarfBuzz and SurfacePlugin that the image uses natively; the WebAssembly job waits for it and gives the image to the site as `bloc=PharoBloc-Pharo15.zip`.
+The job of GitHub Actions, `bloc`, checks out the submodule and runs it as the batteries job does, with the VM v12.0.6-beta of files.pharo.org, which has the cairo, FreeType, HarfBuzz and SurfacePlugin that the image uses natively; the WebAssembly job waits for it and gives the image to the site as `bloc=PharoBloc-Pharo15.zip`.
 The image is 95 MB (22.8 MB gzipped), its `.changes` 18 MB (3.3 MB gzipped); the zip 34 MB.
 The load takes about 90 s, the smoke about 2 minutes.
 
 ## Tests
 
+- The `https-clone` job of `.github/workflows/build.yml`: `tests/libgit2/https-clone.sh` on the image of the `bloc` job with the VM of each Linux zip (see [CairoStack.md](CairoStack.md)).
 - Lane 83 (`tests/wasm/lanes/83-bloc.sh`), when the build has an image of id `bloc`: the registry and the placeholders, and `smoke.st` on the image in the node VM, where the Morphic hosts of the tests draw into `PharoBlocMorphicForm`s, with no FFI callout failed or trapped (it names those the VM adapted, `PHARO_WASM_FFI_TRACE=1`) (2 checks, 120 s).
 - `tests/wasm/world.spec.mjs`, with such a site: the world of the image opens the welcome window, which draws a light pane in many colours, and a click on Mini browser opens Toplo's mini browser.
 
