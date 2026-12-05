@@ -8796,6 +8796,8 @@ StackInterpreter >> lookupMethodFor: selector InDictionary: dictionary [
 	 method or nil, if not found.
 	This method lookup tolerates integers as Dictionary keys to support
 	 execution of images in which Symbols have been compacted out."
+	"index is the index of the selector's slot in dictionary (from SelectorStart), and that of
+	 its method in the method array less SelectorStart."
 	| length index mask wrapAround nextSelector methodArray |
 	<inline: true>
 	<returnMismatch: #nilAsZero because: 'nil (0) when the selector is not found; the callers test ifNotNil:'>
@@ -8813,7 +8815,7 @@ StackInterpreter >> lookupMethodFor: selector InDictionary: dictionary [
 			[^nil].
 		 (objectMemory isOopForwarded: nextSelector) ifTrue:
 			[nextSelector := objectMemory
-								fixFollowedField: index + SelectorStart
+								fixFollowedField: index
 								ofObject: dictionary
 								withInitialValue: nextSelector].
 		 nextSelector = selector ifTrue:

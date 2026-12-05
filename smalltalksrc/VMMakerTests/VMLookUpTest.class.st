@@ -229,6 +229,34 @@ VMLookUpTest >> testLookUpFindsMethodWithForwardedSelector [
 ]
 
 { #category : 'tests' }
+VMLookUpTest >> testLookupSelectorInClassFixesAForwardedSelectorInItsOwnSlot [
+	"lookupSelector:inClass: (lookupMethodFor:InDictionary:, mnuMethodOrNilFor:'s lookup) finds a method
+	 whose selector in the method dictionary is a forwarder, and stores the followed selector into the
+	 selector's own slot: no other slot of the dictionary changes (it stored it SelectorStart slots further,
+	 past the end of the dictionary for the last two slots)"
+
+	| aMethodDictionary selectorIndex slotsBefore |
+	self setUpClassAndMethod.
+	self setUpMethodDictionaryIn: receiverClass.
+	aMethodDictionary := memory fetchPointer: MethodDictionaryIndex ofObject: receiverClass.
+	self installSelector: selectorOop method: methodOop inMethodDictionary: aMethodDictionary.
+	selectorIndex := (memory methodDictionaryHash: selectorOop mask: 11) + SelectorStart.
+
+	selectorOop := memory moveToPermSpace: selectorOop.
+	self assert: (memory isForwarded: (memory fetchPointer: selectorIndex ofObject: aMethodDictionary)).
+	slotsBefore := (0 to: (memory numSlotsOf: aMethodDictionary) - 1) collect: [ :i |
+		memory fetchPointer: i ofObject: aMethodDictionary ].
+
+	self assert: (interpreter lookupSelector: selectorOop inClass: receiverClass) equals: methodOop.
+	self assert: (memory fetchPointer: selectorIndex ofObject: aMethodDictionary) equals: selectorOop.
+	0 to: (memory numSlotsOf: aMethodDictionary) - 1 do: [ :i |
+		i = selectorIndex ifFalse: [
+			self
+				assert: (memory fetchPointer: i ofObject: aMethodDictionary)
+				equals: (slotsBefore at: i + 1) ] ]
+]
+
+{ #category : 'tests' }
 VMLookUpTest >> testLookUpInDefiningClassCreatesANewEntryInCache [
 
 	| aMethodDictionary |
