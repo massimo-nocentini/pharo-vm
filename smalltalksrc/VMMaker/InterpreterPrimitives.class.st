@@ -2678,16 +2678,36 @@ InterpreterPrimitives >> primitiveNewPinned [
 { #category : 'object access primitives' }
 InterpreterPrimitives >> primitiveNewWithArg [
 
-	"Allocate a new indexable instance. Fail if the allocation would leave less than lowSpaceThreshold bytes free. May cause a GC."
+	"Allocate a new indexable instance. Fail if the allocation would leave less than lowSpaceThreshold bytes free. May cause a GC.
+	 When there is no room for it (PrimErrNoMemory: an object larger than maxSlotsForNewSpaceAlloc
+	 slots goes to old space, where no free chunk could hold it), grow old space and try again,
+	 as long as the heap stays within the growth since the last global GC at which a scavenge runs
+	 one (SpurMemoryManager>>#growOldSpaceWithinGCRatioFor:).  Failing at once made the image run
+	 a global GC (Behavior>>#handleFailingBasicNew:) however little the heap had grown since the
+	 last one: since such a GC frees only the large objects already dropped, a loop allocating
+	 large Arrays (collect:, select:, copies of 65,536 elements or more) paid a global GC for
+	 nearly every Array.  Only this primitive retries: the instantiation that plugins call
+	 (instantiateClass:indexableSize:) still fails at once, for their own handling."
 
-	| size instSpec |
+	| size obj err byteSize |
 	size := self positiveMachineIntegerValueOf: self stackTop.
 	self successful ifFalse: [ "positiveMachineIntegerValueOf: succeeds only for non-negative integers." 
 		^ self primitiveFailFor: PrimErrBadArgument ].
-	(objectMemory
-		 instantiateClass: (self stackValue: 1)
-		 indexableSize: size)
-		ifNotNil: [ :obj | self pop: argumentCount + 1 thenPush: obj ]
+	obj := objectMemory
+		       instantiateClass: (self stackValue: 1)
+		       indexableSize: size.
+	(obj isNil and: [ primFailCode = PrimErrNoMemory ]) ifTrue: [
+		err := 0.
+		byteSize := objectMemory
+			            byteSizeOfInstanceOf: (self stackValue: 1)
+			            withIndexableSlots: size
+			            errInto: [ :code | err := code ].
+		(err = 0 and: [ objectMemory growOldSpaceWithinGCRatioFor: byteSize ]) ifTrue: [
+			self initPrimCall.
+			obj := objectMemory
+				       instantiateClass: (self stackValue: 1)
+				       indexableSize: size ] ].
+	obj ifNotNil: [ self pop: argumentCount + 1 thenPush: obj ]
 ]
 
 { #category : 'object access primitives' }

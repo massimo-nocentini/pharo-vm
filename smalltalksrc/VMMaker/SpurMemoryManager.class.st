@@ -6414,6 +6414,24 @@ SpurMemoryManager >> growOldSpaceByAtLeast: minAmmount callingOperation: aString
 ]
 
 { #category : 'growing/shrinking memory' }
+SpurMemoryManager >> growOldSpaceWithinGCRatioFor: numBytes [
+	"An allocation of numBytes in old space found no free chunk.  Grow old space by at least
+	 numBytes if, with them, the heap stays below heapGrowthToSizeGCRatio growth since the last
+	 global GC, the ratio at which a scavenge runs a global GC (sufficientSpaceAfterGC:).  Answer
+	 whether old space grew.  Sent by primitiveNewWithArg (see there) when it found no room."
+	<inline: false>
+	<var: #numBytes type: #usqInt>
+	| heapSizeAfter |
+	<var: #heapSizeAfter type: #usqInt>
+	heapSizeAfter := segmentManager totalOldSpaceCapacity - totalFreeOldSpace + numBytes.
+	heapSizeAfter asFloat - heapSizeAtPreviousGC asFloat
+	< (heapSizeAtPreviousGC asFloat * heapGrowthToSizeGCRatio) ifFalse: [ ^ false ].
+	^ (self
+		   growOldSpaceByAtLeast: numBytes
+		   callingOperation: 'allocating an object in old space') notNil
+]
+
+{ #category : 'growing/shrinking memory' }
 SpurMemoryManager >> growToAccomodateContainerWithNumSlots: numSlots [
 	"Grow memory to accomodate a container (an Array) with numSlots.
 	 Grow by at least the growHeadroom.  Supports allInstancesOf: and allObjects.
