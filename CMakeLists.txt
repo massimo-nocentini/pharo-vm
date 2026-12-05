@@ -25,6 +25,7 @@ message(STATUS "CMAKE_GENERATOR=${CMAKE_GENERATOR}")
 option(VERBOSE_BUILD			"Verbose Build"														OFF)
 option(FEATURE_FFI				"Enable FFI"														ON)
 option(FEATURE_THREADED_FFI		"Enable Threaded (running in another thread) FFI"					ON)
+option(FEATURE_ASYNC_JOBS		"Asynchronous jobs for plugins (src/common/sqAsyncJobs.c, include/pharovm/asyncJobs.h)"	ON)
 option(FEATURE_MESSAGE_COUNT	"Enable the option to count messages, only valid for StackVM"		OFF)
 option(FEATURE_NETWORK			"Enable network and sockets"										ON)
 option(FEATURE_JIT_SIMD			"Use SIMD support in JIT compilation when available"				ON)
@@ -506,6 +507,17 @@ list(APPEND SUPPORT_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common/sqExternalSemaphores.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common/sqTicker.c
 )
+
+# The asynchronous jobs of plugins (include/pharovm/asyncJobs.h): a pool of
+# threads natively, the slice runner of vm_resume() on Emscripten.  The
+# async_* functions are exported by libPharoVMCore for the plugins that
+# call them (AsyncJobsPlugin, ZstdPlugin); FEATURE_ASYNC_JOBS=1 (for every
+# target made below) tells the Emscripten main to run their steps between
+# its slices.
+if(FEATURE_ASYNC_JOBS)
+    list(APPEND SUPPORT_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/common/sqAsyncJobs.c)
+    add_compile_definitions(FEATURE_ASYNC_JOBS=1)
+endif()
 
 if(${FEATURE_FFI})
     list (APPEND SUPPORT_SOURCES
