@@ -665,6 +665,131 @@ VMSpurOldSpaceGarbageCollectorTest >> testEphemeronsWithSameKeyNewSpaceOldSpace 
 	self assert: ({ ephemeronObjectOopOne. ephemeronObjectOopTwo } includes: memory dequeueMourner)
 ]
 
+{ #category : 'helpers' }
+VMSpurOldSpaceGarbageCollectorTest >> fillOldSpaceWithLiveObjectsAndCollect [
+	"Fill old space with objects that stay alive (from an array kept in a VM variable), then
+	 run a global GC: the heap is then nearly all live, with little free space, and its size
+	 is the one of the last global GC.  Answer the number of slots of an object that no free
+	 chunk can hold."
+
+	| root count filler |
+	root := self newOldSpaceArrayWithSlots: 1024.
+	self keepObjectInVMVariable1: root.
+	count := 0.
+	[ count < 1024 and: [
+		(filler := self newOldSpaceObjectWithSlots: 1000) notNil ] ] whileTrue: [
+			memory storePointer: count ofObject: root withValue: filler.
+			count := count + 1 ].
+	self assert: count < 1024. "old space is full"
+	memory setHeapGrowthToSizeGCRatio: 0.333333. "the default of the VM (initializeObjectMemory:)"
+	memory fullGC.
+	^ memory totalFreeOldSpace // memory wordSize + 64
+]
+
+{ #category : 'helpers' }
+VMSpurOldSpaceGarbageCollectorTest >> pushNewWithArgFrameFor: aClass size: numSlots [
+	"A base frame to run primitiveNewWithArg in (as VMBasicPrimitiveTest>>#setUp), then its receiver and argument"
+
+	| ctx page |
+	ctx := self
+		       newSmallContextReceiver: memory nilObject
+		       method: methodBuilder newMethod buildMethod
+		       arguments: #(  )
+		       temporaries: #(  )
+		       ip: self wordSize + 1.
+	page := interpreter makeBaseFrameFor: ctx.
+	interpreter setStackPointersFromPage: page.
+	interpreter setStackPageAndLimit: page.
+	interpreter push: aClass.
+	interpreter push: (memory integerObjectOf: numSlots)
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testGrowOldSpaceWithinGCRatio [
+	"An object that no free chunk can hold makes old space grow while the heap stays within
+	 heapGrowthToSizeGCRatio of its size at the last global GC"
+
+	| numSlots bytes segments |
+	numSlots := self fillOldSpaceWithLiveObjectsAndCollect.
+	bytes := memory objectBytesForSlots: numSlots.
+	self assert: (memory
+			 allocateSlotsInOldSpace: numSlots
+			 format: memory arrayFormat
+			 classIndex: memory arrayClassIndexPun) isNil.
+	self assert: bytes
+		< (memory segmentManager totalOldSpaceCapacity - memory totalFreeOldSpace * memory getHeapGrowthToSizeGCRatio).
+	segments := memory segmentManager numSegments.
+
+	self assert: (memory growOldSpaceWithinGCRatioFor: bytes).
+
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	self deny: (memory
+			 allocateSlotsInOldSpace: numSlots
+			 format: memory arrayFormat
+			 classIndex: memory arrayClassIndexPun) isNil
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testGrowOldSpaceWithinGCRatioRefusesBeyondTheRatio [
+	"With a ratio of 0, any growth is beyond it"
+
+	| numSlots segments |
+	numSlots := self fillOldSpaceWithLiveObjectsAndCollect.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	segments := memory segmentManager numSegments.
+
+	self deny: (memory growOldSpaceWithinGCRatioFor: (memory objectBytesForSlots: numSlots)).
+
+	self assert: memory segmentManager numSegments equals: segments
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgFailsWithoutRoomBeyondTheGCRatio [
+	"Beyond the ratio, the primitive fails as before, and the image runs a global GC and retries
+	 (Behavior>>#handleFailingBasicNew:)"
+
+	| class numSlots segments |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	numSlots := self fillOldSpaceWithLiveObjectsAndCollect.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 1.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	self pushNewWithArgFrameFor: class size: numSlots.
+	segments := memory segmentManager numSegments.
+
+	interpreter primitiveNewWithArg.
+
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrNoMemory.
+	self assert: memory segmentManager numSegments equals: segments
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGrowsOldSpaceWithinTheGCRatio [
+	"A large Array that no free chunk of old space can hold: primitiveNewWithArg grows old space
+	 and answers it, instead of failing (which made the image run a global GC), while the heap
+	 stays within heapGrowthToSizeGCRatio of its size at the last global GC"
+
+	| class numSlots segments newObj |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	numSlots := self fillOldSpaceWithLiveObjectsAndCollect.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 1.
+	self pushNewWithArgFrameFor: class size: numSlots.
+	segments := memory segmentManager numSegments.
+
+	interpreter primitiveNewWithArg.
+
+	self deny: interpreter failed.
+	newObj := interpreter stackTop.
+	self assert: (memory numSlotsOf: newObj) equals: numSlots.
+	self assert: (memory getMemoryMap isOldObject: newObj).
+	self assert: (memory fetchPointer: numSlots - 1 ofObject: newObj) equals: memory nilObject.
+	self assert: memory segmentManager numSegments equals: segments + 1
+]
+
 { #category : 'tests' }
 VMSpurOldSpaceGarbageCollectorTest >> testGrowOldSpace [
 
