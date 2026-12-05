@@ -168,6 +168,35 @@ VMSpurScavengerTest >> testArgumentInStackShouldSurviveScanvenge [
 ]
 
 { #category : 'tests-8-scavenge-tenuring' }
+VMSpurScavengerTest >> testTenuringASurvivorLargerThanGrowHeadroomGrowsOldSpaceEnough [
+	"A survivor that does not fit in future space is copied to old space.  When no free chunk
+	 can hold it, old space grows, and it must grow by enough for the survivor, not only by
+	 growHeadroom: a survivor larger than growHeadroom (eden admits objects up to
+	 maxSlotsForNewSpaceAlloc slots, and both are settable) made the VM abort with
+	 'Could not allocate new object in the old space'."
+
+	| numSlots young hash tenured |
+	numSlots := memory scavenger futureSpace size // memory wordSize + 8.
+	young := self newObjectWithSlots: numSlots.
+	self assert: (memory getMemoryMap isYoungObject: young).
+	memory storePointer: numSlots - 1 ofObject: young withValue: memory trueObject.
+	hash := memory hashBitsOf: young.
+	self keepObjectInVMVariable1: young.
+
+	"Leave old space without a free chunk that can hold the survivor"
+	[ (self newOldSpaceObjectWithSlots: numSlots) notNil ] whileTrue.
+	memory growHeadroom: (memory bytesInObject: young) // 4.
+
+	memory doScavenge: 1 "TenureByAge".
+
+	tenured := memory remapObj: young.
+	self assert: (memory getMemoryMap isOldObject: tenured).
+	self assert: (memory hashBitsOf: tenured) equals: hash.
+	self assert: (memory numSlotsOf: tenured) equals: numSlots.
+	self assert: (memory fetchPointer: numSlots - 1 ofObject: tenured) equals: memory trueObject
+]
+
+{ #category : 'tests-8-scavenge-tenuring' }
 VMSpurScavengerTest >> testComputeTenuringThresholdWithFewSurvivors [
 
 	| rootObjectAddress |

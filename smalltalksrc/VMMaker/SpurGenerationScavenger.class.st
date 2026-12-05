@@ -362,8 +362,8 @@ SpurGenerationScavenger >> copyToOldSpace: survivor bytes: bytesInObject format:
 	newStart := manager allocateOldSpaceChunkOfBytes: bytesInObject.
 	newStart ifNil: [
 		growResult := manager
-			              growOldSpaceByAtLeast: 0
-			              callingOperation: 'copying objects to OldSpace during GC'. "grow by growHeadroom"
+			              growOldSpaceByAtLeast: bytesInObject
+			              callingOperation: 'copying objects to OldSpace during GC'. "grow by at least growHeadroom, and enough for the survivor, which can be larger than growHeadroom when maxSlotsForNewSpaceAlloc lets large objects into eden"
 		newStart := manager allocateOldSpaceChunkOfBytes: bytesInObject.
 		newStart ifNil: [
 			growResult
