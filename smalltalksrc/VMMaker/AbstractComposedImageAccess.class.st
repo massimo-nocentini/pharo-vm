@@ -244,6 +244,7 @@ AbstractComposedImageAccess >> segmentMetadataFile: segmentIndex inImage: imageF
 	<var: #buffer declareC: 'char buffer[255]'>
 	<var: #imageFileName type: #'char *'>
 	<returnTypeC: #'char *'>
+	<returnMismatch: #integerAsPointer because: 'segmentFileName:withExtension:inImage:into:bufferSize: answers its char * buffer from cCode:inSmalltalk:, which Slang does not type; both are inlined, so the C converts nothing'>
 
 	| buffer |
 		

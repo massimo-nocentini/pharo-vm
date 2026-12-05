@@ -4320,6 +4320,7 @@ Cogit >> cogCodeConstituents: withDetails [
 
 	<api>
 	<var: #cogMethod type: #'CogMethod *'>
+	<returnMismatch: #nilAsZero because: 'nil (0) when out of memory; primitiveCollectCogCodeConstituents tests isNil'>
 	| count cogMethod constituents label value |
 	count := trampolineTableIndex / 2 + 3. "+ 3 for start, freeStart and end"
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
@@ -4777,6 +4778,7 @@ Cogit >> collectCogMethodConstituent: cogMethod [
 	 First value is the address of the cog method.
 	 Following values are pairs of machine code pc and bytecode pc"
 	<var: #cogMethod type: #'CogMethod *'>
+	<returnMismatch: #nilAsZero because: 'nil (0) when out of memory; cogCodeConstituents: tests isNil'>
 	| cm nSlots errCode address data |
 	(cogMethod cmType = CMMethod) 
 		ifFalse: [^self positiveMachineIntegerFor: cogMethod asUnsignedInteger ].

@@ -2128,6 +2128,7 @@ StackInterpreter >> arrayValueOf: arrayOop [
 	"Note: May be called by translated primitive code."
 
 	<returnTypeC: #'void *'>
+	<returnMismatch: #fallsOffEnd because: 'NULL after primitiveFail; the callers test failed'>
 	(objectMemory isWordsOrBytes: arrayOop) ifTrue:
 		[^self cCoerceSimple: (self pointerForOop: arrayOop + objectMemory baseHeaderSize) to: #'void *'].
 	self primitiveFail
@@ -2764,6 +2765,7 @@ StackInterpreter >> booleanCheatV4: cond [
 { #category : 'utilities' }
 StackInterpreter >> booleanValueOf: obj [
 "convert true and false (Smalltalk) to true or false(C)"
+	<returnMismatch: #nilAsZero because: 'nil (0) after a failure; the callers test failed'>
 	obj = objectMemory trueObject ifTrue: [ ^ true ].
 	obj = objectMemory falseObject ifTrue: [ ^ false ].
 	self success: false.
@@ -5840,6 +5842,7 @@ StackInterpreter >> findFrameAbove: theFP inPage: thePage [
 StackInterpreter >> findHomeForContext: aContext [
 	| closureOrNil |
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when there is no home context; shortPrintContext: tests isNil'>
 	(objectMemory isContext: aContext) ifFalse:
 		[^nil].
 	closureOrNil := objectMemory fetchPointer: ClosureIndex ofObject: aContext.
@@ -7847,6 +7850,7 @@ StackInterpreter >> interpret [
 	<localizedVariable: #instructionPointer>
 	<localizedVariable: #stackPointer>
 	<localizedVariable: #framePointer>
+	<returnMismatch: #nilAsZero because: 'the bytecode loop does not end; enterSmalltalkExecutiveImplementation ignores the value'>
 	"If stacklimit is zero then the stack pages have not been initialized."
 	stackLimit = 0 ifTrue:
 		[^self initStackPagesAndInterpret].
@@ -8794,6 +8798,7 @@ StackInterpreter >> lookupMethodFor: selector InDictionary: dictionary [
 	 execution of images in which Symbols have been compacted out."
 	| length index mask wrapAround nextSelector methodArray |
 	<inline: true>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the selector is not found; the callers test ifNotNil:'>
 	length := objectMemory numSlotsOf: dictionary.
 	mask := length - SelectorStart - 1.
 	index := SelectorStart + (objectMemory methodDictionaryHash: selector mask: mask).
@@ -8934,6 +8939,7 @@ StackInterpreter >> lookupSelector: selector inClass: class [
 	 It does /not/ side-effect lookupClass or newMethod."
 	| currentClass dictionary |
 	<api>
+	<returnMismatch: #nilAsZero because: 'a debugging routine: nil (0) when the selector is not found'>
 
 	currentClass := class.
 	[currentClass ~= objectMemory nilObject] whileTrue:
@@ -9899,6 +9905,7 @@ StackInterpreter >> maybeSelectorOfMethod: methodObj [
 	 With full blocks as of 9/2016 the last literal of a CompiledBlock is a back pointer
 	 to the enclosing block or compiled method."
 	<api>
+	<returnMismatch: #nilAsZero because: 'nil (0) when no selector is found; the callers test notNil or compare it with a selector'>
 	| ultimateLiteral penultimateLiteral maybeSelector |
 	self assert: (objectMemory isOopCompiledMethod: methodObj).
 	ultimateLiteral := self ultimateLiteralOf: methodObj.
@@ -11365,6 +11372,7 @@ StackInterpreter >> printCallStackOf: aContextOrProcessOrFrame [
 	<api>
 	| context |
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'a debugging printer: the value is not used'>
 	
 	self resetStackPrintedCount.
 	
@@ -12141,6 +12149,7 @@ StackInterpreter >> printOopShortInner: oop [
 	| classOop name nameLen |
 	<var: #name type: #'char *'>
 	<inline: true>
+	<returnMismatch: #voidAsValue because: 'a printer, inlined where its value is not used'>
 	(objectMemory isImmediate: oop) ifTrue:
 		[(objectMemory isImmediateCharacter: oop) ifTrue:
 			[^self
@@ -12281,6 +12290,7 @@ StackInterpreter >> printStackCallStackOf: aContextOrProcessOrFrame [
 	<api>
 	| theFP context |
 	<var: #theFP type: #'char *'>
+	<returnMismatch: #nilAsZero because: 'a debugging printer: the value is not used'>
 	(self cCode: [false] "In the stack simulator, frame pointers are negative which upsets addressCouldBeObj:"
 		inSmalltalk: [stackPages couldBeFramePointer: aContextOrProcessOrFrame]) ifFalse:
 		[(objectMemory addressCouldBeObj: aContextOrProcessOrFrame) ifTrue:
@@ -14708,6 +14718,7 @@ StackInterpreter >> stackObjectValue: offset [
 	"Ensures that the given object is a real object, not a SmallInteger."
 	"In the StackInterpreter stacks grow down."
 	| oop |
+	<returnMismatch: #nilAsZero because: 'nil (0) after a failure; the callers test failed'>
 	oop := stackPages unsignedLongAt: stackPointer + (offset * objectMemory wordSize).
 	(objectMemory isImmediate: oop) ifTrue:
 		[self primitiveFail. ^ nil].
@@ -14822,6 +14833,7 @@ StackInterpreter >> stackPointerIndexForFrame: theFP WithSP: theSP [
 	"In the StackInterpreter stacks grow down."
 
 	<returnTypeC: #usqInt>
+	<returnMismatch: #pointerAsInteger because: 'the difference of two frame pointers, an integer: Slang types it a pointer because theFP and theSP are not declared here'>
 
 	^ (self frameReceiverLocation: theFP) - theSP
 	  >> objectMemory shiftForWord + (self frameNumArgs: theFP)
@@ -16089,6 +16101,7 @@ StackInterpreter >> wakeHighestPriority [
 	 Note: It is a fatal VM error if there is no runnable process."
 
 	| schedLists p processList proc ctxt |
+	<returnMismatch: #nilAsZero because: 'after error:, which does not return'>
 	self writeBackHeadFramePointers.
 	schedLists := objectMemory
 		              fetchPointer: ProcessListsIndex

@@ -3816,6 +3816,7 @@ CoInterpreter >> mnuMethodOrNilFor: rcvr [
 	 Answer either the matching method (cogged if appropriate), or nil, if not found."
 
 	| currentClass mnuSelector |
+	<returnMismatch: #nilAsZero because: 'nil (0) when no class has doesNotUnderstand:; configureMNUPIC:methodOperand: tests isNil'>
 	self deny: (objectMemory isOopForwarded: rcvr).
 
 	currentClass := objectMemory fetchClassOf: rcvr.
@@ -4577,6 +4578,7 @@ CoInterpreter >> return: returnValue toExecutive: inInterpreter [
 	 Effectively return to the current frame, either by entering machine code, or
 	 longjmp-ing back to the interpreter or simply returning, depending on where we are."
 
+	<returnMismatch: #nilAsZero because: 'returns only when inInterpreter is true; the trampolines pass false and do not come back'>
 	cogit assertCStackWellAligned.
 	(self isMachineCodeFrame: framePointer) ifTrue: [
 		self

@@ -357,6 +357,7 @@ Spur64BitMemoryManager >> initSegmentBridgeWithBytes: numBytes at: address [
 Spur64BitMemoryManager >> instantiateClass: classObj indexableSize: nElements isPinned: isPinned isOldSpace: isOldSpace [
 	<api>
 	<var: #nElements type: #usqInt>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	"Allocate an instance of a variable class, excepting CompiledMethod."
 	| instSpec classFormat numSlots classIndex newObj fillValue |
 	classFormat := self formatOfClassSafe: classObj.
@@ -429,6 +430,7 @@ Spur64BitMemoryManager >> instantiateCompiledMethodClass: classObj indexableSize
 	<var: #nElements type: #usqInt>
 	"Allocate an instance of a CompiledMethod class."
 	<inline: true>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	| instSpec classFormat numSlots classIndex newObj |
 	classFormat := self formatOfClass: classObj.
 	instSpec := self instSpecOfClassFormat: classFormat.

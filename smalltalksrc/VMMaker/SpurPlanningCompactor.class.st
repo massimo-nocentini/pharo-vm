@@ -320,6 +320,7 @@ SpurPlanningCompactor >> findHighestSuitableFreeBlock: spaceEstimate [
 	 at or above oldSpaceEnd - totalFreeOldSpace should not be corrupted during compaction.
 	 Let's play with this for a while and see how we get on."
 	<inline: true>
+	<returnMismatch: #nilAsZero because: 'nil (0) when no free block fits; the callers test ifNotNil:'>
 	manager findLargestFreeChunk ifNotNil:
 		[:largestFreeChunk|
 		((manager bytesInObject: largestFreeChunk) >= spaceEstimate

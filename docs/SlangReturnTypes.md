@@ -54,6 +54,9 @@ popObjStack: objStack
 	...
 ```
 
+The interpreter, the cogits and the plugins of `PharoVMMaker` (the C of the
+build) have no unaccepted mismatch: their 48 reports are accepted this way.
+
 The reports are warnings. To make them an error (`SlangReturnTypeMismatchError`,
 signalled after the reports of a code generator, which stops the generation),
 set the environment variable `SLANG_RETURN_MISMATCH_ERRORS=1` for the generation

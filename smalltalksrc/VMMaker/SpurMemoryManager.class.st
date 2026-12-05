@@ -1068,6 +1068,7 @@ SpurMemoryManager >> accessibleObjectAfter: objOop [
 		eden
 		old"
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) at the end of the heap; primitiveNextObject tests isNil'>
 	| objAfter |
 	objAfter := objOop.
 	(self oop: objAfter isLessThan: nilObj) ifTrue: "object in new space"
@@ -1899,6 +1900,7 @@ SpurMemoryManager >> allocateClassTable [
 SpurMemoryManager >> allocateLargestFreeChunk [
 	"Answer the largest free chunk in the free lists."
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the free tree is empty, as findLargestFreeChunk answers'>
 	| freeChunk next |
 	"would like to use ifNotNil: but the ^next inside the ^blah ifNotNil: confused Slang"
 	freeChunk := self findLargestFreeChunk.
@@ -1987,6 +1989,7 @@ SpurMemoryManager >> allocateNewSpaceSlots: numSlots format: formatField classIn
 	 16 bytes otherwise (num slots in preceding word).
 	 Objects always have at least one slot, for the forwarding pointer,
 	 and are multiples of 8 bytes in length."
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	numSlots >= self numSlotsMask
 		ifTrue:
 			[(self wordSize >= 8 and: [numSlots > 16rffffffff]) ifTrue:
@@ -2023,6 +2026,7 @@ SpurMemoryManager >> allocateOldSpaceChunkOfBytes: chunkBytes [
 	 exact size does not exist.  N.B.  the chunk is simply a pointer, it
 	 has no valid header.  The caller *must* fill in the header correctly."
 	<var: #chunkBytes type: #usqInt>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	| initialIndex chunk index nodeBytes parent child |
 	"for debugging:" "totalFreeOldSpace := self totalFreeListBytes"
 	self totalFreeOldSpace: self totalFreeOldSpace - chunkBytes. "be optimistic (& don't wait for the write)"
@@ -2149,6 +2153,7 @@ SpurMemoryManager >> allocateOldSpaceChunkOfBytes: chunkBytes suchThat: acceptan
 	 size cannot be found.  N.B.  the chunk is simply a pointer, it has no valid header.
 	 The caller *must* fill in the header correctly."
 	<var: #chunkBytes type: #usqInt>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	| initialIndex node next prev index child childBytes acceptedChunk acceptedNode |
 
 	"for debugging:" "totalFreeOldSpace := self totalFreeListBytes"
@@ -2371,6 +2376,7 @@ SpurMemoryManager >> allocateSlots: numSlots format: formatField classIndex: cla
 	 and a scavenge is not already scheduled, schedule a scavenge."
 
 	<inline: true>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	| numBytes newObj hasToScheduleScavenge |
 	"Object headers are 8 bytes in length if the slot size fits in the num slots field (max implies overflow),
 	 16 bytes otherwise (num slots in preceding word).
@@ -2425,6 +2431,7 @@ SpurMemoryManager >> allocateSlotsForPinningInOldSpace: numSlots bytes: totalByt
 	The header of the result will have been filled-in but not the contents."
 	<var: #totalBytes type: #usqInt>
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	| chunk newOop |
 
 	chunk := avoidSearchingSegmentsWithPinnedObjects 
@@ -2449,6 +2456,7 @@ SpurMemoryManager >> allocateSlotsInOldSpace: numSlots bytes: totalBytes format:
 	 will have been filled-in but not the contents.  If no memory is available answer nil."
 	<var: #totalBytes type: #usqInt>
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	| chunk newOop |
 	chunk := self allocateOldSpaceChunkOfBytes: totalBytes.
 	chunk ifNil: [^nil].
@@ -2496,6 +2504,7 @@ SpurMemoryManager >> allocateSlotsInPermSpace: numSlots bytes: totalBytes format
 
 	<var: #totalBytes type: #usqInt>
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 
 	| chunk newOop |
 
@@ -3599,6 +3608,7 @@ SpurMemoryManager >> classAtIndex: classIndex [
 
 	<api>
 	<inline: true>
+	<returnMismatch: #nilAsZero because: 'nil (0) for a class table page that does not exist (nilObj for an empty entry); the callers test notNil or compare with a class'>
 	| classTablePage |
 	self assert: (classIndex >= 0 and: [
 			 classIndex <= self tagMask or: [
@@ -4445,6 +4455,7 @@ SpurMemoryManager >> dequeueMourner [
 	"Answer the top mourner (ephemeron or weak array) from the queue or
 	 nil if the queue is empty. We don't care about order; ephemerons are
 	 fired in an arbitrary order based on where they are in the heap."
+	<returnMismatch: #nilAsZero because: 'nil (0) when the queue is empty; primitiveFetchNextMourner tests ifNil:'>
 	^mournQueue ~= nilObj ifTrue:
 		[self popObjStack: mournQueue]
 ]
@@ -4562,6 +4573,7 @@ SpurMemoryManager >> doMoveToPermSpace: objOop addToRememberedSet: shouldAddToRe
 
 	| numSlots numPointerSlots fmt newObj hash refersNewSpace refersOldSpace|
 
+	<returnMismatch: #nilAsZero because: 'nil (0) when the object cannot move; the callers test isNil'>
 	numSlots := self numSlotsOf: objOop.
 	numPointerSlots := self numPointerSlotsOf: objOop.
 
@@ -5233,6 +5245,7 @@ SpurMemoryManager >> findLargestFreeChunk [
 	"Answer, but do not remove, the largest free chunk in the free tree.
 	For some reasons, free lists are not considered (why?)"
 	| treeNode childNode |
+	<returnMismatch: #nilAsZero because: 'nil (0) when the free tree is empty; the callers test isNil'>
 	treeNode := freeLists at: 0.
 	treeNode = 0 ifTrue:
 		[^nil].
@@ -6344,6 +6357,7 @@ SpurMemoryManager >> growOldSpaceByAtLeast: minAmmount callingOperation: aString
 	<returnTypeC: #size_t>
 	<var: #segInfo type: #'SpurSegmentInfo *'>
 	<var: #aString type: #'char *'>
+	<returnMismatch: #nilAsZero because: 'nil (0 bytes) when old space cannot grow; sufficientSpaceAfterGC: tests notNil'>
 	| ammount headroom total start interval |
 	statistics incrementGrowMemory.
 
@@ -6874,6 +6888,7 @@ SpurMemoryManager >> initialHeadroom: extraVmMemory givenFreeOldSpaceInImage: fr
 { #category : 'object enumeration' }
 SpurMemoryManager >> initialInstanceOf: classObj [
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when there is no instance; primitiveSomeInstance tests isNil'>
 	| classIndex |
 	classIndex := self rawHashBitsOf: classObj.
 	classIndex = 0 ifTrue:
@@ -7275,6 +7290,7 @@ SpurMemoryManager >> instSpecOfClassFormat: classFormat [
 { #category : 'object enumeration' }
 SpurMemoryManager >> instanceAfter: objOop [
 	| actualObj classIndex |
+	<returnMismatch: #nilAsZero because: 'nil (0) after the last instance; primitiveNextInstance tests notNil'>
 	actualObj := objOop.
 	classIndex := self classIndexOf: objOop.
 
@@ -7347,6 +7363,7 @@ SpurMemoryManager >> instantiateClass: classObj isPinned: isPinned [
 { #category : 'instantiation' }
 SpurMemoryManager >> instantiateClass: classObj isPinned: isPinned isOldSpace: isOldSpace [
 	| instSpec classFormat numSlots classIndex newObj |
+	<returnMismatch: #nilAsZero because: 'nil (0) when the allocation fails; the callers test isNil'>
 	classFormat := self formatOfClassSafe: classObj.
 	classFormat == -1 ifTrue:
 		[self primitiveFailFor: PrimErrBadReceiver. "no format"
@@ -9487,6 +9504,7 @@ SpurMemoryManager >> maybeMethodClassOf: methodObj seemsToBeInstantiating: forma
 { #category : 'interpreter access' }
 SpurMemoryManager >> maybeSplObj: index [
 	<api>
+	<returnMismatch: #nilAsZero because: 'nil (0) out of range; the callers test isNil (and nilObj)'>
 	"Answer one of the objects in the SpecialObjectsArray, if in range, otherwise answer nil."
 	^index < (self numSlotsOf: specialObjectsOop) ifTrue:
 		[self fetchPointer: index ofObject: specialObjectsOop]
@@ -9647,6 +9665,7 @@ SpurMemoryManager >> mournQueue: anOop [
 SpurMemoryManager >> moveToPermSpace: objOop [
 
 	<inline: false>
+	<returnMismatch: #nilAsZero because: 'nil (0) when the move fails; primitiveMoveToPermSpace tests the failure'>
 	| newObj |
 	"Clearing the flag for all"
 	becomeEffectsFlags := 0.
@@ -9929,6 +9948,7 @@ SpurMemoryManager >> nilUnmarkedWeaklingSlotsIn: aWeakling [
 { #category : 'class table' }
 SpurMemoryManager >> noCheckClassAtIndex: classIndex [
 	| classTablePage |
+	<returnMismatch: #nilAsZero because: 'nil (0) for a class table page that does not exist; lookupAddress: tests both nil and nilObj'>
 	classTablePage := self fetchPointer: classIndex >> self classTableMajorIndexShift
 							ofObject: hiddenRootsObj.
 	classTablePage = nilObj ifTrue:
@@ -10670,6 +10690,7 @@ SpurMemoryManager >> pop: nItems thenPush: oop [
 { #category : 'obj stacks' }
 SpurMemoryManager >> popObjStack: objStack [
 	| topx top nextPage myx |
+	<returnMismatch: #nilAsZero because: 'nil (0) for an empty stack; the callers test notNil'>
 	self eassert: [self isValidObjStack: objStack].
 	topx := self fetchPointer: ObjStackTopx ofObject: objStack.
 	topx = 0 ifTrue:
@@ -13318,6 +13339,7 @@ SpurMemoryManager >> topOfObjStack: objStack [
 	| topx |
 	"This assert is tricky.  push:onObjStack: may call topOfObjStack: just after pushing an
 	 empty page on the stack, and will ask if the second page is valid."
+	<returnMismatch: #nilAsZero because: 'nil (0) for an empty stack; the callers compare it with an object'>
 	self eassert: [self isValidObjStackPage: objStack
 					myIndex: (self fetchPointer: ObjStackMyx ofObject: objStack)
 					firstPage: (objStack = (self fetchPointer: (self fetchPointer: ObjStackMyx ofObject: objStack) ofObject: hiddenRootsObj))].

@@ -19,6 +19,7 @@ StackInterpreterPrimitives class >> mustBeGlobalInFile: var [
 { #category : 'initialization' }
 StackInterpreterPrimitives >> allocateParameters: anInteger using: allocationBlock [
 	<inline: #always>
+	<returnMismatch: #nilAsZero because: 'NULL when there are no parameters; the callouts do not index it then'>
 
 	anInteger = 0 ifTrue: [ ^ nil ].
 
@@ -4162,6 +4163,7 @@ StackInterpreterPrimitives >> writeAddress: anOop to: aValue [
 
 	<api>
 	<var: #aValue type: #'void *'>
+	<returnMismatch: #nilAsZero because: 'nil (0) after a failure; the callers ignore the value'>
 
 	(objectMemory is: anOop KindOfClass: objectMemory classExternalAddress)
 		ifFalse: [ self primitiveFail. ^ nil ].

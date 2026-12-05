@@ -824,6 +824,7 @@ SpurGenerationScavenger >> nextCorpseOrNil: corpse [
 	"corpse is the corpse of a weak array that has been added to the weakList.
 	 Answer the next object on the list, or nil if none."
 	| listOffset |
+	<returnMismatch: #nilAsZero because: 'nil (0) after the last corpse; the callers loop while notNil'>
 	self assert: (manager isYoung: corpse).
 	listOffset := self nextCorpseOffset: corpse.
 	^listOffset ~= 0 ifTrue:
