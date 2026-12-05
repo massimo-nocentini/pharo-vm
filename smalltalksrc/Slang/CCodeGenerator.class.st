@@ -221,10 +221,15 @@ CCodeGenerator >> addMethodFor: aClass selector: selector [
 	method := aClass compiledMethodAt: selector.
 	(method pragmaAt: #doNotGenerate) ifNotNil:
 		["only remove a previous method if this one overrides it, i.e. this is a subclass method.
-		 If the existing method is in a different hierarchy this method must be merely a redeirect."
+		 If the existing method is in a different hierarchy this method must be merely a redeirect.
+		 A previous method translated from another selector is not overridden: it is a SmartSyntax
+		 primitive whose C name is this selector (e.g. MIDIPlugin>>#primitiveMIDIParameterGet:, named
+		 primitiveMIDIParameterGet, and its simulation stub #primitiveMIDIParameterGet).  Removing it
+		 made the C depend on the order of the selectors of the class (identity hashes)."
 		 (methods at: selector ifAbsent: []) ifNotNil:
 			[:tm|
-			(aClass includesBehavior: tm definingClass) ifTrue:
+			((aClass includesBehavior: tm definingClass)
+			 and: [tm smalltalkSelector == selector]) ifTrue:
 				[self removeMethodForSelector: selector]].
 		 ^nil].
 	method isSubclassResponsibility ifTrue:
