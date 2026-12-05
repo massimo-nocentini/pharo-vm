@@ -2064,7 +2064,7 @@ jobs:
           status=0
           sh tests/libgit2/https-clone.sh "$RUNNER_TEMP/vm/pharo" "$(echo "$RUNNER_TEMP"/batteries/*.image)" > "$RUNNER_TEMP/batteries.txt" 2>&1 || status=$?
           cat "$RUNNER_TEMP/batteries.txt"
-          { grep '^\(ok\|FAIL\) ' "$RUNNER_TEMP/batteries.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} batteries: /" >> "$GITHUB_STEP_SUMMARY"
+          { grep '^\(ok\|FAIL\)[ :]' "$RUNNER_TEMP/batteries.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} batteries: /" >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
       - name: Clone over https on the Bloc image
@@ -2073,7 +2073,7 @@ jobs:
           status=0
           sh tests/libgit2/https-clone.sh "$RUNNER_TEMP/vm/pharo" "$(echo "$RUNNER_TEMP"/bloc/*.image)" > "$RUNNER_TEMP/bloc.txt" 2>&1 || status=$?
           cat "$RUNNER_TEMP/bloc.txt"
-          { grep '^\(ok\|FAIL\) ' "$RUNNER_TEMP/bloc.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} Bloc: /" >> "$GITHUB_STEP_SUMMARY"
+          { grep '^\(ok\|FAIL\)[ :]' "$RUNNER_TEMP/bloc.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} Bloc: /" >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
   wasm:
