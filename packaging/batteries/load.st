@@ -66,8 +66,10 @@ asks whether to load the new versions over them (MCMergeOrLoadWarning), and the 
 would keep the methods of the image).  Any other warning is printed and resumed.  Any error stops the script with
 exit status 1, before the image is saved.  After the load: the fork's RTree must be there (RTNaryTreeCollection,
 and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons, the standard fonts
-Google Sans Flex and Google Sans Code (GoogleSansFonts isDefault), no load may leave a new
-Undeclared variable, and one line per repository gives what was loaded:
+Google Sans Flex and Google Sans Code (GoogleSansFonts isDefault), LGitLibrary>>#initializeStructures must be the
+override of VM-Plugins-Primitives-Overrides-LibGit (VMPluginsPrimitives' group Overrides: the layouts of the LGit
+structures computed again when the image starts under another libgit2 than the one it was built on, docs/CairoStack.md),
+no load may leave a new Undeclared variable, and one line per repository gives what was loaded:
 
 	Batteries project <name> <repository> groups <groups>
 	Batteries repository <name> <remote> <branch> <commit>     (the clones of Iceberg: github:// repositories)
@@ -186,6 +188,16 @@ line value: 'Batteries: installed PharoBatteries-Welcome' ]
 (MCWorkingCopy allWorkingCopies select: [ :copy |
 	(copy packageName beginsWith: 'RTree') or: [ copy packageName beginsWith: 'Roassal' ] ])
 		do: [ :copy | copy modified ifTrue: [ fail value: copy packageName , ' is modified after the load' ] ].
+
+"BEGIN libgit2 layouts.  The override of LGitLibrary>>#initializeStructures (VM-Plugins-Primitives-Overrides-LibGit of
+ VMPluginsPrimitives, in its group Overrides, Pharo 13 to 15): the image is built on a VM whose libgit2 is 1.4 and runs on
+ VMs whose libgit2 is 1.9, and without it its LGit structures keep the layouts of 1.4 (a 408-byte LGitCloneOptions,
+ into which git_clone_options_init of 1.9 writes 416 bytes: the first https clone aborts the VM in free())"
+(LGitLibrary >> #initializeStructures) package name = 'VM-Plugins-Primitives-Overrides-LibGit'
+	ifFalse: [ fail value: 'LGitLibrary>>#initializeStructures is not the one of VM-Plugins-Primitives-Overrides-LibGit (the group Overrides of VMPluginsPrimitives)' ].
+line value: 'Batteries: LGitLibrary>>#initializeStructures of VM-Plugins-Primitives-Overrides-LibGit, layouts of libgit2 '
+	, ((Smalltalk at: #VMPrimitiveLibGitOverrides) structuresVersion ifNil: [ 'none (no libgit2)' ] ifNotNil: [ :version | '.' join: (version collect: [ :each | each printString ]) ]).
+"END libgit2 layouts"
 
 "The icons of the UI: the Material Symbols, in gray (ThemeIcons current would load the default pack when none is)"
 ((ThemeIcons classVarNamed: #Current) ifNil: [ '' ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
