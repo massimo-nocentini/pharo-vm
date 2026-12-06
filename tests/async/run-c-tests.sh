@@ -3,7 +3,7 @@
 # include/pharovm/asyncJobs.h); no VM, image or build tree
 #
 #   sh tests/async/run-c-tests.sh [--only LANES] [--build DIR] [--emsdk DIR]
-#                                 [--mingw-headers DIR] [--seconds N] [--rounds N]
+#                                 [--mingw-headers DIR] [--zstd DIR] [--seconds N] [--rounds N]
 #
 # asyncTest.c is linked with sqAsyncJobs.c alone (its signalSemaphoreWithIndex
 # is a stub), the calling thread playing the VM thread.  The lanes:
@@ -37,7 +37,12 @@
 #              functions of winpthreads (that package has none), -Wall -Wextra
 #              -Werror: the core's object must carry exactly the 15 async_*
 #              '-export:' directives (llvm-readobj --coff-directives), and a
-#              plugin's object that calls them none
+#              plugin's object that calls them none; and the AsyncJobsPlugin
+#              (plugins/AsyncJobsPlugin, with the VM's headers and
+#              tests/semtable/include for the generated config.h), whose
+#              object must export its primitives and no async_* function;
+#              with --zstd DIR (a zstd 1.6.0 tree), the ZstdPlugin's glue and
+#              engine too, the same way
 #   semtable   tests/semtable/run.sh (the external semaphore table that the
 #              pool's threads signal, WP-A2): TSan and ASan
 #
@@ -46,6 +51,7 @@
 #                    --mingw-headers or $ASYNC_MINGW_HEADERS, fork, forksig and signals off
 #                    Linux and macOS, are skipped unless named)
 #   --build DIR      where to build (kept); default: a temporary directory, removed
+#   --zstd DIR       an unpacked zstd 1.6.0 (DIR/lib/zstd.h), for lane cross-win
 #
 # Environment: CC_CLANG (default clang), CC_GCC (default gcc).
 # Exit status 1 when a lane fails, 2 on a usage error.
@@ -54,10 +60,10 @@ TESTS=$(cd "$(dirname "$0")" && pwd) || exit 2
 ROOT=$(cd "$TESTS/../.." && pwd)
 CLANG=${CC_CLANG:-clang}
 GCC=${CC_GCC:-gcc}
-only= build= emsdk=${EMSDK:-} mingw=${ASYNC_MINGW_HEADERS:-} seconds=10 rounds=1000
+only= build= emsdk=${EMSDK:-} mingw=${ASYNC_MINGW_HEADERS:-} zstd= seconds=10 rounds=1000
 while [ $# -gt 0 ]; do
 	case $1 in
-	--only|--build|--emsdk|--mingw-headers|--seconds|--rounds)
+	--only|--build|--emsdk|--mingw-headers|--zstd|--seconds|--rounds)
 		[ $# -ge 2 ] || { echo "run-c-tests: $1 needs a value" >&2; exit 2; } ;;
 	esac
 	case $1 in
@@ -65,6 +71,7 @@ while [ $# -gt 0 ]; do
 	--build) build=$2; shift 2 ;;
 	--emsdk) emsdk=$2; shift 2 ;;
 	--mingw-headers) mingw=$2; shift 2 ;;
+	--zstd) zstd=$2; shift 2 ;;
 	--seconds) seconds=$2; shift 2 ;;
 	--rounds) rounds=$2; shift 2 ;;
 	*) echo "run-c-tests: unknown argument $1" >&2; exit 2 ;;
@@ -276,6 +283,45 @@ EOF
 			echo "-- cross-win $target: FAILED: exports '$exports' (expected the 15 '$expected'), a plugin's '$consumer'"
 			ok=1
 		fi
+		# the plugin, as plugins.cmake builds it (-Wno-ignored-qualifiers: virtualMachine.h's
+		# volatile return types, not the plugin's)
+		# shellcheck disable=SC2086
+		if ! "$CLANG" $win $STRICT -Wno-ignored-qualifiers -O2 $INC -I"$ROOT/tests/semtable/include" \
+				-I"$ROOT/include/pharovm" -I"$ROOT/include/pharovm/common" -I"$ROOT/include/pharovm/win" \
+				-c "$ROOT/plugins/AsyncJobsPlugin/src/common/AsyncJobsPlugin.c" -o "$dir/AsyncJobsPlugin.o" \
+				> "$dir/plugin.log" 2>&1; then
+			cat "$dir/plugin.log"
+			echo "-- cross-win $target: AsyncJobsPlugin.c BUILD FAILED"
+			ok=1
+			continue
+		fi
+		plugin=$("$readobj" --coff-directives "$dir/AsyncJobsPlugin.o" | tr ' ' '\n' | sed -n 's/^-export:\([^,]*\).*/\1/p' | sort | tr '\n' ' ')
+		case " $plugin" in
+		*" async_"*|" ") echo "-- cross-win $target: FAILED: AsyncJobsPlugin.o exports '$plugin'"; ok=1 ;;
+		*) echo "-- cross-win $target: AsyncJobsPlugin.c 0 warnings, exports $(echo $plugin | wc -w) functions of its own" ;;
+		esac
+		if [ -z "$zstd" ]; then
+			echo "-- cross-win $target: ZstdPlugin skipped (no --zstd)"
+			continue
+		fi
+		zp=$ROOT/plugins/ZstdPlugin
+		# shellcheck disable=SC2086
+		if ! { "$CLANG" $win $STRICT -O2 $INC -I"$zp/include/common" -I"$zstd/lib" \
+				-c "$zp/src/engine/zsEngine.c" -o "$dir/zsEngine.o" &&
+			"$CLANG" $win $STRICT -Wno-ignored-qualifiers -O2 $INC -I"$ROOT/tests/semtable/include" \
+				-I"$ROOT/include/pharovm" -I"$ROOT/include/pharovm/common" -I"$ROOT/include/pharovm/win" \
+				-I"$zp/include/common" -I"$zstd/lib" -c "$zp/src/common/ZstdPlugin.c" -o "$dir/ZstdPlugin.o"; } \
+				> "$dir/zstd.log" 2>&1; then
+			cat "$dir/zstd.log"
+			echo "-- cross-win $target: ZstdPlugin BUILD FAILED"
+			ok=1
+			continue
+		fi
+		plugin=$("$readobj" --coff-directives "$dir/ZstdPlugin.o" | tr ' ' '\n' | sed -n 's/^-export:\([^,]*\).*/\1/p' | sort | tr '\n' ' ')
+		case " $plugin" in
+		*" async_"*|*" zs_"*|" ") echo "-- cross-win $target: FAILED: ZstdPlugin.o exports '$plugin'"; ok=1 ;;
+		*) echo "-- cross-win $target: ZstdPlugin.c and zsEngine.c 0 warnings, the glue exports $(echo $plugin | wc -w) functions of its own" ;;
+		esac
 	done
 	return $ok
 }

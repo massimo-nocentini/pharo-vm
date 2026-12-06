@@ -58,6 +58,12 @@
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#ifdef _WIN32
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# include <windows.h>			/* Sleep, as heartbeat.c */
+#endif
 
 #include "sqConfig.h"			/* Configuration options */
 #include "virtualMachine.h"		/* The virtual machine proxy definition */
@@ -230,10 +236,15 @@ probeStep(void *data, const AsyncStepContext *ctx)
 				for (int i = 0; i < 1000; i++)
 					sink += (uint64_t)i;
 		} else if (stepEnd > now) {
+#ifdef _WIN32
+			/* whole milliseconds, rounded up (a step is at most 1 ms) */
+			Sleep((DWORD)((stepEnd - now + 999999) / 1000000));
+#else
 			struct timespec ts = { (time_t)((stepEnd - now) / 1000000000), (long)((stepEnd - now) % 1000000000) };
 
 			while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
 				;
+#endif
 		}
 		now = async_now_ns();
 		async_set_progress(ctx, (now - probe->start) / 1000);
