@@ -1179,6 +1179,17 @@ testSink(void)
 	fake_set_budget(-1);
 	CHECK(a.code == 0 && a.value == op && fake_is_int(fake_slot(op, OP_ARGS)) && cbk_core_live() == 1,
 	      "still no room: the op answered again, still pending");
+	/* the wideProto replaced before the request is made on the VM stack:
+	   refused as for any resend (agy's w4 review, A3), the op pending */
+	{
+		sqInt proto = fake_slot(op, OP_WIDE);
+
+		fake_set_slot(op, OP_WIDE, fake_bytes(fakeByteArray, "", 0));
+		a = fake_call(pSink, 6, args);
+		CHECK(a.code == PrimErrBadArgument && cbk_core_live() == 1 && fake_is_int(fake_slot(op, OP_ARGS)),
+		      "a request without room, the wideProto replaced: PrimErrBadArgument, the op pending (%ld)", (long)a.code);
+		fake_set_slot(op, OP_WIDE, proto);
+	}
 	a = run(pSink, 6, args, op, answerI, NULL);
 	CHECK(a.code == 0 && fake_int_value(a.value) == 10 && cbk_core_live() == 0,
 	      "room again: the request made on the VM stack, the sink goes on to its end");

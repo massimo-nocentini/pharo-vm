@@ -943,6 +943,13 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 			   loses the outer writes, agy u6 A2), as a close would */
 			return failRun(PrimErrInappropriate);
 		}
+		if (wideClass(op) < 0) {
+			/* the op's wideProto replaced (or forwarded) while a block ran:
+			   the wide text of this request's answer, and of the next
+			   requests, would arrive as ByteArrays (agy u6 A10); checked
+			   before the request is made here too (agy's w4 review, A3) */
+			return failRun(PrimErrBadArgument);
+		}
 		if (notMade) {
 			/* the request's objects, which the operation's stack could not
 			   make: here, now that the image collected or grew memory */
@@ -955,12 +962,6 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 		if (!vm->isIntegerObject(seqOop)
 		    || (uint64_t)vm->integerValueOf(seqOop) != (seq & (uint64_t)SMALLINTEGER_MAX)) {
 			return failRun(PrimErrInappropriate);
-		}
-		if (wideClass(op) < 0) {
-			/* the op's wideProto replaced (or forwarded) while a block ran:
-			   the wide text of this request's answer, and of the next
-			   requests, would arrive as ByteArrays (agy u6 A10) */
-			return failRun(PrimErrBadArgument);
 		}
 		if (!destinationsOk(k, op, c)) {
 			/* forwarders: the VM follows them and retries; anything else
