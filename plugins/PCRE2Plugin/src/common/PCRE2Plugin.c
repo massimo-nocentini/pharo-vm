@@ -12,13 +12,24 @@
  *   1. the argument count                       PrimErrBadNumArgs
  *   2. the handle is a SmallInteger             PrimErrBadArgument
  *      and a live code                          PrimErrNotFound
- *   3. the kinds of the objects, the exact class of every object the
- *      primitive writes (glue-2), and every object it writes differs
- *      from every other argument (R8)            PrimErrBadArgument
+ *   3. the kinds and the exact classes of the objects, the ones the
+ *      image passes (glue-2 for what a primitive writes, the same parity
+ *      for what it reads), and every object it writes differs from every
+ *      other argument (R8)                      PrimErrBadArgument
  *   4. the integers are SmallIntegers in range  PrimErrBadArgument
  *      offsets and resume state in range        PrimErrBadIndex
  *   5. the destinations are mutable             PrimErrNoModification
  *      and large enough                         PrimErrBadArgument
+ * The classes (docs/PCRE2.md, "Primitive contract", lists every argument):
+ * a pattern, a subject or a replacement is a ByteString, a ByteSymbol or a
+ * ByteArray (8-bit units) or a WideString or a WideSymbol (32-bit units);
+ * the context and the limits, compile's info, scan's buffer and
+ * substitute's state are WordArrays; substitute's dest is a ByteString or a
+ * ByteArray for an 8-bit code, a WideString for a 32-bit one; the name
+ * table's destination and the bytes of the UTF-8 count and skip are
+ * ByteArrays; handles, modes, options, offsets, counts and budgets are
+ * SmallIntegers.  Exactly those classes, no subclass: pcre2.st converts
+ * anything else before the call (PCRE2Primitives class>>units:).
  * Input word arrays (context, limits, the header's input slots, the
  * substitution state) are copied into C locals before anything is written
  * (R9); the engine checks them again (pc_*_check, then the call itself) and
@@ -194,6 +205,7 @@ typedef struct {
 	void *base;
 	size_t units;
 	int words;
+	int isByteArray;	/* a ByteArray (textUnitsOf only) */
 } Units;
 
 static int
@@ -202,6 +214,7 @@ unitsOf(sqInt oop, int bytesTaken, int wordsTaken, Units *u)
 	u->oop = oop;
 	u->base = NULL;
 	u->units = 0;
+	u->isByteArray = 0;
 	if (interpreterProxy->isIntegerObject(oop)) {
 		return 0;
 	}
@@ -221,6 +234,22 @@ unitsOf(sqInt oop, int bytesTaken, int wordsTaken, Units *u)
 	return u->units == 0 || u->base != NULL;
 }
 
+/* The units of oop, whose exact class the caller checked: of 8-bit units
+   (words 0: ByteString, ByteArray) or of 32-bit units (words 1: WordArray,
+   WideString).  The class decides the format, so isBytes and isWords are
+   not asked again: the common classes cost no more proxy calls than
+   unitsOf did before the classes were checked. */
+static int
+knownUnitsOf(sqInt oop, int words, Units *u)
+{
+	u->oop = oop;
+	u->words = words;
+	u->isByteArray = 0;
+	u->units = (size_t)interpreterProxy->byteSizeOf(oop) / (words ? 4 : 1);
+	u->base = interpreterProxy->firstIndexableField(oop);
+	return u->units == 0 || u->base != NULL;
+}
+
 /* A words object of at least min units */
 static int
 wordsOf(sqInt oop, size_t min, Units *u)
@@ -228,16 +257,71 @@ wordsOf(sqInt oop, size_t min, Units *u)
 	return unitsOf(oop, 0, 1, u) && u->units >= min;
 }
 
-/* An output word array (compile's info, scan's buffer, substitute's
-   state): a WordArray exactly, of at least min units (glue-2, as
-   SQLitePlugin's wordsAt).  The proxy has no classWordArray, so the class
-   is checked by its name (isMemberOf: the exact class, no subclass); any
-   other words object (a WideSymbol, a BoxedFloat64, a Bitmap, a WideString)
-   is refused, since the glue would overwrite it. */
+/* A word array, input or output (compile's context and info, the limits
+   of scan and substitute, scan's buffer, substitute's state): a WordArray
+   exactly, of at least min units (glue-2, as SQLitePlugin's wordsAt).  The
+   proxy has no classWordArray, so the class is checked by its name
+   (isMemberOf: the exact class, no subclass); any other words object (a
+   WideSymbol, a BoxedFloat64, a Bitmap, a WideString) is refused: the glue
+   would overwrite an output, and an input of another class is not what the
+   image passes. */
 static int
 wordArrayOf(sqInt oop, size_t min, Units *u)
 {
 	return wordsOf(oop, min, u) && interpreterProxy->isMemberOf(oop, (char *)"WordArray");
+}
+
+/* A word array of the class of known, a WordArray that wordArrayOf
+   accepted in the same call: the same check without comparing the class's
+   name again (no object moves during a call) */
+static int
+sameWordArrayOf(sqInt oop, size_t min, const Units *known, Units *u)
+{
+	return interpreterProxy->fetchClassOf(oop) == interpreterProxy->fetchClassOf(known->oop)
+	    && knownUnitsOf(oop, 1, u) && u->units >= min;
+}
+
+/* Text read by the engine (a pattern, a subject, a replacement), of the
+   classes the image passes: a ByteString (the proxy's classString), a
+   ByteArray or a ByteSymbol for 8-bit units, a WideString or a WideSymbol
+   for 32-bit units (by name: the proxy has no class for them), exactly, as
+   SQLitePlugin's TEXT; a subclass, a LargePositiveInteger, a BoxedFloat64,
+   a WordArray, a Bitmap or any other bytes or words object is refused.  The
+   common classes are compared first, the names only after them; wideString
+   is 0 or the class WideString, known from another argument of the call
+   (substitute's 32-bit dest), which spares the name. */
+static int
+textUnitsOf(sqInt oop, sqInt wideString, Units *u)
+{
+	sqInt cls = interpreterProxy->fetchClassOf(oop);
+
+	if (cls == interpreterProxy->classString()) {
+		return knownUnitsOf(oop, 0, u);
+	}
+	if (cls == interpreterProxy->classByteArray()) {
+		if (!knownUnitsOf(oop, 0, u)) {
+			return 0;
+		}
+		u->isByteArray = 1;
+		return 1;
+	}
+	if (wideString != 0 && cls == wideString) {
+		return knownUnitsOf(oop, 1, u);
+	}
+	if (!unitsOf(oop, 1, 1, u)) {
+		return 0;
+	}
+	return u->words ? interpreterProxy->isMemberOf(oop, (char *)"WideString")
+	                      || interpreterProxy->isMemberOf(oop, (char *)"WideSymbol")
+	                : interpreterProxy->isMemberOf(oop, (char *)"ByteSymbol");
+}
+
+/* A ByteArray exactly (the name table's destination, the bytes of the
+   UTF-8 count and skip) */
+static int
+byteArrayOf(sqInt oop, Units *u)
+{
+	return interpreterProxy->fetchClassOf(oop) == interpreterProxy->classByteArray() && knownUnitsOf(oop, 0, u);
 }
 
 /* Substitute's destination, of the classes the image makes (glue-2): for
@@ -252,11 +336,8 @@ destinationOf(sqInt oop, int width, Units *u)
 	if (width == 32) {
 		return unitsOf(oop, 0, 1, u) && interpreterProxy->isMemberOf(oop, (char *)"WideString");
 	}
-	if (!unitsOf(oop, 1, 0, u)) {
-		return 0;
-	}
 	cls = interpreterProxy->fetchClassOf(oop);
-	return cls == interpreterProxy->classString() || cls == interpreterProxy->classByteArray();
+	return (cls == interpreterProxy->classString() || cls == interpreterProxy->classByteArray()) && knownUnitsOf(oop, 0, u);
 }
 
 /* A pattern, subject or replacement for the engine */
@@ -268,7 +349,7 @@ textOf(const Units *u)
 	t.units = u->base;
 	t.length = u->units;
 	t.wide = u->words;
-	t.isByteArray = !u->words && interpreterProxy->fetchClassOf(u->oop) == interpreterProxy->classByteArray();
+	t.isByteArray = u->isByteArray;
 	t.readOnly = interpreterProxy->isOopImmutable(u->oop) != 0;
 	return t;
 }
@@ -481,10 +562,11 @@ primitiveStatistics(void)
 /*	PCRE2Primitives class>>primCompile: pattern mode: mode options: options
 		context: contextWords info: infoWords
 	<primitive: 'primitiveCompile' module: 'PCRE2Plugin' error: ec>
-	pattern: a bytes or words object; mode: 0 latin1, 1 utf8, 2 wide,
-	3 utf32; options: PCRE2's compile option bits the plugin allows;
-	contextWords: a words object of at least 8 units (newline, bsr, max
-	pattern length, parentheses nesting limit, extra options, JIT, 0, 0);
+	pattern: a ByteString, ByteSymbol or ByteArray, or a WideString or
+	WideSymbol (exactly); mode: 0 latin1, 1 utf8, 2 wide, 3 utf32; options:
+	PCRE2's compile option bits the plugin allows; contextWords: a WordArray
+	(exactly) of at least 8 units (newline, bsr, max pattern length,
+	parentheses nesting limit, extra options, JIT, 0, 0);
 	infoWords: a mutable WordArray (exactly) of at least 16 units, distinct
 	from pattern and contextWords, written at return.  Answer a handle
 	(>= 2^56), or a status: 1 over budget, 2 table full, 3 not
@@ -501,9 +583,9 @@ primitiveCompile(void)
 	if (interpreterProxy->methodArgumentCount() != 5) {
 		return fail(PrimErrBadNumArgs);
 	}
-	if (!unitsOf(interpreterProxy->stackValue(4), 1, 1, &pattern)
-	    || !wordsOf(interpreterProxy->stackValue(1), PC_CONTEXT_WORDS, &context)
-	    || !wordArrayOf(interpreterProxy->stackValue(0), 0, &info)
+	if (!wordArrayOf(interpreterProxy->stackValue(0), 0, &info)
+	    || !sameWordArrayOf(interpreterProxy->stackValue(1), PC_CONTEXT_WORDS, &info, &context)
+	    || !textUnitsOf(interpreterProxy->stackValue(4), 0, &pattern)
 	    || info.oop == pattern.oop || info.oop == context.oop) {
 		return fail(PrimErrBadArgument);
 	}
@@ -535,14 +617,15 @@ primitiveCompile(void)
 /*	PCRE2Primitives class>>primScan: handle subject: subject from: start
 		options: matchOptions limits: limitsWords max: maxMatches into: buffer
 	<primitive: 'primitiveScan' module: 'PCRE2Plugin' error: ec>
-	Find up to maxMatches matches of the code in subject from start (0-based
-	code units): the records from buffer[12] (pairs of offsets per match),
-	the header buffer[0..11] written at return (its slots [6], window size,
-	and [8], resume flag, are read at entry).  limitsWords: a words object of
-	at least 8 units, read at entry.  buffer: a mutable WordArray (exactly)
-	of at least 12 + maxMatches * 2 * pairs units, distinct from subject and
-	limitsWords.  Answer 0 END, 1 FULL, 2 INCOMPLETE, or a negative PCRE2
-	code. */
+	Find up to maxMatches matches of the code in subject (of the classes of
+	a pattern, bytes only for an 8-bit code) from start (0-based code
+	units): the records from buffer[12] (pairs of offsets per match), the
+	header buffer[0..11] written at return (its slots [6], window size, and
+	[8], resume flag, are read at entry).  limitsWords: a WordArray
+	(exactly) of at least 8 units, read at entry.  buffer: a mutable
+	WordArray (exactly) of at least 12 + maxMatches * 2 * pairs units,
+	distinct from subject and limitsWords.  Answer 0 END, 1 FULL,
+	2 INCOMPLETE, or a negative PCRE2 code. */
 EXPORT(sqInt)
 primitiveScan(void)
 {
@@ -560,9 +643,9 @@ primitiveScan(void)
 	if (!handleAt(6, &handle, &width, &pairs)) {
 		return 0;
 	}
-	if (!unitsOf(interpreterProxy->stackValue(5), 1, 1, &subject)
-	    || !wordsOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &limits)
-	    || !wordArrayOf(interpreterProxy->stackValue(0), PC_HEADER_WORDS, &buffer)
+	if (!wordArrayOf(interpreterProxy->stackValue(0), PC_HEADER_WORDS, &buffer)
+	    || !sameWordArrayOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &buffer, &limits)
+	    || !textUnitsOf(interpreterProxy->stackValue(5), 0, &subject)
 	    || buffer.oop == subject.oop || buffer.oop == limits.oop
 	    || (width == 8 && subject.words)) {
 		return fail(PrimErrBadArgument);
@@ -598,10 +681,11 @@ primitiveScan(void)
 		into: dest state: stateWords
 	<primitive: 'primitiveSubstitute' module: 'PCRE2Plugin' error: ec>
 	Replace the matches of the code in subject with PCRE2's expansion of
-	replacement, into dest (a ByteString or a ByteArray for an 8-bit code, a
-	WideString for a 32-bit one, exactly), resuming from stateWords (a
-	mutable WordArray, exactly, of at least 12 units, read at entry, written
-	at return).  dest and stateWords differ
+	replacement (both of the classes of a pattern, bytes only for an 8-bit
+	code; limitsWords a WordArray, exactly), into dest (a ByteString or a
+	ByteArray for an 8-bit code, a WideString for a 32-bit one, exactly),
+	resuming from stateWords (a mutable WordArray, exactly, of at least 12
+	units, read at entry, written at return).  dest and stateWords differ
 	from each other and from every other argument.  Answer 0 END (dest[0,
 	state[3]) is the result), 1 OVERFLOW (grow dest to at least state[3] +
 	state[5], keep what is written, call again), 2 INCOMPLETE (call again),
@@ -613,6 +697,7 @@ primitiveSubstitute(void)
 	uint32_t lim[PC_LIMIT_WORDS], stateIn[PC_STATE_WORDS], stateOut[PC_STATE_WORDS], options, pairs;
 	int64_t handle;
 	pc_text text, repl;
+	sqInt wideString;
 	int width, status;
 
 	if (interpreterProxy->methodArgumentCount() != 7) {
@@ -621,11 +706,16 @@ primitiveSubstitute(void)
 	if (!handleAt(6, &handle, &width, &pairs)) {
 		return 0;
 	}
-	if (!unitsOf(interpreterProxy->stackValue(5), 1, 1, &subject)
-	    || !unitsOf(interpreterProxy->stackValue(4), 1, 1, &replacement)
-	    || !wordsOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &limits)
-	    || !destinationOf(interpreterProxy->stackValue(1), width, &dest)
-	    || !wordArrayOf(interpreterProxy->stackValue(0), PC_STATE_WORDS, &state)
+	/* the destination first: for a 32-bit code its class is WideString,
+	   which spares the name of a WideString subject or replacement */
+	if (!destinationOf(interpreterProxy->stackValue(1), width, &dest)) {
+		return fail(PrimErrBadArgument);
+	}
+	wideString = width == 32 ? interpreterProxy->fetchClassOf(dest.oop) : 0;
+	if (!wordArrayOf(interpreterProxy->stackValue(0), PC_STATE_WORDS, &state)
+	    || !sameWordArrayOf(interpreterProxy->stackValue(2), PC_LIMIT_WORDS, &state, &limits)
+	    || !textUnitsOf(interpreterProxy->stackValue(5), wideString, &subject)
+	    || !textUnitsOf(interpreterProxy->stackValue(4), wideString, &replacement)
 	    || dest.oop == subject.oop || dest.oop == replacement.oop || dest.oop == limits.oop
 	    || dest.oop == state.oop || state.oop == subject.oop || state.oop == replacement.oop
 	    || state.oop == limits.oop || (width == 8 && (subject.words || replacement.words))) {
@@ -707,8 +797,7 @@ primitiveNameTable(void)
 	}
 	/* a ByteArray exactly (SPEC 3.9.6): the raw table must not land in a
 	   ByteString, a LargePositiveInteger or another bytes object (glue-2) */
-	if (!unitsOf(interpreterProxy->stackValue(0), 1, 0, &bytes)
-	    || interpreterProxy->fetchClassOf(bytes.oop) != interpreterProxy->classByteArray()) {
+	if (!byteArrayOf(interpreterProxy->stackValue(0), &bytes)) {
 		return fail(PrimErrBadArgument);
 	}
 	if (interpreterProxy->isOopImmutable(bytes.oop)) {
@@ -747,8 +836,9 @@ primitiveErrorMessage(void)
 
 /*	PCRE2Primitives class>>primUtf8Count: bytes from: a to: b
 	<primitive: 'primitiveUtf8Count' module: 'PCRE2Plugin' error: ec>
-	Answer the number of UTF-8 characters of bytes[a, b) (0-based, 0 <= a
-	<= b <= size): valid sequences, and each byte that does not start one. */
+	Answer the number of UTF-8 characters of bytes[a, b) (bytes a ByteArray
+	exactly; 0-based, 0 <= a <= b <= size): valid sequences, and each byte
+	that does not start one. */
 EXPORT(sqInt)
 primitiveUtf8Count(void)
 {
@@ -758,7 +848,7 @@ primitiveUtf8Count(void)
 	if (interpreterProxy->methodArgumentCount() != 3) {
 		return fail(PrimErrBadNumArgs);
 	}
-	if (!unitsOf(interpreterProxy->stackValue(2), 1, 0, &bytes)) {
+	if (!byteArrayOf(interpreterProxy->stackValue(2), &bytes)) {
 		return fail(PrimErrBadArgument);
 	}
 	if (!smallIntegerAt(1, &a) || !smallIntegerAt(0, &b)) {
@@ -772,8 +862,8 @@ primitiveUtf8Count(void)
 
 /*	PCRE2Primitives class>>primUtf8Skip: bytes from: a count: n
 	<primitive: 'primitiveUtf8Skip' module: 'PCRE2Plugin' error: ec>
-	Answer the byte offset after skipping n UTF-8 characters of bytes from
-	a (0-based; stops at the end). */
+	Answer the byte offset after skipping n UTF-8 characters of bytes (a
+	ByteArray exactly) from a (0-based; stops at the end). */
 EXPORT(sqInt)
 primitiveUtf8Skip(void)
 {
@@ -783,7 +873,7 @@ primitiveUtf8Skip(void)
 	if (interpreterProxy->methodArgumentCount() != 3) {
 		return fail(PrimErrBadNumArgs);
 	}
-	if (!unitsOf(interpreterProxy->stackValue(2), 1, 0, &bytes)) {
+	if (!byteArrayOf(interpreterProxy->stackValue(2), &bytes)) {
 		return fail(PrimErrBadArgument);
 	}
 	if (!smallIntegerAt(1, &a) || !smallIntegerAt(0, &n) || n < 0) {
