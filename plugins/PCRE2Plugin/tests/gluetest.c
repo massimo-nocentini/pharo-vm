@@ -1854,7 +1854,12 @@ main(int argc, char **argv)
 	checkCallouts();
 	checkRandom(rounds);
 	section = "G1 module";
+	/* the class WideString, compared by identity once found by name, is
+	   one GC root of the plugin until its shutdown (agy's review of
+	   workflow 5, cbkit A2) */
+	CHECK(fake_gc_roots() == 1, "the class WideString held as one GC root (%d)", fake_gc_roots());
 	CHECK(shutdown() == 1, "shutdownModule");
+	CHECK(fake_gc_roots() == 0, "no GC root after shutdownModule (%d)", fake_gc_roots());
 #ifdef PC_TESTING
 	CHECK(pc_test_tracker_live() == 0, "%zu bytes still tracked after shutdownModule", pc_test_tracker_live());
 	CHECK(pc_test_reentrancy_check() == 0, "nested engine calls");

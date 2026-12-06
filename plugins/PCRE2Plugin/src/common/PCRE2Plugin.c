@@ -154,6 +154,15 @@ initialiseModule(void)
 	return 1;
 }
 
+/* The class WideString, once an object of it was found by name: then
+   compared by identity, as classString is, right after it and before the
+   format (agy's review of workflow 5, cbkit A2: the name's comparison and
+   the format's tests at every scan of a WideString cost 3 to 4 % on short
+   searches).  A GC root of the VM (addGCRoot), so that it follows the
+   class when a compaction moves it; 0 until then. */
+static sqInt wideStringClass;
+static int wideStringRooted;
+
 /* Refused while a scan with callouts is live: its stack runs the plugin */
 EXPORT(sqInt)
 shutdownModule(void)
@@ -162,6 +171,11 @@ shutdownModule(void)
 		return 0;
 	}
 	pc_shutdown();
+	if (wideStringRooted) {
+		interpreterProxy->removeGCRoot(&wideStringClass);
+		wideStringRooted = 0;
+		wideStringClass = 0;
+	}
 	return 1;
 }
 
@@ -304,6 +318,24 @@ sameWordArrayOf(sqInt oop, size_t min, const Units *known, Units *u)
 	    && knownUnitsOf(oop, 1, u) && u->units >= min;
 }
 
+/* Whether oop, a words object of class cls, is a WideString exactly */
+static int
+isWideString(sqInt oop, sqInt cls)
+{
+	if (wideStringRooted && cls == wideStringClass) {
+		return 1;
+	}
+	if (!interpreterProxy->isMemberOf(oop, (char *)"WideString")) {
+		return 0;
+	}
+	if (!wideStringRooted) {
+		/* an oop in the variable before it is a root */
+		wideStringClass = cls;
+		wideStringRooted = interpreterProxy->addGCRoot(&wideStringClass) != 0;
+	}
+	return 1;
+}
+
 /* Text read by the engine (a pattern, a subject, a replacement), of the
    classes the image passes: a ByteString (the proxy's classString), a
    ByteArray or a ByteSymbol for 8-bit units, a WideString or a WideSymbol
@@ -321,6 +353,10 @@ textUnitsOf(sqInt oop, sqInt wideString, Units *u)
 	if (cls == interpreterProxy->classString()) {
 		return knownUnitsOf(oop, 0, u);
 	}
+	if (wideStringRooted && cls == wideStringClass) {
+		/* a WideString, once one was found by name: no name, no format test */
+		return knownUnitsOf(oop, 1, u);
+	}
 	if (cls == interpreterProxy->classByteArray()) {
 		if (!knownUnitsOf(oop, 0, u)) {
 			return 0;
@@ -334,8 +370,7 @@ textUnitsOf(sqInt oop, sqInt wideString, Units *u)
 	if (!unitsOf(oop, 1, 1, u)) {
 		return 0;
 	}
-	return u->words ? interpreterProxy->isMemberOf(oop, (char *)"WideString")
-	                      || interpreterProxy->isMemberOf(oop, (char *)"WideSymbol")
+	return u->words ? isWideString(oop, cls) || interpreterProxy->isMemberOf(oop, (char *)"WideSymbol")
 	                : interpreterProxy->isMemberOf(oop, (char *)"ByteSymbol");
 }
 
@@ -354,12 +389,14 @@ byteArrayOf(sqInt oop, Units *u)
 static int
 destinationOf(sqInt oop, int width, Units *u)
 {
-	sqInt cls;
+	sqInt cls = interpreterProxy->fetchClassOf(oop);
 
 	if (width == 32) {
-		return unitsOf(oop, 0, 1, u) && interpreterProxy->isMemberOf(oop, (char *)"WideString");
+		if (wideStringRooted && cls == wideStringClass) {
+			return knownUnitsOf(oop, 1, u);
+		}
+		return unitsOf(oop, 0, 1, u) && isWideString(oop, cls);
 	}
-	cls = interpreterProxy->fetchClassOf(oop);
 	return (cls == interpreterProxy->classString() || cls == interpreterProxy->classByteArray()) && knownUnitsOf(oop, 0, u);
 }
 

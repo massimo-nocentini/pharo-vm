@@ -149,4 +149,7 @@ void fake_set_session(sqInt id);
 FakeAnswer fake_call(sqInt (*primitive)(void), sqInt receiver, int nargs, const sqInt *args);
 const char *fake_last_error(void);
 
+/* the GC roots the plugin holds (addGCRoot minus removeGCRoot) */
+int fake_gc_roots(void);
+
 #endif /* PC_FAKEVM_H */

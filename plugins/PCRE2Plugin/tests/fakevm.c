@@ -495,6 +495,12 @@ fake_spur_bytes(sqInt oop)
 /*** The proxy ***/
 
 static sqInt fMinorVersion(void) { return VM_PROXY_MINOR; }
+/* addGCRoot / removeGCRoot: the fake heap never moves an object, so a root
+   is only counted (fake_gc_roots: the roots the plugin holds) */
+static int gcRoots;
+static sqInt fAddGCRoot(sqInt *varLoc) { (void)varLoc; gcRoots++; return 1; }
+static sqInt fRemoveGCRoot(sqInt *varLoc) { (void)varLoc; gcRoots--; return 1; }
+int fake_gc_roots(void) { return gcRoots; }
 static sqInt fMajorVersion(void) { return VM_PROXY_MAJOR; }
 
 static sqInt
@@ -849,6 +855,8 @@ fake_init(void)
 	proxy.byteSizeOf = fByteSizeOf;
 	proxy.fetchClassOf = fFetchClassOf;
 	proxy.isMemberOf = fIsMemberOf;
+	proxy.addGCRoot = fAddGCRoot;
+	proxy.removeGCRoot = fRemoveGCRoot;
 	proxy.fetchPointerofObject = fFetchPointerofObject;
 	proxy.firstIndexableField = fFirstIndexableField;
 	proxy.methodArgumentCount = fMethodArgumentCount;
