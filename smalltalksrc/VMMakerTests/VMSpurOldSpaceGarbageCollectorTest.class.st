@@ -1720,23 +1720,49 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGivesBackTheSegment
 
 { #category : 'tests' }
 VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCKeepsALargeEmptySegmentWhenLittleOtherFreeSpaceRemains [
-	"A large object became garbage in a segment of its own, and little other free space remains:
-	 the global GC keeps the segment, since giving it back would leave less than growHeadroom free
-	 (the scavenger would map a fresh segment in the same GC, sufficientSpaceAfterGC:, and an
-	 allocation primitive's GC would find no room)"
+	"An object of about one growth step became garbage in a segment of its own (larger than what
+	 the GC may keep, reclaimedSpaceToKeep, here growHeadroom, but not larger than that plus
+	 growHeadroom), and little other free space remains: the global GC keeps the segment, since
+	 giving it back would leave less than growHeadroom free (the scavenger would map a fresh
+	 segment in the same GC, sufficientSpaceAfterGC:, and an allocation primitive's GC would find
+	 no room)"
 
-	| segments obj |
+	| segments obj bigSize |
 	self fillOldSpaceWithLiveObjectsAndCollect.
 	self assert: memory totalFreeOldSpace < memory growHeadroom.
 	segments := memory segmentManager numSegments.
-	self assert: (memory growOldSpaceByAtLeast: memory growHeadroom * 3 callingOperation: 'test') notNil.
-	obj := self newOldSpaceObjectWithSlots: memory growHeadroom * 3 // memory wordSize - 2.
+	bigSize := memory growOldSpaceByAtLeast: memory growHeadroom + 64 callingOperation: 'test'.
+	self assert: bigSize > memory growHeadroom.
+	self assert: bigSize <= (memory growHeadroom * 2).
+	obj := self newOldSpaceObjectWithSlots: bigSize // memory wordSize - 64.
 	self assert: obj notNil.
 
 	memory fullGC.
 
 	self assert: memory segmentManager numSegments equals: segments + 1.
 	self assert: memory totalFreeOldSpace >= memory growHeadroom
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCGivesBackAnEmptySegmentBeyondOneGrowthStepWhenLittleOtherFreeSpaceRemains [
+	"A large object became garbage in a segment of its own, larger than what the GC may keep
+	 (reclaimedSpaceToKeep, here growHeadroom) plus growHeadroom, and little other free space
+	 remains: the global GC gives the segment back all the same (a one-off 240 MB Array must not
+	 keep its 256 MB segment mapped), even if the scavenger then maps a fresh one"
+
+	| segments obj bigSize |
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	self assert: memory totalFreeOldSpace < memory growHeadroom.
+	segments := memory segmentManager numSegments.
+	bigSize := memory growOldSpaceByAtLeast: memory growHeadroom * 3 callingOperation: 'test'.
+	self assert: bigSize > (memory growHeadroom * 2).
+	obj := self newOldSpaceObjectWithSlots: memory growHeadroom * 3 // memory wordSize - 2.
+	self assert: obj notNil.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments.
+	self assert: memory totalFreeOldSpace < memory growHeadroom
 ]
 
 { #category : 'tests' }

@@ -644,8 +644,11 @@ SpurSegmentManager >> setCanSwizzle: aValue [
 
 { #category : 'growing/shrinking memory' }
 SpurSegmentManager >> releaseEmptySegmentsLargerThan: size keepingFree: minFree [
-	"Give back every empty segment (but the first) larger than size, as long as at least minFree
-	 bytes of free old space remain.  Answer whether any went.  Sent by
+	"Give back every empty segment (but the first) larger than size: one larger than size plus
+	 growHeadroom always goes (e.g. the 256 MB segment of a one-off 240 MB Array), one up to
+	 that only as long as at least minFree bytes of free old space remain (below that, a
+	 segment of about one growth step is the free space that the next allocations use, and
+	 giving it back would only map a fresh one).  Answer whether any went.  Sent by
 	 SpurMemoryManager>>#attemptToShrink, which may keep at most size of free space."
 	<inline: false>
 	<var: #size type: #usqInt>
@@ -657,7 +660,8 @@ SpurSegmentManager >> releaseEmptySegmentsLargerThan: size keepingFree: minFree 
 	[ i > 0 ] whileTrue: [
 		seg := self addressOf: (segments at: i).
 		(seg segSize > size
-		 and: [ manager totalFreeOldSpace >= (seg segSize + minFree)
+		 and: [ (seg segSize > (size + manager growHeadroom)
+		 		or: [ manager totalFreeOldSpace >= (seg segSize + minFree) ])
 		 and: [ self isEmptySegment: seg ] ]) ifTrue: [
 			released ifFalse: [ manager checkFreeSpace: GCModeFreeSpace ].
 			manager detachFreeObject: (manager objectStartingAt: seg segStart).
