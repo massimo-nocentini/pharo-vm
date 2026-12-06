@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* VMMakerTests: the counter-review's simulator checks of the GC branch as tests (`primitiveNewMethod` after a moving GC and beyond `maxSlotsForAlloc`, `basicNewTenured: nil`, small objects on a full eden, a chunk one allocation unit too large, the snapshot's give-back).
 * VM: `Smalltalk vm parameterAt: 55 put:` (heap growth ratio) fails with PrimErrBadArgument on a negative, infinite or NaN value and keeps the ratio (-1 made every scavenge run a global GC, 17x slower; NaN none, old space grew without bound).
 * VM (GC policy, branch `pharo-12-gc`): an automatic global GC gives back an empty segment larger than what it may keep (`toKeep`, was `toKeep + growHeadroom`), but only while at least `growHeadroom` (and `lowSpaceThreshold`) of free space remains (`releaseEmptySegmentsLargerThan:keepingFree:`): it unmapped a large segment and mapped a fresh 16 MB one in the same GC.
 * VM (GC policy, branch `pharo-12-gc`): when the global GC of an allocation primitive finds no chunk for the object, the empty segments it kept for it go back to the OS before old space grows (`giveBackEmptySegmentsBeforeGrowing`, as the image's explicit GC would).

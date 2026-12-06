@@ -1763,3 +1763,171 @@ VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCGivesBackAnEmptySegmentLargerT
 	self deny: (sizes includes: bigSize)
 ]
 
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewMethodReadsTheClassAgainAfterTheGlobalGC [
+	"A CompiledMethod too large for eden and for any free chunk, with garbage below its class and
+	 a live object after it, and the OS refuses to grow old space: the primitive's global GC slides
+	 the class down, and the failure code comes from the class where it is now (the primitive read
+	 the class from before the GC and failed with PrimErrBadReceiver, or worse)"
+
+	| garbage class live bytecodeCount fullGCs |
+	memory fullGC.
+	garbage := self newOldSpaceObjectWithSlots: 1000.
+	self assert: garbage notNil.
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstCompiledMethodFormat.
+	memory ensureBehaviorHash: class.
+	live := self newOldSpaceObjectWithSlots: 1000.
+	self assert: live notNil.
+	0 to: 999 do: [ :i | memory storePointerUnchecked: i ofObject: live withValue: (memory integerObjectOf: 0) ].
+	self keepObjectInVMVariable2: live.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	"more than any free chunk, less than old space (so that the primitive runs a global GC)"
+	bytecodeCount := memory segmentManager totalOldSpaceCapacity - (memory wordSize * 100).
+	self assert: bytecodeCount > memory totalFreeOldSpace.
+	interpreter push: class; push: (memory integerObjectOf: bytecodeCount); push: (memory integerObjectOf: 0).
+	interpreter argumentCount: 2.
+	fullGCs := memory statFullGCs.
+
+	self whileTheOSRefusesMemoryDo: [ interpreter primitiveNewMethod ].
+
+	self assert: memory statFullGCs equals: fullGCs + 1.
+	self deny: (interpreter stackValue: 2) equals: class. "it moved"
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrNoMemory
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewMethodOfMoreThanMaxSlotsForAllocRunsNoGlobalGC [
+	"A CompiledMethod larger than any object can be: the primitive fails at once, without a global
+	 GC that could not help"
+
+	| class fullGCs bytecodeCount |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstCompiledMethodFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	bytecodeCount := memory maxSlotsForAlloc + 1 * memory wordSize.
+	(memory isIntegerValue: bytecodeCount) ifFalse: [
+		^ self skip: 'no SmallInteger names a method that large (32 bits)' ].
+	interpreter push: class; push: (memory integerObjectOf: bytecodeCount); push: (memory integerObjectOf: 0).
+	interpreter argumentCount: 2.
+	fullGCs := memory statFullGCs.
+
+	interpreter primitiveNewMethod.
+
+	self assert: interpreter failed.
+	self assert: memory statFullGCs equals: fullGCs
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgOldSpaceFailsOnANilArgumentWithoutRoom [
+	"basicNewTenured: nil with no free chunk left: the primitive fails with PrimErrBadArgument and
+	 leaves the stack alone (it pushed an object, and the fallback code ran on a corrupted frame)"
+
+	| class sp |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	memory fullGC.
+	#( 100000 1000 10 1 ) do: [ :n | [ (self newOldSpaceObjectWithSlots: n) notNil ] whileTrue ].
+	interpreter push: class; push: memory nilObject.
+	interpreter argumentCount: 1.
+	sp := interpreter stackPointer.
+
+	interpreter primitiveNewWithArgOldSpace.
+
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: interpreter stackPointer equals: sp.
+	self assert: interpreter stackTop equals: memory nilObject
+]
+
+{ #category : 'helpers' }
+VMSpurOldSpaceGarbageCollectorTest >> primitiveNewOfASmallObjectOnEdenOverflowWithRatio: ratio [
+	"Eden full up to the scavenge threshold, no free chunk in old space, and a 4-slot object: the
+	 primitive fails into the image's code, which runs the scavenge that the allocation scheduled
+	 (or, on 32 bits, takes it from eden's reserve), without a global GC or a growth of old space
+	 (makeRoomInOldSpaceFor: is for objects too large for eden only)"
+
+	| class fullGCs segments |
+	class := self newClassInOldSpaceWithSlots: 4 instSpec: memory nonIndexablePointerFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	memory setHeapGrowthToSizeGCRatio: ratio.
+	memory fullGC.
+	[ memory freeStart + 1000 < memory scavengeThreshold ] whileTrue: [ self newObjectWithSlots: 100 ].
+	[ memory freeStart + 16 <= memory scavengeThreshold ] whileTrue: [ self newObjectWithSlots: 1 ].
+	#( 100000 1000 10 1 ) do: [ :n | [ (self newOldSpaceObjectWithSlots: n) notNil ] whileTrue ].
+	interpreter push: class.
+	interpreter argumentCount: 0.
+	fullGCs := memory statFullGCs.
+	segments := memory segmentManager numSegments.
+
+	interpreter primitiveNew.
+
+	self assert: memory needGCFlag.
+	self assert: memory statFullGCs equals: fullGCs.
+	self assert: memory segmentManager numSegments equals: segments
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewOfASmallObjectOnEdenOverflowFailsIntoTheScavenge [
+
+	self primitiveNewOfASmallObjectOnEdenOverflowWithRatio: 0.0
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewOfASmallObjectOnEdenOverflowWithinTheRatioFailsIntoTheScavenge [
+
+	self primitiveNewOfASmallObjectOnEdenOverflowWithRatio: 10.0
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgTakesNoChunkOneAllocationUnitLargerAsRoom [
+	"After the primitive's global GC, the largest free chunk is one allocation unit larger than the
+	 object: it cannot hold it (a split must leave a free chunk of two units at least,
+	 allocateOldSpaceChunkOfBytes:), so the primitive grows old space instead of retrying into a
+	 failure"
+
+	| class numSlots largest unit |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	unit := memory allocationUnit.
+	largest := memory bytesInObject: memory findLargestFreeChunk.
+	numSlots := largest // memory wordSize.
+	[ numSlots > 0 and: [
+		(memory byteSizeOfInstanceOf: class withIndexableSlots: numSlots errInto: [ :e | self fail ])
+			> (largest - unit) ] ] whileTrue: [ numSlots := numSlots - 1 ].
+	(memory byteSizeOfInstanceOf: class withIndexableSlots: numSlots errInto: [ :e | self fail ])
+		= (largest - unit) ifFalse: [ ^ self skip: 'no Array of exactly one unit less' ].
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	self pushNewWithArgFrameFor: class size: numSlots.
+
+	interpreter primitiveNewWithArg.
+
+	self deny: interpreter failed.
+	self assert: (memory numSlotsOf: interpreter stackTop) equals: numSlots
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testSnapshotGCGivesBackTheSpaceItReclaims [
+	"The global GC of a snapshot gives back every empty segment beyond the headroom, as an
+	 explicit GC (testPrimitiveFullGCGivesBackTheSpaceItReclaims): a snapshot taken right after a
+	 burst of garbage does not keep the burst mapped"
+
+	| freespace segments count |
+	memory fullGC.
+	freespace := memory totalFreeOldSpace.
+	segments := memory segmentManager numSegments.
+	self assert: (memory growOldSpaceByAtLeast: freespace callingOperation: 'test') notNil.
+	count := 0.
+	[ (self newOldSpaceObjectWithSlots: 1000) notNil ] whileTrue: [ count := count + 1 ].
+	self assert: count * 1000 * memory wordSize > freespace.
+
+	memory garbageCollectForSnapshot.
+
+	self assert: memory segmentManager numSegments equals: segments
+]
