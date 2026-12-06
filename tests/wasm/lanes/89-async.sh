@@ -279,8 +279,10 @@ const prompt = from => new Promise((resolve, reject) => {
 
 # suite_passed NAME: the line of async-lane.st in smoke.out, 'AsyncJobs-Tests:
 # <run> run, <failures> failures, <errors> errors, <skipped> skipped, mode
-# <mode> threads <threads>', has tests, no failure, no error, mode #wasm and
-# 0 threads, and the skipped tests are exactly testSliceMode,
+# <mode> threads <threads>', at least 40 tests run (vm-plugins-primitives.st's
+# tests at the gitlink: one dropped from the suite, neither run nor skipped,
+# fails), no failure, no error, mode #wasm and 0 threads, and the skipped
+# tests are exactly testSliceMode,
 # testSuspendedStepperReplaced, testTerminatedStepperRestarted and
 # testUnavailable (without the plugin every test but one would skip itself,
 # and pass)
@@ -295,6 +297,8 @@ suite_passed() {
 	fail "$name" "no 'AsyncJobs-Tests:' line"
     elif ! is_number "$2" || test "$2" -eq 0; then
 	fail "$name" "no test ran: '$summary'"
+    elif test "$2" -lt 40; then
+	fail "$name" "fewer than 40 tests ran: '$summary'"
     elif test "x$4" != x0 || test "x$6" != x0; then
 	fail "$name" "$summary: $(grep '>>#' smoke.out | grep -v '^skipped ' | head -n 5 | tr '\n' ' ')"
     elif test "x${11}" != 'x#wasm' || test "x${13}" != x0; then

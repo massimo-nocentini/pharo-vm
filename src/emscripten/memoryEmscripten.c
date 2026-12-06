@@ -36,6 +36,12 @@
  * (zstd's contexts, SQLite, simdjson) and old space ran out of the window
  * together.  It costs no memory: that range of linear memory exists anyway
  * once old space is placed above it, and malloc touches only its two ends.
+ * The masks then call young what lies in that range (VMMemoryMap>>#isYoungObject:
+ * compares the bits above old space's base and newSpaceStart only, and
+ * VMMemoryMap>>#isInObjectMemory: newSpaceStart only), as they called old
+ * the C memory in the window before: both are for oops.  Whatever may get
+ * any address (isInMemory:, isInNewSpace:, addressCouldBeObj:, the FFI's
+ * free) bounds new space by newSpaceEnd too, which keeps C memory out.
  *
  * The 64-bit memory map asks for old space at 2^40 (a hint); it goes at
  * PHARO_WASM_OLD_SPACE_BASE instead, 512MiB unless the build or the

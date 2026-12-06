@@ -19,9 +19,12 @@
 #   info      Zstd is available, AsyncJobs in mode #wasm with 0 threads, no
 #             zstd workers (maxWorkers 0), the budget of held C memory 256 MiB
 #             (2 GiB natively), 'ZstdPlugin 1.0', zstd 10600, protocol 1;
-#   suite     tests/wasm/st/zstd-lane.st runs the package Zstd-Tests: no
+#   suite     tests/wasm/st/zstd-lane.st runs the package Zstd-Tests: at
+#             least 27 tests run (zstd.st's tests at the gitlink, so that one
+#             dropped from the suite, neither run nor skipped, fails), no
 #             failure, no error, and only the tests of slice mode (threads: 0
-#             has no meaning here: the VM runs the steps) and
+#             has no meaning here: the VM runs the steps),
+#             testBudgetRefusesWorkersWithItsCode (no zstd workers) and
 #             testUnavailableWithoutPlugin skipped; then Smalltalk
 #             growMemoryByAtLeast: 64 MiB must still succeed (the C heap of
 #             zstd's contexts, which never shrinks, did not take the window of
@@ -179,10 +182,11 @@ const prompt = from => new Promise((resolve, reject) => {
 
 # suite_passed NAME: the line of zstd-lane.st in smoke.out, 'Zstd-Tests:
 # <run> run, <failures> failures, <errors> errors, <skipped> skipped, mode
-# <mode> budget <bytes>', has tests, no failure, no error, mode #wasm, the
-# budget of WebAssembly, the skipped tests exactly those of slice mode and
-# testUnavailableWithoutPlugin (without the plugin most tests would skip
-# themselves, and pass), and 'Zstd: grow 64 MiB ok' follows
+# <mode> budget <bytes>', at least 27 tests run, no failure, no error, mode
+# #wasm, the budget of WebAssembly, the skipped tests exactly those of slice
+# mode, testBudgetRefusesWorkersWithItsCode and testUnavailableWithoutPlugin
+# (without the plugin most tests would skip themselves, and pass), and
+# 'Zstd: grow 64 MiB ok' follows
 suite_passed() {
     summary=$(grep '^Zstd-Tests: ' smoke.out | head -n 1)
     # shellcheck disable=SC2086
@@ -194,12 +198,14 @@ suite_passed() {
 	fail "$name" "no 'Zstd-Tests:' line"
     elif ! is_number "$2" || test "$2" -eq 0; then
 	fail "$name" "no test ran: '$summary'"
+    elif test "$2" -lt 27; then
+	fail "$name" "fewer than 27 tests ran: '$summary'"
     elif test "x$4" != x0 || test "x$6" != x0; then
 	fail "$name" "$summary: $(grep '>>#' smoke.out | grep -v '^skipped ' | head -n 5 | tr '\n' ' ')"
     elif test "x${11}" != 'x#wasm' || test "x${13}" != x268435456; then
 	fail "$name" "not mode #wasm with the budget 268435456: $summary"
-    elif test "x$skipped_tests" != 'xZstdTest>>#testCloseInSlicesRunsWithoutKick ZstdTest>>#testRoundTripsInSlices ZstdTest>>#testSliceModeRunsTheNextJobOfALane ZstdTest>>#testUnavailableWithoutPlugin'; then
-	fail "$name" "skipped: '$skipped_tests', not the three tests of slice mode and testUnavailableWithoutPlugin"
+    elif test "x$skipped_tests" != 'xZstdTest>>#testBudgetRefusesWorkersWithItsCode ZstdTest>>#testCloseInSlicesRunsWithoutKick ZstdTest>>#testRoundTripsInSlices ZstdTest>>#testSliceModeRunsTheNextJobOfALane ZstdTest>>#testUnavailableWithoutPlugin'; then
+	fail "$name" "skipped: '$skipped_tests', not the three tests of slice mode, testBudgetRefusesWorkersWithItsCode and testUnavailableWithoutPlugin"
     elif ! grep '^Zstd: grow 64 MiB ok' smoke.out >/dev/null; then
 	fail "$name" "$(grep '^Zstd: grow' smoke.out | head -n 1)"
     else

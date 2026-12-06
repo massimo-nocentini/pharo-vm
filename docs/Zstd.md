@@ -22,7 +22,7 @@ The user accepted the gate on 2026-12-06 with these two misses, which stay as th
   It does not matter for zstd, whose jobs are 1 MiB, about 4 ms of work each (6 µs is 0.15 %), and M3's compression time passes; it would matter to a future user with jobs of a few µs, for whom the remedy is in `AsyncJobs` (a batched submit, a leaner registry), not in zstd.
 - **M5: the one-shot decompression of a 47 MB answer, 84-91 % after M1-M4 and 40-43 % cold, against at least 90 %.**
   - After M1-M4 (old space already grown): `Zstd decompress:maxSize:` 86.6 / 85.0 / 83.5 % (88.5-90.6 % in workflow 4's rerun), `(ZstdReadStream on:maxSize:) upToEnd` 90.7 / 88.9 / 87.1 % (85.5-90.3 %).
-  - Cold: the first call in a fresh image keeps the ticker at 41-42 % (201-215 ms instead of 92-113), because allocating the 47 MB answer grows old space and runs a global GC on the VM thread.
+  - Cold: the first call in a fresh image keeps the ticker at 41-42 % (208-215 ms instead of 96-113 for calls 2 and 3; workflow 3's run: 39-42 %, 202-208 ms instead of 91-109), because allocating the 47 MB answer grows old space and runs a global GC on the VM thread.
     With pharo-12's GC policy, and with option C, the policy the user chose (pharo-12-gc), a global GC gives that space back, so every one-shot call that follows a global GC is cold: 40-43 % (measured with two `Smalltalk garbageCollect` before each call; only the zstd branch's own policy, 80e5b567a, kept the space, where calls 2 and 3 were 79-91 %).
   - The cause is the allocation of the answer itself, not the jobs: the same decompression read with `readInto:startingAt:count:` 1 MiB at a time into one buffer keeps the ticker at 97-100 % and takes 53-59 ms.
     So for very large outputs read the stream into a buffer of your own instead of asking for one answer (the README of zstd.st says so too).
@@ -31,7 +31,7 @@ The user accepted the gate on 2026-12-06 with these two misses, which stay as th
 
 The plugin is built into both WebAssembly VMs (`FEATURE_PLUGIN_ZSTD`, on by default, needs `FEATURE_ASYNC_JOBS`), with the same API as natively (question Q7, answer (a): compression and decompression).
 There is no thread: the steps of the jobs run in `vm_resume()` after each slice of 20 ms, a whole slice while the image sleeps, a quarter of one after a busy slice; there are no zstd workers (`Zstd maxWorkers` is 0), and the budget of held C memory is 256 MiB (2 GiB natively).
-It adds 483,498 bytes to `pharo-web.wasm` (121,095 with `gzip -9`) and 492,067 to `pharo.wasm` (123,859), measured on 2026-12-06 against a build with `-DFEATURE_PLUGIN_ZSTD=OFF` (Q7 had estimated +432 KB raw and +119 KB gzipped).
+It adds 484,433 bytes to `pharo-web.wasm` (121,019 with `gzip -9`) and 492,795 to `pharo.wasm` (125,161), measured on 2026-12-06 against a build with `-DFEATURE_PLUGIN_ZSTD=OFF` (Q7 had estimated +432 KB raw and +119 KB gzipped).
 
 Lane 90 of `make wasm-check` (`tests/wasm/lanes/90-zstd.sh`, `tests/wasm/st/zstd-lane.st`) runs `Zstd-Tests` in the node VM and in pharo-web, round trips, the caps, and 8 MiB with a ticker: on the node VM a compression of 8 MiB at level 3 takes 73-134 ms and the ticker never waits more than 23-45 ms (the bound is 50 ms, two slices and 10), a read of it 1 MiB at a time into one buffer 34-59 ms with gaps of 8-21 ms, while the one-shot decompression's answer of 8 MiB holds the VM thread 158-288 ms at its end (M5 above).
 
