@@ -144,7 +144,7 @@ CBK_INTERNAL uint64_t cbk_handle(const cbk_op *op);
    unwind innermost first.  primCallbackClose of an operation of a group
    while an operation of the same group opened after it is live (nested in
    one of its callbacks) fails with PrimErrInappropriate: that one must be
-   closed first.  For a library whose nested calls on one handle must end
+   closed first; so does a resend that would resume it then.  For a library whose nested calls on one handle must end
    in the reverse order of their starts: SQLite's statements of one
    connection (its statement journals; slCallback.c groups them by
    connection).  The operations of different groups, or of none, close in

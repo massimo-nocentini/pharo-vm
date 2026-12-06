@@ -576,7 +576,7 @@ cbk_core_close(cbk_op *op)
 }
 
 int
-cbk_core_close_refused(const cbk_op *op)
+cbk_core_lifo_blocked(const cbk_op *op)
 {
 	int k;
 

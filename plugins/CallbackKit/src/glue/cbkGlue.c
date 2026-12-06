@@ -934,6 +934,14 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 		if (!cbk_core_pending_request(c, k, handle, &seq, &accept, &notMade)) {
 			return failRun(PrimErrInappropriate);
 		}
+		if (cbk_core_lifo_blocked(c)) {
+			/* an op of its LIFO group opened after it (inside one of its
+			   blocks) is live: resuming it now would run the outer library
+			   call under the inner one (SQLite: the outer statement to its
+			   end beneath a running inner one, whose statement journal then
+			   loses the outer writes, agy u6 A2), as a close would */
+			return failRun(PrimErrInappropriate);
+		}
 		if (notMade) {
 			/* the request's objects, which the operation's stack could not
 			   make: here, now that the image collected or grew memory */
@@ -1048,7 +1056,7 @@ cbk_primitive_close(void)
 		/* not live (idempotent), or running: never from its own body */
 		return vm->methodReturnValue(vm->nilObject());
 	}
-	if (cbk_core_close_refused(c)) {
+	if (cbk_core_lifo_blocked(c)) {
 		/* an operation of its LIFO group nested in it is live: that one
 		   first (cbk_set_lifo_group) */
 		return vm->primitiveFailFor(PrimErrInappropriate);

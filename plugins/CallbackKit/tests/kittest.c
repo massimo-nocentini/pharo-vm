@@ -309,12 +309,12 @@ testLifoGroups(void)
 	cbk_core_resume(inner);
 	cbk_core_resume(otherGroup);
 	cbk_core_resume(plain);
-	CHECK(cbk_core_close_refused(outer), "outer refused while an inner op of its group is live");
-	CHECK(!cbk_core_close_refused(inner) && !cbk_core_close_refused(otherGroup) && !cbk_core_close_refused(plain),
+	CHECK(cbk_core_lifo_blocked(outer), "outer refused while an inner op of its group is live");
+	CHECK(!cbk_core_lifo_blocked(inner) && !cbk_core_lifo_blocked(otherGroup) && !cbk_core_lifo_blocked(plain),
 	      "the innermost of a group, another group and no group close");
 	CHECK(answerInt(inner, 1) == CBK_CORE_PENDING, "the refusal changed nothing: inner runs on");
 	CHECK(cbk_core_close(inner) == CBK_ABORT, "inner closed first");
-	CHECK(!cbk_core_close_refused(outer), "then outer may close");
+	CHECK(!cbk_core_lifo_blocked(outer), "then outer may close");
 	CHECK(cbk_core_close(outer) == CBK_ABORT && cbk_core_close(otherGroup) == CBK_ABORT && cbk_core_close(plain) == CBK_ABORT,
 	      "all closed");
 	/* a group's op opened before outer does not hold it */
@@ -322,7 +322,7 @@ testLifoGroups(void)
 	cbk_set_lifo_group(inner, 79);
 	outer = openCall(&smallKind, 1, 6);
 	cbk_set_lifo_group(outer, 79);
-	CHECK(cbk_core_close_refused(inner) && !cbk_core_close_refused(outer), "the order of the opens counts");
+	CHECK(cbk_core_lifo_blocked(inner) && !cbk_core_lifo_blocked(outer), "the order of the opens counts");
 	cbk_core_close(outer);
 	cbk_core_close(inner);
 	CHECK(cbk_core_live() == 0, "nothing live");
