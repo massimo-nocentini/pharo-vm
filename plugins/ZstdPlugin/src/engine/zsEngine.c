@@ -630,6 +630,21 @@ createPool(void *threads)
 	pool = ZSTD_createThreadPool((size_t)*(int64_t *)threads);
 }
 
+/* What a compressor with workers counts for its context: zstd's estimate,
+ * once per worker and once for itself, for the parameters zstd will use:
+ * those of the level for the pledged size when it is known (a small input
+ * gets a small window: level 22 with 2 workers for 300 KiB, some 31 MB,
+ * not the 2.6 GB of any size), else those of the level */
+static int64_t
+estimateContext(int level, int workers, int64_t pledgedSize)
+{
+	size_t one = pledgedSize < 0 ? ZSTD_estimateCStreamSize(level)
+		: ZSTD_estimateCStreamSize_usingCParams(
+			ZSTD_getCParams(level, pledgedSize ? (unsigned long long)pledgedSize : 1, 0));	/* (0 is unknown there) */
+
+	return (int64_t)one * (1 + workers);
+}
+
 ZS_API int64_t
 zs_compressor_new(int level, int workers, int checksum, int64_t pledgedSize)
 {
@@ -672,22 +687,21 @@ zs_compressor_new(int level, int workers, int checksum, int64_t pledgedSize)
 		result = ZSTD_CCtx_setParameter(stream->cctx, ZSTD_c_nbWorkers, workers);
 		if (!ZSTD_isError(result))
 			result = ZSTD_CCtx_refThreadPool(stream->cctx, pool);
-		stream->contextEstimate = (int64_t)ZSTD_estimateCStreamSize(level) * (1 + workers);
+		stream->contextEstimate = estimateContext(level, workers, pledgedSize);
 	}
 	if (ZSTD_isError(result)) {
 		freeStream(stream);
 		return zstdError(result);
 	}
 	/* with workers the context's size is known now (countContext counts this
-	   estimate, never ZSTD_sizeof_CCtx): reserve it at once, so that a stream
-	   that the budget cannot hold is refused before zstd allocates for it */
-	if (stream->contextEstimate) {
-		if (reserve(stream->contextEstimate)) {
-			freeStream(stream);
-			return ZS_E_BUDGET;
-		}
+	   estimate, never ZSTD_sizeof_CCtx): reserved at once when the budget
+	   holds it; else the first step reserves it, or fails with ZS_E_BUDGET
+	   before zstd allocates (enterStep).  Not a refusal here: a refusal of
+	   the budget is a job's failure, -2002, which the image carries (the
+	   AsyncJobFailed of Zstd compressAsync:..., the ZstdError code of the
+	   synchronous forms) */
+	if (stream->contextEstimate && !reserve(stream->contextEstimate))
 		stream->contextHeld = stream->contextEstimate;
-	}
 	if ((handle = addStream(stream)) < 0)
 		freeStream(stream);
 	return handle;
@@ -980,6 +994,15 @@ enterStep(ZsJob *job, const AsyncStepContext *ctx)
 	if (async_cancelled(ctx)) {
 		breakStream(stream, ZS_E_BROKEN);
 		return ASYNC_STEP_MORE;
+	}
+	/* a compressor with workers whose estimate the budget could not hold
+	   when it was made: reserved now, before zstd allocates, or the job
+	   fails with ZS_E_BUDGET */
+	if (stream->contextHeld < stream->contextEstimate) {
+		int error = countContext(stream);
+
+		if (error)
+			return failStep(stream, error);
 	}
 	return 0;
 }

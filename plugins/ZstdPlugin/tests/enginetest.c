@@ -741,12 +741,56 @@ caseContextBudget(void)
 	settle();
 	base = zs_testing_held();
 	if (zs_max_workers() > 0) {
+		/* the budget cannot hold it: made, holding nothing, and its first
+		   step fails with ZS_E_BUDGET before zstd allocates (a refusal of
+		   the budget is a job's failure, -2002, as the image expects) */
 		zs_testing_set_budget((int64_t)4 << 20);
 		h = zs_compressor_new(19, 1, 0, -1);
-		CHECK(h == ZS_E_BUDGET, "a level-19 compressor with a worker under a budget of 4 MiB: %lld", (long long)h);
-		if (h > 0)
+		CHECK(h > 0 && zs_testing_held() == base, "a level-19 compressor with a worker under a budget of 4 MiB is made, holding nothing: %lld, %lld held",
+			(long long)h, (long long)(zs_testing_held() - base));
+		if (h > 0) {
+			state = waitJob(zs_stream_submit(h, zeros, 1 << 20, 1, 1), &value);
+			CHECK(state == ASYNC_FAILED && value == ZS_E_BUDGET, "its first step: %d %lld", state, (long long)value);
 			zs_stream_free(h);
+			settle();
+		}
+		/* made under that budget, then the budget raised: its first step
+		   reserves the estimate and goes on */
+		h = zs_compressor_new(19, 1, 0, -1);
 		zs_testing_set_budget(ZS_BUDGET);
+		if (h > 0) {
+			state = waitJob(zs_stream_submit(h, zeros, 1 << 20, 1, 1), &value);
+			CHECK(state == ASYNC_DONE && zs_testing_held() - base >= (int64_t)ZSTD_estimateCStreamSize(19) * 2,
+				"its first step under the raised budget: %d %lld, %lld held", state, (long long)value, (long long)(zs_testing_held() - base));
+			zs_stream_free(h);
+			settle();
+		}
+		else
+			CHECK(0, "a level-19 compressor with a worker under a budget of 4 MiB: %lld", (long long)h);
+		if (zs_max_workers() >= 2) {
+			/* the estimate is zstd's for the pledged size: level 22 with 2
+			   workers for 300 KiB holds some 31 MB (2.6 GB for any size, past
+			   the budget), and compresses */
+			size_t m = 300 << 10, zm;
+			unsigned char *in = makeData(1, m, 22), *z = malloc(ZSTD_compressBound(m)), *back = malloc(m);
+			int64_t estimate = (int64_t)ZSTD_estimateCStreamSize_usingCParams(ZSTD_getCParams(22, m, 0)) * 3;
+
+			h = zs_compressor_new(22, 2, 1, (int64_t)m);
+			CHECK(h > 0 && zs_testing_held() - base == estimate,
+				"a level-22 compressor with 2 workers pledged 300 KiB: %lld, %lld held, zstd's estimate %lld (%lld for any size)",
+				(long long)h, (long long)(zs_testing_held() - base), (long long)estimate, (long long)ZSTD_estimateCStreamSize(22) * 3);
+			if (h > 0) {
+				state = waitJob(zs_stream_submit(h, in, m, 1, 1), &value);
+				zm = (size_t)zs_stream_take(h, z, ZSTD_compressBound(m));
+				CHECK(state == ASYNC_DONE && ZSTD_decompress(back, m, z, zm) == m && memcmp(back, in, m) == 0,
+					"its frame: %d %lld, %zu bytes", state, (long long)value, zm);
+				zs_stream_free(h);
+				settle();
+			}
+			free(in);
+			free(z);
+			free(back);
+		}
 		h = zs_compressor_new(3, 1, 0, -1);
 		CHECK(h > 0 && zs_testing_held() - base >= (int64_t)ZSTD_estimateCStreamSize(3) * 2,
 			"a compressor with a worker reserves its estimate at once: %lld held", (long long)(zs_testing_held() - base));
