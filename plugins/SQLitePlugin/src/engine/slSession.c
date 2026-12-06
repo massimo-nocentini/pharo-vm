@@ -30,6 +30,9 @@
 
 #include "slPrivate.h"
 
+/* the savepoint of the plugin around an apply (sl_changeset_apply) */
+#define SL_APPLY_SAVEPOINT "pharo_sqlite_plugin_apply"
+
 /*** Sessions ***/
 
 SL_API int64_t
@@ -422,7 +425,7 @@ sl_changeset_apply(int64_t db, const uint8_t *p, size_t n, const char *const *ta
                    const uint8_t policy[6], uint32_t flags, uint32_t timeoutMs, sl_conflict_log log, void *ctx,
                    sl_apply_result *out)
 {
-	int err = 0, rc, t, fired, sqlFlags, poisoned;
+	int err = 0, rc, t, fired, sqlFlags, poisoned, wrapped;
 	sl_conn *c;
 	sl_apply_ctx a;
 	int64_t start;
@@ -467,9 +470,18 @@ sl_changeset_apply(int64_t db, const uint8_t *p, size_t n, const char *const *ta
 	           | ((flags & SL_APPLY_IGNORENOOP) != 0 ? SQLITE_CHANGESETAPPLY_IGNORENOOP : 0)
 	           | ((flags & SL_APPLY_FKNOACTION) != 0 ? SQLITE_CHANGESETAPPLY_FKNOACTION : 0);
 	start = sl_clock_us();
-	sl_arm(c, 0, timeoutMs);
 	poisoned = c->poisoned;
 	c->collationRefused = 0;
+	/* the apply runs inside a savepoint of the plugin (SL_APPLY_SAVEPOINT)
+	   that holds SQLite's own (changeset_apply): when a collation of the
+	   image stops it, that savepoint undoes the apply whatever SQLite's own
+	   cleanup did, and never one of the caller's, whatever its name (agy's
+	   review of workflow 5, cbkit A4: ROLLBACK TO changeset_apply after
+	   SQLite had released its own reached the caller's savepoint of that
+	   name) */
+	wrapped = (sqlFlags & SQLITE_CHANGESETAPPLY_NOSAVEPOINT) == 0
+	          && sqlite3_exec(c->db, "SAVEPOINT " SL_APPLY_SAVEPOINT, NULL, NULL, NULL) == SQLITE_OK;
+	sl_arm(c, 0, timeoutMs);
 	rc = sqlite3changeset_apply_v2(c->db, (int)n, (void *)(uintptr_t)p, tables != NULL ? applyFilter : NULL,
 	                               applyConflict, &a, NULL, NULL, sqlFlags);
 	fired = c->deadlineFired;
@@ -481,19 +493,29 @@ sl_changeset_apply(int64_t db, const uint8_t *p, size_t n, const char *const *ta
 		if (rc == SQLITE_OK) {
 			rc = SQLITE_ABORT;
 		}
-		if ((sqlFlags & SQLITE_CHANGESETAPPLY_NOSAVEPOINT) == 0) {
-			/* the apply's savepoint, whose rollback SQLite's own cleanup may
-			   not have run (it ran under the stopped call): undone here,
-			   then nothing of the apply stays to poison a transaction */
-			if (sqlite3_exec(c->db, "ROLLBACK TO changeset_apply", NULL, NULL, NULL) == SQLITE_OK) {
-				sqlite3_exec(c->db, "RELEASE changeset_apply", NULL, NULL, NULL);
-			}
+		if (wrapped) {
+			/* nothing of the apply stays to poison a transaction */
+			sqlite3_exec(c->db, "ROLLBACK TO " SL_APPLY_SAVEPOINT, NULL, NULL, NULL);
+			sqlite3_exec(c->db, "RELEASE " SL_APPLY_SAVEPOINT, NULL, NULL, NULL);
+			wrapped = 0;
 			if (out->autocommitBefore && !sqlite3_get_autocommit(c->db)) {
 				sqlite3_exec(c->db, "ROLLBACK", NULL, NULL, NULL);
 			}
 			c->poisoned = poisoned;
 		} else {
 			c->poisoned = 1;    /* its writes stay in the transaction: no COMMIT */
+		}
+	}
+	if (wrapped) {
+		/* SQLite's own savepoint did the rest: an apply that failed was
+		   rolled back by it; the release commits when the apply started
+		   outside a transaction, as SQLite's own release did */
+		if (rc != SQLITE_OK) {
+			sqlite3_exec(c->db, "ROLLBACK TO " SL_APPLY_SAVEPOINT, NULL, NULL, NULL);
+		}
+		t = sqlite3_exec(c->db, "RELEASE " SL_APPLY_SAVEPOINT, NULL, NULL, NULL);
+		if (t != SQLITE_OK && rc == SQLITE_OK) {
+			rc = t;
 		}
 	}
 	out->elapsedUs = (uint64_t)(sl_clock_us() - start);
