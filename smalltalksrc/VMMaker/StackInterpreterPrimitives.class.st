@@ -2576,7 +2576,8 @@ StackInterpreterPrimitives >> primitiveSetGCSemaphore [
 StackInterpreterPrimitives >> primitiveSetVMParameter: index arg: argOop [
 	"See primitiveVMParameter method comment"
 
-	| arg result |
+	| arg result ratio |
+	<var: #ratio type: #double>
 	"argOop read & checks; in most cases this is an integer parameter.  In some it is either an integer or a Float"
 	index
 		caseOf: {
@@ -2686,8 +2687,11 @@ StackInterpreterPrimitives >> primitiveSetVMParameter: index arg: argOop [
 				([ 55 ] -> [
 					 result := objectMemory floatObjectOf:
 						           objectMemory getHeapGrowthToSizeGCRatio.
-					 primFailCode := objectMemory setHeapGrowthToSizeGCRatio:
-						                 (self noInlineLoadFloatOrIntFrom: argOop) ]).
+					 self initPrimCall. "(a SmallInteger that a double cannot hold exactly fails the load)"
+					 ratio := self noInlineLoadFloatOrIntFrom: argOop.
+					 (self successful and: [
+						  (objectMemory setHeapGrowthToSizeGCRatio: ratio) = 0 ]) ifFalse: [
+						 ^ self primitiveFailFor: PrimErrBadArgument ] ]).
 				([ 67 ] -> [
 					 arg >= 0 ifTrue: [
 							 result := objectMemory integerObjectOf:

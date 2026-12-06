@@ -2834,8 +2834,8 @@ SpurMemoryManager >> reclaimedSpaceToKeep [
 	<var: #inUse type: #usqInt>
 	<var: #fromRatio type: #double>
 	inUse := segmentManager totalOldSpaceCapacity - totalFreeOldSpace.
-	"vm parameter 55 is not checked: a ratio that is not positive (or NaN) keeps growHeadroom, a
-	 ratio above 1 at most the space in use"
+	"a ratio of 0 (vm parameter 55; setHeapGrowthToSizeGCRatio: refuses negative, infinite and NaN
+	 values) keeps growHeadroom, a ratio above 1 at most the space in use"
 	heapGrowthToSizeGCRatio > 0.0 ifFalse: [ ^ growHeadroom ].
 	fromRatio := inUse asFloat * (heapGrowthToSizeGCRatio min: 1.0).
 	^ fromRatio asInteger max: growHeadroom
@@ -12547,7 +12547,12 @@ SpurMemoryManager >> setHashBitsOf: objOop to: hash [
 
 { #category : 'accessing' }
 SpurMemoryManager >> setHeapGrowthToSizeGCRatio: aDouble [
+	"Set vm parameter 55, the growth of the heap since the last global GC, as a fraction of its
+	 size then, beyond which a scavenge runs a global GC (sufficientSpaceAfterGC:).  Answer 0, or
+	 PrimErrBadArgument, leaving the ratio as it was, if aDouble is negative, infinite or NaN: with
+	 a negative ratio every scavenge ran a global GC, with NaN none did."
 	<var: #aDouble type: #double>
+	(aDouble >= 0.0 and: [ aDouble - aDouble = 0.0 ]) ifFalse: [ ^ PrimErrBadArgument ].
 	heapGrowthToSizeGCRatio := aDouble.
 	^0
 ]

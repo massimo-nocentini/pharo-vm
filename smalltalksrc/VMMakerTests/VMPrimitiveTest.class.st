@@ -5521,3 +5521,53 @@ VMPrimitiveTest >> testPrimitiveVMParameterSetsImageVersion [
 	self assert: interpreter successful.
 	self assert: interpreter getImageVersion equals: 110.
 ]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> setHeapGrowthRatioParameterTo: aFloat [
+	"vm parameterAt: 55 put: aFloat, with the ratio at 0.25 before; answer whether it failed"
+
+	self installFloatClass.
+	memory setHeapGrowthToSizeGCRatio: 0.25.
+	interpreter push: memory nilObject.
+	interpreter push: (memory integerObjectOf: 55).
+	interpreter push: (memory floatObjectOf: aFloat).
+	interpreter argumentCount: 2.
+	interpreter primitiveVMParameter.
+	^ interpreter failed
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterSetsTheHeapGrowthRatio [
+
+	self deny: (self setHeapGrowthRatioParameterTo: 0.5).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.5.
+	self assert: (memory floatValueOf: interpreter stackTop) equals: 0.25. "the previous value"
+	self deny: (self setHeapGrowthRatioParameterTo: 0.0).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.0
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANegativeHeapGrowthRatio [
+	"with a negative ratio every scavenge ran a global GC"
+
+	self assert: (self setHeapGrowthRatioParameterTo: -1.0).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANaNHeapGrowthRatio [
+	"with NaN no scavenge ran a global GC: old space grew without bound"
+
+	self assert: (self setHeapGrowthRatioParameterTo: Float nan).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesAnInfiniteHeapGrowthRatio [
+
+	self assert: (self setHeapGrowthRatioParameterTo: Float infinity).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]

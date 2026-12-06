@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* VM: `Smalltalk vm parameterAt: 55 put:` (heap growth ratio) fails with PrimErrBadArgument on a negative, infinite or NaN value and keeps the ratio (-1 made every scavenge run a global GC, 17x slower; NaN none, old space grew without bound).
 * VM (GC policy, branch `pharo-12-gc`): an automatic global GC gives back an empty segment larger than what it may keep (`toKeep`, was `toKeep + growHeadroom`), but only while at least `growHeadroom` (and `lowSpaceThreshold`) of free space remains (`releaseEmptySegmentsLargerThan:keepingFree:`): it unmapped a large segment and mapped a fresh 16 MB one in the same GC.
 * VM (GC policy, branch `pharo-12-gc`): when the global GC of an allocation primitive finds no chunk for the object, the empty segments it kept for it go back to the OS before old space grows (`giveBackEmptySegmentsBeforeGrowing`, as the image's explicit GC would).
 * VM (GC policy, branch `pharo-12-gc`): after an allocation primitive's global GC found no room and old space could not grow, `makeRoomInOldSpaceFor:` skips its GC only when the image calls it again for the same object with at most the image's GC in between (`failedRoomBytes`; cleared as soon as it makes room); it held back the VM's GCs for any object until two more global GCs (a caught OutOfMemory, then 40 dropped 32 MB Arrays: 1354 MB of old space against 106 MB). A growth that the OS refused is not asked again before the next global GC (`noteFailedGrowthBy:`, `growthFailedSinceLastGlobalGCFor:`); a refusal in the simulator answers nil as in C.
