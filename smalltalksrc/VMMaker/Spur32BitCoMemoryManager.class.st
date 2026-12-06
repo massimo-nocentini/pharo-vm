@@ -134,10 +134,14 @@ Spur32BitCoMemoryManager >> headerWhileForwardingOf: aCompiledMethodObjOop [
 
 { #category : 'class table' }
 Spur32BitCoMemoryManager >> isForwardedClassIndex: maybeClassIndex [
-	"A lenient tester of forwarded class indices for inline cache management in the Cogit."
+	"A lenient tester of forwarded class indices for inline cache management.  The Cogit no
+	 longer uses it (Cogit>>#picHasInvalidClass: asks isValidClassTag:, which also answers false
+	 for a forwarded entry); it stays in the VM's API.  classTableRootSlots counts pages, so it is
+	 the page index, not the class index, that must be below it (indices of 4096 and above used
+	 to answer false)."
 	<api>
 	| classTablePage entry |
-	maybeClassIndex asUnsignedInteger >= self classTableRootSlots ifTrue:
+	maybeClassIndex asUnsignedInteger >> self classTableMajorIndexShift >= self classTableRootSlots ifTrue:
 		[^false].
 	classTablePage := self fetchPointer: maybeClassIndex >> self classTableMajorIndexShift
 							ofObject: hiddenRootsObj.

@@ -2549,6 +2549,13 @@ CoInterpreter >> flushExternalPrimitiveOf: methodObj [
 			to: #primitiveExternalCall]
 ]
 
+{ #category : 'object memory support' }
+CoInterpreter >> flushFreedClassIndicesInMethodZone [
+	"Unlink the sends and free the closed PICs whose class tags are freed class indices."
+	<inline: true>
+	cogit unlinkSendsLinkedForInvalidClasses
+]
+
 { #category : 'message sending' }
 CoInterpreter >> followForwardedFieldsInCurrentMethod [
 
