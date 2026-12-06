@@ -56,7 +56,9 @@
  *       (R-K6: its close is refused).  calls + 2^41 opens a timed
  *       statement, whose ops count cbk_image_us (cbk_set_timed), as
  *       SQLite's step will when a timeout: is set.
- *   primCallbackClose: op, primCallbackInfo: the kit's (CBK_PRIMITIVES).
+ *   primCallbackClose: op, primCallbackInfo, primCallbackResume: op answer:
+ *       the kit's (CBK_PRIMITIVES): every kind above has a finish, so the
+ *       image resumes its operations with the lighter resume.
  *
  * The code that runs on an operation's stack (the bodies) is between the
  * CBK_KIT_STACK_BEGIN and CBK_KIT_STACK_END markers: the kit's rules lane
@@ -102,6 +104,7 @@ EXPORT(sqInt) initialiseModule(void);
 EXPORT(sqInt) primitiveCallArgs(void);
 EXPORT(sqInt) primitiveCallbackClose(void);
 EXPORT(sqInt) primitiveCallbackInfo(void);
+EXPORT(sqInt) primitiveCallbackResume(void);
 EXPORT(sqInt) primitiveCallN(void);
 EXPORT(sqInt) primitiveDepth(void);
 EXPORT(sqInt) primitiveNest(void);
@@ -624,10 +627,22 @@ probeBody(cbk_op *op, void *s)
 
 /*** Kinds ***/
 
-static const cbk_kind_config callNKind = { "test callN", STACK_SIZE, sizeof(CallNState), 0, 0, NULL };
-static const cbk_kind_config callArgsKind = { "test callArgs", STACK_SIZE, sizeof(CallArgsState), 0, 0, NULL };
-static const cbk_kind_config nestKind = { "test nest", STACK_SIZE, sizeof(NestState), 0, 0, NULL };
-static const cbk_kind_config depthKind = { "test depth", STACK_SIZE, sizeof(DepthState), 0, 0, NULL };
+/* The ends of the primitives (after cbk_run answered CBK_RUN_DONE), shared
+   with the kit's resume primitive (the kinds' finish, SPEC 4.6) */
+static int64_t callNFinish(int64_t opIndex, int result);
+static int64_t callArgsFinish(int64_t opIndex, int result);
+static int64_t nestFinish(int64_t opIndex, int result);
+static int64_t depthFinish(int64_t opIndex, int result);
+static int64_t sinkFinish(int64_t opIndex, int result);
+static int64_t wrongThreadFinish(int64_t opIndex, int result);
+static int64_t probeFinish(int64_t opIndex, int result);
+
+static const cbk_kind_config callNKind = { "test callN", STACK_SIZE, sizeof(CallNState), 0, 0, NULL, callNFinish };
+static const cbk_kind_config callArgsKind = {
+	"test callArgs", STACK_SIZE, sizeof(CallArgsState), 0, 0, NULL, callArgsFinish
+};
+static const cbk_kind_config nestKind = { "test nest", STACK_SIZE, sizeof(NestState), 0, 0, NULL, nestFinish };
+static const cbk_kind_config depthKind = { "test depth", STACK_SIZE, sizeof(DepthState), 0, 0, NULL, depthFinish };
 /* The sink's destination before a resume (VM stack): still a mutable
    Array of at least n slots, as primitiveSink's first send accepted it */
 static int
@@ -642,10 +657,14 @@ sinkDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
 }
 
 static const cbk_kind_config sinkKind = {
-	"test sink", STACK_SIZE, sizeof(SinkState), 1u << 1, 0, sinkDestinationsValid
+	"test sink", STACK_SIZE, sizeof(SinkState), 1u << 1, 0, sinkDestinationsValid, sinkFinish
 };
-static const cbk_kind_config wrongThreadKind = { "test wrong thread", STACK_SIZE, sizeof(WrongThreadState), 0, 0, NULL };
-static const cbk_kind_config probeKind = { "test probe step", STACK_SIZE, sizeof(ProbeState), (1u << 1) | (1u << 4), 0, NULL };
+static const cbk_kind_config wrongThreadKind = {
+	"test wrong thread", STACK_SIZE, sizeof(WrongThreadState), 0, 0, NULL, wrongThreadFinish
+};
+static const cbk_kind_config probeKind = {
+	"test probe step", STACK_SIZE, sizeof(ProbeState), (1u << 1) | (1u << 4), 0, NULL, probeFinish
+};
 static const cbk_kind_config *const allKinds[] = {
 	&callNKind, &callArgsKind, &nestKind, &depthKind, &sinkKind, &wrongThreadKind, &probeKind
 };
@@ -745,7 +764,15 @@ primitiveCallN(void)
 	if (runOver(cbk_run(&callNKind, 0, 0, callNBody, &st, &result), &ret)) {
 		return ret;
 	}
-	st = *(CallNState *)cbk_state(cbk_finished());
+	return (sqInt)callNFinish(0, result);
+}
+
+static int64_t
+callNFinish(int64_t opIndex, int result)
+{
+	CallNState st = *(CallNState *)cbk_state(cbk_finished());
+
+	(void)opIndex;
 	cbk_release();
 	if (result != CBK_OK) {
 		return fail(PrimErrInappropriate);
@@ -757,8 +784,8 @@ primitiveCallN(void)
 EXPORT(sqInt)
 primitiveCallArgs(void)
 {
-	CallArgsState st, *f;
-	sqInt kase, tag, accept, ret, pair, value;
+	CallArgsState st;
+	sqInt kase, tag, accept, ret;
 	int result;
 
 	if (!argCount(4) || !opAt(3)) {
@@ -775,7 +802,16 @@ primitiveCallArgs(void)
 	if (runOver(cbk_run(&callArgsKind, 0, 0, callArgsBody, &st, &result), &ret)) {
 		return ret;
 	}
-	f = cbk_state(cbk_finished());
+	return (sqInt)callArgsFinish(0, result);
+}
+
+static int64_t
+callArgsFinish(int64_t opIndex, int result)
+{
+	CallArgsState *f = cbk_state(cbk_finished());
+	sqInt pair, value;
+
+	(void)opIndex;
 	if (result != CBK_OK) {
 		cbk_release();
 		return fail(PrimErrInappropriate);
@@ -815,7 +851,15 @@ primitiveNest(void)
 	if (runOver(cbk_run(&nestKind, 0, 0, nestBody, &st, &result), &ret)) {
 		return ret;
 	}
-	st = *(NestState *)cbk_state(cbk_finished());
+	return (sqInt)nestFinish(0, result);
+}
+
+static int64_t
+nestFinish(int64_t opIndex, int result)
+{
+	NestState st = *(NestState *)cbk_state(cbk_finished());
+
+	(void)opIndex;
 	cbk_release();
 	if (result != CBK_OK) {
 		return fail(PrimErrInappropriate);
@@ -828,7 +872,7 @@ EXPORT(sqInt)
 primitiveDepth(void)
 {
 	DepthState st;
-	sqInt bytes, tag, ret, triple, answer;
+	sqInt bytes, tag, ret;
 	int result;
 
 	if (!argCount(3) || !opAt(2)) {
@@ -844,7 +888,16 @@ primitiveDepth(void)
 	if (runOver(cbk_run(&depthKind, 0, 0, depthBody, &st, &result), &ret)) {
 		return ret;
 	}
-	st = *(DepthState *)cbk_state(cbk_finished());
+	return (sqInt)depthFinish(0, result);
+}
+
+static int64_t
+depthFinish(int64_t opIndex, int result)
+{
+	DepthState st = *(DepthState *)cbk_state(cbk_finished());
+	sqInt triple, answer;
+
+	(void)opIndex;
 	cbk_release();
 	if (result != CBK_OK) {
 		return fail(PrimErrInappropriate);
@@ -887,7 +940,15 @@ primitiveSink(void)
 	if (runOver(cbk_run(&sinkKind, 0, 0, sinkBody, &st, &result), &ret)) {
 		return ret;
 	}
-	st = *(SinkState *)cbk_state(cbk_finished());
+	return (sqInt)sinkFinish(0, result);
+}
+
+static int64_t
+sinkFinish(int64_t opIndex, int result)
+{
+	SinkState st = *(SinkState *)cbk_state(cbk_finished());
+
+	(void)opIndex;
 	cbk_release();
 	if (result != CBK_OK) {
 		return fail(PrimErrInappropriate);
@@ -900,7 +961,7 @@ EXPORT(sqInt)
 primitiveWrongThread(void)
 {
 	WrongThreadState st;
-	sqInt tag, ret, pair, answer;
+	sqInt tag, ret;
 	int result;
 
 	if (!argCount(2) || !opAt(1)) {
@@ -914,7 +975,16 @@ primitiveWrongThread(void)
 	if (runOver(cbk_run(&wrongThreadKind, 0, 0, wrongThreadBody, &st, &result), &ret)) {
 		return ret;
 	}
-	st = *(WrongThreadState *)cbk_state(cbk_finished());
+	return (sqInt)wrongThreadFinish(0, result);
+}
+
+static int64_t
+wrongThreadFinish(int64_t opIndex, int result)
+{
+	WrongThreadState st = *(WrongThreadState *)cbk_state(cbk_finished());
+	sqInt pair, answer;
+
+	(void)opIndex;
 	cbk_release();
 	if (result != CBK_OK) {
 		return fail(PrimErrInappropriate);
@@ -1015,12 +1085,12 @@ wideProtoAt(int i, sqInt *cls)
 EXPORT(sqInt)
 primitiveProbeStep(void)
 {
-	sqInt values, wideClass, maxRows, ret, h;
+	sqInt values, wideClass, maxRows, ret;
 	Units limits, header;
 	uint32_t lim[8], out[10];
 	size_t slots;
 	int stmt, result;
-	ProbeState st, *f;
+	ProbeState st;
 
 	if (!argCount(7) || !statementAt(0, &stmt)) {
 		return 0;
@@ -1059,6 +1129,18 @@ primitiveProbeStep(void)
 	if (runOver(cbk_run(&probeKind, 0, (uint64_t)statementId(stmt), probeBody, &st, &result), &ret)) {
 		return ret;
 	}
+	return (sqInt)probeFinish(0, result);
+}
+
+static int64_t
+probeFinish(int64_t opIndex, int result)
+{
+	ProbeState *f;
+	uint32_t out[10];
+	sqInt h;
+
+	(void)opIndex;
+	memset(out, 0, sizeof out);
 	/* the end: the header is the one of op.buffers (R-K1) */
 	f = cbk_state(cbk_finished());
 	out[0] = (uint32_t)(f->made > UINT32_MAX ? UINT32_MAX : f->made);
@@ -1080,6 +1162,7 @@ void* CallbackKitTestPlugin_exports[][3] = {
 	{(void*)_m, "primitiveCallArgs\000\002", (void*)primitiveCallArgs},
 	{(void*)_m, "primitiveCallbackClose\000\000", (void*)primitiveCallbackClose},
 	{(void*)_m, "primitiveCallbackInfo\000\000", (void*)primitiveCallbackInfo},
+	{(void*)_m, "primitiveCallbackResume\000\002", (void*)primitiveCallbackResume},
 	{(void*)_m, "primitiveCallN\000\002", (void*)primitiveCallN},
 	{(void*)_m, "primitiveDepth\000\002", (void*)primitiveDepth},
 	{(void*)_m, "primitiveNest\000\002", (void*)primitiveNest},
@@ -1098,6 +1181,7 @@ void* CallbackKitTestPlugin_exports[][3] = {
 EXPORT(signed char) primitiveCallArgsAccessorDepth = 2;
 EXPORT(signed char) primitiveCallbackCloseAccessorDepth = 0;
 EXPORT(signed char) primitiveCallbackInfoAccessorDepth = 0;
+EXPORT(signed char) primitiveCallbackResumeAccessorDepth = 2;
 EXPORT(signed char) primitiveCallNAccessorDepth = 2;
 EXPORT(signed char) primitiveDepthAccessorDepth = 2;
 EXPORT(signed char) primitiveNestAccessorDepth = 2;

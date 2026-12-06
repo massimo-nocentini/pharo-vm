@@ -17,10 +17,10 @@ no backend, and neither does a process with a shadow stack (CET, GCS) or one run
 | file | what |
 |---|---|
 | `include/cbk.h` | engine side, no VM header: `cbk_call`, `cbk_value` (NIL BOOL INT FLOAT UTF8 LATIN1 UCS4 BYTES INTS), the answers, `cbk_kind_config`, `cbk_set_timed`, `cbk_image_us` |
-| `include/cbkGlue.h` | glue side: `cbk_init`, `cbk_run`, `cbk_release`, `cbk_destination`, `cbk_object_of`, `cbk_value_of`, `cbk_abort`, `CBK_PRIMITIVES` (`primitiveCallbackClose`, `primitiveCallbackInfo`), the op slot layout |
+| `include/cbkGlue.h` | glue side: `cbk_init`, `cbk_run`, `cbk_release`, `cbk_destination`, `cbk_object_of`, `cbk_value_of`, `cbk_abort`, `CBK_PRIMITIVES` (`primitiveCallbackClose`, `primitiveCallbackInfo`, `primitiveCallbackResume`), the op slot layout |
 | `src/core/cbkCore.c` | the table of 64 live ops (R-K9), packed ids (SPEC 5.3) with a FIFO of free slots, request numbering (DC-34), the answer buffer, the clock, the thread check (R-K8), unload refusal |
 | `src/coro/` | TimSort's `src/coro` generalised to a size per stack (`cbkCoroPosix.c`, `cbkCoroX64.c`, `cbkCoroA64.c`, `cbkCoroFibers.c`); TimSort keeps its own copy (DC-37) |
-| `src/glue/cbkGlue.c` | `cbk_run`, the request objects made on the operation's stack (R-K3), conversions both ways, `op.buffers`, the two primitives |
+| `src/glue/cbkGlue.c` | `cbk_run`, the request objects made on the operation's stack (R-K3), conversions both ways, `op.buffers`, the three primitives |
 | `tests/kittest.c`, `tests/fakevm.[ch]` | the C tests, over a fake VM that refuses any proxy call R-K2 forbids on a kit stack |
 | `tests/run-c-tests.sh` | lanes `core coro coro-asan cross-win wasm` and the rules |
 
@@ -51,6 +51,15 @@ real save and restart inside blocks (run it twice on a copy of an image that has
   body no destination (nil). Sinks on the kit stack keep their own cheap checks (`isOopImmutable` is not
   allowed there). It runs at every callback: it checks only what is written between two resumes (what a
   primitive writes at the end, it checks then).
+- The lighter resume (SPEC 4.6): give every kind a `finish` (`cbk_kind_config`), the end of its
+  primitive once `cbk_run` answers `CBK_RUN_DONE` (its answers written from `cbk_finished()`,
+  `cbk_release`, the primitive's return or failure), called with the op's stack offset. The image's
+  `run:` then sends `primCallbackResume: op answer: anObject` (`CBK_PRIMITIVES`'s third primitive, accessor
+  depth 2, two arguments) after every block instead of the kind's own primitive with all its arguments,
+  whose checks would be made and then ignored. The resume makes every check of a resend (LIFO group,
+  `wideProto`, the answer's number, `destinationsValid`, the answer's kind) and answers what the kind's
+  primitive would. A fresh op, an op of another plugin's kind or of a kind without a finish fail
+  `PrimErrInappropriate`. The first send of an operation is always its own primitive.
 - R-K2: code on a kit stack may call only the proxy functions listed in `cbkGlue.h`. Mark that code
   with `CBK_KIT_STACK_BEGIN` / `CBK_KIT_STACK_END` comments; the rules lane checks it, with the
   functions of the same file that it calls (transitively, wherever they are defined), and

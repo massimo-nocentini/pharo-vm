@@ -183,6 +183,16 @@ typedef struct {
 	   between two resumes needs (what is written only at the end, the glue
 	   checks then). */
 	int (*destinationsValid)(const void *state, int64_t buffers, int64_t wideProto);
+	/* The end of an operation of this kind that the kit's resume primitive
+	   finished (primCallbackResume: op answer:, SPEC 4.6): what the kind's
+	   own primitive does once cbk_run answers CBK_RUN_DONE (its answers
+	   written from cbk_finished(), cbk_release, the primitive's return or
+	   failure), with the op at stack offset opIndex (1 there: the op is
+	   the resume's first argument) and result the body's answer.  It
+	   answers what a primitive answers (an sqInt).  VM stack.  NULL: the
+	   operations of the kind are resumed by their own primitive only (the
+	   resume fails PrimErrInappropriate). */
+	int64_t (*finish)(int64_t opIndex, int result);
 } cbk_kind_config;
 
 #ifdef __cplusplus

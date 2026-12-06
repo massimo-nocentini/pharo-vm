@@ -882,16 +882,116 @@ cbk_return_no_room(sqInt opIndex, size_t bytes)
 	return vm->methodReturnValue(op);
 }
 
-sqInt
-cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body, const void *state, int *result)
+/* The answer of a live op's pending request (VM stack, before the
+   resume): every check of a resume (agy u6 A2, A10, A1; the w4 review's
+   A3), then the answer converted for the library.  Answers 0 to resume,
+   CBK_RUN_FAILED (the failure set) or CBK_RUN_PENDING (a request that the
+   operation's stack could not make, made here) */
+static sqInt
+answerLive(const cbk_kind_config *k, sqInt op, cbk_op *c, uint64_t handle, sqInt answerOop)
 {
-	sqInt op, idOop, seqOop, zero;
-	cbk_op *c;
 	cbk_value answer;
 	uint32_t accept;
 	uint64_t seq;
+	sqInt seqOop;
+	int rc, notMade;
+
+	if (!cbk_core_pending_request(c, k, handle, &seq, &accept, &notMade)) {
+		return failRun(PrimErrInappropriate);
+	}
+	if (cbk_core_lifo_blocked(c)) {
+		/* an op of its LIFO group opened after it (inside one of its
+		   blocks) is live: resuming it now would run the outer library
+		   call under the inner one (SQLite: the outer statement to its
+		   end beneath a running inner one, whose statement journal then
+		   loses the outer writes, agy u6 A2), as a close would */
+		return failRun(PrimErrInappropriate);
+	}
+	if (wideClass(op) < 0) {
+		/* the op's wideProto replaced (or forwarded) while a block ran:
+		   the wide text of this request's answer, and of the next
+		   requests, would arrive as ByteArrays (agy u6 A10); checked
+		   before the request is made here too (agy's w4 review, A3) */
+		return failRun(PrimErrBadArgument);
+	}
+	if (notMade) {
+		/* the request's objects, which the operation's stack could not
+		   make: here, now that the image collected or grew memory */
+		opObject = op;
+		rc = makeRequest(c);
+		opObject = 0;
+		return rc == 0 ? (cbk_core_delivered(c), CBK_RUN_PENDING) : undelivered(c, op);
+	}
+	seqOop = vm->fetchPointerofObject(CBK_OP_ANSWER_SEQ, op);
+	if (!vm->isIntegerObject(seqOop)
+	    || (uint64_t)vm->integerValueOf(seqOop) != (seq & (uint64_t)SMALLINTEGER_MAX)) {
+		return failRun(PrimErrInappropriate);
+	}
+	if (!destinationsOk(k, op, c)) {
+		/* forwarders: the VM follows them and retries; anything else
+		   the kind refuses reaches the image as PrimErrBadArgument, the
+		   op still pending (its close aborts it) */
+		return failRun(PrimErrBadArgument);
+	}
+	opObject = op;		/* (the wide class of the answer) */
+	rc = valueOf(c, answerOop, accept, &answer);
+	opObject = 0;
+	if (rc != 1) {
+		return failRun(rc < 0 ? PrimErrNoCMemory : PrimErrCallbackError);
+	}
+	if (cbk_core_answer(c, CBK_OK, &answer) != 0) {
+		return failRun(PrimErrNoCMemory);
+	}
+	return 0;
+}
+
+/* Runs c's body on its stack until its next request or its end (op the
+   op object): CBK_RUN_PENDING, CBK_RUN_DONE (*result the body's answer,
+   op the current op object until cbk_release) or CBK_RUN_FAILED */
+static sqInt
+resumeBody(cbk_op *c, sqInt op, int *result)
+{
+	int rc, failCode;
+
+	opObject = op;
+	rc = cbk_core_resume(c);
+	if (rc == CBK_CORE_PENDING) {
+		opObject = 0;
+		return cbk_core_undelivered(c) ? undelivered(c, op) : CBK_RUN_PENDING;
+	}
+	/* done (the op object stays the current one until cbk_release) */
+	failCode = cbk_core_fail_code(c);
+	if (failCode == 0 && vm->failed()) {
+		failCode = (int)vm->primitiveFailureCode();
+		failCode = failCode ? failCode : PrimErrNoMemory;
+	}
+	if (failCode == PrimErrNoMemory) {
+		/* a sink's object could not be made (cbk_abort_no_room) */
+		size_t bytes = cbk_core_needed_bytes(c);
+
+		cbk_core_free(c);
+		opObject = 0;
+		return noRoom(op, bytes);
+	}
+	if (failCode != 0) {
+		vm->storePointerofObjectwithValue(CBK_OP_ID, op, vm->integerObjectOf(0));
+		dropReferences(op);
+		cbk_core_free(c);
+		opObject = 0;
+		return failRun(failCode);
+	}
+	finishedOp = c;
+	*result = cbk_core_result(c);
+	return CBK_RUN_DONE;
+}
+
+sqInt
+cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body, const void *state, int *result)
+{
+	sqInt op, idOop, zero, rc;
+	cbk_op *c;
 	int64_t id;
-	int status, rc, failCode, notMade;
+	int status;
 
 	op = vm->stackValue(opIndex);
 	if (!isOp(op)) {
@@ -932,83 +1032,11 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 		if (c == NULL) {
 			return failRun(cbk_core_backend() != CBK_BACKEND_COROUTINE ? PrimErrUnsupported : PrimErrNotFound);
 		}
-		if (!cbk_core_pending_request(c, k, handle, &seq, &accept, &notMade)) {
-			return failRun(PrimErrInappropriate);
-		}
-		if (cbk_core_lifo_blocked(c)) {
-			/* an op of its LIFO group opened after it (inside one of its
-			   blocks) is live: resuming it now would run the outer library
-			   call under the inner one (SQLite: the outer statement to its
-			   end beneath a running inner one, whose statement journal then
-			   loses the outer writes, agy u6 A2), as a close would */
-			return failRun(PrimErrInappropriate);
-		}
-		if (wideClass(op) < 0) {
-			/* the op's wideProto replaced (or forwarded) while a block ran:
-			   the wide text of this request's answer, and of the next
-			   requests, would arrive as ByteArrays (agy u6 A10); checked
-			   before the request is made here too (agy's w4 review, A3) */
-			return failRun(PrimErrBadArgument);
-		}
-		if (notMade) {
-			/* the request's objects, which the operation's stack could not
-			   make: here, now that the image collected or grew memory */
-			opObject = op;
-			rc = makeRequest(c);
-			opObject = 0;
-			return rc == 0 ? (cbk_core_delivered(c), CBK_RUN_PENDING) : undelivered(c, op);
-		}
-		seqOop = vm->fetchPointerofObject(CBK_OP_ANSWER_SEQ, op);
-		if (!vm->isIntegerObject(seqOop)
-		    || (uint64_t)vm->integerValueOf(seqOop) != (seq & (uint64_t)SMALLINTEGER_MAX)) {
-			return failRun(PrimErrInappropriate);
-		}
-		if (!destinationsOk(k, op, c)) {
-			/* forwarders: the VM follows them and retries; anything else
-			   the kind refuses reaches the image as PrimErrBadArgument, the
-			   op still pending (its close aborts it) */
-			return failRun(PrimErrBadArgument);
-		}
-		opObject = op;		/* (the wide class of the answer) */
-		rc = valueOf(c, vm->fetchPointerofObject(CBK_OP_ANSWER, op), accept, &answer);
-		opObject = 0;
-		if (rc != 1) {
-			return failRun(rc < 0 ? PrimErrNoCMemory : PrimErrCallbackError);
-		}
-		if (cbk_core_answer(c, CBK_OK, &answer) != 0) {
-			return failRun(PrimErrNoCMemory);
+		if ((rc = answerLive(k, op, c, handle, vm->fetchPointerofObject(CBK_OP_ANSWER, op))) != 0) {
+			return rc;
 		}
 	}
-	opObject = op;
-	rc = cbk_core_resume(c);
-	if (rc == CBK_CORE_PENDING) {
-		opObject = 0;
-		return cbk_core_undelivered(c) ? undelivered(c, op) : CBK_RUN_PENDING;
-	}
-	/* done (the op object stays the current one until cbk_release) */
-	failCode = cbk_core_fail_code(c);
-	if (failCode == 0 && vm->failed()) {
-		failCode = (int)vm->primitiveFailureCode();
-		failCode = failCode ? failCode : PrimErrNoMemory;
-	}
-	if (failCode == PrimErrNoMemory) {
-		/* a sink's object could not be made (cbk_abort_no_room) */
-		size_t bytes = cbk_core_needed_bytes(c);
-
-		cbk_core_free(c);
-		opObject = 0;
-		return noRoom(op, bytes);
-	}
-	if (failCode != 0) {
-		vm->storePointerofObjectwithValue(CBK_OP_ID, op, vm->integerObjectOf(0));
-		dropReferences(op);
-		cbk_core_free(c);
-		opObject = 0;
-		return failRun(failCode);
-	}
-	finishedOp = c;
-	*result = cbk_core_result(c);
-	return CBK_RUN_DONE;
+	return resumeBody(c, op, result);
 }
 
 int64_t
@@ -1108,6 +1136,55 @@ cbk_primitive_close(void)
 		vm->primitiveFailFor(0);
 	}
 	return vm->methodReturnValue(vm->integerObjectOf((sqInt)result));
+}
+
+sqInt
+cbk_primitive_resume(const cbk_kind_config *const *kinds, int count)
+{
+	const cbk_kind_config *k;
+	sqInt op, idOop, rc;
+	cbk_op *c;
+	int i, result;
+
+	if (vm->methodArgumentCount() != 2) {
+		return vm->primitiveFailFor(PrimErrBadNumArgs);
+	}
+	op = vm->stackValue(1);
+	if (!isOp(op)) {
+		return vm->primitiveFailFor(cbk_core_backend() != CBK_BACKEND_COROUTINE ? PrimErrUnsupported : PrimErrBadArgument);
+	}
+	idOop = vm->fetchPointerofObject(CBK_OP_ID, op);
+	if (!vm->isIntegerObject(idOop)) {
+		return vm->primitiveFailFor(PrimErrBadArgument);
+	}
+	if (vm->integerValueOf(idOop) == 0) {
+		/* a fresh op: its own primitive starts it */
+		return vm->primitiveFailFor(cbk_core_backend() != CBK_BACKEND_COROUTINE ? PrimErrUnsupported : PrimErrInappropriate);
+	}
+	c = cbk_core_lookup((int64_t)vm->integerValueOf(idOop));
+	if (c == NULL) {
+		return vm->primitiveFailFor(cbk_core_backend() != CBK_BACKEND_COROUTINE ? PrimErrUnsupported : PrimErrNotFound);
+	}
+	/* an operation of one of this plugin's kinds (a builtin plugin of the
+	   same kit copy has others: Emscripten), which knows its end */
+	k = cbk_core_kind(c);
+	for (i = 0; i < count && kinds[i] != k; i++) {
+	}
+	if (i == count || k->finish == NULL) {
+		return vm->primitiveFailFor(PrimErrInappropriate);
+	}
+	/* (op's own kind and handle: the check of a resend's primitive and
+	   library handle has nothing to compare here) */
+	if ((rc = answerLive(k, op, c, cbk_handle(c), vm->stackValue(0))) == 0) {
+		rc = resumeBody(c, op, &result);
+	}
+	if (rc == CBK_RUN_FAILED) {
+		return 0;
+	}
+	if (rc == CBK_RUN_PENDING) {
+		return vm->methodReturnValue(op);
+	}
+	return (sqInt)k->finish(1, result);
 }
 
 static sqInt

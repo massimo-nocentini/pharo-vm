@@ -91,14 +91,14 @@
 #                  SQLite is dllexported.  With --vm-build, also the glue
 #                  against the VM's Windows headers (sqPlatformSpecific.h
 #                  includes windows.h), as a DLL (its object must export
-#                  exactly the 84 names: 4 module functions, 40 primitives,
-#                  40 accessor depths) and builtin (no '-export:'), with
+#                  exactly the 86 names: 4 module functions, 41 primitives,
+#                  41 accessor depths) and builtin (no '-export:'), with
 #                  -Wall -Wextra -Werror
 #   glue           (needs --vm-build) the glue against the VM's headers:
 #                  clang -Wall -Werror, -std=gnu99 and gnu11, shared and
 #                  builtin, each also after tests/windowsNames.h (windows.h's
 #                  type names); cmake/emscripten/genPrimitiveTable.cmake must
-#                  parse its table (40 trampolines); with --emsdk the glue is
+#                  parse its table (41 trampolines); with --emsdk the glue is
 #                  also compiled by emcc -m64 -std=gnu99 for the builtin
 #                  plugin; then tests/gluetest.c + tests/fakevm.c with the
 #                  glue, the engine and sqlite3.c under ASan + UBSan, as a
@@ -107,7 +107,7 @@
 #   symbols        (needs --vm-build) libSQLitePlugin.so linked as cmake links
 #                  it (sqlite3.c hidden, the engine hidden by SL_API, the glue
 #                  with the default visibility): nm -D --defined-only shows
-#                  exactly the 84 names and nothing of sqlite3_,
+#                  exactly the 86 names and nothing of sqlite3_,
 #                  sqlite3session_, sqlite3changeset_, sqlite3changegroup_ or
 #                  sl_; nm -D --undefined-only no sqlite3 and no pthread_
 #                  name but the callback kit's pthread_self and pthread_equal
@@ -147,13 +147,14 @@
 #   R2  sqlite3.h is included only by src/engine/slPrivate.h among the
 #       plugin's sources (src/, include/), and sqlite3ext.h by none
 #   R3  no VM header in src/engine nor include/common
-#   R5  the 40 primitives (SPEC 3.10's 34, the four registrations and the
-#       callback kit's two of Phase 2 SPEC 4.5) are declared, defined (the
+#   R5  the 41 primitives (SPEC 3.10's 34, the four registrations and the
+#       callback kit's three of Phase 2 SPEC 4.5 and 4.6) are declared, defined (the
 #       kit's by CBK_PRIMITIVES), in the
-#       builtin table (44 rows with the module functions) and have an
+#       builtin table (45 rows with the module functions) and have an
 #       accessor depth variable; the depth in the table equals the
 #       variable's: 1 for primitiveBind, primitiveChangesetCombine and
-#       primitiveChangesetApply, 2 for primitivePrepare and primitiveStep
+#       primitiveChangesetApply, 2 for primitivePrepare, primitiveStep and
+#       primitiveCallbackResume
 #       (their op argument), 0 for the others
 #   R4  none of sqlite3_column_text16 sqlite3_column_bytes16
 #       sqlite3_bind_text16 SQLITE_STATIC printf fprintf puts abort exit
@@ -313,11 +314,11 @@ primitives="primitiveBackupInit primitiveBackupStep primitiveBind primitiveBlobI
  primitiveSessionCreate primitiveSetHeapLimit primitiveSetLimit primitiveStatementInfo primitiveStatistics
  primitiveStep primitiveUtf8Count primitiveUtf8Encode
  primitiveCreateFunction primitiveCreateCollation primitiveSetAuthorizer primitiveSetProgress
- primitiveCallbackClose primitiveCallbackInfo"
+ primitiveCallbackClose primitiveCallbackInfo primitiveCallbackResume"
 # the primitives that read objects one level down (accessor depth 1)
 deep_primitives="primitiveBind primitiveChangesetApply primitiveChangesetCombine"
 # the callback-capable ones (accessor depth 2: op, its slots, op.buffers' slots)
-kit_primitives="primitivePrepare primitiveStep"
+kit_primitives="primitivePrepare primitiveStep primitiveCallbackResume"
 module_functions="getModuleName initialiseModule setInterpreter shutdownModule"
 
 # The names a shared libSQLitePlugin exports, one per line
@@ -359,10 +360,10 @@ rules() {
     fi
     # R5: primitives = table rows = accessor depths, with the depths of SPEC 3.2
     names=$(echo $primitives | tr ' ' '\n' | sort)
-    # (the kit's two primitives come from its CBK_PRIMITIVES macro: declared, not defined, here)
+    # (the kit's three primitives come from its CBK_PRIMITIVES macro: declared, not defined, here)
     declared=$(sed -n 's/^EXPORT(sqInt) \(primitive[A-Za-z0-9]*\)(void);$/\1/p' "$glue" | sort)
     defined=$( { awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$glue"
-        grep -q '^CBK_PRIMITIVES$' "$glue" && printf 'primitiveCallbackClose\nprimitiveCallbackInfo\n'; } | sort)
+        grep -q '^CBK_PRIMITIVES$' "$glue" && printf 'primitiveCallbackClose\nprimitiveCallbackInfo\nprimitiveCallbackResume\n'; } | sort)
     rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\00\([012]\)", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1 \2 \3/p' "$glue" \
         | awk '{ print ($1 == $3 ? $1 " " $2 : "mismatch:" $1) }' | sort)
     depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = \([012]\);$/\1 \2/p' "$glue" | sort)
@@ -377,8 +378,8 @@ rules() {
     test "$defined" = "$names" || { echo "R5: defined:" $defined; bad=1; }
     test "$rows" = "$want" || { echo "R5: table rows and depths:" $rows; bad=1; }
     test "$depths" = "$want" || { echo "R5: accessor depth variables:" $depths; bad=1; }
-    test "$total" = 44 || { echo "R5: $total rows in SQLitePlugin_exports, not 44"; bad=1; }
-    test "$(echo "$names" | wc -l)" = 40 || { echo "R5: not 40 primitives"; bad=1; }
+    test "$total" = 45 || { echo "R5: $total rows in SQLitePlugin_exports, not 45"; bad=1; }
+    test "$(echo "$names" | wc -l)" = 41 || { echo "R5: not 41 primitives"; bad=1; }
     # R7 (the glue's includes)
     includes=$(sed -n 's/^#[ \t]*include[ \t]*[<"]\([^>"]*\)[>"].*/\1/p' "$glue" | sort | tr '\n' ' ')
     test "$includes" = "cbkGlue.h emscripten.h slEngine.h sqConfig.h sqPlatformSpecific.h stdint.h string.h time.h virtualMachine.h " \
@@ -1237,8 +1238,8 @@ glue_lane() {
             -P "$REPO/cmake/emscripten/genPrimitiveTable.cmake" > "$dir/table.log" 2>&1 \
         && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" -I"$KIT/include" $vminc \
             "$dir/SQLitePlugin_primitives.c" >> "$dir/table.log" 2>&1 \
-        && test "$(grep -c '^static void w_' "$dir/SQLitePlugin_primitives.c")" = 40; then
-        echo "-- genPrimitiveTable.cmake: 40 trampolines, ok"
+        && test "$(grep -c '^static void w_' "$dir/SQLitePlugin_primitives.c")" = 41; then
+        echo "-- genPrimitiveTable.cmake: 41 trampolines, ok"
     else
         cat "$dir/table.log"
         echo "-- genPrimitiveTable.cmake: FAILED"
@@ -1320,7 +1321,7 @@ check_exports() {
         echo "   and not exactly:" $want
         return 1
     fi
-    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 40 primitives, 40 accessor depths)," \
+    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 41 primitives, 41 accessor depths)," \
         "no sqlite3_, sqlite3session_, sqlite3changeset_, sqlite3changegroup_ or sl_"
 }
 

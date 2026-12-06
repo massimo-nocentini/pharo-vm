@@ -173,7 +173,7 @@ A value read can always be bound back: the decoder never makes a code point that
 
 ## Primitive contract
 
-This section is the contract of the 40 primitives of protocol 1 (module `SQLitePlugin`: the 34 of the first version, the four registrations of the image's blocks and the callback kit's two, below); the class side of `SQLitePrimitives` calls them, each with `<primitive: 'primitiveX' module: 'SQLitePlugin' error: ec>`.
+This section is the contract of the 41 primitives of protocol 1 (module `SQLitePlugin`: the 34 of the first version, the four registrations of the image's blocks and the callback kit's three, below); the class side of `SQLitePrimitives` calls them, each with `<primitive: 'primitiveX' module: 'SQLitePlugin' error: ec>`.
 Offsets are 0-based; a "bytes" argument (SQL, a path, a schema, table or column name) is a ByteString, ByteSymbol, WideString, WideSymbol or ByteArray (UTF-8), without a 0 unit.
 
 **Answers and failures.** SQLite's extended result codes (every connection is opened with `SQLITE_OPEN_EXRESCODE`: 0, 100 ROW, 101 DONE, positive errors) and the plugin's statuses are answers, as SmallIntegers. The statuses: `-1` TIMEOUT, `-2` NEED_GC, `-3` TABLE_FULL, `-4` BAD_VALUE, `-5` BAD_UTF8, `-6` (reserved), `-7` BACKUP_DESTINATION (the connection is the destination of a live backup: nothing was called), `-8` COLUMNS_CHANGED, `-9` (reserved: there is no user-interrupt signal), `-10` STALE_CURSOR, `-99` INTERNAL (a consistency check of the engine failed: a bug, counted).
@@ -285,6 +285,7 @@ In the image the API is sqlite.st's group `Callbacks` (package `SQLite-Callbacks
 | `primitiveSetAuthorizer` | `primSetAuthorizer: db tag: tag` | 0. Asked after the plugin's own authorizer for what it allows: `{action code. arg1. arg2. database. trigger or view}` (Strings or nil), answers 0 ok, 1 deny, 2 ignore (anything else denies); `tag` 0 removes it; the statements prepared before are authorized again at their next step |
 | `primitiveSetProgress` | `primSetProgress: db period: ms tag: tag` | 0. Asked at most once per `ms` (1 .. 2^31 - 1) of SQLite time during an operation: `{microseconds of SQLite time in this call. progress callbacks}`; false stops the statement (SQLite's 9 `SQLITE_INTERRUPT`); `tag` 0 removes it |
 | `primitiveCallbackClose` | `primCallbackClose: anOp` | the callback kit's: resumes a live op with aborts until SQLite returns, frees it (its answer, an Integer), or nil when it is not live; fails `#'inappropriate operation'` (nothing closed) while an op of the same connection started inside one of its blocks is live: the statements of a connection end innermost first (an outer statement aborted under a running inner one would keep both statements' writes) |
+| `primitiveCallbackResume` | `primCallbackResume: anOp answer: anObject` | the callback kit's lighter resume (Phase 2 SPEC 4.6): anObject answers the pending request of anOp, a live op of `primitiveStep` or `primitivePrepare`, which goes on without the resend of its 7 arguments; answers anOp at the next request, else what that primitive answers at its end, and fails as it would (the kit's checks of a resend included); a fresh op or one of another plugin: `#'inappropriate operation'`. Accessor depth 2 |
 | `primitiveCallbackInfo` | `primCallbackInfo` | the callback kit's: `{backend ('coroutine' or 'none'). live ops. 64. callbacks answered. ops aborted. {{'SQLite step' 4194304} {'SQLite prepare' 4194304}}. op layout version. switch}` |
 
 ## Hardening
@@ -442,7 +443,7 @@ The run of 2026-12-03 with `--sqlite-src`, `--emsdk`, `--mingw-headers` and `--v
 - `sessionfuzz`: 339 cases, 0 crashes, natively and on WebAssembly;
 - `speedtest1`: the same verification hash natively and on WebAssembly (14.4 s and 41.4 s);
 - `glue`: `gluetest` 224,533 checks (shared) and 224,606 (builtin), 0 failures, each with 100,000 random calls;
-- `symbols`: exactly the 84 names, no SQLite import, no pthread import but the kit's two, GLIBC_2.38, for the plugin of the test and the one of the VM build;
+- `symbols`: exactly the 86 names (84 before the kit's resume), no SQLite import, no pthread import but the kit's two, GLIBC_2.38, for the plugin of the test and the one of the VM build;
 - `fuzz`: 47,404 runs in 61 s, clean;
 - `cross-win`: x86_64 and aarch64, `sqlite3.c`, the engine and the glue, 0 warnings, the DLL glue's object exporting exactly the 84 names.
 

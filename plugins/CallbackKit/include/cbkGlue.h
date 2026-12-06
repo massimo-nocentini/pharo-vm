@@ -226,9 +226,29 @@ CBK_INTERNAL sqInt cbk_primitive_close(void);
 /* primCallbackInfo with the kinds of the calling plugin (cbk_declare_kinds
    in its file) */
 CBK_INTERNAL sqInt cbk_primitive_info(const cbk_kind_config *const *kinds, int count);
+/* The kit's lighter resume (SPEC 4.6), the third primitive of
+   CBK_PRIMITIVES:
+     primCallbackResume: anOp answer: anObject
+   the answer of anOp's pending request, given to the library without the
+   resend of the kind's own primitive (whose arguments are checked, then
+   ignored, at a resume: the destinations live in op.buffers).  Legal for an
+   op whose kind is one of the plugin's (cbk_declare_kinds) and has a
+   finish; the first send of an operation is always its own primitive.
+   Every check of a resume by cbk_run is made (the LIFO group, the
+   wideProto, the answer's number against the pending request's, the
+   destinations of op.buffers by the kind's destinationsValid, the
+   answer's kind), and a request not made for want of room is made here as
+   there (anObject is then ignored).  Answers anOp while a request is
+   pending, else what the kind's finish answers (the result of the kind's
+   primitive).  Fails as cbk_run for a live op, and PrimErrInappropriate for
+   a fresh op (id 0: nothing to resume), an op of a kind of another plugin
+   or without a finish, PrimErrBadNumArgs.  Accessor depth 2 (op, its
+   slots, the slots of op.buffers), as the kinds' primitives. */
+CBK_INTERNAL sqInt cbk_primitive_resume(const cbk_kind_config *const *kinds, int count);
 
 #define CBK_PRIMITIVES \
 	EXPORT(sqInt) primitiveCallbackClose(void) { return cbk_primitive_close(); } \
-	EXPORT(sqInt) primitiveCallbackInfo(void) { return cbk_primitive_info(cbk_plugin_kinds, cbk_plugin_kind_count); }
+	EXPORT(sqInt) primitiveCallbackInfo(void) { return cbk_primitive_info(cbk_plugin_kinds, cbk_plugin_kind_count); } \
+	EXPORT(sqInt) primitiveCallbackResume(void) { return cbk_primitive_resume(cbk_plugin_kinds, cbk_plugin_kind_count); }
 
 #endif

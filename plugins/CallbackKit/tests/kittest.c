@@ -690,6 +690,7 @@ sqInt primitiveProbeClose(void);
 sqInt primitiveProbeStep(void);
 sqInt primitiveCallbackClose(void);
 sqInt primitiveCallbackInfo(void);
+sqInt primitiveCallbackResume(void);
 
 static void *
 lookup(const char *name)
@@ -702,7 +703,8 @@ lookup(const char *name)
 		{ "primitiveWrongThread", (void *)primitiveWrongThread }, { "primitiveProbeOpen", (void *)primitiveProbeOpen },
 		{ "primitiveProbeClose", (void *)primitiveProbeClose }, { "primitiveProbeStep", (void *)primitiveProbeStep },
 		{ "primitiveCallbackClose", (void *)primitiveCallbackClose },
-		{ "primitiveCallbackInfo", (void *)primitiveCallbackInfo } };
+		{ "primitiveCallbackInfo", (void *)primitiveCallbackInfo },
+		{ "primitiveCallbackResume", (void *)primitiveCallbackResume } };
 	size_t k;
 
 	for (k = 0; k < sizeof table / sizeof table[0]; k++) {
@@ -715,22 +717,27 @@ lookup(const char *name)
 }
 #endif
 
-static Prim pCallN, pCallArgs, pNest, pDepth, pSink, pWrongThread, pProbeOpen, pProbeClose, pProbeStep, pClose, pInfo;
+static Prim pCallN, pCallArgs, pNest, pDepth, pSink, pWrongThread, pProbeOpen, pProbeClose, pProbeStep, pClose, pInfo, pResume;
+/* run: resumes a live op with the kit's resume primitive (as the image's
+   CallbackKitOperation>>run: does), else with its own primitive again */
+static int useResume;
 
 enum { OP_ID = 0, OP_BUFFERS = 2, OP_TAG = 3, OP_ARGS = 4, OP_SEQ = 5, OP_ANSWER = 6, OP_ANSWER_SEQ = 7, OP_WIDE = 8 };
 
 typedef sqInt (*Answerer)(sqInt op, sqInt tag, sqInt args, void *ctx);
 
 /* CallbackKitOperation>>run: over the fake VM: sends prim until it answers
-   anything but the op, answering each request with answerer */
+   anything but the op, answering each request with answerer (with the
+   resume primitive when useResume and the op is live) */
 static FakeAnswer
 run(Prim prim, int nargs, const sqInt *args, sqInt op, Answerer answerer, void *ctx)
 {
 	FakeAnswer a;
 	int rounds = 0;
+	sqInt rargs[2];
 
+	a = fake_call(prim, nargs, args);
 	for (;;) {
-		a = fake_call(prim, nargs, args);
 		if (a.code != 0 || !a.returned || a.value != op) {
 			return a;
 		}
@@ -740,6 +747,13 @@ run(Prim prim, int nargs, const sqInt *args, sqInt op, Answerer answerer, void *
 		}
 		fake_set_slot(op, OP_ANSWER, answerer(op, fake_slot(op, OP_TAG), fake_slot(op, OP_ARGS), ctx));
 		fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+		if (useResume && fake_int_value(fake_slot(op, OP_ID)) != 0) {
+			rargs[0] = op;
+			rargs[1] = fake_slot(op, OP_ANSWER);
+			a = fake_call(pResume, 2, rargs);
+		} else {
+			a = fake_call(prim, nargs, args);
+		}
 	}
 }
 
@@ -1329,6 +1343,224 @@ testProbeAndInfo(void)
 	}
 }
 
+/* An operation of a kind that is not the test plugin's (another plugin of
+   the same kit copy: Emscripten's builtins), pending at one request */
+typedef struct { int x; } StrayState;
+static const cbk_kind_config strayKind = { "stray", 64 * 1024, sizeof(StrayState), 0, 0, NULL, NULL };
+extern struct VirtualMachine *strayVM;
+struct VirtualMachine *strayVM;
+
+static int
+strayBody(cbk_op *op, void *s)
+{
+	cbk_value v, answer;
+
+	(void)s;
+	v.kind = CBK_INT;
+	v.u.i = 1;
+	return cbk_call(op, 1, &v, 1, CBK_ACCEPT(CBK_INT), &answer);
+}
+
+static sqInt
+strayPrimitive(void)
+{
+	int result;
+	sqInt rc = cbk_run(&strayKind, 0, 0, strayBody, NULL, &result);
+
+	if (rc == CBK_RUN_FAILED) {
+		return 0;
+	}
+	if (rc == CBK_RUN_PENDING) {
+		return cbk_return_pending(0);
+	}
+	cbk_release();
+	return strayVM->methodReturnValue(strayVM->integerObjectOf(result));
+}
+
+/* The kit's resume primitive (SPEC 4.6): it finishes an operation as its
+   own primitive does, and makes every check of a resend */
+static void
+testResume(void)
+{
+	sqInt op = fake_op(), args[7], rargs[2], values, seq, seq0, live, inner;
+	FakeAnswer a;
+
+	/* callN 5 by resumes: the same sum, the op fresh again at the end */
+	args[0] = fake_int(5);
+	args[1] = fake_int(1);
+	args[2] = op;
+	a = fake_call(pCallN, 3, args);
+	seq0 = fake_int_value(fake_slot(op, OP_SEQ));
+	CHECK(a.value == op && seq0 > 0, "the first send starts the op (a request)");
+	rargs[0] = op;
+	for (seq = 1; seq <= 5; seq++) {
+		fake_set_slot(op, OP_ANSWER, fake_int(10 * seq));
+		fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+		rargs[1] = fake_int(seq);	/* the argument is the answer, not the slot */
+		a = fake_call(pResume, 2, rargs);
+		if (seq < 5) {
+			CHECK(a.code == 0 && a.value == op && fake_int_value(fake_slot(op, OP_SEQ)) == seq0 + seq,
+			      "resume %ld: the next request", (long)seq);
+		}
+	}
+	CHECK(a.code == 0 && fake_is_int(a.value) && fake_int_value(a.value) == 15 && fake_int_value(fake_slot(op, OP_ID)) == 0
+	      && fake_slot(op, OP_BUFFERS) == fakeNil && cbk_core_live() == 0,
+	      "the last resume answers callN's sum of the arguments (15: %ld), the op fresh", (long)fake_int_value(a.value));
+	/* a fresh op: nothing to resume */
+	rargs[0] = fake_op();
+	rargs[1] = fake_int(1);
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == PrimErrInappropriate, "the resume of a fresh op: PrimErrInappropriate (%ld)", (long)a.code);
+	/* not an op, the wrong argument count */
+	rargs[0] = fake_array(NULL, 0);
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == PrimErrBadArgument, "the resume of no op: PrimErrBadArgument");
+	a = fake_call(pResume, 1, rargs);
+	CHECK(a.code == PrimErrBadNumArgs, "a resume of one argument: PrimErrBadNumArgs");
+	/* the answer's number checked as at a resend */
+	op = fake_op();
+	args[0] = fake_int(3);
+	args[2] = op;
+	a = fake_call(pCallN, 3, args);
+	seq = fake_slot(op, OP_SEQ);
+	fake_set_slot(op, OP_ANSWER_SEQ, fake_int(fake_int_value(seq) + 1));
+	rargs[0] = op;
+	rargs[1] = fake_int(1);
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == PrimErrInappropriate && cbk_core_live() == 1, "a mismatched answer number: PrimErrInappropriate, pending");
+	/* a bad answer: PrimErrCallbackError, the op pending */
+	fake_set_slot(op, OP_ANSWER_SEQ, seq);
+	rargs[1] = fakeNil;
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == PrimErrCallbackError && cbk_core_live() == 1, "a bad answer: PrimErrCallbackError, pending");
+	/* the wideProto replaced: refused */
+	{
+		sqInt proto = fake_slot(op, OP_WIDE);
+
+		fake_set_slot(op, OP_WIDE, fake_bytes(fakeByteArray, "", 0));
+		rargs[1] = fake_int(1);
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.code == PrimErrBadArgument && cbk_core_live() == 1, "the wideProto replaced: PrimErrBadArgument (%ld)",
+		      (long)a.code);
+		fake_set_slot(op, OP_WIDE, proto);
+	}
+	/* an op of the LIFO-blocked kind is covered by SQLite's gluetest; a
+	   closed op: not found */
+	a = fake_call(pClose, 1, &op);
+	CHECK(a.returned && fake_int_value(a.value) == CBK_ABORT, "closed");
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == PrimErrNotFound, "the resume of a closed op: PrimErrNotFound (%ld)", (long)a.code);
+	/* destinations changed while the block ran: refused at the resume,
+	   nothing written, pending */
+	values = fake_new(fakeArray, 12);
+	op = fake_op();
+	args[0] = fake_int(10); args[1] = values; args[2] = fake_int(2); args[3] = fake_int(3); args[4] = fake_int(0);
+	args[5] = op;
+	a = fake_call(pSink, 6, args);
+	CHECK(a.value == op, "sink pending");
+	{
+		sqInt ro = fake_new(fakeArray, 12);
+
+		fake_set_immutable(ro, 1);
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, ro);
+		fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+		rargs[0] = op;
+		rargs[1] = fake_int(3);
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.code == PrimErrBadArgument && fake_slot(ro, 4) == fakeNil && cbk_core_live() == 1,
+		      "a read-only destination put in op.buffers: the resume refuses it (%ld)", (long)a.code);
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, fake_forwarder());
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.code == PrimErrBadArgument, "a forwarded destination: refused (the VM follows, retries)");
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, values);
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.value == op, "the destination back: resumed");
+		rargs[1] = fake_int(6);
+		fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+		fake_set_slot(op, OP_ANSWER, fake_int(6));
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.value == op, "resumed again");
+		rargs[1] = fake_int(9);
+		fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.code == 0 && fake_is_int(a.value) && fake_int_value(a.value) == 10 && fake_slot(values, 9) != fakeNil
+		      && cbk_core_live() == 0, "the sink finished by the resume: answers 10, values written");
+	}
+	/* a request without room is made by the resume (the answer ignored) */
+	op = fake_op();
+	args[3] = fake_int(3); args[4] = fake_int(1000); args[5] = op;
+	fake_set_budget(5);
+	a = fake_call(pSink, 6, args);
+	fake_set_budget(-1);
+	CHECK(a.value == op && fake_is_int(fake_slot(op, OP_ARGS)) && cbk_core_live() == 1, "a request without room");
+	rargs[0] = op;
+	rargs[1] = fakeNil;
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.value == op && fake_class_of(fake_slot(op, OP_ARGS)) == fakeArray && fake_slot(op, OP_SEQ) != fake_slot(op, OP_ANSWER_SEQ),
+	      "the resume makes the request on the VM stack");
+	a = fake_call(pClose, 1, &op);
+	CHECK(a.returned && cbk_core_live() == 0, "closed");
+	/* an op of a kind that is not the plugin's: refused, still pending */
+	live = fake_op();
+	a = fake_call(strayPrimitive, 1, &live);
+	CHECK(a.value == live && cbk_core_live() == 1, "a stray op pending");
+	fake_set_slot(live, OP_ANSWER_SEQ, fake_slot(live, OP_SEQ));
+	rargs[0] = live;
+	rargs[1] = fake_int(7);
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == PrimErrInappropriate && cbk_core_live() == 1, "an op of another plugin's kind: PrimErrInappropriate (%ld)",
+	      (long)a.code);
+	fake_set_slot(live, OP_ANSWER, fake_int(7));
+	a = fake_call(strayPrimitive, 1, &live);
+	CHECK(a.code == 0 && fake_int_value(a.value) == CBK_OK && cbk_core_live() == 0, "its own primitive resumes it");
+	/* nested: an inner op resumed while the outer one waits (the test
+	   plugin's ops are of no LIFO group) */
+	op = fake_op();
+	args[0] = fake_int(2);
+	args[1] = fake_int(1);
+	args[2] = op;
+	a = fake_call(pCallN, 3, args);
+	inner = fake_op();
+	{
+		sqInt iargs[3] = { fake_int(2), fake_int(1), inner };
+
+		a = fake_call(pCallN, 3, iargs);
+		CHECK(a.value == inner && cbk_core_live() == 2, "inner pending");
+		fake_set_slot(inner, OP_ANSWER_SEQ, fake_slot(inner, OP_SEQ));
+		rargs[0] = inner;
+		rargs[1] = fake_int(4);
+		a = fake_call(pResume, 2, rargs);
+		fake_set_slot(inner, OP_ANSWER_SEQ, fake_slot(inner, OP_SEQ));
+		a = fake_call(pResume, 2, rargs);
+		CHECK(a.code == 0 && fake_int_value(a.value) == 8 && cbk_core_live() == 1, "inner finished by resumes: 8");
+	}
+	fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+	rargs[0] = op;
+	rargs[1] = fake_int(8);
+	a = fake_call(pResume, 2, rargs);
+	fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+	a = fake_call(pResume, 2, rargs);
+	CHECK(a.code == 0 && fake_int_value(a.value) == 16 && cbk_core_live() == 0, "outer finished by resumes: 16");
+	/* the probe step (SQLite's arity) finished by a resume writes its header */
+	{
+		sqInt v1 = fake_new(fakeArray, 1), lim = fake_new(fakeWordArray, 8), hdr = fake_new(fakeWordArray, 10), stmt;
+
+		a = fake_call(pProbeOpen, 1, (sqInt[]){ fake_int(3) });
+		stmt = a.value;
+		op = fake_op();
+		args[0] = stmt; args[1] = v1; args[2] = fake_int(1); args[3] = lim; args[4] = hdr;
+		args[5] = fake_new(fakeWideString, 0); args[6] = op;
+		useResume = 1;
+		a = run(pProbeStep, 7, args, op, answerI, NULL);
+		useResume = 0;
+		CHECK(a.code == 0 && fake_int_value(a.value) == 101 && ((uint32_t *)fake_body(hdr))[0] == 3,
+		      "probe step by resumes: 101, header 3");
+		a = fake_call(pProbeClose, 1, &stmt);
+		CHECK(a.code == 0, "probe closed");
+	}
+	CHECK(fake_protocol_errors() == 0, "no protocol error in the resumes (first: %s)", fake_last_error());
+}
+
 /* A primitive of this test with a body that breaks R-K2: the fake VM must
    see it */
 typedef struct { int x; } PlantState;
@@ -1368,6 +1600,7 @@ glueTests(void)
 	sqInt op;
 
 	plantVM = vm;
+	strayVM = vm;
 	CHECK(((sqInt (*)(struct VirtualMachine *))lookup("setInterpreter"))(vm) == 1, "setInterpreter");
 	CHECK(((sqInt (*)(void))lookup("initialiseModule"))() == 1, "initialiseModule");
 	pCallN = (Prim)lookup("primitiveCallN");
@@ -1381,6 +1614,7 @@ glueTests(void)
 	pProbeStep = (Prim)lookup("primitiveProbeStep");
 	pClose = (Prim)lookup("primitiveCallbackClose");
 	pInfo = (Prim)lookup("primitiveCallbackInfo");
+	pResume = (Prim)lookup("primitiveCallbackResume");
 	printf("-- glue: backend %s\n", cbk_core_backend_name());
 	if (cbk_core_backend() != CBK_BACKEND_COROUTINE) {
 		sqInt args[7], values = fake_new(fakeArray, 1), stmt;
@@ -1413,6 +1647,15 @@ glueTests(void)
 		testSink();
 		testNestDepthThread();
 		testProbeAndInfo();
+		testResume();
+		/* the tests that run operations to their end, again with the
+		   resume primitive (the image's way since SPEC 4.6) */
+		printf("-- glue: again with the resume primitive\n");
+		useResume = 1;
+		testConversions();
+		testSink();
+		testNestDepthThread();
+		useResume = 0;
 		CHECK(fake_violations() == 0, "no forbidden proxy call on a kit stack (last: %s)", fake_last_violation());
 		/* the planted forbidden call is seen */
 		before = fake_violations();

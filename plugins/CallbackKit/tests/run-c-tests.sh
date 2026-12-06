@@ -60,8 +60,8 @@
 #   R4  the test plugin's EXPORT(sqInt) primitives, the rows of its builtin
 #       table and its *AccessorDepth variables are the same set, with depth
 #       2 for the primitives that take an op and 0 for the others, and
-#       primitiveCallbackClose / primitiveCallbackInfo (CBK_PRIMITIVES) are
-#       among them
+#       primitiveCallbackClose / primitiveCallbackInfo / primitiveCallbackResume
+#       (CBK_PRIMITIVES; the resume of depth 2) are among them
 #   R5  the test plugin's src/common holds exactly CallbackKitTestPlugin.c
 #
 # Options:
@@ -216,7 +216,7 @@ kit_stack_rule() {
 }
 
 # The primitives of the test plugin with their accessor depths
-plugin_primitives="primitiveCallArgs:2 primitiveCallbackClose:0 primitiveCallbackInfo:0 primitiveCallN:2
+plugin_primitives="primitiveCallArgs:2 primitiveCallbackClose:0 primitiveCallbackInfo:0 primitiveCallbackResume:2 primitiveCallN:2
  primitiveDepth:2 primitiveNest:2 primitiveProbeClose:0 primitiveProbeOpen:0 primitiveProbeStep:2 primitiveSink:2
  primitiveWrongThread:2"
 
@@ -294,7 +294,7 @@ rules() {
     names=$(echo "$want" | sed 's/:.*//')
     declared=$(sed -n 's/^EXPORT(sqInt) \(primitive[A-Za-z0-9]*\)(void);$/\1/p' "$plugin" | sort)
     defined=$( { awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$plugin"
-                 grep -q '^CBK_PRIMITIVES$' "$plugin" && printf 'primitiveCallbackClose\nprimitiveCallbackInfo\n'; } | sort)
+                 grep -q '^CBK_PRIMITIVES$' "$plugin" && printf 'primitiveCallbackClose\nprimitiveCallbackInfo\nprimitiveCallbackResume\n'; } | sort)
     rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\00\([0-7]\)", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1:\2 \3/p' "$plugin" \
         | awk '{ split($1, p, ":") } p[1] == $2 { print $1 } p[1] != $2 { print "mismatch:" $1 "/" $2 }' | sort)
     depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = \([0-9]\);$/\1:\2/p' "$plugin" | sort)

@@ -117,6 +117,7 @@ EXPORT(sqInt) primitiveBlobRead(void);
 EXPORT(sqInt) primitiveBlobWrite(void);
 EXPORT(sqInt) primitiveCallbackClose(void);
 EXPORT(sqInt) primitiveCallbackInfo(void);
+EXPORT(sqInt) primitiveCallbackResume(void);
 EXPORT(sqInt) primitiveChangesetApply(void);
 EXPORT(sqInt) primitiveChangesetCombine(void);
 EXPORT(sqInt) primitiveChangesetDecode(void);
@@ -1308,13 +1309,18 @@ prepareDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
 	       && interpreterProxy->byteSizeOf(info) >= 32 && interpreterProxy->isMemberOf(info, (char *)"WordArray");
 }
 
+/* The ends of a step and of a prepare on the kit (after cbk_run answered
+   CBK_RUN_DONE), shared with the kit's resume primitive (SPEC 4.6) */
+static int64_t stepFinish(int64_t opIndex, int result);
+static int64_t prepareFinish(int64_t opIndex, int result);
+
 /* destinations: step's values (argument 1), header (4) and wideProto (5);
    prepare's info words (5) */
 static const cbk_kind_config stepKind = {
-	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0, stepDestinationsValid
+	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0, stepDestinationsValid, stepFinish
 };
 static const cbk_kind_config prepareKind = {
-	"SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, prepareDestinationsValid
+	"SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, prepareDestinationsValid, prepareFinish
 };
 static const cbk_kind_config *const kitKinds[2] = { &stepKind, &prepareKind };
 
@@ -1483,9 +1489,7 @@ static sqInt
 prepareWithKit(int64_t db, sqInt sqlOop, sqInt infoOop, sqInt op, uint8_t *converted, const uint8_t *text, size_t len,
                size_t from, uint32_t flags, uint32_t timeout)
 {
-	PrepareOp p, *f;
-	uint32_t *info;
-	int64_t result;
+	PrepareOp p;
 	sqInt rc;
 	int ignored;
 
@@ -1517,8 +1521,19 @@ prepareWithKit(int64_t db, sqInt sqlOop, sqInt infoOop, sqInt op, uint8_t *conve
 	if (rc == CBK_RUN_PENDING) {
 		return cbk_return_pending(0);
 	}
-	f = cbk_state(cbk_finished());
-	result = f->result;
+	return (sqInt)prepareFinish(0, ignored);
+}
+
+static int64_t
+prepareFinish(int64_t opIndex, int ignored)
+{
+	PrepareOp *f = cbk_state(cbk_finished());
+	int64_t result = f->result;
+	uint32_t *info;
+
+	(void)opIndex;
+	(void)ignored;
+	sliceOver();
 	if (isMisuse(result)) {
 		cbk_release();
 		return failEngine(result);
@@ -1541,10 +1556,9 @@ prepareWithKit(int64_t db, sqInt sqlOop, sqInt infoOop, sqInt op, uint8_t *conve
 static sqInt
 stepWithKit(int64_t stmt, const sl_limits *l, uint32_t ncols)
 {
-	StepOp s, *f;
-	uint32_t out[10], *header;
+	StepOp s;
 	sqInt rc;
-	int ignored, result;
+	int ignored;
 
 	memset(&s, 0, sizeof s);
 	s.stmt = stmt;
@@ -1554,15 +1568,26 @@ stepWithKit(int64_t stmt, const sl_limits *l, uint32_t ncols)
 	sl_glue_kit_entries++;
 #endif
 	rc = cbk_run(&stepKind, 0, (uint64_t)stmt, stepBody, &s, &ignored);
-	sliceOver();
 	if (rc == CBK_RUN_FAILED) {
+		sliceOver();
 		return 0;
 	}
 	if (rc == CBK_RUN_PENDING) {
+		sliceOver();
 		return cbk_return_pending(0);
 	}
-	f = cbk_state(cbk_finished());
-	result = f->rc;
+	return (sqInt)stepFinish(0, ignored);
+}
+
+static int64_t
+stepFinish(int64_t opIndex, int ignored)
+{
+	StepOp *f = cbk_state(cbk_finished());
+	uint32_t out[10], *header;
+	int result = f->rc;
+
+	(void)ignored;
+	sliceOver();
 	if (f->bad) {
 		cbk_release();
 		return fail(PrimErrBadArgument);
@@ -1575,7 +1600,7 @@ stepWithKit(int64_t stmt, const sl_limits *l, uint32_t ncols)
 		size_t bytes = f->needBytes;
 
 		cbk_release();
-		return cbk_return_no_room(0, bytes);
+		return cbk_return_no_room((sqInt)opIndex, bytes);
 	}
 	if (isMisuse(result)) {
 		cbk_release();
@@ -3065,6 +3090,7 @@ void* SQLitePlugin_exports[][3] = {
 	{(void*)_m, "primitiveBlobWrite\000\000", (void*)primitiveBlobWrite},
 	{(void*)_m, "primitiveCallbackClose\000\000", (void*)primitiveCallbackClose},
 	{(void*)_m, "primitiveCallbackInfo\000\000", (void*)primitiveCallbackInfo},
+	{(void*)_m, "primitiveCallbackResume\000\002", (void*)primitiveCallbackResume},
 	{(void*)_m, "primitiveChangesetApply\000\001", (void*)primitiveChangesetApply},
 	{(void*)_m, "primitiveChangesetCombine\000\001", (void*)primitiveChangesetCombine},
 	{(void*)_m, "primitiveChangesetDecode\000\000", (void*)primitiveChangesetDecode},
@@ -3112,6 +3138,7 @@ EXPORT(signed char) primitiveBlobReadAccessorDepth = 0;
 EXPORT(signed char) primitiveBlobWriteAccessorDepth = 0;
 EXPORT(signed char) primitiveCallbackCloseAccessorDepth = 0;
 EXPORT(signed char) primitiveCallbackInfoAccessorDepth = 0;
+EXPORT(signed char) primitiveCallbackResumeAccessorDepth = 2;
 EXPORT(signed char) primitiveChangesetApplyAccessorDepth = 1;
 EXPORT(signed char) primitiveChangesetCombineAccessorDepth = 1;
 EXPORT(signed char) primitiveChangesetDecodeAccessorDepth = 0;

@@ -88,7 +88,7 @@ typedef sqInt (*Primitive)(void);
 	X(SessionCreate, 2, 0) X(SetHeapLimit, 1, 0) X(SetLimit, 3, 0) X(StatementInfo, 1, 0) X(Statistics, 0, 0) \
 	X(Step, 6, 2) X(Utf8Count, 3, 0) X(Utf8Encode, 1, 0) \
 	X(CreateFunction, 6, 0) X(CreateCollation, 3, 0) X(SetAuthorizer, 2, 0) X(SetProgress, 3, 0) \
-	X(CallbackClose, 1, 0) X(CallbackInfo, 0, 0)
+	X(CallbackClose, 1, 0) X(CallbackInfo, 0, 0) X(CallbackResume, 2, 2)
 
 #ifdef GLUE_BUILTIN
 extern void *SQLitePlugin_exports[][3];
@@ -640,7 +640,7 @@ checkModule(struct VirtualMachine *vm)
 			CHECK(strcmp(SQLitePlugin_exports[rows][0], "SQLitePlugin") == 0, "row %d: module %s", rows,
 			      (const char *)SQLitePlugin_exports[rows][0]);
 		}
-		CHECK(rows == 44, "%d rows in SQLitePlugin_exports, not 44", rows);
+		CHECK(rows == 45, "%d rows in SQLitePlugin_exports, not 45", rows);
 		for (i = 0; i < NPRIMS; i++) {
 			*table[i].p = NULL;
 			for (rows = 0; SQLitePlugin_exports[rows][1]; rows++) {
@@ -688,7 +688,7 @@ checkModule(struct VirtualMachine *vm)
 	PRIMS(ASSIGN)
 	CHECK(strcmp(name(), "SQLitePlugin (e)") == 0, "module name %s", name());
 #endif
-	CHECK(NPRIMS == 40, "%d primitives", NPRIMS);
+	CHECK(NPRIMS == 41, "%d primitives", NPRIMS);
 	CHECK(setInterp(vm) == 1, "setInterpreter refuses the proxy");
 	CHECK(init() == 1, "initialiseModule");
 }
@@ -2108,6 +2108,8 @@ static sqInt opClass;
 static long kitRequests, kitUndelivered, kitBudget = -1;
 static long kitNoMemory, kitNoRoom;     /* kit sends failed PrimErrNoMemory (never: the kit answers no room) */
 static int closeNow;                    /* a block asks run: to close the op (its error unwinds the caller) */
+static int kitResume;                   /* run: resumes a live op with primCallbackResume (the image's way, SPEC 4.6) */
+static long kitResumes;                 /* the sends of primCallbackResume */
 static const char *kitLabel = "";
 
 extern unsigned sl_glue_kit_entries;
@@ -2157,10 +2159,11 @@ runOp(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
 static FakeAnswer
 runOp1(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
 {
-	sqInt op = args[nargs - 1], reqArgs, answer;
+	sqInt op = args[nargs - 1], reqArgs, answer, resume[2];
 	FakeAnswer f;
 	long sends = 0;
 	int grown = 0;          /* the image collected and grew memory: the next send has room */
+	int again = 0;          /* a send after the op's first one */
 
 	if (closed) {
 		*closed = 0;
@@ -2180,7 +2183,16 @@ runOp1(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
 			fake_set_budget((long)below((uint32_t)kitBudget + 1), PrimErrNoMemory);
 		}
 		grown = 0;
-		f = fake_call(p, fakeNil, nargs, args);
+		if (again && kitResume && intOf(fake_slot(op, 0)) != 0) {
+			/* a live op: the kit's resume, with the answer as its argument */
+			resume[0] = op;
+			resume[1] = fake_slot(op, 6);
+			kitResumes++;
+			f = fake_call(pCallbackResume, fakeNil, 2, resume);
+		} else {
+			f = fake_call(p, fakeNil, nargs, args);
+		}
+		again = 1;
 		fake_set_budget(-1, PrimErrNoMemory);
 		fake_allow_op(0);
 		fake_allow_store(0);
@@ -2653,11 +2665,17 @@ checkCallbacks(void)
 	sqInt rows, a[7], op, info;
 	size_t n, i;
 	int calls;
-	unsigned entries;
+	unsigned entries, interrupts0;
 	KitStep k;
 	FakeAnswer f;
 
-	section = "G11 callbacks";
+	section = kitResume ? "G11 callbacks (resumes)" : "G11 callbacks";
+	/* (the counters of the blocks start again: this runs twice) */
+	interrupts0 = sl_test_interrupts();
+	memset(sumIds, 0, sizeof sumIds);
+	memset(sumValues, 0, sizeof sumValues);
+	sumSteps = sumFinals = authCalls = progressCalls = nestedRuns = innerRows = abortAfter = abortSeen = closeOuterCalls = 0;
+	progressGoOn = 1;
 	opClass = fake_class("CallbackKitOperation", 1, 11);
 	blocks[T_ECHO] = blockEcho;
 	blocks[T_DOUBLE] = blockDouble;
@@ -3062,7 +3080,7 @@ checkCallbacks(void)
 	rc = kitStep1(stmt, &k, 0, NULL);
 	CHECK(rc == -2000 && k.closed, "the block's error closes the op: %lld", (long long)rc);
 	CHECK(abortSeen == 5, "no comparison asked the image after the abort: %ld", abortSeen);
-	CHECK(sl_test_interrupts() == 0, "no sqlite3_interrupt outside the sorter");
+	CHECK(sl_test_interrupts() == interrupts0, "no sqlite3_interrupt outside the sorter");
 	memset(&k, 0, sizeof k);
 	k.limits = limitsNew(0, 0, 0, 0);
 	k.max = 4;
@@ -3078,7 +3096,7 @@ checkCallbacks(void)
 	k.max = 1;
 	rc = kitStep1(stmt, &k, 0, NULL);
 	CHECK(rc == -2000 && abortSeen == 5, "the sort's op closed");
-	CHECK(sl_test_interrupts() == 1, "the sorter's zeros: sqlite3_interrupt (%u)", sl_test_interrupts());
+	CHECK(sl_test_interrupts() == interrupts0 + 1, "the sorter's zeros: sqlite3_interrupt (%u)", sl_test_interrupts() - interrupts0);
 	release(stmt);
 	/* in a write: the transaction does not commit what zeros ordered */
 	RUN(db, "CREATE TABLE w(s TEXT)");
@@ -3111,8 +3129,8 @@ checkCallbacks(void)
 	CHECK(sl_test_live_ops() == 0, "no op left: %u", sl_test_live_ops());
 	release(db);
 	fake_set_kit_probe(NULL);
-	printf("gluetest: G11 callbacks: %ld requests answered, %ld made again on the VM's stack, %ld rows without room\n",
-	       kitRequests, kitUndelivered, kitNoRoom);
+	printf("gluetest: %s: %ld requests answered, %ld made again on the VM's stack, %ld rows without room, %ld resumes\n",
+	       section, kitRequests, kitUndelivered, kitNoRoom, kitResumes);
 	kitLabel = "";
 }
 
@@ -3254,6 +3272,9 @@ validArgs(Primitive p, sqInt *a)
 	else if (p == pSetAuthorizer) { a[0] = I(db0); a[1] = I(0); }     /* (a block would deny every prepare without an op) */
 	else if (p == pSetProgress) { a[0] = I(db0); a[1] = I(below(3)); a[2] = I(below(3)); }
 	else if (p == pCallbackClose) { a[0] = below(2) ? fake_new(opClass, 0) : array(11); }
+	else if (p == pCallbackResume) { a[0] = below(2) ? fake_new(opClass, 0) : array(11); a[1] = I(below(3));
+		/* (nil: no id; else the id of no live op, of an earlier nonce) */
+		if (below(2)) { fake_set_slot(a[0], 0, I(((sqInt)1 << 56) | (sqInt)below(1000))); } }
 	else if (p == pInfo || p == pStatistics || p == pCallbackInfo) { }
 }
 
@@ -3341,6 +3362,9 @@ main(int argc, char **argv)
 	checkText();
 	checkAliasing();
 	checkCallbacks();
+	kitResume = 1;
+	checkCallbacks();
+	kitResume = 0;
 	checkRandom(rounds);
 	section = "G1 module";
 	call(pReleaseAll, 0, NULL);
