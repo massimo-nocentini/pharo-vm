@@ -193,8 +193,8 @@ maxExtSemTabSizeSet
 metaAccessorDepth
 	- Spur, the accessor depth of a primitive being invoked by one of the meta primitive primitives, primitiveDoPrimitiveWithArgs and primitiveDoNamedPrimitiveWithArgs
 
-metaPrimitiveRoots metaPrimitiveDepth metaPrimitiveFloor metaPrimitiveLastPush
-	- the state of the activations of the meta primitives primitiveDoPrimitiveWithArgs (118) and primitiveDoNamedPrimitiveWithArgs (218) that their failure code restores: one entry per activation of 118 and two per activation of 218, metaPrimitiveDepth of them, each two oops in metaPrimitiveRoots (which the GC traces and updates).  metaPrimitiveLastPush is the depth after the last activation pushed its entries (see metaPrimitiveFreeEntryFor:).  Entries below metaPrimitiveFloor are of activations below the innermost callback (ptEnterInterpreterFromCallback: saves and ptExitInterpreterToCallback: restores both counts)
+metaPrimitiveRoots metaPrimitiveDepth metaPrimitiveFloor
+	- the state of the activations of the meta primitives primitiveDoPrimitiveWithArgs (118) and primitiveDoNamedPrimitiveWithArgs (218) that their failure code restores: one entry per activation of 118 and two per activation of 218, metaPrimitiveDepth of them, each two oops in metaPrimitiveRoots (which the GC traces and updates).  Entries below metaPrimitiveFloor are of activations below the innermost callback (ptEnterInterpreterFromCallback: saves and ptExitInterpreterToCallback: restores both counts); those above it are of the activations whose C frames are above the innermost executive, and entering the executive again or machine code drops them (forgetMetaPrimitiveEntriesOfAbandonedActivations)
 
 callbackPrimitiveStates
 	- the innermost of the primitive states saved by ptEnterInterpreterFromCallback: (argumentCount, primFailCode and metaAccessorDepth of a primitive that calls back into the image), each a small array on the C stack of its ptEnterInterpreterFromCallback: that also points to the next outer one; ptExitInterpreterToCallback: restores and unlinks it
@@ -376,7 +376,6 @@ Class {
 		'metaPrimitiveRoots',
 		'metaPrimitiveDepth',
 		'metaPrimitiveFloor',
-		'metaPrimitiveLastPush',
 		'callbackPrimitiveStates',
 		'theUnknownShort',
 		'imageFloatsBigEndian',
@@ -5317,6 +5316,7 @@ StackInterpreter >> enterSmalltalkExecutiveImplementation [
 	<inline: false>
 	"Setjmp for reentry into interpreter from elsewhere, e.g. FFI exception primitive failure."
 	self sigset: reenterInterpreter jmp: 0.
+	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
 	self setMethod: (self iframeMethod: framePointer).
 	self assertValidExecutionPointe: instructionPointer r: framePointer s: stackPointer imbar: true line: #'__LINE__'.
 	self interpret.
@@ -5328,6 +5328,21 @@ StackInterpreter >> error: aString [
 	<api: 'extern void error(char *s)'>
 	<doNotGenerate>
 	super error: aString
+]
+
+{ #category : 'control primitives' }
+StackInterpreter >> forgetMetaPrimitiveEntriesOfAbandonedActivations [
+	"Drop the entries of metaPrimitiveRoots of the activations of the meta primitives 118 and 218
+	 above metaPrimitiveFloor, whose C frames are gone.  Those C frames are above the innermost
+	 executive (enterSmalltalkExecutiveImplementation, at the start or in the innermost
+	 callback), and they are left for good when the executive is entered again through its
+	 setjmp (a longjmp to reenterInterpreter) and, in the CoInterpreter, when machine code is
+	 entered (callEnilopmart:, which runs on the C stack of the executive): that is how a
+	 primitive run by 118 that switches processes or activates a method (primitiveWait,
+	 primitivePerform...) may leave 118.  The entries below the floor are of activations below
+	 the innermost callback, whose C frames are below its executive."
+	<inline: true>
+	metaPrimitiveDepth := metaPrimitiveFloor
 ]
 
 { #category : 'frame access' }
@@ -7603,7 +7618,7 @@ StackInterpreter >> initialize [
 	highestRunnableProcessPriority := 0.
 	nextWakeupUsecs := 0.
 	tempOop := tempOop2 := theUnknownShort := 0.
-	metaPrimitiveDepth := metaPrimitiveFloor := metaPrimitiveLastPush := 0.
+	metaPrimitiveDepth := metaPrimitiveFloor := 0.
 	metaPrimitiveRoots := CArrayAccessor on: (Array new: MetaPrimitiveMaxDepth * 2 withAll: 0).
 	maxStacksToPrint := 0.
 	pendingFinalizationSignals := 0.

@@ -35,8 +35,15 @@ VMTestMockInterpreter >> basicInitialize [
 ]
 
 { #category : 'accessing' }
-VMTestMockInterpreter >> enterSmalltalkExecutiveImplementation [ 
+VMTestMockInterpreter >> enterSmalltalkExecutiveImplementation [
+	"Run the test's interpreteBlock instead of the bytecodes, after what
+	 StackInterpreter>>#enterSmalltalkExecutiveImplementation does before it interprets: the
+	 setjmp for reentry (a longjmp to reenterInterpreter enters this again: see
+	 StackInterpreter>>#enterSmalltalkExecutive), and the drop of the entries of the meta
+	 primitives that a reentry abandons"
 
+	self sigset: reenterInterpreter jmp: 0.
+	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
 	interpreteBlock value
 ]
 
