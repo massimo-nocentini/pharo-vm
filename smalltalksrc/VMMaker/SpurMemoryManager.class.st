@@ -6600,17 +6600,23 @@ SpurMemoryManager >> growOldSpaceByAtLeast: minAmmount callingOperation: aString
 SpurMemoryManager >> growOldSpaceWithinGCRatioFor: numBytes [
 	"An allocation of numBytes in old space found no free chunk.  Grow old space by at least
 	 numBytes if, with them, the heap stays below heapGrowthToSizeGCRatio growth since the last
-	 global GC, the ratio at which a scavenge runs a global GC (sufficientSpaceAfterGC:).  Answer
-	 whether old space grew.  Sent by makeRoomInOldSpaceFor: (see there), when an allocation
-	 primitive found no room."
+	 global GC, the ratio at which a scavenge runs a global GC (sufficientSpaceAfterGC:), plus
+	 growHeadroom: a global GC keeps that much free beyond what it reclaims at that ratio
+	 (attemptToShrink, reclaimedSpaceToKeep), so a loop of large allocations may use it before
+	 the next global GC instead of running one with growHeadroom still free (with the ratio
+	 alone, P15's bench-pipe W2-eager-interval at 1e6 ran a global GC in the middle of every
+	 call; agy's review of workflow 5, gc A3).  A ratio of 0 (a global GC at every scavenge)
+	 grows nothing here.  Answer whether old space grew.  Sent by makeRoomInOldSpaceFor: (see
+	 there), when an allocation primitive found no room."
 	<inline: false>
 	<var: #numBytes type: #usqInt>
 	| heapSizeAfter |
 	<var: #heapSizeAfter type: #double>
+	heapGrowthToSizeGCRatio > 0.0 ifFalse: [ ^ false ].
 	"in doubles: in 32 bits the sum can exceed the word"
 	heapSizeAfter := (segmentManager totalOldSpaceCapacity - totalFreeOldSpace) asFloat + numBytes asFloat.
 	heapSizeAfter - heapSizeAtPreviousGC asFloat
-	< (heapSizeAtPreviousGC asFloat * heapGrowthToSizeGCRatio) ifFalse: [ ^ false ].
+	< (heapSizeAtPreviousGC asFloat * heapGrowthToSizeGCRatio + growHeadroom asFloat) ifFalse: [ ^ false ].
 	(self oldSpaceCanGrowBy: numBytes) ifFalse: [ ^ false ].
 	(self growthFailedSinceLastGlobalGCFor: numBytes) ifTrue: [ ^ false ].
 	^ (self

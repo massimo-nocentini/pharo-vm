@@ -2341,3 +2341,34 @@ VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCKeepsALargeEmptySegmentWhileAL
 	memory fullGC. "unused for a whole cycle"
 	self assert: memory segmentManager numSegments equals: segments
 ]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGrowsOldSpaceWithinTheRatioPlusOneGrowthStep [
+	"An Array beyond heapGrowthToSizeGCRatio of the heap at the last global GC, but within that
+	 plus growHeadroom (the free space that a global GC keeps beyond the ratio), and larger than
+	 any free chunk: the primitive grows old space for it without a global GC (it ran one with
+	 growHeadroom still free, in the middle of every call of P15's bench-pipe W2-eager-interval;
+	 agy's review of workflow 5, gc A3).  A ratio of 0 still runs the global GC"
+
+	| class numSlots fullGCs heapSize |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	heapSize := memory instVarNamed: 'heapSizeAtPreviousGC'.
+	"two empty growth steps: old space holds more than the Array, no chunk holds it"
+	2 timesRepeat: [
+		self assert: (memory growOldSpaceByAtLeast: memory growHeadroom // 2 callingOperation: 'test') notNil ].
+	numSlots := (heapSize * memory getHeapGrowthToSizeGCRatio) asInteger + (memory growHeadroom * 19 // 20)
+		            // memory wordSize.
+	self assert: numSlots * memory wordSize > memory growHeadroom.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	fullGCs := memory statFullGCs.
+
+	self primitiveNewWithArgFor: class size: numSlots.
+
+	self assert: memory statFullGCs equals: fullGCs.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	self primitiveNewWithArgFor: class size: numSlots.
+	self assert: memory statFullGCs equals: fullGCs + 1
+]
