@@ -6218,6 +6218,12 @@ StackInterpreter >> flushExternalPrimitives [
 	self flushExternalPrimitiveTable
 ]
 
+{ #category : 'object memory support' }
+StackInterpreter >> flushFreedClassIndicesInMethodZone [
+	"This is just a stub for the CoInterpreter"
+	<inline: true>
+]
+
 { #category : 'method lookup cache' }
 StackInterpreter >> flushMethodCache [
 	"Flush the method cache. The method cache is flushed on every programming change and garbage collect."
@@ -6582,6 +6588,23 @@ StackInterpreter >> forceInterruptCheckFromHeartbeat [
 	suppressHeartbeatFlag ifFalse:
 		[self checkForLongRunningPrimitive.
 		 self forceInterruptCheck]
+]
+
+{ #category : 'object memory support' }
+StackInterpreter >> forgetFreedClassIndices [
+	"A full GC expunged a class from the class table, or a scan purged a duplicate entry
+	 (see SpurMemoryManager>>#classIndicesFreed), and its index may now be given to a new class.
+	 No object has that index any more, but the caches keyed by class indices may still hold it,
+	 and would answer the old class's methods for instances of the new one.  So drop them
+	 before the mutator runs again: the method cache and, in the CoInterpreter, the machine-code
+	 send sites and closed PICs whose class tags are no longer valid.  Nothing is done unless a
+	 class-table entry was freed, so this costs nothing after a GC that frees no class."
+	<inline: false>
+	objectMemory classIndicesFreed ifFalse:
+		[^self].
+	objectMemory classIndicesFreed: false.
+	self flushMethodCache.
+	self flushFreedClassIndicesInMethodZone
 ]
 
 { #category : 'frame access' }
