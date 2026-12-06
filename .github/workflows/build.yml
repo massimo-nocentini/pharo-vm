@@ -105,7 +105,9 @@
 #
 # The https-clone job runs tests/libgit2/https-clone.sh on the batteries and
 # Bloc images with the VM of each Linux zip: Iceberg's https clone against a
-# local TLS server, without the network (docs/CairoStack.md).
+# local TLS server, without the network (docs/CairoStack.md); the
+# https-clone-layout job checks the layouts of the LGit structures of the
+# batteries image under the VM of each macOS and Windows zip.
 #
 # <version> comes from `git describe` (cmake/versionExtraction.cmake), so
 # every job checks out the whole history and fetches the release tags of
@@ -2109,6 +2111,90 @@ jobs:
           { grep '^\(ok\|FAIL\)[ :]' "$RUNNER_TEMP/bloc.txt" || true; } | sed "s/^/Linux ${{ matrix.arch }} Bloc: /" >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
+  # The layouts of the LGit structures on macOS and Windows: the batteries
+  # image under the VM of each macOS and Windows zip runs
+  # tests/libgit2/https-clone.st with its default URL (a closed port, no
+  # server: the local TLS server of the https-clone job needs git
+  # http-backend and openssl), and must print the same size of
+  # LGitCloneOptions in the image and in the libgit2 of the zip, then a
+  # libgit2 error, then survive
+  https-clone-layout:
+    name: LGit layouts ${{ matrix.os }} ${{ matrix.arch }}
+    needs: [macos, windows, batteries]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: Darwin,  arch: x86_64, runner: macos-15-intel }
+          - { os: Darwin,  arch: arm64,  runner: macos-15 }
+          - { os: Windows, arch: x86_64, runner: windows-2025 }
+          - { os: Windows, arch: arm64,  runner: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoVM-*-${{ matrix.os }}-${{ matrix.arch }}-bin.zip
+          path: ${{ runner.temp }}/zips/vm
+          skip-decompress: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoBatteries-*-Pharo15.zip
+          path: ${{ runner.temp }}/zips/batteries
+          skip-decompress: true
+
+      - name: The layout of LGitCloneOptions (macOS)
+        if: matrix.os == 'Darwin'
+        shell: bash
+        run: |
+          for name in vm batteries; do
+            zip=$(find "$RUNNER_TEMP/zips/$name" -type f)
+            test "$(echo "$zip" | wc -l)" -eq 1
+            unzip -q "$zip" -d "$RUNNER_TEMP/$name"
+          done
+          image=$(echo "$RUNNER_TEMP"/batteries/*.image)
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/clones"
+          (cd "$(dirname "$image")" && HOME="$RUNNER_TEMP/home" CLONE_DIR="$RUNNER_TEMP/clones" \
+            "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless "$image" --no-default-preferences \
+            st "$GITHUB_WORKSPACE/tests/libgit2/https-clone.st") 2>&1 | tee "$RUNNER_TEMP/layout.txt"
+          set -- $(grep '^HttpsClone layout' "$RUNNER_TEMP/layout.txt")
+          echo "macOS ${{ matrix.arch }}: $*" >> "$GITHUB_STEP_SUMMARY"
+          test $# -ge 6 && test "$4" = "$6"
+          grep -q '^HttpsClone error ' "$RUNNER_TEMP/layout.txt"
+          grep -q '^HttpsClone survived' "$RUNNER_TEMP/layout.txt"
+
+      - name: The layout of LGitCloneOptions (Windows)
+        if: matrix.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($name in 'vm', 'batteries') {
+            $zip = @(Get-ChildItem -File -Recurse "$env:RUNNER_TEMP\zips\$name")
+            if ($zip.Count -ne 1) { "expected one zip in $name"; exit 1 }
+            Expand-Archive -Path $zip[0].FullName -DestinationPath "$env:RUNNER_TEMP\$name"
+          }
+          $image = @(Get-ChildItem "$env:RUNNER_TEMP\batteries\*.image")[0]
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\home", "$env:RUNNER_TEMP\clones" | Out-Null
+          $env:HOME = "$env:RUNNER_TEMP\home"
+          $env:CLONE_DIR = "$env:RUNNER_TEMP\clones"
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          Push-Location $image.DirectoryName
+          $out = & "$vm\PharoConsole.exe" --headless $image.FullName --no-default-preferences st "$env:GITHUB_WORKSPACE\tests\libgit2\https-clone.st"
+          Pop-Location
+          $out
+          $layout = @($out | Where-Object { $_ -match '^HttpsClone layout' })
+          "Windows ${{ matrix.arch }}: $layout" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($layout.Count -ne 1) { exit 1 }
+          $words = $layout[0] -split ' '
+          if ($words.Count -lt 6 -or $words[3] -ne $words[5]) { exit 1 }
+          if (-not ($out | Where-Object { $_ -match '^HttpsClone error ' })) { exit 1 }
+          if (-not ($out | Where-Object { $_ -match '^HttpsClone survived' })) { exit 1 }
+
   wasm:
     name: WebAssembly
     # (the batteries and Bloc images, extra images of the site)
@@ -2376,7 +2462,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/pharo-12'
-    needs: [linux, macos, windows, wasm, batteries, bloc, https-clone, cairo-stack]
+    needs: [linux, macos, windows, wasm, batteries, bloc, https-clone, https-clone-layout, cairo-stack]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

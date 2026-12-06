@@ -26,11 +26,13 @@
 # With a third argument the copy is first started once to file in that file
 # (st), then saved, so that the cases run through the startup of the image
 # saved.  It needs python3, git (with git-http-backend) and openssl.  It
-# works in a new directory under TMPDIR, which it names at the end, and
+# works in a new directory under TMPDIR (it holds a copy of the image), which
+# it names at the end and removes when every case passed, unless KEEP=1; and
 # prints one line per case (ok or FAIL, with the line of the image), after
 # a line that compares the size of LGitCloneOptions in the image with the
 # size the loaded libgit2 writes (FAIL when they differ, crash or not); the
-# exit status is 0 when the four pass.
+# exit status is 0 when the four pass.  SSL_CERT_FILE and SSL_CERT_DIR of the
+# environment are not used: each case sets or unsets them.
 set -u
 if test $# -lt 2 || test $# -gt 3; then
     echo "usage: $0 <pharo> <image> [<file to file in and save first>]" >&2
@@ -52,6 +54,8 @@ for s in "$(dirname "$IMAGE")"/*.sources; do test -f "$s" && ln -s "$s" "$W/"; d
 test -d "$(dirname "$IMAGE")/pharo-local" && cp -R "$(dirname "$IMAGE")/pharo-local" "$W/"
 mkdir -p "$W/home" "$W/clones" "$W/srv"
 echo "https-clone: $("$VM" --version 2>/dev/null | head -n 1), $(basename "$IMAGE")"
+# (no certificate of the environment: the trusted case names only the test CA)
+unset SSL_CERT_FILE SSL_CERT_DIR
 run() { (cd "$W" && HOME=$W/home CLONE_DIR=$W/clones timeout 300 "$VM" --headless test.image --no-default-preferences "$@" 2>&1); }
 if test -n "$FILEIN"; then
     printf "Stdio stdout nextPutAll: 'HttpsClone saving'; lf; flush.\nSmalltalk snapshot: true andQuit: true.\n" > "$W/save.st"
@@ -79,7 +83,11 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=https-clone-test-ca 
         -extfile "$W/ext" -out "$W/srv.pem" 2>/dev/null || { echo "FAIL: openssl"; exit 1; }
 python3 -I "$HERE/git-https-server.py" "$W/srv" "$W/srv.pem" "$W/srv.key" "$W/port" 2> "$W/server.log" &
 server=$!
+# the server goes with the script, also when it is interrupted
 trap 'kill $server 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 i=0
 while ! test -f "$W/port" && test $i -lt 100; do i=$((i + 1)); sleep 0.1; done
 port=$(cat "$W/port" 2>/dev/null) || { echo "FAIL: the server did not start ($W/server.log)"; exit 1; }
@@ -109,5 +117,11 @@ check local-https-trusted "^HttpsClone cloned $head" "$W/trusted.log"
 (unset SSL_CERT_FILE; CLONE_URL=https://127.0.0.1:$port/repo.git; export CLONE_URL
     run st "$HERE/https-clone.st") > "$W/untrusted.log"
 check local-https-untrusted '^HttpsClone error .*[Cc]ertificate' "$W/untrusted.log"
-if test $fail = 0; then echo "https-clone: all ok ($W)"; else echo "https-clone: FAILED ($W)"; fi
+if test $fail = 0; then
+    if test "${KEEP:-0}" = 1; then echo "https-clone: all ok ($W)"; else
+        kill $server 2>/dev/null; wait $server 2>/dev/null
+        rm -rf "$W"; echo "https-clone: all ok (KEEP=1 keeps the work directory)"; fi
+else
+    echo "https-clone: FAILED ($W)"
+fi
 exit $fail
