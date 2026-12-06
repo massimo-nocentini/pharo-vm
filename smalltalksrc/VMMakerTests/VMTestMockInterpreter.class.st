@@ -3,7 +3,8 @@ Class {
 	#superclass : 'StackInterpreterSimulatorLSB',
 	#instVars : [
 		'interpreteBlock',
-		'allocatedElements'
+		'allocatedElements',
+		'testPrimitiveBlock'
 	],
 	#category : 'VMMakerTests',
 	#package : 'VMMakerTests'
@@ -60,4 +61,18 @@ VMTestMockInterpreter >> interpreteBlock: anObject [
 VMTestMockInterpreter >> malloc: aSize [
 
 	^ allocatedElements add: (super malloc: aSize)
+]
+
+{ #category : 'primitives - tests' }
+VMTestMockInterpreter >> primitiveEvaluateTestBlock [
+	"A primitive for the tests: it evaluates the block of the test (which may fail it).
+	 The tests put it in the primitive table, or name it in a named primitive's method."
+
+	^ testPrimitiveBlock value
+]
+
+{ #category : 'primitives - tests' }
+VMTestMockInterpreter >> testPrimitiveBlock: aBlock [
+
+	testPrimitiveBlock := aBlock
 ]
