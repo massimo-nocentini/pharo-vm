@@ -1679,3 +1679,36 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgForgetsAFailedRoomO
 	self assert: memory statFullGCs equals: fullGCs + 1
 ]
 
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGivesBackTheSegmentsThatCannotHoldTheObjectBeforeGrowing [
+	"The primitive's global GC finds no chunk for an object larger than one growth step: the empty
+	 segments of one step that it kept mapped for the object (room for twice it) cannot hold it.
+	 It gives them back, as the image's explicit GC would (all free space beyond growHeadroom),
+	 before old space grows for the object"
+
+	| class numSlots segments count |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	segments := memory segmentManager numSegments.
+	"two segments of one growth step, filled with garbage"
+	2 timesRepeat: [
+		self assert: (memory growOldSpaceByAtLeast: memory growHeadroom // 2 callingOperation: 'test') notNil ].
+	count := 0.
+	[ (self newOldSpaceObjectWithSlots: 1000) notNil ] whileTrue: [ count := count + 1 ].
+	self assert: count * 1000 * memory wordSize > memory growHeadroom.
+	self assert: memory segmentManager numSegments equals: segments + 2.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	numSlots := memory growHeadroom * 3 // 2 // memory wordSize.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	self pushNewWithArgFrameFor: class size: numSlots.
+
+	interpreter primitiveNewWithArg.
+
+	self deny: interpreter failed.
+	self assert: (memory numSlotsOf: interpreter stackTop) equals: numSlots.
+	"one of the two went: the GC keeps growHeadroom free, as an explicit GC; the third holds the object"
+	self assert: memory segmentManager numSegments equals: segments + 2
+]
+

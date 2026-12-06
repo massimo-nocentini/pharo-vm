@@ -9093,7 +9093,9 @@ SpurMemoryManager >> makeRoomInOldSpaceFor: numBytes [
 	   bytesToKeepForAllocation), not as the explicit GC of
 	   `Smalltalk garbageCollect` (primitiveFullGC, fullGCGivingBackFreeSpace), which gives back
 	   every empty segment: a loop of large allocations then reuses the pages it just used
-	   instead of mapping and faulting in fresh ones at every global GC.
+	   instead of mapping and faulting in fresh ones at every global GC;
+	 - if that GC found no chunk of numBytes, the empty segments it kept cannot hold the object:
+	   give them back before growing, as the explicit GC would (giveBackEmptySegmentsBeforeGrowing).
 	 Answer whether to retry: false only if old space cannot grow (maxOldSpaceSize, or the OS
 	 refused), when the primitive fails as before, and the image's code runs its own GC and
 	 signals OutOfMemory if that does not help either.
@@ -9128,7 +9130,8 @@ SpurMemoryManager >> makeRoomInOldSpaceFor: numBytes [
 		"a larger chunk must leave a valid free chunk (2 allocation units) when split
 		 (allocateOldSpaceChunkOfBytes:)"
 		(largestFreeChunk = numBytes or: [
-			 largestFreeChunk >= (numBytes + (2 * self allocationUnit)) ]) ifTrue: [ ^ self madeRoom ] ].
+			 largestFreeChunk >= (numBytes + (2 * self allocationUnit)) ]) ifTrue: [ ^ self madeRoom ].
+		self giveBackEmptySegmentsBeforeGrowing ].
 	((self growthFailedSinceLastGlobalGCFor: numBytes) not and: [
 		 (self
 			  growOldSpaceByAtLeast: numBytes
@@ -9149,6 +9152,20 @@ SpurMemoryManager >> madeRoom [
 	<inline: true>
 	failedRoomBytes := 0.
 	^ true
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> giveBackEmptySegmentsBeforeGrowing [
+	"makeRoomInOldSpaceFor:'s global GC found no free chunk for the object, so the empty segments
+	 that it kept mapped for that object (bytesToKeepForAllocation; each smaller than the object)
+	 cannot hold it.  Give them back, as the explicit GC of the image's code would
+	 (fullGCGivingBackFreeSpace: all free space beyond growHeadroom, while it is more than
+	 shrinkThreshold), before old space grows for the object: they would add to its growth, and
+	 under maxOldSpaceSize or in the address window of WebAssembly they could block it."
+	<inline: false>
+	givesBackAllFreeSpace := true.
+	self attemptToShrink.
+	givesBackAllFreeSpace := false
 ]
 
 { #category : 'growing/shrinking memory' }
