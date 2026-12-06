@@ -25,6 +25,18 @@
  * dlmalloc (HAVE_MMAP 0, MORECORE_CANNOT_TRIM 1) copes with these foreign
  * sbrk()s: its next sbrk() result simply becomes a new malloc segment.
  *
+ * The C heap and old space share the address space above the first segment,
+ * and neither gives back to the other: dlmalloc never trims, and its free
+ * chunks are no use to old space.  So the range between the break and the
+ * first old-space segment (some 360 MiB under the default base, above new
+ * space) goes to malloc before that segment is placed (mallocTheGap): until
+ * the C heap outgrows it, the window of old space is old space's alone.  It
+ * used to be a hole that only a fixed-address request could use (none comes
+ * there), while every malloc landed in the window: the C memory of plugins
+ * (zstd's contexts, SQLite, simdjson) and old space ran out of the window
+ * together.  It costs no memory: that range of linear memory exists anyway
+ * once old space is placed above it, and malloc touches only its two ends.
+ *
  * The 64-bit memory map asks for old space at 2^40 (a hint); it goes at
  * PHARO_WASM_OLD_SPACE_BASE instead, 512MiB unless the build or the
  * environment variable of the same name says otherwise.  Everything stays
@@ -158,6 +170,27 @@ allocateAbove(usqInt low, usqInt high, usqInt size)
 	return start + size <= high ? allocateExactly(start, size) : 0;
 }
 
+/* Gives malloc the range between the break and base (see the header
+ * comment): one malloc of it, freed at once, makes it dlmalloc's free top
+ * chunk.  dlmalloc asks sbrk() for the request, its overhead and up to its
+ * granularity (64 KiB) more, which GAP_SLACK keeps below base; what it
+ * leaves becomes a hole.  A failed malloc changes nothing. */
+#define GAP_SLACK ((usqInt)4 << 20)
+
+static void *volatile gapChunk;	/* volatile: the compiler may drop a malloc that is freed at once */
+
+static void
+mallocTheGap(usqInt base)
+{
+	usqInt brk = (usqInt)sbrk(0);
+
+	if (base <= brk + 2 * GAP_SLACK)
+		return;
+	gapChunk = malloc((size_t)(base - brk - GAP_SLACK));
+	free(gapChunk);
+	gapChunk = NULL;
+}
+
 /* Where old space goes: PHARO_WASM_OLD_SPACE_BASE from the environment, or
  * the build's default.  Old space needs a power of two above new space, and
  * its window [base, 2 * base) must fit in the maximum memory.
@@ -195,8 +228,10 @@ sqAllocateMemory(usqInt minHeapSize, usqInt desiredHeapSize, usqInt desiredBaseA
 	if (base == OLD_SPACE_HINT) {
 		/* the first old-space segment: exactly at the power of two, or the
 		 * masks computed from its address would be wrong */
-		if (!oldSpaceBase)
+		if (!oldSpaceBase) {
 			oldSpaceBase = computeOldSpaceBase();
+			mallocTheGap(oldSpaceBase);
+		}
 		result = size <= oldSpaceBase ? allocateExactly(oldSpaceBase, size) : 0;
 		oldSpace = 1;
 	}

@@ -15,7 +15,10 @@
  *  - a free range below memory that malloc took at the break is not grown
  *    into it;
  *  - old space grows up to the end of its window [base, 2 * base) and never
- *    past it, and the hint at that end and the perm-space hint get nothing.
+ *    past it, and the hint at that end and the perm-space hint get nothing;
+ *  - malloc takes the range between new space and old space first: a malloc
+ *    after the first segment lands below base, and only once that range is
+ *    used up does malloc take memory at the break, above old space.
  *
  * With the argument 'big', it checks instead that a first segment larger
  * than the window gets nothing (the statics of the allocator allow one
@@ -117,6 +120,23 @@ initialSpaces(void)
 	segments[numSegments++] = (Segment){oldSpace, FIRST_SEGMENT};
 }
 
+/* malloc takes the range below old space first; then fill it, so that the
+ * cases below see malloc at the break */
+static void
+mallocBelowOldSpace(void)
+{
+	void *below = malloc(64 * MiB), *p;
+	int n = 0;
+
+	CHECK(below != NULL && (usqInt)below > 0x8000000 + 22872064 && (usqInt)below + 64 * MiB <= oldSpaceBase);
+	free(below);
+	while ((p = malloc(MiB)) && (usqInt)p < oldSpaceBase && n < 1024)
+		n++;
+	CHECK(n > 300);	/* (some 360 MiB under the base 512 MiB) */
+	CHECK(p != NULL && (usqInt)p > oldSpaceBase);
+	printf("memory-unit: malloc had %d MiB below old space\n", n);
+}
+
 static void
 regrowAndZeros(void)
 {
@@ -196,6 +216,7 @@ main(int argc, char **argv)
 	}
 	else {
 		initialSpaces();
+		mallocBelowOldSpace();
 		regrowAndZeros();
 		window();
 	}
