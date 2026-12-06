@@ -386,3 +386,45 @@ VMClassIndexReuseTest >> testInstructionCacheIsFlushedAfterUnlinkSendsToFreesACl
 	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: sendTrampolineAddress.
 	self assert: cogit processor iCacheFlushes > flushes
 ]
+
+{ #category : 'tests' }
+VMClassIndexReuseTest >> testScanAfterABecomeDropsAForwardedUnhashedEntryWithoutAnotherFlush [
+	"After a become of a class, the class-table scan drops the entry when the class it now
+	 forwards to has no hash.  postBecomeAction: ran first and already forgot the entry in the
+	 caches (it was forwarded then), so the next full GC need not flush them again."
+
+	| becommedClass index unhashedClass |
+	becommedClass := self newClassWithSlots: 8.
+	index := memory rawHashBitsOf: becommedClass.
+	unhashedClass := self newClassInOldSpaceWithSlots: 8 instSpec: memory nonIndexablePointerFormat.
+	self assert: (memory rawHashBitsOf: unhashedClass) equals: 0.
+	memory forward: becommedClass to: unhashedClass.
+	memory classIndicesFreed: false.
+
+	memory postBecomeScanClassTable: (SpurMemoryManager bindingOf: #BecameActiveClassFlag) value.
+
+	self assert: (memory classOrNilAtIndex: index) equals: memory nilObject.
+	self deny: memory classIndicesFreed
+]
+
+{ #category : 'tests' }
+VMClassIndexReuseTest >> testScanThatDropsAnUnhashedEntryThatWasNotForwardedFreesItsIndex [
+	"An unhashed class in the class table that was not forwarded (no postBecomeAction: saw it as
+	 invalid): the scan drops it and notes the freed index for forgetFreedClassIndices"
+
+	| index unhashedClass |
+	index := memory rawHashBitsOf: (self newClassWithSlots: 8).
+	unhashedClass := self newClassInOldSpaceWithSlots: 8 instSpec: memory nonIndexablePointerFormat.
+	"classAtIndex:put: refuses an unhashed class: store it in the table's page directly"
+	memory
+		storePointerUnchecked: (index bitAnd: memory classTableMinorIndexMask)
+		ofObject: (memory fetchPointer: index >> memory classTableMajorIndexShift ofObject: memory hiddenRootsObject)
+		withValue: unhashedClass.
+	self assert: (memory classOrNilAtIndex: index) equals: unhashedClass.
+	memory classIndicesFreed: false.
+
+	memory postBecomeScanClassTable: (SpurMemoryManager bindingOf: #BecameActiveClassFlag) value.
+
+	self assert: (memory classOrNilAtIndex: index) equals: memory nilObject.
+	self assert: memory classIndicesFreed
+]

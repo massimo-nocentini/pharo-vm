@@ -10876,15 +10876,20 @@ SpurMemoryManager >> postBecomeScanClassTable: effectsFlags [
 		page := self fetchPointer: i ofObject: hiddenRootsObj.
 		self assert: (self isForwarded: page) not.
 		0 to: (self numSlotsOf: page) - 1 do:
-			[:j| | classOrNil |
+			[:j| | classOrNil wasForwarded |
 			classOrNil := self fetchPointer: j ofObject: page.
 			classOrNil ~= nilObj ifTrue:
-				[(self isForwarded: classOrNil) ifTrue:
+				[(wasForwarded := self isForwarded: classOrNil) ifTrue:
 					[classOrNil := self followForwarded: classOrNil.
 					 self storePointer: j ofObject: page withValue: classOrNil].
 				 (self rawHashBitsOf: classOrNil) = 0 ifTrue:
 					[self storePointerUnchecked: j ofObject: page withValue: nilObj.
-					 classIndicesFreed := true.
+					 "The index is free for another class.  The caches keyed by it must forget it
+					  (StackInterpreter>>#forgetFreedClassIndices), unless the entry was forwarded: then
+					  postBecomeAction:, which the callers that scan run first, has flushed its method
+					  cache entries and unlinked its sends (isValidClassTag: rejects a forwarded entry)."
+					 wasForwarded ifFalse:
+						[classIndicesFreed := true].
 					 "If the removed class is before the classTableIndex, set the
 					  classTableIndex to point to the empty slot so as to reuse it asap."
 					 (i << self classTableMajorIndexShift + j) < classTableIndex ifTrue:
