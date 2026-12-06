@@ -6,7 +6,7 @@ Slang takes the return type of a method from <returnTypeC:> (or the other declar
 - in a sqInt method outside struct classes, ""return 0"" for ^self;
 - NULL (null in the VM), that is 0, for nil, and for the missing branch of ^c ifTrue: [x];
 - a final ""return 0"" in a non-void method that does not end with a return.
-Hence the categories of mismatch, each about a return of a method of type T (each branch of a conditional in a return counts as one):
+Hence the categories of mismatch, each about a return of a method of type T (each branch of a conditional in a return counts as one: ifTrue:ifFalse: and its kin, one-armed ifTrue:, ifFalse:, ifNotNil: and ifNil:, cppIf:ifTrue:(ifFalse:), caseOf: and caseOf:otherwise:):
 - #valueInVoid: T is void and the return is a constant other than nil, a variable other than self, an operator or a struct field: C drops it (^self foo, a call, means self foo. ^self, and is not reported);
 - #selfAsZero: T is sqInt, the method returns a value elsewhere, and this return is ^self: C returns 0;
 - #selfAsValue: T is neither void nor sqInt, the method is not in a struct class, and the return is ^self: C returns self;
@@ -16,7 +16,7 @@ Hence the categories of mismatch, each about a return of a method of type T (eac
 - #integerAsPointer: T is a pointer type and the return is an integer other than 0 (nil and 0 are NULL);
 - #floatAsInteger: T is an integer type and the return is a float: C truncates it;
 - #fallsOffEnd: T is not void, the method returns a value and can reach its end (not after a return on every path, an endless loop or error:): C returns 0 there.
-A cast (cCoerce:to:, cCoerceSimple:to:) gives a return the type it names.  Mismatches between two integer types (sqInt, usqInt, int, sqLong...) or two pointer types are not reported (the C compiler sees the latter).  The primitives (selectors starting with primitive: their values are ignored and their C types set later), the struct accessors (typed from their fields) and the macros are not checked.
+A cast (cCoerce:to:, cCoerceSimple:to:) gives a return the type it names.  Mismatches between two integer types (sqInt, usqInt, int, sqLong...) or two pointer types are not reported (the C compiler sees the latter).  The primitives (their values are ignored and their C types set later: a method without arguments whose selector starts with primitive and that is in the interpreter's primitive table, PrimitiveTable of the code generator's vmClass, or exported, as a plugin's primitives are), the struct accessors (typed from their fields) and the macros are not checked; the other methods whose selector starts with primitive (primitiveFailFor:, primitiveIndexOf:...) are.
 
 #selfAsZero, #nilAsZero and #fallsOffEnd matter only where a caller uses the value, so they are reported only for the methods whose value is used: sent in an expression (not as a statement) by a method of the code generator, returned by such a method, or called from outside (an API or exported method, or a selector named as a literal, as a function pointer is), except the primitives.
 
@@ -30,7 +30,8 @@ Class {
 		'records',
 		'mismatches',
 		'usedSelectors',
-		'implicitNils'
+		'implicitNils',
+		'primitiveSelectors'
 	],
 	#classVars : [
 		'MismatchesAreErrors'
@@ -84,10 +85,23 @@ SlangReturnTypeChecker class >> on: aCCodeGenerator [
 ]
 
 { #category : 'private' }
+SlangReturnTypeChecker >> addImplicitNilTo: leaves [
+	"The nil that a one-armed conditional answers when its branch is not taken"
+
+	| implicitNil |
+	implicitNil := TConstantNode value: nil.
+	implicitNils ifNil: [ implicitNils := IdentitySet new ].
+	implicitNils add: implicitNil.
+	leaves add: implicitNil
+]
+
+{ #category : 'private' }
 SlangReturnTypeChecker >> addLeavesOf: aNode to: leaves [
 	"Add to leaves the expressions whose values aNode, the expression of a return, returns: the
 	 last statement of a sequence, each branch of a conditional (and nil for the missing branch
-	 of ifTrue: or ifFalse:).  A return nested in aNode is a return of its own."
+	 of ifTrue:, ifFalse: or ifNotNil:, the receiver for the missing one of ifNil:), each case of
+	 caseOf: and caseOf:otherwise: and its otherwise, the branches of cppIf:ifTrue:(ifFalse:).
+	 A return nested in aNode is a return of its own."
 
 	| expr |
 	expr := aNode.
@@ -95,20 +109,32 @@ SlangReturnTypeChecker >> addLeavesOf: aNode to: leaves [
 		expr statements isEmpty ifTrue: [ ^ self ].
 		expr := expr lastNonCommentStatement ifNil: [ ^ self ] ].
 	expr isReturn ifTrue: [ ^ self ].
-	(expr isSend and: [
-		 #( ifTrue: ifFalse: #ifTrue:ifFalse: #ifFalse:ifTrue: ) includes: expr selector ])
-		ifTrue: [
-			expr arguments do: [ :branch | self addLeavesOf: branch to: leaves ].
-			"^c ifTrue: [x] answers nil when c is false"
-			expr arguments size = 1 ifTrue: [
-				| implicitNil |
-				implicitNil := TConstantNode value: nil.
-				implicitNils ifNil: [ implicitNils := IdentitySet new ].
-				implicitNils add: implicitNil.
-				leaves add: implicitNil ].
-			^ self ].
-	(expr isSend and: [ expr selector == #cppIf:ifTrue:ifFalse: ]) ifTrue: [
+	expr isCaseStmt ifTrue: [
+		expr cases do: [ :branch | self addLeavesOf: branch to: leaves ].
+		^ self ].
+	expr isSend ifFalse: [ ^ leaves add: expr ].
+	(#( ifTrue: ifFalse: #ifTrue:ifFalse: #ifFalse:ifTrue: #ifNil:ifNotNil: #ifNotNil:ifNil: )
+		 includes: expr selector) ifTrue: [
+		expr arguments do: [ :branch | self addLeavesOf: branch to: leaves ].
+		"^c ifTrue: [x] answers nil when c is false"
+		expr arguments size = 1 ifTrue: [ self addImplicitNilTo: leaves ].
+		^ self ].
+	expr selector == #ifNotNil: ifTrue: [
+		self addLeavesOf: expr arguments first to: leaves.
+		self addImplicitNilTo: leaves.
+		^ self ].
+	expr selector == #ifNil: ifTrue: [
+		"x ifNil: [y] answers x when it is not nil"
+		self addLeavesOf: expr arguments first to: leaves.
+		self addLeavesOf: expr receiver to: leaves.
+		^ self ].
+	(#( #cppIf:ifTrue:ifFalse: #cppIf:ifTrue: ) includes: expr selector) ifTrue: [
 		expr arguments allButFirst do: [ :branch | self addLeavesOf: branch to: leaves ].
+		^ self ].
+	((#( caseOf: #caseOf:otherwise: ) includes: expr selector) and: [
+		 expr arguments first isKindOf: TBraceCaseNode ]) ifTrue: [
+		expr arguments first cases do: [ :branch | self addLeavesOf: branch to: leaves ].
+		expr arguments size > 1 ifTrue: [ self addLeavesOf: expr arguments last to: leaves ].
 		^ self ].
 	leaves add: expr
 ]
@@ -361,7 +387,9 @@ SlangReturnTypeChecker >> collectUsedSelectors [
 							  leaf selector ]) ] ] ].
 	usedSelectors := Set new.
 	toVisit := OrderedCollection withAll: (direct reject: [ :selector |
-			            selector beginsWith: 'primitive' ]).
+			            (codeGenerator methodNamed: selector)
+				            ifNil: [ false ]
+				            ifNotNil: [ :method | self isPrimitive: method ] ]).
 	[ toVisit isEmpty ] whileFalse: [
 		| selector |
 		selector := toVisit removeLast.
@@ -454,6 +482,8 @@ SlangReturnTypeChecker >> fallsThrough: aNode [
 
 	| statement |
 	aNode isReturn ifTrue: [ ^ false ].
+	aNode isCaseStmt ifTrue: [
+		^ aNode cases anySatisfy: [ :branch | self fallsThrough: branch ] ].
 	aNode isStatementList ifTrue: [
 		aNode statements isEmpty ifTrue: [ ^ true ].
 		statement := aNode lastNonCommentStatement.
@@ -464,6 +494,11 @@ SlangReturnTypeChecker >> fallsThrough: aNode [
 		^ aNode arguments anySatisfy: [ :branch | self fallsThrough: branch ] ].
 	aNode selector == #cppIf:ifTrue:ifFalse: ifTrue: [
 		^ aNode arguments allButFirst anySatisfy: [ :branch | self fallsThrough: branch ] ].
+	"a caseOf: without otherwise has no way past its cases: C's default case calls error"
+	((#( caseOf: #caseOf:otherwise: ) includes: aNode selector) and: [
+		 aNode arguments first isKindOf: TBraceCaseNode ]) ifTrue: [
+		^ (aNode arguments first cases anySatisfy: [ :branch | self fallsThrough: branch ])
+			  or: [ aNode arguments size > 1 and: [ self fallsThrough: aNode arguments last ] ] ].
 	(#( #cCode: #cCode:inSmalltalk: ) includes: aNode selector) ifTrue: [
 		^ aNode arguments first isStatementList not or: [
 			  self fallsThrough: aNode arguments first ] ].
@@ -476,11 +511,37 @@ SlangReturnTypeChecker >> fallsThrough: aNode [
 
 { #category : 'checking' }
 SlangReturnTypeChecker >> isChecked: aTMethod [
-	"The primitives (their values are ignored, their C type is set later), the struct accessors
-	 (typed from their fields) and the macros (not translated) are not checked."
+	"The primitives (their values are ignored, their C type is set later; see isPrimitive:), the
+	 struct accessors (typed from their fields) and the macros (not translated) are not checked."
 
-	^ (aTMethod selector beginsWith: 'primitive') not and: [
+	^ (self isPrimitive: aTMethod) not and: [
 		  aTMethod isStructAccessor not and: [ aTMethod definedAsMacro not ] ]
+]
+
+{ #category : 'checking' }
+SlangReturnTypeChecker >> isPrimitive: aTMethod [
+	"A primitive: a method without arguments whose selector starts with primitive, and which is in
+	 the interpreter's primitive table or exported (a plugin's primitives are); not a helper that
+	 only has such a name (primitiveFailFor:, primitiveIndexOf:...)"
+
+	(aTMethod selector beginsWith: 'primitive') ifFalse: [ ^ false ].
+	aTMethod args isEmpty ifFalse: [ ^ false ].
+	aTMethod export == true ifTrue: [ ^ true ].
+	^ self primitiveSelectors includes: aTMethod selector
+]
+
+{ #category : 'checking' }
+SlangReturnTypeChecker >> primitiveSelectors [
+	"The selectors of the interpreter's primitive table (the class variable PrimitiveTable of the
+	 code generator's vmClass), none for a code generator without one"
+
+	primitiveSelectors ifNotNil: [ ^ primitiveSelectors ].
+	primitiveSelectors := Set new.
+	((codeGenerator respondsTo: #vmClass) and: [ codeGenerator vmClass notNil ]) ifTrue: [
+		(codeGenerator vmClass bindingOf: #PrimitiveTable) ifNotNil: [ :binding |
+			binding value ifNotNil: [ :table |
+				table do: [ :each | each isSymbol ifTrue: [ primitiveSelectors add: each ] ] ] ] ].
+	^ primitiveSelectors
 ]
 
 { #category : 'checking' }

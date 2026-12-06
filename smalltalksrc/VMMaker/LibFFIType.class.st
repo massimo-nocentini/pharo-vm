@@ -120,6 +120,7 @@ LibFFIType >> libFFI: aLibFFI [
 
 { #category : 'simulating' }
 LibFFIType >> marshallToSmalltalk: holder [ 
+	<returnMismatch: #floatAsInteger because: 'the simulator''s marshalling: answers Smalltalk objects, its C is never emitted'>
 		
 	^ [ type ] 
 		caseOf: { 

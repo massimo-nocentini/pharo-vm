@@ -767,6 +767,7 @@ DeflatePlugin >> sendBlock: literalStream with: distanceStream with: litTree wit
 		zipBitBuf, zipBitPos.
 	 When it fails, it has written only into the encoder's collection past its position, which the
 	 Smalltalk code writes again."
+	<returnMismatch: #nilAsZero because: 'nil only after primitiveFail; the primitive tests failed, not the value'>
 	| oop litPos litLimit litArray distArray lit dist sum llBitLengths llCodes distBitLengths distCodes code extra litBlCount distBlCount |
 	<var: #litArray type: #'unsigned char *'>
 	<var: #distArray type: #'unsigned int *'>

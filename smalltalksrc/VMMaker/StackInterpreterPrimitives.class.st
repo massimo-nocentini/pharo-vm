@@ -1478,6 +1478,7 @@ StackInterpreterPrimitives >> primitiveGetVMParameter: index [
 	"See primitiveVMParameter method comment.
 		Return an OOP if success.
 		Return nil if no argument is available for the index"
+	<returnMismatch: #nilAsZero because: 'nil (0 in C) when the index has no parameter; both callers test ifNil:'>
 	index caseOf: {
 			[1]  ->	[^self positiveMachineIntegerFor: objectMemory oldSpaceSize].
 			[2]  ->	[^objectMemory integerObjectOf: objectMemory newSpaceSize].

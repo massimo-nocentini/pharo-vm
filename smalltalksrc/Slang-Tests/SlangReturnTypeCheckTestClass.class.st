@@ -40,12 +40,69 @@ SlangReturnTypeCheckTestClass >> errorAtTheEnd: anInteger [
 	self error: 'not positive'
 ]
 
+{ #category : 'agreeing' }
+SlangReturnTypeCheckTestClass >> caseOfReturnsInEveryCase: anInteger [
+	"A caseOf: without otherwise has no way past its cases (C's default case calls error)"
+
+	<returnTypeC: #sqInt>
+	anInteger caseOf: {
+			([ 1 ] -> [ ^ 10 ]).
+			([ 2 ] -> [ ^ 20 ]) }
+]
+
+{ #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> caseOfFloat: anInteger [
+
+	<returnTypeC: #sqInt>
+	^ anInteger caseOf: {
+			  ([ 1 ] -> [ 1.5 ]).
+			  ([ 2 ] -> [ 0 ]) }
+]
+
+{ #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> caseOfOtherwiseFalls: anInteger [
+
+	<returnTypeC: #sqInt>
+	anInteger caseOf: { ([ 1 ] -> [ ^ 10 ]) } otherwise: [ self aVoidMethod: anInteger ]
+]
+
+{ #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> caseOfOtherwiseFloat: anInteger [
+
+	<returnTypeC: #sqInt>
+	^ anInteger caseOf: { ([ 1 ] -> [ 0 ]) } otherwise: [ 1.5 ]
+]
+
+{ #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> cppIfOneArmedFloat: anInteger [
+
+	<returnTypeC: #sqInt>
+	^ self cppIf: #SLANG_RETURN_TYPE_CHECK_TEST ifTrue: [ 1.5 ]
+]
+
 { #category : 'disagreeing' }
 SlangReturnTypeCheckTestClass >> fallsOffTheEnd: anInteger [
 
 	<returnTypeC: #sqInt>
 	anInteger > 0 ifTrue: [ ^ anInteger ].
 	self aVoidMethod: anInteger
+]
+
+{ #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> ifNilOneArmed: aDouble [
+	"x ifNil: [y] answers x when it is not nil"
+
+	<returnTypeC: #sqInt>
+	<var: #aDouble type: #double>
+	^ aDouble ifNil: [ 0 ]
+]
+
+{ #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> ifNotNilOneArmed: anInteger [
+	"nil when anInteger is nil"
+
+	<returnTypeC: #sqInt>
+	^ anInteger ifNotNil: [ 1.5 ]
 ]
 
 { #category : 'disagreeing' }
@@ -98,6 +155,14 @@ SlangReturnTypeCheckTestClass >> pointerOrNil: aPointer [
 ]
 
 { #category : 'disagreeing' }
+SlangReturnTypeCheckTestClass >> primitiveHelperFloat: anInteger [
+	"Its selector starts with primitive, but it is no primitive (it has an argument): checked"
+
+	<returnTypeC: #sqInt>
+	^ 1.5
+]
+
+{ #category : 'disagreeing' }
 SlangReturnTypeCheckTestClass >> selfGuard: anInteger [
 
 	<returnTypeC: #sqInt>
@@ -122,7 +187,11 @@ SlangReturnTypeCheckTestClass >> user: anInteger [
 	         + (self selfGuard: anInteger) + (self oneArmedConditional: anInteger)
 	         + (self fallsOffTheEnd: anInteger) + (self endlessLoop: anInteger)
 	         + (self errorAtTheEnd: anInteger) + (self floatAsInteger: 1.5)
-	         + (self pointerAsInteger: pointer) + (self voidAsValue: anInteger).
+	         + (self pointerAsInteger: pointer) + (self voidAsValue: anInteger)
+	         + (self caseOfReturnsInEveryCase: anInteger) + (self caseOfFloat: anInteger)
+	         + (self caseOfOtherwiseFalls: anInteger) + (self caseOfOtherwiseFloat: anInteger)
+	         + (self cppIfOneArmedFloat: anInteger) + (self ifNilOneArmed: 1.5)
+	         + (self ifNotNilOneArmed: anInteger) + (self primitiveHelperFloat: anInteger).
 	pointer := self integerAsPointer: (self pointerOrNil: pointer).
 	self unusedNilGuard: value.
 	self valueInVoid: value.

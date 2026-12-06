@@ -53,8 +53,8 @@ SlangReturnTypeCheckTest >> tearDown [
 SlangReturnTypeCheckTest >> testAgreeingMethodsAreNotReported [
 
 	self inferTypes.
-	#( acceptedNilGuard: aVoidMethod: endlessLoop: errorAtTheEnd: pointerOrNil:
-	   unusedNilGuard: user: voidTailCall: ) do: [ :selector |
+	#( acceptedNilGuard: aVoidMethod: caseOfReturnsInEveryCase: endlessLoop: errorAtTheEnd:
+	   pointerOrNil: unusedNilGuard: user: voidTailCall: ) do: [ :selector |
 		self assert: (self categoriesOf: selector) isEmpty ]
 ]
 
@@ -71,7 +71,14 @@ SlangReturnTypeCheckTest >> testCategories [
 		(#voidAsValue: -> #( voidAsValue )).
 		(#integerAsPointer: -> #( integerAsPointer )).
 		(#pointerAsInteger: -> #( pointerAsInteger )).
-		(#floatAsInteger: -> #( floatAsInteger )) } do: [ :each |
+		(#floatAsInteger: -> #( floatAsInteger )).
+		(#caseOfFloat: -> #( floatAsInteger )).
+		(#caseOfOtherwiseFloat: -> #( floatAsInteger )).
+		(#caseOfOtherwiseFalls: -> #( fallsOffEnd )).
+		(#cppIfOneArmedFloat: -> #( floatAsInteger )).
+		(#ifNilOneArmed: -> #( floatAsInteger )).
+		(#ifNotNilOneArmed: -> #( floatAsInteger nilAsZero )).
+		(#primitiveHelperFloat: -> #( floatAsInteger )) } do: [ :each |
 		self assert: (self categoriesOf: each key) equals: each value asSet ]
 ]
 
