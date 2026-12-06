@@ -207,6 +207,14 @@ prepareOp(sl_conn *c, const uint8_t *sql, size_t len, size_t from, int sqlFlags,
 		c->op = outer;
 		c->liveOps--;
 		sl_live_ops--;
+		if (rc == SQLITE_OK && st != NULL && sl_cb_aborting(op)) {
+			/* closed while it prepared (no path known: an aborted
+			   authorizer denies, an aborted progress block interrupts): the
+			   image never gets its handle */
+			sqlite3_finalize(st);
+			st = NULL;
+			rc = SQLITE_ABORT;
+		}
 		if (rc == SQLITE_OK && st != NULL && (rc = sl_table_reserve()) != 0) {
 			/* the image's own prepares took the slot (and the table cannot grow) */
 			sl_disarm(c);
@@ -678,6 +686,17 @@ sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fet
 	return sl_fetch_op(stmt, lim, sink, ctx, out, NULL);
 }
 
+/* sqlite3_reset in a fetch: the aggregates' final callbacks it runs (a
+   group still open) answer NULL without asking the image (slCallback.c,
+   agy u6 A3) */
+static void
+fetchReset(sl_conn *c, sqlite3_stmt *st)
+{
+	c->resetting++;
+	sqlite3_reset(st);
+	c->resetting--;
+}
+
 /* A fetch that is a kit operation (op not NULL) marks its statement and its
    connection busy (R-K6) and makes op the connection's operation (the one
    slCallback.c's callbacks ask the image through) until it returns; its
@@ -764,6 +783,17 @@ sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_
 		if (rc != SQLITE_ROW) {
 			break;
 		}
+		if (op != NULL && sl_cb_aborting(op)) {
+			/* the image closes op (a collation that failed answers 0 and
+			   SQLite went on to a row): no row reaches the sink, which
+			   would allocate it into the batch, and the statement is reset
+			   here, not left active for the image to reset (agy u6 A4) */
+			fetchReset(c, st);
+			nextExecution(s);
+			flags |= SL_FETCH_RESET;
+			result = SQLITE_ABORT;
+			goto done;
+		}
 		{
 			uint32_t n = (uint32_t)sqlite3_column_count(st);
 			int reprepares = sqlite3_stmt_status(st, SQLITE_STMTSTATUS_REPREPARE, 0);
@@ -798,14 +828,14 @@ sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_
 				nullConversions++;
 			}
 #endif
-			sqlite3_reset(st);
+			fetchReset(c, st);
 			nextExecution(s);
 			flags |= SL_FETCH_RESET;
 			result = SQLITE_NOMEM;
 			goto done;
 		}
 		if (r == ROW_BAD_UTF8) {                /* strict mode; not resumable (CS-m17) */
-			sqlite3_reset(st);
+			fetchReset(c, st);
 			nextExecution(s);
 			flags |= SL_FETCH_RESET;
 			out->utf8Column = badColumn;
@@ -851,12 +881,12 @@ sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_
 	}
 	s = &sl_slots[index];
 	if (rc == SQLITE_DONE) {
-		sqlite3_reset(st);
+		fetchReset(c, st);
 		nextExecution(s);
 		flags |= SL_FETCH_RESET;
 		result = SQLITE_DONE;
 	} else if ((rc & 0xFF) == SQLITE_INTERRUPT && c->deadlineFired) {
-		sqlite3_reset(st);
+		fetchReset(c, st);
 		nextExecution(s);
 		flags |= SL_FETCH_RESET | SL_FETCH_DEADLINE;
 		sl_stat[SL_STAT_TIMEOUTS]++;
@@ -869,7 +899,7 @@ sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_
 		sl_stat[SL_STAT_BUSY]++;
 		result = rc;
 	} else {
-		sqlite3_reset(st);     /* the code is the step's; rows delivered stay valid */
+		fetchReset(c, st);     /* the code is the step's; rows delivered stay valid */
 		nextExecution(s);
 		flags |= SL_FETCH_RESET;
 		result = rc;

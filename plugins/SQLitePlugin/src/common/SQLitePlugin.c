@@ -1511,6 +1511,9 @@ prepareWithKit(int64_t db, sqInt sqlOop, sqInt infoOop, sqInt op, uint8_t *conve
 	}
 	if ((info = kitWords(0, 8)) == NULL) {
 		cbk_release();
+		if (sl_check(result, SL_KIND_STATEMENT) == 0) {
+			sl_release(result);      /* the image never gets its handle (agy u6 A5) */
+		}
 		return fail(PrimErrBadArgument);
 	}
 	memcpy(info, f->out, sizeof f->out);

@@ -116,7 +116,7 @@ sl_test_live_ops(void)
    callback (slPrivate.h: from op to zeroCompares, and the deadline) */
 typedef struct {
 	int64_t deadlineUs, current, imageUs, armedUs, progressDueUs;
-	int deadlineFired, abortRequested, userInterrupted, interruptSent;
+	int deadlineFired, abortRequested, userInterrupted, interruptSent, resetting;
 	uint32_t callbacks, textMode, zeroCompares;
 	struct cbk_op *op;
 } sl_call_state;
@@ -133,6 +133,7 @@ saveState(const sl_conn *c, sl_call_state *s)
 	s->abortRequested = c->abortRequested;
 	s->userInterrupted = c->userInterrupted;
 	s->interruptSent = c->interruptSent;
+	s->resetting = c->resetting;
 	s->callbacks = c->callbacks;
 	s->textMode = c->textMode;
 	s->zeroCompares = c->zeroCompares;
@@ -151,6 +152,7 @@ restoreState(sl_conn *c, const sl_call_state *s)
 	c->abortRequested = s->abortRequested;
 	c->userInterrupted = s->userInterrupted;
 	c->interruptSent = s->interruptSent;
+	c->resetting = s->resetting;
 	c->callbacks = s->callbacks;
 	c->textMode = s->textMode;
 	c->zeroCompares = s->zeroCompares;
@@ -188,6 +190,7 @@ askImage(sl_conn *c, int32_t tag, const cbk_value *args, int nargs, uint32_t acc
 	c->abortRequested = 0;
 	c->userInterrupted = 0;
 	c->interruptSent = 0;
+	c->resetting = 0;
 	c->callbacks = 0;
 	c->zeroCompares = 0;
 	c->op = NULL;
@@ -349,6 +352,19 @@ callFunction(sqlite3_context *ctx, int what, int argc, sqlite3_value **argv)
 		}
 		return;
 	}
+	if (what == SL_AGG_FINAL
+	    && (c->resetting || c->deadlineFired || c->userInterrupted || c->abortRequested || cbk_aborting(c->op)
+	        || sqlite3_is_interrupted(c->db))) {
+		/* the statement ends abnormally (the fetch resets it after a bad
+		   UTF-8 row or an abort, a timeout, the progress block's false, a
+		   failed collation, a close of the operation, an interrupt): the
+		   group's result is not used, and the image's final block, whose
+		   error would replace the real one, is not asked (agy u6 A3).  A
+		   runtime SQL error inside the step sets none of these: there
+		   SQLite's halt calls final as usual (documented) */
+		sqlite3_result_null(ctx);
+		return;
+	}
 	if (what != 0) {
 		group = sqlite3_aggregate_context(ctx, what == SL_AGG_STEP || what == SL_AGG_INVERSE ? (int)sizeof *group : 0);
 		if (group == NULL && (what == SL_AGG_STEP || what == SL_AGG_INVERSE)) {
@@ -476,6 +492,12 @@ SL_API void
 sl_cb_lifo(sl_conn *c, struct cbk_op *op)
 {
 	cbk_set_lifo_group(op, (uint64_t)c->index + 1);
+}
+
+SL_API int
+sl_cb_aborting(struct cbk_op *op)
+{
+	return op != NULL && cbk_aborting(op);
 }
 
 SL_API void

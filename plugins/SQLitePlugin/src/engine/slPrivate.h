@@ -119,6 +119,7 @@ typedef struct {
 	int userInterrupted;         /* the progress block answered false */
 	uint32_t zeroCompares;       /* comparisons answered 0 since the last progress callback, after an abort */
 	int interruptSent;           /* sqlite3_interrupt was called for this call (the sorter) */
+	int resetting;               /* the fetch resets its statement: an aggregate's final answers NULL (A3) */
 	/* not saved by callbacks */
 	uint32_t liveOps;            /* kit operations live on this connection (R-K6: no close) */
 	uint32_t restricted;         /* authorizer or progress blocks running: the connection is not used (SQLite's rule) */
@@ -231,6 +232,9 @@ SL_API void sl_cb_zero_compares(sl_conn *c);
 /* makes op (an operation of c: a prepare or a fetch) one of c's LIFO
    group of the kit: its nested operations on c close first */
 SL_API void sl_cb_lifo(sl_conn *c, struct cbk_op *op);
+/* 1 once op (not NULL) is aborting: the image closes it, and SQLite is
+   unwound with abort answers */
+SL_API int sl_cb_aborting(struct cbk_op *op);
 
 
 /*** Typed configuration wrappers (slEngine.c, rule R10) ***/
