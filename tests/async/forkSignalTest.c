@@ -19,7 +19,21 @@
  * Before the fix (requestMutex taken in a pthread_atfork prepare handler of
  * sqExternalSemaphores.c) about a quarter of the children hung in each case.
  *
- *   forkSignalTest pool|childsig [ROUNDS]
+ * Two more cases check the allocations of the fork handlers (glibc only:
+ * this file's malloc, calloc, realloc and free stand in for the C
+ * library's, and count; elsewhere they print that they are skipped):
+ *
+ *   nomalloc  ROUNDS forks: from the first child handler (registered before
+ *             the VM's) to the end of the child's event check, the child
+ *             calls none of them (malloc is not async-signal-safe in the
+ *             child of a multithreaded process; the old forkChild made a new
+ *             requestMutex with platform_semaphore_new)
+ *   nullsem   platform_semaphore_new answers NULL when its own malloc fails,
+ *             and when the platform's semaphore cannot be made (the malloc
+ *             of its sem_t fails); it dereferenced NULL in the first case and
+ *             answered a Semaphore without a handle in the second
+ *
+ *   forkSignalTest pool|childsig|nomalloc|nullsem [ROUNDS]
  *
  * Exit status 0 when no child hung and every child exited 0, 1 otherwise.
  */
@@ -44,6 +58,33 @@
 #endif
 #include SEMTABLE_SOURCE
 #include "pharovm/asyncJobs.h"
+
+#if defined(__GLIBC__)
+/* The C library's allocator under this file's malloc family: in the child,
+ * between childCounting's handler and the end of the case, every call
+ * counts; failAt makes the failAt-th call from now fail (1 = the next) */
+extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
+extern void *__libc_realloc(void *, size_t);
+extern void __libc_free(void *);
+static volatile int counting, allocations, failAt;
+
+static int
+allocationFails(void)
+{
+	if (counting)
+		allocations++;
+	return failAt > 0 && --failAt == 0;
+}
+void *malloc(size_t n) { return allocationFails() ? NULL : __libc_malloc(n); }
+void *calloc(size_t n, size_t m) { return allocationFails() ? NULL : __libc_calloc(n, m); }
+void *realloc(void *p, size_t n) { return allocationFails() ? NULL : __libc_realloc(p, n); }
+void free(void *p) { if (counting) allocations++; __libc_free(p); }
+static void childCounting(void) { allocations = 0; counting = 1; }
+# define ALLOCATIONS_COUNTED 1
+#else
+# define ALLOCATIONS_COUNTED 0
+#endif
 
 #define TABLE 16
 #define POOL_SEMAPHORE 3
@@ -98,6 +139,86 @@ sleepMs(long ms)
 		;
 }
 
+/* The cases nomalloc and nullsem (see the header comment) */
+static int
+allocationCase(const char *mode, int rounds)
+{
+#if ALLOCATIONS_COUNTED
+	int bad = 0, hung = 0;
+
+	if (strcmp(mode, "nullsem") == 0) {
+		Semaphore *s;
+
+		failAt = 1;
+		s = platform_semaphore_new(1);
+		if (s) {
+			printf("forkSignalTest nullsem: a Semaphore although its malloc failed\n");
+			return 1;
+		}
+		failAt = 2;
+		s = platform_semaphore_new(1);
+		failAt = 0;
+		if (s) {
+			printf("forkSignalTest nullsem: a Semaphore %s although its platform semaphore could not be made\n",
+				s->handle ? "with a handle" : "without a handle");
+			return 1;
+		}
+		printf("forkSignalTest nullsem: NULL when the Semaphore or its platform semaphore cannot be made\n");
+		return 0;
+	}
+	/* before the VM's handlers: child handlers run in the order of registration */
+	pthread_atfork(NULL, NULL, childCounting);
+	ioVMThread = ioCurrentOSThread();
+	ioInitExternalSemaphores();
+	ioSetMaxExtSemTableSize(TABLE);
+	for (int i = 0; i < rounds; i++) {
+		int status, waited = 0;
+		pid_t pid;
+
+		signalSemaphoreWithIndex(FOREIGN_SEMAPHORE);
+		pid = fork();
+		if (pid < 0)
+			return 3;
+		if (pid == 0) {
+			/* requestMutex works: a signal, and the event check that takes it and
+			 * delivers it (delivered[] counts since the parent started) */
+			long before = delivered[FOREIGN_SEMAPHORE];
+
+			signalSemaphoreWithIndex(FOREIGN_SEMAPHORE);
+			doSignalExternalSemaphores(TABLE);
+			counting = 0;
+			if (allocations)
+				_exit(20 + (allocations > 20 ? 20 : allocations));
+			_exit(delivered[FOREIGN_SEMAPHORE] > before ? 0 : 19);
+		}
+		for (;;) {
+			if (waitpid(pid, &status, WNOHANG) == pid)
+				break;
+			if (++waited > 2000) {
+				hung++;
+				kill(pid, SIGKILL);
+				waitpid(pid, &status, 0);
+				break;
+			}
+			sleepMs(1);
+		}
+		if (waited <= 2000 && (!WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+			bad++;
+			if (bad <= 5)
+				fprintf(stderr, "child %d: exit %d signal %d (19: no signal delivered; 20 + n: n allocations in the child)\n", i,
+					WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+		}
+		doSignalExternalSemaphores(TABLE);
+	}
+	printf("forkSignalTest nomalloc: %d forks: %d children hung, %d allocated or failed\n", rounds, hung, bad);
+	return hung || bad ? 1 : 0;
+#else
+	(void)rounds;
+	printf("forkSignalTest %s: skipped (the allocations are counted with glibc only)\n", mode);
+	return 0;
+#endif
+}
+
 int
 main(int argc, char **argv)
 {
@@ -109,8 +230,10 @@ main(int argc, char **argv)
 	int64_t poolJob = 0;
 	int hung = 0, bad = 0;
 
+	if (strcmp(mode, "nomalloc") == 0 || strcmp(mode, "nullsem") == 0)
+		return allocationCase(mode, rounds);
 	if (!pool && strcmp(mode, "childsig") != 0) {
-		fprintf(stderr, "usage: %s pool|childsig [ROUNDS]\n", argv[0]);
+		fprintf(stderr, "usage: %s pool|childsig|nomalloc|nullsem [ROUNDS]\n", argv[0]);
 		return 2;
 	}
 	ioVMThread = ioCurrentOSThread();

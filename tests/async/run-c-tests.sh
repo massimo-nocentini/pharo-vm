@@ -177,7 +177,8 @@ lane_forksig() {
 		echo "-- forksig: BUILD FAILED"
 		return 1
 	fi
-	run forksig forksig-pool.log pool 1000 && run forksig forksig-childsig.log childsig 1000
+	run forksig forksig-pool.log pool 1000 && run forksig forksig-childsig.log childsig 1000 &&
+		run forksig forksig-nomalloc.log nomalloc 200 && run forksig forksig-nullsem.log nullsem
 }
 
 lane_wasm() {

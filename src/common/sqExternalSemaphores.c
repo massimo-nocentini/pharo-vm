@@ -62,6 +62,7 @@ static int numSignalRequests = 0;
 static volatile sqInt checkSignalRequests;
 
 Semaphore* requestMutex;
+static Semaphore *initRequestMutex(void);
 
 /* The tide marks define the minimum range of indices into signalRequests that
  * the VM needs to scan.  With potentially thousands of indices to scan this can
@@ -149,14 +150,33 @@ ioSetMaxExtSemTableSize(int n)
  * requestMutex last, the order of a pool thread that signals; child handlers run in
  * the order of registration, so requestMutex is usable again when the jobs' child
  * handler signals the pool's semaphore.
+ *
+ * The child of a multithreaded process may call only async-signal-safe functions
+ * until it execs, and its handler must not allocate (malloc may be locked by a
+ * thread that is gone, and other allocators than glibc's do not prepare for fork).
+ * So on the POSIX systems with unnamed semaphores requestMutex lives in static
+ * storage, and the child initializes its sem_t again in place (sem_init only stores
+ * the count).  macOS has no unnamed POSIX semaphores, and libdispatch must not be
+ * called in such a child: there the prepare handler, which runs in the parent before
+ * the fork, makes a spare dispatch semaphore once, which the parent never waits on
+ * (so it has no kernel semaphore yet, which the child could not use), and the child
+ * takes it as its requestMutex; the next fork from that child makes its own spare.
+ * Only if that spare could not be made does the child signal the old one instead.
  */
 static sigset_t forkSavedMask;
+# if defined(__APPLE__)
+static Semaphore *forkSpareMutex;
+# endif
 
 static void
 forkPrepare(void)
 {
 	sigset_t savedMask;
 
+# if defined(__APPLE__)
+	if (!forkSpareMutex)
+		forkSpareMutex = platform_semaphore_new(1);
+# endif
 	blockAsynchronousSignals(&savedMask);
 	requestMutex->wait(requestMutex);
 	forkSavedMask = savedMask;
@@ -175,14 +195,45 @@ static void
 forkChild(void)
 {
 	sigset_t savedMask = forkSavedMask;
-	Semaphore *fresh = platform_semaphore_new(1);
 
 	/* the old one is left behind (it may still count the vanished waiters) */
-	if (fresh)
-		requestMutex = fresh;
+# if defined(__APPLE__)
+	if (forkSpareMutex) {
+		requestMutex = forkSpareMutex;
+		forkSpareMutex = NULL;
+	}
 	else
 		requestMutex->signal(requestMutex);
+# else
+	if (!initRequestMutex())	/* (sem_init of 1 does not fail) */
+		requestMutex->signal(requestMutex);
+# endif
 	restoreSignalMask(&savedMask);
+}
+#endif
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__APPLE__)
+/* requestMutex in static storage (see forkChild): a binary semaphore, as
+ * platform_semaphore_new(1) makes, without allocating; never freed */
+static sem_t requestSem;
+static Semaphore requestSemaphore;
+
+static Semaphore *
+initRequestMutex(void)
+{
+	if (sem_init(&requestSem, 0, 1) != 0)
+		return NULL;
+	requestSemaphore.handle = &requestSem;
+	requestSemaphore.wait = platform_semaphore_wait;
+	requestSemaphore.signal = platform_semaphore_signal;
+	requestSemaphore.free = NULL;
+	return &requestSemaphore;
+}
+#else
+static Semaphore *
+initRequestMutex(void)
+{
+	return platform_semaphore_new(1);
 }
 #endif
 
@@ -193,7 +244,9 @@ ioInitExternalSemaphores(void)
 	static int forkHandlersInstalled;
 #endif
 
-	requestMutex = platform_semaphore_new(1);
+	requestMutex = initRequestMutex();
+	if (!requestMutex)
+		error("ioInitExternalSemaphores: cannot make the semaphore of the external semaphore table");
 	ioSetMaxExtSemTableSize(INITIAL_EXT_SEM_TABLE_SIZE);
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 	if (!forkHandlersInstalled) {
