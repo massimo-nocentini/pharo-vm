@@ -540,8 +540,16 @@ smallFloat(double d)
 
 enum { ROW_OK = 0, ROW_NOMEM_IN_SQLITE = 1, ROW_BAD_UTF8 = 2, ROW_NO_BUFFER = 3, ROW_SINK_REFUSED = 4 };
 
+/* Inlined where the compiler would not (two callers): the per-row code of
+   the fetch stays one straight loop (gate G-C T6) */
+#if defined(__GNUC__) || defined(__clang__)
+# define SL_ALWAYS_INLINE static inline __attribute__((always_inline))
+#else
+# define SL_ALWAYS_INLINE static inline
+#endif
+
 /* reads the current row into rowValues; *bytes gets its estimate */
-static int
+SL_ALWAYS_INLINE int
 readRow(sqlite3 *db, sqlite3_stmt *st, uint32_t ncols, uint32_t textMode, uint32_t *flags, uint32_t *badColumn,
         uint64_t *bytes)
 {
@@ -680,12 +688,6 @@ sl_value_of(sqlite3_value *v, sl_value *out)
 	return 0;
 }
 
-SL_API int
-sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out)
-{
-	return sl_fetch_op(stmt, lim, sink, ctx, out, NULL);
-}
-
 /* sqlite3_reset in a fetch: the aggregates' final callbacks it runs (a
    group still open) answer NULL without asking the image (slCallback.c,
    agy u6 A3) */
@@ -712,9 +714,14 @@ opEnd(sl_conn *c, uint32_t index, struct cbk_op *op, struct cbk_op *outer)
 	}
 }
 
-SL_API int
-sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out,
-            struct cbk_op *op)
+/* The fetch, inlined into its two entries so that the one without an
+   operation (sl_fetch: every connection that does not call back, the eager
+   path of T6) is compiled with op a constant NULL: its loop has neither the
+   op's test per row nor the register the op holds (gate G-C T6: as
+   sl_fetch's loop before the kit, but for the per-call checks) */
+
+SL_ALWAYS_INLINE int
+fetchWith(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out, struct cbk_op *op)
 {
 	sl_conn *c = NULL;
 	int64_t index;
@@ -924,4 +931,17 @@ done:
 	sl_disarm(c);
 	SL_LEAVE();
 	return result;
+}
+
+SL_API int
+sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out)
+{
+	return fetchWith(stmt, lim, sink, ctx, out, NULL);
+}
+
+SL_API int
+sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out,
+            struct cbk_op *op)
+{
+	return fetchWith(stmt, lim, sink, ctx, out, op);
 }
