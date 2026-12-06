@@ -135,11 +135,72 @@ ioSetMaxExtSemTableSize(int n)
 	}
 }
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* fork() copies only the calling thread.  If another thread held requestMutex at that
+ * moment (a ThreadedFFI worker, the socket resolver, a pool thread of the asynchronous
+ * jobs, anything that calls signalSemaphoreWithIndex), the child would inherit it
+ * locked by a thread that does not exist there, and hang at its first event check
+ * (doSignalExternalSemaphores) or its first signal.  So the forking thread takes
+ * requestMutex, with the asynchronous signals blocked as every holder does, and the
+ * parent releases it after the fork; the child, whose semaphore may still count waiters
+ * that are gone, gets a new one.  These handlers are registered when the VM starts,
+ * before the asynchronous jobs register theirs (sqAsyncJobs.c, at its first use):
+ * prepare handlers run in the reverse order, so a fork takes the jobs' locks first and
+ * requestMutex last, the order of a pool thread that signals; child handlers run in
+ * the order of registration, so requestMutex is usable again when the jobs' child
+ * handler signals the pool's semaphore.
+ */
+static sigset_t forkSavedMask;
+
+static void
+forkPrepare(void)
+{
+	sigset_t savedMask;
+
+	blockAsynchronousSignals(&savedMask);
+	requestMutex->wait(requestMutex);
+	forkSavedMask = savedMask;
+}
+
+static void
+forkParent(void)
+{
+	sigset_t savedMask = forkSavedMask;
+
+	requestMutex->signal(requestMutex);
+	restoreSignalMask(&savedMask);
+}
+
+static void
+forkChild(void)
+{
+	sigset_t savedMask = forkSavedMask;
+	Semaphore *fresh = platform_semaphore_new(1);
+
+	/* the old one is left behind (it may still count the vanished waiters) */
+	if (fresh)
+		requestMutex = fresh;
+	else
+		requestMutex->signal(requestMutex);
+	restoreSignalMask(&savedMask);
+}
+#endif
+
 void
 ioInitExternalSemaphores(void)
 {
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+	static int forkHandlersInstalled;
+#endif
+
 	requestMutex = platform_semaphore_new(1);
 	ioSetMaxExtSemTableSize(INITIAL_EXT_SEM_TABLE_SIZE);
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+	if (!forkHandlersInstalled) {
+		forkHandlersInstalled = 1;
+		pthread_atfork(forkPrepare, forkParent, forkChild);
+	}
+#endif
 }
 
 // This is defined here as there is no common interface for unix AIO and windows AIO

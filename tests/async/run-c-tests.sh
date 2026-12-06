@@ -24,6 +24,11 @@
 #              FAILED with ASYNC_E_NORUNNER and new jobs run on new threads
 #   signals    2000 process-directed SIGUSR1 and SIGIO while jobs run: every
 #              one handled on the VM thread (Linux)
+#   forksig    forkSignalTest.c, with the real sqExternalSemaphores.c: fork()
+#              while 2 threads that are not the pool's signal external
+#              semaphores, 1000 times with a pool job running (the jobs' child
+#              handler signals) and 1000 times without (the child runs an event
+#              check): no child may hang on requestMutex (Linux, macOS)
 #   wasm       emcc -m64 (wasm64, -sMEMORY64=2), ASYNC_THREADS 0, run by the
 #              node of --emsdk: the slice runner, deadlines, the same cases
 #   cross-win  compile only: clang --target=x86_64-w64-mingw32 and
@@ -38,7 +43,7 @@
 #
 #   --only LANES     comma-separated lanes; default: every lane that can run here
 #                    (wasm without --emsdk or $EMSDK, cross-win without
-#                    --mingw-headers or $ASYNC_MINGW_HEADERS, fork and signals off
+#                    --mingw-headers or $ASYNC_MINGW_HEADERS, fork, forksig and signals off
 #                    Linux and macOS, are skipped unless named)
 #   --build DIR      where to build (kept); default: a temporary directory, removed
 #
@@ -65,7 +70,7 @@ while [ $# -gt 0 ]; do
 	*) echo "run-c-tests: unknown argument $1" >&2; exit 2 ;;
 	esac
 done
-all_lanes="unit asan tsan stress fork signals wasm cross-win semtable"
+all_lanes="unit asan tsan stress fork signals forksig wasm cross-win semtable"
 case $only in
 *[[:space:]]*|,*|*,|*,,*)
 	echo "run-c-tests: --only takes names separated by commas, without blanks or empty names" >&2; exit 2 ;;
@@ -149,6 +154,23 @@ lane_fork() {
 
 lane_signals() {
 	compile signals "$CLANG" -O1 -g && run signals signals.log signals
+}
+
+lane_forksig() {
+	case $os in Darwin) platform=osx ;; *) platform=unix ;; esac
+	sem=$ROOT/src/common/sqExternalSemaphores.c
+	# as tests/semtable/run.sh: its headers stand in for the generated ones; NDEBUG as the VM
+	# shellcheck disable=SC2086
+	if ! $CLANG -std=gnu11 -O1 -g -DNDEBUG -DSOURCE_PATH_SIZE=0 -DLSB_FIRST=1 -DCOGMTVM=0 "-DSEMTABLE_SOURCE=\"$sem\"" \
+			-I"$ROOT/tests/semtable/include" $INC -I"$ROOT/include/pharovm" -I"$ROOT/include/pharovm/common" \
+			-I"$ROOT/include/pharovm/$platform" -o "$build/forksig" "$TESTS/forkSignalTest.c" \
+			"$ROOT/src/common/sqAsyncJobs.c" "$ROOT/src/semaphores/platformSemaphore.c" -lpthread \
+			> "$build/forksig.build.log" 2>&1; then
+		cat "$build/forksig.build.log"
+		echo "-- forksig: BUILD FAILED"
+		return 1
+	fi
+	run forksig forksig-pool.log pool 1000 && run forksig forksig-childsig.log childsig 1000
 }
 
 lane_wasm() {
@@ -270,7 +292,7 @@ for lane in $all_lanes; do
 		case $lane in
 		wasm) [ -n "$emsdk" ] || { echo "== wasm skipped: no --emsdk"; continue; } ;;
 		cross-win) [ -n "$mingw" ] || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
-		fork) case $os in Linux|Darwin) ;; *) echo "== fork skipped: $os"; continue ;; esac ;;
+		fork|forksig) case $os in Linux|Darwin) ;; *) echo "== $lane skipped: $os"; continue ;; esac ;;
 		signals) [ "$os" = Linux ] || { echo "== signals skipped: Linux only"; continue; } ;;
 		esac
 	fi

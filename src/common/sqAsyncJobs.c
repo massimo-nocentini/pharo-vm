@@ -1021,15 +1021,13 @@ forkParent(void)
 static void
 forkChild(void)
 {
-	pthread_mutex_t freshLock = PTHREAD_MUTEX_INITIALIZER;
-	pthread_rwlock_t freshGate = PTHREAD_RWLOCK_INITIALIZER;
 	AsyncOwner *owner;
 	int signal = 0;
 	uint32_t index;
 
-	/* the forking thread held both: they are re-made, unlocked */
-	memcpy(&lock, &freshLock, sizeof lock);
-	memcpy(&signalGate, &freshGate, sizeof signalGate);
+	/* the forking thread held both: they are made again, unlocked */
+	pthread_mutex_init(&lock, NULL);
+	pthread_rwlock_init(&signalGate, NULL);
 	/* no worker exists here (their structures are left behind) */
 	for (int i = 0; i < workerCount; i++)
 		workers[i] = NULL;
@@ -1038,9 +1036,7 @@ forkChild(void)
 	vmThread = pthread_self();
 	vmThreadKnown = 1;
 	for (owner = owners; owner; owner = owner->next) {
-		pthread_cond_t freshCond = PTHREAD_COND_INITIALIZER;
-
-		memcpy(&owner->idle, &freshCond, sizeof owner->idle);
+		pthread_cond_init(&owner->idle, NULL);
 		owner->steps = 0;
 	}
 	for (index = 0; index < slotsMade; index++) {
@@ -1066,6 +1062,8 @@ forkChild(void)
 
 		signal |= finish(job, ASYNC_FAILED, ASYNC_E_NORUNNER);
 	}
+	/* requestMutex is usable here: sqExternalSemaphores.c's fork handlers, registered
+	 * before these, took it before the fork and made it again in the child */
 	if (signal)
 		signalSemaphoreWithIndex((intptr_t)poolSemaphore);
 }
