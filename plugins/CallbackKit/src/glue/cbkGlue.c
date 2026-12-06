@@ -450,6 +450,13 @@ cbk_abort(cbk_op *op, sqInt failCode)
 	cbk_core_abort(op, (int)failCode);
 }
 
+void
+cbk_abort_no_room(cbk_op *op, size_t bytes)
+{
+	cbk_core_need_bytes(op, bytes);
+	cbk_core_abort(op, PrimErrNoMemory);
+}
+
 /* CBK_KIT_STACK_END */
 
 
@@ -827,6 +834,48 @@ undelivered(cbk_op *c, sqInt op)
 	return CBK_RUN_PENDING;
 }
 
+/* No room in object memory for what a fresh operation, or one that just
+   finished, had to make (op.buffers; a sink's objects): the op object is
+   made fresh again (id 0, sequence numbers 0) with requestArgs the bytes
+   needed, and the primitive answers it as for a request; the image's run:
+   collects and grows memory (makeRoom) and sends the primitive again,
+   which starts the operation afresh.  Not a PrimErrNoMemory failure: the
+   VM would retry the primitive after a full GC of its own and then read
+   the method's header through a pointer that GC does not update
+   (CoInterpreter>>ceActivateFailingPrimitiveMethod:; see undelivered) */
+static sqInt
+noRoom(sqInt op, size_t bytes)
+{
+	sqInt zero = vm->integerObjectOf(0);
+
+	if (vm->failed()) {
+		vm->primitiveFailFor(0);
+	}
+	if (bytes < CBK_NO_ROOM_BYTES) {
+		bytes = CBK_NO_ROOM_BYTES;
+	}
+	vm->storePointerofObjectwithValue(CBK_OP_ID, op, zero);
+	vm->storePointerofObjectwithValue(CBK_OP_REQUEST_SEQ, op, zero);
+	vm->storePointerofObjectwithValue(CBK_OP_ANSWER_SEQ, op, zero);
+	vm->storePointerofObjectwithValue(CBK_OP_BUFFERS, op, vm->nilObject());
+	vm->storePointerofObjectwithValue(CBK_OP_ANSWER, op, vm->nilObject());
+	vm->storePointerofObjectwithValue(CBK_OP_REQUEST_ARGS, op,
+		vm->integerObjectOf((sqInt)(bytes > (size_t)SMALLINTEGER_MAX ? (size_t)SMALLINTEGER_MAX : bytes)));
+	return CBK_RUN_PENDING;
+}
+
+sqInt
+cbk_return_no_room(sqInt opIndex, size_t bytes)
+{
+	sqInt op = vm->stackValue(opIndex);
+
+	if (!isOp(op)) {
+		return vm->primitiveFailFor(PrimErrBadArgument);
+	}
+	noRoom(op, bytes);
+	return vm->methodReturnValue(op);
+}
+
 sqInt
 cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body, const void *state, int *result)
 {
@@ -861,8 +910,9 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 				: status == CBK_UNAVAILABLE ? PrimErrUnsupported : PrimErrNoCMemory);
 		}
 		if (!makeBuffers(k, op)) {
+			/* (an Array of the destinations: its header and slots) */
 			cbk_core_free(c);
-			return failRun(vm->failed() ? 0 : PrimErrNoMemory);
+			return noRoom(op, (size_t)(16 + 8 * bitCount(k->destinations)));
 		}
 		zero = vm->integerObjectOf(0);
 		vm->storePointerofObjectwithValue(CBK_OP_ID, op, vm->integerObjectOf((sqInt)cbk_core_id(c)));
@@ -916,6 +966,14 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 	if (failCode == 0 && vm->failed()) {
 		failCode = (int)vm->primitiveFailureCode();
 		failCode = failCode ? failCode : PrimErrNoMemory;
+	}
+	if (failCode == PrimErrNoMemory) {
+		/* a sink's object could not be made (cbk_abort_no_room) */
+		size_t bytes = cbk_core_needed_bytes(c);
+
+		cbk_core_free(c);
+		opObject = 0;
+		return noRoom(op, bytes);
 	}
 	if (failCode != 0) {
 		vm->storePointerofObjectwithValue(CBK_OP_ID, op, vm->integerObjectOf(0));

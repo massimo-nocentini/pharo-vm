@@ -60,6 +60,7 @@ struct cbk_op {
 	cbk_thread thread;		/* the thread that opened it */
 	int aborting;
 	int failCode;			/* a primitive failure the glue reports at the end */
+	size_t needBytes;		/* PrimErrNoMemory: the bytes the image should make room for */
 	int undelivered;		/* the pending request's objects are not made: why */
 	int timed;			/* imageUs is counted */
 	int result;			/* the body's answer, once FINISHED */
@@ -527,6 +528,20 @@ int
 cbk_core_fail_code(const cbk_op *op)
 {
 	return op->failCode;
+}
+
+void
+cbk_core_need_bytes(cbk_op *op, size_t bytes)
+{
+	if (bytes > op->needBytes) {
+		op->needBytes = bytes;
+	}
+}
+
+size_t
+cbk_core_needed_bytes(const cbk_op *op)
+{
+	return op->needBytes;
 }
 
 int

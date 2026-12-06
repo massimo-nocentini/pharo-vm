@@ -473,7 +473,7 @@ sinkBody(cbk_op *op, void *s)
 	for (i = 1; i <= st->n; i++) {
 		element = sinkElement(i);
 		if (!element) {
-			cbk_abort(op, PrimErrNoMemory);
+			cbk_abort_no_room(op, 64);	/* (the primitive answers the op: the image makes room) */
 			rc = CBK_ABORT;
 			break;
 		}

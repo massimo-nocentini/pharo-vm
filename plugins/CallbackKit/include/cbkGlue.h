@@ -128,8 +128,11 @@ CBK_INTERNAL int cbk_backend(void);
    (an op of another kind or handle, no request pending, or a mismatched
    answer number), PrimErrCallbackError (an answer the request does not
    accept: the op stays pending, and its close aborts it),
-   PrimErrLimitExceeded (CBK_MAX_OPS operations live), PrimErrNoMemory
-   (op.buffers could not be allocated for a fresh op), PrimErrNoCMemory.
+   PrimErrLimitExceeded (CBK_MAX_OPS operations live), PrimErrNoCMemory.
+   When op.buffers could not be allocated for a fresh op, or a sink of the
+   body found no room (cbk_abort_no_room), it answers CBK_RUN_PENDING with
+   the op made fresh again and requestArgs the bytes needed (never a
+   PrimErrNoMemory failure: cbk_abort_no_room).
    A request whose objects could not be made (instantiateClassindexableSize
    neither collects nor grows memory) is CBK_RUN_PENDING too, with the op's
    requestArgs the SmallInteger of the bytes the request needs and
@@ -151,9 +154,28 @@ CBK_INTERNAL void cbk_release(void);
    resumed or finished it; nil when there is none.  Kit stack: allowed. */
 CBK_INTERNAL sqInt cbk_destination(cbk_op *op, int i);
 /* Makes op abort (its next cbk_call, and every later one, answers
-   CBK_ABORT) and its primitive fail with failCode at the end (a sink whose
-   allocation failed: PrimErrNoMemory).  Kit stack: allowed. */
+   CBK_ABORT) and its primitive fail with failCode at the end.  Kit stack:
+   allowed. */
 CBK_INTERNAL void cbk_abort(cbk_op *op, sqInt failCode);
+/* A sink whose object could not be made: op aborts, and at its end the
+   primitive answers the op made fresh again with requestArgs bytes (at
+   least CBK_NO_ROOM_BYTES), as cbk_return_no_room; the image's run:
+   collects, grows memory and sends the primitive again, which runs the
+   operation afresh.  cbk_abort(op, PrimErrNoMemory), or a failure
+   PrimErrNoMemory the body leaves, does the same with
+   CBK_NO_ROOM_BYTES.  The kit never fails a primitive with
+   PrimErrNoMemory: the VM's retry of such a failure (a scavenge, then a
+   full GC) ends in CoInterpreter>>ceActivateFailingPrimitiveMethod:, which
+   reads the method's header through a pointer the full GC does not
+   update.  Kit stack: allowed. */
+CBK_INTERNAL void cbk_abort_no_room(cbk_op *op, size_t bytes);
+#define CBK_NO_ROOM_BYTES ((size_t)1 << 20)
+/* In a callback-capable primitive, instead of failing with PrimErrNoMemory
+   for an operation that finished (cbk_release done) or never started:
+   answers the op at opIndex made fresh again, with requestArgs bytes (at
+   least CBK_NO_ROOM_BYTES) and its sequence numbers 0, so that the image
+   makes room and sends the primitive again.  VM stack. */
+CBK_INTERNAL sqInt cbk_return_no_room(sqInt opIndex, size_t bytes);
 
 /* A new object of the value (cbk_kind of cbk.h), or 0 when an allocation
    failed; wide text takes the class of the current op's wideProto.  Kit

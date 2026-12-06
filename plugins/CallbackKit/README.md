@@ -58,6 +58,12 @@ real save and restart inside blocks (run it twice on a copy of an image that has
 - A request whose objects cannot be made answers the op with `requestArgs` set to the bytes it needs (a
   SmallInteger) and `requestSeq` unchanged. The image collects, grows memory if needed (as
   `Behavior>>handleFailingBasicNew:` does) and sends the primitive again.
+- No room for a sink's objects (`cbk_abort_no_room`), for `op.buffers`, or for a finished op's result
+  (`cbk_return_no_room`: SQLite's row) answers the op made fresh again (id 0) with `requestArgs` the
+  bytes (at least 1 MiB); the image makes room the same way and the resend runs the library call
+  afresh. The kit never fails a primitive with `PrimErrNoMemory`: the VM's retry of that failure ends in
+  `CoInterpreter>>ceActivateFailingPrimitiveMethod:`, which reads the method's header through a
+  pointer its full GC does not update.
 - A closed op keeps its now dead id, so a later send with it fails with `PrimErrNotFound`. A finished
   op is fresh again (id 0).
 - Nested calls of a library on one handle that must end innermost first (SQLite's statements of one

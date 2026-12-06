@@ -96,6 +96,10 @@ CBK_INTERNAL void cbk_core_delivered(cbk_op *op);
    reports at the end */
 CBK_INTERNAL void cbk_core_abort(cbk_op *op, int failCode);
 CBK_INTERNAL int cbk_core_fail_code(const cbk_op *op);
+/* The bytes of object memory that op's failure PrimErrNoMemory needs (the
+   most of those given; 0 when unknown) */
+CBK_INTERNAL void cbk_core_need_bytes(cbk_op *op, size_t bytes);
+CBK_INTERNAL size_t cbk_core_needed_bytes(const cbk_op *op);
 /* The body's answer, once FINISHED */
 CBK_INTERNAL int cbk_core_result(const cbk_op *op);
 /* Frees a FINISHED or FRESH op (a FRESH one's body never runs) */

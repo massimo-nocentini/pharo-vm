@@ -1244,6 +1244,7 @@ typedef struct {
 	uint32_t rows;
 	int rc;
 	int bad;                /* a destination that no longer fits */
+	size_t needBytes;       /* SL_E_NOMEM: the bytes of the row's objects, at most */
 } StepOp;
 
 typedef struct {
@@ -1285,6 +1286,25 @@ typedef struct {
    only the proxy calls the kit allows, never stackValue (the destinations
    come from op.buffers) */
 
+/* The bytes the objects of a row take at most (headers included; text as
+   wide as it may get) */
+static size_t
+rowObjectBytes(const sl_value *row, uint32_t ncols)
+{
+	size_t bytes = 64;
+	uint32_t k;
+
+	for (k = 0; k < ncols; k++) {
+		bytes += 32;
+		if (row[k].type == SL_TEXT) {
+			bytes += 4 * row[k].n;
+		} else if (row[k].type == SL_BLOB) {
+			bytes += row[k].n;
+		}
+	}
+	return bytes;
+}
+
 /* stepSink for an operation: the destinations re-read from op.buffers for
    every row (a callback may have run the image since the last one) */
 static int
@@ -1308,12 +1328,13 @@ stepKitSink(void *ctx, const sl_value *row, uint32_t ncols)
 	wideClass = interpreterProxy->fetchClassOf(wide);
 	for (k = 0; k < ncols; k++) {
 		if (!(x->oops[k] = valueObject(&row[k], wideClass))) {
-			/* the row stays pending (NEED_GC, or no row: PrimErrNoMemory);
-			   the VM's failure code is cleared, or the kit would fail the
-			   primitive and lose the rows of the batch */
+			/* the row stays pending (NEED_GC, or no row: the image makes
+			   room, stepWithKit); the VM's failure code is cleared, or the
+			   kit would fail the primitive and lose the rows of the batch */
 			if (interpreterProxy->failed()) {
 				interpreterProxy->primitiveFailFor(0);
 			}
+			x->s->needBytes = rowObjectBytes(row, ncols);
 			return 1;
 		}
 	}
@@ -1480,8 +1501,14 @@ stepWithKit(int64_t stmt, const sl_limits *l, uint32_t ncols)
 		return fail(PrimErrBadArgument);
 	}
 	if (result == SL_E_NOMEM) {
+		/* the row stays pending: the image makes room and steps again (a
+		   fresh operation), not the VM's retry of PrimErrNoMemory (R12),
+		   which ends in a read through a pointer its full GC does not
+		   update (cbk_return_no_room) */
+		size_t bytes = f->needBytes;
+
 		cbk_release();
-		return fail(PrimErrNoMemory);   /* the row stays pending; the VM retries after a GC (R12) */
+		return cbk_return_no_room(0, bytes);
 	}
 	if (isMisuse(result)) {
 		cbk_release();

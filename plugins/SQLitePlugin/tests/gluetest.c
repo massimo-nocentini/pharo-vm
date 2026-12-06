@@ -2106,6 +2106,7 @@ typedef sqInt (*Block)(sqInt args);
 static Block blocks[32];
 static sqInt opClass;
 static long kitRequests, kitUndelivered, kitBudget = -1;
+static long kitNoMemory, kitNoRoom;     /* kit sends failed PrimErrNoMemory (never: the kit answers no room) */
 static int closeNow;                    /* a block asks run: to close the op (its error unwinds the caller) */
 static const char *kitLabel = "";
 
@@ -2195,15 +2196,22 @@ runOp1(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
 			return f;
 		}
 		if (!f.returned && f.code == PrimErrNoMemory && kitBudget >= 0) {
+			kitNoMemory++;          /* the kit never fails so (cbk_return_no_room) */
 			grown = sends % 4 == 0;
-			continue;               /* the VM retries it after a GC (R12) */
+			continue;
 		}
 		if (!f.returned || f.value != op) {
 			return f;
 		}
 		reqArgs = fake_slot(op, 4);
 		if (fake_is_int(reqArgs)) {
-			kitUndelivered++;       /* no room for the request: collect, grow, send again */
+			if (intOf(fake_slot(op, 0)) == 0) {
+				kitNoRoom++;    /* a row of a finished op (or op.buffers) found no room: made fresh again */
+				CHECK(intOf(fake_slot(op, 5)) == intOf(fake_slot(op, 7)) && fake_int_value(reqArgs) >= (1 << 20),
+				      "%s: no room: the op fresh, %lld bytes", kitLabel, (long long)fake_int_value(reqArgs));
+			} else {
+				kitUndelivered++;       /* no room for the request: collect, grow, send again */
+			}
 			grown = 1;
 			continue;
 		}
@@ -3028,6 +3036,8 @@ checkCallbacks(void)
 			fake_release(mark);
 		}
 		CHECK(kitUndelivered > 0, "requests made again on the VM's stack: %ld", kitUndelivered);
+		CHECK(kitNoRoom > 0, "rows without room: the op answered fresh for the image to make room: %ld", kitNoRoom);
+		CHECK(kitNoMemory == 0, "no kit send failed with PrimErrNoMemory: %ld", kitNoMemory);
 	}
 
 	/* a collation abort: the progress path stops the statement, a second
@@ -3101,8 +3111,8 @@ checkCallbacks(void)
 	CHECK(sl_test_live_ops() == 0, "no op left: %u", sl_test_live_ops());
 	release(db);
 	fake_set_kit_probe(NULL);
-	printf("gluetest: G11 callbacks: %ld requests answered, %ld made again on the VM's stack\n", kitRequests,
-	       kitUndelivered);
+	printf("gluetest: G11 callbacks: %ld requests answered, %ld made again on the VM's stack, %ld rows without room\n",
+	       kitRequests, kitUndelivered, kitNoRoom);
 	kitLabel = "";
 }
 

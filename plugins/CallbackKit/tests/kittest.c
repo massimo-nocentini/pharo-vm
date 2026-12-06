@@ -1096,9 +1096,22 @@ testSink(void)
 	a = fake_call(pSink, 6, args);
 	allocations = a.allocations;
 	fake_set_budget(-1);
-	CHECK(a.code == PrimErrNoMemory && fake_int_value(fake_slot(op, OP_ID)) == 0 && cbk_core_live() == 0,
-	      "an allocation failure of the sink: PrimErrNoMemory, the op freed (%ld, %d allocations)",
-	      (long)a.code, allocations);
+	CHECK(a.code == 0 && a.value == op && fake_int_value(fake_slot(op, OP_ID)) == 0 && cbk_core_live() == 0
+	      && fake_is_int(fake_slot(op, OP_ARGS)) && fake_int_value(fake_slot(op, OP_ARGS)) >= (1 << 20)
+	      && fake_int_value(fake_slot(op, OP_SEQ)) == 0 && fake_int_value(fake_slot(op, OP_ANSWER_SEQ)) == 0,
+	      "an allocation failure of the sink: the op answered fresh with the bytes to make room for, freed, no "
+	      "PrimErrNoMemory (%ld, %d allocations)", (long)a.code, allocations);
+	/* the image makes room and sends it again: the sink starts afresh and ends */
+	a = run(pSink, 6, args, op, answerI, NULL);
+	CHECK(a.code == 0 && fake_is_int(a.value) && cbk_core_live() == 0, "made room: the sink ran to its end");
+	/* no room even for op.buffers: the same answer before anything runs */
+	op = fake_op();
+	args[5] = op;
+	fake_set_budget(0);
+	a = fake_call(pSink, 6, args);
+	fake_set_budget(-1);
+	CHECK(a.code == 0 && a.value == op && fake_int_value(fake_slot(op, OP_ID)) == 0 && cbk_core_live() == 0
+	      && fake_is_int(fake_slot(op, OP_ARGS)), "no room for op.buffers: the op answered fresh (%ld)", (long)a.code);
 	/* a request the kit stack cannot make: the op stays pending, requestArgs
 	   the bytes it needs; the resend makes it on the VM stack */
 	op = fake_op();
