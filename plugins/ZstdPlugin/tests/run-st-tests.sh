@@ -32,7 +32,11 @@
 #            themselves, which the JUnit file counts as passes, and a run where
 #            everything skipped would pass as green;
 #   test     every test package that the groups loaded (Zstd-Tests), as
-#            load-zstd.st lists them.
+#            load-zstd.st lists them;
+#   restart  (with the plugin) scripts/restart.st of the Smalltalk code, run
+#            twice on a copy of the loaded image: a save and a restart while
+#            jobs run (waiting compress: and decompress:maxSize:, streams, an
+#            AsyncJob); it must print 'Zstd restart ok'.
 #
 # A JUnit file of each package is left in the directory.  The status is 0
 # when every step passed.  The plugin is never hidden by deleting it (a VM
@@ -229,6 +233,22 @@ fi
 for package in $packages; do
     run_package "$package"
 done
+
+# restart: a save and a restart while jobs run, on a copy of the loaded image
+if test "$expect" != no && test -f "$ST/scripts/restart.st" && echo "$banner" | grep '^Zstd: loaded, protocol ' >/dev/null; then
+    rm -rf "$WORK/restart" && mkdir -p "$WORK/restart" || exit 1
+    cp "$WORK/Zstd.image" "$WORK/Zstd.changes" "$WORK/restart/" && cp "$WORK"/*.sources "$WORK/restart/" 2>/dev/null
+    for round in 1 2; do
+	(cd "$WORK/restart" && LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+	    $limit "$VM_DIR/pharo" --headless Zstd.image --no-default-preferences st "$ST/scripts/restart.st") >"$WORK/restart-$round.out" 2>&1
+    done
+    verdict=$(tr '\r' '\n' <"$WORK/restart-2.out" | grep '^Zstd restart ' | head -1)
+    case $verdict in
+    'Zstd restart ok') echo "restart: ok" ;;
+    '') fail "restart: no verdict (see $WORK/restart-1.out, $WORK/restart-2.out)" ;;
+    *) fail "restart: $verdict" ;;
+    esac
+fi
 
 if test $failed = 0; then
     echo "PASS: $VM_DIR/pharo ($WORK)"

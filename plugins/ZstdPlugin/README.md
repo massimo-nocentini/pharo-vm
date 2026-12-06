@@ -58,7 +58,7 @@ The C memory that the streams hold (inputs not yet worked on, outputs not yet ta
 - `tests/run-c-tests.sh`: the lanes `zstd` (the engine on the core's pool with clang and gcc, and on the slice runner), `zstd-asan`, `zstd-tsan`, `zstd-fuzz` (libFuzzer), `differential` (against the zstd CLI built from the same tree, both ways), `zstd-unload` (an unload while zstd's workers compress: their threads joined, the library unmapped), `zstd-wasm` (emcc, node) and `glue` (the primitives on a fake VM, shared and builtin); see its header.
 - `tests/ci-load.st`: the CI load probe (`ZstdPlugin 1.0 zstd 10600 workers <N> ok`): the info, a synchronous round trip, a streamed one through the jobs, a cap.
 - `tests/unload.st`: the unload of the plugin while zstd's workers compress, in the native VM (Linux): the threads named like the VM thread back to their number before the load.
-- `tests/run-st-tests.sh` (with `tests/load-zstd.st`): zstd.st's `Zstd-Tests` on a VM and a Pharo 12 to 15 image: 21 tests (round trips at levels 1, 3, 9 and 19 with 0 and 4 workers, below and above 256 KiB, on the pool and in slice mode; caps and a 64 MiB bomb; corrupt and truncated inputs; several frames; the async forms; the streams; a terminated caller leaves no job queued or running and no stream open; the unavailable plugin).
+- `tests/run-st-tests.sh` (with `tests/load-zstd.st`): zstd.st's `Zstd-Tests` on a VM and a Pharo 12 to 15 image, then (with the plugin) zstd.st's `scripts/restart.st` twice on a copy of the loaded image, a save and a restart while jobs run, which must print 'Zstd restart ok': 23 tests (round trips at levels 1, 3, 9 and 19 with 0 and 4 workers, below and above 256 KiB, on the pool and in slice mode; caps and a 64 MiB bomb; corrupt and truncated inputs; several frames; the async forms; the streams; a terminated caller leaves no job queued or running and no stream open; a forked caller survives full garbage collections while it waits; jobs made stale signal `ZstdStale`; the unavailable plugin).
 
 ## Measurements: gate G-A
 
@@ -79,13 +79,14 @@ The gate of the asynchronous jobs (Phase 2 specification 3.7), run by zstd.st's 
 | M3 one job, round trip (median) | 16-19 µs | 6-7 µs | ≤ 25 µs |
 | M3 10,000 jobs in flight | 5.6-6.1 µs/job | 4.3-5.2 (probes) | ≤ 3 µs/job: **missed** |
 | M4 the VM thread during the compression | 19.5-21 ms of CPU; 125 calls, 14.3-14.5 ms, the longest 1.5 ms | 192-207 ms | ≤ 40 ms, none > 2 ms |
-| M5 ticker during `Zstd decompress: maxSize:` | 84-87 % (92-94 ms) | 21-24 % | ≥ 90 %: **missed** |
-| M5 during `(ZstdReadStream on: maxSize:) upToEnd` | 87-91 % (92-99 ms) | 30-33 % | ≥ 90 %: **missed** (median 88.9) |
+| M5 ticker during `Zstd decompress: maxSize:`, after M1-M4 | 84-87 % (92-94 ms) | 21-24 % | ≥ 90 %: **missed** |
+| M5 the same, cold: M5 alone in a fresh image, its first call | **39-42 %** (202-208 ms); its later calls 78-93 % (91-108 ms) | | ≥ 90 %: **missed** |
+| M5 during `(ZstdReadStream on: maxSize:) upToEnd` | 87-91 % (92-99 ms); cold, its first call 84-87 % | 30-33 % | ≥ 90 %: **missed** (median 88.9) |
 | M5 the same stream, `readInto:startingAt:count:` 1 MiB at a time into one buffer | 97-100 % (53-54 ms) | 36-38 % | |
 | M6 `workers: 4`, ticker | 91-96 % (74-80 ms) | 39-52 % | ≥ 75 % |
 | M6 M1 on 2 cores (13,15) | 79-90 %, median 86.8 % | 18-30 % | ≥ 80 % |
 | M7 `GZipWriteStream` of the same file | Pharo 15: 19.8 s (it calls no primitive); Pharo 12: 1.9 s through the native ZipPlugin, 19.0 s without | | recorded |
 
 - **M3, 10,000 jobs in flight.** The submit primitive alone takes 2.4-3.3 µs per job here. The image's `AsyncJobs` adds about 3 µs per job (the `AsyncJob`, its registration, its delivery). That is 0.15 % of a zstd job of 1 MiB.
-- **M5, the one-shot answers.** The decompression itself keeps the ticker at 97-100 % when its output is read into a buffer. What a one-shot answer adds is the allocation of one 47 MB ByteArray on the VM thread: 9-23 ms, and in some runs a collection of old space of about 100 ms that it starts.
+- **M5, the one-shot answers.** The decompression itself keeps the ticker at 97-100 % when its output is read into a buffer. What a one-shot answer adds is the allocation of one 47 MB ByteArray on the VM thread: 9-23 ms, and in some runs a collection of old space of about 100 ms that it starts. That collection always comes with the first such answer of a session: the rows above come from runs where M1-M4 ran first and old space had grown already, which understates the miss. Run alone in a fresh image (`ZSTD_GATE_PARTS=M5`, three launches on the VM of 98590b4ac, 2026-12-06, the same cores), the first one-shot decompression holds the ticker at 73-79 ticks of 185-187 (39-42 %) and takes 202-208 ms, against 91-108 ms for the calls after it; the first `upToEnd` 157-161 ticks (84-87 %); `readInto:startingAt:count:` 98-100 % from the first call. The M4 row of the decompression shows the same: its first run held the VM thread 137 ms, 122 ms of them in one call (the allocation and its collection), the next ones 23-24 ms.
 - **The decision is the user's.** The numbers of each run are in the message of the commit that recorded this table.
