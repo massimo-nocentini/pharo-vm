@@ -2799,8 +2799,13 @@ SpurMemoryManager >> attemptToShrink [
 	givesBackAllFreeSpace ifFalse: [
 		toKeep := self reclaimedSpaceToKeep max: bytesToKeepForAllocation * 2.
 		"Only whole empty segments go (shrinkObjectMemory:): one larger than what may be kept
-		 would stay whole, e.g. the 512 MB segment of a one-off 300 MB ByteArray."
-		shrank := segmentManager releaseEmptySegmentsLargerThan: toKeep + growHeadroom ].
+		 would stay whole, e.g. the 512 MB segment of a one-off 300 MB ByteArray.  Give such a
+		 segment back while the free space left stays at least growHeadroom (and lowSpaceThreshold):
+		 below that, the scavenger would map a fresh segment in the same GC (sufficientSpaceAfterGC:)
+		 and an allocation primitive's GC would leave no room for the object."
+		shrank := segmentManager
+			          releaseEmptySegmentsLargerThan: toKeep
+			          keepingFree: (growHeadroom max: lowSpaceThreshold) ].
 	totalFreeOldSpace > growHeadroom ifTrue: [
 		shrinkage := totalFreeOldSpace - growHeadroom max: growHeadroom.
 		givesBackAllFreeSpace ifFalse: [
