@@ -1738,7 +1738,7 @@ InterpreterPrimitives >> primitiveFullGC [
 
 	"Do a full garbage collection. Answer the size of the largest free chunk."
 
-	self pop: 1 thenPushInteger: objectMemory fullGC.
+	self pop: 1 thenPushInteger: objectMemory fullGCGivingBackFreeSpace.
 	^ self
 ]
 
@@ -2604,17 +2604,32 @@ InterpreterPrimitives >> primitiveMultiplyLargeIntegers [
 { #category : 'object access primitives' }
 InterpreterPrimitives >> primitiveNew [
 
-	"Allocate a new fixed-size instance.  Fail if the allocation would leave
-			  less than lowSpaceThreshold bytes free. This *will not* cause a GC :-)"
+	"Allocate a new fixed-size instance.  When there is no room for an instance too large for
+	 eden (more than maxSlotsForNewSpaceAlloc slots, which goes to old space), make room as the
+	 image would on the failure (SpurMemoryManager>>#makeRoomInOldSpaceFor: runs the VM's own
+	 global GC and grows old space if needed) and retry; fail only if old space cannot grow.
+	 An instance that eden could hold fails as before when eden is full and old space has no
+	 room: the image's code then runs the scavenge that the allocation scheduled."
 
-	(objectMemory instantiateClass: self stackTop)
-		ifNotNil: [ :obj | self pop: argumentCount + 1 thenPush: obj ]
+	| obj err byteSize |
+	obj := objectMemory instantiateClass: self stackTop.
+	(obj isNil and: [ primFailCode = PrimErrNoMemory ]) ifTrue: [
+		err := 0.
+		byteSize := objectMemory
+			            byteSizeOfInstanceOf: self stackTop
+			            errInto: [ :code | err := code ].
+		(err = 0 and: [
+			 (objectMemory isOldSpaceOnlyAllocation: byteSize) and: [
+				 objectMemory makeRoomInOldSpaceFor: byteSize ] ]) ifTrue: [
+			self initPrimCall.
+			obj := objectMemory instantiateClass: self stackTop ] ].
+	obj ifNotNil: [ self pop: argumentCount + 1 thenPush: obj ]
 ]
 
 { #category : 'compiled methods' }
 InterpreterPrimitives >> primitiveNewMethod [
 
-	| header bytecodeCount class size theMethod literalCount |
+	| header bytecodeCount class size theMethod literalCount err byteSize numSlots |
 	header := self stackTop.
 	bytecodeCount := self stackValue: 1.
 	((objectMemory isIntegerObject: header) and: [ 
@@ -2630,6 +2645,26 @@ InterpreterPrimitives >> primitiveNewMethod [
 	theMethod := objectMemory
 		             instantiateCompiledMethodClass: class
 		             indexableSize: size.
+	numSlots := size + (objectMemory bytesPerOop - 1) // objectMemory bytesPerOop.
+	(theMethod isNil and: [
+		 primFailCode = 0 and: [
+			 numSlots > objectMemory maxSlotsForNewSpaceAlloc and: [
+				 numSlots <= objectMemory maxSlotsForAlloc and: [
+					 objectMemory isCompiledMethodFormat: (objectMemory instSpecOfClass: class) ] ] ] ]) ifTrue: [
+		"No room in old space for a method too large for eden: make room and retry (see
+		 primitiveNewWithArg).  The GC may move the class: read it again from the stack."
+		err := 0.
+		byteSize := objectMemory
+			            byteSizeOfInstanceOf: class
+			            withIndexableSlots: size
+			            errInto: [ :code | err := code ].
+		(err = 0 and: [ objectMemory makeRoomInOldSpaceFor: byteSize ])
+			ifTrue: [
+				class := self stackValue: 2.
+				theMethod := objectMemory
+					             instantiateCompiledMethodClass: class
+					             indexableSize: size ]
+			ifFalse: [ class := self stackValue: 2 ] ].
 	theMethod ifNil: [ 
 		self primitiveFailFor: ((objectMemory isCompiledMethodFormat:
 				  (objectMemory instSpecOfClass: class))
@@ -2653,8 +2688,18 @@ InterpreterPrimitives >> primitiveNewOldSpace [
 	"Allocate a new pinned fixed-size instance.  Fail if the allocation would leave
 	less than lowSpaceThreshold bytes free. This *will not* cause a GC :-)"
 
-	(objectMemory instantiateClass: self stackTop isPinned: false isOldSpace: true)
-		ifNotNil: [ :obj | self pop: argumentCount + 1 thenPush: obj ]
+	| obj err byteSize |
+	obj := objectMemory instantiateClass: self stackTop isPinned: false isOldSpace: true.
+	(obj isNil and: [ primFailCode = PrimErrNoMemory ]) ifTrue: [ "see primitiveNew"
+		err := 0.
+		byteSize := objectMemory
+			            byteSizeOfInstanceOf: self stackTop
+			            errInto: [ :code | err := code ].
+		(err = 0 and: [ objectMemory makeRoomInOldSpaceFor: byteSize ]) ifTrue: [
+			self initPrimCall.
+			obj := objectMemory instantiateClass: self stackTop isPinned: false isOldSpace: true ] ].
+	obj
+		ifNotNil: [ self pop: argumentCount + 1 thenPush: obj ]
 		ifNil: [
 			self primitiveFailFor:
 				((objectMemory isFixedSizePointerFormat: (objectMemory instSpecOfClass: self stackTop))
@@ -2680,13 +2725,19 @@ InterpreterPrimitives >> primitiveNewWithArg [
 
 	"Allocate a new indexable instance. Fail if the allocation would leave less than lowSpaceThreshold bytes free. May cause a GC.
 	 When there is no room for it (PrimErrNoMemory: an object larger than maxSlotsForNewSpaceAlloc
-	 slots goes to old space, where no free chunk could hold it), grow old space and try again,
-	 as long as the heap stays within the growth since the last global GC at which a scavenge runs
-	 one (SpurMemoryManager>>#growOldSpaceWithinGCRatioFor:).  Failing at once made the image run
-	 a global GC (Behavior>>#handleFailingBasicNew:) however little the heap had grown since the
-	 last one: since such a GC frees only the large objects already dropped, a loop allocating
-	 large Arrays (collect:, select:, copies of 65,536 elements or more) paid a global GC for
-	 nearly every Array.  Only this primitive retries: the instantiation that plugins call
+	 slots goes to old space, where no free chunk could hold it), make room and try again
+	 (SpurMemoryManager>>#makeRoomInOldSpaceFor:; an object that eden could hold fails as before
+	 when eden is full and old space has no room, so that the image's code runs the scavenge that
+	 the allocation scheduled): grow old space as long as the heap stays
+	 within the growth since the last global GC at which a scavenge runs one, else run the VM's
+	 own global GC, and grow old space if that GC freed no chunk large enough.  Failing at once
+	 made the image run a global GC (Behavior>>#handleFailingBasicNew:) however little the heap
+	 had grown since the last one: since such a GC frees only the large objects already
+	 dropped, a loop allocating large Arrays (collect:, select:, copies of 65,536 elements or
+	 more) paid a global GC for nearly every Array; and that GC, the explicit one of
+	 `Smalltalk garbageCollect`, gives back to the OS all the space it reclaims, which the loop
+	 then maps and faults in again.  The primitive now fails only if old space cannot grow.
+	 Only the allocation primitives retry: the instantiation that plugins call
 	 (instantiateClass:indexableSize:) still fails at once, for their own handling."
 
 	| size obj err byteSize |
@@ -2702,7 +2753,9 @@ InterpreterPrimitives >> primitiveNewWithArg [
 			            byteSizeOfInstanceOf: (self stackValue: 1)
 			            withIndexableSlots: size
 			            errInto: [ :code | err := code ].
-		(err = 0 and: [ objectMemory growOldSpaceWithinGCRatioFor: byteSize ]) ifTrue: [
+		(err = 0 and: [
+			 (objectMemory isOldSpaceOnlyAllocation: byteSize) and: [
+				 objectMemory makeRoomInOldSpaceFor: byteSize ] ]) ifTrue: [
 			self initPrimCall.
 			obj := objectMemory
 				       instantiateClass: (self stackValue: 1)
@@ -2713,16 +2766,32 @@ InterpreterPrimitives >> primitiveNewWithArg [
 { #category : 'object access primitives' }
 InterpreterPrimitives >> primitiveNewWithArgOldSpace [
 
-	| size instSpec |
+	| size instSpec obj err byteSize |
 	
 	size := self positiveMachineIntegerValueOf: self stackTop.
+	self successful ifFalse: [ "positiveMachineIntegerValueOf: succeeds only for non-negative integers."
+		^ self primitiveFailFor: PrimErrBadArgument ].
 
-	(objectMemory
-		instantiateClass: (self stackValue: 1)
-		indexableSize: size
-		isPinned: false
-		isOldSpace: true)
-			ifNotNil: [ :obj | self pop: argumentCount + 1 thenPush: obj ]
+	obj := objectMemory
+		       instantiateClass: (self stackValue: 1)
+		       indexableSize: size
+		       isPinned: false
+		       isOldSpace: true.
+	(obj isNil and: [ primFailCode = PrimErrNoMemory ]) ifTrue: [ "see primitiveNewWithArg"
+		err := 0.
+		byteSize := objectMemory
+			            byteSizeOfInstanceOf: (self stackValue: 1)
+			            withIndexableSlots: size
+			            errInto: [ :code | err := code ].
+		(err = 0 and: [ objectMemory makeRoomInOldSpaceFor: byteSize ]) ifTrue: [
+			self initPrimCall.
+			obj := objectMemory
+				       instantiateClass: (self stackValue: 1)
+				       indexableSize: size
+				       isPinned: false
+				       isOldSpace: true ] ].
+	obj
+			ifNotNil: [ self pop: argumentCount + 1 thenPush: obj ]
 			ifNil: [ instSpec := objectMemory instSpecOfClass: (self stackValue: 1).
 			self primitiveFailFor:
 					(((objectMemory isIndexableFormat: instSpec)

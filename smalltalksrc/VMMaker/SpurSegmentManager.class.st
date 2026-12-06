@@ -643,6 +643,28 @@ SpurSegmentManager >> setCanSwizzle: aValue [
 ]
 
 { #category : 'growing/shrinking memory' }
+SpurSegmentManager >> releaseEmptySegmentsLargerThan: size [
+	"Give back every empty segment (but the first) larger than size.  Answer whether any went.
+	 Sent by SpurMemoryManager>>#attemptToShrink, which may keep at most size of free space."
+	<inline: false>
+	<var: #size type: #usqInt>
+	| seg released i |
+	<var: #seg type: #'SpurSegmentInfo *'>
+	released := false.
+	i := numSegments - 1.
+	[ i > 0 ] whileTrue: [
+		seg := self addressOf: (segments at: i).
+		(seg segSize > size and: [ self isEmptySegment: seg ]) ifTrue: [
+			released ifFalse: [ manager checkFreeSpace: GCModeFreeSpace ].
+			manager detachFreeObject: (manager objectStartingAt: seg segStart).
+			self removeSegment: seg.
+			released := true ].
+		i := i - 1 ].
+	released ifTrue: [ manager checkFreeSpace: GCModeFreeSpace ].
+	^ released
+]
+
+{ #category : 'growing/shrinking memory' }
 SpurSegmentManager >> shrinkObjectMemory: delta [
 	"Answer if any shrinkage was achieved."
 	<inline: false>

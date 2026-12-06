@@ -32,6 +32,9 @@ Instance Variables
 	freeOldSpaceStart			<Integer address>
 	freeStart					<Integer address>
 	gcStartUsecs				<Integer>
+	givesBackAllFreeSpace		<Boolean>
+	bytesToKeepForAllocation	<Integer>
+	fullGCsAtFailedRoom		<Integer>
 	growHeadroom				<Integer>
 	heapMap					<CogCheck32BitHeapMap>
 	hiddenRootsObj			<Integer oop>
@@ -146,6 +149,23 @@ gcPhaseInProgress
 
 gcStartUsecs
 	- the time in microseconds of the start of the most recent gc, used to compute the duration of a gc.
+
+givesBackAllFreeSpace
+	- true during a global GC that the program asked for (primitiveFullGC, a snapshot: see
+	  fullGCGivingBackFreeSpace), which gives back to the OS every empty segment beyond growHeadroom.
+	  Other global GCs keep part of the space they reclaim (attemptToShrink).
+
+bytesToKeepForAllocation
+	- during a global GC that an allocation primitive runs because it found no room
+	  (makeRoomInOldSpaceFor:), the size of the object to allocate: that GC keeps at least twice
+	  as much free space mapped (attemptToShrink), for that object and the next one like it.
+	  0 otherwise.
+
+fullGCsAtFailedRoom
+	- one more than the number of global GCs (statFullGCs) when makeRoomInOldSpaceFor: last ran one
+	  and still found no room (0 if never, which no count matches: the VM may not have run any
+	  global GC yet): while no other global GC has run since, it does not run another (the
+	  image's retries when memory runs out call the allocation primitive again at once).
 
 growHeadroom
 	- the minimum ammount of space to grow memory by when a grow is required.
@@ -596,6 +616,9 @@ Class {
 		'lowSpaceThreshold',
 		'totalFreeOldSpace',
 		'totalFreeOldSpaceBeforeGC',
+		'givesBackAllFreeSpace',
+		'bytesToKeepForAllocation',
+		'fullGCsAtFailedRoom',
 		'maxOldSpaceSize',
 		'gcPhaseInProgress',
 		'gcStartUsecs',
@@ -718,6 +741,8 @@ SpurMemoryManager class >> declareCVarsIn: aCCodeGenerator [
 		var: #heapSizeAtPreviousGC type: #usqInt;
 		var: #totalFreeOldSpace type: #usqInt;
 		var: #totalFreeOldSpaceBeforeGC type: #usqInt;
+		var: #bytesToKeepForAllocation type: #usqInt;
+		var: #fullGCsAtFailedRoom type: #usqInt;
 		var: #maxOldSpaceSize type: #usqInt.
 	aCCodeGenerator var: #oldSpaceUsePriorToScavenge type: #sqLong.
 	aCCodeGenerator
@@ -2728,21 +2753,68 @@ SpurMemoryManager >> attemptToShrink [
 	"Attempt to shrink memory after successfully reclaiming lots of memory.
 	 If there's enough memory to shrink then be sure to attept to shrink by
 	 at least growHeaqdroom because segments are typically of that size.
-	 But never give back more than the free space that the mutator left unused
-	 since the previous global GC (totalFreeOldSpaceBeforeGC): what this GC
-	 reclaimed was in use, so the mutator will likely need as much again before
-	 the next global GC.  Unmapping it only to map and fault in fresh pages again
-	 (and, in WebAssembly, to zero them again) made a loop of large allocations
-	 (e.g. collect: of 1e6 elements, which grows old space in primitiveNewWithArg)
-	 pay for fresh memory on most allocations.  Space that stays unused for a
-	 whole cycle is still given back, at the next global GC."
+	 A global GC that the program asked for (givesBackAllFreeSpace: primitiveFullGC,
+	 a snapshot) gives back all of it.  Any other global GC (a scavenge found that
+	 the heap grew by heapGrowthToSizeGCRatio, a primitive ran out of memory) gives
+	 back the free space that the mutator left unused since the previous global GC
+	 (totalFreeOldSpaceBeforeGC), but keeps at most reclaimedSpaceToKeep of the space
+	 that it reclaimed: that space was in use, so a mutator in a loop of large
+	 allocations (e.g. collect: of 1e6 elements, which grows old space in
+	 primitiveNewWithArg) needs it again before the next global GC, and unmapping it
+	 only to map and fault in fresh pages again (and, in WebAssembly, to zero them
+	 again) made most of those allocations pay for fresh memory.  The bound keeps a
+	 one-off burst of garbage from staying mapped until the next global GC.  Space
+	 that stays unused for a whole cycle is given back at the next global GC.
+	 A global GC that an allocation primitive runs to make room for an object
+	 (makeRoomInOldSpaceFor:) keeps room for twice that object (bytesToKeepForAllocation),
+	 for it and for the next one like it: a loop whose objects are larger than
+	 reclaimedSpaceToKeep (e.g. collect: then select: of 1e7 elements, 80 MB each, on
+	 a heap of 100 MB) otherwise ran a second global GC, which frees nothing, at the
+	 next such allocation, beyond the GC ratio again, and grew old space for it."
 
+	| shrinkage toKeep shrank |
+	<var: #shrinkage type: #usqInt>
+	<var: #toKeep type: #usqInt>
+	shrank := false.
+	givesBackAllFreeSpace ifFalse: [
+		toKeep := self reclaimedSpaceToKeep max: bytesToKeepForAllocation * 2.
+		"Only whole empty segments go (shrinkObjectMemory:): one larger than what may be kept
+		 would stay whole, e.g. the 512 MB segment of a one-off 300 MB ByteArray."
+		shrank := segmentManager releaseEmptySegmentsLargerThan: toKeep + growHeadroom ].
 	(totalFreeOldSpace > shrinkThreshold and: [
-			 totalFreeOldSpace > growHeadroom and: [
-					 segmentManager shrinkObjectMemory:
-						 ((totalFreeOldSpace - growHeadroom max: growHeadroom)
-							  min: totalFreeOldSpaceBeforeGC) ] ])
-		ifTrue: [ statistics incrementShrinkMemory ]
+		 totalFreeOldSpace > growHeadroom ]) ifTrue: [
+		shrinkage := totalFreeOldSpace - growHeadroom max: growHeadroom.
+		givesBackAllFreeSpace ifFalse: [
+			shrinkage := shrinkage min: (totalFreeOldSpaceBeforeGC max:
+					              (shrinkage > toKeep
+						               ifTrue: [ shrinkage - toKeep ]
+						               ifFalse: [ 0 ])) ].
+		(segmentManager shrinkObjectMemory: shrinkage) ifTrue: [ shrank := true ] ].
+	shrank ifTrue: [ statistics incrementShrinkMemory ]
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> reclaimedSpaceToKeep [
+	"The most free space beyond what the shrink policy always kept (growHeadroom) that a
+	 global GC that the program did not ask for keeps mapped of the space it reclaimed (see
+	 attemptToShrink): one growth step (growHeadroom), or heapGrowthToSizeGCRatio of the
+	 space in use, if larger.  A scavenge runs a global GC once the heap has grown by that
+	 ratio since the previous one, so a mutator that keeps allocating already reaches about
+	 that much more than the live data before each such GC: keeping it mapped does not raise
+	 that peak, while a burst of garbage larger than it is given back by the GC that
+	 collects it."
+
+	<inline: true>
+	<returnTypeC: #usqInt>
+	| inUse fromRatio |
+	<var: #inUse type: #usqInt>
+	<var: #fromRatio type: #double>
+	inUse := segmentManager totalOldSpaceCapacity - totalFreeOldSpace.
+	"vm parameter 55 is not checked: a ratio that is not positive (or NaN) keeps growHeadroom, a
+	 ratio above 1 at most the space in use"
+	heapGrowthToSizeGCRatio > 0.0 ifFalse: [ ^ growHeadroom ].
+	fromRatio := inUse asFloat * (heapGrowthToSizeGCRatio min: 1.0).
+	^ fromRatio asInteger max: growHeadroom
 ]
 
 { #category : 'accessing' }
@@ -6206,6 +6278,23 @@ SpurMemoryManager >> fullGC [
 ]
 
 { #category : 'gc - global' }
+SpurMemoryManager >> fullGCGivingBackFreeSpace [
+	"A full GC that the program asked for (primitiveFullGC, a snapshot).  Unlike the global
+	 GCs that the VM runs on its own, it gives back to the OS every empty segment beyond
+	 growHeadroom, including the space it reclaims (see attemptToShrink).  Answer the size of
+	 the largest free chunk."
+
+	<returnTypeC: #usqLong>
+	<inline: false>
+	| largestFreeChunk |
+	<var: #largestFreeChunk type: #usqLong>
+	givesBackAllFreeSpace := true.
+	largestFreeChunk := self fullGC.
+	givesBackAllFreeSpace := false.
+	^ largestFreeChunk
+]
+
+{ #category : 'gc - global' }
 SpurMemoryManager >> fullGCLock [
 	"Spur never has a need to lock GC because it does not move pinned objects."
 	^0
@@ -6216,7 +6305,7 @@ SpurMemoryManager >> garbageCollectForSnapshot [
 	self flushNewSpace. "There is no place to put newSpace in the snapshot file."
 	self flag: 'If we wanted to shrink the rememberedSet prior to snapshot this is the place to do it.'.
 	compactor biasForSnapshot.
-	self fullGC.
+	self fullGCGivingBackFreeSpace.
 	compactor biasForGC.
 	segmentManager prepareForSnapshot.
 	self checkFreeSpace: GCModeFull
@@ -6440,14 +6529,17 @@ SpurMemoryManager >> growOldSpaceWithinGCRatioFor: numBytes [
 	"An allocation of numBytes in old space found no free chunk.  Grow old space by at least
 	 numBytes if, with them, the heap stays below heapGrowthToSizeGCRatio growth since the last
 	 global GC, the ratio at which a scavenge runs a global GC (sufficientSpaceAfterGC:).  Answer
-	 whether old space grew.  Sent by primitiveNewWithArg (see there) when it found no room."
+	 whether old space grew.  Sent by makeRoomInOldSpaceFor: (see there), when an allocation
+	 primitive found no room."
 	<inline: false>
 	<var: #numBytes type: #usqInt>
 	| heapSizeAfter |
-	<var: #heapSizeAfter type: #usqInt>
-	heapSizeAfter := segmentManager totalOldSpaceCapacity - totalFreeOldSpace + numBytes.
-	heapSizeAfter asFloat - heapSizeAtPreviousGC asFloat
+	<var: #heapSizeAfter type: #double>
+	"in doubles: in 32 bits the sum can exceed the word"
+	heapSizeAfter := (segmentManager totalOldSpaceCapacity - totalFreeOldSpace) asFloat + numBytes asFloat.
+	heapSizeAfter - heapSizeAtPreviousGC asFloat
 	< (heapSizeAtPreviousGC asFloat * heapGrowthToSizeGCRatio) ifFalse: [ ^ false ].
+	(self oldSpaceCanGrowBy: numBytes) ifFalse: [ ^ false ].
 	^ (self
 		   growOldSpaceByAtLeast: numBytes
 		   callingOperation: 'allocating an object in old space') notNil
@@ -6949,9 +7041,11 @@ SpurMemoryManager >> initialize [
 
 	remapBuffer := Array new: RemapBufferSize.
 	remapBufferCount := extraRootCount := 0. "see below"
-	freeListsMask := totalFreeOldSpace := totalFreeOldSpaceBeforeGC := lowSpaceThreshold := 0.
+	freeListsMask := totalFreeOldSpace := totalFreeOldSpaceBeforeGC := bytesToKeepForAllocation := lowSpaceThreshold := 0.
+	fullGCsAtFailedRoom := 0.
 	checkForLeaks := 0.
-	needGCFlag := signalLowSpace := marking := heapInitialized := false.
+	needGCFlag := signalLowSpace := marking := heapInitialized := givesBackAllFreeSpace := false.
+	heapGrowthToSizeGCRatio := 0.0. "as in C until initializeObjectMemory: sets it (reclaimedSpaceToKeep reads it)"
 	becomeEffectsFlags := gcPhaseInProgress := 0.
 	gcSweepEndUsecs := 0.
 
@@ -8944,6 +9038,75 @@ SpurMemoryManager >> lowSpaceThreshold: threshold [
 			growOldSpaceByAtLeast: threshold - totalFreeOldSpace
 			callingOperation: 'ensuring enough space after setting lowSpaceThreshold' ].
 	self assert: totalFreeOldSpace >= lowSpaceThreshold
+]
+
+{ #category : 'instantiation' }
+SpurMemoryManager >> isOldSpaceOnlyAllocation: numBytes [
+	"Answer whether an object of numBytes is too large for eden (more than
+	 maxSlotsForNewSpaceAlloc slots), so that it is allocated in old space only.  In 32 bits,
+	 objects of n and n + 1 slots, n odd, have the same size: if maxSlotsForNewSpaceAlloc is odd,
+	 an object of one slot more answers false, as an object for eden would (its allocation then
+	 fails into the image's code as before)."
+	<var: #numBytes type: #usqInt>
+	^ numBytes > (self objectBytesForSlots: self maxSlotsForNewSpaceAlloc)
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> makeRoomInOldSpaceFor: numBytes [
+	"An allocation primitive found no room in old space for an object of numBytes: primitiveNew,
+	 primitiveNewWithArg or primitiveNewMethod for an object too large for eden
+	 (isOldSpaceOnlyAllocation:; one for eden fails into the image's code, which runs the
+	 scavenge that the allocation scheduled), or their OldSpace variants (basicNewTenured).
+	 Make room for it, so that the primitive can retry instead of failing.  On that failure the image's code
+	 (Behavior>>#handleFailingBasicNew: and its siblings) runs `Smalltalk garbageCollect`, then
+	 grows old space by at least numBytes if the GC freed no chunk that large, and retries.  Do
+	 the same here, but
+	 - first grow old space if that keeps the heap within heapGrowthToSizeGCRatio of its size at
+	   the last global GC, the ratio at which a scavenge would run one (growOldSpaceWithinGCRatioFor:);
+	 - run the global GC as one of the VM's own (fullGC), which keeps mapped a bounded part of the
+	   space it reclaims (attemptToShrink, reclaimedSpaceToKeep; and room for twice the object,
+	   bytesToKeepForAllocation), not as the explicit GC of
+	   `Smalltalk garbageCollect` (primitiveFullGC, fullGCGivingBackFreeSpace), which gives back
+	   every empty segment: a loop of large allocations then reuses the pages it just used
+	   instead of mapping and faulting in fresh ones at every global GC.
+	 Answer whether to retry: false only if old space cannot grow (maxOldSpaceSize, or the OS
+	 refused), when the primitive fails as before, and the image's code runs its own GC and
+	 signals OutOfMemory if that does not help either."
+	<inline: false>
+	<var: #numBytes type: #usqInt>
+	| largestFreeChunk |
+	<var: #largestFreeChunk type: #usqLong>
+	(self growOldSpaceWithinGCRatioFor: numBytes) ifTrue: [ ^ true ].
+	"No global GC since the one this method ran last without finding room (fullGCsAtFailedRoom):
+	 the image's code is retrying the allocation (basicNew: then handleFailingBasicNew: and
+	 handleFailingFailingBasicNew: each call the primitive, around the image's own GC) or memory
+	 is short; do not run one more."
+	statistics statFullGCs + 1 ~= fullGCsAtFailedRoom ifTrue: [
+		bytesToKeepForAllocation := numBytes.
+		largestFreeChunk := self fullGC.
+		bytesToKeepForAllocation := 0.
+		"a larger chunk must leave a valid free chunk (2 allocation units) when split
+		 (allocateOldSpaceChunkOfBytes:)"
+		(largestFreeChunk = numBytes or: [
+			 largestFreeChunk >= (numBytes + (2 * self allocationUnit)) ]) ifTrue: [ ^ true ] ].
+	((self oldSpaceCanGrowBy: numBytes) and: [
+		 (self
+			  growOldSpaceByAtLeast: numBytes
+			  callingOperation: 'allocating an object in old space after a global GC') notNil ])
+		ifTrue: [ ^ true ].
+	fullGCsAtFailedRoom := statistics statFullGCs + 1.
+	^ false
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> oldSpaceCanGrowBy: numBytes [
+	"Answer whether maxOldSpaceSize (if set) leaves room to grow old space by numBytes, as
+	 growOldSpaceByAtLeast:callingOperation: checks, but without logging the error: the
+	 allocation primitives (makeRoomInOldSpaceFor:) ask before they try."
+	<var: #numBytes type: #usqInt>
+	maxOldSpaceSize = 0 ifTrue: [ ^ true ].
+	^ segmentManager totalBytesInSegments asFloat + numBytes asFloat
+	  + (self baseHeaderSize * 2 + self bridgeSize) asFloat <= maxOldSpaceSize asFloat
 ]
 
 { #category : 'gc - global' }

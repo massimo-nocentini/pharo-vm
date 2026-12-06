@@ -253,7 +253,7 @@ c180f9b63a1d908f  function methodHeaderHasPrimitive
 d3d669e44eeec827  function primitiveAtPut
 e3a40aeb8e642765  function primitiveStringAt
 620703ca378fc60f  function primitiveStringAtPut
-ddf8ba4009750797  function primitiveNew
+2e78e848bdc3f5cc  function primitiveNew
 8c4ba8df81eb8398  function instantiateClassisPinnedisOldSpace
 b1918834d6774362  function primitiveClass
 d594824a4aaf085d  function primitiveIdentical
