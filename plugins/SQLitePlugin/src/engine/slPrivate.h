@@ -228,6 +228,9 @@ SL_API int sl_cb_progress(sl_conn *c, int64_t now);
 /* sqlite3_interrupt for a call stuck answering 0 to a failed collation,
    which happens where no opcode runs (the VDBE sorter) */
 SL_API void sl_cb_zero_compares(sl_conn *c);
+/* makes op (an operation of c: a prepare or a fetch) one of c's LIFO
+   group of the kit: its nested operations on c close first */
+SL_API void sl_cb_lifo(sl_conn *c, struct cbk_op *op);
 
 
 /*** Typed configuration wrappers (slEngine.c, rule R10) ***/

@@ -105,6 +105,10 @@ CBK_INTERNAL void cbk_core_free(cbk_op *op);
    never ran) */
 CBK_INTERNAL int cbk_core_close(cbk_op *op);
 
+/* 1 when op belongs to a LIFO group (cbk_set_lifo_group) in which an
+   operation opened after op is live: op cannot be closed before it */
+CBK_INTERNAL int cbk_core_close_refused(const cbk_op *op);
+
 /* The live operations; whether one of them was started for handle */
 CBK_INTERNAL int cbk_core_live(void);
 CBK_INTERNAL int cbk_core_handle_busy(uint64_t handle);

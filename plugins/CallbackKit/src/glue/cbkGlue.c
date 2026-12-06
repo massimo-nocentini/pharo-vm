@@ -995,6 +995,11 @@ cbk_primitive_close(void)
 		/* not live (idempotent), or running: never from its own body */
 		return vm->methodReturnValue(vm->nilObject());
 	}
+	if (cbk_core_close_refused(c)) {
+		/* an operation of its LIFO group nested in it is live: that one
+		   first (cbk_set_lifo_group) */
+		return vm->primitiveFailFor(PrimErrInappropriate);
+	}
 	opObject = op;
 	result = cbk_core_close(c);
 	opObject = 0;

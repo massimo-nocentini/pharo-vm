@@ -289,6 +289,45 @@ testRequests(void)
 	CHECK(cbk_core_lookup(id) == NULL && cbk_core_live() == 0, "closed: stale, nothing live");
 }
 
+/* LIFO groups (cbk_set_lifo_group): an op of a group cannot be closed
+   while one of the same group opened after it is live; other groups and
+   ops without a group close in any order */
+static void
+testLifoGroups(void)
+{
+	cbk_op *outer, *inner, *otherGroup, *plain;
+
+	outer = openCall(&smallKind, 3, 1);
+	cbk_set_lifo_group(outer, 77);
+	CHECK(cbk_core_resume(outer) == CBK_CORE_PENDING, "outer pending");
+	/* nested in outer's callback: the same group, another group, no group */
+	inner = openCall(&smallKind, 3, 2);
+	cbk_set_lifo_group(inner, 77);
+	otherGroup = openCall(&smallKind, 3, 3);
+	cbk_set_lifo_group(otherGroup, 78);
+	plain = openCall(&smallKind, 3, 4);
+	cbk_core_resume(inner);
+	cbk_core_resume(otherGroup);
+	cbk_core_resume(plain);
+	CHECK(cbk_core_close_refused(outer), "outer refused while an inner op of its group is live");
+	CHECK(!cbk_core_close_refused(inner) && !cbk_core_close_refused(otherGroup) && !cbk_core_close_refused(plain),
+	      "the innermost of a group, another group and no group close");
+	CHECK(answerInt(inner, 1) == CBK_CORE_PENDING, "the refusal changed nothing: inner runs on");
+	CHECK(cbk_core_close(inner) == CBK_ABORT, "inner closed first");
+	CHECK(!cbk_core_close_refused(outer), "then outer may close");
+	CHECK(cbk_core_close(outer) == CBK_ABORT && cbk_core_close(otherGroup) == CBK_ABORT && cbk_core_close(plain) == CBK_ABORT,
+	      "all closed");
+	/* a group's op opened before outer does not hold it */
+	inner = openCall(&smallKind, 1, 5);
+	cbk_set_lifo_group(inner, 79);
+	outer = openCall(&smallKind, 1, 6);
+	cbk_set_lifo_group(outer, 79);
+	CHECK(cbk_core_close_refused(inner) && !cbk_core_close_refused(outer), "the order of the opens counts");
+	cbk_core_close(outer);
+	cbk_core_close(inner);
+	CHECK(cbk_core_live() == 0, "nothing live");
+}
+
 static void
 testAnswerKinds(void)
 {
@@ -597,6 +636,7 @@ coreTests(void)
 	}
 	testIdsAndTable();
 	testRequests();
+	testLifoGroups();
 	testAnswerKinds();
 	testClock();
 #if CBK_CORO_SUPPORTED && !defined(_WIN32)

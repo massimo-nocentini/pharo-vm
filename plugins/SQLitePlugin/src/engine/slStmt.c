@@ -199,6 +199,7 @@ prepareOp(sl_conn *c, const uint8_t *sql, size_t len, size_t from, int sqlFlags,
 		c->textMode = SL_TEXT_REPLACE;
 		c->liveOps++;
 		sl_live_ops++;
+		sl_cb_lifo(c, op);
 	}
 	sl_arm(c, 0, timeoutMs);
 	rc = sqlite3_prepare_v3(c->db, (const char *)sql + from, (int)(len - from), (unsigned)sqlFlags, &st, &tailPtr);
@@ -746,6 +747,7 @@ sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_
 		c->liveOps++;
 		sl_live_ops++;
 		s->opLive = 1;
+		sl_cb_lifo(c, op);
 	}
 	rc = s->pending ? SQLITE_ROW : SQLITE_OK;
 	for (;;) {

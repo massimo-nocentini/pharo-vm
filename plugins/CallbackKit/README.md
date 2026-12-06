@@ -59,6 +59,11 @@ real save and restart inside blocks (run it twice on a copy of an image that has
   `Behavior>>handleFailingBasicNew:` does) and sends the primitive again.
 - A closed op keeps its now dead id, so a later send with it fails with `PrimErrNotFound`. A finished
   op is fresh again (id 0).
+- Nested calls of a library on one handle that must end innermost first (SQLite's statements of one
+  connection) put their ops in one LIFO group with `cbk_set_lifo_group`. `primitiveCallbackClose`
+  of an op of a group then fails with `PrimErrInappropriate`, closing nothing, while an op of the same
+  group opened after it is live; the image signals `CallbackKitError` and the op stays live. An
+  unwinding process closes its ops innermost first anyway, and so does sqlite.st at quit.
 
 ## Running the tests
 

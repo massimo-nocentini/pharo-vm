@@ -67,6 +67,8 @@ struct cbk_op {
 	uint64_t epoch;			/* callbacks answered */
 	int64_t imageUs;		/* time in the image (timed kinds) */
 	int64_t outAt;			/* the clock at the last switch out */
+	uint64_t lifoGroup;		/* cbk_set_lifo_group: 0 none */
+	uint64_t openOrder;		/* opens of this copy before it, plus one */
 	/* the pending request (args on the body's stack, valid while it waits) */
 	int32_t tag;
 	const cbk_value *args;
@@ -91,6 +93,7 @@ static uint64_t nonce;
 static int backend = -1;		/* -1: not set up */
 static uint64_t requestNumbers;		/* the last request number of this copy */
 static uint64_t totalCalls, totalAborts;
+static uint64_t opens;			/* operations opened by this copy */
 static cbk_request_hook requestHook;
 static cbk_op *running;			/* the operation whose stack runs now */
 #if CBK_CORO_SUPPORTED
@@ -298,6 +301,7 @@ cbk_core_open(const cbk_kind_config *k, uint64_t handle, cbk_body body, const vo
 	op->body = body;
 	op->thread = currentThread();
 	op->timed = k->timed != 0;
+	op->openOrder = ++opens;
 	op->state = FRESH;
 	*status = CBK_OK;
 	return op;
@@ -557,6 +561,23 @@ cbk_core_close(cbk_op *op)
 }
 
 int
+cbk_core_close_refused(const cbk_op *op)
+{
+	int k;
+
+	if (op->lifoGroup == 0) {
+		return 0;
+	}
+	for (k = 0; k < CBK_MAX_OPS; k++) {
+		if (slots[k] != NULL && slots[k] != op && slots[k]->lifoGroup == op->lifoGroup
+		    && slots[k]->openOrder > op->openOrder) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int
 cbk_core_live(void)
 {
 	return liveCount;
@@ -754,4 +775,10 @@ uint64_t
 cbk_handle(const cbk_op *op)
 {
 	return op->handle;
+}
+
+void
+cbk_set_lifo_group(cbk_op *op, uint64_t group)
+{
+	op->lifoGroup = group;
 }

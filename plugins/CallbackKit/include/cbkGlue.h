@@ -169,7 +169,10 @@ CBK_INTERNAL int cbk_handle_busy(uint64_t handle);
                                (an Integer), or nil when the op is not live
                                (idempotent).  The op keeps its now dead id:
                                a later send of a primitive with it fails
-                               PrimErrNotFound.
+                               PrimErrNotFound.  Fails PrimErrInappropriate,
+                               closing nothing, when an op of the same LIFO
+                               group opened after it is live
+                               (cbk_set_lifo_group).
      primCallbackInfo          {backend name. live ops. max live ops.
                                callbacks answered. operations aborted.
                                {{kind name. stack size}...}. op layout

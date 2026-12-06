@@ -151,7 +151,7 @@ kit_proxy_allowed="instantiateClassindexableSize storePointerofObjectwithValue f
  byteSizeOf firstIndexableField fetchClassOf isPointers isBytes isWords isIntegerObject integerObjectOf
  integerValueOf floatObjectOf nilObject trueObject falseObject classArray classString classByteArray classFloat
  classLargePositiveInteger classLargeNegativeInteger failed primitiveFailFor"
-kit_calls_allowed="cbk_call cbk_aborting cbk_epoch cbk_image_us cbk_set_timed cbk_state cbk_handle cbk_destination cbk_object_of
+kit_calls_allowed="cbk_call cbk_aborting cbk_epoch cbk_image_us cbk_set_timed cbk_state cbk_handle cbk_set_lifo_group cbk_destination cbk_object_of
  cbk_abort cbk_stack_bytes_used cbk_stack_size cbk_core_request cbk_core_seq cbk_core_abort"
 
 # kit_stack_rule FILE...: the R2 check; prints the offending lines

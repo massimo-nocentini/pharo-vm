@@ -140,6 +140,17 @@ CBK_INTERNAL void cbk_set_timed(cbk_op *op, int timed);
 CBK_INTERNAL void *cbk_state(cbk_op *op);
 /* The library handle op was started for (the glue's argument, R-K6, R-K7) */
 CBK_INTERNAL uint64_t cbk_handle(const cbk_op *op);
+/* Puts op in the LIFO group group (not 0): the operations of one group
+   unwind innermost first.  primCallbackClose of an operation of a group
+   while an operation of the same group opened after it is live (nested in
+   one of its callbacks) fails with PrimErrInappropriate: that one must be
+   closed first.  For a library whose nested calls on one handle must end
+   in the reverse order of their starts: SQLite's statements of one
+   connection (its statement journals; slCallback.c groups them by
+   connection).  The operations of different groups, or of none, close in
+   any order.  Kit stack or VM stack, before the operation's first
+   callback. */
+CBK_INTERNAL void cbk_set_lifo_group(cbk_op *op, uint64_t group);
 
 
 /*** Bodies and kinds (the glue starts operations with them) ***/

@@ -2133,8 +2133,28 @@ newOp(void)
 /* run: of the op args[nargs - 1]; store: the destination the primitive
    writes (step's values).  Answers the last call's FakeAnswer; *closed when
    a block asked for the op's close (then the close's answer) */
+static FakeAnswer runOp1(Primitive p, int nargs, sqInt *args, sqInt store, int *closed);
+
+/* the ops of the runOp calls in progress, outermost first */
+static sqInt kitRunning[64];
+static int kitDepth;
+
 static FakeAnswer
 runOp(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
+{
+	FakeAnswer f;
+
+	if (kitDepth < 64) {
+		kitRunning[kitDepth] = args[nargs - 1];
+	}
+	kitDepth++;
+	f = runOp1(p, nargs, args, store, closed);
+	kitDepth--;
+	return f;
+}
+
+static FakeAnswer
+runOp1(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
 {
 	sqInt op = args[nargs - 1], reqArgs, answer;
 	FakeAnswer f;
@@ -2375,7 +2395,7 @@ nowUs(void)
 /* The blocks */
 
 enum { T_ECHO = 1, T_DOUBLE, T_ANSWER, T_SUM, T_REV, T_AUTH, T_PROGRESS, T_NESTED, T_SLEEP, T_BUSY, T_ABORT,
-       T_BAD, T_INNER };
+       T_BAD, T_INNER, T_CLOSE_OUTER };
 
 static sqInt
 blockEcho(sqInt args)
@@ -2596,6 +2616,28 @@ blockInner(sqInt args)
 	return I(intOf(fake_slot(args, 0)) + (n == 3 ? intOf(fake_slot(rows, 2)) : 0));
 }
 
+/* closeOuter: inside the inner op's block (nested in an outer op of the
+   same connection), the outer op's close: refused while the inner one is
+   live (the kit's LIFO group of the connection) */
+static sqInt closeOuterCode, closeOuterValue, closeInnerOp;
+static long closeOuterCalls;
+static sqInt
+blockCloseOuter(sqInt args)
+{
+	sqInt one[1];
+	FakeAnswer f;
+
+	closeOuterCalls++;
+	if (kitDepth >= 2 && closeOuterCalls == 2) {
+		one[0] = kitRunning[0];
+		f = fake_call(pCallbackClose, fakeNil, 1, one);
+		closeOuterCode = f.returned ? 0 : f.code;
+		closeOuterValue = f.returned ? f.value : 0;
+		closeInnerOp = kitRunning[kitDepth - 1];
+	}
+	return fake_slot(args, 0);
+}
+
 static void
 checkCallbacks(void)
 {
@@ -2622,6 +2664,7 @@ checkCallbacks(void)
 	blocks[T_ABORT] = blockAbort;
 	blocks[T_BAD] = blockBad;
 	blocks[T_INNER] = blockInner;
+	blocks[T_CLOSE_OUTER] = blockCloseOuter;
 	fake_set_kit_probe(cbk_core_on_kit_stack);
 
 	/* the backend, from the kit's primCallbackInfo */
@@ -2862,6 +2905,23 @@ checkCallbacks(void)
 	release(stmt);
 	release(innerStmt);
 	CHECK(rc == 101 && n == 3 && intOf(fake_slot(rows, 2)) == 9 && innerRows == 9, "nested ops: %lld", (long long)rc);
+
+	/* the close of an outer op while an op nested in it on the same
+	   connection is live is refused (the statements must unwind innermost
+	   first); both run on to their ends */
+	kitLabel = "non-LIFO close";
+	CHECK(createFunction(db, "closeouter", 1, 0, SL_FUNC_SCALAR, T_CLOSE_OUTER) == 0, "create closeouter");
+	innerStmt = kitPrepare(db, "SELECT closeouter(x) FROM t ORDER BY x");
+	innerRows = 0;
+	stmt = kitPrepare(db, "SELECT inner(x) FROM t ORDER BY x");
+	rc = kitStepAll(stmt, 4, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	release(innerStmt);
+	CHECK(closeOuterCalls >= 2 && closeOuterCode == PrimErrInappropriate && closeOuterValue == 0,
+	      "the outer op's close is refused: code %lld", (long long)closeOuterCode);
+	CHECK(rc == 101 && n == 3 && intOf(fake_slot(rows, 2)) == 6 && innerRows == 9,
+	      "both statements ran on to their ends: %lld, %zu rows", (long long)rc, n);
+	CHECK(closeInnerOp != 0 && intOf(fake_slot(closeInnerOp, 0)) == 0, "the inner op finished (fresh again)");
 
 	/* DC-31: a 1-row-per-call timeout excludes a 200 ms block; the slice counts wall time */
 	kitLabel = "two clocks";

@@ -466,6 +466,18 @@ collate(void *p, int na, const void *a, int nb, const void *b)
 	return 0;
 }
 
+/* The operations of one connection form a LIFO group of the kit: a close
+   of an operation while one nested in it on the same connection is live
+   is refused (PrimErrInappropriate).  SQLite's nested statements must end
+   innermost first: an outer statement that unwinds while an inner one is
+   still running cannot roll its statement journal back, and both would
+   keep their writes */
+SL_API void
+sl_cb_lifo(sl_conn *c, struct cbk_op *op)
+{
+	cbk_set_lifo_group(op, (uint64_t)c->index + 1);
+}
+
 SL_API void
 sl_cb_zero_compares(sl_conn *c)
 {
