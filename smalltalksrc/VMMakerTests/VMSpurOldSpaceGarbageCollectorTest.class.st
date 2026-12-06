@@ -2372,3 +2372,49 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGrowsOldSpaceWithin
 	self primitiveNewWithArgFor: class size: numSlots.
 	self assert: memory statFullGCs equals: fullGCs + 1
 ]
+
+{ #category : 'helpers' }
+VMSpurOldSpaceGarbageCollectorTest >> loopOfLargeArraysOf: numSlots for: class [
+	"As testGlobalGCKeepsALargeEmptySegmentWhileALoopAllocatesInItAgain: allocate, through
+	 primitiveNewWithArg, an Array of numSlots slots, drop it, run an automatic global GC (which
+	 gives its segment back), then allocate one again (old space grows for it again: a loop),
+	 drop it and run an automatic global GC, which keeps the segment.  Answer the number of
+	 segments before the loop."
+
+	| segments |
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	segments := memory segmentManager numSegments.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	self primitiveNewWithArgFor: class size: numSlots.
+	memory fullGC.
+	self assert: memory segmentManager numSegments equals: segments.
+	self primitiveNewWithArgFor: class size: numSlots.
+	memory fullGC.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	^ segments
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testExplicitGCEndsALoopOfLargeAllocations [
+	"After a loop of large allocations, an explicit GC ends the loop's state (when it gives the
+	 loop's segment back, no GC finds that segment empty later, and the state stayed set: a later
+	 one-off burst kept its segment mapped, agy's round 2 on 6f3e6b64e): a later Array of the
+	 same size goes back at the automatic GC that collects it"
+
+	| class numSlots segments |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	numSlots := memory growHeadroom * 2 // memory wordSize.
+	segments := self loopOfLargeArraysOf: numSlots for: class.
+	"the loop's last Array, garbage when the explicit GC starts"
+	self primitiveNewWithArgFor: class size: numSlots.
+
+	memory fullGCGivingBackFreeSpace.
+	self primitiveNewWithArgFor: class size: numSlots.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments
+]

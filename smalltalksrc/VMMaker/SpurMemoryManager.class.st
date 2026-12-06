@@ -2830,8 +2830,8 @@ SpurMemoryManager >> attemptToShrink [
 		 (largeSegmentRegrownBytes), a larger one stays mapped (minFreeLarge is all the free
 		 space): giving it back at every global GC made the loop map and fault in a fresh one,
 		 and run a global GC that freed nothing, for every object; it goes once it stays unused
-		 for a whole cycle (globalGarbageCollect ends the loop's state, or the shrink below takes
-		 the free space the mutator left unused)."
+		 for a whole cycle (globalGarbageCollect ends the loop's state, as the explicit GC does,
+		 or the shrink below takes the free space the mutator left unused)."
 		shrank := segmentManager
 			          releaseEmptySegmentsLargerThan: toKeep
 			          keepingFree: (growHeadroom max: lowSpaceThreshold)
@@ -6351,6 +6351,9 @@ SpurMemoryManager >> fullGCGivingBackFreeSpace [
 	givesBackAllFreeSpace := true.
 	largestFreeChunk := self fullGC.
 	givesBackAllFreeSpace := false.
+	"it gave back the empty segments of a loop of large allocations too (see attemptToShrink):
+	 the next one-off burst is given back by the GC that collects it, as before the loop"
+	largeSegmentGivenBack := largeSegmentRegrownBytes := 0.
 	^ largestFreeChunk
 ]
 
