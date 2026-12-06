@@ -233,14 +233,23 @@ ASYNC_API(int64_t)
 async_now_ns(void)
 {
 #ifdef _WIN32
-	static LARGE_INTEGER frequency;
+	/* any thread may be the first to ask: the frequency (fixed at boot) is
+	 * read and published with relaxed atomics, a plain static would be a
+	 * data race between two such threads */
+	static int64_t frequency;
+	int64_t perSecond = __atomic_load_n(&frequency, __ATOMIC_RELAXED);
 	LARGE_INTEGER now;
 
-	if (frequency.QuadPart == 0)
-		QueryPerformanceFrequency(&frequency);
+	if (perSecond == 0) {
+		LARGE_INTEGER f;
+
+		QueryPerformanceFrequency(&f);
+		perSecond = (int64_t)f.QuadPart;
+		__atomic_store_n(&frequency, perSecond, __ATOMIC_RELAXED);
+	}
 	QueryPerformanceCounter(&now);
-	return (int64_t)(now.QuadPart / frequency.QuadPart) * 1000000000LL
-		+ (int64_t)(now.QuadPart % frequency.QuadPart) * 1000000000LL / frequency.QuadPart;
+	return (int64_t)(now.QuadPart / perSecond) * 1000000000LL
+		+ (int64_t)(now.QuadPart % perSecond) * 1000000000LL / perSecond;
 #else
 	struct timespec ts;
 
@@ -1408,7 +1417,7 @@ async_next_finished(int64_t *triples, int max)
 ASYNC_API(int)
 async_configure(int threads, int64_t semaphoreIndex)
 {
-	int answer;
+	int answer, signal;
 
 	if (!onVMThread() || !initialize())
 		return -1;
@@ -1420,6 +1429,10 @@ async_configure(int threads, int64_t semaphoreIndex)
 	if (semaphoreIndex >= 0)
 		poolSemaphore = semaphoreIndex;
 	answer = targetThreads;
+	/* records that reached the ring while no semaphore was set signalled
+	 * nobody, and the next record will not signal either (the ring is not
+	 * empty): a new semaphore is signalled for them */
+	signal = semaphoreIndex > 0 && ringCount > 0;
 #if ASYNC_THREADS
 	/* the workers that a smaller pool parked may take jobs again: back onto
 	 * the idle stack, where the wake-ups below and the submits find them */
@@ -1435,6 +1448,8 @@ async_configure(int threads, int64_t semaphoreIndex)
 	}
 #endif
 	UNLOCK();
+	if (signal)
+		signalPool(semaphoreIndex);
 #if ASYNC_THREADS
 	/* as many wake-ups as there are runnable jobs, up to the pool's size */
 	for (int i = 0; i < targetThreads && async_pending(); i++)
@@ -1486,7 +1501,10 @@ async_run_slice(int64_t budgetNs)
 
 	if (!onVMThread())
 		return -1;
-	deadline = async_now_ns() + (budgetNs > 0 ? budgetNs : 0);
+	deadline = async_now_ns();
+	/* saturated: a budget near INT64_MAX means no deadline, not an overflow */
+	if (budgetNs > 0)
+		deadline = budgetNs > INT64_MAX - deadline ? INT64_MAX : deadline + budgetNs;
 	LOCK();
 	releaseZombies();
 	for (;;) {

@@ -900,6 +900,59 @@ caseTableFull(void)
 	endCase();
 }
 
+/* Records that reached the ring while no semaphore was set: setting one
+ * signals it once for them (later records find the ring not empty and do
+ * not signal) */
+static void
+caseConfigureSignalsRing(void)
+{
+	AsyncOwner *owner = async_owner_new("test");
+	int64_t id;
+	long before;
+	Rec rec;
+
+	threads(ASYNC_THREADS ? 1 : 0);
+	CHECK_EQ(async_configure(-1, 0), ASYNC_THREADS ? 1 : 0);	/* no semaphore */
+	before = signals();
+	id = submit(owner, newState(K_NOOP), 0, NULL);
+	if (!ASYNC_THREADS)
+		async_run_slice(1000000);
+	while (async_state(id, NULL, NULL) != ASYNC_DONE)
+		sleepUs(100);
+	CHECK_EQ(signals(), before);
+	CHECK_EQ(async_configure(-1, SEMAPHORE), ASYNC_THREADS ? 1 : 0);
+	CHECK_EQ(signals(), before + 1);
+	/* the ring is empty and the semaphore set: nothing more */
+	CHECK_EQ(drain(&rec, 1), 1);
+	CHECK_EQ(async_configure(-1, SEMAPHORE), ASYNC_THREADS ? 1 : 0);
+	CHECK_EQ(signals(), before + 1);
+	CHECK_EQ(async_discard(id), 1);
+	async_owner_shutdown(owner);
+	releases = 0;
+	endCase();
+}
+
+/* A budget near INT64_MAX is no deadline (the sum saturates: UBSan in lane
+ * asan reports a signed overflow otherwise) */
+static void
+caseSliceHugeBudget(void)
+{
+	AsyncOwner *owner = async_owner_new("test");
+	int64_t id;
+	Rec rec;
+
+	threads(0);
+	id = submit(owner, newState(K_NOOP), 0, NULL);
+	CHECK_EQ(async_run_slice(INT64_MAX), 0);
+	CHECK_EQ(async_run_slice(INT64_MAX - 1), 0);
+	CHECK_EQ(async_state(id, NULL, NULL), ASYNC_DONE);
+	CHECK_EQ(drain(&rec, 1), 1);
+	CHECK_EQ(async_discard(id), 1);
+	async_owner_shutdown(owner);
+	releases = 0;
+	endCase();
+}
+
 static void
 caseSliceDeadlines(void)
 {
@@ -1636,6 +1689,8 @@ static const Case cases[] = {
 	{ "ring", caseRingOrderAndWrap },
 	{ "table-full", caseTableFull },
 	{ "slice-deadlines", caseSliceDeadlines },
+	{ "configure-signals-ring", caseConfigureSignalsRing },
+	{ "slice-huge-budget", caseSliceHugeBudget },
 #if ASYNC_THREADS
 	{ "shutdown", caseShutdown },
 	{ "wakeups", caseWakeups },
