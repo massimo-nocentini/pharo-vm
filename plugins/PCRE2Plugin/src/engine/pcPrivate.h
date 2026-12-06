@@ -211,6 +211,8 @@ typedef struct {
 	uint32_t window;        /* W of the operation so far (header [6]); 0 at its start */
 	uint32_t max;           /* matches to record */
 	uint32_t *records;      /* max x pairs x 2 units */
+	pc_callout_fn callout;  /* pc_scan_callouts: the callout function (the scan has contexts of its own), else NULL */
+	void *calloutCtx;
 } pc_scan_args;
 
 typedef struct {
@@ -273,6 +275,7 @@ PC_API void  pc_w8_release_caches(void);	/* the match data and the JIT stack */
 PC_API int   pc_w8_scan(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out);
 PC_API int   pc_w8_substitute(pc_slot *slot, const pc_subst_args *args, const pc_limits *limits, pc_subst_state *st);
 
+PC_API int   pc_w8_callout_enumerate(void *code, uint32_t *out, size_t cap, size_t *count);
 PC_API int   pc_w32_init(void);
 PC_API void  pc_w32_shutdown(void);
 PC_API void  pc_w32_compile(const void *units, size_t length, const pc_cargs *args, pc_cresult *out);
@@ -282,5 +285,6 @@ PC_API void  pc_w32_free_unused_jit(void);
 PC_API void  pc_w32_release_caches(void);	/* the match data and the JIT stack */
 PC_API int   pc_w32_scan(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out);
 PC_API int   pc_w32_substitute(pc_slot *slot, const pc_subst_args *args, const pc_limits *limits, pc_subst_state *st);
+PC_API int   pc_w32_callout_enumerate(void *code, uint32_t *out, size_t cap, size_t *count);
 
 #endif /* PC_PRIVATE_H */

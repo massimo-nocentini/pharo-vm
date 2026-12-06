@@ -551,6 +551,7 @@ if(FEATURE_PLUGIN_PCRE2)
     target_include_directories(PCRE2Plugin BEFORE PRIVATE ${pharo_pcre2_gen})      # pcre2.h only
     target_compile_definitions(PCRE2Plugin PRIVATE PCRE2_STATIC PHARO_PCRE2_VERSION="${PHARO_PCRE2_VERSION}")
     target_link_libraries(PCRE2Plugin PRIVATE pharo_pcre2_8 pharo_pcre2_32)
+    pharo_add_callback_kit(PCRE2Plugin)                  # the scans with callouts (Phase 2 SPEC 4.5)
     if(PCRE2_PLUGIN_JIT AND NOT WIN32 AND NOT EMSCRIPTEN)
         find_package(Threads REQUIRED)                  # sljit's allocator lock
         target_link_libraries(PCRE2Plugin PRIVATE Threads::Threads)

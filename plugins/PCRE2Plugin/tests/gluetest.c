@@ -81,6 +81,10 @@ extern signed char primitiveCompileAccessorDepth, primitiveErrorMessageAccessorD
 	primitiveFreeAllAccessorDepth, primitiveInfoAccessorDepth, primitiveNameTableAccessorDepth,
 	primitiveScanAccessorDepth, primitiveSetBudgetsAccessorDepth, primitiveStatisticsAccessorDepth,
 	primitiveSubstituteAccessorDepth, primitiveUtf8CountAccessorDepth, primitiveUtf8SkipAccessorDepth;
+extern sqInt primitiveCallbackClose(void), primitiveCallbackInfo(void), primitiveCallbackResume(void),
+	primitiveCalloutEnumerate(void);
+extern signed char primitiveCallbackCloseAccessorDepth, primitiveCallbackInfoAccessorDepth,
+	primitiveCallbackResumeAccessorDepth, primitiveCalloutEnumerateAccessorDepth;
 #endif
 
 /* PCRE2's option bits (pcre2.h, which the glue's tests do not include) */
@@ -114,6 +118,7 @@ failed(const char *format, ...)
 #define CHECK(cond, ...) do { checks++; if (!(cond)) failed(__VA_ARGS__); } while (0)
 
 static Primitive pInfo, pStats, pCompile, pScan, pSubst, pFree, pFreeAll, pNames, pMessage, pCount, pSkip, pBudgets;
+static Primitive pResume, pClose, pEnumerate;
 static sqInt (*shutdown)(void);
 
 #ifdef GLUE_BUILTIN
@@ -438,7 +443,7 @@ checkModule(struct VirtualMachine *vm)
 			CHECK(strcmp(PCRE2Plugin_exports[rows][0], "PCRE2Plugin") == 0, "row %d: module %s", rows,
 			      (const char *)PCRE2Plugin_exports[rows][0]);
 		}
-		CHECK(rows == 16, "%d rows in PCRE2Plugin_exports, not 16", rows);
+		CHECK(rows == 20, "%d rows in PCRE2Plugin_exports, not 20", rows);
 	}
 	name = (const char *(*)(void))entry("getModuleName");
 	init = (sqInt (*)(void))entry("initialiseModule");
@@ -456,6 +461,10 @@ checkModule(struct VirtualMachine *vm)
 	pCount = (Primitive)entry("primitiveUtf8Count");
 	pSkip = (Primitive)entry("primitiveUtf8Skip");
 	pBudgets = (Primitive)entry("primitiveSetBudgets");
+	pResume = (Primitive)entry("primitiveCallbackResume");
+	pClose = (Primitive)entry("primitiveCallbackClose");
+	pEnumerate = (Primitive)entry("primitiveCalloutEnumerate");
+	CHECK(pResume && pClose && pEnumerate, "a primitive of the callouts is missing from the table");
 	CHECK(name && init && setInterp && shutdown && pInfo && pStats && pCompile && pScan && pSubst && pFree
 	      && pFreeAll && pNames && pMessage && pCount && pSkip && pBudgets, "a function is missing from the table");
 	if (!(name && init && setInterp && shutdown && pInfo && pStats && pCompile && pScan && pSubst && pFree
@@ -481,10 +490,16 @@ checkModule(struct VirtualMachine *vm)
 	pCount = primitiveUtf8Count;
 	pSkip = primitiveUtf8Skip;
 	pBudgets = primitiveSetBudgets;
+	pResume = primitiveCallbackResume;
+	pClose = primitiveCallbackClose;
+	pEnumerate = primitiveCalloutEnumerate;
 	CHECK(strcmp(name(), "PCRE2Plugin (e)") == 0, "module name %s", name());
+	CHECK(primitiveScanAccessorDepth == 2 && primitiveCallbackResumeAccessorDepth == 2
+	      && primitiveCallbackCloseAccessorDepth == 0 && primitiveCallbackInfoAccessorDepth == 0
+	      && primitiveCalloutEnumerateAccessorDepth == 0, "the accessor depths of the callouts' primitives");
 	CHECK(primitiveCompileAccessorDepth == 0 && primitiveErrorMessageAccessorDepth == 0
 	      && primitiveFreeAccessorDepth == 0 && primitiveFreeAllAccessorDepth == 0 && primitiveInfoAccessorDepth == 0
-	      && primitiveNameTableAccessorDepth == 0 && primitiveScanAccessorDepth == 0
+	      && primitiveNameTableAccessorDepth == 0
 	      && primitiveSetBudgetsAccessorDepth == 0 && primitiveStatisticsAccessorDepth == 0
 	      && primitiveSubstituteAccessorDepth == 0 && primitiveUtf8CountAccessorDepth == 0
 	      && primitiveUtf8SkipAccessorDepth == 0, "an accessor depth is not 0");
@@ -568,7 +583,8 @@ checkArity(void)
 		args[i] = I(0);
 	}
 	for (k = 0; k < sizeof prims / sizeof prims[0]; k++) {
-		EXPECT_FAIL(*prims[k].p, prims[k].n + 1, args, PrimErrBadNumArgs, prims[k].name);
+		/* (the scan takes an operation of the callback kit as an eighth) */
+		EXPECT_FAIL(*prims[k].p, prims[k].n + (prims[k].p == &pScan ? 2 : 1), args, PrimErrBadNumArgs, prims[k].name);
 		if (prims[k].n > 0) {
 			EXPECT_FAIL(*prims[k].p, prims[k].n - 1, args, PrimErrBadNumArgs, prims[k].name);
 		}
@@ -1648,6 +1664,171 @@ checkRandom(long rounds)
 }
 
 
+/*** G-callouts: scans with callouts, through the callback kit (Phase 2 SPEC 4.5) ***/
+
+#ifndef PrimErrCallbackError
+# define PrimErrCallbackError 20
+#endif
+
+static sqInt opClass;
+static long calloutsSeen;
+static sqInt calloutAnswer;
+static sqInt lastRequest;
+
+static sqInt
+newOp(void)
+{
+	sqInt op = fake_new(opClass, 0);
+
+	fake_set_slot(op, 0, I(0));
+	fake_set_slot(op, 5, I(0));
+	fake_set_slot(op, 7, I(0));
+	fake_set_slot(op, 8, fake_new(fakeWideString, 0));
+	return op;
+}
+
+/* CallbackKitOperation>>run: of a scan with callouts (a[7] is the op): each
+   request answered with calloutAnswer, by the kit's resume (resume 1) or by
+   the scan's resend */
+static FakeAnswer
+runScan(sqInt *a, int resume)
+{
+	sqInt op = a[7], r[2];
+	FakeAnswer f;
+	int first = 1;
+
+	for (;;) {
+		fake_allow_op(op);
+		if (first || !resume) {
+			f = fake_call(pScan, fakeNil, 8, a);
+		} else {
+			r[0] = op;
+			r[1] = fake_slot(op, 6);
+			f = fake_call(pResume, fakeNil, 2, r);
+		}
+		fake_allow_op(0);
+		first = 0;
+		CHECK(f.protocolErrors == 0, "callouts: protocol error: %s", fake_last_error());
+		if (!f.returned || f.value != op) {
+			return f;
+		}
+		calloutsSeen++;
+		lastRequest = fake_slot(op, 4);
+		fake_set_slot(op, 6, calloutAnswer);
+		fake_set_slot(op, 7, fake_slot(op, 5));
+	}
+}
+
+static void
+checkCallouts(void)
+{
+	sqInt ctx = context(5, 0, 1), info = wordsNew(16), a[8], buffer, words;
+	int64_t h, plain;
+	FakeAnswer f;
+	int resume;
+
+	section = "G-callouts";
+	opClass = fake_class("CallbackKitOperation", 1, 11);
+	h = compileWith(bstr("\\w+(?C1)"), 0, 0, ctx, info);
+	plain = compileWith(bstr("\\w+"), 0, 0, ctx, info);
+	for (resume = 0; resume < 2; resume++) {
+		buffer = wordsNew(12 + 16 * 2);
+		scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+		a[7] = newOp();
+		calloutsSeen = 0;
+		calloutAnswer = I(0);
+		f = runScan(a, resume);
+		CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 2 && W(buffer)[12] == 0 && W(buffer)[13] == 2
+		      && W(buffer)[14] == 3 && W(buffer)[15] == 5 && calloutsSeen == 2,
+		      "callouts (%s): two matches, two callouts (%ld)", resume ? "resumes" : "resends", calloutsSeen);
+		CHECK(fake_class_of(lastRequest) == fakeArray && fake_size(lastRequest) == 11
+		      && fake_slot(lastRequest, 0) == I(1) && fake_slot(lastRequest, 1) == fakeNil
+		      && fake_slot(lastRequest, 2) == I(5) && fake_slot(lastRequest, 3) == I(3),
+		      "callouts: the request {1. nil. 5. 3. ...}");
+		CHECK(fake_int_value(fake_slot(a[7], 0)) == 0, "callouts: the op fresh again");
+	}
+	/* > 0 fails each match: none */
+	buffer = wordsNew(12 + 16 * 2);
+	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	a[7] = newOp();
+	calloutAnswer = I(1);
+	f = runScan(a, 1);
+	CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 0, "callouts: answer 1 fails every match");
+	/* < 0 ends the scan with that code */
+	buffer = wordsNew(12 + 16 * 2);
+	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	a[7] = newOp();
+	calloutAnswer = I(-37);
+	f = runScan(a, 1);
+	CHECK(f.returned && f.value == I(-37), "callouts: answer -37 ends the scan");
+	/* a bad answer: PrimErrCallbackError, the op pending; its close ends it */
+	buffer = wordsNew(12 + 16 * 2);
+	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	a[7] = newOp();
+	calloutAnswer = fakeNil;
+	f = runScan(a, 1);
+	CHECK(!f.returned && f.code == PrimErrCallbackError, "callouts: a nil answer fails PrimErrCallbackError (%lld)",
+	      (long long)f.code);
+	fake_allow_op(a[7]);
+	f = fake_call(pClose, fakeNil, 1, &a[7]);
+	fake_allow_op(0);
+	CHECK(f.returned && f.value == I(0), "callouts: the close of the pending scan");
+	/* a buffer made read-only while a callout waits: the resume refuses it */
+	buffer = wordsNew(12 + 16 * 2);
+	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	a[7] = newOp();
+	fake_allow_op(a[7]);
+	f = fake_call(pScan, fakeNil, 8, a);
+	fake_allow_op(0);
+	CHECK(f.returned && f.value == a[7], "callouts: pending");
+	fake_set_immutable(buffer, 1);
+	fake_set_slot(a[7], 6, I(0));
+	fake_set_slot(a[7], 7, fake_slot(a[7], 5));
+	{
+		sqInt r[2] = { a[7], I(0) };
+
+		fake_allow_op(a[7]);
+		f = fake_call(pResume, fakeNil, 2, r);
+		fake_allow_op(0);
+		CHECK(!f.returned && f.code == PrimErrBadArgument, "callouts: a read-only buffer refused at the resume (%lld)",
+		      (long long)f.code);
+		fake_set_immutable(buffer, 0);
+		fake_allow_op(a[7]);
+		f = fake_call(pClose, fakeNil, 1, &a[7]);
+		fake_allow_op(0);
+		CHECK(f.returned, "callouts: closed");
+	}
+	/* an op with a code without callouts: today's answer at once */
+	buffer = wordsNew(12 + 16 * 2);
+	scanArgs(a, plain, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	a[7] = newOp();
+	calloutsSeen = 0;
+	f = runScan(a, 1);
+	CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 2 && calloutsSeen == 0, "callouts: none in the code");
+	/* nil as the op: today's scan, callouts skipped */
+	buffer = wordsNew(12 + 16 * 2);
+	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	a[7] = fakeNil;
+	f = call(pScan, 8, a);
+	CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 2, "callouts: a nil op skips them");
+	/* enumerate */
+	words = wordsNew(10);
+	{
+		sqInt e[2];
+		int64_t h2 = compileWith(bstr("a(?C7)b(?C\"s\")"), 0, 0, ctx, info);
+
+		e[0] = I(h2);
+		e[1] = words;
+		CHECK(intAnswer(pEnumerate, 2, e) == 2 && W(words)[0] == 7 && W(words)[1] == 0xFFFFFFFFu && W(words)[5] == 0,
+		      "callouts: enumerate 7 and \"s\"");
+		e[1] = wordsNew(0);
+		CHECK(intAnswer(pEnumerate, 2, e) == 2, "callouts: enumerate counts past the words");
+		fake_set_immutable(words, 1);
+		e[1] = words;
+		EXPECT_FAIL(pEnumerate, 2, e, PrimErrNoModification, "enumerate into a read-only WordArray");
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1664,6 +1845,7 @@ main(int argc, char **argv)
 	checkSmall();
 	checkClasses();
 	checkInputClasses();
+	checkCallouts();
 	checkRandom(rounds);
 	section = "G1 module";
 	CHECK(shutdown() == 1, "shutdownModule");

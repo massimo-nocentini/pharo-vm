@@ -236,6 +236,10 @@ struct iter {
 	uint32_t word;          /* the option word of the last pcre2_match (the sink's pcre2_substitute needs it) */
 	sinkFn sink;
 	void *data;
+	pcre2_match_context *mctx;	/* the width's (mctx), or a scan with callouts' own */
+	pcre2_match_data *md;		/* the width's (md), or a scan with callouts' own */
+	pcre2_jit_stack *ownStack;	/* a scan with callouts: its own JIT stack (NULL: PCRE2's machine stack) */
+	int callouts;			/* a scan with callouts: never windowed (DC-32) */
 };
 
 static uint32_t
@@ -365,8 +369,10 @@ iterate(iter *it)
 	uint32_t w = it->window == 0 ? 1 : it->window > wmax ? wmax : it->window;
 	int utf = (slot->flags & PC_S_UTF) != 0, utf8 = slot->mode == PC_MODE_UTF8;
 	int jitRuns = (slot->flags & PC_S_JIT) && !it->noJit && !(it->base & (PCRE2_ANCHORED | PCRE2_ENDANCHORED));
-	int windowed = jitRuns && !(slot->flags & PC_S_NOWINDOW) && !limits->noWindows
+	int windowed = jitRuns && !(slot->flags & PC_S_NOWINDOW) && !limits->noWindows && !it->callouts
 	               && (limits->sliceUs != 0 || forced != 0);
+	pcre2_match_context *mctx = it->mctx;	/* (the width's, or the scan's own: it shadows the static) */
+	pcre2_match_data *md = it->md;
 	int status;
 
 	if (forced != 0) {
@@ -374,7 +380,9 @@ iterate(iter *it)
 	}
 	pcre2_set_depth_limit(mctx, limits->depthLimit);
 	pcre2_set_heap_limit(mctx, limits->heapLimitKiB);
-	if ((slot->flags & PC_S_BIGSTACK) && ensureJitStack(limits->jitStackMaxKiB)) {
+	if (it->callouts) {
+		pcre2_jit_stack_assign(mctx, NULL, it->ownStack);	/* its own, or PCRE2's machine stack */
+	} else if ((slot->flags & PC_S_BIGSTACK) && ensureJitStack(limits->jitStackMaxKiB)) {
 		pcre2_jit_stack_assign(mctx, NULL, jitStack);
 	} else {
 		pcre2_jit_stack_assign(mctx, NULL, NULL);	/* PCRE2's 32 KiB machine stack */
@@ -399,7 +407,7 @@ iterate(iter *it)
 		}
 		it->word = it->base | it->again | it->utfCheck | it->noJit;
 		rc = pcre2_match(code, it->subject, it->length, it->pos, it->word, md, mctx);
-		if (rc == PCRE2_ERROR_JIT_STACKLIMIT && !(slot->flags & PC_S_BIGSTACK)
+		if (rc == PCRE2_ERROR_JIT_STACKLIMIT && !it->callouts && !(slot->flags & PC_S_BIGSTACK)
 		    && ensureJitStack(limits->jitStackMaxKiB)) {
 			slot->flags |= PC_S_BIGSTACK;
 			pcre2_jit_stack_assign(mctx, NULL, jitStack);
@@ -522,7 +530,7 @@ static int
 scanSink(iter *it, int rc)
 {
 	scanSinkData *d = it->data;
-	PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(md);
+	PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(it->md);
 	uint32_t pairs = it->slot->pairs, i;
 	uint32_t *record = d->records + (size_t)d->count * pairs * 2;
 
@@ -542,11 +550,125 @@ scanSink(iter *it, int rc)
 }
 
 /* Finds the matches of a code from args->start into args->records */
+/*** Callouts (Phase 2 SPEC 4.5) ***/
+
+typedef struct {
+	pc_callout_fn fn;
+	void *ctx;
+	int wide;
+	PCRE2_SPTR subject;
+	size_t length;
+} calloutTramp;
+
+/* PCRE2's callout, as the engine's pc_callout */
+static int
+calloutTrampoline(pcre2_callout_block *cb, void *data)
+{
+	calloutTramp *t = data;
+	pc_callout c;
+
+	c.number = cb->callout_number;
+	c.string = cb->callout_string;
+	c.stringLength = cb->callout_string != NULL ? cb->callout_string_length : 0;
+	c.stringOffset = cb->callout_string_offset;
+	c.position = cb->current_position;
+	c.startMatch = cb->start_match;
+	c.captureTop = cb->capture_top;
+	c.captureLast = cb->capture_last;
+	c.ovector = (const size_t *)cb->offset_vector;
+	c.mark = cb->mark;
+	c.markLength = cb->mark != NULL ? (size_t)cb->mark[-1] : 0;	/* (its length precedes the name) */
+	c.patternPosition = cb->pattern_position;
+	c.nextItemLength = cb->next_item_length;
+	c.flags = cb->callout_flags;
+	c.wide = t->wide;
+	c.subject = t->subject;
+	c.subjectLength = t->length;
+	return t->fn(t->ctx, &c);
+}
+
+static void freeCalloutContexts(iter *it);
+
+/* The match context (the scan's limits and the callout), match data and
+   JIT stack of a scan with callouts: 0, or PCRE2_ERROR_NOMEMORY */
+static int
+calloutContexts(pc_slot *slot, const pc_limits *limits, const pc_scan_args *args, iter *it, calloutTramp *tramp)
+{
+	tramp->fn = args->callout;
+	tramp->ctx = args->calloutCtx;
+	tramp->wide = PC_W == 32;
+	tramp->subject = (PCRE2_SPTR)args->subject;
+	tramp->length = args->length;
+	it->callouts = 1;
+	it->mctx = pcre2_match_context_create(gctx);
+	it->md = pcre2_match_data_create(slot->pairs, gctx);
+	if ((slot->flags & PC_S_JIT) && !args->noJit) {
+		it->ownStack = pcre2_jit_stack_create(PC_JIT_STACK_START, (size_t)limits->jitStackMaxKiB << 10, gctx);
+	}
+	if (it->mctx == NULL || it->md == NULL || ((slot->flags & PC_S_JIT) && !args->noJit && it->ownStack == NULL)) {
+		freeCalloutContexts(it);
+		return PCRE2_ERROR_NOMEMORY;
+	}
+	/* R4: the one call of pcre2_set_callout, on this scan's own context */
+	pcre2_set_callout(it->mctx, calloutTrampoline, tramp);    /* R4: */
+	return 0;
+}
+
+static void
+freeCalloutContexts(iter *it)
+{
+	pcre2_jit_stack_free(it->ownStack);
+	pcre2_match_data_free(it->md);
+	pcre2_match_context_free(it->mctx);
+	it->ownStack = NULL;
+	it->md = NULL;
+	it->mctx = NULL;
+}
+
+/* pcre2_callout_enumerate into 5 words per callout */
+typedef struct {
+	uint32_t *out;
+	size_t cap, count;
+} enumData;
+
+static int
+enumerateOne(pcre2_callout_enumerate_block *b, void *data)
+{
+	enumData *d = data;
+
+	if (d->count < d->cap) {
+		uint32_t *e = d->out + 5 * d->count;
+
+		e[0] = b->callout_number;
+		e[1] = b->callout_string != NULL ? (uint32_t)b->callout_string_offset : PC_UNSET32;
+		e[2] = b->callout_string != NULL ? (uint32_t)b->callout_string_length : 0;
+		e[3] = (uint32_t)b->pattern_position;
+		e[4] = (uint32_t)b->next_item_length;
+	}
+	d->count++;
+	return 0;
+}
+
+PC_API int
+PC_WFN(callout_enumerate)(void *code, uint32_t *out, size_t cap, size_t *count)
+{
+	enumData d;
+	int rc;
+
+	d.out = out;
+	d.cap = cap;
+	d.count = 0;
+	rc = pcre2_callout_enumerate((pcre2_code *)code, enumerateOne, &d);
+	*count = d.count;
+	return rc;
+}
+
 PC_API int
 PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, pc_scan_out *out)
 {
 	static const PCRE2_UCHAR empty[1] = { 0 };
 	scanSinkData data;
+	calloutTramp tramp;
 	iter it;
 	int status;
 
@@ -559,10 +681,20 @@ PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, p
 	if (PC_WFN(init)() != 0) {
 		return PCRE2_ERROR_NOMEMORY;
 	}
-	if (ensureMatchData(slot->pairs, &out->flags) != 0) {
-		return PCRE2_ERROR_NOMEMORY;
-	}
 	memset(&it, 0, sizeof it);
+	if (args->callout != NULL) {
+		/* a scan with callouts: a match context, match data and JIT stack of
+		   its own, which a scan run by one of its callouts cannot touch */
+		if ((status = calloutContexts(slot, limits, args, &it, &tramp)) != 0) {
+			return status;
+		}
+	} else {
+		if (ensureMatchData(slot->pairs, &out->flags) != 0) {
+			return PCRE2_ERROR_NOMEMORY;
+		}
+		it.mctx = mctx;
+		it.md = md;
+	}
 	it.slot = slot;
 	it.limits = limits;
 	it.subject = args->length != 0 ? (PCRE2_SPTR)args->subject : empty;
@@ -586,7 +718,11 @@ PC_WFN(scan)(pc_slot *slot, const pc_scan_args *args, const pc_limits *limits, p
 	out->errorOffset = it.errorOffset;
 	out->window = it.window;
 	out->retries = it.retries;
-	afterCall();
+	if (args->callout != NULL) {
+		freeCalloutContexts(&it);
+	} else {
+		afterCall();
+	}
 	return status;
 }
 
@@ -767,6 +903,8 @@ PC_WFN(substitute)(pc_slot *slot, const pc_subst_args *args, const pc_limits *li
 		}
 		data.scratchUnits = SCRATCH_START;
 		memset(&it, 0, sizeof it);
+		it.mctx = mctx;
+		it.md = md;
 		it.slot = slot;
 		it.limits = limits;
 		it.subject = subject;

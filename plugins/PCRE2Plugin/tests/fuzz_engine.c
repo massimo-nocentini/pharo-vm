@@ -54,11 +54,13 @@
 
 /* The compile options the plugin allows (SPEC 3.9.3) */
 static const uint32_t compileBits[] = {
-	0x1, 0x2, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x2000, 0x4000, 0x8000, 0x10000,
+	0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x2000, 0x4000, 0x8000, 0x10000,
 	0x20000, 0x40000, 0x200000, 0x400000, 0x1000000, 0x2000000, 0x4000000, 0x8000000, 0x20000000, 0x80000000u
 };
-/* refused: UTF, NEVER_UTF, NO_UTF_CHECK, AUTO_CALLOUT, NEVER_BACKSLASH_C, USE_OFFSET_LIMIT */
-static const uint32_t refusedBits[] = { 0x80000, 0x10000, 0x40000000, 0x4, 0x100000, 0x800000 };
+/* refused: UTF, NEVER_UTF, NO_UTF_CHECK, NEVER_BACKSLASH_C, USE_OFFSET_LIMIT (AUTO_CALLOUT, 0x4, is
+   allowed since the callouts of Phase 2, above) */
+static const uint32_t refusedBits[] = { 0x80000, 0x10000, 0x40000000, 0x100000, 0x800000, 0x80000 };
+
 /* the extra options (context [4]) */
 static const uint32_t extraBits[] = {
 	0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000
@@ -130,6 +132,40 @@ makeText(Text *x, const uint8_t *p, size_t n, int wide, int isByteArray, int rea
 	x->t.readOnly = readOnly;
 }
 
+/* Scans with callouts (hd[18] & 0x80): every callout answers from the
+   input (0 go on, a positive fail, a negative end), checks what PCRE2 gives
+   it, and now and then runs a scan of its own (the engine's state saved
+   around the callout) */
+typedef struct {
+	const uint8_t *hd;
+	size_t length;
+	unsigned calls;
+	int64_t nested;
+	const Text *subject;
+} CalloutFuzz;
+
+static int
+fuzzCallout(void *ctx, const pc_callout *c)
+{
+	CalloutFuzz *f = ctx;
+	uint8_t b = f->hd[(13 + f->calls++) % 24];
+	uint32_t i;
+
+	REQUIRE(c->position <= f->length && c->startMatch <= f->length && c->captureTop >= 1);
+	for (i = 0; i < 2 * c->captureTop; i++) {
+		REQUIRE(c->ovector[i] == SIZE_MAX || c->ovector[i] <= f->length);
+	}
+	REQUIRE(c->string != NULL || c->stringLength == 0);
+	if (f->calls > 2000) {
+		return -37;	/* (bounded) */
+	}
+	if ((b & 0x30) == 0x30 && f->nested != 0 && f->calls < 4) {
+		uint32_t header[12] = { 0 }, buf[12 + 8], limits[8] = { 0 };
+
+		(void)pc_scan(f->nested, &f->subject->t, 0, 0, limits, 1, header, buf, sizeof buf / 4);
+	}
+	return (b & 7) == 7 ? -37 - (int)(b >> 6) : (b & 7) >= 5 ? 1 + (b >> 5) : 0;
+}
 static void
 checkScan(int64_t h, const Text *subject, const uint8_t *hd)
 {
@@ -160,7 +196,19 @@ checkScan(int64_t h, const Text *subject, const uint8_t *hd)
 	for (calls = 0; calls < 64; calls++) {
 		TRACE("scan start %zu options %#x limits %u %u %u %u %u %#x max %u W %u forced window %u\n", start, options,
 		      limits[0], limits[1], limits[2], limits[3], limits[4], limits[5], max, header[6], (hd[7] >> 1) % 8);
-		rc = pc_scan(h, &subject->t, start, options, limits, max, header, buf, units);
+		if (hd[18] & 0x80) {
+			CalloutFuzz f;
+
+			f.hd = hd;
+			f.length = subject->t.length;
+			f.calls = 0;
+			f.nested = hd[18] & 0x40 ? h : 0;
+			f.subject = subject;
+			rc = pc_scan_callouts(h, &subject->t, start, options, limits, max, header, buf, units, fuzzCallout, &f);
+			REQUIRE(!(buf[4] & 16));	/* never windowed */
+		} else {
+			rc = pc_scan(h, &subject->t, start, options, limits, max, header, buf, units);
+		}
 		TRACE("  -> %d k %u next %u\n", rc, buf[0], buf[1]);
 		REQUIRE(rc > PC_E_NOTFOUND || rc < PC_E_ALIAS);
 		REQUIRE(buf[0] <= max && buf[3] == pairs && buf[8] == 0 && buf[6] >= 1 && buf[6] <= 65536);

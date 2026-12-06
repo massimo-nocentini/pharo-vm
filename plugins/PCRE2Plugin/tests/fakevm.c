@@ -54,6 +54,7 @@ static FakeAnswer current;
 static char lastError[256];
 
 static sqInt storeTarget;
+static sqInt opTarget;		/* an operation of the callback kit: its slots read and written (fake_allow_op) */
 
 static sqInt sessionID = 0x5e55;
 
@@ -466,6 +467,12 @@ fake_allow_store(sqInt oop)
 	storeTarget = oop;
 }
 
+void
+fake_allow_op(sqInt oop)
+{
+	opTarget = oop;
+}
+
 int
 fake_is_small_float_value(double value)
 {
@@ -589,7 +596,7 @@ fStorePointerofObjectwithValue(sqInt index, sqInt oop, sqInt value)
 			o ? fake_class_name(o->cls) : "non-object");
 		return value;
 	}
-	if (!o->madeInCall && oop != storeTarget) {
+	if (!o->madeInCall && oop != storeTarget && oop != opTarget) {
 		protocolError("storePointerofObjectwithValue into an object the call did not make");
 	}
 	if (o->immutable) {

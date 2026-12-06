@@ -120,6 +120,8 @@ void fake_set_eden(long allowed);
 
 /* The one object, not made by the call, that a call may store into (0: none) */
 void fake_allow_store(sqInt oop);
+/* the call may read and write the slots of oop, an operation of the callback kit */
+void fake_allow_op(sqInt oop);
 
 /* Whether a 64-bit Spur has an immediate for value (written from Spur's
    definition: a zero, or 8 bits of exponent around 1.0) */
