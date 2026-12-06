@@ -25,8 +25,10 @@
 #             true outside a callback; no method of the packages AsyncJobs
 #             and VM-Plugins-Services uses an undeclared variable;
 #   suite     tests/wasm/st/async-lane.st runs the package AsyncJobs-Tests:
-#             no failure, no error, and only testSliceMode (threads: 0 has no
-#             meaning here) and testUnavailable (it runs without the plugin)
+#             no failure, no error, and only testSliceMode,
+#             testSuspendedStepperReplaced and testTerminatedStepperRestarted
+#             (threads: 0 and its stepper process have no meaning here: the VM
+#             runs the steps) and testUnavailable (it runs without the plugin)
 #             skipped;
 #   probes    async-lane.st's probes through the package, on the runner: the
 #             kinds (#sleep refused), a cancel, waitTimeout:, three waiters
@@ -278,7 +280,8 @@ const prompt = from => new Promise((resolve, reject) => {
 # suite_passed NAME: the line of async-lane.st in smoke.out, 'AsyncJobs-Tests:
 # <run> run, <failures> failures, <errors> errors, <skipped> skipped, mode
 # <mode> threads <threads>', has tests, no failure, no error, mode #wasm and
-# 0 threads, and the skipped tests are exactly testSliceMode and
+# 0 threads, and the skipped tests are exactly testSliceMode,
+# testSuspendedStepperReplaced, testTerminatedStepperRestarted and
 # testUnavailable (without the plugin every test but one would skip itself,
 # and pass)
 suite_passed() {
@@ -296,8 +299,8 @@ suite_passed() {
 	fail "$name" "$summary: $(grep '>>#' smoke.out | grep -v '^skipped ' | head -n 5 | tr '\n' ' ')"
     elif test "x${11}" != 'x#wasm' || test "x${13}" != x0; then
 	fail "$name" "not mode #wasm with 0 threads: $summary"
-    elif test "x$skipped_tests" != 'xAsyncJobsTest>>#testSliceMode AsyncJobsTest>>#testUnavailable'; then
-	fail "$name" "skipped: '$skipped_tests', not testSliceMode and testUnavailable"
+    elif test "x$skipped_tests" != 'xAsyncJobsTest>>#testSliceMode AsyncJobsTest>>#testSuspendedStepperReplaced AsyncJobsTest>>#testTerminatedStepperRestarted AsyncJobsTest>>#testUnavailable'; then
+	fail "$name" "skipped: '$skipped_tests', not testSliceMode, testSuspendedStepperReplaced, testTerminatedStepperRestarted and testUnavailable"
     else
 	ok "$name" "$2 tests, $8 skipped ($skipped_tests)"
     fi
