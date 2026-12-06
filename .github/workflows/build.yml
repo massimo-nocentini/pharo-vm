@@ -431,7 +431,8 @@ jobs:
       # The ZipPlugin (VMMaker's InflatePlugin and DeflatePlugin, cmake/plugins.cmake):
       # the CRC-32 and Adler-32 check values of '123456789' and a gzip round
       # trip through the Compression package of the VMMaker image, which calls
-      # the plugin (plugins/ZipPlugin/tests/ci-load.st)
+      # the plugin, in which its four deflate and inflate primitives must each
+      # be called and never fail (plugins/ZipPlugin/tests/ci-load.st)
       - name: Load the ZipPlugin of the zip
         shell: bash
         run: |
