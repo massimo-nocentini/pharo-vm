@@ -534,6 +534,49 @@ testDeepStack(void)
 	cbk_core_free(op);
 }
 
+/* A kind whose stack size is no multiple of the page: its stack, made
+   page-rounded, goes back to the cache and is taken again by the next op of
+   the kind (agy u6 A16: takeStack compared the cached, rounded size with the
+   kind's own; on 16 KiB pages the stack was never reused, and one more was
+   made at each op until the cache was full).  The reuse is seen by the
+   high-water mark the first op left on the stack.  Red only where pages are
+   larger than the gap the cache accepts (4 KiB): CI's 16 KiB pages */
+static const cbk_kind_config oddKind = { "core odd", 64 * 1024 + 100, sizeof(DeepState), 0, 0, NULL };
+
+static void
+testOddStackSizeIsReused(void)
+{
+	DeepState d;
+	cbk_op *op;
+	int status, k;
+	size_t used, reused;
+
+	for (k = 0; k < 2; k++) {
+		memset(&d, 0, sizeof d);
+		d.target = 40 * 1024 + 8192 * k;
+		d.chunk = 4096;
+		op = cbk_core_open(&oddKind, 0, deepBody, &d, &status);
+		CHECK(op != NULL, "an op of a stack of 64 KiB + 100");
+		if (op == NULL) {
+			return;
+		}
+		reused = cbk_core_stack_used(op);
+		CHECK(cbk_core_resume(op) == CBK_CORE_PENDING, "called back at %ld bytes", (long)d.target);
+		used = cbk_core_stack_used(op);
+#if !defined(_WIN32)
+		CHECK(used >= (size_t)d.target, "high-water %zu", used);
+		if (k == 1) {
+			CHECK(reused >= 40 * 1024, "the second op took the first op's stack from the cache (high-water %zu before it ran)",
+			      reused);
+		}
+#else
+		(void)reused;
+#endif
+		CHECK(answerInt(op, 1) == CBK_CORE_DONE, "back up");
+		cbk_core_free(op);
+	}
+}
+
 /* 64 operations live, answered in a random order: the coroutine has no
    order between operations */
 static void
@@ -643,6 +686,8 @@ coreTests(void)
 	testWrongThread();
 #endif
 	testDeepStack();
+	CHECK(cbk_core_shutdown() == 1, "the cached stacks freed");
+	testOddStackSizeIsReused();
 	testInterleaved();
 	testHookAndReload();
 	/* backend none by the override */
@@ -1247,6 +1292,14 @@ nestAnswer(sqInt op, sqInt tag, sqInt args, void *ctx)
 	return a.code == 0 ? a.value : fake_int(-1000000);
 }
 
+/* An answer of 64 bits that no SmallInteger holds */
+static sqInt
+answerLarge(sqInt op, sqInt tag, sqInt args, void *ctx)
+{
+	(void)op; (void)tag; (void)args;
+	return *(int *)ctx ? fake_large((uint64_t)INT64_MIN, 1, 8) : fake_large(INT64_MAX, 0, 8);
+}
+
 static void
 testNestDepthThread(void)
 {
@@ -1291,6 +1344,26 @@ testNestDepthThread(void)
 	a = run(pWrongThread, 2, args, op, answerI, NULL);
 	CHECK(a.code == 0 && fake_int_value(fake_slot(a.value, 0)) == CBK_WRONG_THREAD
 	      && fake_int_value(fake_slot(a.value, 1)) == 2, "wrong thread: CBK_WRONG_THREAD, then the body's own call");
+	/* answers of 64 bits come back as LargeIntegers (agy u6 A16: the
+	   primitives made them with integerObjectOf, which keeps 61 bits) */
+	{
+		int negative = 1;
+		int64_t w;
+
+		op = fake_op();
+		args[0] = fake_int(1);
+		args[1] = op;
+		a = run(pWrongThread, 2, args, op, answerLarge, &negative);
+		CHECK(a.code == 0 && fake_int64(fake_slot(a.value, 1), &w) && w == INT64_MIN, "wrong thread: an answer INT64_MIN back");
+		negative = 0;
+		op = fake_op();
+		args[0] = fake_int(64 * 1024);
+		args[1] = fake_int(1);
+		args[2] = op;
+		a = run(pDepth, 3, args, op, answerLarge, &negative);
+		CHECK(a.code == 0 && fake_class_of(a.value) == fakeArray && fake_int64(fake_slot(a.value, 0), &w) && w == INT64_MAX,
+		      "depth: an answer INT64_MAX back");
+	}
 }
 
 static void
@@ -1375,6 +1448,61 @@ strayPrimitive(void)
 	}
 	cbk_release();
 	return strayVM->methodReturnValue(strayVM->integerObjectOf(result));
+}
+
+/* An operation whose body, unwinding after its close, makes an object
+   that object memory refuses (agy u6 A8: primitiveCallbackClose then
+   answered with the failure still set; no body of the test plugin nor of
+   the SQLitePlugin allocates there today) */
+static const cbk_kind_config closeAllocKind = { "close alloc", 64 * 1024, sizeof(StrayState), 0, 0, NULL, NULL };
+
+static int
+closeAllocBody(cbk_op *op, void *s)
+{
+	cbk_value v, answer;
+	int rc;
+
+	(void)s;
+	v.kind = CBK_INT;
+	v.u.i = 1;
+	rc = cbk_call(op, 1, &v, 1, CBK_ACCEPT(CBK_INT), &answer);
+	if (rc != CBK_OK) {
+		strayVM->instantiateClassindexableSize(strayVM->classArray(), 4);
+	}
+	return rc;
+}
+
+static sqInt
+closeAllocPrimitive(void)
+{
+	int result;
+	sqInt rc = cbk_run(&closeAllocKind, 0, 0, closeAllocBody, NULL, &result);
+
+	if (rc == CBK_RUN_FAILED) {
+		return 0;
+	}
+	if (rc == CBK_RUN_PENDING) {
+		return cbk_return_pending(0);
+	}
+	cbk_release();
+	return strayVM->methodReturnValue(strayVM->integerObjectOf(result));
+}
+
+static void
+testCloseAfterAFailedAllocation(void)
+{
+	sqInt op = fake_op();
+	FakeAnswer a;
+
+	a = fake_call(closeAllocPrimitive, 1, &op);
+	CHECK(a.value == op && cbk_core_live() == 1, "an op pending");
+	fake_set_budget(0);
+	a = fake_call(pClose, 1, &op);
+	fake_set_budget(-1);
+	CHECK(a.code == 0 && a.returned && fake_is_int(a.value) && fake_int_value(a.value) == CBK_ABORT && cbk_core_live() == 0,
+	      "the close of an op whose unwinding body could not allocate: CBK_ABORT, no failure (%ld)", (long)a.code);
+	a = fake_call(pClose, 1, &op);
+	CHECK(a.code == 0 && a.returned && a.value == fakeNil, "closed: nil");
 }
 
 /* The kit's resume primitive (SPEC 4.6): it finishes an operation as its
@@ -1648,6 +1776,7 @@ glueTests(void)
 		testNestDepthThread();
 		testProbeAndInfo();
 		testResume();
+		testCloseAfterAFailedAllocation();
 		/* the tests that run operations to their end, again with the
 		   resume primitive (the image's way since SPEC 4.6) */
 		printf("-- glue: again with the resume primitive\n");

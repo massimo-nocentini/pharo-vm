@@ -113,6 +113,10 @@ void *fake_body(sqInt oop);
 sqInt fake_slot(sqInt oop, size_t index0);
 void fake_set_slot(sqInt oop, size_t index0, sqInt value);
 void fake_set_immutable(sqInt oop, int immutable);
+/* oop answers mutable to its next queries isOopImmutable, then becomes
+   immutable (a change the image could make at no other moment: a test of
+   the plugin's last check of a destination) */
+void fake_set_immutable_after(sqInt oop, long queries);
 /* Makes byteSizeOf answer bytes for oop, whose body keeps its own size */
 void fake_pretend_bytes(sqInt oop, size_t bytes);
 

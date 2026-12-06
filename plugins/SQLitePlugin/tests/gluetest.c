@@ -2415,7 +2415,7 @@ nowUs(void)
 /* The blocks */
 
 enum { T_ECHO = 1, T_DOUBLE, T_ANSWER, T_SUM, T_REV, T_AUTH, T_PROGRESS, T_NESTED, T_SLEEP, T_BUSY, T_ABORT,
-       T_BAD, T_INNER, T_CLOSE_OUTER };
+       T_BAD, T_INNER, T_CLOSE_OUTER, T_SORTIT };
 
 static sqInt
 blockEcho(sqInt args)
@@ -2636,6 +2636,31 @@ blockInner(sqInt args)
 	return I(intOf(fake_slot(args, 0)) + (n == 3 ? intOf(fake_slot(rows, 2)) : 0));
 }
 
+/* sortit: its argument; at its second call, the sort of an inner statement
+   whose collation's block closes its op (abortAfter 5), so that the sorter's
+   zeros call sqlite3_interrupt, which interrupts the outer statement too
+   (agy u6 A3's interrupt path, untested until agy's w4 review) */
+static int64_t sortStmt;
+static long sortitCalls;
+static sqInt
+blockSortit(sqInt args)
+{
+	KitStep k;
+	int64_t rc;
+
+	if (++sortitCalls == 2) {
+		abortAfter = 5;
+		abortSeen = 0;
+		memset(&k, 0, sizeof k);
+		k.limits = limitsNew(0, 0, 0, 0);
+		k.max = 1;
+		rc = kitStep1(sortStmt, &k, 0, NULL);
+		CHECK(rc == -2000 && k.closed && abortSeen == 5, "%s: the inner sort's op closed (%lld)", kitLabel, (long long)rc);
+		abortAfter = 1000000000;
+	}
+	return fake_slot(args, 0);
+}
+
 /* closeOuter: inside the inner op's block (nested in an outer op of the
    same connection), the outer op's close: refused while the inner one is
    live (the kit's LIFO group of the connection) */
@@ -2691,6 +2716,8 @@ checkCallbacks(void)
 	blocks[T_BAD] = blockBad;
 	blocks[T_INNER] = blockInner;
 	blocks[T_CLOSE_OUTER] = blockCloseOuter;
+	blocks[T_SORTIT] = blockSortit;
+	sortitCalls = 0;
 	fake_set_kit_probe(cbk_core_on_kit_stack);
 
 	/* the backend, from the kit's primCallbackInfo */
@@ -2870,6 +2897,42 @@ checkCallbacks(void)
 	rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
 	release(stmt);
 	CHECK(rc == 101 && n == 2 && intOf(fake_slot(rows, 0)) == 1 && fake_slot(rows, 1) == fakeNil, "an ignored column reads NULL");
+	/* the prepare's info made read-only after the last resume's check, so
+	   that only the end of the operation sees it (no Smalltalk can do it:
+	   the fake VM's delayed immutability): the prepare fails
+	   PrimErrBadArgument, its op keeps its id, and the statement SQLite made
+	   is released, the image never getting its handle (agy u6 A5, untested
+	   until agy's w4 review) */
+	{
+		sqInt a7[7], info8;
+		uint64_t st0[SL_STAT_SLOTS], st1[SL_STAT_SLOTS];
+		long m = authCalls;
+		FakeAnswer f8;
+		int64_t h8;
+
+		h8 = kitPrepareRc(db, barray("SELECT plain FROM au", 20), words(8));
+		m = authCalls - m;
+		CHECK(isHandle(h8) && m > 0, "the authorizer asked %ld times", m);
+		if (isHandle(h8)) {
+			release(h8);
+		}
+		sl_stats(st0);
+		info8 = words(8);
+		a7[0] = I(db);
+		a7[1] = barray("SELECT plain FROM au", 20);
+		a7[2] = I(0);
+		a7[3] = I(0);
+		a7[4] = I(10000);
+		a7[5] = info8;
+		a7[6] = newOp();
+		fake_set_immutable_after(info8, 1 + m);    /* the first send's check and one per resume */
+		f8 = runOp(pPrepare, 7, a7, 0, NULL);
+		sl_stats(st1);
+		CHECK(!f8.returned && f8.code == PrimErrBadArgument && intOf(fake_slot(a7[6], 0)) != 0 && sl_test_live_ops() == 0
+		      && st1[SL_STAT_STATEMENTS] == st0[SL_STAT_STATEMENTS] && W(info8)[2] == 0,
+		      "info read-only at the end: PrimErrBadArgument (%lld), the op's id kept, no statement left (%llu -> %llu)",
+		      (long long)f8.code, (unsigned long long)st0[SL_STAT_STATEMENTS], (unsigned long long)st1[SL_STAT_STATEMENTS]);
+	}
 	CHECK(prepare(db, "SELECT plain FROM au") == 23, "outside an op the authorizer denies");
 	a[0] = I(db);
 	a[1] = bstr("main");
@@ -3098,6 +3161,25 @@ checkCallbacks(void)
 	CHECK(rc == -2000 && abortSeen == 5, "the sort's op closed");
 	CHECK(sl_test_interrupts() == interrupts0 + 1, "the sorter's zeros: sqlite3_interrupt (%u)", sl_test_interrupts() - interrupts0);
 	release(stmt);
+	/* the same interrupt from an inner statement's sorter, inside a block of
+	   an outer statement with an aggregate of the image: the outer
+	   statement is interrupted too, and its group's final answers NULL
+	   without asking the image (agy u6 A3: sqlite3_is_interrupted) */
+	kitLabel = "interrupted outer aggregate";
+	CHECK(createFunction(db, "sortit", 1, 0, SL_FUNC_SCALAR, T_SORTIT) == 0, "create sortit");
+	sortStmt = kitPrepare(db, "SELECT s FROM big ORDER BY s COLLATE ab");
+	stmt = kitPrepare(db, "SELECT mysum(sortit(x)) FROM g");
+	{
+		long finals = sumFinals, steps = sumSteps;
+
+		rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+		CHECK(rc == 9 && n == 0 && sortitCalls >= 2 && sumSteps > steps && sumFinals == finals,
+		      "the outer statement interrupted (%lld, %zu rows), its final not asked (%ld finals, %ld steps)", (long long)rc, n,
+		      sumFinals - finals, sumSteps - steps);
+		CHECK(sl_test_interrupts() == interrupts0 + 2, "the inner sorter's sqlite3_interrupt");
+	}
+	release(stmt);
+	release(sortStmt);
 	/* in a write: the transaction does not commit what zeros ordered */
 	RUN(db, "CREATE TABLE w(s TEXT)");
 	RUN(db, "CREATE INDEX wi ON w(s COLLATE ab)");

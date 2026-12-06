@@ -19,6 +19,8 @@ typedef struct {
 	uint32_t magic;
 	int format;		/* Spur's: 0, 1, 2, 4, 7, 9, 10, 12, 16, 24 */
 	int immutable;
+	long immutableAfter;	/* > 0: isOopImmutable answers as above that many more times, then the
+				   object becomes immutable (fake_set_immutable_after); 0: off */
 	size_t pretended;	/* what byteSizeOf answers, when not 0 */
 	int madeInCall;		/* by instantiateClassindexableSize in this call */
 	int old;		/* in old space */
@@ -438,6 +440,12 @@ fake_set_slot(sqInt oop, size_t index0, sqInt value)
 }
 
 void
+fake_set_immutable_after(sqInt oop, long queries)
+{
+	((Obj *)oop)->immutableAfter = queries + 1;
+}
+
+void
 fake_set_immutable(sqInt oop, int immutable)
 {
 	((Obj *)oop)->immutable = immutable;
@@ -669,7 +677,16 @@ static sqInt
 fIsOopImmutable(sqInt oop)
 {
 	kitForbidden("isOopImmutable");
-	return isImmediateOop(oop) || (objectOf(oop, "isOopImmutable") && ((Obj *)oop)->immutable);
+	if (isImmediateOop(oop)) {
+		return 1;
+	}
+	if (!objectOf(oop, "isOopImmutable")) {
+		return 0;
+	}
+	if (((Obj *)oop)->immutableAfter > 0 && --((Obj *)oop)->immutableAfter == 0) {
+		((Obj *)oop)->immutable = 1;
+	}
+	return ((Obj *)oop)->immutable;
 }
 
 static sqInt

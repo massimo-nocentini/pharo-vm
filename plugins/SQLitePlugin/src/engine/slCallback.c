@@ -472,7 +472,13 @@ collate(void *p, int na, const void *a, int nb, const void *b)
 		/* no answer: 0 from now on, and the progress handler stops the
 		   statement at its next check (critique finding 37) */
 		c->abortRequested = 1;
-		if (!currentReadsOnly(c)) {
+		if (c->op == NULL && c->current == 0) {
+			/* outside an operation (a session's changeset, a changeset
+			   apply: they run without the kit, agy u6 N2): the image could
+			   not be asked at all; the caller undoes the call
+			   (slSession.c), so nothing of it stays to poison */
+			c->collationRefused = 1;
+		} else if (!currentReadsOnly(c)) {
 			c->poisoned = 1;
 		}
 	}

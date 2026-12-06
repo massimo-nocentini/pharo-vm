@@ -128,6 +128,8 @@ typedef struct {
 	int64_t progressPeriodUs;
 	int64_t nextAggregateId;     /* the last id given to an aggregate's group */
 	int poisoned;                /* a collation failed during a write: no COMMIT until the transaction ends */
+	int collationRefused;        /* a collation of the image was asked outside an operation (a session's
+	                                changeset, a changeset apply): it answered 0 (slSession.c undoes the call) */
 } sl_conn;
 
 
