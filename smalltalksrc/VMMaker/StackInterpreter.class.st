@@ -5147,11 +5147,17 @@ StackInterpreter >> elementsPerPrintOopLine [
 StackInterpreter >> emptyTheCalloutChain [
 	"A snapshot taken inside a same-thread callout saved the chain of the processes suspended in
 	 callouts (special object SuspendedProcessInCallout, linked through NextLinkIndex by
-	 pushSameThreadCalloutSuspendedProcess:). Their C frames do not exist in this session, so the
-	 chain is stale: start empty, and unlink its processes too, since addLastLink:toList: expects
-	 the NextLinkIndex of a process that the image resumes to be nil. The walk stops at anything
-	 that cannot be a Process, and terminates on a cycle (each link is nil once visited).
-	 nil needs no store check, wherever the special objects array and the processes are."
+	 pushSameThreadCalloutSuspendedProcess:). Their C frames (the callout's, and the primitive's
+	 that called back) do not exist in this session, so the chain is stale: start empty.
+	 Such a process cannot go on meaningfully: its suspended context still holds the callout's
+	 receiver and arguments and, on top, the method that ptEnterInterpreterFromCallback: pushed,
+	 so if the image resumed it, the callout would answer that CompiledMethod and the process
+	 would run on from there. What the image can do with it is terminate it, which runs its
+	 unwind blocks (its suspendedContext is kept for that). Unlink the processes all the same,
+	 so that the run queue and the semaphore lists stay sound whatever the image does with them:
+	 addLastLink:toList: expects the NextLinkIndex of a process it links to be nil. The walk
+	 stops at anything that cannot be a Process, and terminates on a cycle (each link is nil once
+	 visited). nil needs no store check, wherever the special objects array and the processes are."
 	<inline: false>
 	| process next |
 	process := objectMemory splObj: SuspendedProcessInCallout.
