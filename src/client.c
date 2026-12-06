@@ -13,6 +13,9 @@ extern void setDesiredStackPageBytes(sqInt anInteger);
 extern void setAvoidSearchingSegmentsWithPinnedObjects(sqInt aValue);
 extern void setUseMMapWhenPossible(sqInt aValue);
 extern void setMaxSlotsForNewSpaceAlloc(sqInt aValue);
+#ifdef __EMSCRIPTEN__
+extern usqInt sqWasmMaxOldSpaceSize(usqInt requested);	/* src/emscripten/memoryEmscripten.c */
+#endif
 
 #if defined(__GNUC__) && ( defined(i386) || defined(__i386) || defined(__i386__)  \
 			|| defined(i486) || defined(__i486) || defined (__i486__) \
@@ -70,7 +73,13 @@ EXPORT(int) vm_init(VMParameters* parameters)
 
 	ioInitExternalSemaphores();
 	setMaxStacksToPrint(parameters->maxStackFramesToPrint);
+#ifdef __EMSCRIPTEN__
+	/* old space cannot outgrow its address window: tell Spur, which then checks it silently
+	 * before it grows old space for an allocation (oldSpaceCanGrowBy:) */
+	setMaxOldSpaceSize(sqWasmMaxOldSpaceSize((usqInt)parameters->maxOldSpaceSize));
+#else
 	setMaxOldSpaceSize(parameters->maxOldSpaceSize);
+#endif
 	setDesiredEdenBytes(parameters->edenSize);
 	setMinimalPermSpaceSize(parameters->minPermSpaceSize);
 	setDesiredStackPageBytes(parameters->stackPageSize);

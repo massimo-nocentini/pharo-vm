@@ -184,6 +184,24 @@ computeOldSpaceBase(void)
 	return base;
 }
 
+/* The maxOldSpaceSize (vm parameter 67) for a request of the command line
+ * (0: none): at most the size of the old window, [base, 2 * base), which all
+ * old-space segments must fit in.  Spur checks maxOldSpaceSize, without
+ * logging, before it grows old space for an allocation primitive
+ * (SpurMemoryManager>>#oldSpaceCanGrowBy:); with 0 it tried, and every request
+ * past the window logged "Cannot allocate" below, before the global GC that
+ * the image's code then runs, which usually made room.  The window may still
+ * refuse a growth that the limit allows (its free ranges may be scattered).
+ * Called by vm_init() (src/client.c), before any old space exists.
+ */
+usqInt
+sqWasmMaxOldSpaceSize(usqInt requested)
+{
+	usqInt window = computeOldSpaceBase();
+
+	return requested && requested < window ? requested : window;
+}
+
 usqInt
 sqAllocateMemory(usqInt minHeapSize, usqInt desiredHeapSize, usqInt desiredBaseAddress)
 {
