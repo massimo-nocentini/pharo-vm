@@ -59,7 +59,8 @@
  * Failures: PrimErrBadNumArgs, PrimErrBadArgument (a class, a range, a
  * level, a size), PrimErrNoModification (a read-only destination),
  * PrimErrNotFound (a stale or unknown handle), PrimErrLimitExceeded (too many
- * streams or jobs, or the held memory's budget), PrimErrNoCMemory,
+ * streams or jobs), PrimErrNoCMemory (no C memory, or the held memory's
+ * budget: not the jobs' limit, which the image reports as AsyncJobsLimit),
  * PrimErrInappropriate (a stream that took its last input already, or whose
  * earlier job failed or was cancelled; the plugin being unloaded),
  * PrimErrOperationFailed (no thread could run a job), PrimErrNoMemory
@@ -262,9 +263,9 @@ failFor(int64_t code)
 	switch (code) {
 	case ZS_E_NOT_FOUND: return interpreterProxy->primitiveFailFor(PrimErrNotFound);
 	case ZS_E_ARGUMENT: return interpreterProxy->primitiveFailFor(PrimErrBadArgument);
-	case ZS_E_BUDGET:
 	case ZS_E_LIMIT:
 	case ASYNC_E_LIMIT: return interpreterProxy->primitiveFailFor(PrimErrLimitExceeded);
+	case ZS_E_BUDGET:
 	case ZS_E_NOMEM:
 	case ASYNC_E_NOMEM: return interpreterProxy->primitiveFailFor(PrimErrNoCMemory);
 	case ZS_E_BROKEN:

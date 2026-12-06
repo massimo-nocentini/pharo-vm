@@ -33,6 +33,7 @@
 
 #include "fakevm.h"
 #include "pharovm/asyncJobs.h"
+#include "zsEngine.h"	/* zs_testing_set_budget (ZS_TESTING) */
 
 typedef sqInt (*Primitive)(void);
 
@@ -427,6 +428,14 @@ checkStreams(void)
 	CHECK(waitJob(ids[0], &value) == ASYNC_FAILED && value == -2001, "cap: %lld", (long long)value);
 	CHECK(failureOf(pSubmit, 6, (sqInt[]){ I(d), out, I(11), I(12), fakeTrueObject, I(31) }) == PrimErrInappropriate, "broken");
 	answerOf(pFree, 1, (sqInt[]){ I(d) });
+	/* a submit past the held memory's budget: PrimErrNoCMemory (a ZstdError in
+	   the image), not PrimErrLimitExceeded (the jobs' limit, AsyncJobsLimit) */
+	zs_testing_set_budget(1000);
+	d = intAnswer(pDecompressorNew, 2, (sqInt[]){ I((sqInt)n), I(0) });
+	CHECK(failureOf(pSubmit, 6, (sqInt[]){ I(d), out, I(11), I(10 + zsize), fakeTrueObject, I(32) }) == PrimErrNoCMemory,
+		"a submit past the budget");
+	answerOf(pFree, 1, (sqInt[]){ I(d) });
+	zs_testing_set_budget(ZS_BUDGET);
 	name = answerOf(pErrorName, 1, (sqInt[]){ I(-2001) });
 	CHECK(fake_class_of(name) == fakeByteString && fake_size(name) == strlen("the decompressed data is larger than the limit")
 	      && memcmp(body(name), "the decompressed data is larger than the limit", fake_size(name)) == 0, "name of -2001");

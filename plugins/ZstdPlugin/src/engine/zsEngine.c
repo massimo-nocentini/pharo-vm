@@ -18,13 +18,19 @@
  *    reads none of it while the stream lives.
  *
  * Memory.  Each job owns its copy of its input, freed by its release; the
- * stream (its chunks, the struct) is freed by the release of its close job,
- * after the close step freed its zstd context on the pool thread.  A close
+ * close step frees the stream's zstd context and its output chunks on the
+ * pool thread (the lane runs it after every earlier step, and the handle is
+ * gone, so nothing else touches them), and the release of the close job
+ * frees the rest of the stream.  A close that could not be submitted (no
+ * memory, ASYNC_MAX_JOBS jobs) leaves its stream to the orphans, whose close
+ * is submitted again at the next call that sweeps (sweepCloses); a close
  * job cancelled before its step ran (only async_owner_shutdown does that:
- * the plugin is being unloaded) gives its stream to the orphans, which
- * zs_shutdown frees.  `held' counts the inputs not yet released and the
- * capacity of every output chunk not yet taken; a step that would take it
- * past the budget fails with ZS_E_BUDGET, a submit with ZS_E_BUDGET.
+ * the plugin is being unloaded) also leaves its stream to the orphans, which
+ * zs_shutdown frees.  `held' counts the inputs not yet released, the
+ * capacity of every output chunk not yet taken, and the size of each
+ * stream's zstd context as of its last step (ZSTD_sizeof_CCtx/DCtx: its
+ * window and tables, which zstd allocates in the steps); a step that would
+ * take it past the budget fails with ZS_E_BUDGET, a submit with ZS_E_BUDGET.
  */
 
 #include <stdint.h>
@@ -83,6 +89,8 @@ typedef struct ZsStream {
 	uint64_t doneSeq;	/* the jobs that ended well, in order */
 	int64_t produced;	/* output bytes made */
 	size_t frameLeft;	/* a decompressor's last answer of ZSTD_decompressStream: 0 at the end of a frame */
+	int64_t contextHeld;	/* the size of the zstd context counted in held */
+	int64_t contextEstimate;	/* a compressor with zstd workers: the size counted for its context */
 	/* the VM thread's */
 	uint64_t submittedSeq;
 	int endSubmitted;
@@ -93,6 +101,7 @@ typedef struct ZsStream {
 	ZsChunk *head, *tail;	/* under lock */
 	int64_t untaken;	/* under lock */
 	struct ZsStream *nextOrphan;	/* under lock */
+	int closeSubmittable;	/* an orphan whose close was never submitted (sweepCloses retries it) */
 } ZsStream;
 
 /* A job of a stream: one chunk of input */
@@ -282,18 +291,64 @@ filling(ZsStream *stream, size_t capacity, int *error)
 	return stream->filling;
 }
 
-/* Frees the plain memory of a stream whose zstd context is gone */
+/* Counts the size of the stream's zstd context in held, as it is now (a
+ * step: zstd allocates in the steps); 0, or ZS_E_BUDGET.  A compressor with
+ * zstd workers counts zstd's estimate for its level once per worker and
+ * once for itself: ZSTD_sizeof_CCtx would read the contexts that zstd's
+ * workers are resetting (a data race, ThreadSanitizer) */
+static int
+countContext(ZsStream *stream)
+{
+	int64_t size = stream->contextEstimate ? stream->contextEstimate
+		: (int64_t)(stream->cctx ? ZSTD_sizeof_CCtx(stream->cctx) : ZSTD_sizeof_DCtx(stream->dctx));
+	int error;
+
+	if (size > stream->contextHeld) {
+		if ((error = reserve(size - stream->contextHeld)))
+			return error;
+	} else
+		unreserve(stream->contextHeld - size);
+	stream->contextHeld = size;
+	return 0;
+}
+
+/* Frees the stream's zstd context (and uncounts it) */
 static void
-freeStreamMemory(ZsStream *stream)
+freeContext(ZsStream *stream)
+{
+	ZSTD_freeCCtx(stream->cctx);
+	ZSTD_freeDCtx(stream->dctx);
+	stream->cctx = NULL;
+	stream->dctx = NULL;
+	unreserve(stream->contextHeld);
+	stream->contextHeld = 0;
+}
+
+/* Frees the stream's output: the chunk being filled and the published ones */
+static void
+freeOutput(ZsStream *stream)
 {
 	ZsChunk *chunk, *next;
 
 	if (stream->filling)
 		freeChunk(stream->filling);
-	for (chunk = stream->head; chunk; chunk = next) {
+	stream->filling = NULL;
+	LOCK();
+	chunk = stream->head;
+	stream->head = stream->tail = NULL;
+	stream->untaken = 0;
+	UNLOCK();
+	for (; chunk; chunk = next) {
 		next = chunk->next;
 		freeChunk(chunk);
 	}
+}
+
+/* Frees the plain memory of a stream whose zstd context is gone */
+static void
+freeStreamMemory(ZsStream *stream)
+{
+	freeOutput(stream);
 	free(stream->jobs);
 	free(stream);
 }
@@ -303,10 +358,7 @@ freeStreamMemory(ZsStream *stream)
 static void
 freeStream(ZsStream *stream)
 {
-	ZSTD_freeCCtx(stream->cctx);
-	ZSTD_freeDCtx(stream->dctx);
-	stream->cctx = NULL;
-	stream->dctx = NULL;
+	freeContext(stream);
 	freeStreamMemory(stream);
 }
 
@@ -601,6 +653,7 @@ zs_compressor_new(int level, int workers, int checksum, int64_t pledgedSize)
 		result = ZSTD_CCtx_setParameter(stream->cctx, ZSTD_c_nbWorkers, workers);
 		if (!ZSTD_isError(result))
 			result = ZSTD_CCtx_refThreadPool(stream->cctx, pool);
+		stream->contextEstimate = (int64_t)ZSTD_estimateCStreamSize(level) * (1 + workers);
 	}
 	if (ZSTD_isError(result)) {
 		freeStream(stream);
@@ -645,7 +698,10 @@ zs_decompressor_new(int64_t maxOutput, int windowLogMax)
 	return handle;
 }
 
-/* Drops the ids of the stream's jobs that ended (VM thread) */
+/* Drops the ids of the stream's jobs that ended (VM thread).  A job that
+ * ended CANCELLED or FAILED breaks the stream: its input is lost (a step
+ * breaks the stream when it sees the cancel, but the core ends a job that
+ * is cancelled between two of its steps without another step) */
 static void
 trimJobs(ZsStream *stream)
 {
@@ -656,23 +712,82 @@ trimJobs(ZsStream *stream)
 
 		if (state == ASYNC_QUEUED || state == ASYNC_RUNNING)
 			stream->jobs[kept++] = stream->jobs[i];
+		else if (state == ASYNC_CANCELLED || state == ASYNC_FAILED)
+			breakStream(stream, ZS_E_BROKEN);
 	}
 	stream->jobCount = kept;
 }
 
-/* Discards the close jobs that ended: their releases free their streams */
+/* Submits the close job of a stream whose handle is gone, in its lane
+ * (after its other jobs); answers whether it was submitted, else the
+ * stream stays the caller's */
+static int
+submitClose(ZsStream *stream)
+{
+	ZsClose *close;
+	int64_t id;
+
+	if (closeCount == closeCapacity) {
+		int capacity = closeCapacity ? 2 * closeCapacity : 16;
+		int64_t *grown = realloc(closes, (size_t)capacity * sizeof *grown);
+
+		if (!grown)
+			return 0;
+		closes = grown;
+		closeCapacity = capacity;
+	}
+	if (!(close = calloc(1, sizeof *close)))
+		return 0;
+	close->stream = stream;
+	/* key 0: no job of the image has it (AsyncJobs counts from 1), and the
+	   dispatcher drops the record of a key it does not know */
+	id = async_submit(owner, &closeKind, close, 0, stream->handle);
+	if (id <= 0) {
+		free(close);
+		return 0;
+	}
+	closes[closeCount++] = id;
+	return 1;
+}
+
+/* Discards the close jobs that ended (their releases free the rest of their
+ * streams), and submits again the close of the orphans whose close could
+ * not be submitted */
 static void
 sweepCloses(void)
 {
-	int kept = 0;
+	ZsStream *orphan, *next, *kept = NULL;
+	int keptCloses = 0;
 
 	for (int i = 0; i < closeCount; i++) {
 		if (async_finished_state(owner, closes[i], NULL, NULL))
 			async_discard(closes[i]);
 		else if (async_state(closes[i], NULL, NULL) >= 0)
-			closes[kept++] = closes[i];
+			closes[keptCloses++] = closes[i];
 	}
-	closeCount = kept;
+	closeCount = keptCloses;
+	/* (no async_* call while `lock' is held: the list is taken, then given back) */
+	LOCK();
+	orphan = orphans;
+	orphans = NULL;
+	UNLOCK();
+	for (; orphan; orphan = next) {
+		next = orphan->nextOrphan;
+		orphan->nextOrphan = NULL;
+		if (orphan->closeSubmittable && submitClose(orphan))
+			continue;
+		orphan->nextOrphan = kept;
+		kept = orphan;
+	}
+	if (kept) {
+		LOCK();
+		for (orphan = kept; orphan; orphan = next) {
+			next = orphan->nextOrphan;
+			orphan->nextOrphan = orphans;
+			orphans = orphan;
+		}
+		UNLOCK();
+	}
 }
 
 ZS_API int64_t
@@ -687,14 +802,14 @@ zs_stream_submit(int64_t handle, const void *bytes, size_t size, int end, int64_
 		return ZS_E_CLOSED;
 	if (!(stream = lookup(handle)))
 		return ZS_E_NOT_FOUND;
-	if ((int64_t)size > ZS_SUBMIT_MAX)
+	if (size > (size_t)ZS_SUBMIT_MAX)
 		return ZS_E_ARGUMENT;
 	if (stream->endSubmitted)
 		return ZS_E_ENDED;
-	if (LOAD(&stream->failed))
-		return ZS_E_BROKEN;
 	sweepCloses();
 	trimJobs(stream);
+	if (LOAD(&stream->failed))
+		return ZS_E_BROKEN;
 	if (stream->jobCount == stream->jobCapacity) {
 		int capacity = stream->jobCapacity ? 2 * stream->jobCapacity : 4;
 		int64_t *grown = realloc(stream->jobs, (size_t)capacity * sizeof *grown);
@@ -785,8 +900,6 @@ ZS_API int
 zs_stream_free(int64_t handle)
 {
 	ZsStream *stream = lookup(handle);
-	ZsClose *close;
-	int64_t id = -1;
 
 	if (!stream)
 		return ZS_E_NOT_FOUND;
@@ -800,28 +913,11 @@ zs_stream_free(int64_t handle)
 	for (int i = 0; i < stream->jobCount; i++)
 		async_cancel(stream->jobs[i]);
 	stream->jobCount = 0;
-	if (closeCount == closeCapacity) {
-		int capacity = closeCapacity ? 2 * closeCapacity : 16;
-		int64_t *grown = realloc(closes, (size_t)capacity * sizeof *grown);
-
-		if (grown) {
-			closes = grown;
-			closeCapacity = capacity;
-		}
-	}
-	if (closeCount < closeCapacity && (close = calloc(1, sizeof *close))) {
-		close->stream = stream;
-		/* key 0: no job of the image has it (AsyncJobs counts from 1), and the
-		   dispatcher drops the record of a key it does not know */
-		id = async_submit(owner, &closeKind, close, 0, handle);
-		if (id > 0)
-			closes[closeCount++] = id;
-		else
-			free(close);
-	}
-	if (id <= 0) {
+	if (!submitClose(stream)) {
 		/* no close job (no memory, too many jobs, the owner closing): its
-		   jobs may still run, so the stream waits for zs_shutdown */
+		   jobs may still run, so it is never freed here; sweepCloses submits
+		   its close again (or zs_shutdown frees it) */
+		stream->closeSubmittable = 1;
 		LOCK();
 		stream->nextOrphan = orphans;
 		orphans = stream;
@@ -856,8 +952,11 @@ static int
 jobDone(ZsJob *job, const AsyncStepContext *ctx)
 {
 	ZsStream *stream = job->stream;
+	int error;
 
 	publish(stream);
+	if ((error = countContext(stream)))
+		return failStep(stream, error);
 	async_set_progress(ctx, stream->produced);
 	stream->doneSeq = job->seq;
 	return ASYNC_STEP_DONE;
@@ -866,7 +965,11 @@ jobDone(ZsJob *job, const AsyncStepContext *ctx)
 static int
 stepMore(ZsJob *job, const AsyncStepContext *ctx)
 {
+	int error;
+
 	publish(job->stream);
+	if ((error = countContext(job->stream)))
+		return failStep(job->stream, error);
 	async_set_progress(ctx, job->stream->produced);
 	return ASYNC_STEP_MORE;
 }
@@ -909,7 +1012,12 @@ compressStep(void *data, const AsyncStepContext *ctx)
 			job->pos = in.pos;
 			if (job->pos == before)
 				break;
-			if (job->pos < job->size && (async_cancelled(ctx) || async_now_ns() >= ctx->deadlineNs))
+			if (job->pos < job->size && async_cancelled(ctx)) {
+				/* the rest of this input is lost: the stream cannot go on */
+				breakStream(stream, ZS_E_BROKEN);
+				return stepMore(job, ctx);
+			}
+			if (job->pos < job->size && async_now_ns() >= ctx->deadlineNs)
 				return stepMore(job, ctx);
 		}
 		if (job->pos < job->size)
@@ -1012,17 +1120,17 @@ jobRelease(void *data)
 }
 
 /* The last job of a stream's lane: frees the zstd context on the pool
- * thread (with zstd workers, freeing waits for them) */
+ * thread (with zstd workers, freeing waits for them), then the output that
+ * was never taken, so that it is not held until the job is discarded (at
+ * the next call that sweeps) */
 static int
 closeStep(void *data, const AsyncStepContext *ctx)
 {
 	ZsClose *close = data;
 
 	(void)ctx;
-	ZSTD_freeCCtx(close->stream->cctx);
-	ZSTD_freeDCtx(close->stream->dctx);
-	close->stream->cctx = NULL;
-	close->stream->dctx = NULL;
+	freeContext(close->stream);
+	freeOutput(close->stream);
 	close->ran = 1;
 	return ASYNC_STEP_DONE;
 }

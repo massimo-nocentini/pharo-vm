@@ -627,6 +627,24 @@ caseBomb(void)
 	free(zeros);
 }
 
+/* Waits until nothing is held: the close jobs of the streams freed earlier
+ * ran (in slices without threads) and freed their contexts and output */
+static void
+settle(void)
+{
+	double deadline = nowMs() + 5000;
+
+	while (zs_testing_held() != 0 && nowMs() < deadline) {
+#if ASYNC_THREADS
+		sleepMs(1);
+#else
+		async_run_slice(5000000);
+#endif
+		drain();
+	}
+	CHECK(zs_testing_held() == 0, "held after the earlier streams' closes: %lld", (long long)zs_testing_held());
+}
+
 /* The budget of held memory: submits refused, steps failed */
 static void
 caseBudget(void)
@@ -639,6 +657,7 @@ caseBudget(void)
 	int state;
 
 	currentCase = "budget";
+	settle();
 	zs_testing_set_budget((int64_t)3 << 19);	/* 1.5 MiB */
 	h = zs_compressor_new(1, 0, 0, -1);
 	id1 = zs_stream_submit(h, in, 1 << 20, 0, 1);
@@ -824,6 +843,129 @@ caseReinit(void)
 	CHECK(zs_stream_free(h2) == 1, "free the new stream");
 }
 
+#if ASYNC_THREADS
+/* A cancel that a running compression step sees breaks the stream: the next
+ * submit is refused at once (it was accepted, and failed one job late) */
+static void
+caseCancelRunning(void)
+{
+	size_t n = 1 << 20;
+	unsigned char *in = makeData(2, n, 51);
+	int refused = 0;
+
+	currentCase = "cancel running";
+	for (int round = 0; round < 10; round++) {
+		int64_t h = zs_compressor_new(19, 0, 0, -1), id, next;
+		double deadline = nowMs() + 5000;
+
+		id = zs_stream_submit(h, in, n, 0, 1);
+		while (async_state(id, NULL, NULL) != ASYNC_RUNNING && nowMs() < deadline)
+			sleepMs(1);
+		sleepMs(3);
+		async_cancel(id);
+		CHECK(waitJob(id, NULL) == ASYNC_CANCELLED, "the job ends cancelled");
+		next = zs_stream_submit(h, in, 1000, 1, 2);
+		if (next == ZS_E_BROKEN)
+			refused++;
+		else if (next > 0)
+			waitJob(next, NULL);
+		zs_stream_free(h);
+	}
+	CHECK(refused == 10, "the submit after the cancelled job refused with ZS_E_BROKEN in %d of 10 rounds", refused);
+	free(in);
+	printf("   (cancel running: the submit after a job cancelled while it ran refused in %d of 10 rounds)\n", refused);
+}
+#endif
+
+/* The close job frees the output nobody took: nothing is held once it ran,
+ * without another call of the engine (which discards it) */
+static void
+caseCloseFreesOutput(void)
+{
+	size_t n = 8 << 20;
+	unsigned char *zeros = calloc(1, n), *frame = malloc(ZSTD_compressBound(n));
+	size_t fn = ZSTD_compress(frame, ZSTD_compressBound(n), zeros, n, 1);
+	int64_t h, value, context;
+
+	currentCase = "close frees output";
+	settle();
+	h = zs_decompressor_new((int64_t)n, 0);
+	CHECK(waitJob(zs_stream_submit(h, frame, fn, 1, 1), &value) == ASYNC_DONE && value == (int64_t)n, "decompressed");
+	/* the decompression context counts too: as large as the same streaming
+	   decompression makes it here */
+	{
+		ZSTD_DCtx *d = ZSTD_createDCtx();
+		unsigned char *out = malloc(1 << 20);
+		ZSTD_inBuffer zin = { frame, fn, 0 };
+		size_t r;
+
+		do {
+			ZSTD_outBuffer zout = { out, 1 << 20, 0 };
+
+			r = ZSTD_decompressStream(d, &zout, &zin);
+		} while (!ZSTD_isError(r) && r != 0);
+		context = (int64_t)ZSTD_sizeof_DCtx(d);
+		ZSTD_freeDCtx(d);
+		free(out);
+	}
+	CHECK(zs_testing_held() >= zs_stream_output_size(h) + context && context > 0,
+		"held %lld: the output %lld and the context %lld", (long long)zs_testing_held(),
+		(long long)zs_stream_output_size(h), (long long)context);
+	CHECK(zs_stream_free(h) == 1, "free");
+	settle();
+	free(zeros);
+	free(frame);
+	printf("   (close frees output: 8 MiB never taken and a context of %lld bytes counted, nothing held once the close job ran)\n",
+		(long long)context);
+}
+
+static int
+fillerStep(void *data, const AsyncStepContext *ctx)
+{
+	(void)data;
+	(void)ctx;
+	return ASYNC_STEP_DONE;
+}
+
+static const AsyncJobKind fillerKind = { "enginetest.filler", fillerStep, NULL };
+
+/* A stream freed while the VM holds ASYNC_MAX_JOBS jobs gets no close job:
+ * the next call that sweeps submits it again, and it runs */
+static void
+caseOrphanRetried(void)
+{
+	size_t n = 4 << 20;
+	unsigned char *zeros = calloc(1, n), *frame = malloc(ZSTD_compressBound(n));
+	size_t fn = ZSTD_compress(frame, ZSTD_compressBound(n), zeros, n, 1);
+	int64_t *fillers = malloc(ASYNC_MAX_JOBS * sizeof *fillers), h, id, other;
+	int count = 0;
+
+	currentCase = "orphan retried";
+	settle();
+	h = zs_decompressor_new((int64_t)n, 0);
+	CHECK(waitJob(zs_stream_submit(h, frame, fn, 1, 1), NULL) == ASYNC_DONE, "decompressed");
+	/* every slot of the core's table taken */
+	while (count < ASYNC_MAX_JOBS && (id = async_submit(owner, &fillerKind, NULL, 7, 0)) > 0)
+		fillers[count++] = id;
+	CHECK(async_submit(owner, &fillerKind, NULL, 7, 0) == ASYNC_E_LIMIT, "the table is full after %d jobs", count);
+	CHECK(zs_stream_free(h) == 1, "free");
+	for (int i = 0; i < count; i++)
+		async_discard(fillers[i]);
+#if !ASYNC_THREADS
+	async_run_slice(1000000000);
+#endif
+	drain();
+	CHECK(zs_testing_held() >= (int64_t)n, "the orphan's output is held: %lld", (long long)zs_testing_held());
+	/* a call that sweeps */
+	other = zs_decompressor_new(1000, 0);
+	CHECK(other > 0 && zs_stream_free(other) == 1, "another stream");
+	settle();
+	free(fillers);
+	free(zeros);
+	free(frame);
+	printf("   (orphan retried: a stream freed with %d jobs in the table, closed at the next call)\n", count);
+}
+
 static int
 unit(void)
 {
@@ -841,6 +983,11 @@ unit(void)
 	caseBudget();
 	caseTake();
 	caseFreeRunning();
+#if ASYNC_THREADS
+	caseCancelRunning();
+#endif
+	caseCloseFreesOutput();
+	caseOrphanRetried();
 	caseReinit();
 #if !ASYNC_THREADS
 	caseSlices();
