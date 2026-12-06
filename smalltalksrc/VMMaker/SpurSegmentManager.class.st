@@ -659,9 +659,12 @@ SpurSegmentManager >> releaseEmptySegmentsLargerThan: size keepingFree: minFree 
 	i := numSegments - 1.
 	[ i > 0 ] whileTrue: [
 		seg := self addressOf: (segments at: i).
+		"(in differences, so that no sum can wrap; giving the segment back takes its free chunk,
+		 segSize - bridgeSize bytes, out of the free space)"
 		(seg segSize > size
-		 and: [ (seg segSize > (size + manager growHeadroom)
-		 		or: [ manager totalFreeOldSpace >= (seg segSize + minFree) ])
+		 and: [ (seg segSize - size > manager growHeadroom
+		 		or: [ manager totalFreeOldSpace >= (seg segSize - manager bridgeSize)
+		 			and: [ manager totalFreeOldSpace - (seg segSize - manager bridgeSize) >= minFree ] ])
 		 and: [ self isEmptySegment: seg ] ]) ifTrue: [
 			released ifFalse: [ manager checkFreeSpace: GCModeFreeSpace ].
 			manager detachFreeObject: (manager objectStartingAt: seg segStart).

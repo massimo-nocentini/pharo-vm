@@ -1957,3 +1957,45 @@ VMSpurOldSpaceGarbageCollectorTest >> testSnapshotGCGivesBackTheSpaceItReclaims 
 
 	self assert: memory segmentManager numSegments equals: segments
 ]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testReleasingAnEmptySegmentMayLeaveExactlyTheFreeSpaceToKeep [
+	"Giving an empty segment back takes its free chunk, segSize - bridgeSize bytes, out of the free
+	 space: a segment whose release leaves exactly minFree goes (the check counted segSize, and
+	 kept it)"
+
+	| segments segSize minFree |
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	memory fullGC.
+	segments := memory segmentManager numSegments.
+	segSize := memory growOldSpaceByAtLeast: memory growHeadroom callingOperation: 'test'.
+	self assert: segSize notNil.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	minFree := memory totalFreeOldSpace - (segSize - memory bridgeSize).
+
+	self assert: (memory segmentManager releaseEmptySegmentsLargerThan: segSize - 1 keepingFree: minFree).
+
+	self assert: memory segmentManager numSegments equals: segments.
+	self assert: memory totalFreeOldSpace equals: minFree
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testExplicitGCGivesBackNothingThatLeavesLessThanTheLowSpaceThreshold [
+	"An empty segment of one growth step, a little other free space, and lowSpaceThreshold above
+	 that little: an explicit GC (all free space beyond growHeadroom) keeps the segment, since
+	 giving it back would leave less than lowSpaceThreshold free (it shrank by at least
+	 growHeadroom whenever more than growHeadroom was free)"
+
+	| segments |
+	memory fullGC.
+	self assert: (memory growOldSpaceByAtLeast: memory growHeadroom // 2 callingOperation: 'test') notNil.
+	segments := memory segmentManager numSegments.
+	self assert: memory totalFreeOldSpace > memory growHeadroom.
+	self assert: memory totalFreeOldSpace < (memory growHeadroom * 2).
+	memory lowSpaceThreshold: memory totalFreeOldSpace - (memory growHeadroom // 4).
+
+	memory fullGCGivingBackFreeSpace.
+
+	self assert: memory segmentManager numSegments equals: segments.
+	self assert: memory totalFreeOldSpace >= (memory instVarNamed: 'lowSpaceThreshold')
+]

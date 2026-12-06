@@ -2787,7 +2787,8 @@ SpurMemoryManager >> attemptToShrink [
 	 reclaimedSpaceToKeep (e.g. collect: then select: of 1e7 elements, 80 MB each, on
 	 a heap of 100 MB) otherwise ran a second global GC, which frees nothing, at the
 	 next such allocation, beyond the GC ratio again, and grew old space for it.
-	 Nothing is given back while the free space is at most shrinkThreshold (vm parameter 24)."
+	 Nothing is given back while the free space is at most shrinkThreshold (vm parameter 24), nor
+	 so much that less than lowSpaceThreshold would stay free."
 
 	| shrinkage toKeep shrank |
 	<var: #shrinkage type: #usqInt>
@@ -2807,8 +2808,12 @@ SpurMemoryManager >> attemptToShrink [
 		shrank := segmentManager
 			          releaseEmptySegmentsLargerThan: toKeep
 			          keepingFree: (growHeadroom max: lowSpaceThreshold) ].
-	totalFreeOldSpace > growHeadroom ifTrue: [
+	totalFreeOldSpace > (growHeadroom max: lowSpaceThreshold) ifTrue: [
 		shrinkage := totalFreeOldSpace - growHeadroom max: growHeadroom.
+		"never into lowSpaceThreshold, as the release step above (with the defaults, below
+		 growHeadroom, this matters only when less than growHeadroom + lowSpaceThreshold is free,
+		 where a growth step given back left less than lowSpaceThreshold)"
+		shrinkage := shrinkage min: totalFreeOldSpace - lowSpaceThreshold.
 		givesBackAllFreeSpace ifFalse: [
 			shrinkage := shrinkage min: (totalFreeOldSpaceBeforeGC max:
 					              (shrinkage > toKeep
