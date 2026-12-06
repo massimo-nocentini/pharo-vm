@@ -1977,7 +1977,10 @@ VMSpurOldSpaceGarbageCollectorTest >> testReleasingAnEmptySegmentMayLeaveExactly
 	self assert: memory segmentManager numSegments equals: segments + 1.
 	minFree := memory totalFreeOldSpace - (segSize - memory bridgeSize).
 
-	self assert: (memory segmentManager releaseEmptySegmentsLargerThan: segSize - 1 keepingFree: minFree).
+	self assert: (memory segmentManager
+			 releaseEmptySegmentsLargerThan: segSize - 1
+			 keepingFree: minFree
+			 largerOnesKeepingFree: minFree).
 
 	self assert: memory segmentManager numSegments equals: segments.
 	self assert: memory totalFreeOldSpace equals: minFree
@@ -2228,4 +2231,113 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGivesBackTheSegment
 	"one of the two went (growHeadroom stays free); the third holds the object"
 	self assert: memory segmentManager numSegments equals: segments + 2.
 	self deny: (memory growthFailedSinceLastGlobalGCFor: memory growHeadroom)
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCKeepsALargeEmptySegmentWhoseReleaseLeavesLessThanTheLowSpaceThreshold [
+	"As testGlobalGCGivesBackAnEmptySegmentBeyondOneGrowthStepWhenLittleOtherFreeSpaceRemains, but
+	 with lowSpaceThreshold above the little other free space: the global GC keeps the segment,
+	 since giving it back would leave less than lowSpaceThreshold free, and the scavenger would
+	 then signal the low-space semaphore with memory to spare (agy's review of workflow 5, gc A1)"
+
+	| segments obj bigSize otherFree |
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	self assert: memory totalFreeOldSpace < memory growHeadroom.
+	otherFree := memory totalFreeOldSpace.
+	segments := memory segmentManager numSegments.
+	bigSize := memory growOldSpaceByAtLeast: memory growHeadroom * 3 callingOperation: 'test'.
+	self assert: bigSize > (memory growHeadroom * 2).
+	"(set while the segment is free: a threshold above the free space grows old space)"
+	memory lowSpaceThreshold: otherFree + 64.
+	obj := self newOldSpaceObjectWithSlots: memory growHeadroom * 3 // memory wordSize - 2.
+	self assert: obj notNil.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	self assert: memory totalFreeOldSpace >= (memory instVarNamed: 'lowSpaceThreshold')
+]
+
+{ #category : 'helpers' }
+VMSpurOldSpaceGarbageCollectorTest >> primitiveNewWithArgFor: class size: numSlots [
+	"primitiveNewWithArg for an Array of numSlots slots, which must succeed; then drop it (it is
+	 garbage at the next global GC)"
+
+	self pushNewWithArgFrameFor: class size: numSlots.
+	interpreter primitiveNewWithArg.
+	self deny: interpreter failed.
+	self assert: (memory numSlotsOf: interpreter stackTop) equals: numSlots.
+	interpreter pop: 1
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgKeepsTheLargeEmptySegmentThatHoldsItsObject [
+	"A large object became garbage in a segment of its own, larger than what the GC may keep plus
+	 growHeadroom, and little other free space remains; an allocation primitive's global GC, for
+	 an object that the segment can hold but the other free space cannot, keeps the segment and
+	 allocates the object there: it gave it back, found no room, and grew old space for the object
+	 at once (agy's review of workflow 5, gc A2.2)"
+
+	| class numSlots bigSize capacity grows |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	self assert: memory totalFreeOldSpace < memory growHeadroom.
+	bigSize := memory growOldSpaceByAtLeast: memory growHeadroom * 3 callingOperation: 'test'.
+	self assert: bigSize > (memory growHeadroom * 2).
+	self assert: (self newOldSpaceObjectWithSlots: memory growHeadroom * 3 // memory wordSize - 2) notNil.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	"more than the other free space; the GC keeps room for twice it, which with growHeadroom
+	 leaves the segment larger than that"
+	numSlots := memory totalFreeOldSpace + (memory growHeadroom // 4) // memory wordSize.
+	self assert: numSlots * memory wordSize * 2 + memory growHeadroom < bigSize.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	capacity := memory segmentManager totalOldSpaceCapacity.
+	grows := memory statGrowMemory.
+
+	self primitiveNewWithArgFor: class size: numSlots.
+
+	self assert: memory segmentManager totalOldSpaceCapacity equals: capacity.
+	self assert: memory statGrowMemory equals: grows
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCKeepsALargeEmptySegmentWhileALoopAllocatesInItAgain [
+	"A loop allocates, through primitiveNewWithArg, an Array larger than what a global GC may keep
+	 plus growHeadroom, which becomes garbage before the next automatic global GC.  The first such
+	 GC gives its segment back (variant S2: a one-off burst does not stay mapped); the next Array
+	 grows old space again for a segment as large; from then on the automatic GCs keep the
+	 segment, and the next Arrays reuse it instead of mapping and faulting in a fresh one and
+	 running a global GC that frees nothing (agy's review of workflow 5, gc A2.1: +47 % to +79 %
+	 against M and base).  Once the segment stays unused for a whole cycle, the next global GC
+	 gives it back"
+
+	| class numSlots segments capacity |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	self fillOldSpaceWithLiveObjectsAndCollect.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	segments := memory segmentManager numSegments.
+	numSlots := memory growHeadroom * 3 // memory wordSize - 64.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+
+	self primitiveNewWithArgFor: class size: numSlots.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	memory fullGC. "an automatic one"
+	self assert: memory segmentManager numSegments equals: segments.
+	self primitiveNewWithArgFor: class size: numSlots.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	capacity := memory segmentManager totalOldSpaceCapacity.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	self primitiveNewWithArgFor: class size: numSlots.
+	self assert: memory segmentManager totalOldSpaceCapacity equals: capacity.
+	memory fullGC. "its Array was in use in this cycle"
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	memory fullGC. "unused for a whole cycle"
+	self assert: memory segmentManager numSegments equals: segments
 ]

@@ -386,6 +386,24 @@ SpurSegmentManager >> insertSegmentFor: segAddress [
 ]
 
 { #category : 'growing/shrinking memory' }
+SpurSegmentManager >> hasEmptySegmentHolding: numBytes [
+	"Answer whether a segment (but the first) is empty and its free chunk holds numBytes.  Sent by
+	 SpurMemoryManager>>#globalGarbageCollect before it marks: a segment empty then was unused since
+	 the previous global GC."
+	<inline: false>
+	<var: #numBytes type: #usqInt>
+	| seg i |
+	<var: #seg type: #'SpurSegmentInfo *'>
+	i := numSegments - 1.
+	[ i > 0 ] whileTrue: [
+		seg := self addressOf: (segments at: i).
+		(seg segSize - manager bridgeSize >= numBytes and: [ self isEmptySegment: seg ]) ifTrue: [
+			^ true ].
+		i := i - 1 ].
+	^ false
+]
+
+{ #category : 'growing/shrinking memory' }
 SpurSegmentManager >> isEmptySegment: seg [
 	<var: #seg type: #'SpurSegmentInfo *'>
 	| firstObj |
@@ -643,33 +661,41 @@ SpurSegmentManager >> setCanSwizzle: aValue [
 ]
 
 { #category : 'growing/shrinking memory' }
-SpurSegmentManager >> releaseEmptySegmentsLargerThan: size keepingFree: minFree [
-	"Give back every empty segment (but the first) larger than size: one larger than size plus
-	 growHeadroom always goes (e.g. the 256 MB segment of a one-off 240 MB Array), one up to
-	 that only as long as at least minFree bytes of free old space remain (below that, a
+SpurSegmentManager >> releaseEmptySegmentsLargerThan: size keepingFree: minFree largerOnesKeepingFree: minFreeLarge [
+	"Give back every empty segment (but the first) larger than size, as long as the free old
+	 space left stays at least minFree for one up to size plus growHeadroom (below that, a
 	 segment of about one growth step is the free space that the next allocations use, and
-	 giving it back would only map a fresh one).  Answer whether any went.  Sent by
-	 SpurMemoryManager>>#attemptToShrink, which may keep at most size of free space."
+	 giving it back would only map a fresh one), and at least minFreeLarge for a larger one
+	 (e.g. the 256 MB segment of a one-off 240 MB Array; SpurMemoryManager>>#attemptToShrink
+	 passes lowSpaceThreshold, and room for the object that an allocation primitive's GC runs
+	 for, or all the free space, which keeps them, while a loop allocates in such segments
+	 again).  Tell the manager of each
+	 larger one that goes (noteGaveBackLargeSegment:).  Answer whether any went."
 	<inline: false>
 	<var: #size type: #usqInt>
 	<var: #minFree type: #usqInt>
-	| seg released i |
+	<var: #minFreeLarge type: #usqInt>
+	| seg released i floor |
 	<var: #seg type: #'SpurSegmentInfo *'>
+	<var: #floor type: #usqInt>
 	released := false.
 	i := numSegments - 1.
 	[ i > 0 ] whileTrue: [
 		seg := self addressOf: (segments at: i).
-		"(in differences, so that no sum can wrap; giving the segment back takes its free chunk,
-		 segSize - bridgeSize bytes, out of the free space)"
-		(seg segSize > size
-		 and: [ (seg segSize - size > manager growHeadroom
-		 		or: [ manager totalFreeOldSpace >= (seg segSize - manager bridgeSize)
-		 			and: [ manager totalFreeOldSpace - (seg segSize - manager bridgeSize) >= minFree ] ])
-		 and: [ self isEmptySegment: seg ] ]) ifTrue: [
-			released ifFalse: [ manager checkFreeSpace: GCModeFreeSpace ].
-			manager detachFreeObject: (manager objectStartingAt: seg segStart).
-			self removeSegment: seg.
-			released := true ].
+		(seg segSize > size and: [ self isEmptySegment: seg ]) ifTrue: [
+			floor := seg segSize - size > manager growHeadroom
+				         ifTrue: [ minFreeLarge ]
+				         ifFalse: [ minFree ].
+			"(in differences, so that no sum can wrap; giving the segment back takes its free chunk,
+			 segSize - bridgeSize bytes, out of the free space)"
+			(manager totalFreeOldSpace >= (seg segSize - manager bridgeSize)
+			 and: [ manager totalFreeOldSpace - (seg segSize - manager bridgeSize) >= floor ]) ifTrue: [
+				released ifFalse: [ manager checkFreeSpace: GCModeFreeSpace ].
+				seg segSize - size > manager growHeadroom ifTrue: [
+					manager noteGaveBackLargeSegment: seg segSize ].
+				manager detachFreeObject: (manager objectStartingAt: seg segStart).
+				self removeSegment: seg.
+				released := true ] ].
 		i := i - 1 ].
 	released ifTrue: [ manager checkFreeSpace: GCModeFreeSpace ].
 	^ released

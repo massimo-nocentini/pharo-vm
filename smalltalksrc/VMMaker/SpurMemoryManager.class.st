@@ -38,6 +38,9 @@ Instance Variables
 	fullGCsAtFailedRoom		<Integer>
 	failedGrowthBytes			<Integer>
 	fullGCsAtFailedGrowth		<Integer>
+	largeSegmentGivenBack		<Integer>
+	fullGCsAtLargeGiveBack	<Integer>
+	largeSegmentRegrownBytes	<Integer>
 	growHeadroom				<Integer>
 	heapMap					<CogCheck32BitHeapMap>
 	hiddenRootsObj			<Integer oop>
@@ -170,6 +173,17 @@ failedRoomBytes, fullGCsAtFailedRoom
 	  number of global GCs (statFullGCs) right after that GC: while at most one other global GC
 	  has run since (the image's own, when memory runs out, before it calls the allocation
 	  primitive again for the same object), it does not run another for an object of that size.
+
+largeSegmentGivenBack, fullGCsAtLargeGiveBack, largeSegmentRegrownBytes
+	- the size of the largest empty segment that an automatic global GC gave back for being larger
+	  than what it may keep plus growHeadroom (variant S2 of attemptToShrink), and the number that
+	  global GC has (statFullGCs once it counted); then the size of an object for which an
+	  allocation primitive grew old space again, by at most one global GC later, that such a
+	  segment could have held (0 if none): while it is not 0, a loop is allocating such objects,
+	  and the automatic global GCs keep large empty segments mapped, instead of giving them back
+	  to map and fault them in again at the next allocation;
+	  a global GC that finds, before it starts, an empty segment that holds such an object (one
+	  unused for the whole cycle) ends it.
 
 failedGrowthBytes, fullGCsAtFailedGrowth
 	- the smallest growth that growOldSpaceByAtLeast:callingOperation: could not get since the
@@ -632,6 +646,9 @@ Class {
 		'fullGCsAtFailedRoom',
 		'failedGrowthBytes',
 		'fullGCsAtFailedGrowth',
+		'largeSegmentGivenBack',
+		'fullGCsAtLargeGiveBack',
+		'largeSegmentRegrownBytes',
 		'maxOldSpaceSize',
 		'gcPhaseInProgress',
 		'gcStartUsecs',
@@ -759,6 +776,9 @@ SpurMemoryManager class >> declareCVarsIn: aCCodeGenerator [
 		var: #fullGCsAtFailedRoom type: #usqInt;
 		var: #failedGrowthBytes type: #usqInt;
 		var: #fullGCsAtFailedGrowth type: #usqInt;
+		var: #largeSegmentGivenBack type: #usqInt;
+		var: #fullGCsAtLargeGiveBack type: #usqInt;
+		var: #largeSegmentRegrownBytes type: #usqInt;
 		var: #maxOldSpaceSize type: #usqInt.
 	aCCodeGenerator var: #oldSpaceUsePriorToScavenge type: #sqLong.
 	aCCodeGenerator
@@ -2801,13 +2821,23 @@ SpurMemoryManager >> attemptToShrink [
 		toKeep := self reclaimedSpaceToKeep max: bytesToKeepForAllocation * 2.
 		"Only whole empty segments go (shrinkObjectMemory:): one larger than what may be kept
 		 would stay whole, e.g. the 512 MB segment of a one-off 300 MB ByteArray.  Give back such
-		 a segment if it is larger than that plus growHeadroom; one up to that only while the free
-		 space left stays at least growHeadroom (and lowSpaceThreshold): below that, the scavenger
-		 would map a fresh segment in the same GC (sufficientSpaceAfterGC:) and an allocation
-		 primitive's GC would leave no room for the object."
+		 a segment if it is larger than that plus growHeadroom, as long as lowSpaceThreshold stays
+		 free, and, in an allocation primitive's GC, room for its object (it would map a fresh
+		 segment for it at once); one up to that only while the free space left stays at least
+		 growHeadroom (and lowSpaceThreshold): below that, the scavenger would map a fresh segment
+		 in the same GC (sufficientSpaceAfterGC:) and an allocation primitive's GC would leave no
+		 room for the object.  While a loop allocates objects as large as such a segment again
+		 (largeSegmentRegrownBytes), a larger one stays mapped (minFreeLarge is all the free
+		 space): giving it back at every global GC made the loop map and fault in a fresh one,
+		 and run a global GC that freed nothing, for every object; it goes once it stays unused
+		 for a whole cycle (globalGarbageCollect ends the loop's state, or the shrink below takes
+		 the free space the mutator left unused)."
 		shrank := segmentManager
 			          releaseEmptySegmentsLargerThan: toKeep
-			          keepingFree: (growHeadroom max: lowSpaceThreshold) ].
+			          keepingFree: (growHeadroom max: lowSpaceThreshold)
+			          largerOnesKeepingFree: (largeSegmentRegrownBytes ~= 0
+					           ifTrue: [ totalFreeOldSpace ]
+					           ifFalse: [ lowSpaceThreshold max: bytesToKeepForAllocation ]) ].
 	totalFreeOldSpace > (growHeadroom max: lowSpaceThreshold) ifTrue: [
 		shrinkage := totalFreeOldSpace - growHeadroom max: growHeadroom.
 		"never into lowSpaceThreshold, as the release step above (with the defaults, below
@@ -6437,6 +6467,13 @@ SpurMemoryManager >> globalGarbageCollect [
 	
 	"The free space the mutator left unused since the previous global GC (see attemptToShrink)."
 	totalFreeOldSpaceBeforeGC := totalFreeOldSpace.
+	"A loop that allocated again objects as large as a segment given back
+	 (largeSegmentRegrownBytes, see attemptToShrink) has stopped once a segment that holds one
+	 stayed empty for a whole cycle: anything allocated in it since the last global GC is still
+	 there, if only as garbage"
+	(largeSegmentRegrownBytes ~= 0
+	 and: [ segmentManager hasEmptySegmentHolding: largeSegmentRegrownBytes ])
+		ifTrue: [ largeSegmentRegrownBytes := 0 ].
 
 	"Mark objects /before/ scavenging, to empty the rememberedTable of unmarked roots."
 	self markObjects: true.
@@ -7079,6 +7116,7 @@ SpurMemoryManager >> initialize [
 	remapBufferCount := extraRootCount := 0. "see below"
 	freeListsMask := totalFreeOldSpace := totalFreeOldSpaceBeforeGC := bytesToKeepForAllocation := lowSpaceThreshold := 0.
 	failedRoomBytes := fullGCsAtFailedRoom := failedGrowthBytes := fullGCsAtFailedGrowth := 0.
+	largeSegmentGivenBack := fullGCsAtLargeGiveBack := largeSegmentRegrownBytes := 0.
 	checkForLeaks := 0.
 	needGCFlag := signalLowSpace := marking := heapInitialized := givesBackAllFreeSpace := false.
 	heapGrowthToSizeGCRatio := 0.0. "as in C until initializeObjectMemory: sets it (reclaimedSpaceToKeep reads it)"
@@ -9129,7 +9167,7 @@ SpurMemoryManager >> makeRoomInOldSpaceFor: numBytes [
 	<var: #numBytes type: #usqInt>
 	| largestFreeChunk ranGC |
 	<var: #largestFreeChunk type: #usqLong>
-	(self growOldSpaceWithinGCRatioFor: numBytes) ifTrue: [ ^ self madeRoom ].
+	(self growOldSpaceWithinGCRatioFor: numBytes) ifTrue: [ ^ self madeRoomByGrowingFor: numBytes ].
 	(self oldSpaceCanGrowBy: numBytes) ifFalse: [ ^ false ].
 	ranGC := false.
 	(numBytes asFloat < segmentManager totalOldSpaceCapacity asFloat and: [
@@ -9147,19 +9185,49 @@ SpurMemoryManager >> makeRoomInOldSpaceFor: numBytes [
 		(self
 			 growOldSpaceByAtLeast: numBytes
 			 callingOperation: 'allocating an object in old space after a global GC') notNil
-			ifTrue: [ ^ self madeRoom ].
+			ifTrue: [ ^ self madeRoomByGrowingFor: numBytes ].
 		"refused: empty segments kept mapped below shrinkThreshold may be what blocks it"
 		(self giveBackEmptySegmentsAfterARefusedGrowth and: [
 			 (self
 				  growOldSpaceByAtLeast: numBytes
 				  callingOperation: 'allocating an object in old space after giving back empty segments') notNil ])
-			ifTrue: [ ^ self madeRoom ] ].
+			ifTrue: [ ^ self madeRoomByGrowingFor: numBytes ] ].
 	"only a call that ran its own GC sets the latch: one that skipped it leaves it as it was, so
 	 that the image's retries do not extend it"
 	ranGC ifTrue: [
 		failedRoomBytes := numBytes.
 		fullGCsAtFailedRoom := statistics statFullGCs ].
 	^ false
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> madeRoomByGrowingFor: numBytes [
+	"makeRoomInOldSpaceFor: made room for an object of numBytes by growing old space.  If, by at
+	 most one global GC (its own) since an automatic global GC gave back a segment larger than
+	 what it may keep plus growHeadroom (noteGaveBackLargeSegment:), that segment could have
+	 held the object, and the object is more than half of it, a loop is allocating such objects:
+	 note it (largeSegmentRegrownBytes; see attemptToShrink).  Answer true (madeRoom)."
+	<inline: false>
+	<var: #numBytes type: #usqInt>
+	(largeSegmentGivenBack ~= 0
+	 and: [ numBytes < largeSegmentGivenBack
+	 and: [ numBytes > (largeSegmentGivenBack // 2)
+	 and: [ statistics statFullGCs <= (fullGCsAtLargeGiveBack + 1) ] ] ]) ifTrue: [
+		largeSegmentRegrownBytes := numBytes.
+		largeSegmentGivenBack := 0 ].
+	^ self madeRoom
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> noteGaveBackLargeSegment: segSize [
+	"The global GC that runs gave back an empty segment of segSize bytes, larger than what it may
+	 keep plus growHeadroom (releaseEmptySegmentsLargerThan:keepingFree:largerOnesKeepingFree:):
+	 remember the largest of this GC (madeRoomByGrowingFor:).  statFullGCs counts this GC once it
+	 ends."
+	<var: #segSize type: #usqInt>
+	(fullGCsAtLargeGiveBack ~= (statistics statFullGCs + 1) or: [ segSize > largeSegmentGivenBack ]) ifTrue: [
+		largeSegmentGivenBack := segSize.
+		fullGCsAtLargeGiveBack := statistics statFullGCs + 1 ]
 ]
 
 { #category : 'growing/shrinking memory' }
