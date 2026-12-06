@@ -8,7 +8,8 @@ Class {
 	#superclass : 'Object',
 	#instVars : [
 		'memoryManager',
-		'refusals'
+		'refusals',
+		'refusalsLeft'
 	],
 	#category : 'VMMakerTests-MemoryTests',
 	#package : 'VMMakerTests',
@@ -23,10 +24,22 @@ VMRefusingMemoryManager class >> on: aMemoryManager [
 
 { #category : 'allocating' }
 VMRefusingMemoryManager >> allocate: desiredSize desiredPosition: desiredPosition [
-	"The OS has no memory left"
+	"The OS has no memory left (or, after refuseOnly:, none for that many allocations)"
 
+	refusalsLeft ifNotNil: [
+		refusalsLeft = 0 ifTrue: [
+			^ memoryManager allocate: desiredSize desiredPosition: desiredPosition ].
+		refusalsLeft := refusalsLeft - 1 ].
 	refusals := refusals + 1.
 	^ nil
+]
+
+{ #category : 'accessing' }
+VMRefusingMemoryManager >> refuseOnly: aNumber [
+	"Refuse only the next aNumber allocations, then map memory again (as the WebAssembly window
+	 does once the segments that block a free range have gone)"
+
+	refusalsLeft := aNumber
 ]
 
 { #category : 'reflective operations' }

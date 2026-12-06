@@ -9143,11 +9143,17 @@ SpurMemoryManager >> makeRoomInOldSpaceFor: numBytes [
 		(largestFreeChunk = numBytes or: [
 			 largestFreeChunk >= (numBytes + (2 * self allocationUnit)) ]) ifTrue: [ ^ self madeRoom ].
 		self giveBackEmptySegmentsBeforeGrowing ].
-	((self growthFailedSinceLastGlobalGCFor: numBytes) not and: [
-		 (self
-			  growOldSpaceByAtLeast: numBytes
-			  callingOperation: 'allocating an object in old space after a global GC') notNil ])
-		ifTrue: [ ^ self madeRoom ].
+	(self growthFailedSinceLastGlobalGCFor: numBytes) ifFalse: [
+		(self
+			 growOldSpaceByAtLeast: numBytes
+			 callingOperation: 'allocating an object in old space after a global GC') notNil
+			ifTrue: [ ^ self madeRoom ].
+		"refused: empty segments kept mapped below shrinkThreshold may be what blocks it"
+		(self giveBackEmptySegmentsAfterARefusedGrowth and: [
+			 (self
+				  growOldSpaceByAtLeast: numBytes
+				  callingOperation: 'allocating an object in old space after giving back empty segments') notNil ])
+			ifTrue: [ ^ self madeRoom ] ].
 	"only a call that ran its own GC sets the latch: one that skipped it leaves it as it was, so
 	 that the image's retries do not extend it"
 	ranGC ifTrue: [
@@ -9162,6 +9168,31 @@ SpurMemoryManager >> madeRoom [
 	 next object that finds none runs a global GC again.  Answer true."
 	<inline: true>
 	failedRoomBytes := 0.
+	^ true
+]
+
+{ #category : 'growing/shrinking memory' }
+SpurMemoryManager >> giveBackEmptySegmentsAfterARefusedGrowth [
+	"makeRoomInOldSpaceFor: could not grow old space for an object: the OS refused, or, in
+	 WebAssembly, no free range of the old-space window was large enough.  Empty segments that
+	 the global GCs kept mapped because the free space was at most shrinkThreshold (vm parameter
+	 24; giveBackEmptySegmentsBeforeGrowing keeps them too) may be what blocks it: in the window,
+	 the growth step that the scavenger mapped (sufficientSpaceAfterGC:) right after an automatic
+	 GC gave back a large segment sits in the hole that the segment left, and an object as large
+	 again no longer fits (agy's review of workflow 5, gc A2.3: a 245 MB Array after a 245 MB
+	 one, OutOfMemory).  Give back the free space beyond growHeadroom, whatever shrinkThreshold
+	 (never into lowSpaceThreshold), and, if any went, forget the refusal (failedGrowthBytes):
+	 the layout it was refused for is gone.  Answer whether any went, so that the caller tries
+	 once more."
+	<inline: false>
+	| shrinkage |
+	<var: #shrinkage type: #usqInt>
+	totalFreeOldSpace > (growHeadroom max: lowSpaceThreshold) ifFalse: [ ^ false ].
+	shrinkage := (totalFreeOldSpace - growHeadroom max: growHeadroom)
+		             min: totalFreeOldSpace - lowSpaceThreshold.
+	(segmentManager shrinkObjectMemory: shrinkage) ifFalse: [ ^ false ].
+	statistics incrementShrinkMemory.
+	failedGrowthBytes := 0.
 	^ true
 ]
 

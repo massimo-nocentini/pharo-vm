@@ -2199,3 +2199,33 @@ VMSpurOldSpaceGarbageCollectorTest >> testSettingMaxOldSpaceSizeWithoutRaisingIt
 	memory fullGC.
 	self deny: (memory growthFailedSinceLastGlobalGCFor: numBytes)
 ]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgGivesBackTheSegmentsBelowTheShrinkThresholdWhenGrowingIsRefused [
+	"As testPrimitiveNewWithArgKeepsTheSegmentsBeforeGrowingBelowTheShrinkThreshold: the two empty
+	 segments stay mapped before the growth, since the free space is below shrinkThreshold; but
+	 the growth is refused (in WebAssembly: the free ranges of the old-space window are too small,
+	 because such a segment sits in the hole a large one left).  The primitive then gives back
+	 the free space beyond growHeadroom whatever shrinkThreshold, and grows again: the object is
+	 allocated instead of an OutOfMemory (agy's review of workflow 5, gc A2.3)"
+
+	| class segments map original refusing |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	segments := self twoGarbageSegmentsAndAPrimitiveNewWithArgFor: class.
+	memory shrinkThreshold: memory segmentManager totalOldSpaceCapacity * 2.
+	map := memory getMemoryMap.
+	original := map memoryManager.
+	refusing := VMRefusingMemoryManager on: original.
+	refusing refuseOnly: 1.
+	map memoryManager: refusing.
+
+	[ interpreter primitiveNewWithArg ] ensure: [ map memoryManager: original ].
+
+	self assert: refusing refusals equals: 1.
+	self deny: interpreter failed.
+	"one of the two went (growHeadroom stays free); the third holds the object"
+	self assert: memory segmentManager numSegments equals: segments + 2.
+	self deny: (memory growthFailedSinceLastGlobalGCFor: memory growHeadroom)
+]
