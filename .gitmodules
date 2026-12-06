@@ -22,3 +22,6 @@
 [submodule "plugins/SQLitePlugin/sqlite.st"]
 	path = plugins/SQLitePlugin/sqlite.st
 	url = https://github.com/massimo-nocentini/sqlite.st.git
+[submodule "plugins/ZstdPlugin/zstd.st"]
+	path = plugins/ZstdPlugin/zstd.st
+	url = https://github.com/massimo-nocentini/zstd.st.git
