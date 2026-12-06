@@ -1462,6 +1462,14 @@ kitWords(int i, size_t units)
 	return interpreterProxy->firstIndexableField(oop);
 }
 
+/* Whether op is a CallbackKitOperation with an id, the resend of a live (or
+   a closed) operation (cbk_run checks it again) */
+static int
+isResend(sqInt op)
+{
+	return op != interpreterProxy->nilObject() && cbk_op_id(op) != 0;
+}
+
 /* primitivePrepare on the kit: converted is the C copy of the SQL the glue
    made (a String with non-ASCII characters), else NULL and text points
    into the object */
@@ -1625,6 +1633,19 @@ primitivePrepare(void)
 	if (!argCountOrOp(6) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
 		return 0;
 	}
+	op = opArgument(6);
+	if (isResend(op) && sl_calls_back(db)) {
+		/* the resend of a live operation: the kit ignores its SQL (the
+		   operation has its own copy), so neither its scan nor its UTF-8
+		   conversion is done again (agy u6 A15: O(length) per callback of
+		   the authorizer); the cheap checks only */
+		Units u;
+
+		if (!unitsOf(arg(1), 1, 1, &u) || !wordsAt(5, &info) || info.oop == u.oop || op == u.oop || op == info.oop) {
+			return fail(PrimErrBadArgument);
+		}
+		return prepareWithKit(db, u.oop, info.oop, op, NULL, NULL, 0, 0, 0, 0);
+	}
 	if (!nameAt(1, &sql) || !wordsAt(5, &info) || info.oop == sql.u.oop) {
 		return fail(PrimErrBadArgument);
 	}
@@ -1656,7 +1677,6 @@ primitivePrepare(void)
 		text = sql.u.base;
 		len = sql.u.units;
 	}
-	op = opArgument(6);
 	if (op != interpreterProxy->nilObject() && sl_calls_back(db)) {
 		return prepareWithKit(db, sql.u.oop, info.oop, op, converted ? buffer : NULL, text, len, (size_t)from,
 		                      (uint32_t)flags, (uint32_t)timeout);
@@ -1968,7 +1988,10 @@ stepSink(void *ctx, const sl_value *row, uint32_t ncols)
 	answer, and is sent again; the rows of the batch go to the values,
 	header and wideProto of the first send (op.buffers).  Its timeout
 	excludes the time spent in the image, its time slice does not, and
-	header [2] is the time spent in SQLite.  When no row could be built it
+	header [2] is the time spent in SQLite when the call is timed (a timeout
+	or a progress block: the image's time is measured only then, two clock
+	reads per callback), else it includes the image's blocks.  When no row
+	could be built it
 	answers the op made fresh again with requestArgs the row's bytes (the
 	image makes room and steps again), not PrimErrNoMemory.  Elsewhere the
 	op is ignored. */

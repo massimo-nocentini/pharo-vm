@@ -910,8 +910,11 @@ done:
 	out->flags = flags;
 	out->bytes = bytes;
 	out->callbacks = c->callbacks;
-	/* the time spent in SQLite: the image's time (measured when timed) is
-	   not counted (DC-31), as the deadline does not count it */
+	/* the time spent in SQLite: the image's time is not counted (DC-31), as
+	   the deadline does not count it, when it was measured: in a timed call
+	   (a deadline or a progress block); else the wall time, the blocks
+	   included (agy u6 A15: documented, two clock reads per callback
+	   saved) */
 	out->elapsedUs = (uint64_t)(sl_clock_us() - start - c->imageUs) + s->carriedUs;
 	s->carriedUs = 0;
 	out->autocommitAfter = sqlite3_get_autocommit(db) != 0;

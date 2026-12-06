@@ -142,6 +142,10 @@ CBK_INTERNAL int cbk_backend(void);
    makes the request on the VM's stack. */
 CBK_INTERNAL sqInt cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
                            const void *state, int *result);
+/* The id of an op object: 0 for a fresh one, or for an object that is no
+   op (a primitive's cheap test of a resend, e.g. to skip work the kit
+   ignores then; cbk_run checks the op again).  VM stack. */
+CBK_INTERNAL int64_t cbk_op_id(sqInt op);
 /* methodReturnValue of the op object (at opIndex) */
 CBK_INTERNAL sqInt cbk_return_pending(sqInt opIndex);
 /* The operation that just finished (CBK_RUN_DONE), until cbk_release */

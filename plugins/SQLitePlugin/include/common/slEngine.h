@@ -414,7 +414,9 @@ SL_API int sl_calls_back(int64_t h);
 /* sl_prepare and sl_fetch as a kit operation (op not NULL); sql must be C
    memory (R-K4).  sl_prepare and sl_fetch are these with NULL.  With op:
    the fetch's timeout excludes the time spent in the image, its time slice
-   does not (DC-31), and out->elapsedUs is the time spent in SQLite. */
+   does not (DC-31), and out->elapsedUs is the time spent in SQLite when the
+   call has a deadline or a progress block (the image's time is measured only
+   then), else the wall time, the image's blocks included. */
 SL_API int64_t sl_prepare_op(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t flags,
                              uint32_t timeoutMs, size_t *tail, int64_t *errOffset, uint32_t info[8],
                              struct cbk_op *op);

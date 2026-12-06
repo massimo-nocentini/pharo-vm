@@ -1003,6 +1003,18 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 	return CBK_RUN_DONE;
 }
 
+int64_t
+cbk_op_id(sqInt op)
+{
+	sqInt idOop;
+
+	if (!isOp(op)) {
+		return 0;
+	}
+	idOop = vm->fetchPointerofObject(CBK_OP_ID, op);
+	return vm->isIntegerObject(idOop) ? (int64_t)vm->integerValueOf(idOop) : 0;
+}
+
 sqInt
 cbk_return_pending(sqInt opIndex)
 {
