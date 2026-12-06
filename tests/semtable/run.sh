@@ -9,7 +9,9 @@
 #
 #   tsan   -fsanitize=thread: no data race between the growth of the table
 #          (ioSetMaxExtSemTableSize on the VM thread) and signalSemaphoreWithIndex
-#          on other threads;
+#          on other threads, nor between the signallers and the drains of the VM
+#          thread (doSignalExternalSemaphores) or the pending checks of another
+#          thread (isPendingSemaphores, as the heartbeat and aio threads do);
 #   asan   -fsanitize=address,undefined: no signal written into a freed table.
 #
 # Both lanes also check that every signal is delivered to its index once.  A third

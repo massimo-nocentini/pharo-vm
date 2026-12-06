@@ -61,6 +61,35 @@ static SignalRequest *signalRequests = 0;
 static int numSignalRequests = 0;
 static volatile sqInt checkSignalRequests;
 
+/* signalSemaphoreWithIndex writes an entry's requests count and checkSignalRequests
+ * under requestMutex, but the VM thread reads the counts in the drain loop of
+ * doSignalExternalSemaphores without it, and the heartbeat and aio threads read
+ * checkSignalRequests (isPendingSemaphores) without it: those accesses are atomic, so
+ * that they are not data races (C11) and no compiler may tear, hoist or cache them.
+ * The increment is atomic and relaxed (it is ordered by requestMutex against the
+ * other writers); the stores of the flag release, the unlocked loads acquire.
+ * cl.exe has no __atomic builtins: there volatile accesses fenced by MemoryBarrier
+ * (windows.h, which atomic.h includes for it) stand in. */
+#if defined(_MSC_VER) && !defined(__clang__)
+static __inline int
+loadRequests(SignalRequest *r)
+{ int n = ((volatile SignalRequest *)r)->requests; MemoryBarrier(); return n; }
+static __inline void
+incrementRequests(SignalRequest *r)
+{ MemoryBarrier(); ((volatile SignalRequest *)r)->requests += 1; MemoryBarrier(); }
+static __inline sqInt
+loadCheckSignalRequests(void)
+{ sqInt flag = checkSignalRequests; MemoryBarrier(); return flag; }
+static __inline void
+storeCheckSignalRequests(sqInt flag)
+{ MemoryBarrier(); checkSignalRequests = flag; MemoryBarrier(); }
+#else
+# define loadRequests(r) __atomic_load_n(&(r)->requests, __ATOMIC_ACQUIRE)
+# define incrementRequests(r) ((void)__atomic_fetch_add(&(r)->requests, 1, __ATOMIC_RELAXED))
+# define loadCheckSignalRequests() __atomic_load_n(&checkSignalRequests, __ATOMIC_ACQUIRE)
+# define storeCheckSignalRequests(flag) __atomic_store_n(&checkSignalRequests, (flag), __ATOMIC_RELEASE)
+#endif
+
 Semaphore* requestMutex;
 
 /* The tide marks define the minimum range of indices into signalRequests that
@@ -225,7 +254,7 @@ signalSemaphoreWithIndex(sqInt index)
 	}
 
 	sqLowLevelMFence();
-	signalRequests[i].requests += 1;
+	incrementRequests(&signalRequests[i]);
 
 	if (useTideA) {
 		if(lowTideA > i) lowTideA = i;
@@ -235,7 +264,7 @@ signalSemaphoreWithIndex(sqInt index)
 		if (highTideB < i) highTideB = i;
 	}
 
-	checkSignalRequests = 1;
+	storeCheckSignalRequests(1);
 	forceInterruptCheck();
 
 	requestMutex->signal(requestMutex);
@@ -250,7 +279,7 @@ signalSemaphoreWithIndex(sqInt index)
 }
 
 int isPendingSemaphores(){
-	return checkSignalRequests;
+	return (int)loadCheckSignalRequests();
 }
 
 /* Signal any external semaphores for which signal requests exist.
@@ -259,7 +288,9 @@ int isPendingSemaphores(){
  * Instead its size is settable at startup from a value in the image header via
  * ioSetMaxExtSemTableSize, which also grows it later under requestMutex.  The
  * entries are read here without the lock: this runs on the VM thread, the only one
- * that moves the table.  externalSemaphoreTableSize bounds the indices scanned.
+ * that moves the table, and their requests counts, which other threads keep
+ * incrementing meanwhile, are loaded atomically (loadRequests).
+ * externalSemaphoreTableSize bounds the indices scanned.
  */
 sqInt
 doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
@@ -284,7 +315,7 @@ doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
 	}
 
 	switched = 0;
-	checkSignalRequests = 0;
+	storeCheckSignalRequests(0);
 
 	sqLowLevelMFence();
 	if (useTideA) {
@@ -311,7 +342,7 @@ doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
 	if (highTide >= externalSemaphoreTableSize)
 		highTide = externalSemaphoreTableSize - 1;
 	for (i = lowTide; i <= highTide; i++)
-		while (signalRequests[i].responses != signalRequests[i].requests) {
+		while (signalRequests[i].responses != loadRequests(&signalRequests[i])) {
 			if (doSignalSemaphoreWithIndex(i+1))
 				switched = 1;
 			++signalRequests[i].responses;
