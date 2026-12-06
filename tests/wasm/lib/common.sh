@@ -13,7 +13,13 @@
 #                          TEST_DIR/<lane>-NAME, on a fresh copy of the image in
 #                          FROM (WASM_DIR/image/stock); the directory of the
 #                          check before is removed, unless that check failed
-#                          (which keeps it, less an unchanged image)
+#                          (which keeps it, less an unchanged image); TMPDIR is
+#                          its tmp/ (FileLocator temp of the image: Pharo's own
+#                          tests write fixed names there, such as
+#                          ZipArchiveTest's testfiles/ and result.zip, and two
+#                          checks that share a TMPDIR, of two lanes or two runs
+#                          of make wasm-check on one host, delete each other's
+#                          files)
 #   measure FILE ARG ...   pharo.js in this node with ARG ... as its command
 #                          line; appends '<wall ms> <CPU ms>' to FILE at its exit
 #   finish WHAT            prints the summary of WHAT, exits 1 after any failure
@@ -168,7 +174,9 @@ fresh() {
     retire
     check_dir=$TEST_DIR/$lane-$1
     rm -rf "$check_dir"
-    mkdir -p "$check_dir" && cd "$check_dir" || exit 1
+    mkdir -p "$check_dir/tmp" && cd "$check_dir" || exit 1
+    TMPDIR=$check_dir/tmp
+    export TMPDIR
     copy_image "${2:-$WASM_DIR/image/stock}" "$check_dir"
 }
 
