@@ -1235,6 +1235,15 @@ testProbeAndInfo(void)
 	a = fake_call(pProbeClose, 1, &stmt);
 	CHECK(a.code == 0, "closed once free");
 
+	/* another plugin linked with the same copy of the kit (the builtins of
+	   a VM: Emscripten) declares its kinds in its own file: this file is
+	   one; the test plugin's info keeps its own 7 kinds */
+	{
+		static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0 };
+		static const cbk_kind_config *const otherPluginKinds[1] = { &otherPluginKind };
+
+		cbk_declare_kinds(otherPluginKinds, 1);
+	}
 	a = fake_call(pInfo, 0, NULL);
 	info = a.value;
 	CHECK(a.code == 0 && fake_class_of(info) == fakeArray && fake_size(info) == 8, "info: 8 slots");
@@ -1315,8 +1324,17 @@ glueTests(void)
 		args[4] = fake_new(fakeWordArray, 10); args[5] = fake_new(fakeWideString, 0); args[6] = fakeNil;
 		a = fake_call(pProbeStep, 7, args);
 		CHECK(a.code == 0 && fake_int_value(a.value) == 101, "no backend: the nil-op step works");
+		{
+			/* another builtin plugin of the same kit copy declares its kinds:
+			   the test plugin's info keeps its own (the Emscripten case) */
+			static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0 };
+			static const cbk_kind_config *const otherPluginKinds[1] = { &otherPluginKind };
+
+			cbk_declare_kinds(otherPluginKinds, 1);
+		}
 		a = fake_call(pInfo, 0, NULL);
 		CHECK(a.code == 0 && isString(fake_slot(a.value, 0), fakeByteString, "none", 4), "info: none");
+		CHECK(a.code == 0 && fake_size(fake_slot(a.value, 5)) == 7, "info: the test plugin's 7 kinds, not another plugin's");
 	} else {
 		testConversions();
 		testProtocol();

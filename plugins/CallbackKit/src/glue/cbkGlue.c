@@ -41,8 +41,6 @@ typedef char cbk_sqInt_must_have_64_bits[sizeof(sqInt) == 8 ? 1 : -1];
 static struct VirtualMachine *vm;
 static sqInt opObject;			/* the op object of the invocation in the kit, else 0 */
 static cbk_op *finishedOp;
-static const cbk_kind_config *kinds[MAX_KINDS];
-static int kindCount;
 
 
 /*** Setup ***/
@@ -67,17 +65,6 @@ cbk_init(struct VirtualMachine *anInterpreter)
 	opObject = 0;
 	finishedOp = NULL;
 	return 1;
-}
-
-void
-cbk_declare_kinds(const cbk_kind_config *const *declared, int count)
-{
-	int k;
-
-	kindCount = 0;
-	for (k = 0; k < count && k < MAX_KINDS; k++) {
-		kinds[kindCount++] = declared[k];
-	}
 }
 
 int
@@ -1018,11 +1005,11 @@ stringObject(const char *s)
 }
 
 sqInt
-cbk_primitive_info(void)
+cbk_primitive_info(const cbk_kind_config *const *kinds, int count)
 {
 	sqInt info, kindsArray, pair, s;
 	uint64_t calls, aborts;
-	int k;
+	int k, kindCount = kinds == NULL || count < 0 ? 0 : count > MAX_KINDS ? MAX_KINDS : count;
 
 	if (vm->methodArgumentCount() != 0) {
 		return vm->primitiveFailFor(PrimErrBadNumArgs);

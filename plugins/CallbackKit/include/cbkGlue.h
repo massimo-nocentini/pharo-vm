@@ -88,8 +88,19 @@ enum { CBK_RUN_FAILED = -1, CBK_RUN_DONE = 0, CBK_RUN_PENDING = 1 };
    already.  Answers 1: the plugin loads without a backend too (its
    operations then fail with PrimErrUnsupported). */
 CBK_INTERNAL int cbk_init(struct VirtualMachine *vm);
-/* The kinds of the plugin, for primCallbackInfo (static storage; up to 8) */
-CBK_INTERNAL void cbk_declare_kinds(const cbk_kind_config *const *kinds, int count);
+/* The kinds of the plugin, for its primCallbackInfo (static storage; up
+   to 8).  Kept in the plugin's own translation unit (the static variables
+   below, one copy per file that includes this header), not in the kit:
+   the builtin plugins of a VM (Emscripten) link one copy of the kit, whose
+   statics they share */
+static const cbk_kind_config *const *cbk_plugin_kinds;
+static int cbk_plugin_kind_count;
+static inline void
+cbk_declare_kinds(const cbk_kind_config *const *kinds, int count)
+{
+	cbk_plugin_kinds = kinds;
+	cbk_plugin_kind_count = count;
+}
 /* From shutdownModule: 0 while an operation of this plugin is live (its
    stack runs the plugin's code: the VM keeps the module), else frees the
    cached stacks and answers 1 */
@@ -178,10 +189,12 @@ CBK_INTERNAL int cbk_handle_busy(uint64_t handle);
                                {{kind name. stack size}...}. op layout
                                version. switch name} */
 CBK_INTERNAL sqInt cbk_primitive_close(void);
-CBK_INTERNAL sqInt cbk_primitive_info(void);
+/* primCallbackInfo with the kinds of the calling plugin (cbk_declare_kinds
+   in its file) */
+CBK_INTERNAL sqInt cbk_primitive_info(const cbk_kind_config *const *kinds, int count);
 
 #define CBK_PRIMITIVES \
 	EXPORT(sqInt) primitiveCallbackClose(void) { return cbk_primitive_close(); } \
-	EXPORT(sqInt) primitiveCallbackInfo(void) { return cbk_primitive_info(); }
+	EXPORT(sqInt) primitiveCallbackInfo(void) { return cbk_primitive_info(cbk_plugin_kinds, cbk_plugin_kind_count); }
 
 #endif

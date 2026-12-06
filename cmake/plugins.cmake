@@ -337,7 +337,8 @@ endif()
 # with hidden visibility (DC-4), that each plugin using it links:
 # pharo_add_callback_kit(<plugin>).  Natively every plugin gets its own copy
 # of the kit's tables and stacks; on Emscripten the builtin plugins share one
-# (the kit has no backend there).  The library goes to build/callbackkit,
+# (the kit has no backend there), and each plugin keeps the kinds its
+# primCallbackInfo lists in its own file (cbk_declare_kinds, cbkGlue.h).  The library goes to build/callbackkit,
 # outside build/vm, which the packages copy whole.  Tests:
 # plugins/CallbackKit/tests/run-c-tests.sh
 set(PHARO_CALLBACK_KIT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/plugins/CallbackKit)
