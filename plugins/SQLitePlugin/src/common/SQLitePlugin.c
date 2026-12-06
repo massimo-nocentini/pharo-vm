@@ -1270,7 +1270,10 @@ typedef struct {
    read-only): values exactly a mutable Array with room for the batch
    (maxRows x the columns), and the wide prototype the op's own (checked by
    the glue just before) or one that wideProtoAt takes (nil refused).  The
-   header is written only at the end, where kitWords checks it.  The sink on
+   header is written only at the end, where kitWords checks it fully (a
+   WordArray); here only what costs no class lookup: words, mutable, 10
+   units, so that a header made read-only, nil or bytes stops the batch
+   before SQLite goes on (agy's w4 review, A1).  The sink on
    the kit's stack keeps its own cheap checks (R-K2: no isOopImmutable
    there). */
 static int
@@ -1281,10 +1284,28 @@ stepDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
 	sqInt wide = interpreterProxy->fetchPointerofObject(2, (sqInt)buffers);
 	sqInt cls;
 
+	sqInt header = interpreterProxy->fetchPointerofObject(1, (sqInt)buffers);
+
 	return interpreterProxy->fetchClassOf(values) == interpreterProxy->classArray()
 	       && !interpreterProxy->isOopImmutable(values)
 	       && (uint64_t)interpreterProxy->slotSizeOf(values) >= (uint64_t)s->l.maxRows * (uint64_t)s->ncols
-	       && ((wide == (sqInt)wideProto && wide != interpreterProxy->nilObject()) || wideProtoOf(wide, &cls));
+	       && ((wide == (sqInt)wideProto && wide != interpreterProxy->nilObject()) || wideProtoOf(wide, &cls))
+	       && interpreterProxy->isWords(header) && !interpreterProxy->isOopImmutable(header)
+	       && interpreterProxy->byteSizeOf(header) >= 40;
+}
+
+/* The destination of a live prepare operation, before each resume: its
+   info a mutable WordArray of 8 units at least (prepare is not on the
+   path of the rows: its class is checked here too) */
+static int
+prepareDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
+{
+	sqInt info = interpreterProxy->fetchPointerofObject(0, (sqInt)buffers);
+
+	(void)state;
+	(void)wideProto;
+	return interpreterProxy->isWords(info) && !interpreterProxy->isOopImmutable(info)
+	       && interpreterProxy->byteSizeOf(info) >= 32 && interpreterProxy->isMemberOf(info, (char *)"WordArray");
 }
 
 /* destinations: step's values (argument 1), header (4) and wideProto (5);
@@ -1292,8 +1313,9 @@ stepDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
 static const cbk_kind_config stepKind = {
 	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0, stepDestinationsValid
 };
-/* (prepare's info is written only at the end: kitWords checks it then) */
-static const cbk_kind_config prepareKind = { "SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, NULL };
+static const cbk_kind_config prepareKind = {
+	"SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, prepareDestinationsValid
+};
 static const cbk_kind_config *const kitKinds[2] = { &stepKind, &prepareKind };
 
 /* Whether the last operation started took the SQL buffer it was given */
@@ -1430,15 +1452,17 @@ prepareBody(cbk_op *op, void *state)
 
 /* CBK_KIT_STACK_END */
 
-/* A words destination of the finished operation, mutable, of at least
-   units, or 0 */
+/* A WordArray destination of the finished operation (exactly, as the
+   first send took it: a WideString or a Bitmap is words too), mutable, of
+   at least units, or 0 */
 static void *
 kitWords(int i, size_t units)
 {
 	sqInt oop = cbk_destination(cbk_finished(), i);
 
 	if (!interpreterProxy->isWords(oop) || interpreterProxy->isOopImmutable(oop)
-	    || (size_t)interpreterProxy->byteSizeOf(oop) < units * 4) {
+	    || (size_t)interpreterProxy->byteSizeOf(oop) < units * 4
+	    || !interpreterProxy->isMemberOf(oop, (char *)"WordArray")) {
 		return NULL;
 	}
 	return interpreterProxy->firstIndexableField(oop);
@@ -1500,7 +1524,9 @@ prepareWithKit(int64_t db, sqInt sqlOop, sqInt infoOop, sqInt op, uint8_t *conve
 		return failEngine(result);
 	}
 	if ((info = kitWords(0, 8)) == NULL) {
-		cbk_release();
+		/* the op keeps its id: the image signals the kit's error
+		   (CallbackKitError), as for a refusal before a resume */
+		cbk_release_refused();
 		if (sl_check(result, SL_KIND_STATEMENT) == 0) {
 			sl_release(result);      /* the image never gets its handle (agy u6 A5) */
 		}
@@ -1566,7 +1592,7 @@ stepWithKit(int64_t stmt, const sl_limits *l, uint32_t ncols)
 	out[8] = f->r.execution;
 	out[9] = 0;
 	if ((header = kitWords(1, 10)) == NULL) {
-		cbk_release();
+		cbk_release_refused();      /* (as in prepareWithKit) */
 		return fail(PrimErrBadArgument);
 	}
 	memcpy(header, out, sizeof out);

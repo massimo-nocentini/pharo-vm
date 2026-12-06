@@ -153,6 +153,12 @@ CBK_INTERNAL cbk_op *cbk_finished(void);
 /* Frees the finished operation and resets the op object (id 0, buffers and
    requestArgs nil): it may start another operation */
 CBK_INTERNAL void cbk_release(void);
+/* Frees the finished operation, whose destinations the primitive refuses at
+   its end, and drops the op object's buffers and requestArgs but keeps its
+   id, which names no live operation any more: the primitive's failure then
+   reaches the image as one of the kit's (the op had an id), as a refusal
+   before a resume does, and the op's close answers nil */
+CBK_INTERNAL void cbk_release_refused(void);
 
 /* The i-th destination of op (its op.buffers slot), re-read at every call
    (R-K1): on op's stack, or on the VM stack during the primitive that

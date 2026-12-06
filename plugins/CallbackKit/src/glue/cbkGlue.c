@@ -1050,6 +1050,20 @@ cbk_release(void)
 	opObject = 0;
 }
 
+void
+cbk_release_refused(void)
+{
+	if (finishedOp == NULL) {
+		return;
+	}
+	if (opObject != 0) {
+		dropReferences(opObject);
+	}
+	cbk_core_free(finishedOp);
+	finishedOp = NULL;
+	opObject = 0;
+}
+
 
 /*** The kit's primitives ***/
 
