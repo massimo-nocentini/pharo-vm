@@ -1917,7 +1917,10 @@ stepSink(void *ctx, const sl_value *row, uint32_t ncols)
 	answer, and is sent again; the rows of the batch go to the values,
 	header and wideProto of the first send (op.buffers).  Its timeout
 	excludes the time spent in the image, its time slice does not, and
-	header [2] is the time spent in SQLite.  Elsewhere the op is ignored. */
+	header [2] is the time spent in SQLite.  When no row could be built it
+	answers the op made fresh again with requestArgs the row's bytes (the
+	image makes room and steps again), not PrimErrNoMemory.  Elsewhere the
+	op is ignored. */
 EXPORT(sqInt)
 primitiveStep(void)
 {
