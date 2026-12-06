@@ -12653,13 +12653,20 @@ SpurMemoryManager >> setMaxOldSpaceSize: limit [
 	 it (sqMaxOldSpaceSizeFor:; in WebAssembly old space must fit in its address window: the
 	 limit is then at most the window, 0 means the window, and it is a whole number of
 	 WebAssembly pages, so that a growth that the limit allows is not rounded up past it).
-	 A growth refused since the last global GC may succeed under the new limit: forget it
-	 (failedGrowthBytes, growthFailedSinceLastGlobalGCFor:), so that an allocation primitive
-	 tries it again (an OutOfMemory handler that raises the limit and retries)."
+	 A growth refused since the last global GC may succeed under a higher limit (or none): then
+	 forget it (failedGrowthBytes, growthFailedSinceLastGlobalGCFor:), so that an allocation
+	 primitive tries it again (an OutOfMemory handler that raises the limit and retries).  A limit
+	 that does not rise (the same value written again, e.g. 0 by code that saves and restores the
+	 parameter, or a lower one) keeps it: the OS refused the growth, or the old limit did, and
+	 asking the OS again before the next global GC only repeats its refusal."
 	<api>
 	<var: #limit type: #usqInt>
-	maxOldSpaceSize := self sqMaxOldSpaceSizeFor: limit.
-	failedGrowthBytes := 0.
+	| newLimit |
+	<var: #newLimit type: #usqInt>
+	newLimit := self sqMaxOldSpaceSizeFor: limit.
+	(maxOldSpaceSize ~= 0 and: [ newLimit = 0 or: [ newLimit > maxOldSpaceSize ] ]) ifTrue: [
+		failedGrowthBytes := 0 ].
+	maxOldSpaceSize := newLimit.
 	^0
 ]
 

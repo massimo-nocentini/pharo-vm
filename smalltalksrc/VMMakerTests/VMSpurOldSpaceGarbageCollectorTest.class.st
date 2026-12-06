@@ -2006,14 +2006,23 @@ VMSpurOldSpaceGarbageCollectorTest >> testExplicitGCGivesBackNothingThatLeavesLe
 
 { #category : 'tests' }
 VMSpurOldSpaceGarbageCollectorTest >> testRaisingMaxOldSpaceSizeForgetsARefusedGrowth [
-	"The OS refused to grow old space for an object; an OutOfMemory handler then changes
-	 maxOldSpaceSize (vm parameter 67) to retry: the refusal is forgotten, so that the allocation
-	 primitive asks for the growth again instead of skipping it until the next global GC
-	 (growthFailedSinceLastGlobalGCFor:)"
+	"Under a maxOldSpaceSize (vm parameter 67), growing old space for an object failed (here the
+	 OS refused; in the simulator a refusal by the limit itself signals its logError: first); an
+	 OutOfMemory handler then raises the limit, here to none, to retry: the refusal is forgotten,
+	 so that the allocation primitive asks for the growth again instead of skipping it until the
+	 next global GC (growthFailedSinceLastGlobalGCFor:).  Raising it to a higher limit forgets it
+	 too."
 
-	| numBytes |
+	| numBytes limit |
 	memory fullGC.
 	numBytes := memory growHeadroom * 2.
+	limit := memory segmentManager totalBytesInSegments + (memory growHeadroom * 8).
+	memory setMaxOldSpaceSize: limit.
+	self whileTheOSRefusesMemoryDo: [
+		self assert: (memory growOldSpaceByAtLeast: numBytes callingOperation: 'test') isNil ].
+	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+	memory setMaxOldSpaceSize: limit * 2.
+	self deny: (memory growthFailedSinceLastGlobalGCFor: numBytes).
 	self whileTheOSRefusesMemoryDo: [
 		self assert: (memory growOldSpaceByAtLeast: numBytes callingOperation: 'test') isNil ].
 	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
@@ -2163,4 +2172,30 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgAtMaxOldSpaceSizeLe
 	interpreter primitiveNewWithArg.
 	self deny: interpreter failed.
 	self assert: memory segmentManager totalBytesInSegments <= memory maxOldSpaceSize
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testSettingMaxOldSpaceSizeWithoutRaisingItKeepsARefusedGrowth [
+	"The OS refused to grow old space for an object; image code then writes vm parameter 67
+	 without raising the limit (the same 0, as code that saves and restores the parameter does,
+	 or a lower limit): the refusal is kept until the next global GC, so that an allocation
+	 primitive does not ask the OS again for what it just refused (it cleared the latch on every
+	 write: agy's review of workflow 5, gc A5)"
+
+	| numBytes |
+	memory fullGC.
+	numBytes := memory growHeadroom * 2.
+	self whileTheOSRefusesMemoryDo: [
+		self assert: (memory growOldSpaceByAtLeast: numBytes callingOperation: 'test') isNil ].
+	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+
+	memory setMaxOldSpaceSize: 0.
+	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+	memory setMaxOldSpaceSize: memory segmentManager totalBytesInSegments * 4.
+	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+	memory setMaxOldSpaceSize: memory segmentManager totalBytesInSegments * 2.
+	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+
+	memory fullGC.
+	self deny: (memory growthFailedSinceLastGlobalGCFor: numBytes)
 ]
