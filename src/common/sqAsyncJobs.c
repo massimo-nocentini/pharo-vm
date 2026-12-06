@@ -821,6 +821,27 @@ runSteps(Job *job, int worker, int *cancelSeen)
 	}
 }
 
+/* Pops an idle worker that may take jobs (index < targetThreads) and marks
+ * it woken; the others leave the stack parked, for async_configure.  Lock
+ * held. */
+static Worker *
+popIdle(void)
+{
+	while (idleTop) {
+		Worker *worker = idleTop;
+
+		idleTop = worker->nextIdle;
+		worker->nextIdle = NULL;
+		worker->idle = 0;
+		if (worker->index < targetThreads) {
+			worker->woken = 1;
+			return worker;
+		}
+		worker->parked = 1;
+	}
+	return NULL;
+}
+
 static void *
 workerMain(void *argument)
 {
@@ -846,6 +867,19 @@ workerMain(void *argument)
 				idleTop = self;
 			} else {
 				self->parked = 1;
+				/* A smaller pool parks this worker, but the job it just ran may
+				 * have queued the next job of its lane (laneAdvance), which no
+				 * submit announced: hand it to an idle worker below the new size.
+				 * Signalled under the lock, so nothing changes in between; no
+				 * worker needs making, since workerCount > self->index >=
+				 * targetThreads.  A busy one takes it when its job ends; with
+				 * threads: 0 none exists, and the image's stepper runs it. */
+				if (runHead) {
+					Worker *other = popIdle();
+
+					if (other)
+						pthread_cond_signal(&other->cond);
+				}
 			}
 			while (!self->woken)
 				pthread_cond_wait(&self->cond, &lock);
@@ -871,27 +905,6 @@ workerMain(void *argument)
 					LOCK();
 			}
 		} while (job);
-	}
-	return NULL;
-}
-
-/* Pops an idle worker that may take jobs (index < targetThreads) and marks
- * it woken; the others leave the stack parked, for async_configure.  Lock
- * held. */
-static Worker *
-popIdle(void)
-{
-	while (idleTop) {
-		Worker *worker = idleTop;
-
-		idleTop = worker->nextIdle;
-		worker->nextIdle = NULL;
-		worker->idle = 0;
-		if (worker->index < targetThreads) {
-			worker->woken = 1;
-			return worker;
-		}
-		worker->parked = 1;
 	}
 	return NULL;
 }

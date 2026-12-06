@@ -136,7 +136,7 @@ sleepUs(long us)
 
 /*** Kinds ***/
 
-enum { K_NOOP, K_COUNT, K_FAIL, K_SPIN, K_GATE, K_LANE, K_PROBE };
+enum { K_NOOP, K_COUNT, K_FAIL, K_SPIN, K_GATE, K_LANE, K_PROBE, K_HOLD };
 
 typedef struct Lane Lane;
 typedef struct {
@@ -154,6 +154,9 @@ typedef struct {
 	int released;
 	/* K_PROBE: what the step saw on its thread */
 	int stackOk, maskOk;
+	/* K_HOLD: answers DONE once open (its own gate); the worker of its last step */
+	volatile int open;
+	volatile int worker;
 } State;
 
 struct Lane {
@@ -257,6 +260,13 @@ testStep(void *data, const AsyncStepContext *ctx)
 		__atomic_sub_fetch(&lane->inside, 1, __ATOMIC_ACQ_REL);
 		return s->made >= s->steps ? ASYNC_STEP_DONE : ASYNC_STEP_MORE;
 	}
+	case K_HOLD:
+		__atomic_store_n(&s->worker, ctx->worker, __ATOMIC_RELEASE);
+		if (__atomic_load_n(&s->open, __ATOMIC_ACQUIRE) || async_cancelled(ctx))
+			return ASYNC_STEP_DONE;
+		if (ctx->worker >= 0)
+			sleepUs(50);
+		return ASYNC_STEP_MORE;
 	case K_PROBE: {
 #if ASYNC_THREADS && defined(__linux__)
 		pthread_attr_t attributes;
@@ -1006,6 +1016,94 @@ caseThreadsZeroAndBack(void)
 	endCase();
 }
 
+/* A smaller pool while a lane job runs on a worker that the new size parks:
+ * the next job of the lane, queued when that one finishes, must still run
+ * (an idle worker below the new size is woken), without any other submit */
+static void
+caseShrinkLane(void)
+{
+	AsyncOwner *owner = async_owner_new("test");
+	int placed = 0;
+
+	for (int attempt = 0; attempt < 50 && !placed; attempt++) {
+		State *x = newState(K_HOLD), *a = newState(K_HOLD), *b = newState(K_NOOP);
+		int64_t idX, idA, idB, deadline;
+		Rec recs[3];
+
+		x->worker = a->worker = -2;
+		threads(2);
+		idX = submit(owner, x, 0, NULL);
+		idA = submit(owner, a, 7, NULL);
+		idB = submit(owner, b, 7, NULL);	/* waits in lane 7 */
+		waitStarted(x);
+		waitStarted(a);
+		placed = __atomic_load_n(&a->worker, __ATOMIC_ACQUIRE) == 1;
+		if (placed) {
+			/* X ends on worker 0, which goes idle; then only worker 0 may take jobs */
+			__atomic_store_n(&x->open, 1, __ATOMIC_RELEASE);
+			CHECK_EQ(collect(recs, 1, 5000), 1);
+			threads(1);
+			/* A ends on worker 1, which parks: its lane queues B */
+			__atomic_store_n(&a->open, 1, __ATOMIC_RELEASE);
+			deadline = nowNs() + 2000000000LL;
+			while (async_state(idB, NULL, NULL) != ASYNC_DONE) {
+				if (nowNs() > deadline) {
+					fprintf(stderr, "asyncTest: %s: B still %d after 2 s (pending %d)\n",
+						currentCase, async_state(idB, NULL, NULL), async_pending());
+					CHECK(!"the lane's next job ran");
+				}
+				sleepUs(100);
+			}
+			CHECK_EQ(collect(recs, 2, 5000), 2);
+		} else {
+			__atomic_store_n(&x->open, 1, __ATOMIC_RELEASE);
+			__atomic_store_n(&a->open, 1, __ATOMIC_RELEASE);
+			CHECK_EQ(collect(recs, 3, 5000), 3);
+		}
+		CHECK_EQ(async_discard(idX), 1);
+		CHECK_EQ(async_discard(idA), 1);
+		CHECK_EQ(async_discard(idB), 1);
+	}
+	CHECK(placed);
+	async_owner_shutdown(owner);
+	releases = 0;
+	endCase();
+}
+
+/* threads: 0 while a lane job runs on a worker: when it finishes, its record
+ * is in the ring and the lane's next job is runnable (async_pending), so the
+ * image's stepper can run it after the drain; one slice does */
+static void
+caseSlicesLane(void)
+{
+	AsyncOwner *owner = async_owner_new("test");
+	State *a = newState(K_HOLD), *b = newState(K_NOOP);
+	int64_t idA, idB, keyA;
+	Rec recs[2];
+
+	threads(2);
+	idA = submit(owner, a, 7, &keyA);
+	idB = submit(owner, b, 7, NULL);
+	waitStarted(a);
+	CHECK_EQ(async_configure(0, -1), 0);
+	CHECK_EQ(async_run_slice(1000000), 0);		/* B waits in its lane */
+	CHECK_EQ(async_state(idB, NULL, NULL), ASYNC_QUEUED);
+	__atomic_store_n(&a->open, 1, __ATOMIC_RELEASE);
+	while (async_state(idA, NULL, NULL) != ASYNC_DONE)
+		sleepUs(100);
+	CHECK_EQ(drain(recs, 2), 1);
+	CHECK_EQ(recs[0].key, keyA);
+	CHECK(async_pending());
+	CHECK_EQ(async_run_slice(1000000), 0);
+	CHECK_EQ(async_state(idB, NULL, NULL), ASYNC_DONE);
+	CHECK_EQ(drain(recs, 2), 1);
+	CHECK_EQ(async_discard(idA), 1);
+	CHECK_EQ(async_discard(idB), 1);
+	async_owner_shutdown(owner);
+	releases = 0;
+	endCase();
+}
+
 static void
 caseThreadAttributes(void)
 {
@@ -1542,6 +1640,8 @@ static const Case cases[] = {
 	{ "shutdown", caseShutdown },
 	{ "wakeups", caseWakeups },
 	{ "threads-zero", caseThreadsZeroAndBack },
+	{ "shrink-lane", caseShrinkLane },
+	{ "slices-lane", caseSlicesLane },
 	{ "thread-attributes", caseThreadAttributes },
 	{ "call-masked", caseCallMasked },
 	{ "any-thread", caseAnyThread },
