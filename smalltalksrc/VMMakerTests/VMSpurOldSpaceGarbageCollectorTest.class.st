@@ -2001,6 +2001,26 @@ VMSpurOldSpaceGarbageCollectorTest >> testExplicitGCGivesBackNothingThatLeavesLe
 ]
 
 { #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testRaisingMaxOldSpaceSizeForgetsARefusedGrowth [
+	"The OS refused to grow old space for an object; an OutOfMemory handler then changes
+	 maxOldSpaceSize (vm parameter 67) to retry: the refusal is forgotten, so that the allocation
+	 primitive asks for the growth again instead of skipping it until the next global GC
+	 (growthFailedSinceLastGlobalGCFor:)"
+
+	| numBytes |
+	memory fullGC.
+	numBytes := memory growHeadroom * 2.
+	self whileTheOSRefusesMemoryDo: [
+		self assert: (memory growOldSpaceByAtLeast: numBytes callingOperation: 'test') isNil ].
+	self assert: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+
+	memory setMaxOldSpaceSize: 0.
+
+	self deny: (memory growthFailedSinceLastGlobalGCFor: numBytes).
+	self assert: (memory growOldSpaceByAtLeast: numBytes callingOperation: 'test') notNil
+]
+
+{ #category : 'tests' }
 VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgOldSpaceOnANegativeSizeLeavesTheStackAlone [
 	"basicNewTenured: -1 with free space in old space: the primitive fails with PrimErrBadArgument
 	 and leaves the stack alone (it pushed an empty instance, then failed, and the image's

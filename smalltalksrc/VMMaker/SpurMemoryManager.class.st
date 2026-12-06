@@ -12644,9 +12644,14 @@ SpurMemoryManager >> setLastSegment: segInfo [
 
 { #category : 'accessing' }
 SpurMemoryManager >> setMaxOldSpaceSize: limit [
+	"Set maxOldSpaceSize (vm parameter 67, --maxOldSpaceSize; 0: no limit).  A growth refused
+	 since the last global GC may succeed under the new limit: forget it (failedGrowthBytes,
+	 growthFailedSinceLastGlobalGCFor:), so that an allocation primitive tries it again (an
+	 OutOfMemory handler that raises the limit and retries)."
 	<api>
 	<var: #limit type: #usqInt>
 	maxOldSpaceSize := limit.
+	failedGrowthBytes := 0.
 	^0
 ]
 
