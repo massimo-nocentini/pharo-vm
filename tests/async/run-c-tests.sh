@@ -28,7 +28,10 @@
 #              while 2 threads that are not the pool's signal external
 #              semaphores, 1000 times with a pool job running (the jobs' child
 #              handler signals) and 1000 times without (the child runs an event
-#              check): no child may hang on requestMutex (Linux, macOS)
+#              check): no child may hang on requestMutex (Linux, macOS); then
+#              (glibc) 200 forks in which the child allocates nothing from
+#              its first fork handler to the end of its event check, and
+#              platform_semaphore_new answering NULL when an allocation fails
 #   wasm       emcc -m64 (wasm64, -sMEMORY64=2), ASYNC_THREADS 0, run by the
 #              node of --emsdk: the slice runner, deadlines, the same cases
 #   cross-win  compile only: clang --target=x86_64-w64-mingw32 and
