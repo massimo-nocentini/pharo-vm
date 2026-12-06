@@ -3239,6 +3239,154 @@ testCallouts(void)
 	printf("-- callouts: numbered, string, automatic, enumerate, nested, JIT = interpreter\n");
 }
 
+/* What a callout does to the codes while its scan is suspended (agy's
+   review of workflow 5, cbkit A1), and the answers that would pass for
+   something else (A5) */
+typedef struct {
+	int what;                    /* 1 compile 200 codes, 2 free the scan's code, 3 free every code, 4 answer `answer` */
+	int calls, answer;
+	int64_t self;
+	int64_t made[200];
+	int nMade;
+} Lifetime;
+
+static int
+lifetimeCallout(void *ctx, const pc_callout *c)
+{
+	Lifetime *l = ctx;
+	uint32_t info[16];
+	int k;
+
+	(void)c;
+	l->calls++;
+	if (l->calls != 1) {
+		return 0;
+	}
+	switch (l->what) {
+	case 1:
+		for (k = 0; k < 200; k++) {
+			char pattern[16];
+			pc_text p;
+
+			snprintf(pattern, sizeof pattern, "x%dy", k);
+			p = bytes(pattern);
+			l->made[l->nMade++] = comp(&p, 0, 0, 1, info);
+		}
+		return 0;
+	case 2:
+		pc_free(l->self);
+		for (k = 0; k < 20; k++) {
+			pc_text p = bytes("zzzz(z)");
+
+			l->made[l->nMade++] = comp(&p, 0, 0, 1, info);
+		}
+		return 0;
+	case 3:
+		pc_free_all();
+		for (k = 0; k < 20; k++) {
+			pc_text p = bytes("yyyy(y)");
+
+			l->made[l->nMade++] = comp(&p, 0, 0, 1, info);
+		}
+		return 0;
+	default:
+		return l->answer;
+	}
+}
+
+static int
+lifetimeScan(int64_t h, uint32_t noJit, Lifetime *l, uint32_t *buf, size_t units)
+{
+	uint32_t limits[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, headerIn[12] = { 0 };
+
+	limits[5] = noJit ? PC_L_NOJIT : 0;
+	return pc_scan_callouts(h, &(pc_text){ "one two three four", 18, 0, 0, 0 }, 0, 0, limits, 16, headerIn, buf, units,
+	                        lifetimeCallout, l);
+}
+
+static void
+testCalloutLifetimes(void)
+{
+	static const int answers[] = { -1, -2, -1001, -1003, -1006 };
+	uint32_t buf[12 + 16 * 2 * 3];
+	Lifetime l;
+	int64_t h;
+	int status, k, width, mode;
+	uint32_t noJit, pairs;
+	size_t live;
+
+	/* a fresh table of 64 slots, so that the compiles in the callout grow it */
+	pc_shutdown();
+	pc_init(UINT64_C(0xC0FFEE) + 1);
+	for (noJit = 0; noJit < 2; noJit++) {
+		/* the table grows from 64 slots while the scan is suspended (its
+		   array moves) */
+		{
+			uint64_t st[PC_STAT_SLOTS];
+
+			pc_stats(st);
+			check(st[0] == 0, "callouts: no live code before (%llu)", (unsigned long long)st[0]);
+		}
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		memset(&l, 0, sizeof l);
+		l.what = 1;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == PC_END && buf[0] == 2 && buf[3] == 3 && buf[12] == 0 && buf[13] == 7 && buf[18] == 8
+		      && buf[19] == 18 && l.nMade == 200 && isHandle(l.made[199]),
+		      "callouts (jit %d): 200 codes compiled in a callout, the scan goes on (%d, %u)", !noJit, status, buf[0]);
+		for (k = 0; k < l.nMade; k++) {
+			pc_free(l.made[k]);
+		}
+		pc_free(h);
+		/* the scan's own code freed in its callout: freed when the scan ends */
+		live = pc_test_tracker_live();
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		memset(&l, 0, sizeof l);
+		l.what = 2;
+		l.self = h;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == PC_END && buf[0] == 2 && buf[3] == 3 && buf[13] == 7 && buf[19] == 18,
+		      "callouts (jit %d): the scan's code freed in its callout, the scan goes on (%d, %u)", !noJit, status,
+		      buf[0]);
+		check(pc_handle_info(h, &width, &mode, &pairs) == PC_E_NOTFOUND, "callouts: the freed code's handle is stale");
+		for (k = 0; k < l.nMade; k++) {
+			pc_free(l.made[k]);
+		}
+		check(pc_test_tracker_live() == live, "callouts (jit %d): the freed code is freed at the end (%zu, was %zu)",
+		      !noJit, pc_test_tracker_live(), live);
+		/* every code freed in a callout */
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		memset(&l, 0, sizeof l);
+		l.what = 3;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == PC_END && buf[0] == 2 && buf[13] == 7 && buf[19] == 18,
+		      "callouts (jit %d): every code freed in a callout, the scan goes on (%d, %u)", !noJit, status, buf[0]);
+		check(pc_handle_info(h, &width, &mode, &pairs) == PC_E_NOTFOUND, "callouts: free-all: the handle is stale");
+		for (k = 0; k < l.nMade; k++) {
+			pc_free(l.made[k]);
+		}
+		check(pc_test_tracker_live() == live, "callouts (jit %d): free-all: freed at the end (%zu, was %zu)", !noJit,
+		      pc_test_tracker_live(), live);
+		/* answers that pcre2_match and the engine answer for something else end the scan as -37 */
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		for (k = 0; k < (int)(sizeof answers / sizeof answers[0]); k++) {
+			memset(&l, 0, sizeof l);
+			l.what = 4;
+			l.answer = answers[k];
+			status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+			check(status == PC_ERROR_CALLOUT && l.calls == 1, "callouts (jit %d): the answer %d ends the scan as -37 (%d)",
+			      !noJit, answers[k], status);
+		}
+		memset(&l, 0, sizeof l);
+		l.what = 4;
+		l.answer = -1000;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == -1000, "callouts (jit %d): the answer -1000 ends the scan with it (%d)", !noJit, status);
+		pc_free(h);
+	}
+	printf("-- callouts: codes compiled and freed inside a callout; answers -1, -2, -1001..-1006 as -37\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3299,6 +3447,7 @@ main(int argc, char **argv)
 	testMessages();
 	testUtf8();
 	testCallouts();
+	testCalloutLifetimes();
 	testStack(measure);
 	{
 		uint64_t s[PC_STAT_SLOTS];

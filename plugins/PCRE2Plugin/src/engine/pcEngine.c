@@ -190,9 +190,79 @@ pc_init(uint64_t seed)
 	return 0;
 }
 
-/* Frees the code of a removed slot and its accounting */
+/* The codes that a scan with callouts runs (agy's review of workflow 5,
+   cbkit A1).  A callout may compile (the table grows: its array moves) or
+   free codes (release, primFreeAll, a finalization), the scan's own among
+   them, while PCRE2 is suspended in that scan's code on the operation's
+   stack.  So such a scan matches with a copy of its slot, and its code
+   stays in this list, one node on the scan's own stack, until it returns:
+   a free of a code in the list removes its slot (the handle is stale at
+   once) but keeps the code and its JIT memory until the last scan of it
+   ends.  The scans without callouts never call out, and are not listed. */
+typedef struct pcBusy {
+	struct pcBusy *next;
+	void *code;
+	int doomed;             /* freed while running: the last scan of the code frees it */
+	pc_slot removed;        /* the removed slot, when doomed */
+} pcBusy;
+
+static pcBusy *busyCodes;
+
+static void freeCodeNow(const pc_slot *slot);
+
+/* Frees the code of a removed slot and its accounting, or leaves that to
+   the end of the scans with callouts that run it */
 static void
 freeCode(const pc_slot *slot)
+{
+	pcBusy *b;
+
+	for (b = busyCodes; b != NULL; b = b->next) {
+		if (b->code == slot->code) {
+			b->doomed = 1;
+			b->removed = *slot;
+			return;
+		}
+	}
+	freeCodeNow(slot);
+}
+
+static void
+busyBegin(pcBusy *node, void *code)
+{
+	node->code = code;
+	node->doomed = 0;
+	node->next = busyCodes;
+	busyCodes = node;
+}
+
+static void
+busyEnd(pcBusy *node)
+{
+	pcBusy **link, *b;
+
+	for (link = &busyCodes; *link != NULL; link = &(*link)->next) {
+		if (*link == node) {
+			*link = node->next;
+			break;
+		}
+	}
+	if (!node->doomed) {
+		return;
+	}
+	/* another scan of the same code still runs: the free is its own */
+	for (b = busyCodes; b != NULL; b = b->next) {
+		if (b->code == node->code) {
+			b->doomed = 1;
+			b->removed = node->removed;
+			return;
+		}
+	}
+	freeCodeNow(&node->removed);
+}
+
+static void
+freeCodeNow(const pc_slot *slot)
 {
 	compiledBytes -= slot->chargedBytes;
 	jitBytes -= slot->jitBytes;
@@ -941,6 +1011,14 @@ calloutAround(void *data, const pc_callout *c)
 	leave();
 	rc = e->fn(e->ctx, c);
 	enter();
+	/* a negative answer ends the match with that code, but not one that
+	   pcre2_match or this engine answer for something else (agy's review
+	   of workflow 5, cbkit A5): no match and partial (not errors: the end
+	   would pass for a search that found nothing), and the engine's misuse
+	   codes (the plugin would take them for its own failures) */
+	if (rc == PCRE2_ERROR_NOMATCH || rc == PCRE2_ERROR_PARTIAL || (rc <= PC_E_NOTFOUND && rc >= PC_E_ALIAS)) {
+		rc = PC_ERROR_CALLOUT;
+	}
 	pc_tracker.cap = cap;
 	pc_tracker.peak = peak > pc_tracker.peak ? peak : pc_tracker.peak;
 	pc_tracker.refused = refused;
@@ -1006,6 +1084,8 @@ scanWith(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
          uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits, engineCallout *callout)
 {
 	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	pc_slot copy;
+	pcBusy busy;
 	pc_scan_args args;
 	pc_scan_out out;
 	pc_limits lim;
@@ -1020,6 +1100,14 @@ scanWith(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
 	}
 	if (bufUnits < need) {
 		return PC_E_BUFFER;
+	}
+	if (callout != NULL) {
+		/* the callouts may move the table or free the code (busyCodes):
+		   this scan reads a copy, and its code stays until it returns (a
+		   scan with callouts never writes its slot: no BIGSTACK) */
+		copy = *slot;
+		slot = &copy;
+		busyBegin(&busy, copy.code);
 	}
 	enter();
 	t0 = pc_now_us();
@@ -1100,6 +1188,9 @@ done:
 	buf[8] = 0;	/* the resume flag: reserved, always 0 (SPEC section 10) */
 	buf[9] = out.retries;
 	buf[10] = buf[11] = 0;
+	if (callout != NULL) {
+		busyEnd(&busy);
+	}
 	leave();
 	return status;
 }

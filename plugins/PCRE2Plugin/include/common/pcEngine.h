@@ -235,7 +235,8 @@ typedef struct {
 } pc_callout;
 
 /* What a callout answers PCRE2: 0 go on, > 0 fail here (backtrack), < 0 end
-   the match with that code (PCRE2_ERROR_CALLOUT -37 for an aborted one) */
+   the match with that code (PCRE2_ERROR_CALLOUT -37 for an aborted one);
+   -1 (no match), -2 (partial) and the misuse codes PC_E_* end it with -37 */
 typedef int (*pc_callout_fn)(void *ctx, const pc_callout *callout);
 #define PC_ERROR_CALLOUT (-37)
 
