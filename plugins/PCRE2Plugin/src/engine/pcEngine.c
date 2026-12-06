@@ -1055,6 +1055,12 @@ pc_scratch(size_t bytes)
 	return malloc(bytes != 0 ? bytes : 1);
 }
 
+PC_API int
+pc_scratch_fits(size_t bytes)
+{
+	return (uint64_t)bytes <= transientBudget;
+}
+
 PC_API void
 pc_scratch_free(void *p)
 {

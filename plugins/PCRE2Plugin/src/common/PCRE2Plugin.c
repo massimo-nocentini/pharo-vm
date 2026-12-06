@@ -665,7 +665,8 @@ typedef struct {
 	uint32_t lim[PC_LIMIT_WORDS], headerIn[PC_HEADER_WORDS];
 	uint32_t *records;      /* need units, the op's */
 	int status;
-	int written;            /* the records reached the buffer */
+	int written;            /* the records (or the header of none) reached the buffer */
+	int budget;             /* the copy and the records were over the transient budget */
 	cbk_op *op;
 } ScanOp;
 
@@ -770,10 +771,31 @@ scanBody(cbk_op *op, void *state)
 	sqInt buffer;
 
 	s->op = op;
-	s->copy = pc_scratch(bytes);
-	s->records = pc_scratch(s->need * sizeof *s->records);
+	/* the copy and the records count against the transient budget, as the
+	   widened and guarded copies of a scan do (agy's review of workflow 5,
+	   cbkit A8) */
+	if (!pc_scratch_fits(bytes + s->need * sizeof *s->records)) {
+		s->copy = s->records = NULL;
+		s->budget = 1;
+	} else {
+		s->copy = pc_scratch(bytes);
+		s->records = pc_scratch(s->need * sizeof *s->records);
+	}
 	if (s->copy == NULL || s->records == NULL) {
-		s->status = -48;        /* PCRE2_ERROR_NOMEMORY, before anything is matched */
+		/* PCRE2_ERROR_NOMEMORY, before anything is matched: a header of no
+		   records (never the records of an earlier call) is the answer's */
+		s->status = -48;
+		buffer = cbk_destination(op, 0);
+		if (!cbk_aborting(op) && interpreterProxy->isWords(buffer)
+		    && (size_t)interpreterProxy->byteSizeOf(buffer) >= PC_HEADER_WORDS * 4) {
+			uint32_t *header = interpreterProxy->firstIndexableField(buffer);
+
+			memset(header, 0, PC_HEADER_WORDS * 4);
+			header[1] = (uint32_t)s->from;
+			header[3] = s->max != 0 ? (uint32_t)((s->need - PC_HEADER_WORDS) / (2 * (size_t)s->max)) : 0;
+			header[4] = s->budget ? PC_H_BUDGET : 0;
+			s->written = 1;
+		}
 	} else {
 		if (bytes != 0) {
 			memcpy(s->copy, s->text.units, bytes);

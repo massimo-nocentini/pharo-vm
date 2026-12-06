@@ -262,6 +262,8 @@ PC_API int     pc_callout_enumerate(int64_t handle, uint32_t *out, size_t cap, s
 /* C memory for the glue (which never calls malloc: rule R1): a scan with
    callouts' copy of its subject and its records; NULL when there is none */
 PC_API void   *pc_scratch(size_t bytes);
+/* whether bytes of the plugin's own per-call copies fit the transient budget */
+PC_API int     pc_scratch_fits(size_t bytes);
 PC_API void    pc_scratch_free(void *p);
 
 /* The argument checks of pc_compile, pc_scan and pc_substitute alone, in
