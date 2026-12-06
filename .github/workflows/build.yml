@@ -2180,13 +2180,16 @@ jobs:
           $image = @(Get-ChildItem "$env:RUNNER_TEMP\batteries\*.image")[0]
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\home", "$env:RUNNER_TEMP\clones" | Out-Null
           $env:HOME = "$env:RUNNER_TEMP\home"
+          $env:USERPROFILE = "$env:RUNNER_TEMP\home"
           $env:CLONE_DIR = "$env:RUNNER_TEMP\clones"
           $vm = "$env:RUNNER_TEMP\vm"
           $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
           Push-Location $image.DirectoryName
           $out = & "$vm\PharoConsole.exe" --headless $image.FullName --no-default-preferences st "$env:GITHUB_WORKSPACE\tests\libgit2\https-clone.st"
+          $status = $LASTEXITCODE
           Pop-Location
           $out
+          if ($status -ne 0) { "PharoConsole.exe exited with $status"; exit $status }
           $layout = @($out | Where-Object { $_ -match '^HttpsClone layout' })
           "Windows ${{ matrix.arch }}: $layout" | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
           if ($layout.Count -ne 1) { exit 1 }
