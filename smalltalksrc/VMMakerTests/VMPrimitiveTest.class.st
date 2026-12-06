@@ -5624,12 +5624,12 @@ VMPrimitiveTest >> testPrimitiveVMParameterRefusesASmallIntegerThatNoDoubleHolds
 
 { #category : 'tests - primitiveVMParameter' }
 VMPrimitiveTest >> testPrimitiveVMParameterRefusingAHeapGrowthRatioAllocatesNothing [
-	"A refused ratio fails before the primitive boxes the previous one as its answer (1.0e300 is
+	"A refused ratio fails before the primitive boxes the previous one as its answer (1.0e-300 is
 	 no SmallFloat64, and in 32 bits every Float is boxed)"
 
 	| argument start |
 	self installFloatClass.
-	memory setHeapGrowthToSizeGCRatio: 1.0e300.
+	self assert: (memory setHeapGrowthToSizeGCRatio: 1.0e-300) equals: 0.
 	argument := memory floatObjectOf: Float nan.
 	interpreter push: memory nilObject.
 	interpreter push: (memory integerObjectOf: 55).
@@ -5642,5 +5642,25 @@ VMPrimitiveTest >> testPrimitiveVMParameterRefusingAHeapGrowthRatioAllocatesNoth
 	self assert: interpreter failed.
 	self assert: interpreter primFailCode equals: PrimErrBadArgument.
 	self assert: memory freeStart equals: start.
-	self assert: memory getHeapGrowthToSizeGCRatio equals: 1.0e300
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 1.0e-300
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesAHeapGrowthRatioBeyondTheLargestFloat [
+	"The ratio is a C float: 1.0e39, finite as a double, became +infinity when the VM stored it,
+	 and then no scavenge ran a global GC (agy's review of workflow 5, gc A4)"
+
+	self assert: (self setHeapGrowthRatioParameterTo: 1.0e39).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25.
+	self assert: (self setHeapGrowthRatioParameterTo: Float fmax).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterSetsTheLargestFloatHeapGrowthRatio [
+	"3.4028234663852886e38 (FLT_MAX) is the largest ratio that the C float holds"
+
+	self deny: (self setHeapGrowthRatioParameterTo: 3.4028234663852886e38).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 3.4028234663852886e38
 ]

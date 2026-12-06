@@ -12561,9 +12561,14 @@ SpurMemoryManager >> setHeapGrowthToSizeGCRatio: aDouble [
 	"Set vm parameter 55, the growth of the heap since the last global GC, as a fraction of its
 	 size then, beyond which a scavenge runs a global GC (sufficientSpaceAfterGC:).  Answer 0, or
 	 PrimErrBadArgument, leaving the ratio as it was, if aDouble is negative, infinite or NaN: with
-	 a negative ratio every scavenge ran a global GC, with NaN none did."
+	 a negative ratio every scavenge ran a global GC, with NaN none did.  The ratio is a C float
+	 (heapGrowthToSizeGCRatio): a finite double beyond the largest float (3.4028234663852886e38,
+	 FLT_MAX) became +infinity when stored (e.g. 1.0e39 or 1.0e300), and then no scavenge ran a
+	 global GC either: refuse it too (the simulator, which keeps the ratio as a double, refuses it
+	 as well)."
 	<var: #aDouble type: #double>
-	(aDouble >= 0.0 and: [ aDouble - aDouble = 0.0 ]) ifFalse: [ ^ PrimErrBadArgument ].
+	(aDouble >= 0.0 and: [ aDouble - aDouble = 0.0 and: [ aDouble <= 3.4028234663852886e38 ] ])
+		ifFalse: [ ^ PrimErrBadArgument ].
 	heapGrowthToSizeGCRatio := aDouble.
 	^0
 ]
