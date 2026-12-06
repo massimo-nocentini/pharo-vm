@@ -123,7 +123,8 @@ CBK_INTERNAL int cbk_backend(void);
    cbk_return_pending), CBK_RUN_DONE (*result is the body's answer;
    cbk_finished() is the operation until cbk_release()), or CBK_RUN_FAILED
    with the primitive's failure set: PrimErrUnsupported (no backend),
-   PrimErrBadArgument (not an op, or a bad wideProto), PrimErrNotFound (an
+   PrimErrBadArgument (not an op, a bad wideProto, or destinations of a
+   live op that the kind's destinationsValid refuses), PrimErrNotFound (an
    id of a closed operation or of an earlier session), PrimErrInappropriate
    (an op of another kind or handle, no request pending, or a mismatched
    answer number), PrimErrCallbackError (an answer the request does not

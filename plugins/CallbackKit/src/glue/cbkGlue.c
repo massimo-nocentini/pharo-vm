@@ -778,9 +778,14 @@ makeBuffers(const cbk_kind_config *k, sqInt op)
 /* Whether op.buffers holds the kind's count of objects that are no
    forwarders: objects of a pointers, bytes or words format (the usual
    destinations: one or two proxy calls each), SmallIntegers or SmallFloat64s
-   (a Character destination is refused too) */
+   (a Character destination is refused too); then whether the kind's own
+   check (destinationsValid) accepts them for the operation c: the image ran
+   since the last send and may have stored into op.buffers or changed its
+   objects (a read-only Array, a ByteArray in place of the wide prototype),
+   which the sinks on the kit's stack, where isOopImmutable is not allowed
+   (R-K2), would write into.  VM stack only. */
 static int
-destinationsOk(const cbk_kind_config *k, sqInt op)
+destinationsOk(const cbk_kind_config *k, sqInt op, cbk_op *c)
 {
 	sqInt buffers, d;
 	int n, i;
@@ -790,7 +795,7 @@ destinationsOk(const cbk_kind_config *k, sqInt op)
 	}
 	n = bitCount(k->destinations);
 	buffers = vm->fetchPointerofObject(CBK_OP_BUFFERS, op);
-	if (vm->slotSizeOf(buffers) != n || !vm->isPointers(buffers)) {
+	if (!vm->isPointers(buffers) || vm->slotSizeOf(buffers) != n) {
 		return 0;
 	}
 	for (i = 0; i < n; i++) {
@@ -799,7 +804,7 @@ destinationsOk(const cbk_kind_config *k, sqInt op)
 			return 0;
 		}
 	}
-	return 1;
+	return k->destinationsValid == NULL || k->destinationsValid(cbk_state(c), (int64_t)buffers);
 }
 
 /* The op object back to a fresh one, but for its id (a closed op keeps its
@@ -942,8 +947,11 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 		    || (uint64_t)vm->integerValueOf(seqOop) != (seq & (uint64_t)SMALLINTEGER_MAX)) {
 			return failRun(PrimErrInappropriate);
 		}
-		if (!destinationsOk(k, op)) {
-			return failRun(PrimErrBadArgument);	/* forwarders: the VM follows them and retries */
+		if (!destinationsOk(k, op, c)) {
+			/* forwarders: the VM follows them and retries; anything else
+			   the kind refuses reaches the image as PrimErrBadArgument, the
+			   op still pending (its close aborts it) */
+			return failRun(PrimErrBadArgument);
 		}
 		opObject = op;		/* (the wide class of the answer) */
 		rc = valueOf(c, vm->fetchPointerofObject(CBK_OP_ANSWER, op), accept, &answer);
@@ -1045,7 +1053,9 @@ cbk_primitive_close(void)
 		   first (cbk_set_lifo_group) */
 		return vm->primitiveFailFor(PrimErrInappropriate);
 	}
-	opObject = op;
+	/* the body unwinds on op's stack and its sinks read op.buffers: unless
+	   they pass the resume's check, it sees no destination at all (nil) */
+	opObject = destinationsOk(cbk_core_kind(c), op, c) ? op : 0;
 	result = cbk_core_close(c);
 	opObject = 0;
 	dropReferences(op);

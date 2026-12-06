@@ -622,9 +622,8 @@ checkDestination(const Units *u, size_t min)
    instantiate of classFloat with a size other than 2 fails, and a
    WideSymbol is never empty) */
 static int
-wideProtoAt(int i, sqInt *cls)
+wideProtoOf(sqInt oop, sqInt *cls)
 {
-	sqInt oop = arg(i);
 	Units u;
 
 	if (!unitsOf(oop, 0, 1, &u) || u.units != 0) {
@@ -632,6 +631,12 @@ wideProtoAt(int i, sqInt *cls)
 	}
 	*cls = interpreterProxy->fetchClassOf(oop);
 	return *cls != interpreterProxy->classFloat() && *cls != interpreterProxy->classString();
+}
+
+static int
+wideProtoAt(int i, sqInt *cls)
+{
+	return wideProtoOf(arg(i), cls);
 }
 
 static uint32_t
@@ -1258,12 +1263,55 @@ typedef struct {
 	uint32_t out[8];
 } PrepareOp;
 
+/* A words destination as wordsAt and checkDestination take it: a mutable
+   WordArray of at least units */
+static int
+wordsDestinationOk(sqInt oop, size_t units)
+{
+	Units u;
+
+	return unitsOf(oop, 0, 1, &u) && interpreterProxy->isMemberOf(oop, (char *)"WordArray")
+	       && !interpreterProxy->isOopImmutable(oop) && u.units >= units;
+}
+
+/* The destinations of a live step operation, before its resume (VM stack):
+   what primitiveStep's first send accepted, checked again because the image
+   ran in between (a block may store into op.buffers or make an object
+   read-only): values exactly a mutable Array with room for the batch (maxRows
+   x the columns), header a mutable WordArray of at least 10 units, the wide
+   prototype as wideProtoAt takes it (nil refused).  The sinks on the kit's
+   stack keep their own cheap checks (R-K2: no isOopImmutable there). */
+static int
+stepDestinationsValid(const void *state, int64_t buffers)
+{
+	const StepOp *s = state;
+	sqInt values = interpreterProxy->fetchPointerofObject(0, (sqInt)buffers);
+	sqInt header = interpreterProxy->fetchPointerofObject(1, (sqInt)buffers);
+	sqInt cls;
+
+	return isArray(values) && !interpreterProxy->isOopImmutable(values)
+	       && (uint64_t)interpreterProxy->slotSizeOf(values) >= (uint64_t)s->l.maxRows * (uint64_t)s->ncols
+	       && wordsDestinationOk(header, 10)
+	       && wideProtoOf(interpreterProxy->fetchPointerofObject(2, (sqInt)buffers), &cls);
+}
+
+/* The destination of a live prepare operation (info, as primitivePrepare's
+   first send accepted it), before its resume (VM stack) */
+static int
+prepareDestinationsValid(const void *state, int64_t buffers)
+{
+	(void)state;
+	return wordsDestinationOk(interpreterProxy->fetchPointerofObject(0, (sqInt)buffers), 8);
+}
+
 /* destinations: step's values (argument 1), header (4) and wideProto (5);
    prepare's info words (5) */
 static const cbk_kind_config stepKind = {
-	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0
+	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0, stepDestinationsValid
 };
-static const cbk_kind_config prepareKind = { "SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0 };
+static const cbk_kind_config prepareKind = {
+	"SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, prepareDestinationsValid
+};
 static const cbk_kind_config *const kitKinds[2] = { &stepKind, &prepareKind };
 
 /* Whether the last operation started took the SQL buffer it was given */

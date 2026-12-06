@@ -169,6 +169,15 @@ typedef struct {
 	uint32_t destinations;	/* bit i set: argument i (0-based, the receiver not counted)
 				   is a destination, kept in op.buffers (SPEC 5.2) */
 	int timed;		/* keep cbk_image_us from the start (else cbk_set_timed) */
+	/* The glue's check of the destinations of a live operation, on the VM's
+	   stack before each resume (the image ran in between and may have
+	   replaced or changed them): 1 when the objects of op.buffers (buffers,
+	   an oop) are still what the primitive's first send accepted (classes,
+	   mutability, sizes), given the plugin's state of op; else 0, and the
+	   resend fails with PrimErrBadArgument without resuming.  NULL: the
+	   kit's own check only (no forwarder, an object format).  It may use any
+	   proxy call (it never runs on the kit's stack). */
+	int (*destinationsValid)(const void *state, int64_t buffers);
 } cbk_kind_config;
 
 #ifdef __cplusplus

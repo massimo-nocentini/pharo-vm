@@ -74,9 +74,9 @@ typedef struct {
 	size_t copied;
 } CallState;
 
-static const cbk_kind_config smallKind = { "core small", 64 * 1024, sizeof(CallState), 0, 0 };
-static const cbk_kind_config timedKind = { "core timed", 64 * 1024, sizeof(CallState), 0, 1 };
-static const cbk_kind_config otherKind = { "core other", 128 * 1024, sizeof(CallState), 0, 0 };
+static const cbk_kind_config smallKind = { "core small", 64 * 1024, sizeof(CallState), 0, 0, NULL };
+static const cbk_kind_config timedKind = { "core timed", 64 * 1024, sizeof(CallState), 0, 1, NULL };
+static const cbk_kind_config otherKind = { "core other", 128 * 1024, sizeof(CallState), 0, 0, NULL };
 
 static int
 returnSeven(cbk_op *op, void *s)
@@ -427,7 +427,7 @@ typedef struct {
 	int onStack;
 } ThreadState;
 
-static const cbk_kind_config threadKind = { "core thread", 64 * 1024, sizeof(ThreadState), 0, 0 };
+static const cbk_kind_config threadKind = { "core thread", 64 * 1024, sizeof(ThreadState), 0, 0, NULL };
 
 static int
 threadBody(cbk_op *op, void *s)
@@ -477,7 +477,7 @@ typedef struct {
 	int status;
 } DeepState;
 
-static const cbk_kind_config deepKind = { "core deep", 4 * 1024 * 1024, sizeof(DeepState), 0, 0 };
+static const cbk_kind_config deepKind = { "core deep", 4 * 1024 * 1024, sizeof(DeepState), 0, 0, NULL };
 
 static int
 deepen(cbk_op *op, DeepState *st, int64_t remaining)
@@ -1085,7 +1085,32 @@ testSink(void)
 	fake_set_slot(fake_slot(op, OP_BUFFERS), 0, values);	/* (the VM's following) */
 	a = fake_call(pSink, 6, args);
 	CHECK(a.value == op, "followed: resumed");
-	fake_call(pClose, 1, &op);
+	/* destinations the image changed while the block ran (the kind's
+	   destinationsValid): refused before the resume, nothing written; the
+	   op stays pending, and its close sees no destination */
+	{
+		sqInt roValues = fake_new(fakeArray, 12), small = fake_new(fakeArray, 2), before = fake_slot(values, 5);
+
+		fake_set_immutable(roValues, 1);
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, roValues);
+		fake_set_slot(op, OP_ANSWER, fake_int(6));
+		fake_set_slot(op, OP_ANSWER_SEQ, fake_slot(op, OP_SEQ));
+		a = fake_call(pSink, 6, args);
+		CHECK(a.code == PrimErrBadArgument && fake_slot(roValues, 5) == fakeNil && cbk_core_live() == 1,
+		      "a read-only Array put in op.buffers: PrimErrBadArgument, nothing written, the op pending (%ld)",
+		      (long)a.code);
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, small);
+		a = fake_call(pSink, 6, args);
+		CHECK(a.code == PrimErrBadArgument && fake_slot(small, 1) == fakeNil,
+		      "an Array too small for the batch: PrimErrBadArgument (%ld)", (long)a.code);
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, fake_bytes(fakeByteArray, "12345678901234567890", 20));
+		a = fake_call(pSink, 6, args);
+		CHECK(a.code == PrimErrBadArgument, "a ByteArray in place of the Array: PrimErrBadArgument (%ld)", (long)a.code);
+		fake_set_slot(fake_slot(op, OP_BUFFERS), 0, roValues);
+		a = fake_call(pClose, 1, &op);
+		CHECK(a.returned && cbk_core_live() == 0 && fake_slot(roValues, 5) == fakeNil && fake_slot(values, 5) == before
+		      && fake_protocol_errors() == 0, "closed with refused destinations: freed, nothing written");
+	}
 	/* an allocation failure in the sink: the sink aborts the op, the
 	   primitive fails, the op is freed */
 	op = fake_op();
@@ -1252,7 +1277,7 @@ testProbeAndInfo(void)
 	   a VM: Emscripten) declares its kinds in its own file: this file is
 	   one; the test plugin's info keeps its own 7 kinds */
 	{
-		static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0 };
+		static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0, NULL };
 		static const cbk_kind_config *const otherPluginKinds[1] = { &otherPluginKind };
 
 		cbk_declare_kinds(otherPluginKinds, 1);
@@ -1273,7 +1298,7 @@ testProbeAndInfo(void)
 /* A primitive of this test with a body that breaks R-K2: the fake VM must
    see it */
 typedef struct { int x; } PlantState;
-static const cbk_kind_config plantKind = { "planted", 64 * 1024, sizeof(PlantState), 0, 0 };
+static const cbk_kind_config plantKind = { "planted", 64 * 1024, sizeof(PlantState), 0, 0, NULL };
 extern struct VirtualMachine *plantVM;
 struct VirtualMachine *plantVM;
 
@@ -1340,7 +1365,7 @@ glueTests(void)
 		{
 			/* another builtin plugin of the same kit copy declares its kinds:
 			   the test plugin's info keeps its own (the Emscripten case) */
-			static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0 };
+			static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0, NULL };
 			static const cbk_kind_config *const otherPluginKinds[1] = { &otherPluginKind };
 
 			cbk_declare_kinds(otherPluginKinds, 1);

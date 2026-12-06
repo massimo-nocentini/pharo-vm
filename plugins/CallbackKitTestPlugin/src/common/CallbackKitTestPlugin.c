@@ -613,13 +613,27 @@ probeBody(cbk_op *op, void *s)
 
 /*** Kinds ***/
 
-static const cbk_kind_config callNKind = { "test callN", STACK_SIZE, sizeof(CallNState), 0, 0 };
-static const cbk_kind_config callArgsKind = { "test callArgs", STACK_SIZE, sizeof(CallArgsState), 0, 0 };
-static const cbk_kind_config nestKind = { "test nest", STACK_SIZE, sizeof(NestState), 0, 0 };
-static const cbk_kind_config depthKind = { "test depth", STACK_SIZE, sizeof(DepthState), 0, 0 };
-static const cbk_kind_config sinkKind = { "test sink", STACK_SIZE, sizeof(SinkState), 1u << 1, 0 };
-static const cbk_kind_config wrongThreadKind = { "test wrong thread", STACK_SIZE, sizeof(WrongThreadState), 0, 0 };
-static const cbk_kind_config probeKind = { "test probe step", STACK_SIZE, sizeof(ProbeState), (1u << 1) | (1u << 4), 0 };
+static const cbk_kind_config callNKind = { "test callN", STACK_SIZE, sizeof(CallNState), 0, 0, NULL };
+static const cbk_kind_config callArgsKind = { "test callArgs", STACK_SIZE, sizeof(CallArgsState), 0, 0, NULL };
+static const cbk_kind_config nestKind = { "test nest", STACK_SIZE, sizeof(NestState), 0, 0, NULL };
+static const cbk_kind_config depthKind = { "test depth", STACK_SIZE, sizeof(DepthState), 0, 0, NULL };
+/* The sink's destination before a resume (VM stack): still a mutable
+   Array of at least n slots, as primitiveSink's first send accepted it */
+static int
+sinkDestinationsValid(const void *state, int64_t buffers)
+{
+	const SinkState *st = state;
+	sqInt values = interpreterProxy->fetchPointerofObject(0, (sqInt)buffers);
+
+	return isArray(values) && !interpreterProxy->isOopImmutable(values)
+	       && (int64_t)interpreterProxy->slotSizeOf(values) >= st->n;
+}
+
+static const cbk_kind_config sinkKind = {
+	"test sink", STACK_SIZE, sizeof(SinkState), 1u << 1, 0, sinkDestinationsValid
+};
+static const cbk_kind_config wrongThreadKind = { "test wrong thread", STACK_SIZE, sizeof(WrongThreadState), 0, 0, NULL };
+static const cbk_kind_config probeKind = { "test probe step", STACK_SIZE, sizeof(ProbeState), (1u << 1) | (1u << 4), 0, NULL };
 static const cbk_kind_config *const allKinds[] = {
 	&callNKind, &callArgsKind, &nestKind, &depthKind, &sinkKind, &wrongThreadKind, &probeKind
 };
