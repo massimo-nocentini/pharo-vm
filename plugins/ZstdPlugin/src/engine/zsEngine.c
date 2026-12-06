@@ -77,6 +77,13 @@ typedef struct ZsChunk {
 	unsigned char data[];
 } ZsChunk;
 
+/* A job of a stream as the VM thread knows it: its id and its place in the
+ * stream's order */
+typedef struct ZsJobRef {
+	int64_t id;
+	uint64_t seq;
+} ZsJobRef;
+
 typedef struct ZsStream {
 	int64_t handle;
 	int decompressor;
@@ -86,7 +93,7 @@ typedef struct ZsStream {
 	size_t unit;		/* input per step (compressor), output per step (decompressor) */
 	/* the steps' (one at a time) */
 	ZsChunk *filling;
-	uint64_t doneSeq;	/* the jobs that ended well, in order */
+	uint64_t doneSeq;	/* the jobs that ended well, in order (atomic: trimJobs reads it on the VM thread) */
 	int64_t produced;	/* output bytes made */
 	size_t frameLeft;	/* a decompressor's last answer of ZSTD_decompressStream: 0 at the end of a frame */
 	int64_t contextHeld;	/* the size of the zstd context counted in held */
@@ -94,7 +101,7 @@ typedef struct ZsStream {
 	/* the VM thread's */
 	uint64_t submittedSeq;
 	int endSubmitted;
-	int64_t *jobs;		/* ids of the jobs submitted that may not have ended */
+	ZsJobRef *jobs;		/* the jobs submitted that may not have ended */
 	int jobCount, jobCapacity;
 	/* shared */
 	int failed;		/* atomic: 0, or the code of the first failure */
@@ -698,21 +705,26 @@ zs_decompressor_new(int64_t maxOutput, int windowLogMax)
 	return handle;
 }
 
-/* Drops the ids of the stream's jobs that ended (VM thread).  A job that
- * ended CANCELLED or FAILED breaks the stream: its input is lost (a step
- * breaks the stream when it sees the cancel, but the core ends a job that
- * is cancelled between two of its steps without another step) */
+/* Drops the stream's jobs that ended (VM thread).  A job that ended
+ * CANCELLED or FAILED breaks the stream: its input is lost (a step breaks
+ * the stream when it sees the cancel, but the core ends a job that is
+ * cancelled while queued or between two of its steps without another
+ * step).  A job whose id the core no longer knows was discarded after its
+ * end (AsyncJobs discards a cancelled or failed job at once): it ended
+ * well only when doneSeq reached its place (its last step stores doneSeq
+ * before the core marks it done) */
 static void
 trimJobs(ZsStream *stream)
 {
 	int kept = 0;
 
 	for (int i = 0; i < stream->jobCount; i++) {
-		int state = async_state(stream->jobs[i], NULL, NULL);
+		int state = async_state(stream->jobs[i].id, NULL, NULL);
 
 		if (state == ASYNC_QUEUED || state == ASYNC_RUNNING)
 			stream->jobs[kept++] = stream->jobs[i];
-		else if (state == ASYNC_CANCELLED || state == ASYNC_FAILED)
+		else if (state == ASYNC_CANCELLED || state == ASYNC_FAILED
+		         || (state < 0 && LOAD(&stream->doneSeq) < stream->jobs[i].seq))
 			breakStream(stream, ZS_E_BROKEN);
 	}
 	stream->jobCount = kept;
@@ -812,7 +824,7 @@ zs_stream_submit(int64_t handle, const void *bytes, size_t size, int end, int64_
 		return ZS_E_BROKEN;
 	if (stream->jobCount == stream->jobCapacity) {
 		int capacity = stream->jobCapacity ? 2 * stream->jobCapacity : 4;
-		int64_t *grown = realloc(stream->jobs, (size_t)capacity * sizeof *grown);
+		ZsJobRef *grown = realloc(stream->jobs, (size_t)capacity * sizeof *grown);
 
 		if (!grown)
 			return ZS_E_NOMEM;
@@ -840,7 +852,9 @@ zs_stream_submit(int64_t handle, const void *bytes, size_t size, int end, int64_
 		return id;
 	}
 	stream->submittedSeq += 1;
-	stream->jobs[stream->jobCount++] = id;
+	stream->jobs[stream->jobCount].id = id;
+	stream->jobs[stream->jobCount].seq = job->seq;
+	stream->jobCount++;
 	if (end)
 		stream->endSubmitted = 1;
 	return id;
@@ -911,7 +925,7 @@ zs_stream_free(int64_t handle)
 		return 1;
 	}
 	for (int i = 0; i < stream->jobCount; i++)
-		async_cancel(stream->jobs[i]);
+		async_cancel(stream->jobs[i].id);
 	stream->jobCount = 0;
 	if (!submitClose(stream)) {
 		/* no close job (no memory, too many jobs, the owner closing): its
@@ -938,7 +952,7 @@ enterStep(ZsJob *job, const AsyncStepContext *ctx)
 
 	if (LOAD(&stream->failed))
 		return ZS_E_BROKEN;
-	if (job->seq != stream->doneSeq + 1)
+	if (job->seq != LOAD(&stream->doneSeq) + 1)
 		/* an earlier job ended without its work done (cancelled while queued) */
 		return failStep(stream, ZS_E_BROKEN);
 	if (async_cancelled(ctx)) {
@@ -958,7 +972,7 @@ jobDone(ZsJob *job, const AsyncStepContext *ctx)
 	if ((error = countContext(stream)))
 		return failStep(stream, error);
 	async_set_progress(ctx, stream->produced);
-	stream->doneSeq = job->seq;
+	STORE(&stream->doneSeq, job->seq);
 	return ASYNC_STEP_DONE;
 }
 

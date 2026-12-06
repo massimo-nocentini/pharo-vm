@@ -590,6 +590,36 @@ caseCancel(void)
 }
 
 /* A 1 GiB bomb: 1 GiB of zeros in a frame of a few KiB stops at the cap */
+/* A queued job cancelled, its end delivered and discarded (as AsyncJobs
+ * discards a cancelled job at once): the next submit is refused with
+ * ZS_E_BROKEN, not accepted to fail one job later (agy's review of
+ * workflow 4, A2: trimJobs saw no state for the discarded id) */
+static void
+caseCancelQueuedDiscarded(void)
+{
+	size_t n = 1 << 20;
+	unsigned char *in = makeData(2, n, 61);
+	int64_t h = zs_compressor_new(19, 0, 0, -1), first, second, next;
+	int state;
+
+	currentCase = "cancel queued, discarded";
+	first = zs_stream_submit(h, in, n, 0, 1);
+	second = zs_stream_submit(h, in, n, 0, 2);
+	CHECK(first > 0 && second > 0, "two jobs submitted");
+	CHECK(async_cancel(second) == 1, "cancel the second (queued)");
+	state = waitJob(second, NULL);	/* (its end delivered, then discarded) */
+	CHECK(state == ASYNC_CANCELLED, "the second ends cancelled (%d)", state);
+	CHECK(async_state(second, NULL, NULL) < 0, "and is discarded");
+	next = zs_stream_submit(h, in, 1000, 1, 3);
+	CHECK(next == ZS_E_BROKEN, "the submit after it refused with ZS_E_BROKEN (%lld)", (long long)next);
+	if (next > 0)
+		waitJob(next, NULL);
+	waitJob(first, NULL);
+	zs_stream_free(h);
+	free(in);
+	printf("   (cancel queued, discarded: the next submit refused with ZS_E_BROKEN)\n");
+}
+
 static void
 caseBomb(void)
 {
@@ -979,6 +1009,7 @@ unit(void)
 	caseWindow();
 	caseBroken();
 	caseCancel();
+	caseCancelQueuedDiscarded();
 	caseBomb();
 	caseBudget();
 	caseTake();
