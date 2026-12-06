@@ -871,7 +871,7 @@ StackInterpreterPrimitives >> primitiveDoNamedPrimitiveWithArgs [
 	 e.g. ContextPart>>tryNamedPrimitiveIn: aCompiledMethod for: aReceiver withArgs: arguments"
 
 	<var: #addr declareC: 'void (*addr)()'>
-	| argumentArray arraySize methodArg methodHeader moduleName functionName moduleLength functionLength spec addr primRcvr isArray |
+	| argumentArray arraySize methodArg methodHeader moduleName functionName moduleLength functionLength spec addr primRcvr isArray entry contextReceiver |
 	metaAccessorDepth := -2.
 	"See checkForAndFollowForwardedPrimitiveState"
 	argumentArray := self stackTop.
@@ -922,41 +922,41 @@ StackInterpreterPrimitives >> primitiveDoNamedPrimitiveWithArgs [
 	addr = 0 ifTrue: [ metaAccessorDepth := -2 ].
 	addr = 0 ifTrue: [ ^ self primitiveFailFor: -1 ]. "could not find function; answer generic failure (see below)"
 
-	"Cannot fail this primitive from now on.  Can only fail the external primitive."
-	tempOop := objectMemory
-		           eeInstantiateClassIndex: ClassArrayCompactIndex
-		           format: objectMemory arrayFormat
-		           numSlots: 4.
-	objectMemory
-		storePointerUnchecked: 0
-		ofObject: tempOop
-		withValue: (argumentArray := self popStack);
-		storePointerUnchecked: 1
-		ofObject: tempOop
-		withValue: (primRcvr := self popStack);
-		storePointerUnchecked: 2 ofObject: tempOop withValue: self popStack;
-		"the method"storePointerUnchecked: 3
-		ofObject: tempOop
-		withValue: self popStack. "the context receiver"
-	self push: primRcvr. "replace context receiver with actual receiver"
+	"The failure code below restores the arguments of this primitive, which the external
+	 primitive replaces on the stack.  They are kept in two entries of metaPrimitiveRoots,
+	 which the GC traces and updates (the primitive may call back, and the callback may run
+	 the GC and this primitive again).  No room for them (meta primitives nested more than
+	 MetaPrimitiveMaxDepth entries deep) is the only failure from now on, other than the
+	 external primitive's."
+	entry := self metaPrimitiveFreeEntryFor: 2.
+	entry + 2 > MetaPrimitiveMaxDepth ifTrue: [
+		metaAccessorDepth := -2.
+		^ self primitiveFailFor: PrimErrLimitExceeded negated ].
+	primRcvr := self stackValue: 1.
+	contextReceiver := self stackValue: 3.
+	self pop: 4; push: primRcvr. "replace context receiver with actual receiver"
 	argumentCount := arraySize.
 	1 to: arraySize do: [ :index | 
 		self push:
 			(objectMemory fetchPointer: index - 1 ofObject: argumentArray) ].
+	"the argument array in the topmost entry (see isMetaPrimitiveEntryOfTheCaller:)"
+	self pushMetaPrimitiveEntry: entry with: methodArg with: contextReceiver.
+	self pushMetaPrimitiveEntry: entry + 1 with: argumentArray with: primRcvr.
 	self callExternalPrimitive: addr.
 	self successful ifFalse: [ "If primitive failed, then restore state for failure code"
 		self pop: arraySize + 1.
-		self push: (objectMemory fetchPointer: 3 ofObject: tempOop).
-		self push: (objectMemory fetchPointer: 2 ofObject: tempOop).
-		self push: (objectMemory fetchPointer: 1 ofObject: tempOop).
-		self push: (objectMemory fetchPointer: 0 ofObject: tempOop).
+		self push: (metaPrimitiveRoots at: entry * 2 + 1). "the context receiver"
+		self push: (metaPrimitiveRoots at: entry * 2). "the method"
+		self push: (metaPrimitiveRoots at: entry * 2 + 3). "the receiver"
+		self push: (metaPrimitiveRoots at: entry * 2 + 2). "the argument array"
 		argumentCount := 3.
 		"Must reset primitiveFunctionPointer for checkForAndFollowForwardedPrimitiveState"
 		primitiveFunctionPointer := #primitiveDoNamedPrimitiveWithArgs.
 		"Hack.  A nil prim error code (primErrorCode = 1) is interpreted by the image
 		  as meaning this primitive is not implemented.  So to pass back nil as an error
 		  code we use -1 to indicate generic failure."
-		primFailCode = 1 ifTrue: [ primFailCode := -1 ] ]
+		primFailCode = 1 ifTrue: [ primFailCode := -1 ] ].
+	metaPrimitiveDepth := entry
 ]
 
 { #category : 'control primitives' }
@@ -966,7 +966,7 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 	 If this primitive fails, arrange that its error code is a negative integer, to
 	 distinguish between this failing and the primitive it invokes failing."
 
-	| argumentArray arraySize index primIdx savedNumArgs rcvr savedTempOop savedTempOop2 |
+	| argumentArray arraySize index primIdx savedNumArgs rcvr mirrorReceiver entry |
 	"See checkForAndFollowForwardedPrimitiveState"
 	metaAccessorDepth := -2.
 	(argumentCount between: 2 and: 3) ifFalse: [
@@ -986,11 +986,24 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 		primitiveFunctionPointer := #primitiveDoPrimitiveWithArgs.
 		^ self primitiveFailFor: PrimErrBadIndex negated ].
 
+	"The failure code below restores the arguments of this primitive (and the actual receiver
+	 of the three arg form), which the primitive it runs replaces on the stack.  They are kept
+	 in this activation's entry of metaPrimitiveRoots, which the GC traces and updates (the
+	 primitive may allocate, run the GC, call back, or run 118 or 218 itself), not in C locals
+	 nor in tempOop, which another activation would overwrite.  Find room for the entry before
+	 changing the stack; a quick primitive cannot fail and needs none."
+	self isPrimitiveFunctionPointerAnIndex
+		ifTrue: [ entry := -1 ]
+		ifFalse: [
+			entry := self metaPrimitiveFreeEntryFor: 1.
+			entry + 1 > MetaPrimitiveMaxDepth ifTrue: [
+				primitiveFunctionPointer := #primitiveDoPrimitiveWithArgs.
+				^ self primitiveFailFor: PrimErrLimitExceeded negated ] ].
+
 	"Pop primIndex and argArray, then push args in place..."
 	(savedNumArgs := argumentCount) = 3
 		ifTrue: [ "...and receiver if the three arg form"
-			savedTempOop2 := tempOop2.
-			tempOop2 := self stackValue: 3. "actual receiver"
+			mirrorReceiver := self stackValue: 3. "actual receiver"
 			rcvr := self stackValue: 2. "receiver for primitive"
 			(objectMemory isOopForwarded: rcvr) ifTrue: [
 				rcvr := objectMemory followForwarded: rcvr ].
@@ -998,7 +1011,9 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 				pop: 4;
 				"use first arg as receiver"
 				push: rcvr ]
-		ifFalse: [ self pop: 2 ].
+		ifFalse: [
+			mirrorReceiver := ConstZero. "unused; any oop the GC can trace"
+			self pop: 2 ].
 	argumentCount := arraySize.
 	index := 1.
 	[ index <= arraySize ] whileTrue: [
@@ -1008,17 +1023,8 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 
 	self isPrimitiveFunctionPointerAnIndex ifTrue: [
 		self executeQuickPrimitive.
-		tempOop2 := savedTempOop2.
 		^ nil ].
-	"We use tempOop instead of pushRemappableOop:/popRemappableOop here because in
-	 the Cogit primitiveEnterCriticalSection, primitiveSignal, primitiveResume et al longjmp back
-	 to either the interpreter or machine code, depending on the process activated.  So if we're
-	 executing one of these primitives, control won't actually return here and the matching
-	 popRemappableOop: wouldn't occur, potentially overflowing the remap buffer.
-	 Note that while recursion could occur (nil tryPrimitive: 118 withArgs: #(118 #(110 #())))
-	 it counts as shooting oneself in the foot."
-	savedTempOop := tempOop.
-	tempOop := argumentArray. "prim might alloc/gc"
+	self pushMetaPrimitiveEntry: entry with: argumentArray with: mirrorReceiver.
 
 	"Run the primitive (sets primFailCode)"
 	"See checkForAndFollowForwardedPrimitiveState"
@@ -1029,14 +1035,78 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 		self pop: arraySize.
 		savedNumArgs = 3 ifTrue: [
 			rcvr := self stackTop.
-			self stackTopPut: tempOop2.
-			tempOop2 := savedTempOop2.
+			self stackTopPut: (metaPrimitiveRoots at: entry * 2 + 1). "the actual receiver"
 			self push: rcvr ].
 		self pushInteger: primIdx.
-		self push: tempOop.
+		self push: (metaPrimitiveRoots at: entry * 2). "the argument array"
 		primitiveFunctionPointer := #primitiveDoPrimitiveWithArgs.
-		argumentCount := savedNumArgs.
-		tempOop := savedTempOop ]
+		argumentCount := savedNumArgs ].
+	"In the CoInterpreter a primitive that switches processes or activates a method (e.g.
+	 primitiveWait, primitivePerform) may not return here; metaPrimitiveFreeEntryFor: drops the
+	 entry it leaves."
+	metaPrimitiveDepth := entry
+]
+
+{ #category : 'control primitives' }
+StackInterpreterPrimitives >> dropMetaPrimitiveEntriesOfAbandonedActivations [
+	"Drop the topmost entries of metaPrimitiveRoots above metaPrimitiveFloor that are not of the
+	 activation calling the new one (see metaPrimitiveFreeEntryFor:), and answer the new count."
+	<inline: false>
+	[ metaPrimitiveDepth > metaPrimitiveFloor and: [
+		(self isMetaPrimitiveEntryOfTheCaller: metaPrimitiveDepth - 1) not ] ]
+		whileTrue: [ metaPrimitiveDepth := metaPrimitiveDepth - 1 ].
+	^ metaPrimitiveDepth
+]
+
+{ #category : 'control primitives' }
+StackInterpreterPrimitives >> isMetaPrimitiveEntryOfTheCaller: entry [
+	"Answer if entry, the topmost entry of metaPrimitiveRoots, may be that of the activation of
+	 118 that calls the new activation of a meta primitive as its primitive.  That one pushed the
+	 elements of its argument array (the first oop of the entry), and they are the arguments of
+	 the new activation: same count (argumentCount, 2 or 3, which the raw slot count of the
+	 header holds), and the last one on top of the stack.
+	 An entry of 218 (its argument array is in the topmost of its two entries) is never that of
+	 the caller: a named primitive reaches a meta primitive only through a callback, which moves
+	 metaPrimitiveFloor.
+	 The test may keep an entry that is gone (it costs an entry), never drop a live one."
+	<inline: true>
+	^ (objectMemory isArray: (metaPrimitiveRoots at: entry * 2))
+	  and: [ (objectMemory rawNumSlotsOf: (metaPrimitiveRoots at: entry * 2)) = argumentCount
+	  and: [ (objectMemory fetchPointer: argumentCount - 1 ofObject: (metaPrimitiveRoots at: entry * 2)) = self stackTop ] ]
+]
+
+{ #category : 'control primitives' }
+StackInterpreterPrimitives >> metaPrimitiveFreeEntryFor: numEntries [
+	"Answer the index of the first free entry of metaPrimitiveRoots for a new activation of the
+	 meta primitive primitiveDoPrimitiveWithArgs (118, one entry) or primitiveDoNamedPrimitiveWithArgs
+	 (218, two entries); the caller fails if there is no room for numEntries entries from it
+	 (MetaPrimitiveMaxDepth).  Call it before changing the stack.
+	 The entries above metaPrimitiveFloor are of the activations since the innermost callback,
+	 and the topmost is alive only if its activation is calling this one (118 running 118 or 218
+	 directly).  An activation that never returned, because its primitive switched processes or
+	 activated a method in the CoInterpreter (both leave the C frames of the primitives for good),
+	 left its entry behind: drop those entries (dropMetaPrimitiveEntriesOfAbandonedActivations).
+	 Without nesting there is no entry above the floor.  The caller's entry is the last pushed
+	 (metaPrimitiveLastPush): take the topmost entry for it then, without a look at it, unless
+	 there is no room; one left behind may be taken so too, and stays until there is no room.
+	 So this is two loads and a compare, or three loads and three compares with a caller."
+	<inline: true>
+	^ (metaPrimitiveDepth > metaPrimitiveFloor and: [
+		   metaPrimitiveDepth ~= metaPrimitiveLastPush or: [
+			   metaPrimitiveDepth + numEntries > MetaPrimitiveMaxDepth ] ])
+		ifTrue: [ self dropMetaPrimitiveEntriesOfAbandonedActivations ]
+		ifFalse: [ metaPrimitiveDepth ]
+]
+
+{ #category : 'control primitives' }
+StackInterpreterPrimitives >> pushMetaPrimitiveEntry: entry with: oop0 with: oop1 [
+	"Fill entry, an index from metaPrimitiveFreeEntryFor:, with two oops the failure code of the
+	 meta primitive restores, and make it the topmost entry, so that the GC traces and updates
+	 the oops."
+	<inline: true>
+	metaPrimitiveRoots at: entry * 2 put: oop0.
+	metaPrimitiveRoots at: entry * 2 + 1 put: oop1.
+	metaPrimitiveLastPush := metaPrimitiveDepth := entry + 1
 ]
 
 { #category : 'control primitives' }
@@ -4009,7 +4079,7 @@ StackInterpreterPrimitives >> ptEnterInterpreterFromCallback: aPointer [
 	<returnTypeC: #sqInt>
 	<var: #aPointer type: #'void *'>
 	<var: #vmCallbackContext type: #'VMCallbackContext *'>
-	<var: #primitiveState declareC: 'sqInt primitiveState[5]'>
+	<var: #primitiveState declareC: 'sqInt primitiveState[7]'>
 	
 	| vmCallbackContext suspendedProcess primitiveState |
 	
@@ -4034,13 +4104,19 @@ StackInterpreterPrimitives >> ptEnterInterpreterFromCallback: aPointer [
 	 a method with a small frame may have filled 16 of the 17 slots past the receiver of a
 	 small context when it calls the primitive, and newMethod (below) takes the last one.
 	 0: the next outer state, 1: the VMCallbackContext, 2: argumentCount, 3: primFailCode,
-	 4: metaAccessorDepth"
-	self cCode: [] inSmalltalk: [ primitiveState := CArrayAccessor on: (Array new: 5) ].
+	 4: metaAccessorDepth, 5: metaPrimitiveDepth, 6: metaPrimitiveFloor.
+	 The entries of metaPrimitiveRoots below the new floor are of the meta primitives (118 and
+	 218) that are below this callback: the callback's own start above them, so that a meta
+	 primitive of the callback does not take them for entries of activations that are gone."
+	self cCode: [] inSmalltalk: [ primitiveState := CArrayAccessor on: (Array new: 7) ].
 	primitiveState at: 0 put: (self cCoerceSimple: callbackPrimitiveStates to: #sqInt).
 	primitiveState at: 1 put: (self cCoerceSimple: vmCallbackContext to: #sqInt).
 	primitiveState at: 2 put: argumentCount.
 	primitiveState at: 3 put: primFailCode.
 	primitiveState at: 4 put: metaAccessorDepth.
+	primitiveState at: 5 put: metaPrimitiveDepth.
+	primitiveState at: 6 put: metaPrimitiveFloor.
+	metaPrimitiveFloor := metaPrimitiveDepth.
 	callbackPrimitiveStates := primitiveState.
 	self saveCStackStateForCallbackContext: vmCallbackContext.
 	"The callback starts with no primitive failure pending (e.g. activateCoggedNewMethod:
@@ -4095,7 +4171,9 @@ StackInterpreterPrimitives >> ptExitInterpreterToCallback: aPointer [
 		callbackPrimitiveStates := self cCoerceSimple: (primitiveState at: 0) to: #'sqInt *'.
 		argumentCount := primitiveState at: 2.
 		primFailCode := primitiveState at: 3.
-		metaAccessorDepth := primitiveState at: 4 ].
+		metaAccessorDepth := primitiveState at: 4.
+		metaPrimitiveDepth := primitiveState at: 5.
+		metaPrimitiveFloor := primitiveState at: 6 ].
 	
 	self siglong: vmCallbackContext trampoline jmp: 1.
 

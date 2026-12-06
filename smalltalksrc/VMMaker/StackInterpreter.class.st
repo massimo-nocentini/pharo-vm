@@ -193,6 +193,9 @@ maxExtSemTabSizeSet
 metaAccessorDepth
 	- Spur, the accessor depth of a primitive being invoked by one of the meta primitive primitives, primitiveDoPrimitiveWithArgs and primitiveDoNamedPrimitiveWithArgs
 
+metaPrimitiveRoots metaPrimitiveDepth metaPrimitiveFloor metaPrimitiveLastPush
+	- the state of the activations of the meta primitives primitiveDoPrimitiveWithArgs (118) and primitiveDoNamedPrimitiveWithArgs (218) that their failure code restores: one entry per activation of 118 and two per activation of 218, metaPrimitiveDepth of them, each two oops in metaPrimitiveRoots (which the GC traces and updates).  metaPrimitiveLastPush is the depth after the last activation pushed its entries (see metaPrimitiveFreeEntryFor:).  Entries below metaPrimitiveFloor are of activations below the innermost callback (ptEnterInterpreterFromCallback: saves and ptExitInterpreterToCallback: restores both counts)
+
 callbackPrimitiveStates
 	- the innermost of the primitive states saved by ptEnterInterpreterFromCallback: (argumentCount, primFailCode and metaAccessorDepth of a primitive that calls back into the image), each a small array on the C stack of its ptEnterInterpreterFromCallback: that also points to the next outer one; ptExitInterpreterToCallback: restores and unlinks it
 
@@ -370,6 +373,10 @@ Class {
 		'tempOop',
 		'tempOop2',
 		'metaAccessorDepth',
+		'metaPrimitiveRoots',
+		'metaPrimitiveDepth',
+		'metaPrimitiveFloor',
+		'metaPrimitiveLastPush',
 		'callbackPrimitiveStates',
 		'theUnknownShort',
 		'imageFloatsBigEndian',
@@ -428,6 +435,7 @@ Class {
 		'MaxJumpBuf',
 		'MaxPrimitiveIndex',
 		'MaxQuickPrimitiveIndex',
+		'MetaPrimitiveMaxDepth',
 		'MethodHeaderArgCountShift',
 		'MethodHeaderFlagBitPosition',
 		'MethodHeaderTempCountShift',
@@ -589,7 +597,10 @@ If ffi is put as a separate header, slang will sort the header and put it outsid
 			, (MaxJumpBuf + 1) printString , ' */]';
 		var: #suspendedMethods
 		declareC: 'usqInt suspendedMethods[MaxJumpBuf + 1 /* '
-			, (MaxJumpBuf + 1) printString , ' */]'.
+			, (MaxJumpBuf + 1) printString , ' */]';
+		var: #metaPrimitiveRoots
+		declareC: 'sqInt metaPrimitiveRoots[MetaPrimitiveMaxDepth * 2 /* '
+			, (MetaPrimitiveMaxDepth * 2) printString , ' */]'.
 
 	self
 		declareCAsUSqLong:
@@ -979,6 +990,7 @@ StackInterpreter class >> initializeMiscConstants [
 	MaxExternalPrimitiveTableSize := 4096. "entries"
 
 	MaxJumpBuf := 32. "max. callback depth"
+	MetaPrimitiveMaxDepth := 16. "entries for the nesting of the meta primitives 118 (one each) and 218 (two) (see metaPrimitiveRoots)"
 	FailImbalancedPrimitives := InitializationOptions at: #FailImbalancedPrimitives ifAbsentPut: [true].
 
 	ReturnToInterpreter := 1. "setjmp/longjmp code."
@@ -3995,6 +4007,11 @@ StackInterpreter >> checkInterpreterIntegrity [
 	tempOop2 = 0 ifFalse:
 		[(objectMemory checkOopIntegrity: tempOop2 named: 'tempOop2') ifFalse:
 			[flags := flags + 64]].
+	0 to: metaPrimitiveDepth * 2 - 1 do:
+		[:i|
+		 ((objectMemory isNonImmediate: (metaPrimitiveRoots at: i))
+		  and: [(objectMemory checkOopIntegrity: (metaPrimitiveRoots at: i) named: 'metaPrimitiveRoots' index: i) not]) ifTrue:
+			[flags := flags + 64]].
 
 	"Callback support - check suspended callback list"
 	1 to: jmpDepth do:
@@ -5130,11 +5147,17 @@ StackInterpreter >> elementsPerPrintOopLine [
 StackInterpreter >> emptyTheCalloutChain [
 	"A snapshot taken inside a same-thread callout saved the chain of the processes suspended in
 	 callouts (special object SuspendedProcessInCallout, linked through NextLinkIndex by
-	 pushSameThreadCalloutSuspendedProcess:). Their C frames do not exist in this session, so the
-	 chain is stale: start empty, and unlink its processes too, since addLastLink:toList: expects
-	 the NextLinkIndex of a process that the image resumes to be nil. The walk stops at anything
-	 that cannot be a Process, and terminates on a cycle (each link is nil once visited).
-	 nil needs no store check, wherever the special objects array and the processes are."
+	 pushSameThreadCalloutSuspendedProcess:). Their C frames (the callout's, and the primitive's
+	 that called back) do not exist in this session, so the chain is stale: start empty.
+	 Such a process cannot go on meaningfully: its suspended context still holds the callout's
+	 receiver and arguments and, on top, the method that ptEnterInterpreterFromCallback: pushed,
+	 so if the image resumed it, the callout would answer that CompiledMethod and the process
+	 would run on from there. What the image can do with it is terminate it, which runs its
+	 unwind blocks (its suspendedContext is kept for that). Unlink the processes all the same,
+	 so that the run queue and the semaphore lists stay sound whatever the image does with them:
+	 addLastLink:toList: expects the NextLinkIndex of a process it links to be nil. The walk
+	 stops at anything that cannot be a Process, and terminates on a cycle (each link is nil once
+	 visited). nil needs no store check, wherever the special objects array and the processes are."
 	<inline: false>
 	| process next |
 	process := objectMemory splObj: SuspendedProcessInCallout.
@@ -7580,6 +7603,8 @@ StackInterpreter >> initialize [
 	highestRunnableProcessPriority := 0.
 	nextWakeupUsecs := 0.
 	tempOop := tempOop2 := theUnknownShort := 0.
+	metaPrimitiveDepth := metaPrimitiveFloor := metaPrimitiveLastPush := 0.
+	metaPrimitiveRoots := CArrayAccessor on: (Array new: MetaPrimitiveMaxDepth * 2 withAll: 0).
 	maxStacksToPrint := 0.
 	pendingFinalizationSignals := 0.
 	globalSessionID := 0.
@@ -9187,7 +9212,19 @@ StackInterpreter >> mapInterpreterOops [
 		[tempOop := objectMemory remapObj: tempOop].
 	(tempOop2 ~= 0
 	 and: [objectMemory shouldRemapOop: tempOop2]) ifTrue:
-		[tempOop2 := objectMemory remapObj: tempOop2]
+		[tempOop2 := objectMemory remapObj: tempOop2].
+	self mapMetaPrimitiveRoots
+]
+
+{ #category : 'object memory support' }
+StackInterpreter >> mapMetaPrimitiveRoots [
+	"Map the oops of the activations of the meta primitives 118 and 218 (see metaPrimitiveRoots)."
+	<inline: true>
+	0 to: metaPrimitiveDepth * 2 - 1 do:
+		[:i| | oop |
+		 oop := metaPrimitiveRoots at: i.
+		 (objectMemory shouldRemapOop: oop) ifTrue:
+			[metaPrimitiveRoots at: i put: (objectMemory remapObj: oop)]]
 ]
 
 { #category : 'object memory support' }
@@ -9517,6 +9554,11 @@ StackInterpreter >> markAndTraceInterpreterOops: fullGCFlag [
 	self traceProfileState.
 	tempOop = 0 ifFalse: [objectMemory markAndTrace: tempOop].
 	tempOop2 = 0 ifFalse: [objectMemory markAndTrace: tempOop2].
+	"The state of the activations of the meta primitives 118 and 218 (see metaPrimitiveRoots)"
+	0 to: metaPrimitiveDepth * 2 - 1 do:
+		[:i|
+		 oop := metaPrimitiveRoots at: i.
+		 (objectMemory isImmediate: oop) ifFalse: [objectMemory markAndTrace: oop]].
 
 	"V3 memory manager support"
 	1 to: objectMemory remapBufferCount do:

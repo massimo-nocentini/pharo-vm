@@ -931,7 +931,9 @@ CoInterpreter >> ceActivateFailingPrimitiveMethod: aPrimitiveMethod [
 	 activate as appropriate.  Enter either the interpreter or machine
 	 code depending on whether aPrimitiveMethod has been or is still
 	 cogged.  Note that we could always interpret but want the efficiency
-	 of executing machine code if it is available."
+	 of executing machine code if it is available.
+	 The retry below may run the scavenger and then the full GC, which can move the
+	 method, so aPrimitiveMethod is stale after it: use newMethod, which the GC updates."
 
 	<api>
 	| methodHeader result |
@@ -940,12 +942,12 @@ CoInterpreter >> ceActivateFailingPrimitiveMethod: aPrimitiveMethod [
 	"If we're on Spur, retry the primitive, if appropriate,
 	 returning if successful after retry."
 	self retryPrimitiveOnFailure.
-	self successful ifTrue: [ 
+	self successful ifTrue: [
 		result := self stackTop.
 		self stackTopPut: instructionPointer.
 		self push: result.
 		self callEnilopmart: #ceEnterCogCodePopReceiverReg ].
-	methodHeader := self rawHeaderOf: aPrimitiveMethod.
+	methodHeader := self rawHeaderOf: newMethod.
 	(self isCogMethodReference: methodHeader)
 		ifTrue: [ self activateCoggedNewMethod: false ]
 		ifFalse: [ self activateNewMethod ]
