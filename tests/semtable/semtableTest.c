@@ -19,6 +19,10 @@
  * into the grown table, none written into the freed one, none lost or repeated by a
  * drain that ran while it was being signalled.
  *
+ * First, with the table at its largest, indices outside it (0, negative ones, ones past
+ * its end, ones that wrap to a valid index when truncated to 32 bits, the extremes of
+ * the 64-bit sqInt) must answer 0 and deliver nothing.
+ *
  *   semtableTest [rounds [threads]]     defaults 300 and 2
  *
  * Exit status 0 when every round delivers every signal, 1 otherwise.  The sanitizers
@@ -27,6 +31,7 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,6 +125,39 @@ resetTable(void)
 	ioSetMaxExtSemTableSize(FirstSize);
 }
 
+/* Indices outside the table answer 0 and deliver nothing.  Answers the number of
+ * failures. */
+static int
+checkOutOfRange(void)
+{
+	static const sqInt indices[] = {
+		0, -1, -2, -((sqInt)1 << 32) + 3, (sqInt)INT64_MIN, (sqInt)INT64_MIN + 1,
+		LastSize + 1, LastSize + 2, ((sqInt)1 << 31) + 1, ((sqInt)1 << 32) + 1,
+		((sqInt)1 << 32) + 5, ((sqInt)1 << 32) + LastSize, (sqInt)INT64_MAX
+	};
+	int k, i, failures = 0;
+
+	resetTable();
+	ioSetMaxExtSemTableSize(LastSize);
+	memset(delivered, 0, sizeof delivered);
+	for (k = 0; k < (int)(sizeof indices / sizeof indices[0]); k++) {
+		sqInt answer = signalSemaphoreWithIndex(indices[k]);
+
+		if (answer != 0) {
+			fprintf(stderr, "signalSemaphoreWithIndex(%lld) answered %lld, not 0\n",
+					(long long)indices[k], (long long)answer);
+			failures++;
+		}
+	}
+	doSignalExternalSemaphores(LastSize);
+	for (i = 1; i <= LastSize; i++)
+		if (delivered[i]) {
+			fprintf(stderr, "out-of-range indices delivered %ld signals to index %d\n", delivered[i], i);
+			failures++;
+		}
+	return failures;
+}
+
 /* Waits until the signallers have signalled a few more times, so that every grow
  * finds them inside signalSemaphoreWithIndex, and drains the requests meanwhile. */
 static void
@@ -141,7 +179,7 @@ main(int argc, char **argv)
 	pthread_t *threads = calloc(nthreads, sizeof(pthread_t)), pollerThread;
 	Sender *senders = calloc(nthreads, sizeof(Sender));
 	long totalSent = 0;
-	int round, t, g, i, bad = 0;
+	int round, t, g, i, bad = 0, outOfRange;
 
 	if (!threads || !senders || rounds < 1 || nthreads < 1) {
 		fprintf(stderr, "usage: %s [rounds [threads]]\n", argv[0]);
@@ -149,6 +187,7 @@ main(int argc, char **argv)
 	}
 	ioVMThread = ioCurrentOSThread();
 	ioInitExternalSemaphores();
+	bad = outOfRange = checkOutOfRange();
 
 	for (round = 0; round < rounds && !bad; round++) {
 		resetTable();
@@ -195,6 +234,6 @@ main(int argc, char **argv)
 	}
 	printf("semtableTest: %d rounds, %d signalling threads, %d grows each (%d to %d entries), %ld drains, %ld signals: %s\n",
 			round, nthreads, Grows, FirstSize, LastSize, atomic_load(&drains), totalSent,
-			bad ? "LOST OR MISPLACED SIGNALS" : "all delivered");
+			outOfRange ? "OUT-OF-RANGE INDICES SIGNALLED" : bad ? "LOST OR MISPLACED SIGNALS" : "all delivered");
 	return bad ? 1 : 0;
 }

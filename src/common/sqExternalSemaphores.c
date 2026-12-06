@@ -221,21 +221,25 @@ restoreSignalMask(sigset_t *savedMask)
 /* Signal the external semaphore with the given index.  Answer non-zero on
  * success, zero otherwise.  This function is (should be) thread-safe;
  * multiple threads may attempt to signal the same semaphore without error.
- * An index of zero should be and is silently ignored.
+ * An index of zero should be and is silently ignored; a negative one, or one past
+ * the table, is refused.  The index is compared as an sqInt, before it is narrowed
+ * to the int that indexes the table: 2^32 + 1 must not wrap to 1.
  */
 
 sqInt
 signalSemaphoreWithIndex(sqInt index)
 {
-	int i = index - 1;
+	int i;
 
 #if !defined(_WIN32)
 	sigset_t savedMask;
 #endif
 
 	/* An index of zero should be and is silently ignored. */
-	if (i < 0)
+	if (index <= 0) {
+		assert(index == 0);
 		return 0;
+	}
 
 #if !defined(_WIN32)
 	blockAsynchronousSignals(&savedMask);
@@ -245,13 +249,14 @@ signalSemaphoreWithIndex(sqInt index)
 	/* The table's size and address are read under requestMutex: the VM thread may be
 	 * growing it (ioSetMaxExtSemTableSize). */
 	assert(index <= numSignalRequests);
-	if (i >= numSignalRequests) {
+	if (index > numSignalRequests) {
 		requestMutex->signal(requestMutex);
 #if !defined(_WIN32)
 		restoreSignalMask(&savedMask);
 #endif
 		return 0;
 	}
+	i = (int)(index - 1);
 
 	sqLowLevelMFence();
 	incrementRequests(&signalRequests[i]);
