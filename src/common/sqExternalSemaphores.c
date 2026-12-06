@@ -91,13 +91,19 @@ static void restoreSignalMask(sigset_t *savedMask);
 
 /* The table grows on the VM thread at start-up and whenever the image enlarges its
  * ExternalSemaphoreTable (vmParameterAt: 49 put:), while other threads and signal
- * handlers may be signalling it.  The realloc moves the table, so it holds
- * requestMutex with the asynchronous signals blocked (see blockAsynchronousSignals),
- * as signalSemaphoreWithIndex does while it reads the table's address and size and
- * bumps an entry: a signal is either counted in the old table before it is copied,
- * or in the new one, never written into freed memory nor lost.  If the realloc fails the table
- * keeps its size (callers read it back with ioGetMaxExtSemTableSize).  Only the VM
- * thread writes signalRequests and numSignalRequests, so it reads them unlocked.
+ * handlers may be signalling it.  The new table is allocated (and zeroed) before
+ * taking requestMutex; under requestMutex, with the asynchronous signals blocked (see
+ * blockAsynchronousSignals), as signalSemaphoreWithIndex holds it while it reads the
+ * table's address and size and bumps an entry, the old entries are copied into the
+ * new table and the two are swapped: a signal is either counted in the old table
+ * before it is copied, or in the new one, never written into freed memory nor lost.
+ * The old table is freed after the lock is released and the signal mask restored.
+ * Nothing allocates or frees while holding requestMutex: a signal handler that
+ * interrupted a thread inside malloc or free, holding the malloc arena's lock, may be
+ * waiting for requestMutex, and a VM thread that then waited for the arena's lock
+ * under requestMutex would deadlock with it.  If the allocation fails the table keeps
+ * its size (callers read it back with ioGetMaxExtSemTableSize).  Only the VM thread
+ * writes signalRequests and numSignalRequests, so it reads them unlocked.
  */
 void
 ioSetMaxExtSemTableSize(int n)
@@ -114,24 +120,25 @@ ioSetMaxExtSemTableSize(int n)
 		assert(ioOSThreadsEqual(ioCurrentOSThread(),getVMOSThread()));
 	if (numSignalRequests < n) {
 		int sz = 1 << highBit(n-1);
-		SignalRequest *grown;
+		SignalRequest *grown, *old;
 		assert(sz >= n);
+		grown = calloc(sz, sizeof(SignalRequest));
+		if (!grown)
+			return;
 #if !defined(_WIN32)
 		blockAsynchronousSignals(&savedMask);
 #endif
 		requestMutex->wait(requestMutex);
-		grown = realloc(signalRequests, sz * sizeof(SignalRequest));
-		if (grown) {
-			memset(grown + numSignalRequests,
-					0,
-					(sz - numSignalRequests) * sizeof(SignalRequest));
-			signalRequests = grown;
-			numSignalRequests = sz;
-		}
+		old = signalRequests;
+		if (old)
+			memcpy(grown, old, numSignalRequests * sizeof(SignalRequest));
+		signalRequests = grown;
+		numSignalRequests = sz;
 		requestMutex->signal(requestMutex);
 #if !defined(_WIN32)
 		restoreSignalMask(&savedMask);
 #endif
+		free(old);
 	}
 }
 

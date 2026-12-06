@@ -11,7 +11,7 @@
  * as primitive 49 (vmParameterAt: 49 put:) does when the image enlarges its
  * ExternalSemaphoreTable.  After the threads are joined, doSignalExternalSemaphores()
  * must deliver exactly one signal per call that answered 1, to its index: none lost
- * in the copy of a realloc, none written into the freed table.
+ * in the copy into the grown table, none written into the freed one.
  *
  *   semtableTest [rounds [threads]]     defaults 300 and 2
  *
