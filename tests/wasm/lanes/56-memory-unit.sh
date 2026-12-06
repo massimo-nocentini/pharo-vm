@@ -5,7 +5,8 @@
 # drives it as Spur does (see its comment): fixed spaces, segments that grow
 # again where freed ones were and come back zeroed, and old space that never
 # leaves its window [base, 2 * base) nor reaches perm space; then, run with
-# 'big', a first segment larger than the window.  It is built for 64-bit
+# 'big', a first segment larger than the window; and, run with 'limit', the
+# maxOldSpaceSize that the window allows (sqMaxOldSpaceSizeFor()).  It is built for 64-bit
 # pointers, linked with a 32-bit memory (-sMEMORY64=2, the default of the
 # VMs) and then with memory64, with the memory settings of the VM (growth up
 # to 4GB), against a stub of pharovm/pharo.h written below, and run in node;
@@ -71,7 +72,7 @@ for memory in -sMEMORY64=2 -sMEMORY64=1; do
     fi
     echo "$memory:"
 
-    for mode in '' big; do
+    for mode in '' big limit; do
 	status=0
 	limit "$timeout" "$NODE" "$out/memory-unit.js" $mode </dev/null >"$out/stdout.log" 2>"$out/stderr.log" || status=$?
 	grep -v '^logError: ' "$out/stdout.log" || true

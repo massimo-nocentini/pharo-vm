@@ -12644,15 +12644,27 @@ SpurMemoryManager >> setLastSegment: segInfo [
 
 { #category : 'accessing' }
 SpurMemoryManager >> setMaxOldSpaceSize: limit [
-	"Set maxOldSpaceSize (vm parameter 67, --maxOldSpaceSize; 0: no limit).  A growth refused
-	 since the last global GC may succeed under the new limit: forget it (failedGrowthBytes,
-	 growthFailedSinceLastGlobalGCFor:), so that an allocation primitive tries it again (an
-	 OutOfMemory handler that raises the limit and retries)."
+	"Set maxOldSpaceSize (vm parameter 67, --maxOldSpaceSize; 0: no limit) as the platform allows
+	 it (sqMaxOldSpaceSizeFor:; in WebAssembly old space must fit in its address window: the
+	 limit is then at most the window, 0 means the window, and it is a whole number of
+	 WebAssembly pages, so that a growth that the limit allows is not rounded up past it).
+	 A growth refused since the last global GC may succeed under the new limit: forget it
+	 (failedGrowthBytes, growthFailedSinceLastGlobalGCFor:), so that an allocation primitive
+	 tries it again (an OutOfMemory handler that raises the limit and retries)."
 	<api>
 	<var: #limit type: #usqInt>
-	maxOldSpaceSize := limit.
+	maxOldSpaceSize := self sqMaxOldSpaceSizeFor: limit.
 	failedGrowthBytes := 0.
 	^0
+]
+
+{ #category : 'simulation only' }
+SpurMemoryManager >> sqMaxOldSpaceSizeFor: limit [
+	"The maxOldSpaceSize that the platform allows for limit: the C function of that name
+	 (pharovm/common/sq.h: limit itself, but in WebAssembly, src/emscripten/memoryEmscripten.c).
+	 The simulator has no window: limit itself."
+	<doNotGenerate>
+	^ limit
 ]
 
 { #category : 'instantiation' }

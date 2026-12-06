@@ -24,7 +24,13 @@
 #           was, at the top, or the last one does not fit;
 #   perm    permspace.st: the primitives that move objects to perm space
 #           (90, 91 and 93), which WebAssembly memory cannot reach, must
-#           fail with PrimErrNoMemory instead of aborting the VM.
+#           fail with PrimErrNoMemory instead of aborting the VM;
+#   maxsize oldspace-limit.st: vm parameter 67 (maxOldSpaceSize) is the
+#           window of 512 MB at start-up, and stays at most the window, in
+#           whole WebAssembly pages, whatever the image sets (0, 2 GB,
+#           100,000,000);
+#   maxsizearg the same with --maxOldSpaceSize=300000000, which starts as
+#           299958272, its whole pages.
 #
 # Environment (from make wasm-check): NODE, WASM_DIR, SRCDIR, TEST_DIR, and
 # WASM_CHECK_TIMEOUT (see lib/common.sh).
@@ -50,6 +56,8 @@ large() ( PHARO_WASM_OLD_SPACE_BASE=0x40000000; export PHARO_WASM_OLD_SPACE_BASE
 limit_of_memory() ( PHARO_WASM_OLD_SPACE_BASE=0x80000000; export PHARO_WASM_OLD_SPACE_BASE; $P eval 1 )
 regrow() ( PHARO_WASM_OLD_SPACE_BASE=0x20000000; export PHARO_WASM_OLD_SPACE_BASE; $P st --quit "$ST/oldspace-regrow.st" )
 perm() { $P st --quit "$ST/permspace.st"; }
+maxsize() ( PHARO_WASM_OLD_SPACE_BASE=0x20000000; export PHARO_WASM_OLD_SPACE_BASE; $P st --quit "$ST/oldspace-limit.st" )
+maxsizearg() ( PHARO_WASM_OLD_SPACE_BASE=0x20000000; export PHARO_WASM_OLD_SPACE_BASE; pharo_run --headless --maxOldSpaceSize=300000000 Pharo.image --no-default-preferences st --quit "$ST/oldspace-limit.st" )
 
 fresh window
 if run window window; then
@@ -104,5 +112,11 @@ expect regrow '#(true true true)' regrow
 
 fresh perm
 expect perm "#(#'insufficient object memory' #'insufficient object memory' #'insufficient object memory' false)" perm
+
+fresh maxsize
+expect maxsize '536870912 536870912 536870912 99942400' maxsize
+
+fresh maxsizearg
+expect maxsizearg '299958272 536870912 536870912 99942400' maxsizearg
 
 finish 22-old-space

@@ -184,22 +184,52 @@ computeOldSpaceBase(void)
 	return base;
 }
 
-/* The maxOldSpaceSize (vm parameter 67) for a request of the command line
- * (0: none): at most the size of the old window, [base, 2 * base), which all
- * old-space segments must fit in.  Spur checks maxOldSpaceSize, without
- * logging, before it grows old space for an allocation primitive
- * (SpurMemoryManager>>#oldSpaceCanGrowBy:); with 0 it tried, and every request
- * past the window logged "Cannot allocate" below, before the global GC that
- * the image's code then runs, which usually made room.  The window may still
- * refuse a growth that the limit allows (its free ranges may be scattered).
- * Called by vm_init() (src/client.c), before any old space exists.
+/* The base of old space for the window of maxOldSpaceSize, before the first
+ * segment fixes it: PHARO_WASM_OLD_SPACE_BASE from the environment, or the
+ * build's default, without the checks of computeOldSpaceBase(), which need
+ * the end of new space (vm_init() sets the limit before the memory map
+ * exists) and exit: a bad setting is reported, and stops the VM, when the
+ * first segment is allocated.  The build's default for a bad one.
+ */
+static usqInt
+plannedOldSpaceBase(void)
+{
+	char *setting = getenv("PHARO_WASM_OLD_SPACE_BASE");
+	char *end = NULL;
+	usqInt base;
+
+	if (oldSpaceBase)
+		return oldSpaceBase;
+	if (setting && *setting) {
+		base = (usqInt)strtoull(setting, &end, 0);
+		if (!*end && base && (base & (base - 1)) == 0
+		 && base <= (usqInt)emscripten_get_heap_max() / 2)
+			return base;
+	}
+	return (usqInt)PHARO_WASM_OLD_SPACE_BASE;
+}
+
+/* The maxOldSpaceSize (vm parameter 67) for a request (0: none), from the
+ * command line or the image (SpurMemoryManager>>#setMaxOldSpaceSize:, see
+ * pharovm/common/sq.h): at most the size of the old window, [base, 2 * base),
+ * which all old-space segments must fit in, rounded down to whole WebAssembly
+ * pages, as sqAllocateMemory rounds a segment up to them (a growth up to an
+ * unaligned limit within a page of the window's end went past it).  Spur
+ * checks maxOldSpaceSize, without logging, before it grows old space for an
+ * allocation primitive (SpurMemoryManager>>#oldSpaceCanGrowBy:); with 0 it
+ * tried, and every request past the window logged "Cannot allocate" below,
+ * before the global GC that the image's code then runs, which usually made
+ * room.  The window may still refuse a growth that the limit allows (its free
+ * ranges may be scattered).
  */
 usqInt
-sqWasmMaxOldSpaceSize(usqInt requested)
+sqMaxOldSpaceSizeFor(usqInt requested)
 {
-	usqInt window = computeOldSpaceBase();
+	usqInt window = plannedOldSpaceBase();
+	usqInt limit = requested && requested < window ? requested : window;
 
-	return requested && requested < window ? requested : window;
+	limit &= ~((usqInt)WASM_PAGE_SIZE - 1);
+	return limit ? limit : WASM_PAGE_SIZE;
 }
 
 usqInt
