@@ -9165,8 +9165,13 @@ SpurMemoryManager >> giveBackEmptySegmentsBeforeGrowing [
 	 that it kept mapped for that object (bytesToKeepForAllocation; each smaller than the object)
 	 cannot hold it.  Give them back, as the explicit GC of the image's code would
 	 (fullGCGivingBackFreeSpace: all free space beyond growHeadroom, while it is more than
-	 shrinkThreshold), before old space grows for the object: they would add to its growth, and
-	 under maxOldSpaceSize or in the address window of WebAssembly they could block it."
+	 shrinkThreshold, as there: nothing while the free space is at most shrinkThreshold),
+	 before old space grows for the object: they would add to its growth, and in the address
+	 window of WebAssembly, whose free ranges may be scattered, they could block it.  Not under
+	 maxOldSpaceSize: when the limit leaves no room for numBytes, makeRoomInOldSpaceFor: fails
+	 before its GC (oldSpaceCanGrowBy:) and the image's explicit GC gives them back.  A call
+	 whose GC already gave segments back and that gives back more here counts two shrinks
+	 (statShrinkMemory, vm parameter 32)."
 	<inline: false>
 	givesBackAllFreeSpace := true.
 	self attemptToShrink.

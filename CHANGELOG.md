@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* `SpurMemoryManager>>#giveBackEmptySegmentsBeforeGrowing`: its comment no longer says that the empty segments could block a growth under maxOldSpaceSize (there `makeRoomInOldSpaceFor:` fails before its GC and the image's explicit GC gives them back; c8cfc7b45's message said it too); it says that nothing is given back at or below shrinkThreshold, as in the explicit GC, and that such a call may count two shrinks (agy's review of workflow 4, A1).
 * WebAssembly VM: `maxOldSpaceSize` (vm parameter 67) is at most the old-space window (`sqWasmMaxOldSpaceSize`, 512 MiB by default; `--maxOldSpaceSize` can only lower it), so that an allocation primitive knows, without trying and logging "Cannot allocate", that old space cannot grow past it.
 * VMMakerTests: the counter-review's simulator checks of the GC branch as tests (`primitiveNewMethod` after a moving GC and beyond `maxSlotsForAlloc`, `basicNewTenured: nil`, small objects on a full eden, a chunk one allocation unit too large, the snapshot's give-back).
 * VM: `Smalltalk vm parameterAt: 55 put:` (heap growth ratio) fails with PrimErrBadArgument on a negative, infinite or NaN value and keeps the ratio (-1 made every scavenge run a global GC, 17x slower; NaN none, old space grew without bound).
