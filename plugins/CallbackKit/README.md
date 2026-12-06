@@ -44,11 +44,13 @@ real save and restart inside blocks (run it twice on a copy of an image that has
 - R-K1: keep no oop and no `firstIndexableField` pointer in C across `cbk_call`. Destinations are
   re-read from `op.buffers` with `cbk_destination` after every switch.
 - A kind with destinations gives `destinationsValid` (`cbk_kind_config`): before every resume of a live op
-  the glue calls it on the VM's stack with `op.buffers`, and a resend whose destinations are no longer
+  the glue calls it on the VM's stack with `op.buffers` and the op's `wideProto` (checked by the glue just
+  before), and a resend whose destinations are no longer
   what the first send accepted (another class, read-only, too small: the image ran and a block may have
   stored into `op.buffers`) fails with `PrimErrBadArgument` without resuming; its close then gives the
   body no destination (nil). Sinks on the kit stack keep their own cheap checks (`isOopImmutable` is not
-  allowed there).
+  allowed there). It runs at every callback: it checks only what is written between two resumes (what a
+  primitive writes at the end, it checks then).
 - R-K2: code on a kit stack may call only the proxy functions listed in `cbkGlue.h`. Mark that code
   with `CBK_KIT_STACK_BEGIN` / `CBK_KIT_STACK_END` comments; the rules lane checks it, with the
   functions of the same file that it calls (transitively, wherever they are defined), and

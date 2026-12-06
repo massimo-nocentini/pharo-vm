@@ -176,8 +176,13 @@ typedef struct {
 	   mutability, sizes), given the plugin's state of op; else 0, and the
 	   resend fails with PrimErrBadArgument without resuming.  NULL: the
 	   kit's own check only (no forwarder, an object format).  It may use any
-	   proxy call (it never runs on the kit's stack). */
-	int (*destinationsValid)(const void *state, int64_t buffers);
+	   proxy call (it never runs on the kit's stack).  wideProto is the op's
+	   wideProto slot, which the glue checked just before (an empty words
+	   object, or nil): a destination identical to it needs no check of its
+	   own.  It runs at every callback: keep it to the checks that a write
+	   between two resumes needs (what is written only at the end, the glue
+	   checks then). */
+	int (*destinationsValid)(const void *state, int64_t buffers, int64_t wideProto);
 } cbk_kind_config;
 
 #ifdef __cplusplus

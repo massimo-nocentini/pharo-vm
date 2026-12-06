@@ -631,11 +631,12 @@ static const cbk_kind_config depthKind = { "test depth", STACK_SIZE, sizeof(Dept
 /* The sink's destination before a resume (VM stack): still a mutable
    Array of at least n slots, as primitiveSink's first send accepted it */
 static int
-sinkDestinationsValid(const void *state, int64_t buffers)
+sinkDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
 {
 	const SinkState *st = state;
 	sqInt values = interpreterProxy->fetchPointerofObject(0, (sqInt)buffers);
 
+	(void)wideProto;
 	return isArray(values) && !interpreterProxy->isOopImmutable(values)
 	       && (int64_t)interpreterProxy->slotSizeOf(values) >= st->n;
 }

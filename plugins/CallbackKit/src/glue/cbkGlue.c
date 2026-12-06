@@ -804,7 +804,8 @@ destinationsOk(const cbk_kind_config *k, sqInt op, cbk_op *c)
 			return 0;
 		}
 	}
-	return k->destinationsValid == NULL || k->destinationsValid(cbk_state(c), (int64_t)buffers);
+	return k->destinationsValid == NULL
+	       || k->destinationsValid(cbk_state(c), (int64_t)buffers, (int64_t)vm->fetchPointerofObject(CBK_OP_WIDE_PROTO, op));
 }
 
 /* The op object back to a fresh one, but for its id (a closed op keeps its
@@ -1081,7 +1082,7 @@ cbk_primitive_close(void)
 	}
 	/* the body unwinds on op's stack and its sinks read op.buffers: unless
 	   they pass the resume's check, it sees no destination at all (nil) */
-	opObject = destinationsOk(cbk_core_kind(c), op, c) ? op : 0;
+	opObject = wideClass(op) >= 0 && destinationsOk(cbk_core_kind(c), op, c) ? op : 0;
 	result = cbk_core_close(c);
 	opObject = 0;
 	dropReferences(op);

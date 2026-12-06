@@ -581,8 +581,8 @@ cbk_core_lifo_blocked(const cbk_op *op)
 {
 	int k;
 
-	if (op->lifoGroup == 0) {
-		return 0;
+	if (op->lifoGroup == 0 || liveCount <= 1) {
+		return 0;	/* (the common case of every resume: op alone) */
 	}
 	for (k = 0; k < CBK_MAX_OPS; k++) {
 		if (slots[k] != NULL && slots[k] != op && slots[k]->lifoGroup == op->lifoGroup

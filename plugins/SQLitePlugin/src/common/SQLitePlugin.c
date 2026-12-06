@@ -1263,45 +1263,28 @@ typedef struct {
 	uint32_t out[8];
 } PrepareOp;
 
-/* A words destination as wordsAt and checkDestination take it: a mutable
-   WordArray of at least units */
-static int
-wordsDestinationOk(sqInt oop, size_t units)
-{
-	Units u;
-
-	return unitsOf(oop, 0, 1, &u) && interpreterProxy->isMemberOf(oop, (char *)"WordArray")
-	       && !interpreterProxy->isOopImmutable(oop) && u.units >= units;
-}
-
-/* The destinations of a live step operation, before its resume (VM stack):
-   what primitiveStep's first send accepted, checked again because the image
+/* The destinations of a live step operation, before each resume (VM
+   stack, at every callback): what the sink writes into between two resumes
+   must still be what primitiveStep's first send accepted, because the image
    ran in between (a block may store into op.buffers or make an object
-   read-only): values exactly a mutable Array with room for the batch (maxRows
-   x the columns), header a mutable WordArray of at least 10 units, the wide
-   prototype as wideProtoAt takes it (nil refused).  The sinks on the kit's
-   stack keep their own cheap checks (R-K2: no isOopImmutable there). */
+   read-only): values exactly a mutable Array with room for the batch
+   (maxRows x the columns), and the wide prototype the op's own (checked by
+   the glue just before) or one that wideProtoAt takes (nil refused).  The
+   header is written only at the end, where kitWords checks it.  The sink on
+   the kit's stack keeps its own cheap checks (R-K2: no isOopImmutable
+   there). */
 static int
-stepDestinationsValid(const void *state, int64_t buffers)
+stepDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
 {
 	const StepOp *s = state;
 	sqInt values = interpreterProxy->fetchPointerofObject(0, (sqInt)buffers);
-	sqInt header = interpreterProxy->fetchPointerofObject(1, (sqInt)buffers);
+	sqInt wide = interpreterProxy->fetchPointerofObject(2, (sqInt)buffers);
 	sqInt cls;
 
-	return isArray(values) && !interpreterProxy->isOopImmutable(values)
+	return interpreterProxy->fetchClassOf(values) == interpreterProxy->classArray()
+	       && !interpreterProxy->isOopImmutable(values)
 	       && (uint64_t)interpreterProxy->slotSizeOf(values) >= (uint64_t)s->l.maxRows * (uint64_t)s->ncols
-	       && wordsDestinationOk(header, 10)
-	       && wideProtoOf(interpreterProxy->fetchPointerofObject(2, (sqInt)buffers), &cls);
-}
-
-/* The destination of a live prepare operation (info, as primitivePrepare's
-   first send accepted it), before its resume (VM stack) */
-static int
-prepareDestinationsValid(const void *state, int64_t buffers)
-{
-	(void)state;
-	return wordsDestinationOk(interpreterProxy->fetchPointerofObject(0, (sqInt)buffers), 8);
+	       && ((wide == (sqInt)wideProto && wide != interpreterProxy->nilObject()) || wideProtoOf(wide, &cls));
 }
 
 /* destinations: step's values (argument 1), header (4) and wideProto (5);
@@ -1309,9 +1292,8 @@ prepareDestinationsValid(const void *state, int64_t buffers)
 static const cbk_kind_config stepKind = {
 	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0, stepDestinationsValid
 };
-static const cbk_kind_config prepareKind = {
-	"SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, prepareDestinationsValid
-};
+/* (prepare's info is written only at the end: kitWords checks it then) */
+static const cbk_kind_config prepareKind = { "SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0, NULL };
 static const cbk_kind_config *const kitKinds[2] = { &stepKind, &prepareKind };
 
 /* Whether the last operation started took the SQL buffer it was given */
