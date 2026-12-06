@@ -67,7 +67,9 @@ real save and restart inside blocks (run it twice on a copy of an image that has
 - No room for a sink's objects (`cbk_abort_no_room`), for `op.buffers`, or for a finished op's result
   (`cbk_return_no_room`: SQLite's row) answers the op made fresh again (id 0) with `requestArgs` the
   bytes (at least 1 MiB); the image makes room the same way and the resend runs the library call
-  afresh. The kit never fails a primitive with `PrimErrNoMemory`: the VM's retry of that failure ends in
+  afresh. No run path of the kit (`cbk_run`, `cbk_return_no_room`, a close) fails a primitive with
+  `PrimErrNoMemory` (`primCallbackInfo` and the CallbackKitTestPlugin's own answers still can): the VM's
+  retry of that failure ends in
   `CoInterpreter>>ceActivateFailingPrimitiveMethod:`, which reads the method's header through a
   pointer its full GC does not update.
 - A closed op keeps its now dead id, so a later send with it fails with `PrimErrNotFound`. A finished

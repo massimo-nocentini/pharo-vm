@@ -78,6 +78,9 @@ CBK_INTERNAL const char *cbk_stack_impl(void);
 /* A new stack of size usable bytes whose loop calls main; NULL when out of
    memory */
 CBK_INTERNAL cbk_stack *cbk_stack_new(size_t size, void (*main)(cbk_stack *));
+/* The usable size cbk_stack_new gives for size (rounded up to pages where
+   the backend maps the stack) */
+CBK_INTERNAL size_t cbk_stack_rounded(size_t size);
 
 /* Frees a stack that is parked between two jobs, or was never resumed */
 CBK_INTERNAL void cbk_stack_delete(cbk_stack *s);

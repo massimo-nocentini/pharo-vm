@@ -174,6 +174,17 @@ isArray(sqInt oop)
 	return interpreterProxy->isPointers(oop) && interpreterProxy->fetchClassOf(oop) == interpreterProxy->classArray();
 }
 
+/* An Integer of value (a LargeInteger beyond SmallInteger), or 0 */
+static sqInt
+integerOf(int64_t value)
+{
+	cbk_value v;
+
+	v.kind = CBK_INT;
+	v.u.i = value;
+	return cbk_object_of(&v);
+}
+
 static sqInt
 answerInteger(int64_t value)
 {
@@ -816,7 +827,7 @@ EXPORT(sqInt)
 primitiveDepth(void)
 {
 	DepthState st;
-	sqInt bytes, tag, ret, triple;
+	sqInt bytes, tag, ret, triple, answer;
 	int result;
 
 	if (!argCount(3) || !opAt(2)) {
@@ -838,10 +849,11 @@ primitiveDepth(void)
 		return fail(PrimErrInappropriate);
 	}
 	triple = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 3);
-	if (!triple || interpreterProxy->failed()) {
+	if (!triple || interpreterProxy->failed() || !(answer = integerOf(st.answer))) {
 		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
 	}
-	interpreterProxy->storePointerofObjectwithValue(0, triple, interpreterProxy->integerObjectOf((sqInt)st.answer));
+	/* (the answer is an int64 of the image's block: agy u6 A16) */
+	interpreterProxy->storePointerofObjectwithValue(0, triple, answer);
 	interpreterProxy->storePointerofObjectwithValue(1, triple, interpreterProxy->integerObjectOf((sqInt)st.used));
 	interpreterProxy->storePointerofObjectwithValue(2, triple, interpreterProxy->integerObjectOf(STACK_SIZE));
 	return interpreterProxy->methodReturnValue(triple);
@@ -887,7 +899,7 @@ EXPORT(sqInt)
 primitiveWrongThread(void)
 {
 	WrongThreadState st;
-	sqInt tag, ret, pair;
+	sqInt tag, ret, pair, answer;
 	int result;
 
 	if (!argCount(2) || !opAt(1)) {
@@ -907,11 +919,11 @@ primitiveWrongThread(void)
 		return fail(PrimErrInappropriate);
 	}
 	pair = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classArray(), 2);
-	if (!pair || interpreterProxy->failed()) {
+	if (!pair || interpreterProxy->failed() || !(answer = integerOf(st.answer))) {
 		return interpreterProxy->failed() ? 0 : fail(PrimErrNoMemory);
 	}
 	interpreterProxy->storePointerofObjectwithValue(0, pair, interpreterProxy->integerObjectOf(st.threadStatus));
-	interpreterProxy->storePointerofObjectwithValue(1, pair, interpreterProxy->integerObjectOf((sqInt)st.answer));
+	interpreterProxy->storePointerofObjectwithValue(1, pair, answer);
 	return interpreterProxy->methodReturnValue(pair);
 }
 

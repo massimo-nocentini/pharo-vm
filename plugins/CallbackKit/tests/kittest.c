@@ -1022,6 +1022,29 @@ testProtocol(void)
 	args[2] = op2;
 	a = fake_call(pCallN, 3, args);
 	CHECK(a.code == PrimErrBadArgument, "a ByteString wideProto: PrimErrBadArgument");
+	/* a live op whose wideProto a block replaced: its resend is refused
+	   (agy u6 A10: wide text would arrive as ByteArrays), and goes on once
+	   it is a wide prototype again */
+	{
+		sqInt live = fake_op(), proto = fake_slot(live, OP_WIDE);
+
+		args[0] = fake_int(3);
+		args[2] = live;
+		a = fake_call(pCallN, 3, args);
+		CHECK(a.value == live, "a live op pending");
+		fake_set_slot(live, OP_WIDE, fake_bytes(fakeByteArray, "", 0));
+		fake_set_slot(live, OP_ANSWER, fake_int(1));
+		fake_set_slot(live, OP_ANSWER_SEQ, fake_slot(live, OP_SEQ));
+		a = fake_call(pCallN, 3, args);
+		CHECK(a.code == PrimErrBadArgument && cbk_core_live() == 1,
+		      "a resend after the wideProto was replaced by a ByteArray: PrimErrBadArgument, the op pending (%ld)",
+		      (long)a.code);
+		fake_set_slot(live, OP_WIDE, proto);
+		a = fake_call(pCallN, 3, args);
+		CHECK(a.value == live, "the wideProto put back: resumed");
+		a = fake_call(pClose, 1, &live);
+		CHECK(a.returned && cbk_core_live() == 0, "closed");
+	}
 
 	/* 64 live ops, then PrimErrLimitExceeded; unload refused meanwhile */
 	for (k = 0; k <= CBK_MAX_OPS; k++) {

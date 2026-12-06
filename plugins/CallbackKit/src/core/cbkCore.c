@@ -218,6 +218,7 @@ takeStack(size_t size)
 {
 	int k;
 
+	size = cbk_stack_rounded(size);	/* (the backend's size: page-rounded, agy u6 A16) */
 	for (k = cached - 1; k >= 0; k--) {
 		if (cache[k]->size >= size && cache[k]->size - size < 4096) {
 			cbk_stack *s = cache[k];

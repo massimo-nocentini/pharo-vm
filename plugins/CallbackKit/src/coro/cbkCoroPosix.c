@@ -122,6 +122,14 @@ stackEntry(void *arg)
 	abort();	/* never resumed */
 }
 
+size_t
+cbk_stack_rounded(size_t size)
+{
+	size_t page = pageSize();
+
+	return (size + page - 1) & ~(page - 1);
+}
+
 cbk_stack *
 cbk_stack_new(size_t size, void (*main)(cbk_stack *))
 {

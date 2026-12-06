@@ -955,6 +955,12 @@ cbk_run(const cbk_kind_config *k, sqInt opIndex, uint64_t handle, cbk_body body,
 		    || (uint64_t)vm->integerValueOf(seqOop) != (seq & (uint64_t)SMALLINTEGER_MAX)) {
 			return failRun(PrimErrInappropriate);
 		}
+		if (wideClass(op) < 0) {
+			/* the op's wideProto replaced (or forwarded) while a block ran:
+			   the wide text of this request's answer, and of the next
+			   requests, would arrive as ByteArrays (agy u6 A10) */
+			return failRun(PrimErrBadArgument);
+		}
 		if (!destinationsOk(k, op, c)) {
 			/* forwarders: the VM follows them and retries; anything else
 			   the kind refuses reaches the image as PrimErrBadArgument, the
@@ -1080,10 +1086,12 @@ cbk_primitive_close(void)
 	opObject = 0;
 	dropReferences(op);
 	if (vm->failed()) {
-		/* an allocation of the unwinding body failed: the op is closed anyway */
-		return 0;
+		/* an allocation of the unwinding body failed (none does today: a
+		   closing op's calls answer CBK_ABORT before any object is made):
+		   the op is closed anyway, so the close answers as usual (agy u6 A8) */
+		vm->primitiveFailFor(0);
 	}
-	return vm->methodReturnValue(integerObject(result));
+	return vm->methodReturnValue(vm->integerObjectOf((sqInt)result));
 }
 
 static sqInt

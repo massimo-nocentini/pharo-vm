@@ -70,6 +70,12 @@ stackEntry(LPVOID arg)
 	}
 }
 
+size_t
+cbk_stack_rounded(size_t size)
+{
+	return size;	/* (CreateFiberEx keeps the size; s->size is it) */
+}
+
 cbk_stack *
 cbk_stack_new(size_t size, void (*main)(cbk_stack *))
 {
