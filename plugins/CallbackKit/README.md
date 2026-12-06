@@ -81,13 +81,17 @@ sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build <configured native VM tre
 
 Only CI can run the AArch64 switch with BTI, Windows Fibers (cross-win only compiles them), and macOS.
 
-## Measurements (gate G-C part 1, WP-D5, 2026-12-06)
+## Measurements (gate G-C part 1, rerun after the stage D review fixes, 2026-12-06)
 
-Native Cog VM, Pharo 15, `taskset -c 41`, best of 5 (`CallbackKitBenchmark run` of vm-plugins-primitives.st's
-group `CallbacksBenchmarks`, `SQLiteCallbackBenchmark run` of sqlite.st's): a callback of the
-CallbackKitTestPlugin 211-214 ns (T1 <= 350 ns: pass); a SQLite function 485-499 ns per row over the C
-expression (T2 <= 500 ns: pass, narrowly); a collation of 100,000 rows (1.55 million comparisons) 0.94-0.97 s
-(T3 <= 0.6 s: missed by 1.58x; about 580 ns per comparison, of which the block is about 42 ns and the
-SQLitePlugin's resend path about 270-300 ns); a Smalltalk aggregate 680-710 ns per row. The correctness matrix
-(T5) and the cost without callbacks (T6) pass. The full report is the gate's (IMP/gate-GC.md of the Phase 2
+Native Cog VM, Pharo 15, `taskset -c 41`, best of 5, three runs (`CallbackKitBenchmark run` of
+vm-plugins-primitives.st's group `CallbacksBenchmarks`, `SQLiteCallbackBenchmark run` of sqlite.st's): a
+callback of the CallbackKitTestPlugin 216-219 ns (T1 <= 350 ns: pass); a SQLite function 511-602 ns per row
+over the C expression on a connection without blocks (T2 <= 500 ns: missed by 1.02-1.20x; 481-571 ns over the
+same connection's, whose statements all take the kit path); a collation of 100,000 rows (1.55 million
+comparisons) 0.96-0.98 s (T3 <= 0.6 s: missed by 1.6x; about 590 ns per comparison, of which the block is
+about 42 ns and the SQLitePlugin's resend path about 270-300 ns); a Smalltalk aggregate 700-730 ns per row.
+The correctness matrix (T5) passes. Without callbacks (T6) sqlite.st's group costs nothing (-0.5 % to +1.3 %),
+but the SQLitePlugin of stage D runs SQLite's eager paths 1.0-3.8 % slower than the pre-D3 binary, which the
+same pre-D3 sources relinked in another layout do too (+2.0 % to +4.4 %): the layout of the plugin's code, not
+work on that path (no cause found in the code). The full report is the gate's (IMP/gate-GC.md of the Phase 2
 work).
