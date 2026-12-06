@@ -9,8 +9,15 @@
  *   fork   three forks: the parent makes its spare once; each child takes
  *          it as its requestMutex, signals through it, and forks a child of
  *          its own, which makes and takes a new spare
+ *   sigalloc  for 2 s, a thread runs the prepare and the parent's handler,
+ *          dropping the spare each time so that every prepare makes one,
+ *          while another thread mallocs and frees and takes SIGUSR1 every
+ *          20 us, whose handler signals an external semaphore (requestMutex),
+ *          as the VM's signal handlers do: no thread may stall 300 ms (the
+ *          spare was made under requestMutex, and a handler that interrupted
+ *          malloc waited for requestMutex holding malloc's lock)
  *
- *   forkPrepareTest race|fork
+ *   forkPrepareTest race|fork|sigalloc
  *
  * Exit status 0 when every check passed. */
 #define _GNU_SOURCE
@@ -20,6 +27,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 volatile int dispatchCreated, dispatchCreateDelayMs;
 
@@ -111,6 +119,106 @@ caseFork(void)
 	return failures;
 }
 
+static volatile int stop, prepares, signals;
+static pthread_t allocatorThread;
+
+static void
+onSignal(int sig)
+{
+	(void)sig;
+	__atomic_add_fetch(&signals, 1, __ATOMIC_RELAXED);
+	signalSemaphoreWithIndex(1);
+}
+
+static void *
+allocator(void *arg)
+{
+	void *blocks[256] = { 0 };
+
+	(void)arg;
+	for (unsigned i = 0; !stop; i++) {
+		free(blocks[i & 255]);
+		blocks[i & 255] = malloc(2000 + (i % 64) * 512);
+	}
+	for (int k = 0; k < 256; k++)
+		free(blocks[k]);
+	return NULL;
+}
+
+static void *
+signaller(void *arg)
+{
+	(void)arg;
+	while (!stop) {
+		pthread_kill(allocatorThread, SIGUSR1);
+		usleep(20);
+	}
+	return NULL;
+}
+
+static void *
+dropper(void *arg)
+{
+	(void)arg;
+	while (!stop) {
+		Semaphore *spare;
+
+		forkPrepare();
+		spare = forkSpareMutex;
+		forkSpareMutex = NULL;
+		forkParent();
+		if (spare) {
+			free(spare->handle);
+			free(spare);
+		}
+		__atomic_add_fetch(&prepares, 1, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+static int
+caseSigalloc(void)
+{
+	struct sigaction sa;
+	pthread_t signallerThread, dropperThread;
+	int last = -1, still = 0;
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = onSignal;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGUSR1, &sa, NULL);
+	printf("sigalloc: 2 s\n");	/* (stdout's buffer is made before the threads run) */
+	fflush(stdout);
+	pthread_create(&allocatorThread, NULL, allocator, NULL);
+	pthread_create(&signallerThread, NULL, signaller, NULL);
+	pthread_create(&dropperThread, NULL, dropper, NULL);
+	for (int t = 0; t < 20; t++) {
+		int p;
+
+		usleep(100000);
+		p = __atomic_load_n(&prepares, __ATOMIC_RELAXED);
+		if (p != last) {
+			last = p;
+			still = 0;
+		}
+		else if (++still >= 3) {
+			/* (malloc's lock may be held for good: no stdio; the threads are stuck: no join) */
+			char line[128];
+			int n = snprintf(line, sizeof line, "FAILED: stalled after %d prepares and %d signals\nforkPrepareTest sigalloc: FAILED\n", p, signals);
+
+			if (write(1, line, (size_t)n) < 0)
+				_exit(2);
+			_exit(1);
+		}
+	}
+	stop = 1;
+	pthread_join(signallerThread, NULL);
+	pthread_join(dropperThread, NULL);
+	pthread_join(allocatorThread, NULL);
+	printf("sigalloc: %d prepares that made a spare, %d signals in malloc's thread, no stall\n", prepares, signals);
+	return failures;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -121,8 +229,10 @@ main(int argc, char **argv)
 		caseRace();
 	else if (!strcmp(which, "fork"))
 		caseFork();
+	else if (!strcmp(which, "sigalloc"))
+		caseSigalloc();
 	else {
-		fprintf(stderr, "forkPrepareTest race|fork\n");
+		fprintf(stderr, "forkPrepareTest race|fork|sigalloc\n");
 		return 2;
 	}
 	printf("forkPrepareTest %s: %s\n", which, failures ? "FAILED" : "ok");

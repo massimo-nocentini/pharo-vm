@@ -36,7 +36,9 @@
 #              sqExternalSemaphores.c (__APPLE__), on tests/async/macstub's
 #              dispatch semaphores over sem_t: two threads that fork at once
 #              make one spare semaphore; three forks, each child taking the
-#              parent's spare and forking a child that makes its own
+#              parent's spare and forking a child that makes its own; 2 s of
+#              prepares that each make a spare while a thread in malloc takes
+#              signals whose handler signals (requestMutex): no deadlock
 #   wasm       emcc -m64 (wasm64, -sMEMORY64=2), ASYNC_THREADS 0, run by the
 #              node of --emsdk: the slice runner, deadlines, the same cases
 #   cross-win  compile only: clang --target=x86_64-w64-mingw32 and
@@ -202,7 +204,13 @@ lane_forkprep() {
 		echo "-- forkprep: BUILD FAILED"
 		return 1
 	fi
-	run forkprep forkprep-race.log race && run forkprep forkprep-fork.log fork
+	run forkprep forkprep-race.log race && run forkprep forkprep-fork.log fork || return 1
+	# one arena, no thread cache: every malloc takes the arena's lock
+	GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.arena_max=1; export GLIBC_TUNABLES
+	run forkprep forkprep-sigalloc.log sigalloc
+	status=$?
+	unset GLIBC_TUNABLES
+	return $status
 }
 
 lane_wasm() {

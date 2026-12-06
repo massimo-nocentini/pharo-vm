@@ -158,15 +158,21 @@ ioSetMaxExtSemTableSize(int n)
  * storage, and the child initializes its sem_t again in place (sem_init only stores
  * the count).  macOS has no unnamed POSIX semaphores, and libdispatch must not be
  * called in such a child: there the prepare handler, which runs in the parent before
- * the fork, makes a spare dispatch semaphore once (holding requestMutex, so that
- * threads that fork at once make one), which the parent never waits on
+ * the fork, makes a spare dispatch semaphore once, which the parent never waits on
  * (so it has no kernel semaphore yet, which the child could not use), and the child
  * takes it as its requestMutex; the next fork from that child makes its own spare.
  * Only if that spare could not be made does the child signal the old one instead.
+ * The spare is made holding forkSpareLock, a mutex of its own, from the prepare
+ * to the end of the fork, so that threads that fork at once make one spare (and a
+ * child never inherits that lock held by a thread that is gone), and before
+ * requestMutex is taken: a signal handler that interrupts malloc in another
+ * thread waits for requestMutex (signalSemaphoreWithIndex) while it holds
+ * malloc's lock, so malloc must not run under requestMutex.
  */
 static sigset_t forkSavedMask;
 # if defined(__APPLE__)
 static Semaphore *forkSpareMutex;
+static pthread_mutex_t forkSpareLock = PTHREAD_MUTEX_INITIALIZER;
 # endif
 
 static void
@@ -174,14 +180,13 @@ forkPrepare(void)
 {
 	sigset_t savedMask;
 
-	blockAsynchronousSignals(&savedMask);
-	requestMutex->wait(requestMutex);
 # if defined(__APPLE__)
-	/* under requestMutex: two threads that fork at once make one spare
-	   (allocating there is as ioSetMaxExtSemTableSize's realloc) */
+	pthread_mutex_lock(&forkSpareLock);
 	if (!forkSpareMutex)
 		forkSpareMutex = platform_semaphore_new(1);
 # endif
+	blockAsynchronousSignals(&savedMask);
+	requestMutex->wait(requestMutex);
 	forkSavedMask = savedMask;
 }
 
@@ -192,6 +197,9 @@ forkParent(void)
 
 	requestMutex->signal(requestMutex);
 	restoreSignalMask(&savedMask);
+# if defined(__APPLE__)
+	pthread_mutex_unlock(&forkSpareLock);
+# endif
 }
 
 static void
@@ -207,6 +215,7 @@ forkChild(void)
 	}
 	else
 		requestMutex->signal(requestMutex);
+	pthread_mutex_unlock(&forkSpareLock);	/* (the forking thread's, as in the parent) */
 # else
 	if (!initRequestMutex())	/* (sem_init of 1 does not fail) */
 		requestMutex->signal(requestMutex);
