@@ -566,7 +566,9 @@ endif()
 # builds only the VMMaker targets, not the plugin) and takes the archive from WASM_DEPS_DIR, else
 # sqlite.org.  C keeps the default visibility: the VM looks up the entry points; SQLite is hidden by
 # its static library's preset and the engine by SL_API.  The nine engine files exist from WP1 on (stubs
-# until their package fills them), so the list stays explicit.
+# until their package fills them), so the list stays explicit.  slCallback.c (Phase 2 SPEC 4.5): the
+# image's functions, aggregates, collations, authorizer and progress block, through the callback kit
+# (pharo_add_callback_kit above; no backend on Emscripten, where they are refused).
 if(SIZEOF_VOID_P EQUAL 8)
     set(pharo_sqlite_default ON)
 else()
@@ -583,7 +585,8 @@ if(FEATURE_PLUGIN_SQLITE)
     target_sources(SQLitePlugin PRIVATE ${sl_dir}/src/engine/slEngine.c ${sl_dir}/src/engine/slTable.c
         ${sl_dir}/src/engine/slConn.c ${sl_dir}/src/engine/slStmt.c ${sl_dir}/src/engine/slText.c
         ${sl_dir}/src/engine/slBlob.c ${sl_dir}/src/engine/slSession.c ${sl_dir}/src/engine/slFunc.c
-        ${sl_dir}/src/engine/slClock.c)
+        ${sl_dir}/src/engine/slClock.c ${sl_dir}/src/engine/slCallback.c)
+    pharo_add_callback_kit(SQLitePlugin)
     target_compile_definitions(SQLitePlugin PRIVATE PHARO_SQLITE_VERSION="${PHARO_SQLITE_VERSION}")
     target_link_libraries(SQLitePlugin PRIVATE pharo_sqlite)            # brings sqlite3.h and the options
     target_include_directories(SQLitePlugin BEFORE PRIVATE ${sqlite_SOURCE_DIR})   # before any VM or system sqlite3.h

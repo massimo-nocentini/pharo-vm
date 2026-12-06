@@ -127,6 +127,17 @@ void fake_set_eden(long allowed);
 /* The one object, not made by the call, that a call may store into (0: none) */
 void fake_allow_store(sqInt oop);
 
+/* The callback kit's op object of a call (0: none): the call may read it
+   and store into it (the glue's cbk_run), besides fake_allow_store's */
+void fake_allow_op(sqInt oop);
+/* probe answers whether the code runs on a kit operation's stack
+   (cbk_core_on_kit_stack): from then on the proxy functions R-K2 forbids
+   there (stackValue, methodArgumentCount, methodReturnValue,
+   primitiveFailureCode, isOopImmutable, isMemberOf, isFloatObject,
+   floatValueOf, getThisSessionID) record a protocol error when called
+   there */
+void fake_set_kit_probe(int (*probe)(void));
+
 /* Whether a 64-bit Spur has an immediate for value (written from Spur's
    definition: a zero, or 8 bits of exponent around 1.0) */
 int fake_is_small_float_value(double value);

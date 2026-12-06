@@ -128,12 +128,23 @@ SL_API int64_t
 sl_prepare(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t flags, uint32_t timeoutMs, size_t *tail,
            int64_t *errOffset, uint32_t info[8])
 {
+	return sl_prepare_op(db, sql, len, from, flags, timeoutMs, tail, errOffset, info, NULL);
+}
+
+/* The prepare of a kit operation (op): the authorizer and the progress
+   block may ask the image; the connection is busy meanwhile (R-K6).  The
+   image may prepare other statements during a callback, which can take the
+   table slot reserved before: it is reserved again after. */
+static int64_t prepareOp(sl_conn *c, const uint8_t *sql, size_t len, size_t from, int sqlFlags, uint32_t timeoutMs,
+                         size_t *tail, int64_t *errOffset, uint32_t info[8], struct cbk_op *op);
+
+SL_API int64_t
+sl_prepare_op(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t flags, uint32_t timeoutMs,
+              size_t *tail, int64_t *errOffset, uint32_t info[8], struct cbk_op *op)
+{
 	int err = 0, rc, sqlFlags;
 	sl_conn *c;
-	sqlite3_stmt *st = NULL;
-	const char *tailPtr = NULL;
 	int64_t h;
-	uint32_t index;
 
 	SL_ENTER();
 	memset(info, 0, 8 * sizeof info[0]);
@@ -167,8 +178,42 @@ sl_prepare(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t fla
 	sqlFlags = ((flags & SL_PREPARE_PERSISTENT) != 0 ? SQLITE_PREPARE_PERSISTENT : 0)
 	           | ((flags & SL_PREPARE_NO_VTAB) != 0 ? SQLITE_PREPARE_NO_VTAB : 0)
 	           | ((flags & SL_PREPARE_FROM_DDL) != 0 ? SQLITE_PREPARE_FROM_DDL : 0);
+	h = prepareOp(c, sql, len, from, sqlFlags, timeoutMs, tail, errOffset, info, op);
+	SL_LEAVE();
+	return h;
+}
+
+static int64_t
+prepareOp(sl_conn *c, const uint8_t *sql, size_t len, size_t from, int sqlFlags, uint32_t timeoutMs, size_t *tail,
+          int64_t *errOffset, uint32_t info[8], struct cbk_op *op)
+{
+	sqlite3_stmt *st = NULL;
+	const char *tailPtr = NULL;
+	struct cbk_op *outer = c->op;
+	int64_t h;
+	uint32_t index;
+	int rc;
+
+	if (op != NULL) {
+		c->op = op;
+		c->textMode = SL_TEXT_REPLACE;
+		c->liveOps++;
+		sl_live_ops++;
+	}
 	sl_arm(c, 0, timeoutMs);
 	rc = sqlite3_prepare_v3(c->db, (const char *)sql + from, (int)(len - from), (unsigned)sqlFlags, &st, &tailPtr);
+	if (op != NULL) {
+		c->op = outer;
+		c->liveOps--;
+		sl_live_ops--;
+		if (rc == SQLITE_OK && st != NULL && (rc = sl_table_reserve()) != 0) {
+			/* the image's own prepares took the slot (and the table cannot grow) */
+			sl_disarm(c);
+			sqlite3_finalize(st);
+			*tail = len;
+			return rc;
+		}
+	}
 	sl_stat[SL_STAT_PREPARES]++;
 	if (tailPtr != NULL) {
 		*tail = (size_t)((const uint8_t *)tailPtr - sql);
@@ -186,12 +231,10 @@ sl_prepare(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t fla
 			sl_stat[SL_STAT_TIMEOUTS]++;
 			rc = SL_TIMEOUT;
 		}
-		SL_LEAVE();
 		return rc;
 	}
 	sl_disarm(c);
 	if (st == NULL) {     /* whitespace, comments, semicolons: nothing to run */
-		SL_LEAVE();
 		return 0;
 	}
 	info[2] = (uint32_t)sqlite3_column_count(st);
@@ -203,7 +246,6 @@ sl_prepare(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t fla
 	sl_slots[index].ncols = info[2];
 	sl_slots[index].reprepares = sqlite3_stmt_status(st, SQLITE_STMTSTATUS_REPREPARE, 0);
 	sl_slots[index].columnsHash = columnsHash(st);
-	SL_LEAVE();
 	return h;
 }
 
@@ -303,6 +345,9 @@ sl_bind_start(int64_t stmt, int count)
 
 	SL_ENTER();
 	index = findStatement(stmt, &c);
+	if (index >= 0 && (sl_slots[index].opLive || c->restricted != 0)) {
+		index = SL_E_BUSY;       /* R-K6 */
+	}
 	if (index < 0) {
 		SL_LEAVE();
 		return (int)index;
@@ -409,6 +454,9 @@ sl_bind(int64_t stmt, int index, const sl_value *v, int kind, int *reason)
 	SL_ENTER();
 	*reason = 0;
 	slot = findStatement(stmt, &c);
+	if (slot >= 0 && (sl_slots[slot].opLive || c->restricted != 0)) {
+		slot = SL_E_BUSY;        /* R-K6 */
+	}
 	if (slot < 0) {
 		SL_LEAVE();
 		return (int)slot;
@@ -445,6 +493,9 @@ sl_reset(int64_t stmt, int clear)
 
 	SL_ENTER();
 	index = findStatement(stmt, &c);
+	if (index >= 0 && (sl_slots[index].opLive || c->restricted != 0)) {
+		index = SL_E_BUSY;       /* R-K6 */
+	}
 	if (index < 0) {
 		SL_LEAVE();
 		return (int)index;
@@ -623,6 +674,28 @@ sl_value_of(sqlite3_value *v, sl_value *out)
 SL_API int
 sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out)
 {
+	return sl_fetch_op(stmt, lim, sink, ctx, out, NULL);
+}
+
+/* A fetch that is a kit operation (op not NULL) marks its statement and its
+   connection busy (R-K6) and makes op the connection's operation (the one
+   slCallback.c's callbacks ask the image through) until it returns; its
+   elapsed time leaves out the image's (DC-31) */
+static void
+opEnd(sl_conn *c, uint32_t index, struct cbk_op *op, struct cbk_op *outer)
+{
+	if (op != NULL) {
+		c->op = outer;
+		c->liveOps--;
+		sl_live_ops--;
+		sl_slots[index].opLive = 0;
+	}
+}
+
+SL_API int
+sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out,
+            struct cbk_op *op)
+{
 	sl_conn *c = NULL;
 	int64_t index;
 	sl_slot *s;
@@ -632,10 +705,14 @@ sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fet
 	uint64_t byteCap, sliceUs, bytes = 0;
 	uint32_t k = 0, flags = 0, badColumn = 0;
 	int rc, result;
+	struct cbk_op *outer;
 
 	SL_ENTER();
 	memset(out, 0, sizeof *out);
 	index = findStatement(stmt, &c);
+	if (index >= 0 && (sl_slots[index].opLive || c->restricted != 0)) {
+		index = SL_E_BUSY;       /* R-K6: an operation steps it already (SQLite: misuse) */
+	}
 	if (index < 0) {
 		SL_LEAVE();
 		return (int)index;
@@ -662,6 +739,14 @@ sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fet
 	sliceUs = lim->sliceMs == UINT32_MAX ? (uint64_t)SL_TIME_SLICE_MS * 1000 : (uint64_t)lim->sliceMs * 1000;
 	start = sl_clock_us();
 	sl_arm(c, stmt, lim->timeoutMs);
+	outer = c->op;
+	if (op != NULL) {
+		c->op = op;
+		c->textMode = lim->textMode;
+		c->liveOps++;
+		sl_live_ops++;
+		s->opLive = 1;
+	}
 	rc = s->pending ? SQLITE_ROW : SQLITE_OK;
 	for (;;) {
 		uint64_t rowBytes = 0;
@@ -734,7 +819,8 @@ sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fet
 			}
 			/* nothing delivered: a failure the VM retries (R12); its time is carried */
 			sl_stat[SL_STAT_NO_MEMORY]++;
-			s->carriedUs += (uint64_t)(sl_clock_us() - start);
+			s->carriedUs += (uint64_t)(sl_clock_us() - start - c->imageUs);
+			opEnd(c, (uint32_t)index, op, outer);
 			sl_disarm(c);
 			SL_LEAVE();
 			return SL_E_NOMEM;
@@ -792,11 +878,14 @@ done:
 	out->flags = flags;
 	out->bytes = bytes;
 	out->callbacks = c->callbacks;
-	out->elapsedUs = (uint64_t)(sl_clock_us() - start) + s->carriedUs;
+	/* the time spent in SQLite: the image's time (measured when timed) is
+	   not counted (DC-31), as the deadline does not count it */
+	out->elapsedUs = (uint64_t)(sl_clock_us() - start - c->imageUs) + s->carriedUs;
 	s->carriedUs = 0;
 	out->autocommitAfter = sqlite3_get_autocommit(db) != 0;
 	out->execution = s->execution;
 	sl_stat[SL_STAT_ROWS] += k;
+	opEnd(c, (uint32_t)index, op, outer);
 	sl_disarm(c);
 	SL_LEAVE();
 	return result;

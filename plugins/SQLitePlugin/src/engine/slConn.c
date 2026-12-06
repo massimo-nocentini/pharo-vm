@@ -104,16 +104,33 @@ sl_vfs_allowed(const char *name, size_t length)
 
 /*** Lookups ***/
 
+SL_API uint32_t sl_live_ops;
+
+/* The connection of a live handle; NULL with *err SL_E_* (SL_E_BUSY while
+   the image runs its authorizer or progress block: SQLite's rule is that
+   they do not use their connection) */
 SL_API sl_conn *
 sl_conn_find(int64_t db, int *err)
 {
 	int64_t index = sl_slot_find(db, SL_KIND_CONNECTION);
+	sl_conn *c;
 
 	if (index < 0) {
 		*err = (int)index;
 		return NULL;
 	}
-	return sl_slots[index].obj;
+	c = sl_slots[index].obj;
+	if (c->restricted != 0) {
+		*err = SL_E_BUSY;
+		return NULL;
+	}
+	return c;
+}
+
+SL_API int
+sl_conn_restricted(const sl_conn *c)
+{
+	return c->restricted != 0 ? SL_E_BUSY : 0;
 }
 
 SL_API sl_conn *
@@ -141,26 +158,54 @@ sl_busy(void *conn, int count)
 	return 0;        /* SQLITE_BUSY reaches the image at once */
 }
 
+/* Every 1000 VM opcodes: stops the statement (1) at the armed deadline, for
+   an operation whose collation could not answer (slCallback.c: the
+   comparisons answer 0 until here), or when the image's progress block,
+   run once its period of SQLite time is over, answers false */
 SL_API int
 sl_progress(void *conn)
 {
 	sl_conn *c = conn;
+	int64_t now;
 
 	c->callbacks++;
-	if (c->deadlineUs != 0 && sl_clock_us() >= c->deadlineUs) {
+	if (c->abortRequested) {
+		c->zeroCompares = 0;
+		return 1;
+	}
+	if (c->deadlineUs == 0 && c->progressDueUs == 0) {
+		return 0;
+	}
+	now = sl_clock_us();
+	if (c->deadlineUs != 0 && now >= c->deadlineUs) {
 		c->deadlineFired = 1;
 		return 1;
+	}
+	if (c->progressDueUs != 0 && now >= c->progressDueUs) {
+		return sl_cb_progress(c, now);
 	}
 	return 0;
 }
 
+/* The state of one engine call that runs SQL (prepare, fetch, apply): its
+   deadline (timeoutMs from now, 0 none), the progress block's first time
+   when the image set one; the callback fields start over */
 SL_API void
 sl_arm(sl_conn *c, int64_t stmt, uint32_t timeoutMs)
 {
-	c->deadlineUs = timeoutMs != 0 ? sl_clock_us() + (int64_t)timeoutMs * 1000 : 0;
+	int64_t now = timeoutMs != 0 || c->progressTag != 0 ? sl_clock_us() : 0;
+
+	c->deadlineUs = timeoutMs != 0 ? now + (int64_t)timeoutMs * 1000 : 0;
 	c->deadlineFired = 0;
 	c->callbacks = 0;
 	c->current = stmt;
+	c->imageUs = 0;
+	c->armedUs = now;
+	c->progressDueUs = c->progressTag != 0 ? now + c->progressPeriodUs : 0;
+	c->abortRequested = 0;
+	c->userInterrupted = 0;
+	c->zeroCompares = 0;
+	c->interruptSent = 0;
 }
 
 SL_API void
@@ -169,6 +214,14 @@ sl_disarm(sl_conn *c)
 	c->deadlineUs = 0;
 	c->deadlineFired = 0;
 	c->current = 0;
+	c->progressDueUs = 0;
+	c->abortRequested = 0;
+	c->userInterrupted = 0;
+	/* out of any transaction: nothing is left that a failed collation could
+	   have written (slCallback.c's commit hook) */
+	if (c->poisoned && sqlite3_get_autocommit(c->db)) {
+		c->poisoned = 0;
+	}
 }
 
 
@@ -260,6 +313,18 @@ sl_release(int64_t h)
 		SL_LEAVE();
 		return 0;
 	}
+	{
+		/* R-K6: a statement a kit operation steps, a connection with a live
+		   operation (its cascade would finalize the statement under it), or
+		   one whose authorizer or progress block runs */
+		sl_slot *s = &sl_slots[index];
+		sl_conn *c = s->kind == SL_KIND_CONNECTION ? s->obj : sl_conn_of((uint32_t)index);
+
+		if (c->restricted != 0 || (s->kind == SL_KIND_CONNECTION && c->liveOps != 0) || s->opLive) {
+			SL_LEAVE();
+			return SL_E_BUSY;
+		}
+	}
 	sl_release_index((uint32_t)index);
 	SL_LEAVE();
 	return 1;
@@ -271,6 +336,9 @@ sl_release_all(void)
 	uint32_t i;
 	int closed = 0;
 
+	if (sl_live_ops != 0) {
+		return SL_E_BUSY;        /* R-K6: an operation's stack runs SQLite on one of them */
+	}
 	SL_ENTER();
 	for (i = 0; i < sl_slot_count; i++) {
 		if (sl_slots[i].live && sl_slots[i].kind == SL_KIND_CONNECTION) {

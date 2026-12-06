@@ -1,6 +1,8 @@
 /* SQLitePlugin.c -- the VM side of the SQLitePlugin: the module functions and
- * the 34 primitives of the package SQLite (the Smalltalk repository
- * sqlite.st, class side of SQLitePrimitives), which call the engine
+ * the 40 primitives of the package SQLite (the Smalltalk repository
+ * sqlite.st, class side of SQLitePrimitives: the 34 of the first version,
+ * the four registrations of the image's blocks and the callback kit's
+ * Close and Info, Phase 2 SPEC 4.5), which call the engine
  * (src/engine/sl*.c: SQLite 3.54.1, single-threaded, with FTS5, R*Tree, the
  * math functions and the session extension) through slEngine.h.  This is
  * the only file of the plugin that includes VM headers, and it never
@@ -67,7 +69,8 @@
  * is static and the VM finds them through SQLitePlugin_exports, whose rows
  * cmake/emscripten/genPrimitiveTable.cmake parses line by line (keep the
  * layout: a tab, then {(void*)_m, "name\000\ddd", (void*)fn}, where \ddd is
- * the accessor depth: 1 for bind, combine and apply, 0 for the others).
+ * the accessor depth: 1 for bind, combine and apply, 2 for prepare and step,
+ * whose op argument the VM follows two levels down, 0 for the others).
  */
 
 #include <stdint.h>
@@ -79,6 +82,7 @@
 #include "sqPlatformSpecific.h"	/* Platform specific definitions (EXPORT) */
 
 #include "slEngine.h"
+#include "cbkGlue.h"			/* the callback kit (plugins/CallbackKit) */
 
 #if defined(__EMSCRIPTEN__)
 # include <emscripten.h>
@@ -111,11 +115,15 @@ EXPORT(sqInt) primitiveBlobInfo(void);
 EXPORT(sqInt) primitiveBlobOpen(void);
 EXPORT(sqInt) primitiveBlobRead(void);
 EXPORT(sqInt) primitiveBlobWrite(void);
+EXPORT(sqInt) primitiveCallbackClose(void);
+EXPORT(sqInt) primitiveCallbackInfo(void);
 EXPORT(sqInt) primitiveChangesetApply(void);
 EXPORT(sqInt) primitiveChangesetCombine(void);
 EXPORT(sqInt) primitiveChangesetDecode(void);
 EXPORT(sqInt) primitiveChangesetInvert(void);
 EXPORT(sqInt) primitiveConnectionInfo(void);
+EXPORT(sqInt) primitiveCreateCollation(void);
+EXPORT(sqInt) primitiveCreateFunction(void);
 EXPORT(sqInt) primitiveDbConfig(void);
 EXPORT(sqInt) primitiveDeserialize(void);
 EXPORT(sqInt) primitiveErrorString(void);
@@ -131,8 +139,10 @@ EXPORT(sqInt) primitiveSessionAttach(void);
 EXPORT(sqInt) primitiveSessionChangeset(void);
 EXPORT(sqInt) primitiveSessionConfig(void);
 EXPORT(sqInt) primitiveSessionCreate(void);
+EXPORT(sqInt) primitiveSetAuthorizer(void);
 EXPORT(sqInt) primitiveSetHeapLimit(void);
 EXPORT(sqInt) primitiveSetLimit(void);
+EXPORT(sqInt) primitiveSetProgress(void);
 EXPORT(sqInt) primitiveStatementInfo(void);
 EXPORT(sqInt) primitiveStatistics(void);
 EXPORT(sqInt) primitiveStep(void);
@@ -196,28 +206,41 @@ getModuleName(void)
 /* sqlite3_initialize, the hard heap limit, the host: once per load.  A
    module whose SQLite cannot initialise does not load (its primitives then
    fail, and the image says the plugin is unavailable). */
+static const cbk_kind_config *const kitKinds[2];   /* the kit's kinds of this plugin: step, prepare */
+
 EXPORT(sqInt)
 initialiseModule(void)
 {
+	cbk_declare_kinds(kitKinds, 2);
 	return sl_init(loadSeed(), hostOfBuild()) == 0;
 }
 
-/* Only at Smalltalk unloadModule: (never at exit): every connection is
-   closed with its cascade, then sqlite3_shutdown */
+/* Only at Smalltalk unloadModule: (never at exit): refused (0) while a kit
+   operation is live, whose stack runs this plugin's code (SPEC 4.2); else
+   every connection is closed with its cascade, then sqlite3_shutdown */
 EXPORT(sqInt)
 shutdownModule(void)
 {
+	if (!cbk_shutdown()) {
+		return 0;
+	}
 	sl_shutdown();
 	return 1;
 }
 
+/* The kit picks its backend here (the coroutine natively, none on
+   Emscripten); the plugin loads without one too */
 EXPORT(sqInt)
 setInterpreter(struct VirtualMachine *anInterpreter)
 {
 	interpreterProxy = anInterpreter;
 	return interpreterProxy->majorVersion() == VM_PROXY_MAJOR
-	    && interpreterProxy->minorVersion() >= VM_PROXY_MINOR;
+	    && interpreterProxy->minorVersion() >= VM_PROXY_MINOR
+	    && cbk_init(interpreterProxy);
 }
+
+/* primCallbackClose: anOp and primCallbackInfo, the kit's (SPEC 4.2) */
+CBK_PRIMITIVES
 
 
 /*** Failures ***/
@@ -248,6 +271,7 @@ failEngine(int64_t code)
 	case SL_E_NOTFOUND: return fail(PrimErrNotFound);
 	case SL_E_RANGE: return fail(PrimErrBadIndex);
 	case SL_E_NOMEM: return failAllocation();
+	case SL_E_BUSY: return fail(PrimErrInappropriate);
 	case SL_E_KIND:
 	case SL_E_OPTION:
 	case SL_E_BUFFER:
@@ -260,7 +284,7 @@ failEngine(int64_t code)
 static int
 isMisuse(int64_t answer)
 {
-	return answer <= SL_E_NOTFOUND && answer >= SL_E_NOMEM;
+	return answer <= SL_E_NOTFOUND && answer >= SL_E_BUSY;
 }
 
 /* WebAssembly has no heartbeat thread: the interpreter reads the clock only
@@ -297,6 +321,29 @@ argCount(int n)
 		return 0;
 	}
 	return 1;
+}
+
+/* n arguments, or n + 1 whose last is the kit's operation (or nil): the
+   callback-capable primitives (DC-7), which today's sqlite.st sends
+   without it */
+static int
+argCountOrOp(int n)
+{
+	sqInt m = interpreterProxy->methodArgumentCount();
+
+	if (m != n && m != n + 1) {
+		fail(PrimErrBadNumArgs);
+		return 0;
+	}
+	return 1;
+}
+
+/* The operation argument of a callback-capable primitive with n arguments
+   without it: nil when it was not given */
+static sqInt
+opArgument(int n)
+{
+	return interpreterProxy->methodArgumentCount() == n + 1 ? arg(n) : interpreterProxy->nilObject();
 }
 
 /* The SmallInteger argument i into *value, or 0 */
@@ -979,6 +1026,9 @@ primitiveRelease(void)
 	}
 	released = sl_release((int64_t)h);
 	sliceOver();
+	if (released == SL_E_BUSY) {
+		return fail(PrimErrInappropriate);   /* R-K6: a kit operation uses it */
+	}
 	return answer(booleanObject(released));
 }
 
@@ -996,6 +1046,9 @@ primitiveReleaseAll(void)
 	}
 	closed = sl_release_all();
 	sliceOver();
+	if (closed == SL_E_BUSY) {
+		return fail(PrimErrInappropriate);   /* R-K6: a kit operation is live */
+	}
 	return answerInteger(closed);
 }
 
@@ -1162,6 +1215,298 @@ primitiveSetHeapLimit(void)
 }
 
 
+/*** The callback kit (Phase 2 SPEC 4.5) ***/
+
+/* A prepare or a step of a connection that calls back (an image function,
+ * aggregate, collation, authorizer or progress block was registered on it:
+ * sl_calls_back) runs as an operation of the callback kit when the image
+ * gives one (the primitive's last argument, DC-7): the engine call runs on
+ * the operation's own stack (4 MiB: the deepest legal SQL shape peaked at
+ * 1.56 MB of a 2 MiB thread, slPrivate.h), and the engine's callbacks
+ * (slCallback.c) ask the image through it.  While a request waits for the
+ * image's answer, the primitive answers the op; the image evaluates the
+ * request in the caller's Process and sends the same primitive again
+ * (CallbackKitOperation>>run:), which resumes the engine where it asked.
+ * The destinations of the call (step's values, header and wideProto;
+ * prepare's info words) are the ones of the first send, kept in
+ * op.buffers, and re-read there after every switch (R-K1); the arguments
+ * of a resend are checked as always, then ignored.  A connection that does
+ * not call back runs today's code whatever op it is given (DC-6). */
+
+#define SL_KIT_STACK ((size_t)4 << 20)
+#define LOCAL_OOPS 64           /* the objects of one row, before any is stored (stepSink) */
+
+typedef struct {
+	int64_t stmt;
+	sl_limits l;
+	sl_fetch_result r;
+	uint32_t ncols;
+	uint32_t rows;
+	int rc;
+	int bad;                /* a destination that no longer fits */
+} StepOp;
+
+typedef struct {
+	int64_t db;
+	const uint8_t *text;    /* the SQL in the object, read before the first switch only */
+	uint8_t *owned;         /* or a C copy the glue made (a converted String), the op's */
+	size_t len, from;
+	uint32_t flags, timeout;
+	int converted;          /* the offsets go back in characters */
+	int64_t result;
+	uint32_t out[8];
+} PrepareOp;
+
+/* destinations: step's values (argument 1), header (4) and wideProto (5);
+   prepare's info words (5) */
+static const cbk_kind_config stepKind = {
+	"SQLite step", SL_KIT_STACK, sizeof(StepOp), (1u << 1) | (1u << 4) | (1u << 5), 0
+};
+static const cbk_kind_config prepareKind = { "SQLite prepare", SL_KIT_STACK, sizeof(PrepareOp), 1u << 5, 0 };
+static const cbk_kind_config *const kitKinds[2] = { &stepKind, &prepareKind };
+
+/* Whether the last operation started took the SQL buffer it was given */
+static int kitTookBuffer;
+
+#ifdef SL_TESTING
+/* The sends that took the kit path (gluetest: a connection without
+   callbacks never does, DC-6) */
+unsigned sl_glue_kit_entries;
+#endif
+
+/* What a step's sink of an operation needs (on the operation's stack) */
+typedef struct {
+	cbk_op *op;
+	StepOp *s;
+	sqInt *oops;
+} KitSink;
+
+/* CBK_KIT_STACK_BEGIN: the code below runs on an operation's stack (R-K2):
+   only the proxy calls the kit allows, never stackValue (the destinations
+   come from op.buffers) */
+
+/* stepSink for an operation: the destinations re-read from op.buffers for
+   every row (a callback may have run the image since the last one) */
+static int
+stepKitSink(void *ctx, const sl_value *row, uint32_t ncols)
+{
+	KitSink *x = ctx;
+	sqInt values = cbk_destination(x->op, 0), wide = cbk_destination(x->op, 2), wideClass;
+	uint32_t k;
+	size_t base;
+
+	if (ncols != x->s->ncols || interpreterProxy->isIntegerObject(values)
+	    || interpreterProxy->fetchClassOf(values) != interpreterProxy->classArray()
+	    || (size_t)(x->s->rows + 1) * ncols > (size_t)interpreterProxy->slotSizeOf(values)
+	    || interpreterProxy->isIntegerObject(wide)) {
+		x->s->bad = 1;
+		return 1;
+	}
+	if (x->oops == NULL) {
+		return SL_SINK_NO_BUFFER;
+	}
+	wideClass = interpreterProxy->fetchClassOf(wide);
+	for (k = 0; k < ncols; k++) {
+		if (!(x->oops[k] = valueObject(&row[k], wideClass))) {
+			/* the row stays pending (NEED_GC, or no row: PrimErrNoMemory);
+			   the VM's failure code is cleared, or the kit would fail the
+			   primitive and lose the rows of the batch */
+			if (interpreterProxy->failed()) {
+				interpreterProxy->primitiveFailFor(0);
+			}
+			return 1;
+		}
+	}
+	base = (size_t)x->s->rows * ncols;
+	for (k = 0; k < ncols; k++) {
+		put(values, (sqInt)(base + k), x->oops[k]);
+	}
+	x->s->rows++;
+	return 0;
+}
+
+static int
+stepBody(cbk_op *op, void *state)
+{
+	StepOp *s = state;
+	sqInt local[LOCAL_OOPS];
+	KitSink x;
+
+	x.op = op;
+	x.s = s;
+	x.oops = s->ncols > LOCAL_OOPS ? sl_alloc((size_t)s->ncols * sizeof(sqInt)) : local;
+	s->rc = sl_fetch_op(s->stmt, &s->l, stepKitSink, &x, &s->r, op);
+	if (x.oops != local && x.oops != NULL) {
+		sl_free(x.oops);
+	}
+	return 0;
+}
+
+static int
+prepareBody(cbk_op *op, void *state)
+{
+	PrepareOp *p = state;
+	uint8_t *sql = p->owned;
+	size_t tail = 0;
+	int64_t errOffset = -1;
+
+	kitTookBuffer = 1;
+	if (sql == NULL) {
+		/* R-K4: SQLite reads the SQL while it calls back: a C copy */
+		if ((sql = sl_alloc(p->len + 1)) == NULL) {
+			p->result = SL_SQLITE_NOMEM;
+			return 0;
+		}
+		if (p->len != 0) {
+			memcpy(sql, p->text, p->len);
+		}
+		sql[p->len] = 0;
+	}
+	p->text = NULL;
+	p->owned = NULL;
+	p->result = sl_prepare_op(p->db, sql, p->len, p->from, p->flags, p->timeout, &tail, &errOffset, p->out, op);
+	if (!isMisuse(p->result) && p->converted) {
+		if (errOffset >= 0) {
+			errOffset = (int64_t)sl_utf8_count(sql, p->len, 0, (size_t)errOffset);
+		}
+		tail = sl_utf8_count(sql, p->len, 0, tail);
+	}
+	sl_free(sql);
+	p->out[0] = (uint32_t)tail;
+	p->out[1] = errOffset < 0 ? NONE_OFFSET : (uint32_t)errOffset;
+	return 0;
+}
+
+/* CBK_KIT_STACK_END */
+
+/* A words destination of the finished operation, mutable, of at least
+   units, or 0 */
+static void *
+kitWords(int i, size_t units)
+{
+	sqInt oop = cbk_destination(cbk_finished(), i);
+
+	if (!interpreterProxy->isWords(oop) || interpreterProxy->isOopImmutable(oop)
+	    || (size_t)interpreterProxy->byteSizeOf(oop) < units * 4) {
+		return NULL;
+	}
+	return interpreterProxy->firstIndexableField(oop);
+}
+
+/* primitivePrepare on the kit: converted is the C copy of the SQL the glue
+   made (a String with non-ASCII characters), else NULL and text points
+   into the object */
+static sqInt
+prepareWithKit(int64_t db, sqInt sqlOop, sqInt infoOop, sqInt op, uint8_t *converted, const uint8_t *text, size_t len,
+               size_t from, uint32_t flags, uint32_t timeout)
+{
+	PrepareOp p, *f;
+	uint32_t *info;
+	int64_t result;
+	sqInt rc;
+	int ignored;
+
+	if (op == sqlOop || op == infoOop) {
+		sl_free(converted);
+		return fail(PrimErrBadArgument);
+	}
+	memset(&p, 0, sizeof p);
+	p.db = db;
+	p.text = text != NULL ? text : (const uint8_t *)"";
+	p.owned = converted;
+	p.len = len;
+	p.from = from;
+	p.flags = flags;
+	p.timeout = timeout;
+	p.converted = converted != NULL;
+	kitTookBuffer = 0;
+#ifdef SL_TESTING
+	sl_glue_kit_entries++;
+#endif
+	rc = cbk_run(&prepareKind, 0, (uint64_t)db, prepareBody, &p, &ignored);
+	if (!kitTookBuffer) {
+		sl_free(converted);      /* a resend: the operation has its own */
+	}
+	sliceOver();
+	if (rc == CBK_RUN_FAILED) {
+		return 0;
+	}
+	if (rc == CBK_RUN_PENDING) {
+		return cbk_return_pending(0);
+	}
+	f = cbk_state(cbk_finished());
+	result = f->result;
+	if (isMisuse(result)) {
+		cbk_release();
+		return failEngine(result);
+	}
+	if ((info = kitWords(0, 8)) == NULL) {
+		cbk_release();
+		return fail(PrimErrBadArgument);
+	}
+	memcpy(info, f->out, sizeof f->out);
+	cbk_release();
+	return answerInteger(result);
+}
+
+/* primitiveStep on the kit (its arguments checked) */
+static sqInt
+stepWithKit(int64_t stmt, const sl_limits *l, uint32_t ncols)
+{
+	StepOp s, *f;
+	uint32_t out[10], *header;
+	sqInt rc;
+	int ignored, result;
+
+	memset(&s, 0, sizeof s);
+	s.stmt = stmt;
+	s.l = *l;
+	s.ncols = ncols;
+#ifdef SL_TESTING
+	sl_glue_kit_entries++;
+#endif
+	rc = cbk_run(&stepKind, 0, (uint64_t)stmt, stepBody, &s, &ignored);
+	sliceOver();
+	if (rc == CBK_RUN_FAILED) {
+		return 0;
+	}
+	if (rc == CBK_RUN_PENDING) {
+		return cbk_return_pending(0);
+	}
+	f = cbk_state(cbk_finished());
+	result = f->rc;
+	if (f->bad) {
+		cbk_release();
+		return fail(PrimErrBadArgument);
+	}
+	if (result == SL_E_NOMEM) {
+		cbk_release();
+		return fail(PrimErrNoMemory);   /* the row stays pending; the VM retries after a GC (R12) */
+	}
+	if (isMisuse(result)) {
+		cbk_release();
+		return failEngine(result);
+	}
+	out[0] = f->r.rows;
+	out[1] = f->r.flags;
+	out[2] = saturated32(f->r.elapsedUs);
+	out[3] = saturated32(f->r.bytes);
+	out[4] = (uint32_t)f->r.autocommitBefore;
+	out[5] = (uint32_t)f->r.autocommitAfter;
+	out[6] = f->r.utf8Column;
+	out[7] = f->r.callbacks;
+	out[8] = f->r.execution;
+	out[9] = 0;
+	if ((header = kitWords(1, 10)) == NULL) {
+		cbk_release();
+		return fail(PrimErrBadArgument);
+	}
+	memcpy(header, out, sizeof out);
+	cbk_release();
+	return answerInteger(result);
+}
+
+
 /*** Statements ***/
 
 /*	SQLitePrimitives class>>primPrepare: db sql: sql from: offset flags: flags
@@ -1178,13 +1523,20 @@ primitiveSetHeapLimit(void)
 	[4] read-only, [5] isexplain, [6..7] 0.  Answer a statement handle, 0
 	(the rest holds no statement), SQLite's code, -1 TIMEOUT, -3
 	TABLE_FULL, -4 BAD_VALUE (a surrogate in a WideString), -7
-	BACKUP_DESTINATION. */
+	BACKUP_DESTINATION.
+	primPrepare: ... info: infoWords op: anOpOrNil (7 arguments, DC-7): on
+	a connection that calls back (sl_calls_back), an operation of the
+	callback kit (a CallbackKitOperation, run by its run:), whose authorizer
+	and progress block ask the image: the primitive answers the op while a
+	request waits for its answer, and is sent again; the SQL is copied
+	first (R-K4), infoWords is kept in op.buffers.  Elsewhere the op is
+	ignored. */
 EXPORT(sqInt)
 primitivePrepare(void)
 {
 	Text sql;
 	Units info;
-	sqInt from, flags, timeout;
+	sqInt from, flags, timeout, op;
 	int64_t db, result, errOffset = -1;
 	uint32_t out[8];
 	size_t tail = 0, len;
@@ -1192,7 +1544,7 @@ primitivePrepare(void)
 	const uint8_t *text;
 	int converted, rc;
 
-	if (!argCount(6) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
+	if (!argCountOrOp(6) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
 		return 0;
 	}
 	if (!nameAt(1, &sql) || !wordsAt(5, &info) || info.oop == sql.u.oop) {
@@ -1225,6 +1577,11 @@ primitivePrepare(void)
 	} else {
 		text = sql.u.base;
 		len = sql.u.units;
+	}
+	op = opArgument(6);
+	if (op != interpreterProxy->nilObject() && sl_calls_back(db)) {
+		return prepareWithKit(db, sql.u.oop, info.oop, op, converted ? buffer : NULL, text, len, (size_t)from,
+		                      (uint32_t)flags, (uint32_t)timeout);
 	}
 	result = sl_prepare(db, text != NULL ? text : (const uint8_t *)"", len, (size_t)from, (uint32_t)flags,
 	                    (uint32_t)timeout, &tail, &errOffset, out);
@@ -1506,8 +1863,6 @@ stepSink(void *ctx, const sl_value *row, uint32_t ncols)
 	return 0;
 }
 
-#define LOCAL_OOPS 64
-
 /*	SQLitePrimitives class>>primStep: stmt into: values max: maxRows
 		limits: limitsWords header: headerWords wide: wideProto
 	<primitive: 'primitiveStep' module: 'SQLitePlugin' error: ec>
@@ -1527,12 +1882,20 @@ stepSink(void *ctx, const sl_value *row, uint32_t ncols)
 	distinct.  Answer 100 ROW, 101 DONE, -1 TIMEOUT, -2 NEED_GC, -5
 	BAD_UTF8, -7 BACKUP_DESTINATION, -8 COLUMNS_CHANGED, -10 STALE_CURSOR,
 	5/6 BUSY/LOCKED, 7, or another SQLite code (SPEC 3.10.6); fail with
-	PrimErrNoMemory when no row could be built (the row stays pending). */
+	PrimErrNoMemory when no row could be built (the row stays pending).
+	primStep: ... wide: wideProto op: anOpOrNil (7 arguments, DC-7): on a
+	connection that calls back, an operation of the callback kit, whose
+	functions, aggregates, collations, authorizer and progress block ask the
+	image: the primitive answers the op while a request waits for its
+	answer, and is sent again; the rows of the batch go to the values,
+	header and wideProto of the first send (op.buffers).  Its timeout
+	excludes the time spent in the image, its time slice does not, and
+	header [2] is the time spent in SQLite.  Elsewhere the op is ignored. */
 EXPORT(sqInt)
 primitiveStep(void)
 {
 	int64_t stmt, ncols;
-	sqInt values, wideClass, maxRows, local[LOCAL_OOPS];
+	sqInt values, wideClass, maxRows, op, local[LOCAL_OOPS];
 	Units limits, header;
 	uint32_t lim[8], out[10];
 	sl_limits l;
@@ -1541,7 +1904,7 @@ primitiveStep(void)
 	size_t slots;
 	int rc;
 
-	if (!argCount(6) || !handleAt(0, SL_KIND_STATEMENT, &stmt)) {
+	if (!argCountOrOp(6) || !handleAt(0, SL_KIND_STATEMENT, &stmt)) {
 		return 0;
 	}
 	values = arg(1);
@@ -1572,6 +1935,13 @@ primitiveStep(void)
 	l.timeoutMs = lim[2];
 	l.textMode = lim[3];
 	l.execution = lim[4];
+	op = opArgument(6);
+	if (op != interpreterProxy->nilObject() && sl_calls_back(stmt)) {
+		if (op == values || op == limits.oop || op == header.oop || op == arg(5)) {
+			return fail(PrimErrBadArgument);
+		}
+		return stepWithKit(stmt, &l, (uint32_t)ncols);
+	}
 	x.values = values;
 	x.slots = slots;
 	x.ncols = (uint32_t)ncols;
@@ -1637,6 +2007,135 @@ primitiveReset(void)
 	rc = sl_reset(stmt, clear);
 	sliceOver();
 	return isMisuse(rc) ? failEngine(rc) : answerInteger(rc);
+}
+
+
+/*** The image's blocks (Phase 2 SPEC 4.5; slCallback.c) ***/
+
+/* A checked name as a NUL-terminated UTF-8 copy (sl_free it): 1, or 0
+   with the answer to give in *rc (7 no memory, -4 a surrogate) */
+static int
+cname(const Text *t, char **out, int *rc)
+{
+	*out = NULL;
+	if ((*rc = cstringOf(t, out)) != 0) {
+		sl_free(*out);
+		*out = NULL;
+		return 0;
+	}
+	return 1;
+}
+
+/* The answer of a registration: SQLite's code, or the failure of a misuse */
+static sqInt
+answerRegistration(int rc)
+{
+	sliceOver();
+	return isMisuse(rc) ? failEngine(rc) : answerInteger(rc);
+}
+
+/*	SQLitePrimitives class>>primCreateFunction: db name: name arguments: nArg
+		flags: flags kind: kind tag: tag
+	<primitive: 'primitiveCreateFunction' module: 'SQLitePlugin' error: ec>
+	An image function of db: kind 0 scalar, 1 aggregate, 2 window; nArg -1
+	(any) .. 1000; flags bit0 deterministic, bit1 innocuous (else
+	SQLITE_DIRECTONLY: the schema cannot call it, DC-28); tag the registry
+	index (>= 1) of the block the requests name (slCallback.c gives their
+	shapes), 0 to remove the function of that name and arity.  The
+	connection calls back from then on: its prepares and steps given an op
+	run on the callback kit.  Answer SQLite's code (0), -4 (a surrogate in
+	the name), 7. */
+EXPORT(sqInt)
+primitiveCreateFunction(void)
+{
+	int64_t db;
+	sqInt nArg, flags, kind, tag;
+	Text t;
+	char *name;
+	int rc;
+
+	if (!argCount(6) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
+		return 0;
+	}
+	if (!nameAt(1, &t) || !rangeAt(2, -1, 1000, &nArg) || !rangeAt(3, 0, SL_FUNC_FLAGS, &flags)
+	    || !rangeAt(4, SL_FUNC_SCALAR, SL_FUNC_WINDOW, &kind) || !rangeAt(5, 0, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!cname(&t, &name, &rc)) {
+		return answerInteger(rc);
+	}
+	rc = sl_create_function(db, name, (int)nArg, (uint32_t)flags, (int)kind, (int32_t)tag);
+	sl_free(name);
+	return answerRegistration(rc);
+}
+
+/*	SQLitePrimitives class>>primCreateCollation: db name: name tag: tag
+	<primitive: 'primitiveCreateCollation' module: 'SQLitePlugin' error: ec>
+	An image collation of db (its requests: two Strings; its answers: an
+	Integer whose sign is the order); tag 0 removes it.  Answer SQLite's
+	code, -4, 7. */
+EXPORT(sqInt)
+primitiveCreateCollation(void)
+{
+	int64_t db;
+	sqInt tag;
+	Text t;
+	char *name;
+	int rc;
+
+	if (!argCount(3) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
+		return 0;
+	}
+	if (!nameAt(1, &t) || !rangeAt(2, 0, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!cname(&t, &name, &rc)) {
+		return answerInteger(rc);
+	}
+	rc = sl_create_collation(db, name, (int32_t)tag);
+	sl_free(name);
+	return answerRegistration(rc);
+}
+
+/*	SQLitePrimitives class>>primSetAuthorizer: db tag: tag
+	<primitive: 'primitiveSetAuthorizer' module: 'SQLitePlugin' error: ec>
+	The image's authorizer of db, asked after the plugin's own for what that
+	one allows (tag 0: none); the statements prepared before are authorized
+	again at their next step.  Outside a kit operation (a blob open, a
+	changeset apply, a session) it denies.  Answer 0. */
+EXPORT(sqInt)
+primitiveSetAuthorizer(void)
+{
+	int64_t db;
+	sqInt tag;
+
+	if (!argCount(2) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
+		return 0;
+	}
+	if (!rangeAt(1, 0, INT32_MAX, &tag)) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerRegistration(sl_set_authorizer(db, (int32_t)tag));
+}
+
+/*	SQLitePrimitives class>>primSetProgress: db period: ms tag: tag
+	<primitive: 'primitiveSetProgress' module: 'SQLitePlugin' error: ec>
+	The image's progress block of db, asked at most once per ms (1 ..
+	2^31 - 1) of SQLite time during an operation (tag 0: none, and ms is
+	ignored).  Answer 0. */
+EXPORT(sqInt)
+primitiveSetProgress(void)
+{
+	int64_t db;
+	sqInt ms, tag;
+
+	if (!argCount(3) || !handleAt(0, SL_KIND_CONNECTION, &db)) {
+		return 0;
+	}
+	if (!rangeAt(1, 0, INT32_MAX, &ms) || !rangeAt(2, 0, INT32_MAX, &tag) || (tag != 0 && ms < 1)) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerRegistration(sl_set_progress(db, (uint32_t)ms, (int32_t)tag));
 }
 
 
@@ -2452,18 +2951,22 @@ void* SQLitePlugin_exports[][3] = {
 	{(void*)_m, "primitiveBlobOpen\000\000", (void*)primitiveBlobOpen},
 	{(void*)_m, "primitiveBlobRead\000\000", (void*)primitiveBlobRead},
 	{(void*)_m, "primitiveBlobWrite\000\000", (void*)primitiveBlobWrite},
+	{(void*)_m, "primitiveCallbackClose\000\000", (void*)primitiveCallbackClose},
+	{(void*)_m, "primitiveCallbackInfo\000\000", (void*)primitiveCallbackInfo},
 	{(void*)_m, "primitiveChangesetApply\000\001", (void*)primitiveChangesetApply},
 	{(void*)_m, "primitiveChangesetCombine\000\001", (void*)primitiveChangesetCombine},
 	{(void*)_m, "primitiveChangesetDecode\000\000", (void*)primitiveChangesetDecode},
 	{(void*)_m, "primitiveChangesetInvert\000\000", (void*)primitiveChangesetInvert},
 	{(void*)_m, "primitiveConnectionInfo\000\000", (void*)primitiveConnectionInfo},
+	{(void*)_m, "primitiveCreateCollation\000\000", (void*)primitiveCreateCollation},
+	{(void*)_m, "primitiveCreateFunction\000\000", (void*)primitiveCreateFunction},
 	{(void*)_m, "primitiveDbConfig\000\000", (void*)primitiveDbConfig},
 	{(void*)_m, "primitiveDeserialize\000\000", (void*)primitiveDeserialize},
 	{(void*)_m, "primitiveErrorString\000\000", (void*)primitiveErrorString},
 	{(void*)_m, "primitiveInfo\000\000", (void*)primitiveInfo},
 	{(void*)_m, "primitiveLastError\000\000", (void*)primitiveLastError},
 	{(void*)_m, "primitiveOpen\000\000", (void*)primitiveOpen},
-	{(void*)_m, "primitivePrepare\000\000", (void*)primitivePrepare},
+	{(void*)_m, "primitivePrepare\000\002", (void*)primitivePrepare},
 	{(void*)_m, "primitiveRelease\000\000", (void*)primitiveRelease},
 	{(void*)_m, "primitiveReleaseAll\000\000", (void*)primitiveReleaseAll},
 	{(void*)_m, "primitiveReset\000\000", (void*)primitiveReset},
@@ -2472,11 +2975,13 @@ void* SQLitePlugin_exports[][3] = {
 	{(void*)_m, "primitiveSessionChangeset\000\000", (void*)primitiveSessionChangeset},
 	{(void*)_m, "primitiveSessionConfig\000\000", (void*)primitiveSessionConfig},
 	{(void*)_m, "primitiveSessionCreate\000\000", (void*)primitiveSessionCreate},
+	{(void*)_m, "primitiveSetAuthorizer\000\000", (void*)primitiveSetAuthorizer},
 	{(void*)_m, "primitiveSetHeapLimit\000\000", (void*)primitiveSetHeapLimit},
 	{(void*)_m, "primitiveSetLimit\000\000", (void*)primitiveSetLimit},
+	{(void*)_m, "primitiveSetProgress\000\000", (void*)primitiveSetProgress},
 	{(void*)_m, "primitiveStatementInfo\000\000", (void*)primitiveStatementInfo},
 	{(void*)_m, "primitiveStatistics\000\000", (void*)primitiveStatistics},
-	{(void*)_m, "primitiveStep\000\000", (void*)primitiveStep},
+	{(void*)_m, "primitiveStep\000\002", (void*)primitiveStep},
 	{(void*)_m, "primitiveUtf8Count\000\000", (void*)primitiveUtf8Count},
 	{(void*)_m, "primitiveUtf8Encode\000\000", (void*)primitiveUtf8Encode},
 	{(void*)_m, "setInterpreter", (void*)setInterpreter},
@@ -2493,18 +2998,22 @@ EXPORT(signed char) primitiveBlobInfoAccessorDepth = 0;
 EXPORT(signed char) primitiveBlobOpenAccessorDepth = 0;
 EXPORT(signed char) primitiveBlobReadAccessorDepth = 0;
 EXPORT(signed char) primitiveBlobWriteAccessorDepth = 0;
+EXPORT(signed char) primitiveCallbackCloseAccessorDepth = 0;
+EXPORT(signed char) primitiveCallbackInfoAccessorDepth = 0;
 EXPORT(signed char) primitiveChangesetApplyAccessorDepth = 1;
 EXPORT(signed char) primitiveChangesetCombineAccessorDepth = 1;
 EXPORT(signed char) primitiveChangesetDecodeAccessorDepth = 0;
 EXPORT(signed char) primitiveChangesetInvertAccessorDepth = 0;
 EXPORT(signed char) primitiveConnectionInfoAccessorDepth = 0;
+EXPORT(signed char) primitiveCreateCollationAccessorDepth = 0;
+EXPORT(signed char) primitiveCreateFunctionAccessorDepth = 0;
 EXPORT(signed char) primitiveDbConfigAccessorDepth = 0;
 EXPORT(signed char) primitiveDeserializeAccessorDepth = 0;
 EXPORT(signed char) primitiveErrorStringAccessorDepth = 0;
 EXPORT(signed char) primitiveInfoAccessorDepth = 0;
 EXPORT(signed char) primitiveLastErrorAccessorDepth = 0;
 EXPORT(signed char) primitiveOpenAccessorDepth = 0;
-EXPORT(signed char) primitivePrepareAccessorDepth = 0;
+EXPORT(signed char) primitivePrepareAccessorDepth = 2;
 EXPORT(signed char) primitiveReleaseAccessorDepth = 0;
 EXPORT(signed char) primitiveReleaseAllAccessorDepth = 0;
 EXPORT(signed char) primitiveResetAccessorDepth = 0;
@@ -2513,11 +3022,13 @@ EXPORT(signed char) primitiveSessionAttachAccessorDepth = 0;
 EXPORT(signed char) primitiveSessionChangesetAccessorDepth = 0;
 EXPORT(signed char) primitiveSessionConfigAccessorDepth = 0;
 EXPORT(signed char) primitiveSessionCreateAccessorDepth = 0;
+EXPORT(signed char) primitiveSetAuthorizerAccessorDepth = 0;
 EXPORT(signed char) primitiveSetHeapLimitAccessorDepth = 0;
 EXPORT(signed char) primitiveSetLimitAccessorDepth = 0;
+EXPORT(signed char) primitiveSetProgressAccessorDepth = 0;
 EXPORT(signed char) primitiveStatementInfoAccessorDepth = 0;
 EXPORT(signed char) primitiveStatisticsAccessorDepth = 0;
-EXPORT(signed char) primitiveStepAccessorDepth = 0;
+EXPORT(signed char) primitiveStepAccessorDepth = 2;
 EXPORT(signed char) primitiveUtf8CountAccessorDepth = 0;
 EXPORT(signed char) primitiveUtf8EncodeAccessorDepth = 0;
 

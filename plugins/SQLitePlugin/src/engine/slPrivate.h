@@ -100,6 +100,33 @@ typedef struct {
 	                                file while it is 0, whatever the limit */
 	uint32_t index;              /* its slot */
 	int internalAttach;          /* sl_deserialize's own ATTACH is running (the authorizer allows it) */
+	/* Callbacks into the image (Phase 2 SPEC 4.5; slCallback.c).  callsBack
+	   is set, for good, by the first block the image registers (a function,
+	   an aggregate, a collation, the authorizer, the progress block): only
+	   then do prepare and step take the kit path (DC-6).  The fields from
+	   op to zeroCompares are the state of the call that runs SQLite now;
+	   each callback saves them, clears them while the image runs (a nested
+	   statement arms its own) and restores them when it answers: the
+	   deadline stack of DC-30, one frame per pending callback, on the
+	   operations' own stacks. */
+	int callsBack;
+	struct cbk_op *op;           /* the kit operation running SQLite on this connection now, or NULL */
+	uint32_t textMode;           /* SL_TEXT_* of the fetch: how text arguments reach the image */
+	int64_t imageUs;             /* time spent in the image since sl_arm, when timed (DC-31) */
+	int64_t armedUs;             /* when sl_arm ran (0: not read) */
+	int64_t progressDueUs;       /* when the progress block runs next (0: never) */
+	int abortRequested;          /* a collation could not answer: the progress handler stops the statement */
+	int userInterrupted;         /* the progress block answered false */
+	uint32_t zeroCompares;       /* comparisons answered 0 since the last progress callback, after an abort */
+	int interruptSent;           /* sqlite3_interrupt was called for this call (the sorter) */
+	/* not saved by callbacks */
+	uint32_t liveOps;            /* kit operations live on this connection (R-K6: no close) */
+	uint32_t restricted;         /* authorizer or progress blocks running: the connection is not used (SQLite's rule) */
+	int32_t authorizerTag;       /* the image's registry index of the authorizer block, 0 none */
+	int32_t progressTag;         /* of the progress block, 0 none */
+	int64_t progressPeriodUs;
+	int64_t nextAggregateId;     /* the last id given to an aggregate's group */
+	int poisoned;                /* a collation failed during a write: no COMMIT until the transaction ends */
 } sl_conn;
 
 
@@ -125,6 +152,7 @@ typedef struct {
 	uint64_t columnsHash;        /* of the column names and declared types */
 	uint64_t rowsThisExecution;
 	uint64_t carriedUs;          /* time of failed attempts (R12) */
+	uint8_t opLive;              /* a kit operation steps it (R-K6: no reset, bind, step or release) */
 	/* per-backup state (slBlob.c) */
 	uint8_t finished;            /* a step answered DONE or a fatal error: sqlite3_backup_finish was
 	                                called (obj is NULL), no longer counted by its destination's
@@ -164,6 +192,12 @@ SL_API int sl_progress(void *conn);
 SL_API int sl_busy(void *conn, int count);
 SL_API void sl_arm(sl_conn *c, int64_t stmt, uint32_t timeoutMs);
 SL_API void sl_disarm(sl_conn *c);
+/* SL_E_BUSY while the image runs c's authorizer or progress block (SQLite:
+   they must not use their connection), else 0 */
+SL_API int sl_conn_restricted(const sl_conn *c);
+/* the kit operations live in the engine (sl_release_all and the unload
+   wait for none) */
+SL_API extern uint32_t sl_live_ops;
 
 
 /*** Statements (slStmt.c) ***/
@@ -181,6 +215,19 @@ SL_API int sl_authorize(void *conn, int action, const char *arg1, const char *ar
                         const char *trigger);
 SL_API int sl_uri_refused(const char *uri);       /* 1 when a file: URI sets a refused vfs= or nolock */
 SL_API int sl_register_functions(sqlite3 *db);    /* instr, replace, unhex, trim/ltrim/rtrim(X,Y): SQLite's answers, fast */
+
+
+/*** Callbacks into the image (slCallback.c, Phase 2 SPEC 4.5) ***/
+
+/* the image's authorizer block after the C one (sl_authorize answered OK) */
+SL_API int sl_cb_authorize(sl_conn *c, int action, const char *arg1, const char *arg2, const char *dbName,
+                           const char *trigger);
+/* the progress block, from sl_progress once its period of SQLite time is
+   over: 1 to stop the statement */
+SL_API int sl_cb_progress(sl_conn *c, int64_t now);
+/* sqlite3_interrupt for a call stuck answering 0 to a failed collation,
+   which happens where no opcode runs (the VDBE sorter) */
+SL_API void sl_cb_zero_compares(sl_conn *c);
 
 
 /*** Typed configuration wrappers (slEngine.c, rule R10) ***/

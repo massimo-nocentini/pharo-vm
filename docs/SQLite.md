@@ -15,7 +15,7 @@ sqlite.st has no class named `SQLite3...` and no compatibility layer with Pharo-
 
 Files, in `plugins/SQLitePlugin`:
 
-- `src/common/SQLitePlugin.c`: the glue, the only file that includes the VM's headers and the only file of `src/common`: the module functions and the 34 primitives, their argument checks and the objects they answer (C99);
+- `src/common/SQLitePlugin.c`: the glue, the only file that includes the VM's headers and the only file of `src/common`: the module functions and the 40 primitives, their argument checks and the objects they answer (C99);
 - `src/engine/`: the engine, which wraps SQLite and includes no VM header: `slTable.c` (the handles), `slConn.c` (connections, their hardening, limits and close cascade, the busy and progress handlers), `slStmt.c` (prepare, bind, the batch loop), `slBlob.c` (backups, blobs, serialize, deserialize), `slSession.c` (sessions and changesets), `slFunc.c` (the authorizer and the fast `instr`, `replace`, `unhex` and two-argument `trim`, `ltrim` and `rtrim`), `slText.c` (UTF-8), `slClock.c` (the monotonic clock), `slEngine.c` (the module, statistics, the typed configuration wrappers); `slPrivate.h` is the only header that includes `sqlite3.h`;
 - `include/common/slEngine.h`: the interface between the two, with no VM type and no SQLite type;
 - `LICENSE.sqlite-plugin`: SQLite's blessing and the plugin's licence, installed next to the plugin;
@@ -173,7 +173,7 @@ A value read can always be bound back: the decoder never makes a code point that
 
 ## Primitive contract
 
-This section is the contract of the 34 primitives of protocol 1 (module `SQLitePlugin`); the class side of `SQLitePrimitives` calls them, each with `<primitive: 'primitiveX' module: 'SQLitePlugin' error: ec>`.
+This section is the contract of the 40 primitives of protocol 1 (module `SQLitePlugin`: the 34 of the first version, the four registrations of the image's blocks and the callback kit's two, below); the class side of `SQLitePrimitives` calls them, each with `<primitive: 'primitiveX' module: 'SQLitePlugin' error: ec>`.
 Offsets are 0-based; a "bytes" argument (SQL, a path, a schema, table or column name) is a ByteString, ByteSymbol, WideString, WideSymbol or ByteArray (UTF-8), without a 0 unit.
 
 **Answers and failures.** SQLite's extended result codes (every connection is opened with `SQLITE_OPEN_EXRESCODE`: 0, 100 ROW, 101 DONE, positive errors) and the plugin's statuses are answers, as SmallIntegers. The statuses: `-1` TIMEOUT, `-2` NEED_GC, `-3` TABLE_FULL, `-4` BAD_VALUE, `-5` BAD_UTF8, `-6` (reserved), `-7` BACKUP_DESTINATION (the connection is the destination of a live backup: nothing was called), `-8` COLUMNS_CHANGED, `-9` (reserved: there is no user-interrupt signal), `-10` STALE_CURSOR, `-99` INTERNAL (a consistency check of the engine failed: a bug, counted).
@@ -274,6 +274,17 @@ Text helpers:
 
 The image never gets a pointer, an oop kept across calls, or a statement moved behind its back: every state that the plugin keeps between calls is in the handle's slot.
 
+**The image's blocks (Phase 2, the callback kit).** Functions, aggregates, window functions, collations, an authorizer and a progress block written in Smalltalk run through the callback kit (`plugins/CallbackKit`; the engine's `slCallback.c`). The first registration on a connection makes it *call back* for good; then `primitivePrepare` and `primitiveStep` take one more argument, a `CallbackKitOperation` (or nil: today's call), and run SQLite on the operation's own C stack (4 MiB). When SQLite calls a block, the primitive answers the operation; the image evaluates the request in the caller's Process (`CallbackKitOperation>>run:`) and sends the same primitive again with the answer, which resumes SQLite where it asked. A connection that does not call back runs today's code whatever op it is given, and the 6-argument sends of today's `sqlite.st` keep working. The destinations of a step (values, header, wideProto) and of a prepare (info words) are those of the first send, kept in the op. With an op, a step's timeout excludes the time spent in the image while its time slice does not (header `[2]` is then the time spent in SQLite), and every callback saves and restores the connection's deadline, so the statements a block runs on the same connection have their own. While an op is live its statement and its connection are busy: release, reset, bind, a step of that statement and release-all fail with `inappropriate operation`, and the plugin refuses to unload; during the authorizer or the progress block the connection itself is refused (SQLite's rule). A block that cannot be asked (a call without an op, a changeset apply, a blob open, a session on such a connection) makes a function fail, an aggregate's final NULL, a collation answer 0 and stop its statement, the authorizer deny, and the progress block is skipped. A collation whose block fails answers 0 from then on and the progress handler stops its statement at its next check; inside the sorter, where no check runs, after 262,144 zeros the plugin calls `sqlite3_interrupt`, which stops **every** running statement of the connection; a transaction in which such a collation wrote cannot commit (the commit hook turns its COMMIT into a ROLLBACK).
+
+| Primitive | Smalltalk | Answer |
+|---|---|---|
+| `primitiveCreateFunction` | `primCreateFunction: db name: name arguments: n flags: flags kind: kind tag: tag` | SQLite's code; `-4` (a surrogate in the name); 7. `kind` 0 scalar, 1 aggregate, 2 window; `n` -1 (any) .. 1000; `flags` bit0 deterministic, bit1 innocuous (else `SQLITE_DIRECTONLY`: views, triggers and the schema cannot call it); `tag` the image's registry index (>= 1), 0 removes the function. The plugin's `instr(X,Y)`, `replace(X,Y,Z)`, `trim`, `ltrim`, `rtrim(X,Y)` and `unhex(X,Y)` are refused (`bad argument`). Requests: a scalar's arguments; an aggregate's `{1 step, 2 final, 3 value or 4 inverse. the group id. the arguments}`, the group id an Integer >= 1 kept by SQLite for the group (0 for a group without rows); step and inverse answer nil |
+| `primitiveCreateCollation` | `primCreateCollation: db name: name tag: tag` | SQLite's code; `-4`; 7. Requests `{a. b}` (Strings); answers an Integer whose sign is the order; `tag` 0 removes it |
+| `primitiveSetAuthorizer` | `primSetAuthorizer: db tag: tag` | 0. Asked after the plugin's own authorizer for what it allows: `{action code. arg1. arg2. database. trigger or view}` (Strings or nil), answers 0 ok, 1 deny, 2 ignore (anything else denies); `tag` 0 removes it; the statements prepared before are authorized again at their next step |
+| `primitiveSetProgress` | `primSetProgress: db period: ms tag: tag` | 0. Asked at most once per `ms` (1 .. 2^31 - 1) of SQLite time during an operation: `{microseconds of SQLite time in this call. progress callbacks}`; false stops the statement (SQLite's 9 `SQLITE_INTERRUPT`); `tag` 0 removes it |
+| `primitiveCallbackClose` | `primCallbackClose: anOp` | the callback kit's: resumes a live op with aborts until SQLite returns, frees it (its answer, an Integer), or nil when it is not live |
+| `primitiveCallbackInfo` | `primCallbackInfo` | the callback kit's: `{backend ('coroutine' or 'none'). live ops. 64. callbacks answered. ops aborted. {{'SQLite step' 4194304} {'SQLite prepare' 4194304}}. op layout version. switch}` |
+
 ## Hardening
 
 Every connection is opened hardened, whatever the image asks:
@@ -340,7 +351,7 @@ So **a call lasts at most the slice plus one step** of SQLite, and a step lasts 
 Without a timeout nothing bounds a step: **on the web VM a long step blocks the worker**, and a Stop pressed during it arms the page's watchdog, which replaces the worker when the step does not end within about 3 s and loses every change that was not saved (a long step without a Stop only blocks the page until it ends), so set a timeout there (for example `connection timeout: 2 seconds`) for long or untrusted queries; **natively a runaway statement** (a typo such as `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c`) **blocks the image until it ends or the process is killed**.
 The tests, lane 88, the CI probe and the batteries smoke set their own timeouts (10 s for every connection of the tests, every statement of the probe and the smoke's query; at most 60 s in lane 88's own steps), so nothing in CI or the batteries runs unbounded.
 
-What stops a running statement, per platform: only a timeout that the image set; the plugin installs **no signal handler** (no `SIGUSR2` or the like) and calls no `sqlite3_interrupt`; the interrupt key (Cmd-. or Alt-.) works between batches only, when the image runs; on the web VM the page's Stop is a message handled between slices, and 3 s after an unanswered Stop the page replaces the worker.
+What stops a running statement, per platform: only a timeout that the image set; the plugin installs **no signal handler** (no `SIGUSR2` or the like) and calls `sqlite3_interrupt` only for a failed collation inside the sorter (the image's blocks, above); the interrupt key (Cmd-. or Alt-.) works between batches only, when the image runs; on the web VM the page's Stop is a message handled between slices, and 3 s after an unanswered Stop the page replaces the worker.
 
 Measured on 2026-12-03 (the `engine` and `engine-wasm` lanes of the C tests, `enginetest --measure`, on the machine of the benchmarks; WebAssembly first, native in brackets; the first run, then the final run of the day where they differ):
 
@@ -416,7 +427,7 @@ Its lanes:
 | `sessionfuzz` | (`--sqlite-src`) SQLite's `test/sessionfuzz.c` over its 339 changesets, natively and on WebAssembly: 0 crashes |
 | `speedtest1` | (`--sqlite-src`) SQLite's `test/speedtest1.c` `--testset main,cte,rtree/20,orm,fp,json,star,app --verify`, natively and on WebAssembly: equal verification hashes; the times are printed, never compared |
 | `glue` | `tests/gluetest.c` with `fakevm.c` (ASan), the glue as a shared module and as a builtin one, against the VM headers of `--vm-build`: every primitive's checks in contract order, R8, R9, R11 (the fake VM asserts it on every return), R12 (every failing call is run again and must answer the same), exact classes, immutable destinations, allocators refusing every n-th object, both float paths, forwarders, then random calls |
-| `symbols` | a shared `libSQLitePlugin` built as CMake builds it exports exactly the 72 names, nothing of SQLite or the engine, imports no `sqlite3` or `pthread_` name, and needs at most glibc 2.38 |
+| `symbols` | a shared `libSQLitePlugin` built as CMake builds it exports exactly the 84 names, nothing of SQLite or the engine, imports no `sqlite3` name and no `pthread_` name but the callback kit's `pthread_self` and `pthread_equal`, and needs at most glibc 2.38 |
 | `fuzz` | `tests/fuzz_engine.c`, libFuzzer with ASan and UBSan: random SQL from a small grammar and random bytes, random binds, limits, text modes, batch sizes, slices and forced allocation failures, random changesets |
 | `cross-win` | compile only, `clang --target=x86_64-w64-mingw32` and `aarch64-w64-mingw32` with MSYS2's headers: `sqlite3.c`, the engine, the glue after `windowsNames.h`; no `.drectve` export in any object |
 
@@ -429,9 +440,9 @@ The run of 2026-12-03 with `--sqlite-src`, `--emsdk`, `--mingw-headers` and `--v
 - `sessionfuzz`: 339 cases, 0 crashes, natively and on WebAssembly;
 - `speedtest1`: the same verification hash natively and on WebAssembly (14.4 s and 41.4 s);
 - `glue`: `gluetest` 224,533 checks (shared) and 224,606 (builtin), 0 failures, each with 100,000 random calls;
-- `symbols`: exactly the 72 names, no SQLite or pthread import, GLIBC_2.38, for the plugin of the test and the one of the VM build;
+- `symbols`: exactly the 84 names, no SQLite import, no pthread import but the kit's two, GLIBC_2.38, for the plugin of the test and the one of the VM build;
 - `fuzz`: 47,404 runs in 61 s, clean;
-- `cross-win`: x86_64 and aarch64, `sqlite3.c`, the engine and the glue, 0 warnings, the DLL glue's object exporting exactly the 72 names.
+- `cross-win`: x86_64 and aarch64, `sqlite3.c`, the engine and the glue, 0 warnings, the DLL glue's object exporting exactly the 84 names.
 
 The Smalltalk tests, `SQLite-Tests`: 198 tests in 19 classes (`SQLiteOpenTest`, `SQLiteValuesTest`, `SQLiteStatementTest`, `SQLiteCursorTest`, `SQLiteTransactionTest`, `SQLiteTimeoutTest`, `SQLiteBusyTest`, `SQLiteConcurrencyTest`, `SQLiteLifecycleTest`, `SQLitePersistenceTest`, `SQLiteBackupTest`, `SQLiteBlobTest`, `SQLiteSerializeTest`, `SQLiteSessionTest`, `SQLiteExtensionsTest`, `SQLiteChecklistTest` (the behaviours that Pharo-SQLite3's tests check, rewritten for this API), `SQLitePrimitiveContractTest`, `SQLitePackageTest`, `SQLiteUnavailableTest`).
 Every connection of the tests has a timeout of 10 s and a busy timeout of 1 s, and every wait and retry loop has a deadline: the test watchdog of Pharo cannot stop a test while the VM is inside a primitive.
@@ -466,8 +477,8 @@ The plugin's glue and engine are under the MIT License of the VM; sqlite.st is u
 
 ## Limitations
 
-- Nothing calls back into the image: no SQL functions, collations, aggregates, authorizers, hooks (update, commit, WAL) or virtual tables written in Smalltalk, no FTS5 tokenizers or auxiliary functions, no R*Tree geometry callbacks, no Smalltalk conflict handlers for changesets (the C policy replaces them). The plugin's own C authorizer and its `instr`, `replace`, `unhex`, `trim`, `ltrim` and `rtrim` are internal.
-- Not in version 1: a Glorp driver, a compatibility package with Pharo-SQLite3, the streaming changeset functions and changeset iterators, `sqlite3_interrupt` (nothing could call it during a step), extension loading, the UTF-16 API, column metadata, GEOPOLY, FTS3/4, DBSTAT, STAT4, an OPFS file system on the web, a worker thread.
+- The image's blocks are functions, aggregates, window functions, collations, an authorizer and a progress block, natively only (WebAssembly and shadow-stack hosts have no callback-kit backend: the registrations succeed but every operation fails with `unsupported operation`); no hooks (update, commit, WAL) or virtual tables written in Smalltalk, no FTS5 tokenizers or auxiliary functions, no R*Tree geometry callbacks, no Smalltalk conflict handlers for changesets (the C policy replaces them). The plugin's own C authorizer and its `instr`, `replace`, `unhex`, `trim`, `ltrim` and `rtrim` are internal.
+- Not in version 1: a Glorp driver, a compatibility package with Pharo-SQLite3, the streaming changeset functions and changeset iterators, `sqlite3_interrupt` from the image, extension loading, the UTF-16 API, column metadata, GEOPOLY, FTS3/4, DBSTAT, STAT4, an OPFS file system on the web, a worker thread.
 - No default timeout (above): a long step blocks the image, and on the web VM a Stop pressed during a step that does not end within about 3 s loses the unsaved state.
 - LIKE and GLOB are not interruptible: their time is the value's length times the pattern's, up to the caps (above).
 - On WebAssembly the C heap is 64 MiB for all of SQLite (about 30 MiB for a database that must be serialized), and a database of the web VM is durable only at an image save.

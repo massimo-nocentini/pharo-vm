@@ -8,7 +8,7 @@ The SQLitePlugin gives Pharo 12 to 15 (64-bit) [SQLite](https://sqlite.org) 3.54
 - **no fallback**: without the plugin the Smalltalk side signals `SQLiteUnavailable`; there is no FFI companion.
 
 **Layout:**
-- `src/common/SQLitePlugin.c`: the glue, the only file that includes the VM's headers: the module functions, the 34 primitives, their argument checks and the objects they answer.
+- `src/common/SQLitePlugin.c`: the glue, the only file that includes the VM's headers: the module functions, the 40 primitives (with the callback kit's two), their argument checks and the objects they answer.
 - `src/engine/`, `include/common/slEngine.h`: the engine, which wraps SQLite and holds no VM type: the handle table (`slTable.c`), connections and their hardening (`slConn.c`), statements and the batch loop (`slStmt.c`), backups, blobs and images (`slBlob.c`), sessions and changesets (`slSession.c`), the authorizer and the fast `instr`/`replace`/`unhex`/`trim`/`ltrim`/`rtrim` (`slFunc.c`), UTF-8 (`slText.c`), the clock (`slClock.c`), the module, statistics and the typed configuration wrappers (`slEngine.c`); `slPrivate.h` is the only header that includes `sqlite3.h`.
 - `tests/`: the C tests (`run-c-tests.sh`: static rules, the engine in four native lanes and in WebAssembly, the stack clamps, SQLite's own `fuzzcheck`, `sessionfuzz` and `speedtest1`, the glue against a fake VM, the exported symbols, Windows cross-compiles, a libFuzzer target), the CI probe (`ci-load.st`), and the Smalltalk loader and test runner (`load-sqlite.st`, `run-st-tests.sh`).
 - `sqlite.st/`: the submodule of the Smalltalk code.

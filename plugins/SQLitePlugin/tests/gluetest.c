@@ -7,8 +7,9 @@
  * finds them.  The checks (SPEC 3.2, 3.10, 3.11, 3.12, 5.1):
  *
  *   G1  module      setInterpreter, the module name, initialiseModule, the
- *                   38 rows of the builtin table or the 34 accessor depths
- *                   (1 for bind, combine and apply, 0 for the others)
+ *                   44 rows of the builtin table or the 40 accessor depths
+ *                   (1 for bind, combine and apply, 2 for prepare and step,
+ *                   0 for the others)
  *   G2  info        primitiveInfo (20 slots) and primitiveStatistics (22),
  *                   and the failure of each of their allocations, with
  *                   PrimErrNoMemory and with another code (R11)
@@ -37,6 +38,21 @@
  *   G9  aliasing    R8 for every written object
  *   G10 random      random arguments for every primitive: an answer or a
  *                   contract failure, never a protocol error
+ *   G11 callbacks   the image's blocks through the callback kit (Phase 2
+ *                   SPEC 4.4, 4.5): the image's run: loop in C over the fake
+ *                   VM's op objects; a connection without callbacks takes
+ *                   the old path (no kit entry, the op untouched); values of
+ *                   every kind both ways; DIRECTONLY; aggregates across batch
+ *                   ends and a window function; collations; the authorizer
+ *                   (and its denial without an op); the progress block;
+ *                   nested statements with both deadlines; nested ops; the
+ *                   two clocks (a 1-row timeout excludes a 200 ms block, the
+ *                   slice counts wall time); R-K6 refusals; bad answers,
+ *                   wrong and closed ops; NEED_GC and requests made again
+ *                   under random allocation budgets; a collation abort
+ *                   leaving a second statement running, in the sorter
+ *                   (sqlite3_interrupt) and in a write (nothing commits);
+ *                   no proxy call R-K2 forbids on an operation's stack
  *
  * A failing call must answer, allocate and store nothing, and leave every
  * argument as it was (the bodies are compared byte for byte); and it is run
@@ -54,6 +70,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "fakevm.h"
@@ -66,10 +83,12 @@ typedef sqInt (*Primitive)(void);
 	X(BackupInit, 4, 0) X(BackupStep, 3, 0) X(Bind, 4, 1) X(BlobInfo, 2, 0) X(BlobOpen, 6, 0) X(BlobRead, 5, 0) \
 	X(BlobWrite, 5, 0) X(ChangesetApply, 8, 1) X(ChangesetCombine, 2, 1) X(ChangesetDecode, 2, 0) \
 	X(ChangesetInvert, 1, 0) X(ConnectionInfo, 1, 0) X(DbConfig, 3, 0) X(Deserialize, 4, 0) X(ErrorString, 1, 0) \
-	X(Info, 0, 0) X(LastError, 1, 0) X(Open, 3, 0) X(Prepare, 6, 0) X(Release, 1, 0) X(ReleaseAll, 0, 0) \
+	X(Info, 0, 0) X(LastError, 1, 0) X(Open, 3, 0) X(Prepare, 6, 2) X(Release, 1, 0) X(ReleaseAll, 0, 0) \
 	X(Reset, 2, 0) X(Serialize, 2, 0) X(SessionAttach, 2, 0) X(SessionChangeset, 2, 0) X(SessionConfig, 3, 0) \
 	X(SessionCreate, 2, 0) X(SetHeapLimit, 1, 0) X(SetLimit, 3, 0) X(StatementInfo, 1, 0) X(Statistics, 0, 0) \
-	X(Step, 6, 0) X(Utf8Count, 3, 0) X(Utf8Encode, 1, 0)
+	X(Step, 6, 2) X(Utf8Count, 3, 0) X(Utf8Encode, 1, 0) \
+	X(CreateFunction, 6, 0) X(CreateCollation, 3, 0) X(SetAuthorizer, 2, 0) X(SetProgress, 3, 0) \
+	X(CallbackClose, 1, 0) X(CallbackInfo, 0, 0)
 
 #ifdef GLUE_BUILTIN
 extern void *SQLitePlugin_exports[][3];
@@ -621,7 +640,7 @@ checkModule(struct VirtualMachine *vm)
 			CHECK(strcmp(SQLitePlugin_exports[rows][0], "SQLitePlugin") == 0, "row %d: module %s", rows,
 			      (const char *)SQLitePlugin_exports[rows][0]);
 		}
-		CHECK(rows == 38, "%d rows in SQLitePlugin_exports, not 38", rows);
+		CHECK(rows == 44, "%d rows in SQLitePlugin_exports, not 44", rows);
 		for (i = 0; i < NPRIMS; i++) {
 			*table[i].p = NULL;
 			for (rows = 0; SQLitePlugin_exports[rows][1]; rows++) {
@@ -669,7 +688,7 @@ checkModule(struct VirtualMachine *vm)
 	PRIMS(ASSIGN)
 	CHECK(strcmp(name(), "SQLitePlugin (e)") == 0, "module name %s", name());
 #endif
-	CHECK(NPRIMS == 34, "%d primitives", NPRIMS);
+	CHECK(NPRIMS == 40, "%d primitives", NPRIMS);
 	CHECK(setInterp(vm) == 1, "setInterpreter refuses the proxy");
 	CHECK(init() == 1, "initialiseModule");
 }
@@ -763,7 +782,8 @@ checkArity(void)
 		if (table[i].nargs > 0) {
 			EXPECT_FAIL(*table[i].p, table[i].nargs - 1, a, PrimErrBadNumArgs, table[i].name);
 		}
-		EXPECT_FAIL(*table[i].p, table[i].nargs + 1, a, PrimErrBadNumArgs, table[i].name);
+		/* the callback-capable ones (depth 2) take one more: the op (DC-7) */
+		EXPECT_FAIL(*table[i].p, table[i].nargs + (table[i].depth == 2 ? 2 : 1), a, PrimErrBadNumArgs, table[i].name);
 	}
 }
 
@@ -2077,6 +2097,956 @@ checkAliasing(void)
 }
 
 
+/*** G11 callbacks (Phase 2 SPEC 4.4, 4.5: the image's blocks through the callback kit) ***/
+
+/* The image's side in C: the registry (blocks by tag, R-K5) and
+   CallbackKitOperation>>run: (SPEC 4.3), which sends the primitive, and
+   while it answers the op evaluates the request and sends it again */
+typedef sqInt (*Block)(sqInt args);
+static Block blocks[32];
+static sqInt opClass;
+static long kitRequests, kitUndelivered, kitBudget = -1;
+static int closeNow;                    /* a block asks run: to close the op (its error unwinds the caller) */
+static const char *kitLabel = "";
+
+extern unsigned sl_glue_kit_entries;
+extern int cbk_core_on_kit_stack(void);
+
+static int64_t
+intOf(sqInt oop)
+{
+	return fake_is_int(oop) ? fake_int_value(oop) : INT64_MIN;
+}
+
+static sqInt
+newOp(void)
+{
+	sqInt op = fake_new(opClass, 0);
+
+	fake_set_slot(op, 0, I(0));
+	fake_set_slot(op, 5, I(0));
+	fake_set_slot(op, 7, I(0));
+	fake_set_slot(op, 8, wideProto());
+	return op;
+}
+
+/* run: of the op args[nargs - 1]; store: the destination the primitive
+   writes (step's values).  Answers the last call's FakeAnswer; *closed when
+   a block asked for the op's close (then the close's answer) */
+static FakeAnswer
+runOp(Primitive p, int nargs, sqInt *args, sqInt store, int *closed)
+{
+	sqInt op = args[nargs - 1], reqArgs, answer;
+	FakeAnswer f;
+	long sends = 0;
+	int grown = 0;          /* the image collected and grew memory: the next send has room */
+
+	if (closed) {
+		*closed = 0;
+	}
+	if (getenv("GLUE_TRACE") != NULL) {
+		static const char *last;
+
+		if (last != kitLabel) {
+			fprintf(stderr, "G11: %s\n", kitLabel);
+			last = kitLabel;
+		}
+	}
+	for (;;) {
+		fake_allow_store(store);
+		fake_allow_op(op);
+		if (kitBudget >= 0 && !grown) {
+			fake_set_budget((long)below((uint32_t)kitBudget + 1), PrimErrNoMemory);
+		}
+		grown = 0;
+		f = fake_call(p, fakeNil, nargs, args);
+		fake_set_budget(-1, PrimErrNoMemory);
+		fake_allow_op(0);
+		fake_allow_store(0);
+		CHECK(f.protocolErrors == 0, "%s: protocol error: %s", kitLabel, fake_last_error());
+		if (getenv("GLUE_TRACE") != NULL && sends % 100000 == 99999) {
+			fprintf(stderr, "G11: %ld sends: returned %d, code %lld, value is op %d, id %lld, seq %lld/%lld, args %s, budget %ld\n",
+			        sends + 1, f.returned, (long long)f.code, f.value == op, (long long)intOf(fake_slot(op, 0)),
+			        (long long)intOf(fake_slot(op, 5)), (long long)intOf(fake_slot(op, 7)),
+			        fake_is_int(fake_slot(op, 4)) ? "an Integer" : "an Array", kitBudget);
+		}
+		if (++sends > 2000000) {
+			CHECK(0, "%s: run: does not end", kitLabel);
+			return f;
+		}
+		if (!f.returned && f.code == PrimErrNoMemory && kitBudget >= 0) {
+			grown = sends % 4 == 0;
+			continue;               /* the VM retries it after a GC (R12) */
+		}
+		if (!f.returned || f.value != op) {
+			return f;
+		}
+		reqArgs = fake_slot(op, 4);
+		if (fake_is_int(reqArgs)) {
+			kitUndelivered++;       /* no room for the request: collect, grow, send again */
+			grown = 1;
+			continue;
+		}
+		kitRequests++;
+		answer = blocks[fake_int_value(fake_slot(op, 3))](reqArgs);
+		if (closeNow) {
+			sqInt one[1];
+
+			closeNow = 0;
+			one[0] = op;
+			fake_allow_store(store);	/* (the aborted body may still write rows) */
+			fake_allow_op(op);
+			f = fake_call(pCallbackClose, fakeNil, 1, one);
+			fake_allow_op(0);
+			fake_allow_store(0);
+			CHECK(f.protocolErrors == 0, "%s: close: protocol error: %s", kitLabel, fake_last_error());
+			if (closed) {
+				*closed = 1;
+			}
+			return f;
+		}
+		fake_set_slot(op, 6, answer);
+		fake_set_slot(op, 7, fake_slot(op, 5));
+	}
+}
+
+/* A prepare with an op: its answer (a handle, a code), -1000 - a failure */
+static int64_t
+kitPrepareRc(int64_t db, sqInt sql, sqInt info)
+{
+	sqInt a[7];
+	FakeAnswer f;
+
+	a[0] = I(db);
+	a[1] = sql;
+	a[2] = I(0);
+	a[3] = I(0);
+	a[4] = I(10000);
+	a[5] = info;
+	a[6] = newOp();
+	f = runOp(pPrepare, 7, a, 0, NULL);
+	return f.returned && fake_is_int(f.value) ? fake_int_value(f.value) : -1000 - f.code;
+}
+
+static int64_t
+kitPrepare(int64_t db, const char *sql)
+{
+	int64_t h = kitPrepareRc(db, barray(sql, strlen(sql)), words(8));
+
+	CHECK(isHandle(h), "%s: prepare of %s answers %lld", kitLabel, sql, (long long)h);
+	return h;
+}
+
+/* One step with an op: the answer (or -1000 - the failure code, -2000 when
+   a block closed the op), the rows appended to all at *n */
+typedef struct {
+	sqInt limits;
+	int max;
+	uint32_t header[10];
+	int closed;
+} KitStep;
+
+static int64_t
+kitStep1(int64_t stmt, KitStep *k, sqInt all, size_t *n)
+{
+	int64_t ncols = columns(stmt);
+	sqInt a[7], values = array((size_t)(k->max * (ncols > 0 ? ncols : 1))), header = words(10);
+	FakeAnswer f;
+	uint32_t r;
+	int64_t c;
+
+	a[0] = I(stmt);
+	a[1] = values;
+	a[2] = I(k->max);
+	a[3] = k->limits;
+	a[4] = header;
+	a[5] = wideProto();
+	a[6] = newOp();
+	f = runOp(pStep, 7, a, values, &k->closed);
+	if (k->closed) {
+		return -2000;
+	}
+	if (!f.returned) {
+		return -1000 - f.code;
+	}
+	memcpy(k->header, W(header), sizeof k->header);
+	for (r = 0; r < k->header[0]; r++) {
+		for (c = 0; c < ncols; c++) {
+			if (all != 0 && *n < fake_size(all)) {
+				fake_set_slot(all, (*n)++, fake_slot(values, (size_t)(r * ncols + c)));
+			}
+		}
+	}
+	return fake_int_value(f.value);
+}
+
+/* Every row with ops, max rows per call (NEED_GC calls again): the last
+   answer; the values in *rows (an Array of 4096), their count in *count,
+   the calls in *calls */
+static int64_t
+kitStepAll(int64_t stmt, int max, sqInt limits, sqInt *rows, size_t *count, int *calls)
+{
+	KitStep k;
+	sqInt all = array(4096);
+	size_t n = 0;
+	int64_t rc;
+	int c = 0;
+
+	memset(&k, 0, sizeof k);
+	k.limits = limits;
+	k.max = max;
+	do {
+		rc = kitStep1(stmt, &k, all, &n);
+		c++;
+	} while ((rc == 100 || rc == SL_NEED_GC) && c < 100000);
+	if (rows) {
+		*rows = all;
+	}
+	if (count) {
+		*count = n;
+	}
+	if (calls) {
+		*calls = c;
+	}
+	return rc;
+}
+
+static void
+functionArgs(sqInt *a, int64_t db, const char *name, int nArg, int flags, int kind, int tag)
+{
+	a[0] = I(db);
+	a[1] = bstr(name);
+	a[2] = I(nArg);
+	a[3] = I(flags);
+	a[4] = I(kind);
+	a[5] = I(tag);
+}
+
+static int64_t
+createFunction(int64_t db, const char *name, int nArg, int flags, int kind, int tag)
+{
+	sqInt a[6];
+
+	functionArgs(a, db, name, nArg, flags, kind, tag);
+	return intAnswer(pCreateFunction, 6, a);
+}
+
+static int64_t
+createCollation(int64_t db, const char *name, int tag)
+{
+	sqInt a[3];
+
+	a[0] = I(db);
+	a[1] = bstr(name);
+	a[2] = I(tag);
+	return intAnswer(pCreateCollation, 3, a);
+}
+
+static int64_t
+setAuthorizer(int64_t db, int tag)
+{
+	sqInt a[2];
+
+	a[0] = I(db);
+	a[1] = I(tag);
+	return intAnswer(pSetAuthorizer, 2, a);
+}
+
+static int64_t
+setProgress(int64_t db, int ms, int tag)
+{
+	sqInt a[3];
+
+	a[0] = I(db);
+	a[1] = I(ms);
+	a[2] = I(tag);
+	return intAnswer(pSetProgress, 3, a);
+}
+
+static int64_t
+nowUs(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+/* The blocks */
+
+enum { T_ECHO = 1, T_DOUBLE, T_ANSWER, T_SUM, T_REV, T_AUTH, T_PROGRESS, T_NESTED, T_SLEEP, T_BUSY, T_ABORT,
+       T_BAD, T_INNER };
+
+static sqInt
+blockEcho(sqInt args)
+{
+	return fake_slot(args, 0);
+}
+
+static sqInt
+blockDouble(sqInt args)
+{
+	return I(2 * intOf(fake_slot(args, 0)));
+}
+
+/* answer(i): a value of each kind the image may answer */
+static sqInt
+blockAnswer(sqInt args)
+{
+	static const uint8_t big[8] = { 0, 0, 0, 0, 0, 0, 0, 0x40 };    /* 2^62 */
+	static const uint8_t min[8] = { 0, 0, 0, 0, 0, 0, 0, 0x80 };    /* 2^63 */
+	static const uint32_t wide[2] = { 0x4E2D, 'x' };
+
+	switch (intOf(fake_slot(args, 0))) {
+	case 0: return fakeNil;
+	case 1: return fakeTrueObject;
+	case 2: return fakeFalseObject;
+	case 3: return fake_large(big, 8, 0);
+	case 4: return fake_large(min, 8, 1);
+	case 5: return fake_boxed_float(1.0e300);
+	case 6: return fake_small_float(1.5);
+	case 7: return fake_bytes(fakeByteString, "\xe9t\xe9", 3);
+	case 8: return wstrU(wide, 2);
+	case 9: return barray("\0\x01\xff", 3);
+	default: return I(-7);
+	}
+}
+
+/* mysum / wsum: the accumulators by group id, as sqlite.st keeps them */
+static int64_t sumIds[64], sumValues[64];
+static long sumSteps, sumFinals;
+
+static int
+sumSlot(int64_t id)
+{
+	int i;
+
+	for (i = 0; i < 64; i++) {
+		if (sumIds[i] == id) {
+			return i;
+		}
+	}
+	for (i = 0; i < 64; i++) {
+		if (sumIds[i] == 0) {
+			sumIds[i] = id;
+			sumValues[i] = 0;
+			return i;
+		}
+	}
+	return 0;
+}
+
+static sqInt
+blockSum(sqInt args)
+{
+	int64_t what = intOf(fake_slot(args, 0)), id = intOf(fake_slot(args, 1));
+	int slot;
+
+	CHECK(fake_size(args) == (what == SL_AGG_STEP || what == SL_AGG_INVERSE ? 3u : 2u), "aggregate request of %zu",
+	      fake_size(args));
+	if (id == 0) {
+		return I(0);            /* a group without rows */
+	}
+	slot = sumSlot(id);
+	switch (what) {
+	case SL_AGG_STEP: sumSteps++; sumValues[slot] += intOf(fake_slot(args, 2)); return fakeNil;
+	case SL_AGG_INVERSE: sumValues[slot] -= intOf(fake_slot(args, 2)); return fakeNil;
+	case SL_AGG_VALUE: return I(sumValues[slot]);
+	default: sumFinals++; sumIds[slot] = 0; return I(sumValues[slot]);
+	}
+}
+
+/* rev: the order of the reversed strings */
+static sqInt
+blockRev(sqInt args)
+{
+	sqInt a = fake_slot(args, 0), b = fake_slot(args, 1);
+	size_t na = fake_size(a), nb = fake_size(b), i;
+	const uint8_t *pa = fake_body(a), *pb = fake_body(b);
+
+	for (i = 0; i < na && i < nb; i++) {
+		if (pa[na - 1 - i] != pb[nb - 1 - i]) {
+			return I(pa[na - 1 - i] < pb[nb - 1 - i] ? -5 : 5);
+		}
+	}
+	return I(na < nb ? -1 : na > nb);
+}
+
+/* the authorizer: deny column 'secret', ignore column 'hidden' (SQLITE_READ 20) */
+static long authCalls;
+static sqInt
+blockAuth(sqInt args)
+{
+	sqInt column = fake_slot(args, 2);
+
+	authCalls++;
+	CHECK(fake_size(args) == 5, "authorizer request of %zu", fake_size(args));
+	if (intOf(fake_slot(args, 0)) == 20 && isString(column, "secret")) {
+		return I(SL_AUTH_DENY);
+	}
+	if (intOf(fake_slot(args, 0)) == 20 && isString(column, "hidden")) {
+		return I(SL_AUTH_IGNORE);
+	}
+	return I(SL_AUTH_OK);
+}
+
+static long progressCalls;
+static int progressGoOn = 1;
+static int64_t progressLastUs;
+static sqInt
+blockProgress(sqInt args)
+{
+	progressCalls++;
+	progressLastUs = intOf(fake_slot(args, 0));
+	return progressGoOn ? fakeTrueObject : fakeFalseObject;
+}
+
+/* nested: the block runs statements on the connection of the outer one */
+static int64_t nestedDb, nestedHeavy;
+static long nestedRuns;
+static int64_t nestedTimeoutAnswer;
+static sqInt
+blockNested(sqInt args)
+{
+	int64_t stmt = prepare(nestedDb, "SELECT max(x) FROM t");
+	sqInt rows;
+	size_t n = 0;
+
+	nestedRuns++;
+	stepAll(stmt, 4, 0, &rows, &n);
+	release(stmt);
+	/* a heavy one with its own 20 ms deadline: it times out, the outer
+	   statement does not */
+	if (nestedHeavy) {
+		KitStep k;
+
+		memset(&k, 0, sizeof k);
+		k.limits = limitsNew(0, 20, 0, 0);
+		k.max = 4;
+		nestedTimeoutAnswer = kitStep1(nestedHeavy, &k, 0, NULL);
+	}
+	return n == 1 ? I(intOf(fake_slot(args, 0)) + intOf(fake_slot(rows, 0))) : fakeNil;
+}
+
+static int64_t sleepUs;
+static sqInt
+blockSleep(sqInt args)
+{
+	usleep((useconds_t)sleepUs);
+	return fake_slot(args, 0);
+}
+
+/* busy: what R-K6 refuses while the op of busyStmt waits on this block */
+static int64_t busyStmt, busyDb;
+static sqInt busyCodes[8];
+static sqInt
+blockBusy(sqInt args)
+{
+	sqInt a[6];
+
+	a[0] = I(busyStmt);
+	busyCodes[0] = failureOf(pRelease, 1, a);
+	a[1] = fakeFalseObject;
+	busyCodes[1] = failureOf(pReset, 2, a);
+	a[0] = I(busyDb);
+	busyCodes[2] = failureOf(pRelease, 1, a);
+	busyCodes[3] = failureOf(pReleaseAll, 0, a);
+	a[0] = I(busyStmt);
+	a[1] = array(4);
+	a[2] = I(1);
+	a[3] = limitsNew(0, 0, 0, 0);
+	a[4] = words(10);
+	a[5] = wideProto();
+	busyCodes[4] = failureOf(pStep, 6, a);
+	busyCodes[5] = shutdown();
+	return fake_slot(args, 0);
+}
+
+/* abort: a collation whose block fails (run: closes the op) at its
+   abortAfter-th comparison; the others compare the lengths */
+static long abortAfter, abortSeen;
+static sqInt
+blockAbort(sqInt args)
+{
+	if (++abortSeen == abortAfter) {
+		closeNow = 1;
+	}
+	return I((sqInt)fake_size(fake_slot(args, 0)) - (sqInt)fake_size(fake_slot(args, 1)));
+}
+
+static sqInt
+blockBad(sqInt args)
+{
+	(void)args;
+	return fake_new(fakeFraction, 0);
+}
+
+/* inner: a nested op on another statement, whose function calls back too */
+static int64_t innerStmt;
+static long innerRows;
+static sqInt
+blockInner(sqInt args)
+{
+	sqInt rows;
+	size_t n = 0;
+	int64_t rc = kitStepAll(innerStmt, 2, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+
+	CHECK(rc == 101 && n == 3, "%s: the inner op answers %lld with %zu rows", kitLabel, (long long)rc, n);
+	innerRows += (long)n;
+	return I(intOf(fake_slot(args, 0)) + (n == 3 ? intOf(fake_slot(rows, 2)) : 0));
+}
+
+static void
+checkCallbacks(void)
+{
+	int64_t db, stmt, stmt2, rc, t0;
+	sqInt rows, a[7], op, info;
+	size_t n, i;
+	int calls;
+	unsigned entries;
+	KitStep k;
+	FakeAnswer f;
+
+	section = "G11 callbacks";
+	opClass = fake_class("CallbackKitOperation", 1, 11);
+	blocks[T_ECHO] = blockEcho;
+	blocks[T_DOUBLE] = blockDouble;
+	blocks[T_ANSWER] = blockAnswer;
+	blocks[T_SUM] = blockSum;
+	blocks[T_REV] = blockRev;
+	blocks[T_AUTH] = blockAuth;
+	blocks[T_PROGRESS] = blockProgress;
+	blocks[T_NESTED] = blockNested;
+	blocks[T_SLEEP] = blockSleep;
+	blocks[T_BUSY] = blockBusy;
+	blocks[T_ABORT] = blockAbort;
+	blocks[T_BAD] = blockBad;
+	blocks[T_INNER] = blockInner;
+	fake_set_kit_probe(cbk_core_on_kit_stack);
+
+	/* the backend, from the kit's primCallbackInfo */
+	info = answerOf(pCallbackInfo, 0, NULL);
+	CHECK(fake_size(info) == 8 && isString(fake_slot(info, 0), "coroutine") && intOf(fake_slot(info, 2)) == 64
+	      && fake_size(fake_slot(info, 5)) == 2, "primCallbackInfo: the coroutine backend, SQLite's 2 kinds");
+	CHECK(isString(fake_slot(fake_slot(fake_slot(info, 5), 0), 0), "SQLite step")
+	      && intOf(fake_slot(fake_slot(fake_slot(info, 5), 0), 1)) == (4 << 20), "the step's kind: 4 MiB");
+
+	/* DC-6: a connection without callbacks takes today's path, whatever op it is given */
+	kitLabel = "no callbacks";
+	db = memory();
+	RUN(db, "CREATE TABLE t(x INTEGER, s TEXT)");
+	RUN(db, "INSERT INTO t VALUES (1, 'b'), (2, 'a'), (3, 'c')");
+	entries = sl_glue_kit_entries;
+	stmt = kitPrepare(db, "SELECT x FROM t ORDER BY x");
+	op = newOp();
+	a[0] = I(stmt);
+	a[1] = array(4);
+	a[2] = I(4);
+	a[3] = limitsNew(0, 0, 0, 0);
+	a[4] = words(10);
+	a[5] = wideProto();
+	a[6] = op;
+	f = callStore(pStep, 7, a, a[1]);
+	CHECK(f.returned && intOf(f.value) == 101 && W(a[4])[0] == 3 && intOf(fake_slot(a[1], 2)) == 3,
+	      "the old path's rows with an op given");
+	CHECK(intOf(fake_slot(op, 0)) == 0 && fake_slot(op, 2) == fakeNil, "the op is untouched");
+	CHECK(sl_glue_kit_entries == entries, "kit entries: %u", sl_glue_kit_entries - entries);
+	release(stmt);
+
+	/* functions: values both ways (SPEC 4.3, slCallback.c) */
+	kitLabel = "values";
+	CHECK(createFunction(db, "echo", 1, 0, SL_FUNC_SCALAR, T_ECHO) == 0, "create echo");
+	CHECK(createFunction(db, "dbl", 1, SL_FUNC_DETERMINISTIC, SL_FUNC_SCALAR, T_DOUBLE) == 0, "create dbl");
+	CHECK(createFunction(db, "answer", 1, 0, SL_FUNC_SCALAR, T_ANSWER) == 0, "create answer");
+	functionArgs(a, db, "INSTR", 2, 0, SL_FUNC_SCALAR, T_ECHO);
+	EXPECT_FAIL(pCreateFunction, 6, a, PrimErrBadArgument, "instr(X,Y) stays the plugin's");
+	functionArgs(a, db, "replace", 3, 0, SL_FUNC_SCALAR, 0);
+	EXPECT_FAIL(pCreateFunction, 6, a, PrimErrBadArgument, "replace(X,Y,Z) is not removed");
+	RUN(db, "CREATE TABLE v(v)");
+	RUN(db, "INSERT INTO v VALUES (1), (-9223372036854775808), (1152921504606846976), (2.5), ('abc'),"
+	        " ('\xc3\xa9t\xc3\xa9'), ('\xe4\xb8\xadx'), (x'00ff'), (NULL), ('')");
+	{
+		sqInt plain, echoed;
+		size_t np = 0, ne = 0;
+
+		stmt = prepare(db, "SELECT v FROM v");
+		stepAll(stmt, 16, 0, &plain, &np);
+		release(stmt);
+		stmt = kitPrepare(db, "SELECT echo(v) FROM v");
+		rc = kitStepAll(stmt, 3, limitsNew(0, 0, 0, 0), &echoed, &ne, &calls);
+		release(stmt);
+		CHECK(rc == 101 && np == 10 && ne == 10, "echo: %lld, %zu rows", (long long)rc, ne);
+		for (i = 0; i < np && i < ne; i++) {
+			sqInt x = fake_slot(plain, i), y = fake_slot(echoed, i);
+
+			CHECK(fake_class_of(x) == fake_class_of(y)
+			      && (fake_is_int(x) ? x == y : fake_is_float(x) ? fake_float_value(x) == fake_float_value(y)
+			          : x == fakeNil ? y == fakeNil : fake_body_bytes(x) == fake_body_bytes(y)
+			            && memcmp(fake_body(x), fake_body(y), fake_body_bytes(x)) == 0),
+			      "echo of value %zu (%s)", i, fake_class_name(fake_class_of(x)));
+		}
+	}
+	stmt = kitPrepare(db, "SELECT dbl(x) FROM t ORDER BY x");
+	rc = kitStepAll(stmt, 2, limitsNew(0, 0, 0, 0), &rows, &n, &calls);
+	release(stmt);
+	CHECK(rc == 101 && n == 3 && intOf(fake_slot(rows, 2)) == 6 && calls == 2, "dbl: %lld %zu %d", (long long)rc, n, calls);
+	stmt = kitPrepare(db, "SELECT answer(0), answer(1), answer(2), answer(3), answer(4), answer(5), answer(6),"
+	                      " answer(7), answer(8), answer(9), typeof(answer(7)), typeof(answer(9)),"
+	                      " answer(3) = 4611686018427387904, answer(4) = -9223372036854775808");
+	rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(rc == 101 && n == 14, "answer: %lld %zu", (long long)rc, n);
+	if (n == 14) {
+		static const uint8_t ete[] = { 0xe9, 't', 0xe9 };
+		static const uint32_t wide[2] = { 0x4E2D, 'x' };
+
+		CHECK(fake_slot(rows, 0) == fakeNil && intOf(fake_slot(rows, 1)) == 1 && intOf(fake_slot(rows, 2)) == 0,
+		      "nil, true, false");
+		CHECK(fake_float_value(fake_slot(rows, 5)) == 1.0e300 && fake_float_value(fake_slot(rows, 6)) == 1.5, "floats");
+		CHECK(isBytesOf(fake_slot(rows, 7), fakeByteString, ete, 3), "a ByteString answer reads back");
+		CHECK(isWide(fake_slot(rows, 8), wide, 2), "a WideString answer reads back");
+		CHECK(isBytesOf(fake_slot(rows, 9), fakeByteArray, "\0\x01\xff", 3), "a ByteArray answer reads back");
+		CHECK(isString(fake_slot(rows, 10), "text") && isString(fake_slot(rows, 11), "blob"), "text and blob");
+		CHECK(intOf(fake_slot(rows, 12)) == 1 && intOf(fake_slot(rows, 13)) == 1, "the int64 limits");
+	}
+	/* raw text mode: text arguments arrive as ByteArrays */
+	stmt = kitPrepare(db, "SELECT echo(s) FROM t WHERE x = 2");
+	rc = kitStepAll(stmt, 1, limitsNew(0, 0, SL_TEXT_RAW, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(rc == 101 && n == 1 && isBytesOf(fake_slot(rows, 0), fakeByteArray, "a", 1), "raw mode: a ByteArray");
+
+	/* a callback outside an operation (the 6-argument step): an error */
+	stmt = prepare(db, "SELECT echo(1)");
+	rc = stepAll(stmt, 1, 0, NULL, NULL);
+	release(stmt);
+	CHECK(rc == 1, "a function without an op: SQLITE_ERROR, not %lld", (long long)rc);
+
+	/* DC-28: DIRECTONLY unless innocuous */
+	kitLabel = "directonly";
+	RUN(db, "CREATE VIEW vw AS SELECT echo(x) AS e FROM t");
+	rc = kitPrepareRc(db, barray("SELECT e FROM vw", 16), words(8));
+	if (isHandle(rc)) {
+		stmt = rc;
+		rc = kitStepAll(stmt, 4, limitsNew(0, 0, 0, 0), NULL, NULL, NULL);
+		release(stmt);
+	}
+	CHECK(rc == 1, "a view calling a DIRECTONLY function fails: %lld", (long long)rc);
+	CHECK(createFunction(db, "echo", 1, SL_FUNC_INNOCUOUS, SL_FUNC_SCALAR, T_ECHO) == 0, "echo innocuous");
+	stmt = kitPrepare(db, "SELECT e FROM vw ORDER BY e");
+	rc = kitStepAll(stmt, 4, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(rc == 101 && n == 3 && intOf(fake_slot(rows, 0)) == 1, "an innocuous one may: %lld", (long long)rc);
+
+	/* aggregates across batch ends, and a window function (DC-33) */
+	kitLabel = "aggregates";
+	RUN(db, "CREATE TABLE g(k INTEGER, x INTEGER)");
+	RUN(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300) INSERT INTO g SELECT i % 7, i FROM c");
+	CHECK(createFunction(db, "mysum", 1, 0, SL_FUNC_AGGREGATE, T_SUM) == 0, "create mysum");
+	CHECK(createFunction(db, "wsum", 1, 0, SL_FUNC_WINDOW, T_SUM) == 0, "create wsum");
+	{
+		sqInt want, got;
+		size_t nw = 0, ng = 0;
+
+		stmt = prepare(db, "SELECT k, sum(x) FROM g GROUP BY k ORDER BY k");
+		stepAll(stmt, 16, 0, &want, &nw);
+		release(stmt);
+		stmt = kitPrepare(db, "SELECT k, mysum(x) FROM g GROUP BY k ORDER BY k");
+		rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &got, &ng, &calls);
+		release(stmt);
+		CHECK(rc == 101 && ng == 14 && nw == 14 && calls == 8, "GROUP BY, 1 row per call: %lld %zu %d", (long long)rc, ng, calls);
+		for (i = 0; i < ng && i < nw; i++) {
+			CHECK(intOf(fake_slot(want, i)) == intOf(fake_slot(got, i)), "group value %zu", i);
+		}
+		CHECK(sumSteps == 300 && sumFinals == 7, "%ld steps, %ld finals", sumSteps, sumFinals);
+		stmt = prepare(db, "SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM g ORDER BY x");
+		stepAll(stmt, 64, 0, &want, &nw);
+		release(stmt);
+		stmt = kitPrepare(db, "SELECT x, wsum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM g ORDER BY x");
+		rc = kitStepAll(stmt, 7, limitsNew(0, 0, 0, 0), &got, &ng, NULL);
+		release(stmt);
+		CHECK(rc == 101 && ng == 600 && nw == 600, "window: %lld %zu", (long long)rc, ng);
+		for (i = 0; i < ng && i < nw; i++) {
+			if (intOf(fake_slot(want, i)) != intOf(fake_slot(got, i))) {
+				CHECK(0, "window value %zu", i);
+				break;
+			}
+		}
+	}
+	/* an aggregate over no row: final with group 0 */
+	stmt = kitPrepare(db, "SELECT mysum(x) FROM g WHERE x < 0");
+	rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(rc == 101 && n == 1 && intOf(fake_slot(rows, 0)) == 0, "the final of an empty group");
+
+	/* collations */
+	kitLabel = "collations";
+	CHECK(createCollation(db, "rev", T_REV) == 0, "create rev");
+	RUN(db, "CREATE TABLE c(s TEXT)");
+	RUN(db, "INSERT INTO c VALUES ('ab'), ('ba'), ('ca'), ('zz'), ('a'), ('b')");
+	stmt = kitPrepare(db, "SELECT s FROM c ORDER BY s COLLATE rev");
+	rc = kitStepAll(stmt, 2, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(rc == 101 && n == 6 && isString(fake_slot(rows, 0), "a") && isString(fake_slot(rows, 1), "ba")
+	      && isString(fake_slot(rows, 2), "ca") && isString(fake_slot(rows, 3), "b") && isString(fake_slot(rows, 4), "ab")
+	      && isString(fake_slot(rows, 5), "zz"), "ORDER BY s COLLATE rev");
+
+	/* the authorizer (after the plugin's own) */
+	kitLabel = "authorizer";
+	RUN(db, "CREATE TABLE au(plain, secret, hidden)");
+	RUN(db, "INSERT INTO au VALUES (1, 2, 3)");
+	CHECK(setAuthorizer(db, T_AUTH) == 0, "set the authorizer");
+	rc = kitPrepareRc(db, barray("SELECT secret FROM au", 21), words(8));
+	CHECK(rc == 23 && authCalls > 0, "a denied column: SQLITE_AUTH, not %lld", (long long)rc);
+	stmt = kitPrepare(db, "SELECT plain, hidden FROM au");
+	rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(rc == 101 && n == 2 && intOf(fake_slot(rows, 0)) == 1 && fake_slot(rows, 1) == fakeNil, "an ignored column reads NULL");
+	CHECK(prepare(db, "SELECT plain FROM au") == 23, "outside an op the authorizer denies");
+	a[0] = I(db);
+	a[1] = bstr("main");
+	a[2] = bstr("au");
+	a[3] = bstr("plain");
+	a[4] = I(1);
+	a[5] = fakeFalseObject;
+	rc = intAnswer(pBlobOpen, 6, a);
+	CHECK(!isHandle(rc) && rc != 0, "a blob open with an authorizer block: refused (%lld)", (long long)rc);
+	CHECK(setAuthorizer(db, 0) == 0, "remove the authorizer");
+	CHECK(intOf(value1(db, "SELECT secret FROM au", 0)) == 2, "without it");
+
+	/* the progress block */
+	kitLabel = "progress";
+	CHECK(setProgress(db, 1, T_PROGRESS) == 0, "set the progress block");
+	stmt = kitPrepare(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000000) SELECT count(*) FROM c");
+	progressCalls = 0;
+	rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	CHECK(rc == 101 && n == 1 && intOf(fake_slot(rows, 0)) == 2000000 && progressCalls > 0 && progressLastUs > 0,
+	      "the block runs and answers true: %lld, %ld calls", (long long)rc, progressCalls);
+	progressGoOn = 0;
+	progressCalls = 0;
+	rc = kitStepAll(stmt, 1, limitsNew(0, 0, 0, 0), NULL, NULL, NULL);
+	CHECK(rc == 9 && progressCalls == 1, "false interrupts: %lld after %ld calls", (long long)rc, progressCalls);
+	progressGoOn = 1;
+	progressCalls = 0;
+	CHECK(stepAll(stmt, 1, 0, NULL, NULL) == 101 && progressCalls == 0, "no op, no progress block");
+	release(stmt);
+	CHECK(setProgress(db, 0, 0) == 0, "remove the progress block");
+
+	/* nested statements on the same connection, both deadlines intact (DC-30) */
+	kitLabel = "nested";
+	nestedDb = db;
+	CHECK(createFunction(db, "nest", 1, 0, SL_FUNC_SCALAR, T_NESTED) == 0, "create nest");
+	nestedHeavy = kitPrepare(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT dbl(count(*)) FROM c");
+	stmt = kitPrepare(db, "SELECT nest(x) FROM t ORDER BY x");
+	t0 = nowUs();
+	rc = kitStepAll(stmt, 4, limitsNew(0, 50, 0, 0), &rows, &n, &calls);
+	CHECK(rc == 101 && n == 3 && calls == 1 && intOf(fake_slot(rows, 2)) == 6 && nestedRuns == 3,
+	      "the outer statement ends (%lld, %zu rows, %d calls) after %lld ms in the image, with a 50 ms timeout",
+	      (long long)rc, n, calls, (long long)((nowUs() - t0) / 1000));
+	CHECK(nestedTimeoutAnswer == -1, "the inner one timed out on its own 20 ms deadline: %lld", (long long)nestedTimeoutAnswer);
+	CHECK(nowUs() - t0 > 55000, "the image ran for more than the outer timeout");
+	release(stmt);
+	release(nestedHeavy);
+	nestedHeavy = 0;
+	/* the outer deadline still cuts SQLite's own time after nested statements */
+	stmt = kitPrepare(db, "SELECT nest(x), (WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c) FROM t");
+	rc = kitStepAll(stmt, 1, limitsNew(0, 30, 0, 0), NULL, NULL, NULL);
+	release(stmt);
+	CHECK(rc == -1, "the outer timeout still fires: %lld", (long long)rc);
+
+	/* nested ops: an op of another statement inside a callback */
+	kitLabel = "nested ops";
+	innerStmt = kitPrepare(db, "SELECT dbl(x) FROM t ORDER BY x");
+	CHECK(createFunction(db, "inner", 1, 0, SL_FUNC_SCALAR, T_INNER) == 0, "create inner");
+	stmt = kitPrepare(db, "SELECT inner(x) FROM t ORDER BY x");
+	rc = kitStepAll(stmt, 2, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	release(innerStmt);
+	CHECK(rc == 101 && n == 3 && intOf(fake_slot(rows, 2)) == 9 && innerRows == 9, "nested ops: %lld", (long long)rc);
+
+	/* DC-31: a 1-row-per-call timeout excludes a 200 ms block; the slice counts wall time */
+	kitLabel = "two clocks";
+	CHECK(createFunction(db, "slow", 1, 0, SL_FUNC_SCALAR, T_SLEEP) == 0, "create slow");
+	sleepUs = 200000;
+	stmt = kitPrepare(db, "SELECT slow(x) FROM t");      /* (ORDER BY would call it for every row first) */
+	memset(&k, 0, sizeof k);
+	k.limits = limitsNew(0, 100, 0, 0);
+	k.max = 1;
+	rc = kitStep1(stmt, &k, 0, NULL);
+	CHECK(rc == 100 && k.header[0] == 1 && k.header[2] < 100000,
+	      "a 200 ms block, a 100 ms timeout: %lld, %u rows, %u us in SQLite", (long long)rc, k.header[0], k.header[2]);
+	k.limits = limitsNew(50, 100, 0, 0);
+	k.max = 4;
+	rc = kitStep1(stmt, &k, 0, NULL);
+	CHECK(rc == 100 && k.header[0] == 1 && (k.header[1] & SL_FETCH_SLICE) != 0,
+	      "the 50 ms slice ends the batch after the 200 ms block's row: %lld, %u rows, flags %u", (long long)rc,
+	      k.header[0], k.header[1]);
+	sleepUs = 2000;
+	k.limits = limitsNew(1, 0, 0, 0);
+	rc = kitStep1(stmt, &k, 0, NULL);
+	CHECK(rc == 100 && k.header[0] == 1 && (k.header[1] & SL_FETCH_SLICE) != 0, "INCOMPLETE mid-op (a 1 ms slice)");
+	release(stmt);
+
+	/* R-K6: what a waiting op makes busy */
+	kitLabel = "busy";
+	CHECK(createFunction(db, "busy", 1, 0, SL_FUNC_SCALAR, T_BUSY) == 0, "create busy");
+	stmt = kitPrepare(db, "SELECT busy(x) FROM t");
+	busyStmt = stmt;
+	busyDb = db;
+	rc = kitStepAll(stmt, 4, limitsNew(0, 0, 0, 0), NULL, &n, NULL);
+	CHECK(rc == 101 && n == 3, "busy: %lld", (long long)rc);
+	CHECK(busyCodes[0] == PrimErrInappropriate && busyCodes[1] == PrimErrInappropriate
+	      && busyCodes[2] == PrimErrInappropriate && busyCodes[3] == PrimErrInappropriate
+	      && busyCodes[4] == PrimErrInappropriate,
+	      "release, reset, release of the connection, release-all, step: %lld %lld %lld %lld %lld",
+	      (long long)busyCodes[0], (long long)busyCodes[1], (long long)busyCodes[2], (long long)busyCodes[3],
+	      (long long)busyCodes[4]);
+	CHECK(busyCodes[5] == 0, "unload refused while the op waits");
+	CHECK(release(stmt), "the statement is released once its op ended");
+
+	/* a bad answer, a wrong op, a closed op */
+	kitLabel = "protocol";
+	CHECK(createFunction(db, "bad", 1, 0, SL_FUNC_SCALAR, T_BAD) == 0, "create bad");
+	stmt = kitPrepare(db, "SELECT bad(x) FROM t");
+	stmt2 = kitPrepare(db, "SELECT x FROM t");
+	op = newOp();
+	a[0] = I(stmt);
+	a[1] = array(4);
+	a[2] = I(4);
+	a[3] = limitsNew(0, 0, 0, 0);
+	a[4] = words(10);
+	a[5] = wideProto();
+	a[6] = op;
+	f = runOp(pStep, 7, a, a[1], NULL);
+	CHECK(!f.returned && f.code == PrimErrCallbackError, "a bad answer: callback error, not %lld", (long long)f.code);
+	a[0] = I(stmt2);
+	fake_allow_op(op);
+	f = fake_call(pStep, fakeNil, 7, a);
+	fake_allow_op(0);
+	CHECK(!f.returned && f.code == PrimErrInappropriate, "the op of another statement: %lld", (long long)f.code);
+	{
+		sqInt one[1];
+
+		one[0] = op;
+		fake_allow_op(op);
+		f = fake_call(pCallbackClose, fakeNil, 1, one);
+		CHECK(f.returned && fake_is_int(f.value), "close answers the body's result");
+		f = fake_call(pCallbackClose, fakeNil, 1, one);
+		fake_allow_op(0);
+		CHECK(f.returned && f.value == fakeNil, "close is idempotent");
+	}
+	a[0] = I(stmt);
+	fake_allow_op(op);
+	f = fake_call(pStep, fakeNil, 7, a);
+	fake_allow_op(0);
+	CHECK(!f.returned && f.code == PrimErrNotFound, "a closed op's id: not found, not %lld", (long long)f.code);
+	rc = kitStepAll(stmt2, 4, limitsNew(0, 0, 0, 0), NULL, &n, NULL);
+	CHECK(rc == 101 && n == 3, "the connection works on");
+	release(stmt);
+	release(stmt2);
+
+	/* NEED_GC and requests that cannot be made, mid-op (random allocation budgets) */
+	kitLabel = "allocation";
+	{
+		int round;
+
+		for (round = 0; round < 40; round++) {
+			sqInt got;
+			size_t ng = 0, mark = fake_mark();      /* (fake_call scans every object) */
+
+			stmt = kitPrepare(db, "SELECT dbl(t.x), echo(t.s), t.x FROM g, t ORDER BY 3, g.x LIMIT 40");
+			kitBudget = 1 + round % 6;
+			rc = kitStepAll(stmt, 5, limitsNew(0, 0, 0, 0), &got, &ng, NULL);
+			kitBudget = -1;
+			release(stmt);
+			CHECK(rc == 101 && ng == 120, "round %d: %lld, %zu values", round, (long long)rc, ng);
+			for (i = 0; i + 2 < ng; i += 3) {
+				if (intOf(fake_slot(got, i)) != 2 * intOf(fake_slot(got, i + 2))) {
+					CHECK(0, "round %d: row %zu", round, i / 3);
+					break;
+				}
+			}
+			fake_release(mark);
+		}
+		CHECK(kitUndelivered > 0, "requests made again on the VM's stack: %ld", kitUndelivered);
+	}
+
+	/* a collation abort: the progress path stops the statement, a second
+	   statement of the connection runs on (critique finding 37) */
+	kitLabel = "collation abort";
+	RUN(db, "CREATE TABLE big(s TEXT)");
+	RUN(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100000)"
+	        " INSERT INTO big SELECT substr(hex(randomblob(8)), 1, 1 + abs(random()) % 16) FROM c");
+	CHECK(createCollation(db, "ab", T_ABORT) == 0, "create ab");
+	stmt2 = kitPrepare(db, "SELECT x FROM t ORDER BY x");
+	memset(&k, 0, sizeof k);
+	k.limits = limitsNew(0, 0, 0, 0);
+	k.max = 1;
+	rc = kitStep1(stmt2, &k, 0, NULL);
+	CHECK(rc == 100 && k.header[0] == 1, "the second statement has started");
+	stmt = kitPrepare(db, "SELECT count(*) FROM big WHERE s > 'M' COLLATE ab");
+	abortAfter = 5;
+	abortSeen = 0;
+	memset(&k, 0, sizeof k);
+	k.limits = limitsNew(0, 0, 0, 0);
+	k.max = 1;
+	rc = kitStep1(stmt, &k, 0, NULL);
+	CHECK(rc == -2000 && k.closed, "the block's error closes the op: %lld", (long long)rc);
+	CHECK(abortSeen == 5, "no comparison asked the image after the abort: %ld", abortSeen);
+	CHECK(sl_test_interrupts() == 0, "no sqlite3_interrupt outside the sorter");
+	memset(&k, 0, sizeof k);
+	k.limits = limitsNew(0, 0, 0, 0);
+	k.max = 4;
+	rc = kitStep1(stmt2, &k, 0, NULL);
+	CHECK(rc == 101 && k.header[0] == 2, "the second statement runs on: %lld, %u rows", (long long)rc, k.header[0]);
+	release(stmt);
+	release(stmt2);
+	/* in the sorter: sqlite3_interrupt (connection-wide) */
+	stmt = kitPrepare(db, "SELECT s FROM big ORDER BY s COLLATE ab");
+	abortSeen = 0;
+	memset(&k, 0, sizeof k);
+	k.limits = limitsNew(0, 0, 0, 0);
+	k.max = 1;
+	rc = kitStep1(stmt, &k, 0, NULL);
+	CHECK(rc == -2000 && abortSeen == 5, "the sort's op closed");
+	CHECK(sl_test_interrupts() == 1, "the sorter's zeros: sqlite3_interrupt (%u)", sl_test_interrupts());
+	release(stmt);
+	/* in a write: the transaction does not commit what zeros ordered */
+	RUN(db, "CREATE TABLE w(s TEXT)");
+	RUN(db, "CREATE INDEX wi ON w(s COLLATE ab)");
+	stmt = kitPrepare(db, "INSERT INTO w SELECT s FROM big LIMIT 200");
+	abortAfter = 3;
+	abortSeen = 0;
+	memset(&k, 0, sizeof k);
+	k.limits = limitsNew(0, 0, 0, 0);
+	k.max = 1;
+	rc = kitStep1(stmt, &k, 0, NULL);
+	CHECK(rc == -2000, "the insert's op closed");
+	release(stmt);
+	abortAfter = 1000000000;
+	CHECK(intOf(value1(db, "SELECT count(*) FROM w", 0)) == 0, "nothing of the insert stayed");
+	stmt = kitPrepare(db, "PRAGMA integrity_check");
+	kitStepAll(stmt, 4, limitsNew(0, 0, 0, 0), &rows, &n, NULL);
+	release(stmt);
+	CHECK(n == 1 && isString(fake_slot(rows, 0), "ok"), "integrity_check");
+
+	/* a prepare op of a String the glue converts: the copy is the op's */
+	kitLabel = "prepare";
+	info = words(8);
+	rc = kitPrepareRc(db, wstr("SELECT x FROM t; SELECT 2"), info);
+	CHECK(isHandle(rc) && W(info)[0] == 16, "a WideString's tail in characters: %u", W(info)[0]);
+	if (isHandle(rc)) {
+		release(rc);
+	}
+
+	CHECK(sl_test_live_ops() == 0, "no op left: %u", sl_test_live_ops());
+	release(db);
+	fake_set_kit_probe(NULL);
+	printf("gluetest: G11 callbacks: %ld requests answered, %ld made again on the VM's stack\n", kitRequests,
+	       kitUndelivered);
+	kitLabel = "";
+}
+
+
 /*** G10 random ***/
 
 static int64_t pool[12];
@@ -2208,7 +3178,13 @@ validArgs(Primitive p, sqInt *a)
 		a[3] = limitsNew(below(2) ? 0xFFFFFFFFu : 0, below(20), below(3), 0); a[4] = words(10); a[5] = wideProto(); }
 	else if (p == pUtf8Count) { a[0] = barray("a\xc3\xa9", 3); a[1] = I(below(3)); a[2] = I(below(4)); }
 	else if (p == pUtf8Encode) { a[0] = below(2) ? bstr("a\xe9") : wstr("abc"); }
-	else if (p == pInfo || p == pStatistics) { }
+	else if (p == pCreateFunction) { a[0] = I(db0); a[1] = bstr(below(2) ? "f" : "g"); a[2] = I((sqInt)below(4) - 1);
+		a[3] = I(below(4)); a[4] = I(below(3)); a[5] = I(below(3)); }
+	else if (p == pCreateCollation) { a[0] = I(db0); a[1] = bstr("c"); a[2] = I(below(3)); }
+	else if (p == pSetAuthorizer) { a[0] = I(db0); a[1] = I(0); }     /* (a block would deny every prepare without an op) */
+	else if (p == pSetProgress) { a[0] = I(db0); a[1] = I(below(3)); a[2] = I(below(3)); }
+	else if (p == pCallbackClose) { a[0] = below(2) ? fake_new(opClass, 0) : array(11); }
+	else if (p == pInfo || p == pStatistics || p == pCallbackInfo) { }
 }
 
 static void
@@ -2294,6 +3270,7 @@ main(int argc, char **argv)
 	checkSessions();
 	checkText();
 	checkAliasing();
+	checkCallbacks();
 	checkRandom(rounds);
 	section = "G1 module";
 	call(pReleaseAll, 0, NULL);

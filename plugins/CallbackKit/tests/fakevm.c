@@ -396,7 +396,7 @@ p_methodArgumentCount(void)
 static sqInt
 p_primitiveFailFor(sqInt code)
 {
-	kit("primitiveFailFor", 0);
+	kit("primitiveFailFor", 1);	/* R-K2 (D-callbacks 4.4): a sink clears the code of a refused allocation */
 	if (current.returned) {
 		protocolError("primitiveFailFor(%ld) after an answer", (long)code);
 	}

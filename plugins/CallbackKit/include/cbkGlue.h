@@ -44,7 +44,9 @@
  * slotSizeOf, byteSizeOf, firstIndexableField, fetchClassOf, isPointers,
  * isBytes, isWords, isIntegerObject, integerObjectOf, integerValueOf,
  * floatObjectOf of a value a SmallFloat64 holds (no allocation), the
- * constants (nilObject, trueObject, falseObject, class*) and failed.
+ * constants (nilObject, trueObject, falseObject, class*), failed, and
+ * primitiveFailFor (a sink clears the code a refused allocation set, so
+ * that the operation's own answer, e.g. SQLite's NEED_GC, survives).
  * Never stackValue (destinations come from op.buffers: R-K1),
  * methodReturn..., pop... and push..., signalSemaphoreWithIndex, nor the eden-only
  * allocators (signed64BitIntegerFor, floatObjectOf of a boxed value,
