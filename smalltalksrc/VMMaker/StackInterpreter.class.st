@@ -5132,8 +5132,12 @@ StackInterpreter >> emptyTheCalloutChain [
 	 callouts (special object SuspendedProcessInCallout, linked through NextLinkIndex by
 	 pushSameThreadCalloutSuspendedProcess:). Their C frames do not exist in this session, so the
 	 chain is stale: start empty, and unlink its processes too, since addLastLink:toList: expects
-	 the NextLinkIndex of a process that the image resumes to be nil. The walk stops at anything
-	 that cannot be a Process, and terminates on a cycle (each link is nil once visited).
+	 the NextLinkIndex of a process put on a list to be nil (a stale link would corrupt the run
+	 queue if the image resumed one). Unlinking makes them harmless, not resumable: such a process
+	 cannot continue meaningfully, since its stack still holds the callout's receiver and arguments
+	 and the method that the callback entry pushed, and resuming it answers that method as the
+	 callout's result. The walk stops at anything that cannot be a Process, and terminates on a
+	 cycle (each link is nil once visited).
 	 nil needs no store check, wherever the special objects array and the processes are."
 	<inline: false>
 	| process next |
