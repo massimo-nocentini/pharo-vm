@@ -158,7 +158,8 @@ ioSetMaxExtSemTableSize(int n)
  * storage, and the child initializes its sem_t again in place (sem_init only stores
  * the count).  macOS has no unnamed POSIX semaphores, and libdispatch must not be
  * called in such a child: there the prepare handler, which runs in the parent before
- * the fork, makes a spare dispatch semaphore once, which the parent never waits on
+ * the fork, makes a spare dispatch semaphore once (holding requestMutex, so that
+ * threads that fork at once make one), which the parent never waits on
  * (so it has no kernel semaphore yet, which the child could not use), and the child
  * takes it as its requestMutex; the next fork from that child makes its own spare.
  * Only if that spare could not be made does the child signal the old one instead.
@@ -173,12 +174,14 @@ forkPrepare(void)
 {
 	sigset_t savedMask;
 
+	blockAsynchronousSignals(&savedMask);
+	requestMutex->wait(requestMutex);
 # if defined(__APPLE__)
+	/* under requestMutex: two threads that fork at once make one spare
+	   (allocating there is as ioSetMaxExtSemTableSize's realloc) */
 	if (!forkSpareMutex)
 		forkSpareMutex = platform_semaphore_new(1);
 # endif
-	blockAsynchronousSignals(&savedMask);
-	requestMutex->wait(requestMutex);
 	forkSavedMask = savedMask;
 }
 

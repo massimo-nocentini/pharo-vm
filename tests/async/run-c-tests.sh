@@ -32,6 +32,11 @@
 #              (glibc) 200 forks in which the child allocates nothing from
 #              its first fork handler to the end of its event check, and
 #              platform_semaphore_new answering NULL when an allocation fails
+#   forkprep   (Linux) forkPrepareTest.c: the macOS fork handlers of the real
+#              sqExternalSemaphores.c (__APPLE__), on tests/async/macstub's
+#              dispatch semaphores over sem_t: two threads that fork at once
+#              make one spare semaphore; three forks, each child taking the
+#              parent's spare and forking a child that makes its own
 #   wasm       emcc -m64 (wasm64, -sMEMORY64=2), ASYNC_THREADS 0, run by the
 #              node of --emsdk: the slice runner, deadlines, the same cases
 #   cross-win  compile only: clang --target=x86_64-w64-mingw32 and
@@ -80,7 +85,7 @@ while [ $# -gt 0 ]; do
 	*) echo "run-c-tests: unknown argument $1" >&2; exit 2 ;;
 	esac
 done
-all_lanes="unit asan tsan stress fork signals forksig wasm cross-win semtable"
+all_lanes="unit asan tsan stress fork signals forksig forkprep wasm cross-win semtable"
 case $only in
 *[[:space:]]*|,*|*,|*,,*)
 	echo "run-c-tests: --only takes names separated by commas, without blanks or empty names" >&2; exit 2 ;;
@@ -182,6 +187,22 @@ lane_forksig() {
 	fi
 	run forksig forksig-pool.log pool 1000 && run forksig forksig-childsig.log childsig 1000 &&
 		run forksig forksig-nomalloc.log nomalloc 200 && run forksig forksig-nullsem.log nullsem
+}
+
+lane_forkprep() {
+	sem=$ROOT/src/common/sqExternalSemaphores.c
+	# the macOS paths on this system: __APPLE__, the osx headers, the stub's dispatch.h
+	# shellcheck disable=SC2086
+	if ! $CLANG -std=gnu11 -O1 -g -DNDEBUG -D__APPLE__ -DSOURCE_PATH_SIZE=0 -DLSB_FIRST=1 -DCOGMTVM=0 "-DSEMTABLE_SOURCE=\"$sem\"" \
+			-I"$TESTS/macstub" -I"$ROOT/tests/semtable/include" $INC -I"$ROOT/include/pharovm" -I"$ROOT/include/pharovm/common" \
+			-I"$ROOT/include/pharovm/osx" -o "$build/forkprep" "$TESTS/forkPrepareTest.c" \
+			"$ROOT/src/semaphores/platformSemaphore.c" -lpthread \
+			> "$build/forkprep.build.log" 2>&1; then
+		cat "$build/forkprep.build.log"
+		echo "-- forkprep: BUILD FAILED"
+		return 1
+	fi
+	run forkprep forkprep-race.log race && run forkprep forkprep-fork.log fork
 }
 
 lane_wasm() {
@@ -343,7 +364,7 @@ for lane in $all_lanes; do
 		wasm) [ -n "$emsdk" ] || { echo "== wasm skipped: no --emsdk"; continue; } ;;
 		cross-win) [ -n "$mingw" ] || { echo "== cross-win skipped: no --mingw-headers"; continue; } ;;
 		fork|forksig) case $os in Linux|Darwin) ;; *) echo "== $lane skipped: $os"; continue ;; esac ;;
-		signals) [ "$os" = Linux ] || { echo "== signals skipped: Linux only"; continue; } ;;
+		signals|forkprep) [ "$os" = Linux ] || { echo "== $lane skipped: Linux only"; continue; } ;;
 		esac
 	fi
 	lanes="$lanes $lane"
