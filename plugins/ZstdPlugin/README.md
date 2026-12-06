@@ -27,7 +27,7 @@ The receiver is `ZstdPrimitives class`. `from` and `to` are 1-based and inclusiv
 | `primitiveDecompressorNew` | the output cap (mandatory), windowLogMax (0 for 27, or 10 .. 27) | a stream's handle |
 | `primitiveStreamSubmit` | handle, src, from, to (at most 1 MiB, copied), end (a Boolean: the last input), key | the id of the job that works on it, an `AsyncJob` of the image whose record carries the key |
 | `primitiveStreamOutputSize` | handle | the bytes made and not taken |
-| `primitiveStreamTake` | handle, dst, index | copies (and frees) as many of them as fit into dst from index on: the count |
+| `primitiveStreamTake` | handle, dst, index, and optionally count | copies (and frees) as many of them as fit into dst from index on, at most count when given (so that a large output goes straight into the image's answer a bounded piece at a time): the count |
 | `primitiveStreamFree` | handle | true: cancels the stream's jobs and frees it |
 | `primitiveErrorName` | a negative code | a String |
 

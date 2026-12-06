@@ -278,6 +278,8 @@ checkArguments(void)
 	CHECK(failureOf(pBound, 0, NULL) == PrimErrBadNumArgs, "bound count");
 	CHECK(failureOf(pCompress, 4, (sqInt[]){ src, I(1), I(300), I(3) }) == PrimErrBadNumArgs, "compress count");
 	CHECK(failureOf(pSubmit, 5, (sqInt[]){ I(1), src, I(1), I(3), fakeTrueObject }) == PrimErrBadNumArgs, "submit count");
+	CHECK(failureOf(pTake, 2, (sqInt[]){ I(1), dst }) == PrimErrBadNumArgs, "take count 2");
+	CHECK(failureOf(pTake, 5, (sqInt[]){ I(1), dst, I(1), I(1), I(1) }) == PrimErrBadNumArgs, "take count 5");
 	/* bound */
 	CHECK(failureOf(pBound, 1, (sqInt[]){ I(-1) }) == PrimErrBadArgument, "bound -1");
 	CHECK(failureOf(pBound, 1, (sqInt[]){ fakeNil }) == PrimErrBadArgument, "bound nil");
@@ -323,6 +325,10 @@ checkArguments(void)
 	CHECK(failureOf(pTake, 3, (sqInt[]){ I(h), ro, I(1) }) == PrimErrNoModification, "take into a read-only");
 	CHECK(failureOf(pTake, 3, (sqInt[]){ I(h), str, I(1) }) == PrimErrBadArgument, "take into a ByteString");
 	CHECK(intAnswer(pTake, 3, (sqInt[]){ I(h), dst, I(1001) }) == 0, "take at size + 1");
+	CHECK(failureOf(pTake, 4, (sqInt[]){ I(h), dst, I(1), I(-1) }) == PrimErrBadArgument, "take count -1");
+	CHECK(failureOf(pTake, 4, (sqInt[]){ I(h), dst, I(1), fakeNil }) == PrimErrBadArgument, "take count nil");
+	CHECK(failureOf(pTake, 4, (sqInt[]){ I(h), dst, I(0), I(5) }) == PrimErrBadArgument, "take at 0 with a count");
+	CHECK(intAnswer(pTake, 4, (sqInt[]){ I(h), dst, I(1), I(5) }) == 0, "take with a count, nothing made");
 	CHECK(failureOf(pOutputSize, 1, (sqInt[]){ fakeNil }) == PrimErrBadArgument, "output size nil");
 	CHECK(failureOf(pFree, 1, (sqInt[]){ I(12345) }) == PrimErrNotFound, "free 12345");
 	CHECK(answerOf(pFree, 1, (sqInt[]){ I(h) }) == fakeTrueObject, "free");
@@ -386,7 +392,11 @@ checkStreams(void)
 	zsize = intAnswer(pOutputSize, 1, (sqInt[]){ I(h) });
 	CHECK(zsize > 0 && zsize == value, "output size %lld, job value %lld", (long long)zsize, (long long)value);
 	out = fake_new(fakeByteArray, (size_t)zsize + 10);
-	CHECK(intAnswer(pTake, 3, (sqInt[]){ I(h), out, I(11) }) == zsize, "take at 11");
+	/* bounded takes: 0, then 7 bytes, then the rest */
+	CHECK(intAnswer(pTake, 4, (sqInt[]){ I(h), out, I(11), I(0) }) == 0, "take a count of 0");
+	CHECK(intAnswer(pTake, 4, (sqInt[]){ I(h), out, I(11), I(7) }) == 7, "take a count of 7");
+	CHECK(intAnswer(pOutputSize, 1, (sqInt[]){ I(h) }) == zsize - 7, "7 taken");
+	CHECK(intAnswer(pTake, 4, (sqInt[]){ I(h), out, I(18), I(zsize + 100) }) == zsize - 7, "take the rest, a count above the room");
 	CHECK(intAnswer(pOutputSize, 1, (sqInt[]){ I(h) }) == 0, "nothing left");
 	CHECK(answerOf(pFree, 1, (sqInt[]){ I(h) }) == fakeTrueObject, "free");
 	d = intAnswer(pDecompressorNew, 2, (sqInt[]){ I((sqInt)n), I(0) });
@@ -396,7 +406,10 @@ checkStreams(void)
 	back = fake_new(fakeByteArray, n);
 	size = 0;
 	while (size < (sqInt)n) {
-		sqInt k = intAnswer(pTake, 3, (sqInt[]){ I(d), back, I(size + 1) });
+		/* bounded pieces of 100,000 bytes straight into the answer */
+		sqInt k = intAnswer(pTake, 4, (sqInt[]){ I(d), back, I(size + 1), I(100000) });
+
+		CHECK(k <= 100000, "a bounded take answered %lld", (long long)k);
 
 		if (k <= 0)
 			break;

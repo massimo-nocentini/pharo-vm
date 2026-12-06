@@ -48,8 +48,10 @@
  *                                       AsyncJob of the image, whose record
  *                                       carries key)
  *   primitiveStreamOutputSize h         the bytes made and not taken
- *   primitiveStreamTake h dst index     copies (and frees) as many of them as
- *                                       fit into dst from index on: the count
+ *   primitiveStreamTake h dst index [max]
+ *                                       copies (and frees) as many of them as
+ *                                       fit into dst from index on (at most
+ *                                       max with a fourth argument): the count
  *   primitiveStreamFree h               true: cancels the stream's jobs and
  *                                       frees it (its context in a last job)
  *   primitiveErrorName code             a String naming a negative code (of
@@ -464,23 +466,33 @@ primitiveStreamOutputSize(void)
 	return interpreterProxy->methodReturnInteger((sqInt)size);
 }
 
-/* primitiveStreamTake: h into: dst at: index */
+/* primitiveStreamTake: h into: dst at: index [count: max]: at most max bytes
+ * (all that fit when there is no fourth argument), so that the image can take
+ * a large output straight into its answer a bounded piece at a time */
 EXPORT(sqInt)
 primitiveStreamTake(void)
 {
 	Bytes dst;
-	sqInt handle, index, error;
+	sqInt handle, index, error, max, room;
 	int64_t count;
+	int argc = (int)interpreterProxy->methodArgumentCount();
 
-	if (interpreterProxy->methodArgumentCount() != 3)
+	if (argc != 3 && argc != 4)
 		return interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
-	if (!smallAt(0, 3, &handle) || !smallAt(2, 3, &index))
+	if (!smallAt(0, argc, &handle) || !smallAt(2, argc, &index))
 		return interpreterProxy->primitiveFailFor(PrimErrBadArgument);
-	if ((error = destinationOf(arg(1, 3), &dst)))
+	if ((error = destinationOf(arg(1, argc), &dst)))
 		return interpreterProxy->primitiveFailFor(error);
 	if (index < 1 || index > dst.size + 1)
 		return interpreterProxy->primitiveFailFor(PrimErrBadArgument);
-	count = zs_stream_take((int64_t)handle, dst.base + index - 1, (size_t)(dst.size - index + 1));
+	room = dst.size - index + 1;
+	if (argc == 4) {
+		if (!smallAt(3, argc, &max) || max < 0)
+			return interpreterProxy->primitiveFailFor(PrimErrBadArgument);
+		if (max < room)
+			room = max;
+	}
+	count = zs_stream_take((int64_t)handle, dst.base + index - 1, (size_t)room);
 	if (count < 0)
 		return failFor(count);
 	return interpreterProxy->methodReturnInteger((sqInt)count);
