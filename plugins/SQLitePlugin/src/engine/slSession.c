@@ -84,6 +84,10 @@ sessionOf(int64_t session, int readsDatabase, int *err)
 		*err = (int)index;
 		return NULL;
 	}
+	if (sl_conn_of((uint32_t)index)->restricted != 0) {
+		*err = SL_E_BUSY;        /* its connection's authorizer or progress block runs (R-K6) */
+		return NULL;
+	}
 	if (readsDatabase && sl_conn_of((uint32_t)index)->backupDestinations != 0) {
 		*err = SL_BACKUP_DESTINATION;
 		return NULL;

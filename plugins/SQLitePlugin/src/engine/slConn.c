@@ -319,8 +319,12 @@ sl_release(int64_t h)
 		   one whose authorizer or progress block runs */
 		sl_slot *s = &sl_slots[index];
 		sl_conn *c = s->kind == SL_KIND_CONNECTION ? s->obj : sl_conn_of((uint32_t)index);
+		/* a backup's source (parent B) too: its finish reads it */
+		const sl_conn *b = s->kind == SL_KIND_BACKUP && s->parentB != 0 && s->obj != NULL
+		                   ? sl_slots[s->parentB - 1].obj : NULL;
 
-		if (c->restricted != 0 || (s->kind == SL_KIND_CONNECTION && c->liveOps != 0) || s->opLive) {
+		if (c->restricted != 0 || (b != NULL && b->restricted != 0)
+		    || (s->kind == SL_KIND_CONNECTION && c->liveOps != 0) || s->opLive) {
 			SL_LEAVE();
 			return SL_E_BUSY;
 		}
