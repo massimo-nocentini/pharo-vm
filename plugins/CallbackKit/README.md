@@ -68,3 +68,14 @@ sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build <configured native VM tre
 ```
 
 Only CI can run the AArch64 switch with BTI, Windows Fibers (cross-win only compiles them), and macOS.
+
+## Measurements (gate G-C part 1, WP-D5, 2026-12-06)
+
+Native Cog VM, Pharo 15, `taskset -c 41`, best of 5 (`CallbackKitBenchmark run` of vm-plugins-primitives.st's
+group `CallbacksBenchmarks`, `SQLiteCallbackBenchmark run` of sqlite.st's): a callback of the
+CallbackKitTestPlugin 211-214 ns (T1 <= 350 ns: pass); a SQLite function 485-499 ns per row over the C
+expression (T2 <= 500 ns: pass, narrowly); a collation of 100,000 rows (1.55 million comparisons) 0.94-0.97 s
+(T3 <= 0.6 s: missed by 1.58x; about 580 ns per comparison, of which the block is about 42 ns and the
+SQLitePlugin's resend path about 270-300 ns); a Smalltalk aggregate 680-710 ns per row. The correctness matrix
+(T5) and the cost without callbacks (T6) pass. The full report is the gate's (IMP/gate-GC.md of the Phase 2
+work).
