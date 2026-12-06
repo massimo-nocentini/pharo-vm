@@ -714,6 +714,69 @@ caseBudget(void)
 	printf("   (budget: a submit refused or a step failed past 1.5 MiB)\n");
 }
 
+/* The context in the budget: a compressor with zstd workers reserves zstd's
+ * estimate when it is made (and is refused past the budget), and a step
+ * that fails frees its stream's zstd context and uncounts it (the stream is
+ * broken: no step of it runs again) */
+static void
+caseContextBudget(void)
+{
+	size_t n = 12 << 20, fn;
+	unsigned char *zeros = calloc(1, n), *frame = malloc(ZSTD_compressBound(n)), *out = malloc(n);
+	static const unsigned char garbage[64] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	ZSTD_CCtx *cctx = ZSTD_createCCtx();
+	int64_t h, base, withContext, afterFailure, value;
+	int state;
+
+	/* a window of 8 MiB, which the decompressor must allocate: no content
+	   size in the frame (a single-segment frame needs no window) */
+	ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 1);
+	ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 23);
+	ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, 0);
+	fn = ZSTD_compress2(cctx, frame, ZSTD_compressBound(n), zeros, n);
+	ZSTD_freeCCtx(cctx);
+	CHECK(!ZSTD_isError(fn), "the frame: %s", ZSTD_getErrorName(fn));
+
+	currentCase = "context budget";
+	settle();
+	base = zs_testing_held();
+	if (zs_max_workers() > 0) {
+		zs_testing_set_budget((int64_t)4 << 20);
+		h = zs_compressor_new(19, 1, 0, -1);
+		CHECK(h == ZS_E_BUDGET, "a level-19 compressor with a worker under a budget of 4 MiB: %lld", (long long)h);
+		if (h > 0)
+			zs_stream_free(h);
+		zs_testing_set_budget(ZS_BUDGET);
+		h = zs_compressor_new(3, 1, 0, -1);
+		CHECK(h > 0 && zs_testing_held() - base >= (int64_t)ZSTD_estimateCStreamSize(3) * 2,
+			"a compressor with a worker reserves its estimate at once: %lld held", (long long)(zs_testing_held() - base));
+		if (h > 0)
+			zs_stream_free(h);
+		settle();
+	}
+	/* a decompressor: a frame of 12 MiB with a window of 8 MiB, then garbage */
+	h = zs_decompressor_new((int64_t)n * 2, 0);
+	state = waitJob(zs_stream_submit(h, frame, fn, 0, 1), &value);
+	CHECK(state == ASYNC_DONE, "the frame: %d %lld", state, (long long)value);
+	CHECK(zs_stream_take(h, out, n) == (int64_t)n, "its output");
+	withContext = zs_testing_held() - base;
+	CHECK(withContext >= (int64_t)8 << 20, "the context counted: %lld", (long long)withContext);
+	state = waitJob(zs_stream_submit(h, garbage, sizeof garbage, 1, 2), &value);
+	CHECK(state == ASYNC_FAILED, "garbage: %d %lld", state, (long long)value);
+	afterFailure = zs_testing_held() - base;
+	/* (what stays is the chunk the failed step was filling: freed at the close) */
+	CHECK(afterFailure + ((int64_t)6 << 20) <= withContext, "the failed step freed the context: %lld held, %lld before",
+		(long long)afterFailure, (long long)withContext);
+	zs_stream_free(h);
+	settle();
+	CHECK(zs_testing_held() == base, "all given back: %lld", (long long)(zs_testing_held() - base));
+	free(zeros);
+	free(frame);
+	free(out);
+	printf("   (context budget: %lld bytes of context counted, %lld after the failed step)\n",
+		(long long)withContext, (long long)afterFailure);
+}
+
 /* Takes in small pieces give the same bytes */
 static void
 caseTake(void)
@@ -1012,6 +1075,7 @@ unit(void)
 	caseCancelQueuedDiscarded();
 	caseBomb();
 	caseBudget();
+	caseContextBudget();
 	caseTake();
 	caseFreeRunning();
 #if ASYNC_THREADS

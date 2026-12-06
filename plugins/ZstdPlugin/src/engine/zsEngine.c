@@ -29,8 +29,13 @@
  * zs_shutdown frees.  `held' counts the inputs not yet released, the
  * capacity of every output chunk not yet taken, and the size of each
  * stream's zstd context as of its last step (ZSTD_sizeof_CCtx/DCtx: its
- * window and tables, which zstd allocates in the steps); a step that would
- * take it past the budget fails with ZS_E_BUDGET, a submit with ZS_E_BUDGET.
+ * window and tables, which zstd allocates in the steps; for a compressor
+ * with zstd workers, zstd's estimate, reserved when the stream is made); a
+ * step that would take it past the budget fails with ZS_E_BUDGET, a submit
+ * or the making of such a compressor with ZS_E_BUDGET.  A step that fails
+ * frees its stream's context at once (the stream is broken, no step of it
+ * runs again), so that a broken stream holds only its output until it is
+ * freed.
  */
 
 #include <stdint.h>
@@ -200,10 +205,17 @@ breakStream(ZsStream *stream, int code)
 	__atomic_compare_exchange_n(&stream->failed, &expected, code, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
+static void freeContext(ZsStream *stream);
+
+/* Breaks the stream with code and frees its zstd context, which no step of
+ * it can use again (enterStep refuses every later one; a decompressor's
+ * window is up to 128 MiB), so that held counts what is really held; the
+ * output stays for the close */
 static int
 failStep(ZsStream *stream, int64_t code)
 {
 	breakStream(stream, (int)code);
+	freeContext(stream);
 	return (int)code;
 }
 
@@ -665,6 +677,16 @@ zs_compressor_new(int level, int workers, int checksum, int64_t pledgedSize)
 	if (ZSTD_isError(result)) {
 		freeStream(stream);
 		return zstdError(result);
+	}
+	/* with workers the context's size is known now (countContext counts this
+	   estimate, never ZSTD_sizeof_CCtx): reserve it at once, so that a stream
+	   that the budget cannot hold is refused before zstd allocates for it */
+	if (stream->contextEstimate) {
+		if (reserve(stream->contextEstimate)) {
+			freeStream(stream);
+			return ZS_E_BUDGET;
+		}
+		stream->contextHeld = stream->contextEstimate;
 	}
 	if ((handle = addStream(stream)) < 0)
 		freeStream(stream);
