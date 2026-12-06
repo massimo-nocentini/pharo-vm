@@ -59,3 +59,33 @@ The C memory that the streams hold (inputs not yet worked on, outputs not yet ta
 - `tests/ci-load.st`: the CI load probe (`ZstdPlugin 1.0 zstd 10600 workers <N> ok`): the info, a synchronous round trip, a streamed one through the jobs, a cap.
 - `tests/unload.st`: the unload of the plugin while zstd's workers compress, in the native VM (Linux): the threads named like the VM thread back to their number before the load.
 - `tests/run-st-tests.sh` (with `tests/load-zstd.st`): zstd.st's `Zstd-Tests` on a VM and a Pharo 12 to 15 image: 21 tests (round trips at levels 1, 3, 9 and 19 with 0 and 4 workers, below and above 256 KiB, on the pool and in slice mode; caps and a 64 MiB bomb; corrupt and truncated inputs; several frames; the async forms; the streams; a terminated caller leaves no job queued or running and no stream open; the unavailable plugin).
+
+## Measurements: gate G-A
+
+The gate of the asynchronous jobs (Phase 2 specification 3.7), run by zstd.st's `scripts/gate-ga.st` (`ZstdBenchmark`).
+
+- **Setup.**
+  - Date and machine: 2026-12-06, Linux x86_64, Xeon Gold 6238R.
+  - The native VM of this branch, and Pharo 15 with zstd.st loaded.
+  - Data: the 46.8 MB `.sources` of Pharo 15. Level 3 gives 7,971,470 bytes, and 7,911,752 with 4 workers.
+  - Three runs each. The process was pinned to the idle cores 13,15,17,19,21 of NUMA node 1 (their siblings idle too); the specification's cores 41-49 were busy.
+- **The ticker.** It waits 1 ms, one priority above the caller, and ticks about 186 times per 400 ms when the image is idle. Shares below are against that idle rate.
+
+| | the pool (4 threads) | `AsyncJobs threads: 0` (slices) | threshold |
+|---|---|---|---|
+| M1 ticker during `Zstd compress: sources level: 3` | 95-100 % (188-206 ms) | 17-23 % | ≥ 90 % |
+| M2 a 200 ms Smalltalk loop beside it | loop 1.04-1.05x, compression 0.96-1.00x | loop 1.00-1.02x, compression 2.0-2.1x | ≤ 1.10x and ≤ 1.15x |
+| M3 compression vs the plugin's zstd alone in C (171-192 ms) | 189-191 ms (≤ 1.12x) | 192-193 ms | ≤ 1.15x |
+| M3 one job, round trip (median) | 16-19 µs | 6-7 µs | ≤ 25 µs |
+| M3 10,000 jobs in flight | 5.6-6.1 µs/job | 4.3-5.2 (probes) | ≤ 3 µs/job: **missed** |
+| M4 the VM thread during the compression | 19.5-21 ms of CPU; 125 calls, 14.3-14.5 ms, the longest 1.5 ms | 192-207 ms | ≤ 40 ms, none > 2 ms |
+| M5 ticker during `Zstd decompress: maxSize:` | 84-87 % (92-94 ms) | 21-24 % | ≥ 90 %: **missed** |
+| M5 during `(ZstdReadStream on: maxSize:) upToEnd` | 87-91 % (92-99 ms) | 30-33 % | ≥ 90 %: **missed** (median 88.9) |
+| M5 the same stream, `readInto:startingAt:count:` 1 MiB at a time into one buffer | 97-100 % (53-54 ms) | 36-38 % | |
+| M6 `workers: 4`, ticker | 91-96 % (74-80 ms) | 39-52 % | ≥ 75 % |
+| M6 M1 on 2 cores (13,15) | 79-90 %, median 86.8 % | 18-30 % | ≥ 80 % |
+| M7 `GZipWriteStream` of the same file | Pharo 15: 19.8 s (it calls no primitive); Pharo 12: 1.9 s through the native ZipPlugin, 19.0 s without | | recorded |
+
+- **M3, 10,000 jobs in flight.** The submit primitive alone takes 2.4-3.3 µs per job here. The image's `AsyncJobs` adds about 3 µs per job (the `AsyncJob`, its registration, its delivery). That is 0.15 % of a zstd job of 1 MiB.
+- **M5, the one-shot answers.** The decompression itself keeps the ticker at 97-100 % when its output is read into a buffer. What a one-shot answer adds is the allocation of one 47 MB ByteArray on the VM thread: 9-23 ms, and in some runs a collection of old space of about 100 ms that it starts.
+- **The decision is the user's.** The numbers of each run are in the message of the commit that recorded this table.
