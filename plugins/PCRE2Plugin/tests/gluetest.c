@@ -82,9 +82,9 @@ extern signed char primitiveCompileAccessorDepth, primitiveErrorMessageAccessorD
 	primitiveScanAccessorDepth, primitiveSetBudgetsAccessorDepth, primitiveStatisticsAccessorDepth,
 	primitiveSubstituteAccessorDepth, primitiveUtf8CountAccessorDepth, primitiveUtf8SkipAccessorDepth;
 extern sqInt primitiveCallbackClose(void), primitiveCallbackInfo(void), primitiveCallbackResume(void),
-	primitiveCalloutEnumerate(void);
+	primitiveCalloutEnumerate(void), primitiveScanCallouts(void);
 extern signed char primitiveCallbackCloseAccessorDepth, primitiveCallbackInfoAccessorDepth,
-	primitiveCallbackResumeAccessorDepth, primitiveCalloutEnumerateAccessorDepth;
+	primitiveCallbackResumeAccessorDepth, primitiveCalloutEnumerateAccessorDepth, primitiveScanCalloutsAccessorDepth;
 #endif
 
 /* PCRE2's option bits (pcre2.h, which the glue's tests do not include) */
@@ -118,7 +118,7 @@ failed(const char *format, ...)
 #define CHECK(cond, ...) do { checks++; if (!(cond)) failed(__VA_ARGS__); } while (0)
 
 static Primitive pInfo, pStats, pCompile, pScan, pSubst, pFree, pFreeAll, pNames, pMessage, pCount, pSkip, pBudgets;
-static Primitive pResume, pClose, pEnumerate;
+static Primitive pResume, pClose, pEnumerate, pScanCallouts;
 static sqInt (*shutdown)(void);
 
 #ifdef GLUE_BUILTIN
@@ -443,7 +443,7 @@ checkModule(struct VirtualMachine *vm)
 			CHECK(strcmp(PCRE2Plugin_exports[rows][0], "PCRE2Plugin") == 0, "row %d: module %s", rows,
 			      (const char *)PCRE2Plugin_exports[rows][0]);
 		}
-		CHECK(rows == 20, "%d rows in PCRE2Plugin_exports, not 20", rows);
+		CHECK(rows == 21, "%d rows in PCRE2Plugin_exports, not 21", rows);
 	}
 	name = (const char *(*)(void))entry("getModuleName");
 	init = (sqInt (*)(void))entry("initialiseModule");
@@ -464,7 +464,8 @@ checkModule(struct VirtualMachine *vm)
 	pResume = (Primitive)entry("primitiveCallbackResume");
 	pClose = (Primitive)entry("primitiveCallbackClose");
 	pEnumerate = (Primitive)entry("primitiveCalloutEnumerate");
-	CHECK(pResume && pClose && pEnumerate, "a primitive of the callouts is missing from the table");
+	pScanCallouts = (Primitive)entry("primitiveScanCallouts");
+	CHECK(pResume && pClose && pEnumerate && pScanCallouts, "a primitive of the callouts is missing from the table");
 	CHECK(name && init && setInterp && shutdown && pInfo && pStats && pCompile && pScan && pSubst && pFree
 	      && pFreeAll && pNames && pMessage && pCount && pSkip && pBudgets, "a function is missing from the table");
 	if (!(name && init && setInterp && shutdown && pInfo && pStats && pCompile && pScan && pSubst && pFree
@@ -493,8 +494,9 @@ checkModule(struct VirtualMachine *vm)
 	pResume = primitiveCallbackResume;
 	pClose = primitiveCallbackClose;
 	pEnumerate = primitiveCalloutEnumerate;
+	pScanCallouts = primitiveScanCallouts;
 	CHECK(strcmp(name(), "PCRE2Plugin (e)") == 0, "module name %s", name());
-	CHECK(primitiveScanAccessorDepth == 2 && primitiveCallbackResumeAccessorDepth == 2
+	CHECK(primitiveScanCalloutsAccessorDepth == 2 && primitiveCallbackResumeAccessorDepth == 2
 	      && primitiveCallbackCloseAccessorDepth == 0 && primitiveCallbackInfoAccessorDepth == 0
 	      && primitiveCalloutEnumerateAccessorDepth == 0, "the accessor depths of the callouts' primitives");
 	CHECK(primitiveCompileAccessorDepth == 0 && primitiveErrorMessageAccessorDepth == 0
@@ -572,7 +574,7 @@ checkArity(void)
 		{ &pInfo, 0, "info" }, { &pStats, 0, "statistics" }, { &pCompile, 5, "compile" }, { &pScan, 7, "scan" },
 		{ &pSubst, 7, "substitute" }, { &pFree, 1, "free" }, { &pFreeAll, 0, "freeAll" }, { &pNames, 2, "nameTable" },
 		{ &pMessage, 1, "errorMessage" }, { &pCount, 3, "utf8Count" }, { &pSkip, 3, "utf8Skip" },
-		{ &pBudgets, 2, "setBudgets" }
+		{ &pBudgets, 2, "setBudgets" }, { &pScanCallouts, 8, "scanCallouts" }
 	};
 	sqInt args[9];
 	size_t k;
@@ -583,8 +585,7 @@ checkArity(void)
 		args[i] = I(0);
 	}
 	for (k = 0; k < sizeof prims / sizeof prims[0]; k++) {
-		/* (the scan takes an operation of the callback kit as an eighth) */
-		EXPECT_FAIL(*prims[k].p, prims[k].n + (prims[k].p == &pScan ? 2 : 1), args, PrimErrBadNumArgs, prims[k].name);
+		EXPECT_FAIL(*prims[k].p, prims[k].n + 1, args, PrimErrBadNumArgs, prims[k].name);
 		if (prims[k].n > 0) {
 			EXPECT_FAIL(*prims[k].p, prims[k].n - 1, args, PrimErrBadNumArgs, prims[k].name);
 		}
@@ -1700,7 +1701,7 @@ runScan(sqInt *a, int resume)
 	for (;;) {
 		fake_allow_op(op);
 		if (first || !resume) {
-			f = fake_call(pScan, fakeNil, 8, a);
+			f = fake_call(pScanCallouts, fakeNil, 8, a);
 		} else {
 			r[0] = op;
 			r[1] = fake_slot(op, 6);
@@ -1778,7 +1779,7 @@ checkCallouts(void)
 	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
 	a[7] = newOp();
 	fake_allow_op(a[7]);
-	f = fake_call(pScan, fakeNil, 8, a);
+	f = fake_call(pScanCallouts, fakeNil, 8, a);
 	fake_allow_op(0);
 	CHECK(f.returned && f.value == a[7], "callouts: pending");
 	fake_set_immutable(buffer, 1);
@@ -1805,12 +1806,17 @@ checkCallouts(void)
 	calloutsSeen = 0;
 	f = runScan(a, 1);
 	CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 2 && calloutsSeen == 0, "callouts: none in the code");
-	/* nil as the op: today's scan, callouts skipped */
+	/* the eager scan (primitiveScan, 7 arguments) skips them; a nil op and
+	   an eighth argument of the eager scan are refused (agy's review of
+	   workflow 5, cbkit A2: the scan with callouts is a primitive of its own) */
 	buffer = wordsNew(12 + 16 * 2);
 	scanArgs(a, h, bstr("ab cd"), 0, 0, limitsNew(0, 0), 16, buffer);
+	f = call(pScan, 7, a);
+	CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 2, "callouts: the eager scan skips them");
 	a[7] = fakeNil;
-	f = call(pScan, 8, a);
-	CHECK(f.returned && f.value == I(0) && W(buffer)[0] == 2, "callouts: a nil op skips them");
+	EXPECT_FAIL(pScanCallouts, 8, a, PrimErrBadArgument, "callouts: a nil op");
+	a[7] = newOp();
+	EXPECT_FAIL(pScan, 8, a, PrimErrBadNumArgs, "callouts: an op to the eager scan");
 	/* enumerate */
 	words = wordsNew(10);
 	{

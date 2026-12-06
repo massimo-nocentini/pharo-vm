@@ -117,12 +117,12 @@
 #       (floatObjectOf signed64BitIntegerFor positive64BitIntegerFor
 #       stringForCString methodReturnString clone pushRemappableOop) nor
 #       malloc, free, getenv, printf
-#   R5  the 16 primitives (the 12 of the first version, the callouts'
-#       enumerate and the callback kit's three of CBK_PRIMITIVES, Phase 2
-#       SPEC 4.5) declared, defined, in the builtin table (20 rows with the 4
-#       module functions) and with an AccessorDepth variable are the same
-#       set, every depth 0 but primitiveScan's and primitiveCallbackResume's
-#       (2: the op's slots and op.buffers')
+#   R5  the 17 primitives (the 12 of the first version, the callouts'
+#       enumerate and scan, and the callback kit's three of CBK_PRIMITIVES,
+#       Phase 2 SPEC 4.5) declared, defined, in the builtin table (21 rows
+#       with the 4 module functions) and with an AccessorDepth variable are
+#       the same set, every depth 0 but primitiveScanCallouts' and
+#       primitiveCallbackResume's (2: the op's slots and op.buffers')
 #   R7  src/common holds exactly one .c file, PCRE2Plugin.c, which includes
 #       only stdint.h string.h time.h, the VM's sqConfig.h virtualMachine.h
 #       sqPlatformSpecific.h, pcEngine.h and the callback kit's cbkGlue.h
@@ -248,13 +248,13 @@ plugin_sources() {
     find "$SRCDIR/src" "$SRCDIR/include" -type f \( -name '*.c' -o -name '*.h' -o -name '*.inc' \) | sort
 }
 
-# The module functions, the 16 primitives and their accessor depths
+# The module functions, the 17 primitives and their accessor depths
 module_functions="getModuleName initialiseModule setInterpreter shutdownModule"
 primitives="primitiveCompile primitiveErrorMessage primitiveFree primitiveFreeAll primitiveInfo primitiveNameTable
  primitiveScan primitiveSetBudgets primitiveStatistics primitiveSubstitute primitiveUtf8Count primitiveUtf8Skip
- primitiveCalloutEnumerate primitiveCallbackClose primitiveCallbackInfo primitiveCallbackResume"
+ primitiveCalloutEnumerate primitiveScanCallouts primitiveCallbackClose primitiveCallbackInfo primitiveCallbackResume"
 # the primitives of accessor depth 2 (the others: 0)
-deep_primitives="primitiveScan primitiveCallbackResume"
+deep_primitives="primitiveScanCallouts primitiveCallbackResume"
 KIT=$REPO/plugins/CallbackKit
 # kit_glue_compile DIR CC "FLAGS": the callback kit (core, coroutine, glue) for the glue's lanes; objects in $kitobjects
 kit_glue_compile() {
@@ -304,7 +304,7 @@ rules() {
     test "$defined" = "$names" || { echo "R5: defined:" $defined; bad=1; }
     test "$rows" = "$want" || { echo "R5: table rows:" $rows; bad=1; }
     test "$depths" = "$want" || { echo "R5: accessor depths:" $depths; bad=1; }
-    test "$total" = 20 || { echo "R5: $total rows in PCRE2Plugin_exports, not 20"; bad=1; }
+    test "$total" = 21 || { echo "R5: $total rows in PCRE2Plugin_exports, not 21"; bad=1; }
     # R7: one .c in src/common, and its includes
     test "$(cd "$SRCDIR/src/common" && echo *.c)" = PCRE2Plugin.c || { echo "R7: src/common:" $(ls "$SRCDIR/src/common"); bad=1; }
     includes=$(sed -n 's/^#[ \t]*include[ \t]*[<"]\([^>"]*\)[>"].*/\1/p' "$glue" | sort | tr '\n' ' ')
@@ -887,8 +887,8 @@ glue_lane() {
             -P "$REPO/cmake/emscripten/genPrimitiveTable.cmake" > "$dir/table.log" 2>&1 \
         && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" -I"$KIT/include" $vminc \
             "$dir/PCRE2Plugin_primitives.c" >> "$dir/table.log" 2>&1 \
-        && test "$(grep -c '^static void w_' "$dir/PCRE2Plugin_primitives.c")" = 16; then
-        echo "-- genPrimitiveTable.cmake: 16 trampolines, ok"
+        && test "$(grep -c '^static void w_' "$dir/PCRE2Plugin_primitives.c")" = 17; then
+        echo "-- genPrimitiveTable.cmake: 17 trampolines, ok"
     else
         cat "$dir/table.log"
         echo "-- genPrimitiveTable.cmake: FAILED"
@@ -949,7 +949,7 @@ check_exports() {
         echo "   and not exactly:" $want
         return 1
     fi
-    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 16 primitives, 16 accessor depths), no pcre2_, pc_ or sljit_"
+    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 17 primitives, 17 accessor depths), no pcre2_, pc_ or sljit_"
 }
 
 # A shared libPCRE2Plugin linked as cmake links it, and the VM tree's own
