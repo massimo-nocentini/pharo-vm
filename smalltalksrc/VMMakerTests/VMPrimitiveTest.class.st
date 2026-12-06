@@ -5571,3 +5571,76 @@ VMPrimitiveTest >> testPrimitiveVMParameterRefusesAnInfiniteHeapGrowthRatio [
 	self assert: interpreter primFailCode equals: PrimErrBadArgument.
 	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
 ]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> setHeapGrowthRatioParameterToOop: anOop [
+	"vm parameterAt: 55 put: anOop, with the ratio at 0.25 before; answer whether it failed"
+
+	self installFloatClass.
+	memory setHeapGrowthToSizeGCRatio: 0.25.
+	interpreter push: memory nilObject.
+	interpreter push: (memory integerObjectOf: 55).
+	interpreter push: anOop.
+	interpreter argumentCount: 2.
+	interpreter primitiveVMParameter.
+	^ interpreter failed
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterSetsTheHeapGrowthRatioFromASmallInteger [
+
+	self deny: (self setHeapGrowthRatioParameterToOop: (memory integerObjectOf: 1)).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 1.0.
+	self assert: (memory floatValueOf: interpreter stackTop) equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANegativeSmallIntegerHeapGrowthRatio [
+
+	self assert: (self setHeapGrowthRatioParameterToOop: (memory integerObjectOf: -1)).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANegativeInfiniteHeapGrowthRatio [
+
+	self assert: (self setHeapGrowthRatioParameterTo: Float infinity negated).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesASmallIntegerThatNoDoubleHolds [
+	"a SmallInteger of more than 53 significant bits fails the load of the ratio (its failure was
+	 overwritten with success); in 32 bits every SmallInteger fits a double"
+
+	| big |
+	big := (2 raisedTo: 58) + 1.
+	(memory isIntegerValue: big) ifFalse: [ ^ self skip ].
+	self assert: (self setHeapGrowthRatioParameterToOop: (memory integerObjectOf: big)).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusingAHeapGrowthRatioAllocatesNothing [
+	"A refused ratio fails before the primitive boxes the previous one as its answer (1.0e300 is
+	 no SmallFloat64, and in 32 bits every Float is boxed)"
+
+	| argument start |
+	self installFloatClass.
+	memory setHeapGrowthToSizeGCRatio: 1.0e300.
+	argument := memory floatObjectOf: Float nan.
+	interpreter push: memory nilObject.
+	interpreter push: (memory integerObjectOf: 55).
+	interpreter push: argument.
+	interpreter argumentCount: 2.
+	start := memory freeStart.
+
+	interpreter primitiveVMParameter.
+
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory freeStart equals: start.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 1.0e300
+]
