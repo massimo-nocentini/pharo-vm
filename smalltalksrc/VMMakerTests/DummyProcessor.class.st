@@ -8,7 +8,8 @@ Class {
 		'programCounter',
 		'smalltalkStackPointerRegisterValue',
 		'linkRegisterValue',
-		'receiverRegisterValue'
+		'receiverRegisterValue',
+		'iCacheFlushes'
 	],
 	#category : 'VMMakerTests-JitTests',
 	#package : 'VMMakerTests',
@@ -28,9 +29,16 @@ DummyProcessor >> cResultRegister [
 ]
 
 { #category : 'operations' }
-DummyProcessor >> flushICacheFrom: anInteger to: anInteger2 [ 
-	
-	
+DummyProcessor >> flushICacheFrom: anInteger to: anInteger2 [
+	"No instruction cache to flush: count the flushes for the tests (see iCacheFlushes)"
+
+	iCacheFlushes := self iCacheFlushes + 1
+]
+
+{ #category : 'accessing' }
+DummyProcessor >> iCacheFlushes [
+
+	^ iCacheFlushes ifNil: [ 0 ]
 ]
 
 { #category : 'accessing' }

@@ -302,3 +302,87 @@ VMClassIndexReuseTest >> testSendsAndClosedPICsOfLiveClassesStayLinkedAfterAFull
 		assert: (cogit backEnd inlineCacheTagAt: sendSite)
 		equals: (memory rawHashBitsOf: (self kept: 3))
 ]
+
+{ #category : 'tests' }
+VMClassIndexReuseTest >> testInstructionCacheIsFlushedAfterAFullGCUnlinksASendAndFreesTheClosedPICItCalls [
+	"A send site linked for a class that a full GC frees, rewritten to call a two-case closed PIC
+	 whose case 1 is for another class that the same GC frees: unlinkSendsLinkedForInvalidClasses
+	 unlinks the send (machine code written) and frees the PIC, and unlinkSendsToFree then finds
+	 no send to the freed PIC left.  The instruction cache is flushed all the same (it was not:
+	 unlinkSendsToFree cleared codeModified; nothing to see on x86_64, stale instructions on
+	 ARM64, RISC-V and ARMv5)."
+
+	| selector callerCogMethod calleeCogMethod calleeCogMethod2 freedClass freedClass2 sendSite pic flushes |
+	callerCogMethod := self jitMethod: (self findMethod: #methodWithSend:) selector: memory falseObject.
+	selector := self selectorSentBy: callerCogMethod.
+	calleeCogMethod := self jitMethod: (self findMethod: #methodReturningNil) selector: selector.
+	calleeCogMethod2 := self jitMethod: (self findMethod: #methodToCompile1) selector: selector.
+	{ callerCogMethod. calleeCogMethod. calleeCogMethod2 } withIndexDo: [ :each :i |
+		each cmUsageCount: 4.
+		self keep: each methodObject at: i - 1 ].
+	freedClass := self newClassWithSlots: 8.
+	freedClass2 := self newClassWithSlots: 8.
+
+	sendSite := self
+		linkSendIn: callerCogMethod
+		to: calleeCogMethod
+		receiver: (self newInstanceOf: freedClass slots: 8).
+	pic := cogit
+		cogPICSelector: selector
+		numArgs: 0
+		Case0Method: calleeCogMethod
+		Case1Method: calleeCogMethod2 methodObject
+		tag: (memory rawHashBitsOf: freedClass2)
+		isMNUCase: false.
+	pic cmUsageCount: 4.
+	cogit backEnd rewriteCallAt: sendSite target: pic asInteger + cogit entryOffset.
+
+	freedClass := freedClass2 := nil.
+	flushes := cogit processor iCacheFlushes.
+	memory fullGC.
+
+	self assert: pic cmType equals: CMFree.
+	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: sendTrampolineAddress.
+	self assert: cogit processor iCacheFlushes > flushes
+]
+
+{ #category : 'tests' }
+VMClassIndexReuseTest >> testInstructionCacheIsFlushedAfterUnlinkSendsToFreesAClosedPIC [
+	"unlinkSendsTo:andFreeIf: of a method that is case 1 of a closed PIC frees the PIC, and
+	 unlinkSendsToFree unlinks the send site that calls the PIC: the instruction cache is flushed
+	 (it was not when a PIC was freed)."
+
+	| selector callerCogMethod calleeCogMethod calleeCogMethod2 liveClass liveClass2 sendSite pic flushes |
+	callerCogMethod := self jitMethod: (self findMethod: #methodWithSend:) selector: memory falseObject.
+	selector := self selectorSentBy: callerCogMethod.
+	calleeCogMethod := self jitMethod: (self findMethod: #methodReturningNil) selector: selector.
+	calleeCogMethod2 := self jitMethod: (self findMethod: #methodToCompile1) selector: selector.
+	{ callerCogMethod. calleeCogMethod. calleeCogMethod2 } withIndexDo: [ :each :i |
+		each cmUsageCount: 4.
+		self keep: each methodObject at: i - 1 ].
+	liveClass := self newClassWithSlots: 1.
+	self keep: liveClass at: 3.
+	liveClass2 := self newClassWithSlots: 2.
+	self keep: liveClass2 at: 4.
+
+	sendSite := self
+		linkSendIn: callerCogMethod
+		to: calleeCogMethod
+		receiver: (self newInstanceOf: liveClass slots: 1).
+	pic := cogit
+		cogPICSelector: selector
+		numArgs: 0
+		Case0Method: calleeCogMethod
+		Case1Method: calleeCogMethod2 methodObject
+		tag: (memory rawHashBitsOf: liveClass2)
+		isMNUCase: false.
+	pic cmUsageCount: 4.
+	cogit backEnd rewriteCallAt: sendSite target: pic asInteger + cogit entryOffset.
+
+	flushes := cogit processor iCacheFlushes.
+	cogit unlinkSendsTo: calleeCogMethod2 methodObject andFreeIf: false.
+
+	self assert: pic cmType equals: CMFree.
+	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: sendTrampolineAddress.
+	self assert: cogit processor iCacheFlushes > flushes
+]

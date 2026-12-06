@@ -6202,7 +6202,7 @@ Cogit >> followForwardedMethods [
 	<var: #cogMethod type: #'CogMethod *'>
 	<var: #cogMethod type: #'CogMethod *'>
 	| cogMethod freedPIC |
-	freedPIC := false.
+	codeModified := freedPIC := false.
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
 
 	self enableCodeZoneWriteDuring: [ 
@@ -6312,7 +6312,7 @@ Cogit >> freeUnmarkedMachineCode [
 	<option: #SpurObjectMemory>
 	| cogMethod freedMethod |
 	<var: #cogMethod type: #'CogMethod *'>
-	freedMethod := false.
+	codeModified := freedMethod := false.
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
 
 	self enableCodeZoneWriteDuring: [   
@@ -11953,14 +11953,17 @@ Cogit >> unlinkSendsTo: targetMethodObject andFreeIf: freeIfTrue [
 			freeIfTrue ifTrue: [self freeMethod: targetMethod].
 			freedPIC
 				ifTrue: [self unlinkSendsToFree]]  
-		flushingCacheWith: [ (freedPIC not and: [ codeModified ]) 
+		flushingCacheWith: [ codeModified
 			ifTrue: [ self flushICacheFrom: methodZoneBase asUnsignedInteger to: methodZone limitZony asUnsignedInteger ] ] 
 		
 ]
 
 { #category : 'garbage collection' }
 Cogit >> unlinkSendsToFree [
-	"Unlink all sends in cog methods to free methods and/or pics."
+	"Unlink all sends in cog methods to free methods and/or pics.  Set codeModified if any send
+	 is unlinked, and leave it set if it already is: the callers clear it before their own
+	 changes to machine code (which precede this) and flush the instruction cache if it is set
+	 when they are done (see enableCodeZoneWriteDuring:flushingCacheWith:)."
 
 	<api>
 	| cogMethod |
@@ -11968,7 +11971,6 @@ Cogit >> unlinkSendsToFree [
 
 	methodZoneBase ifNil: [^self].
 	
-	codeModified := false.
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
 	[cogMethod < methodZone limitZony] whileTrue:
 		[cogMethod cmType = CMMethod
