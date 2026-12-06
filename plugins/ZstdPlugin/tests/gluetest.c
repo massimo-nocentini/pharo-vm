@@ -18,7 +18,9 @@
  *   G5 streams     a compressor and a decompressor through the primitives,
  *                  three jobs each (waited for through the core), takes into
  *                  a destination at an index; stale handles; error names
- *   G6 shutdown    shutdownModule while a job runs; the handles stale after
+ *   G6 shutdown    shutdownModule while a job runs; the handles stale after,
+ *                  also after initialiseModule again (a new stream in the same
+ *                  slot gets another handle)
  *
  * Prints "gluetest: N checks, M failures"; exits 1 on a failure.
  */
@@ -76,6 +78,7 @@ failed(const char *format, ...)
 static Primitive pInfo, pBound, pCompress, pDecompress, pContentSize, pCompressorNew, pDecompressorNew, pSubmit,
 	pOutputSize, pTake, pFree, pErrorName;
 static sqInt (*shutdown)(void);
+static sqInt (*reinit)(void);
 
 #ifdef GLUE_BUILTIN
 static void *
@@ -237,6 +240,7 @@ checkModule(struct VirtualMachine *vm)
 #endif
 	CHECK(setInterp(vm) == 1, "setInterpreter");
 	CHECK(init() == 1, "initialiseModule");
+	reinit = init;
 }
 
 static void
@@ -436,7 +440,7 @@ checkShutdown(void)
 {
 	size_t n = 1 << 20;
 	unsigned char *data = malloc(n);
-	sqInt src, h, id;
+	sqInt src, h, h2, id;
 
 	section = "G6 shutdown";
 	for (size_t i = 0; i < n; i++)
@@ -447,6 +451,23 @@ checkShutdown(void)
 	CHECK(shutdown() == 1, "shutdownModule");
 	CHECK(async_state(id, NULL, NULL) == -1, "the job is gone");
 	CHECK(failureOf(pOutputSize, 1, (sqInt[]){ I(h) }) == PrimErrNotFound, "the stream is gone");
+	/* initialised again in the same process (the builtin plugin of the
+	   WebAssembly VMs after unloadModule:, whose statics survive): the handle
+	   of the earlier load stays stale, and the first new stream, which takes
+	   the same slot, gets another handle */
+	/* h the first stream of a load, so that h2, the first of the next, takes its slot */
+	CHECK(reinit() == 1, "initialiseModule again");
+	h = intAnswer(pDecompressorNew, 2, (sqInt[]){ I(1000), I(0) });
+	CHECK(shutdown() == 1, "shutdownModule with a stream open");
+	CHECK(reinit() == 1, "initialiseModule a third time");
+	h2 = intAnswer(pCompressorNew, 4, (sqInt[]){ I(3), I(0), fakeTrueObject, I(-1) });
+	CHECK(h2 != h, "the new stream got the handle of the earlier load: %lld", (long long)h2);
+	CHECK(failureOf(pOutputSize, 1, (sqInt[]){ I(h) }) == PrimErrNotFound, "the earlier handle after initialiseModule");
+	CHECK(failureOf(pSubmit, 6, (sqInt[]){ I(h), src, I(1), I(3), fakeTrueObject, I(1) }) == PrimErrNotFound,
+		"a submit to the earlier handle after initialiseModule");
+	CHECK(failureOf(pFree, 1, (sqInt[]){ I(h) }) == PrimErrNotFound, "a free of the earlier handle after initialiseModule");
+	CHECK(intAnswer(pOutputSize, 1, (sqInt[]){ I(h2) }) == 0, "the new stream");
+	CHECK(shutdown() == 1, "shutdownModule again");
 	free(data);
 }
 

@@ -799,6 +799,31 @@ caseShutdownThreads(void)
 }
 #endif
 
+/* zs_init again after zs_shutdown in the same process, as the builtin plugin
+   of the WebAssembly VMs after unloadModule: (its statics survive): a handle
+   of the earlier load stays stale, and the first new stream, in the same
+   slot, gets another handle */
+static void
+caseReinit(void)
+{
+	int64_t h1, h2;
+
+	currentCase = "reinit";
+	/* h1 the first stream of a load, so that h2, the first of the next, takes its slot */
+	stop();
+	start();
+	h1 = zs_decompressor_new(1000, 0);
+	CHECK(h1 > 0, "a decompressor: %lld", (long long)h1);
+	stop();
+	start();
+	h2 = zs_compressor_new(3, 0, 1, -1);
+	CHECK(h2 > 0 && h2 != h1, "the new stream got the handle of the earlier load: %lld", (long long)h2);
+	CHECK(zs_stream_output_size(h1) == ZS_E_NOT_FOUND, "the earlier handle: %lld", (long long)zs_stream_output_size(h1));
+	CHECK(zs_stream_submit(h1, "hello hello hello", 17, 1, 1) == ZS_E_NOT_FOUND, "a submit to the earlier handle");
+	CHECK(zs_stream_output_size(h2) == 0, "the new stream: %lld", (long long)zs_stream_output_size(h2));
+	CHECK(zs_stream_free(h2) == 1, "free the new stream");
+}
+
 static int
 unit(void)
 {
@@ -816,6 +841,7 @@ unit(void)
 	caseBudget();
 	caseTake();
 	caseFreeRunning();
+	caseReinit();
 #if !ASYNC_THREADS
 	caseSlices();
 #endif

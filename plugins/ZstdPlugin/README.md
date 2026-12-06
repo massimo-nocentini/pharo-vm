@@ -51,7 +51,7 @@ The C memory that the streams hold (inputs not yet worked on, outputs not yet ta
 
 ## Unloading
 
-`shutdownModule` shuts the plugin's owner of jobs down (its jobs are cancelled, it waits until none of their steps runs, every job is released and its id answers not found), frees every stream, then frees zstd's thread pool, which joins zstd's threads: their code is in the plugin, which the VM unmaps next.
+`shutdownModule` shuts the plugin's owner of jobs down (its jobs are cancelled, it waits until none of their steps runs, every job is released and its id answers not found), frees every stream, then frees zstd's thread pool, which joins zstd's threads: their code is in the plugin, which the VM unmaps next. The builtin plugin of the WebAssembly VMs keeps its statics across `unloadModule:`: its next `initialiseModule` moves the 16-bit nonce of the handles on by one (odd) value, so that a handle of the earlier load stays `not found` instead of naming the new stream that takes its slot.
 
 ## Tests
 

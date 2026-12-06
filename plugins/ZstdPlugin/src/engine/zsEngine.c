@@ -120,6 +120,7 @@ static AsyncOwner *owner;
 static int64_t held;		/* atomic */
 static int64_t budget = ZS_BUDGET;
 static int64_t nonce;
+static int nonceRetired;	/* zs_shutdown ran: the next zs_init takes the next nonce */
 static ZsSlot *slots;
 static int64_t slotCapacity, slotsUsed;	/* slots[0 .. slotsUsed) were handed out once */
 static int64_t *freeRing;		/* the free indices, FIFO */
@@ -317,6 +318,16 @@ initNonce(void)
 {
 	uint64_t seed;
 
+	if (nonce && nonceRetired) {
+		/* initialised again in the same process after zs_shutdown (the builtin
+		   plugin of the WebAssembly VMs keeps its statics across unloadModule:):
+		   the handles of the earlier load must stay stale, and the slots start
+		   again from generation 1, so the nonce moves on (odd, never 0; 32,768
+		   loads before it comes back) */
+		nonce = ((nonce + 2) & 0xFFFF) | 1;
+		nonceRetired = 0;
+		return;
+	}
 	if (nonce)
 		return;
 	seed = (uint64_t)async_now_ns() ^ ((uint64_t)(uintptr_t)&seed << 9) ^ (uint64_t)(uintptr_t)&nonce;
@@ -449,6 +460,7 @@ zs_shutdown(void)
 	freeRing = NULL;
 	closes = NULL;
 	slotCapacity = slotsUsed = freeHead = freeCount = streamCount = 0;
+	nonceRetired = 1;
 	closeCount = closeCapacity = 0;
 	ZSTD_freeCCtx(syncC);
 	ZSTD_freeDCtx(syncD);
