@@ -816,9 +816,9 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgBeyondTheGCRatioGro
 
 { #category : 'tests' }
 VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgFailsWhenOldSpaceCannotGrow [
-	"Beyond the ratio, everything live, and old space at maxOldSpaceSize: the VM's global GC
-	 frees no room and old space cannot grow, so the primitive fails as before (the image then
-	 runs its own GC and signals OutOfMemory)"
+	"Beyond the ratio, everything live, and old space at maxOldSpaceSize: old space cannot grow,
+	 so the primitive fails at once, without a global GC of its own (the image's code runs one
+	 right after, then signals OutOfMemory): one global GC in all before OutOfMemory, not two"
 
 	| class numSlots segments fullGCs |
 	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
@@ -838,16 +838,16 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgFailsWhenOldSpaceCa
 
 	self assert: interpreter failed.
 	self assert: interpreter primFailCode equals: PrimErrNoMemory.
-	self assert: memory statFullGCs equals: fullGCs + 1.
+	self assert: memory statFullGCs equals: fullGCs.
 	self assert: memory segmentManager numSegments equals: segments
 ]
 
-{ #category : 'tests' }
-VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgRunsNoSecondGlobalGCWhileThereIsNoRoom [
-	"Memory is short (maxOldSpaceSize reached, everything live): the primitive's global GC
-	 finds no room and it fails.  The image's code calls it again at once
-	 (Behavior>>#handleFailingBasicNew:, then, after its own GC, handleFailingFailingBasicNew:):
-	 while no other global GC has run, it does not run another one"
+{ #category : 'helpers' }
+VMSpurOldSpaceGarbageCollectorTest >> globalGCsOfPrimitiveNewWithArgWhenGlobalGCsSinceAFailedRoomAre: count [
+	"Old space full of live objects, beyond the GC ratio, and the primitive's last global GC found
+	 no room and old space could not grow (fullGCsAtFailedRoom, as the OS refusing the memory leaves
+	 it), count global GCs ago: answer how many global GCs primitiveNewWithArg runs for an object
+	 that no free chunk holds (it then grows old space and answers it)"
 
 	| class numSlots fullGCs |
 	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
@@ -856,25 +856,127 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgRunsNoSecondGlobalG
 	numSlots := self fillOldSpaceWithLiveObjectsAndCollect.
 	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
 	memory setHeapGrowthToSizeGCRatio: 0.0.
+	fullGCs := memory statFullGCs.
+	"(0: never, as when the VM ran no global GC before the failure)"
+	memory instVarNamed: 'fullGCsAtFailedRoom' put: (fullGCs + 1 - count max: 0).
+	self pushNewWithArgFrameFor: class size: numSlots.
+
+	interpreter primitiveNewWithArg.
+
+	self deny: interpreter failed.
+	self assert: (memory numSlotsOf: interpreter stackTop) equals: numSlots.
+	^ memory statFullGCs - fullGCs
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgRunsNoSecondGlobalGCWhileThereIsNoRoom [
+	"The primitive's last global GC found no room and old space could not grow: the image's code
+	 then runs its own GC and calls the primitive again (handleFailingFailingBasicNew:, also after
+	 a handler resumed its OutOfMemory).  With no global GC since, the primitive runs none of its
+	 own (here it grows old space instead)"
+
+	self assert: (self globalGCsOfPrimitiveNewWithArgWhenGlobalGCsSinceAFailedRoomAre: 0) equals: 0
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgRunsNoGlobalGCAfterTheImagesOne [
+	"One global GC since the primitive's failed one (the image's own, before it calls the primitive
+	 again): the primitive runs none of its own, so that an allocation that cannot be satisfied
+	 costs one global GC per OutOfMemory, as before"
+
+	self assert: (self globalGCsOfPrimitiveNewWithArgWhenGlobalGCsSinceAFailedRoomAre: 1) equals: 0
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgRunsAGlobalGCAgainAfterTwo [
+	"Two global GCs since the primitive's failed one: it runs one of its own again"
+
+	self assert: (self globalGCsOfPrimitiveNewWithArgWhenGlobalGCsSinceAFailedRoomAre: 2) equals: 1
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgAtMaxOldSpaceSizeLeavesTheGlobalGCToTheImage [
+	"Old space at maxOldSpaceSize with garbage in it: the primitive fails without a global GC of
+	 its own; the image's code runs one (Smalltalk garbageCollect) and calls it again, which then
+	 finds the room: one global GC in all"
+
+	| class numSlots fullGCs |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	numSlots := self fillOldSpaceWithLiveObjectsAndCollect.
+	self keepObjectInVMVariable1: memory nilObject. "the fillers are garbage now"
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	memory setHeapGrowthToSizeGCRatio: 0.0.
 	memory setMaxOldSpaceSize: memory segmentManager totalBytesInSegments.
 	fullGCs := memory statFullGCs.
 	self pushNewWithArgFrameFor: class size: numSlots.
-	interpreter primitiveNewWithArg.
-	self assert: interpreter failed.
-	self assert: memory statFullGCs equals: fullGCs + 1.
 
-	interpreter initPrimCall.
 	interpreter primitiveNewWithArg.
 
 	self assert: interpreter failed.
 	self assert: interpreter primFailCode equals: PrimErrNoMemory.
-	self assert: memory statFullGCs equals: fullGCs + 1.
-	"after another global GC (the image's), it runs one again"
-	memory fullGC.
+	self assert: memory statFullGCs equals: fullGCs.
+	"the image's GC, then its retry"
+	memory fullGCGivingBackFreeSpace.
 	interpreter initPrimCall.
 	interpreter primitiveNewWithArg.
-	self assert: interpreter failed.
-	self assert: memory statFullGCs equals: fullGCs + 3
+	self deny: interpreter failed.
+	self assert: (memory numSlotsOf: interpreter stackTop) equals: numSlots.
+	self assert: memory statFullGCs equals: fullGCs + 1
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgOfMoreThanOldSpaceRunsNoGlobalGC [
+	"An object larger than the whole of old space: no global GC can free a chunk that large, so
+	 the primitive grows old space for it without running one"
+
+	| class numSlots fullGCs segments |
+	class := self newClassInOldSpaceWithSlots: 0 instSpec: memory arrayFormat.
+	memory ensureBehaviorHash: class.
+	self keepObjectInVMVariable2: class.
+	memory setHeapGrowthToSizeGCRatio: 0.0.
+	memory fullGC.
+	numSlots := memory segmentManager totalOldSpaceCapacity // memory wordSize + 64.
+	memory setMaxSlotsForNewSpaceAlloc: numSlots - 2. "(isOldSpaceOnlyAllocation:)"
+	fullGCs := memory statFullGCs.
+	segments := memory segmentManager numSegments.
+	self pushNewWithArgFrameFor: class size: numSlots.
+
+	interpreter primitiveNewWithArg.
+
+	self deny: interpreter failed.
+	self assert: (memory numSlotsOf: interpreter stackTop) equals: numSlots.
+	self assert: memory statFullGCs equals: fullGCs.
+	self assert: memory segmentManager numSegments equals: segments + 1
+]
+
+{ #category : 'tests' }
+VMSpurOldSpaceGarbageCollectorTest >> testGlobalGCKeepsALargeEmptySegmentBelowTheShrinkThreshold [
+	"shrinkThreshold (vm parameter 24) gates every give-back: with the free space below it, a
+	 global GC keeps the empty segment of a large object that became garbage, whether the VM ran
+	 the GC on its own or the program asked for it, as before option C"
+
+	| segments obj shrinks |
+	memory setHeapGrowthToSizeGCRatio: 0.333333.
+	memory fullGC.
+	segments := memory segmentManager numSegments.
+	self assert: (memory growOldSpaceByAtLeast: memory growHeadroom * 3 callingOperation: 'test') notNil.
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	obj := self newOldSpaceObjectWithSlots: memory growHeadroom * 3 // memory wordSize - 2.
+	self assert: obj notNil.
+	memory shrinkThreshold: memory segmentManager totalOldSpaceCapacity * 2.
+	shrinks := memory statShrinkMemory.
+
+	memory fullGC.
+
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	self assert: memory statShrinkMemory equals: shrinks.
+
+	memory fullGCGivingBackFreeSpace.
+
+	self assert: memory segmentManager numSegments equals: segments + 1.
+	self assert: memory statShrinkMemory equals: shrinks
 ]
 
 { #category : 'tests' }
