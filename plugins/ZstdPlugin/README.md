@@ -1,13 +1,57 @@
 # ZstdPlugin
 
-zstd 1.6.0 compression for the image, the first user of the asynchronous jobs of the VM core (`include/pharovm/asyncJobs.h`, the AsyncJobsPlugin). Hand-written C, protocol 1, `'ZstdPlugin 1.0'`; natively the external plugin `libZstdPlugin`, which links libPharoVMCore for the `async_*` functions (a VM without them does not load it), a builtin plugin on Emscripten. Built with `FEATURE_PLUGIN_ZSTD` (ON by default on 64-bit targets with `FEATURE_ASYNC_JOBS`).
+zstd 1.6.0 compression for the image, the first user of the asynchronous jobs of the VM core (`include/pharovm/asyncJobs.h`, the AsyncJobsPlugin). Hand-written C, protocol 1, `'ZstdPlugin 1.0'`; natively the external plugin `libZstdPlugin`, which links libPharoVMCore for the `async_*` functions (a VM without them does not load it), a builtin plugin on Emscripten. Built with `FEATURE_PLUGIN_ZSTD` (ON by default on 64-bit targets with `FEATURE_ASYNC_JOBS`). Its Smalltalk side is zstd.st (to come).
 
 zstd comes from `cmake/zstd.cmake`: the archive that the cairo stack pins (`cmake/cairo-stack/pins.txt`, the line `zstd 1.6.0 ...`; configure stops when the two pins differ), its SHA256 checked whatever its origin (`WASM_DEPS_DIR`, `<build>/downloads`, or GitHub), compiled from the C files of `lib/common`, `lib/compress` and `lib/decompress` into the static library `pharo_zstd`, hidden (the plugin exports no `ZSTD_` symbol), `-O3`, without the legacy formats; multithreaded natively, the x86-64 assembly of the Huffman decoder on x86-64 Linux and macOS. The licence (BSD-3-Clause, zstd's `LICENSE`) is copied next to the plugin as `LICENSE.zstd-plugin` natively, and goes into `THIRD-PARTY-NOTICES.txt` on Emscripten.
 
+## Layout
+
+- `src/common/ZstdPlugin.c`, the glue: reads the arguments of a primitive, calls the engine, answers or fails.
+- `src/engine/zsEngine.c` and `include/common/zsEngine.h`, the engine: zstd behind calls that know nothing of the VM, the step functions of the streams' jobs, zstd's thread pool. Its functions are hidden.
+
+## Primitives
+
+The receiver is `ZstdPrimitives class`. `from` and `to` are 1-based and inclusive (`to = from - 1` for nothing). Sources are a `ByteArray` or a `ByteString`, destinations a writable `ByteArray`, those classes exactly (a `ByteSymbol`, a `WordArray`, a subclass: `bad argument`).
+
 | primitive | arguments | answers |
 |---|---|---|
-| `primitiveInfo` | | an Array: protocol (1), `'ZstdPlugin 1.0'`, `ZSTD_versionNumber()` (10600), min level, max level (22), default level (3), max workers (min(4, CPUs); 0 on Emscripten), held bytes, the budget of held bytes (2 GiB natively, 256 MiB on Emscripten), open streams, the largest synchronous input (256 KiB), the step unit (1 MiB natively, 256 KiB on Emscripten) |
+| `primitiveInfo` | | an Array: protocol (1), `'ZstdPlugin 1.0'`, `ZSTD_versionNumber()` (10600), min level (-131072), max level (22), default level (3), max workers (min(4, CPUs); 0 on Emscripten), held bytes, the budget of held bytes (2 GiB natively, 256 MiB on Emscripten), open streams, the largest synchronous input (256 KiB), the step unit (1 MiB natively, 256 KiB on Emscripten) |
+| `primitiveCompressBound` | n | the largest compressed size of n bytes |
+| `primitiveCompress` | src, from, to (at most 256 KiB), level, dst | one frame (with its content size and a checksum) written at dst's start: its size, or a negative code (a dst too small: zstd's `dstSize_tooSmall`) |
+| `primitiveDecompress` | src, from, to (at most 256 KiB), dst | every frame decompressed at dst's start, whose size is the cap: the size, or a negative code (-2001 when dst is too small) |
+| `primitiveContentSize` | src, from, to | the decompressed size that the frames declare, -1 when one does not say, or a negative code |
+| `primitiveCompressorNew` | level, workers (0 .. max workers), checksum (a Boolean), pledged size (-1 unknown) | a stream's handle |
+| `primitiveDecompressorNew` | the output cap (mandatory), windowLogMax (0 for 27, or 10 .. 27) | a stream's handle |
+| `primitiveStreamSubmit` | handle, src, from, to (at most 1 MiB, copied), end (a Boolean: the last input), key | the id of the job that works on it, an `AsyncJob` of the image whose record carries the key |
+| `primitiveStreamOutputSize` | handle | the bytes made and not taken |
+| `primitiveStreamTake` | handle, dst, index | copies (and frees) as many of them as fit into dst from index on: the count |
+| `primitiveStreamFree` | handle | true: cancels the stream's jobs and frees it |
+| `primitiveErrorName` | a negative code | a String |
 
-The owner of the plugin's jobs is made in `initialiseModule`, which fails on a VM whose asynchronous jobs have another protocol, and shut down in `shutdownModule`.
+Failures: `bad number of arguments`, `bad argument` (a class, a range, a level, a size), `no modification` (a read-only destination), `not found` (a stale or unknown handle), `resource limit exceeded` (too many streams or jobs, or the budget of held memory), `insufficient C memory`, `inappropriate operation` (a stream that took its last input already, or whose earlier job failed or was cancelled; the plugin being unloaded), `operation failed` (no thread could run a job), `insufficient object memory` (the two primitives that allocate).
 
-Tests: `tests/ci-load.st` (the CI load probe: `ZstdPlugin 1.0 zstd 10600 workers <N> ok`).
+The errors of zstd and of the data (a corrupt frame, a cap exceeded, a truncated input) are not failures: the synchronous primitives answer them as negative codes, and a FAILED job carries one as its value. Codes: -1 .. -6 the asynchronous jobs' (`ASYNC_E_*`), -1001 .. -1999 zstd's (-1000 - its `ZSTD_ErrorCode`), -2001 .. the plugin's: -2001 output above the cap, -2002 the budget, -2003 no C memory, -2004 truncated (a decompressor's input ended inside a frame), -2005 broken (an earlier job of the stream failed or was cancelled). `primitiveErrorName` names each.
+
+Only `primitiveInfo` and `primitiveErrorName` allocate in object memory.
+
+## Streams
+
+A stream takes its input in chunks of at most 1 MiB, each copied at the submit and worked on by one job of the asynchronous jobs; the jobs of a stream run one at a time, in submit order (their lane is the stream's handle), natively on the core's pool, on Emscripten in `vm_resume()` (and natively with `AsyncJobs threads: 0` in the image's stepper). A step works on at most one unit of input (1 MiB natively, 256 KiB on Emscripten, 128 KiB from level 16 on) or makes at most one window of output (decompression), so a cancel is seen within one step and a slice of the runner ends within one step of its deadline. The output goes to the stream's list of chunks, which `primitiveStreamTake` copies into the image's memory: a one-shot decompression of a large input takes its output in pieces, never in one 47 MB copy. A stream's last job takes `end = true`: a compressor ends its frame, a decompressor checks that its input ended at the end of a frame (else -2004). The decompressor stops at its cap (-2001), after at most the cap plus one byte; `windowLogMax` caps the memory a frame may ask for (a larger window: zstd's `frameParameter_windowTooLarge`).
+
+A job that fails or is cancelled breaks its stream: every later job of it fails with -2005, and so does a job that finds that an earlier one ended without its work done (one cancelled while queued). A new submit to a broken stream fails (`inappropriate operation`).
+
+With workers, the compressor's zstd context uses one plugin-wide `ZSTD_threadPool` of max-workers threads, created at the first such stream inside `async_call_masked` (its threads do not take the image's asynchronous signals). The bytes made with workers differ from those made without; both are valid frames.
+
+`primitiveStreamFree` removes the handle at once, cancels the stream's jobs, and frees its zstd context in a last job of its lane, on the pool thread: freeing a context that has zstd workers waits for them (seconds at level 19), which never happens on the VM thread; the plugin discards that job itself (its record, under key 0, is not the image's).
+
+The C memory that the streams hold (inputs not yet worked on, outputs not yet taken) counts against the budget: a submit beyond it fails (`resource limit exceeded`), a step beyond it fails its job with -2002. zstd's own contexts are not counted: a compressor at level 19 with workers holds tens of MB inside zstd, a decompressor up to its window (2^windowLogMax) and about 128 KiB.
+
+## Unloading
+
+`shutdownModule` shuts the plugin's owner of jobs down (its jobs are cancelled, it waits until none of their steps runs, every job is released and its id answers not found), frees every stream, then frees zstd's thread pool, which joins zstd's threads: their code is in the plugin, which the VM unmaps next.
+
+## Tests
+
+- `tests/run-c-tests.sh`: the lanes `zstd` (the engine on the core's pool with clang and gcc, and on the slice runner), `zstd-asan`, `zstd-tsan`, `zstd-fuzz` (libFuzzer), `differential` (against the zstd CLI built from the same tree, both ways), `zstd-unload` (an unload while zstd's workers compress: their threads joined, the library unmapped), `zstd-wasm` (emcc, node) and `glue` (the primitives on a fake VM, shared and builtin); see its header.
+- `tests/ci-load.st`: the CI load probe (`ZstdPlugin 1.0 zstd 10600 workers <N> ok`): the info, a synchronous round trip, a streamed one through the jobs, a cap.
+- `tests/unload.st`: the unload of the plugin while zstd's workers compress, in the native VM (Linux): the threads named like the VM thread back to their number before the load.

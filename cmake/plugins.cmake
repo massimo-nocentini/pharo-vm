@@ -643,8 +643,15 @@ endif()
 if(FEATURE_PLUGIN_ZSTD)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/zstd.cmake)
     add_vm_plugin(ZstdPlugin FALSE FALSE)               # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    # the engine (src/engine/zsEngine.c, include/common/zsEngine.h): zstd behind calls that know nothing
+    # of the VM, its functions hidden by ZS_API; the steps of the streams' jobs
+    target_sources(ZstdPlugin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/plugins/ZstdPlugin/src/engine/zsEngine.c)
     target_compile_definitions(ZstdPlugin PRIVATE PHARO_ZSTD_VERSION="${PHARO_ZSTD_VERSION}")
     target_link_libraries(ZstdPlugin PRIVATE pharo_zstd)    # brings zstd.h and its definitions
+    if(NOT EMSCRIPTEN)
+        find_package(Threads REQUIRED)                  # the engine's mutex (winpthreads on Windows)
+        target_link_libraries(ZstdPlugin PRIVATE Threads::Threads)
+    endif()
     target_compile_options(ZstdPlugin PRIVATE -O2)
     set_target_properties(ZstdPlugin PROPERTIES C_STANDARD 99)          # no C_VISIBILITY_PRESET here
 endif()

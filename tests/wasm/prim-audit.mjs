@@ -57,7 +57,8 @@
 //   - the named primitives that the image's side of a feature needs are in
 //     the tables as primitives, whatever the sources say: with the
 //     AsyncJobsPlugin (lane 89), its eight primitives and primitiveMayWait of
-//     the WebHostPlugin (VMServices class>>#mayWait).
+//     the WebHostPlugin (VMServices class>>#mayWait); with the ZstdPlugin, its
+//     twelve primitives.
 //
 // Usage: node prim-audit.mjs [--srcdir <dir>] [--prims <dir>] <build-wasm/node/pharo.js>
 // where the source tree <dir> defaults to the one holding this script, and
@@ -86,6 +87,14 @@ const IN_TREE_PLUGINS = [
 const ASYNC_JOBS_PRIMITIVES = [
     'primitiveCancel', 'primitiveConfigure', 'primitiveDiscard', 'primitiveInfo',
     'primitiveNextFinished', 'primitiveRunSlice', 'primitiveState', 'primitiveSubmitProbe',
+];
+
+// The primitives of the ZstdPlugin (plugins/ZstdPlugin/README.md), which
+// zstd.st and plugins/ZstdPlugin/tests/ci-load.st call by name.
+const ZSTD_PRIMITIVES = [
+    'primitiveCompress', 'primitiveCompressBound', 'primitiveCompressorNew', 'primitiveContentSize',
+    'primitiveDecompress', 'primitiveDecompressorNew', 'primitiveErrorName', 'primitiveInfo',
+    'primitiveStreamFree', 'primitiveStreamOutputSize', 'primitiveStreamSubmit', 'primitiveStreamTake',
 ];
 
 const ENGINE_ERRORS = /RuntimeError|RangeError|Aborted|unreachable|signature_mismatch|unsupported syscall/;
@@ -599,6 +608,9 @@ function audit(js, srcdir, prims) {
     if (expected.has('AsyncJobsPlugin'))
         required.push(...ASYNC_JOBS_PRIMITIVES.map((name) => `AsyncJobsPlugin ${name}`),
             'WebHostPlugin primitiveMayWait');
+    // (zstd, lane 90: the ZstdPlugin's twelve primitives)
+    if (expected.has('ZstdPlugin'))
+        required.push(...ZSTD_PRIMITIVES.map((name) => `ZstdPlugin ${name}`));
     for (const where of required)
         if (!firstRow.has(where))
             failures.push(`${where}: needed by the image, but not in the builtin tables`);
