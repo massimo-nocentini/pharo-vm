@@ -1871,9 +1871,9 @@ VMSpurOldSpaceGarbageCollectorTest >> testPrimitiveNewWithArgOldSpaceFailsOnANil
 { #category : 'helpers' }
 VMSpurOldSpaceGarbageCollectorTest >> primitiveNewOfASmallObjectOnEdenOverflowWithRatio: ratio [
 	"Eden full up to the scavenge threshold, no free chunk in old space, and a 4-slot object: the
-	 primitive fails into the image's code, which runs the scavenge that the allocation scheduled
-	 (or, on 32 bits, takes it from eden's reserve), without a global GC or a growth of old space
-	 (makeRoomInOldSpaceFor: is for objects too large for eden only)"
+	 primitive fails into the image's code, which runs the scavenge that the allocation scheduled,
+	 without a global GC or a growth of old space (makeRoomInOldSpaceFor: is for objects too large
+	 for eden only)"
 
 	| class fullGCs segments |
 	class := self newClassInOldSpaceWithSlots: 4 instSpec: memory nonIndexablePointerFormat.
@@ -1883,7 +1883,9 @@ VMSpurOldSpaceGarbageCollectorTest >> primitiveNewOfASmallObjectOnEdenOverflowWi
 	memory fullGC.
 	[ memory freeStart + 1000 < memory scavengeThreshold ] whileTrue: [ self newObjectWithSlots: 100 ].
 	[ memory freeStart + 16 <= memory scavengeThreshold ] whileTrue: [ self newObjectWithSlots: 1 ].
-	#( 100000 1000 10 1 ) do: [ :n | [ (self newOldSpaceObjectWithSlots: n) notNil ] whileTrue ].
+	"old space left with no chunk for 4 slots (in 32 bits a chunk of exactly that size stayed after
+	 the 1-slot fill, and the object went there: the test did not reach the primitive's retry)"
+	#( 100000 1000 10 4 1 ) do: [ :n | [ (self newOldSpaceObjectWithSlots: n) notNil ] whileTrue ].
 	interpreter push: class.
 	interpreter argumentCount: 0.
 	fullGCs := memory statFullGCs.
@@ -1891,6 +1893,8 @@ VMSpurOldSpaceGarbageCollectorTest >> primitiveNewOfASmallObjectOnEdenOverflowWi
 
 	interpreter primitiveNew.
 
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrNoMemory.
 	self assert: memory needGCFlag.
 	self assert: memory statFullGCs equals: fullGCs.
 	self assert: memory segmentManager numSegments equals: segments
@@ -2058,7 +2062,9 @@ VMSpurOldSpaceGarbageCollectorTest >> primitiveNewWithArgOfASmallArrayOnEdenOver
 	memory fullGC.
 	[ memory freeStart + 1000 < memory scavengeThreshold ] whileTrue: [ self newObjectWithSlots: 100 ].
 	[ memory freeStart + 16 <= memory scavengeThreshold ] whileTrue: [ self newObjectWithSlots: 1 ].
-	#( 100000 1000 10 1 ) do: [ :n | [ (self newOldSpaceObjectWithSlots: n) notNil ] whileTrue ].
+	"old space left with no chunk for 4 slots (in 32 bits a chunk of exactly that size stayed after
+	 the 1-slot fill, and the Array went there: the test did not reach the primitive's retry)"
+	#( 100000 1000 10 4 1 ) do: [ :n | [ (self newOldSpaceObjectWithSlots: n) notNil ] whileTrue ].
 	self pushNewWithArgFrameFor: class size: 4.
 	interpreter argumentCount: 1.
 	fullGCs := memory statFullGCs.
@@ -2066,6 +2072,8 @@ VMSpurOldSpaceGarbageCollectorTest >> primitiveNewWithArgOfASmallArrayOnEdenOver
 
 	interpreter primitiveNewWithArg.
 
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrNoMemory.
 	self assert: memory needGCFlag.
 	self assert: memory statFullGCs equals: fullGCs.
 	self assert: memory segmentManager numSegments equals: segments
