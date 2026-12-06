@@ -257,6 +257,42 @@ VMLookUpTest >> testLookupSelectorInClassFixesAForwardedSelectorInItsOwnSlot [
 ]
 
 { #category : 'tests' }
+VMLookUpTest >> testLookupSelectorInClassFixesAForwardedSelectorInTheLastSlot [
+	"The same with the forwarded selector in the last slot of the dictionary: the slots from its hash
+	 on hold other keys (the lookup probes them in turn), so it was put in the last one. The followed
+	 selector goes into that slot and nothing past the dictionary is written (the old store, SelectorStart
+	 slots further, wrote into the object after it)"
+
+	| aMethodDictionary lastIndex selectorIndex slotsBefore after wordsAfter |
+	self setUpClassAndMethod.
+	self setUpMethodDictionaryIn: receiverClass.
+	aMethodDictionary := memory fetchPointer: MethodDictionaryIndex ofObject: receiverClass.
+	lastIndex := (memory numSlotsOf: aMethodDictionary) - 1.
+	selectorIndex := (memory methodDictionaryHash: selectorOop mask: 11) + SelectorStart.
+	selectorIndex to: lastIndex - 1 do: [ :i |
+		memory storePointer: i ofObject: aMethodDictionary withValue: memory falseObject ].
+	memory storePointer: lastIndex ofObject: aMethodDictionary withValue: selectorOop.
+	memory
+		storePointer: lastIndex - SelectorStart
+		ofObject: (memory fetchPointer: MethodArrayIndex ofObject: aMethodDictionary)
+		withValue: methodOop.
+	selectorIndex := lastIndex.
+
+	selectorOop := memory moveToPermSpace: selectorOop.
+	self assert: (memory isForwarded: (memory fetchPointer: selectorIndex ofObject: aMethodDictionary)).
+	slotsBefore := (0 to: lastIndex) collect: [ :i | memory fetchPointer: i ofObject: aMethodDictionary ].
+	after := memory addressAfter: aMethodDictionary.
+	wordsAfter := (0 to: 3) collect: [ :i | memory longAt: after + (i * memory bytesPerOop) ].
+
+	self assert: (interpreter lookupSelector: selectorOop inClass: receiverClass) equals: methodOop.
+	self assert: (memory fetchPointer: selectorIndex ofObject: aMethodDictionary) equals: selectorOop.
+	0 to: lastIndex - 1 do: [ :i |
+		self assert: (memory fetchPointer: i ofObject: aMethodDictionary) equals: (slotsBefore at: i + 1) ].
+	0 to: 3 do: [ :i |
+		self assert: (memory longAt: after + (i * memory bytesPerOop)) equals: (wordsAfter at: i + 1) ]
+]
+
+{ #category : 'tests' }
 VMLookUpTest >> testLookUpInDefiningClassCreatesANewEntryInCache [
 
 	| aMethodDictionary |
