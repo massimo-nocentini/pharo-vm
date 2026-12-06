@@ -52,7 +52,8 @@
  * allocators (signed64BitIntegerFor, floatObjectOf of a boxed value,
  * clone...: they abort the VM when eden's reserve is spent).  The code that
  * runs there is marked by CBK_KIT_STACK_BEGIN / CBK_KIT_STACK_END comments,
- * which the rules lane of tests/run-c-tests.sh checks; the C tests' fake
+ * which the rules lane of tests/run-c-tests.sh checks, with the functions
+ * of the same file that the marked code calls (transitively); the C tests' fake
  * VM refuses any other function called on a kit stack. */
 #ifndef CBK_GLUE_H
 #define CBK_GLUE_H

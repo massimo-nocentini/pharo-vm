@@ -44,7 +44,8 @@ real save and restart inside blocks (run it twice on a copy of an image that has
 - R-K1: keep no oop and no `firstIndexableField` pointer in C across `cbk_call`. Destinations are
   re-read from `op.buffers` with `cbk_destination` after every switch.
 - R-K2: code on a kit stack may call only the proxy functions listed in `cbkGlue.h`. Mark that code
-  with `CBK_KIT_STACK_BEGIN` / `CBK_KIT_STACK_END` comments; the rules lane checks it, and
+  with `CBK_KIT_STACK_BEGIN` / `CBK_KIT_STACK_END` comments; the rules lane checks it, with the
+  functions of the same file that it calls (transitively, wherever they are defined), and
   `--kit-stack-files` adds a plugin's files.
 - R-K6: a library handle with a live op is busy (`cbk_handle_busy`). Its close, reset and finalize are
   refused.

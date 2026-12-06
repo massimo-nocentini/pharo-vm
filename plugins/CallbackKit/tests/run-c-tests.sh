@@ -43,12 +43,15 @@
 #   R1  no VM header in include/cbk.h, src/core nor src/coro
 #   R2  between the CBK_KIT_STACK_BEGIN and CBK_KIT_STACK_END markers of
 #       src/glue/cbkGlue.c, of the test plugin and of the files of
-#       --kit-stack-files (the code that runs on an operation's stack), every
-#       proxy call is one R-K2 allows and every kit call one of cbk.h's or
+#       --kit-stack-files (the code that runs on an operation's stack), and
+#       in every function of the same file that this code calls,
+#       transitively (helpers defined outside the markers), every proxy call
+#       is one R-K2 allows and every kit call one of cbk.h's or
 #       cbk_destination, cbk_object_of, cbk_abort, cbk_stack_bytes_used,
-#       cbk_stack_size; the rule is run once more on a copy of the test
-#       plugin with a planted interpreterProxy->methodReturnValue, which it
-#       must refuse
+#       cbk_stack_size; the rule is run once more on copies of the test
+#       plugin with a planted interpreterProxy->methodReturnValue, in the
+#       region and in a helper defined before it that the region calls,
+#       which it must refuse
 #   R3  no eden-only allocator in the glue nor the test plugin
 #       (signed64BitIntegerFor, positive64BitIntegerFor, clone,
 #       stringForCString, methodReturnString, instantiateClassindexableSizeisPinned),
@@ -154,6 +157,33 @@ kit_proxy_allowed="instantiateClassindexableSize storePointerofObjectwithValue f
 kit_calls_allowed="cbk_call cbk_aborting cbk_epoch cbk_image_us cbk_set_timed cbk_state cbk_handle cbk_set_lifo_group cbk_destination cbk_object_of
  cbk_abort cbk_stack_bytes_used cbk_stack_size cbk_core_request cbk_core_seq cbk_core_abort"
 
+# kit_stack_helpers FILE OUT: appends to OUT (code lines) the code of every
+# function of FILE that the lines of OUT call, transitively: a region's
+# helpers defined outside it run on the kit stack too.  A definition is a
+# line that starts with its name and "(" (the K&R layout of these files),
+# up to the next "}" at column 0
+kit_stack_helpers() {
+    hfile=$1
+    hout=$2
+    awk '/^[A-Za-z_][A-Za-z0-9_]*\(/ && !/;[ \t]*$/ { name = $0; sub(/\(.*/, "", name); start = FNR }
+         /^}/ && name != "" { print name, start, FNR; name = "" }' "$hfile" > "$hout.defs"
+    : > "$hout.seen"
+    while :; do
+        hnew=0
+        for hname in $(grep -o -E '(^|[^A-Za-z0-9_>.])[A-Za-z_][A-Za-z0-9_]*[ \t]*\(' "$hout" | sed -E 's/^[^A-Za-z_]//; s/[ \t]*\($//' | sort -u); do
+            grep -q -x -- "$hname" "$hout.seen" && continue
+            hrange=$(awk -v n="$hname" '$1 == n { print $2 " " $3; exit }' "$hout.defs")
+            test -n "$hrange" || continue
+            echo "$hname" >> "$hout.seen"
+            awk -v a="${hrange% *}" -v b="${hrange#* }" 'FNR >= a && FNR <= b' "$hfile" > "$hout.body"
+            regions=0 code_lines "$hout.body" | sed "s|^[^:]*:|$(basename "$hfile") ($hname, called from a kit stack):|" >> "$hout"
+            hnew=1
+        done
+        test "$hnew" = 1 || break
+    done
+    rm -f "$hout.defs" "$hout.seen" "$hout.body"
+}
+
 # kit_stack_rule FILE...: the R2 check; prints the offending lines
 kit_stack_rule() {
     kbad=0
@@ -163,19 +193,22 @@ kit_stack_rule() {
         echo "R2: no CBK_KIT_STACK region in $*"
         kbad=1
     fi
+    for kfile in "$@"; do
+        kit_stack_helpers "$kfile" "$1.regions.tmp"
+    done
     # proxy calls: interpreterProxy->name or vm->name
     grep -o -E '(interpreterProxy|[^A-Za-z0-9_]vm)->[A-Za-z0-9_]+' "$1.regions.tmp" | sed 's/.*->//' | sort -u > "$1.calls.tmp"
-    for f in $(cat "$1.calls.tmp"); do
+    for kcall in $(cat "$1.calls.tmp"); do
         case " $(echo $kit_proxy_allowed) " in
-        *" $f "*) ;;
-        *) echo "R2: a kit stack calls the proxy's $f:"; grep -E -- "->$f[^A-Za-z0-9_]" "$1.regions.tmp" | head -3; kbad=1 ;;
+        *" $kcall "*) ;;
+        *) echo "R2: a kit stack calls the proxy's $kcall:"; grep -E -- "->$kcall[^A-Za-z0-9_]" "$1.regions.tmp" | head -3; kbad=1 ;;
         esac
     done
     grep -o -E '(^|[^A-Za-z0-9_])cbk_[a-z_]+[ \t]*\(' "$1.regions.tmp" | sed 's/^[^c]*//; s/[ \t]*(//' | sort -u > "$1.kit.tmp"
-    for f in $(cat "$1.kit.tmp"); do
+    for kcall in $(cat "$1.kit.tmp"); do
         case " $(echo $kit_calls_allowed) " in
-        *" $f "*) ;;
-        *) echo "R2: a kit stack calls $f:"; grep -E "$f[ \t]*\(" "$1.regions.tmp" | head -3; kbad=1 ;;
+        *" $kcall "*) ;;
+        *) echo "R2: a kit stack calls $kcall:"; grep -E "$kcall[ \t]*\(" "$1.regions.tmp" | head -3; kbad=1 ;;
         esac
     done
     rm -f "$1.regions.tmp" "$1.calls.tmp" "$1.kit.tmp"
@@ -224,6 +257,19 @@ rules() {
         bad=1
     else
         echo "R2: the planted call is refused: $(head -n 1 "$tmp/planted.log")"
+    fi
+    # the same call in a helper defined outside the region, which the region calls
+    awk '/^\/\* CBK_KIT_STACK_BEGIN \*\/$/ { print "static void\nplantedHelper(void)\n{\n\tinterpreterProxy->methodReturnValue(0);\n}\n" }
+         { print } /^callNBody\(cbk_op \*op, void \*s\)$/ { getline; print; print "\tplantedHelper();	/* planted */" }' \
+        "$plugin" > "$tmp/plantedhelper.c"
+    if ! grep -q 'plantedHelper();' "$tmp/plantedhelper.c" || ! grep -q '^plantedHelper(void)$' "$tmp/plantedhelper.c"; then
+        echo "R2: could not plant a helper (callNBody or the region's marker moved?)"
+        bad=1
+    elif kit_stack_rule "$tmp/plantedhelper.c" > "$tmp/plantedhelper.log"; then
+        echo "R2: the planted helper's methodReturnValue, called from a kit stack, was NOT refused"
+        bad=1
+    else
+        echo "R2: the planted helper's call is refused: $(head -n 1 "$tmp/plantedhelper.log")"
     fi
     # R3
     if code_lines "$glue" "$plugin" | grep -E '(^|[^A-Za-z0-9_])(signed64BitIntegerFor|positive64BitIntegerFor|clone|stringForCString|methodReturnString|instantiateClassindexableSizeisPinned)[ \t]*\('; then
