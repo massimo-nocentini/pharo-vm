@@ -40,6 +40,17 @@
  */
 extern void sqDeallocateMemorySegmentAtOfSize(void *addr, sqInt sz);
 
+/* The maxOldSpaceSize (vm parameter 67, --maxOldSpaceSize; 0: no limit) that the
+ * platform allows for a requested one (SpurMemoryManager>>#setMaxOldSpaceSize:):
+ * the request itself, but in WebAssembly, where old space must fit in its
+ * address window (src/emscripten/memoryEmscripten.c).
+ */
+#ifdef __EMSCRIPTEN__
+extern usqInt sqMaxOldSpaceSizeFor(usqInt requested);
+#else
+# define sqMaxOldSpaceSizeFor(requested) (requested)
+#endif
+
 /* Platform-dependent memory size adjustment macro. */
 
 /* Note: This macro can be redefined to allows platforms with a

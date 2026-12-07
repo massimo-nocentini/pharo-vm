@@ -2577,7 +2577,9 @@ StackInterpreterPrimitives >> primitiveSetGCSemaphore [
 StackInterpreterPrimitives >> primitiveSetVMParameter: index arg: argOop [
 	"See primitiveVMParameter method comment"
 
-	| arg result |
+	| arg result ratio previousRatio |
+	<var: #ratio type: #double>
+	<var: #previousRatio type: #double>
 	"argOop read & checks; in most cases this is an integer parameter.  In some it is either an integer or a Float"
 	index
 		caseOf: {
@@ -2685,10 +2687,15 @@ StackInterpreterPrimitives >> primitiveSetVMParameter: index arg: argOop [
 							 self initPrimCall. "i.e. ioSetMaxExtSemTableSize: is allowed to fail"
 							 self setMaxExtSemSizeTo: arg ] ]).
 				([ 55 ] -> [
-					 result := objectMemory floatObjectOf:
-						           objectMemory getHeapGrowthToSizeGCRatio.
-					 primFailCode := objectMemory setHeapGrowthToSizeGCRatio:
-						                 (self noInlineLoadFloatOrIntFrom: argOop) ]).
+					 "the answer (the previous ratio, boxed unless a SmallFloat64) only once the new
+					  one is valid and set: a refused one allocates nothing"
+					 previousRatio := objectMemory getHeapGrowthToSizeGCRatio.
+					 self initPrimCall. "(a SmallInteger that a double cannot hold exactly fails the load)"
+					 ratio := self noInlineLoadFloatOrIntFrom: argOop.
+					 (self successful and: [
+						  (objectMemory setHeapGrowthToSizeGCRatio: ratio) = 0 ]) ifFalse: [
+						 ^ self primitiveFailFor: PrimErrBadArgument ].
+					 result := objectMemory floatObjectOf: previousRatio ]).
 				([ 67 ] -> [
 					 arg >= 0 ifTrue: [
 							 result := objectMemory integerObjectOf:

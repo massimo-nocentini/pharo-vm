@@ -22,7 +22,13 @@
  *
  * With the argument 'big', it checks instead that a first segment larger
  * than the window gets nothing (the statics of the allocator allow one
- * first segment per run).
+ * first segment per run).  With 'limit', that sqMaxOldSpaceSizeFor(), the
+ * maxOldSpaceSize (vm parameter 67) that the window allows, answers the
+ * window for 0 or more, a request below it rounded down to whole pages, the
+ * window of PHARO_WASM_OLD_SPACE_BASE before old space exists (vm_init()
+ * sets the limit before the memory map allocates anything) without stopping
+ * the VM on a bad setting (the first segment reports it), and the window of
+ * old space once it exists.
  *
  * Prints one line per failed check and a summary; exits 1 when a check
  * failed.
@@ -206,10 +212,43 @@ window(void)
 		grown, (void *)end, (void *)oldSpaceBase, (void *)(2 * oldSpaceBase));
 }
 
+static void
+maxOldSpaceSize(void)
+{
+	usqInt window = 0x20000000;
+
+	/* before any space exists, as in vm_init() */
+	CHECK(fixedSpaceEnd == 0 && oldSpaceBase == 0);
+	CHECK(sqMaxOldSpaceSizeFor(0) == window);
+	CHECK(sqMaxOldSpaceSizeFor(window) == window);
+	CHECK(sqMaxOldSpaceSizeFor(4 * window) == window);
+	CHECK(sqMaxOldSpaceSizeFor(100 * MiB) == 100 * MiB);
+	CHECK(sqMaxOldSpaceSizeFor(100000000) == 99942400);
+	CHECK(sqMaxOldSpaceSizeFor(window - 1000) == window - WASM_PAGE_SIZE);
+	CHECK(sqMaxOldSpaceSizeFor(1) == WASM_PAGE_SIZE);
+	setenv("PHARO_WASM_OLD_SPACE_BASE", "0x10000000", 1);
+	CHECK(sqMaxOldSpaceSizeFor(0) == 0x10000000);
+	CHECK(sqMaxOldSpaceSizeFor(window) == 0x10000000);
+	/* not a power of two, or not a number: the build's window, and no exit */
+	setenv("PHARO_WASM_OLD_SPACE_BASE", "0x30000000", 1);
+	CHECK(sqMaxOldSpaceSizeFor(0) == window);
+	setenv("PHARO_WASM_OLD_SPACE_BASE", "512MB", 1);
+	CHECK(sqMaxOldSpaceSizeFor(0) == window);
+	unsetenv("PHARO_WASM_OLD_SPACE_BASE");
+	/* once old space exists, its window, whatever the environment says */
+	initialSpaces();
+	setenv("PHARO_WASM_OLD_SPACE_BASE", "0x10000000", 1);
+	CHECK(sqMaxOldSpaceSizeFor(0) == oldSpaceBase);
+	CHECK(sqMaxOldSpaceSizeFor(window - 1) == oldSpaceBase - WASM_PAGE_SIZE);
+	unsetenv("PHARO_WASM_OLD_SPACE_BASE");
+}
+
 int
 main(int argc, char **argv)
 {
-	if (argc > 1 && strcmp(argv[1], "big") == 0) {
+	if (argc > 1 && strcmp(argv[1], "limit") == 0)
+		maxOldSpaceSize();
+	else if (argc > 1 && strcmp(argv[1], "big") == 0) {
 		sqAllocateMemory(0, 22872064, 0x8000000);
 		CHECK(sqAllocateMemory(0, 0x20000000 + WASM_PAGE_SIZE, OLD_SPACE_HINT) == 0);
 		CHECK(oldSpaceBase == 0x20000000);
@@ -220,6 +259,6 @@ main(int argc, char **argv)
 		regrowAndZeros();
 		window();
 	}
-	printf("memory-unit%s: %d checks, %d failed\n", argc > 1 ? " big" : "", checks, failures);
+	printf("memory-unit%s%s: %d checks, %d failed\n", argc > 1 ? " " : "", argc > 1 ? argv[1] : "", checks, failures);
 	return failures != 0;
 }

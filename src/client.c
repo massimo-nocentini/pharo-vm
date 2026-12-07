@@ -70,6 +70,7 @@ EXPORT(int) vm_init(VMParameters* parameters)
 
 	ioInitExternalSemaphores();
 	setMaxStacksToPrint(parameters->maxStackFramesToPrint);
+	/* (in WebAssembly at most the old-space window: SpurMemoryManager>>#setMaxOldSpaceSize:) */
 	setMaxOldSpaceSize(parameters->maxOldSpaceSize);
 	setDesiredEdenBytes(parameters->edenSize);
 	setMinimalPermSpaceSize(parameters->minPermSpaceSize);

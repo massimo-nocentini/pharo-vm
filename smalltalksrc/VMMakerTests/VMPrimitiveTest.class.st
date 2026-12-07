@@ -5521,3 +5521,146 @@ VMPrimitiveTest >> testPrimitiveVMParameterSetsImageVersion [
 	self assert: interpreter successful.
 	self assert: interpreter getImageVersion equals: 110.
 ]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> setHeapGrowthRatioParameterTo: aFloat [
+	"vm parameterAt: 55 put: aFloat, with the ratio at 0.25 before; answer whether it failed"
+
+	self installFloatClass.
+	memory setHeapGrowthToSizeGCRatio: 0.25.
+	interpreter push: memory nilObject.
+	interpreter push: (memory integerObjectOf: 55).
+	interpreter push: (memory floatObjectOf: aFloat).
+	interpreter argumentCount: 2.
+	interpreter primitiveVMParameter.
+	^ interpreter failed
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterSetsTheHeapGrowthRatio [
+
+	self deny: (self setHeapGrowthRatioParameterTo: 0.5).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.5.
+	self assert: (memory floatValueOf: interpreter stackTop) equals: 0.25. "the previous value"
+	self deny: (self setHeapGrowthRatioParameterTo: 0.0).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.0
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANegativeHeapGrowthRatio [
+	"with a negative ratio every scavenge ran a global GC"
+
+	self assert: (self setHeapGrowthRatioParameterTo: -1.0).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANaNHeapGrowthRatio [
+	"with NaN no scavenge ran a global GC: old space grew without bound"
+
+	self assert: (self setHeapGrowthRatioParameterTo: Float nan).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesAnInfiniteHeapGrowthRatio [
+
+	self assert: (self setHeapGrowthRatioParameterTo: Float infinity).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> setHeapGrowthRatioParameterToOop: anOop [
+	"vm parameterAt: 55 put: anOop, with the ratio at 0.25 before; answer whether it failed"
+
+	self installFloatClass.
+	memory setHeapGrowthToSizeGCRatio: 0.25.
+	interpreter push: memory nilObject.
+	interpreter push: (memory integerObjectOf: 55).
+	interpreter push: anOop.
+	interpreter argumentCount: 2.
+	interpreter primitiveVMParameter.
+	^ interpreter failed
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterSetsTheHeapGrowthRatioFromASmallInteger [
+
+	self deny: (self setHeapGrowthRatioParameterToOop: (memory integerObjectOf: 1)).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 1.0.
+	self assert: (memory floatValueOf: interpreter stackTop) equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANegativeSmallIntegerHeapGrowthRatio [
+
+	self assert: (self setHeapGrowthRatioParameterToOop: (memory integerObjectOf: -1)).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesANegativeInfiniteHeapGrowthRatio [
+
+	self assert: (self setHeapGrowthRatioParameterTo: Float infinity negated).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesASmallIntegerThatNoDoubleHolds [
+	"a SmallInteger of more than 53 significant bits fails the load of the ratio (its failure was
+	 overwritten with success); in 32 bits every SmallInteger fits a double"
+
+	| big |
+	big := (2 raisedTo: 58) + 1.
+	(memory isIntegerValue: big) ifFalse: [ ^ self skip ].
+	self assert: (self setHeapGrowthRatioParameterToOop: (memory integerObjectOf: big)).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusingAHeapGrowthRatioAllocatesNothing [
+	"A refused ratio fails before the primitive boxes the previous one as its answer (1.0e-300 is
+	 no SmallFloat64, and in 32 bits every Float is boxed)"
+
+	| argument start |
+	self installFloatClass.
+	self assert: (memory setHeapGrowthToSizeGCRatio: 1.0e-300) equals: 0.
+	argument := memory floatObjectOf: Float nan.
+	interpreter push: memory nilObject.
+	interpreter push: (memory integerObjectOf: 55).
+	interpreter push: argument.
+	interpreter argumentCount: 2.
+	start := memory freeStart.
+
+	interpreter primitiveVMParameter.
+
+	self assert: interpreter failed.
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory freeStart equals: start.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 1.0e-300
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterRefusesAHeapGrowthRatioBeyondTheLargestFloat [
+	"The ratio is a C float: 1.0e39, finite as a double, became +infinity when the VM stored it,
+	 and then no scavenge ran a global GC (agy's review of workflow 5, gc A4)"
+
+	self assert: (self setHeapGrowthRatioParameterTo: 1.0e39).
+	self assert: interpreter primFailCode equals: PrimErrBadArgument.
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25.
+	self assert: (self setHeapGrowthRatioParameterTo: Float fmax).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 0.25
+]
+
+{ #category : 'tests - primitiveVMParameter' }
+VMPrimitiveTest >> testPrimitiveVMParameterSetsTheLargestFloatHeapGrowthRatio [
+	"3.4028234663852886e38 (FLT_MAX) is the largest ratio that the C float holds"
+
+	self deny: (self setHeapGrowthRatioParameterTo: 3.4028234663852886e38).
+	self assert: memory getHeapGrowthToSizeGCRatio equals: 3.4028234663852886e38
+]
