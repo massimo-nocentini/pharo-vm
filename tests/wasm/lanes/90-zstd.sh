@@ -37,7 +37,9 @@
 #             64 MiB of zeros stop at a cap of 1 MiB within 5 s (one-shot, the
 #             read stream, the async form), no C memory held after, a bad
 #             level and a negative cap refused, the budget, no job left;
-#   streamed  zstd-lane.st's streamed step: 8 MiB of text compressed at level
+#   streamed  zstd-lane.st's streamed step: 8 MiB of text, a collection of old
+#             space (so that the calls start from the same heap), then the
+#             text compressed at level
 #             3 by the jobs, decompressed by Zstd decompress:maxSize: and read
 #             again by a ZstdReadStream 1 MiB at a time into one buffer, while
 #             a ticker one priority above the caller waits on 1 ms Delays:
@@ -58,7 +60,12 @@
 # compression 92 to 134 ms, its longest gap 26 to 45 ms; read 34 to 59 ms,
 # its longest gap 8 to 21 ms; the one-shot decompression 225 to 365 ms, its
 # longest gap 177 to 288 ms.  A run out of the bound runs again, up to
-# WASM_CHECK_TRIES runs (lib/common.sh).
+# WASM_CHECK_TRIES runs (lib/common.sh).  On 2026-12-07, with the GC policy of
+# docs/GC.md (old space grows by the ratio + 16 MB before a global GC), the one
+# global GC of these calls (about 250 ms on node) moved from the decompression
+# into the read, whose gap then was 175 to 279 ms (every run of 2 lanes and 2
+# probes); since the step collects first, no call collects (full GCs 0/0/0 in
+# 3 lanes and 3 probes), the gaps 29 to 41, 20 to 32 and 11 to 15 ms.
 #
 # Skipped when the CMake cache of the build turns FEATURE_PLUGIN_ZSTD off.
 # Fails when a submodule is not checked out (git submodule update --init

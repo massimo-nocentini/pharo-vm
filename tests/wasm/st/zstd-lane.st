@@ -23,15 +23,20 @@
 	           decompressAsync:maxSize:, within 5 s), and no C memory is held after them,
 	           a bad level and a negative cap are refused, and the plugin's budget of held C memory
 	           is 256 MiB here; then no job and no stream left;
-	streamed   8 MiB of text, after 1 s of a ticker alone (one priority above the caller, waiting
-	           on 1 ms Delays), with that ticker running: compressed at level 3 by Zstd
+	streamed   8 MiB of text, then a collection of old space (Smalltalk garbageCollect, so that
+	           the three calls start from the same heap whatever ran before: with the VM's
+	           growth before a global GC (docs/GC.md), the one collection that their 28 MiB of
+	           allocations could start fell in the read), after 1 s of a ticker alone (one
+	           priority above the caller, waiting on 1 ms Delays), with that ticker running:
+	           compressed at level 3 by Zstd
 	           compress:level: (8 jobs of 1 MiB on the runner of vm_resume), decompressed by Zstd
 	           decompress:maxSize: (the jobs, then one answer of 8 MiB) and read again by a
 	           ZstdReadStream with readInto:startingAt:count: 1 MiB at a time into one buffer;
 	           prints 'Zstd streamed: 8388608 bytes, <n> ticks per s idle, compress <ms> ms ticks
-	           <per mille> gap <ms>, decompress ..., read ..., round trips <ok|FAILED> <ok|FAILED>'
-	           (ticks: what the ticker did per ms during the call over what it did alone; gap: the
-	           longest time between two of its ticks during the call).
+	           <per mille> gap <ms>, decompress ..., read ..., round trips <ok|FAILED> <ok|FAILED>
+	           (full GCs <n>/<n>/<n>)' (ticks: what the ticker did per ms during the call over what
+	           it did alone; gap: the longest time between two of its ticks during the call; full
+	           GCs: the collections of old space during each call, Smalltalk vm parameterAt: 7).
 
  roundtrip and cap print 'ok <check>' or 'not ok <check>: got <value>, want <value>', then
  'Zstd <step>: <n> passed, <n> failed'.  The classes go through the globals, so that the file
@@ -175,6 +180,7 @@ step = 'cap' ifTrue: [
 step = 'streamed' ifTrue: [
 	| bytes ticks gap last stop idle phase frame back readOk report |
 	bytes := text value: 8 * 1048576.
+	Smalltalk garbageCollect.
 	ticks := gap := 0.
 	stop := false.
 	[
@@ -189,12 +195,13 @@ step = 'streamed' ifTrue: [
 	idle := ticks / 1000.
 	"phase: run aBlock, answer its time in ms, the ticker's ticks per ms over idle (per mille) and its longest gap"
 	phase := [ :aBlock |
-		| start ms |
+		| start ms fullGCs |
 		ticks := gap := 0.
+		fullGCs := Smalltalk vm parameterAt: 7.
 		start := last := Time millisecondClockValue.
 		aBlock value.
 		ms := Time millisecondClockValue - start max: 1.
-		{ ms. (ticks / ms / idle * 1000) rounded. gap } ].
+		{ ms. (ticks / ms / idle * 1000) rounded. gap. (Smalltalk vm parameterAt: 7) - fullGCs } ].
 	report := OrderedCollection new.
 	report add: (phase value: [ frame := zstd compress: bytes level: 3 ]).
 	report add: (phase value: [ back := zstd decompress: frame maxSize: bytes size ]).
@@ -216,4 +223,6 @@ step = 'streamed' ifTrue: [
 				stream nextPutAll: ', ' , name , ' ' , each first printString , ' ms ticks ' , each second printString
 					, ' gap ' , each third printString ] ])
 		, ', round trips ' , (back = bytes ifTrue: [ 'ok' ] ifFalse: [ 'FAILED' ]) , ' '
-		, (readOk ifTrue: [ 'ok' ] ifFalse: [ 'FAILED' ]) ].
+		, (readOk ifTrue: [ 'ok' ] ifFalse: [ 'FAILED' ])
+		, ' (full GCs ' , ((report collect: [ :each | each fourth printString ]) inject: '' into: [ :all :each |
+			all isEmpty ifTrue: [ each ] ifFalse: [ all , '/' , each ] ]) , ')' ].
