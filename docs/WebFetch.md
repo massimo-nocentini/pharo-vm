@@ -77,7 +77,7 @@ Module `WebFetchPlugin`, built into both VMs. None of them waits, so they work i
 | primitiveFetchClose | id | true when it was open, else false | `bad argument` |
 
 A CompiledMethod, which is a kind of ByteArray in Pharo, counts as none.
-`primitiveMayWait` of the WebHostPlugin answers false inside an FFI callback, where a wait would never end (the VM cannot return to its host there): the package signals `WebFetchInCallback` instead of waiting, in the process that evaluates the callback. Another process may wait: the event comes after the callback.
+`primitiveMayWait` of the WebHostPlugin answers false while an FFI callback runs, where a wait would never end (the VM cannot return to its host there): the package signals `WebFetchInCallback` instead of waiting. The answer is global to the VM (`emscriptenCallbackDepth == 0`), not to the process that evaluates the callback: while any callback runs, every process that would wait for an event is refused, since no event can come before the callback returns; bytes already there are still read. After the callback, waits work again. The same predicate is `VMServices mayWait` of vm-plugins-primitives.st, which the asynchronous jobs use (`docs/PluginServices.md`).
 
 ## Memory
 

@@ -2,7 +2,7 @@
 
 The callback kit lets a plugin's C code ask the image a question in the middle of a primitive (a SQL
 function, a collation, a regex callout) and use the answer synchronously. Its design is Phase 2 SPEC
-section 4; the user documentation (`docs/CallbackKit.md`) comes with WP-E1.
+section 4; the user documentation is `docs/CallbackKit.md`.
 
 v1 has one backend, the **coroutine** (DC-1). The library call runs on a C stack of its own. When the
 library calls back, the stack switches back to the primitive, and the primitive answers the operation
@@ -100,16 +100,11 @@ sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build <configured native VM tre
 
 Only CI can run the AArch64 switch with BTI, Windows Fibers (cross-win only compiles them), and macOS.
 
-## Measurements (gate G-C part 1, rerun after the fixes of agy's counter-review, 2026-12-06)
+## Measurements (gate G-C)
 
-Native Cog VM, Pharo 15, `taskset -c 49` (its sibling idle), best of 5 per measure, four runs (`CallbackKitBenchmark run`
-of vm-plugins-primitives.st's group `CallbacksBenchmarks`, `SQLiteCallbackBenchmark run` of sqlite.st's): a callback of
-the CallbackKitTestPlugin 235-244 ns (T1 <= 350 ns: pass; 218 ns before this round's checks); a SQLite function
-565-651 ns per row over the C expression on a connection without blocks (T2 <= 500 ns: missed by 1.13-1.30x; 504 ns
-before); a collation of 100,000 rows (1.55 million comparisons) 1.01-1.10 s (T3 <= 0.6 s: missed by 1.7-1.8x; 0.96 s
-before); a Smalltalk aggregate 778-871 ns per row. This round's checks at every callback (the destinations, A1; the
-op's `wideProto`, A10; the LIFO group, A2) cost about 16-60 ns of that, after their cheapening. The correctness matrix
-(T5) passes. Without callbacks (T6), measured over 11 link layouts of each build and paired layout by layout (the
-layout of the plugin moves these cells by 2-4 %), the SQLitePlugin's eager paths are within 2 % of the pre-D3 sources
-(medians +0.4 % to +1.9 %), and sqlite.st's group costs nothing (-1.4 % to +0.7 %). The full report is the gate's
-(IMP/gate-GC.md of the Phase 2 work).
+`docs/CallbackKit.md` has the final numbers of gate G-C (2026-12-06, with the lighter resume): a callback of the
+CallbackKitTestPlugin 224 ns (T1 <= 350 ns: pass), a SQLite function 377 ns per row over the C expression (T2 <= 500 ns:
+pass), a collation of 100,000 rows 763 ms (T3 <= 0.6 s: missed by 1.27x), a PCRE2 callout 754-777 ns (T4 <= 500 ns:
+missed by 1.5x); T3 and T4 were accepted by the user. The correctness matrix (T5) passes, and without callbacks (T6) the
+SQLitePlugin's eager paths are within about 2 % of the pre-kit sources when judged over several link layouts. The full
+reports are the gate's (IMP/gate-GC.md of the Phase 2 work).

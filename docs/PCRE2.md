@@ -341,6 +341,12 @@ Compiles, in microseconds (mean of 100; JIT, interpreter, Rx): `\d+` 13.2, 4.9, 
 In the C tests, a find-all of `\w+` over 16 MiB of UTF-8 takes 0.123 s with the validated flag, the same as one call with an unlimited buffer, and 4.07 s when every call of 4,096 matches checks the UTF again.
 macOS, Windows and arm64 are not measured; nor is the WebAssembly VM beyond its lane.
 
+## Phase 2: match cursors and callouts
+
+- **`PCRE2MatchCursor`** (`matchCursorIn:`, `rangeCursorIn:`; `next`, `nextBatch`, `close`, `atEnd`, `do:`) is the pull form of a scan: its batches grow from 16 matches a call of `primitiveScan` to 4096, so that `take: 1000` makes 6 calls (0.30 ms on Cog against 0.99 ms for the non-local exit from `matchesIn:do:`, whose one call finds 4096 matches), and a full walk costs what `matchesIn:do:` costs. It is a batch source of the contract of `docs/BatchedCursors.md`, through which lazy.st reads a search (`aRegex lazyMatchesIn: aString`).
+- **Callouts** (pcre2.st's group `Callouts`: `PCRE2MatchContext>>#callout:`, `PCRE2Options>>#autoCallout:`, `PCRE2Regex>>#callouts`) run a Smalltalk block at each callout of the pattern through the callback kit (`docs/CallbackKit.md`), with `primitiveScanCallouts` and `primitiveCalloutEnumerate` above. A search with callouts runs on a 512 KiB stack of its own over a C copy of the subject (counted against the transient budget), with its own match context, match data and JIT stack, and without time windows (a retried window would run the callouts twice): its match limit and its blocks bound it. A callout costs 754-777 ns natively (gate G-C's T4, 1.5x its 0.5 µs target, accepted by the user); without callouts pcre2.st's benchmarks stay within 2 % (cell medians over 5 link layouts -2.2 % to +2.4 %). On WebAssembly, where the kit has no backend, `callout:` signals `CallbackKitUnavailable`.
+- Two contract tests of an older pcre2.st (2d22877, the one of the images released before Phase 2) fail on this plugin on purpose, while its library code works: `PCRE2PrimitiveContractTest>>#testUtf8` (the exact classes of the inputs, above) and `#testCompileChecks`, which expects `PCRE2_AUTO_CALLOUT` to be refused at compile; the plugin allows it since the callouts (decision D6). pcre2.st b72d4b2 has both tests updated.
+
 ## Licences
 
 PCRE2 is under the BSD 3-Clause licence with the PCRE2 exception (`LICENCE.md`; © University of Cambridge, Philip Hazel; the JIT © Zoltan Herczeg), and its JIT compiler sljit under the BSD 2-Clause licence (`deps/sljit/LICENSE`).

@@ -162,6 +162,18 @@ The comment of `SimdCSVReader` has the table, and the tests a test for each row 
 
 `beStrict` checks the counts of the fields, as NeoCSV's, and `beStrictQuoting` the quotes. A record is delivered, and its accessors, converters and conversions run, when it is reached by `next` or `do:`, never ahead; errors come in their place, after all the records before them, and the reader then stands on the record in error.
 
+### Batched reads and lazy sequences (Phase 2)
+
+`SimdCSVReader>>#nextBatch` answers the next records as an Array (at least one, the ones `next` would answer one by one) and nil at the end: the batch source protocol of `docs/BatchedCursors.md`, through which lazy.st reads a file (`SimdCSV lazyRecordsFrom: ... configure: ...`).
+An error is signalled where `next` signals it: the batch ends before the failed record and the next `nextBatch` signals; `skipFailed` passes that record (`canSkipFailed` is true).
+A reader first read by `nextBatch` (or sent `startSmall`) starts with batches of 64 KiB (`firstBatchBytes`), doubling up to `batchBytes:` (1 MiB): the first 1,000 records of 25 MB come in 0.65 ms instead of 0.89 ms on Cog, and a full read costs the same; a reader read otherwise uses full batches from the start.
+
+**A configuration changed while a record is read (decision D5).**
+A handler may change the reader's configuration (a separator, a dialect, a quote, a converter) and retry: a record abandoned by an escaping error after such a change is read again, from its start, with the new configuration; no record is lost and each is answered at most once, by `next`, `nextBatch` and `do:` alike, whatever the source and the size of the batches.
+A record read again after an error keeps its index and the dialect it was indexed with until it is left; the next record is read with the new configuration.
+A converter that signals only once is not seen by the caller when `nextBatch` caught it after the first record of a batch: that record is then read again as it began and keeps the old configuration.
+**A reader is used by one process at a time** (it has no lock; decision D5 accepted this as documented behaviour).
+
 ## Memory and limits
 
 - The plugin has no C heap and keeps no state but the choice of the kernel: the index is a word array of the image, and the rows are objects that the primitive makes with `instantiateClass:indexableSize:`, which never collects nor moves. Nothing is pinned.

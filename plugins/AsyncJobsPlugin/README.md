@@ -1,8 +1,8 @@
 # AsyncJobsPlugin
 
-The generic primitives of the asynchronous jobs of the VM core: `include/pharovm/asyncJobs.h` (the C API and the contract of a step function) and `src/common/sqAsyncJobs.c` (a pool of threads natively, the slice runner of `vm_resume()` on Emscripten).
+The generic primitives of the asynchronous jobs of the VM core: `include/pharovm/asyncJobs.h` (the C API and the contract of a step function) and `src/common/sqAsyncJobs.c` (a pool of threads natively, the slice runner of `vm_resume()` on Emscripten); `docs/AsyncJobs.md` describes them.
 
-A plugin with jobs of its own (the ZstdPlugin, to come) holds only its submit and collect primitives; the image reaches the pool, the completion ring, the states, the cancels and the discards of every job through this plugin. Its Smalltalk side is the package `AsyncJobs` of `plugins/UtilsPlugin/vm-plugins-primitives.st` (group `Async`, with `VM-Plugins-Services`; tests in the group `AsyncTests`): `AsyncJobs`, `AsyncJob`, `AsyncJobsPrimitives` and their errors. `tests/async/ci-load.st` compiles its own primitive methods, for the VMMaker image, which has not got that package.
+A plugin with jobs of its own (the ZstdPlugin) holds only its submit and collect primitives; the image reaches the pool, the completion ring, the states, the cancels and the discards of every job through this plugin. Its Smalltalk side is the package `AsyncJobs` of `plugins/UtilsPlugin/vm-plugins-primitives.st` (group `Async`, with `VM-Plugins-Services`; tests in the group `AsyncTests`): `AsyncJobs`, `AsyncJob`, `AsyncJobsPrimitives` and their errors. `tests/async/ci-load.st` compiles its own primitive methods, for the VMMaker image, which has not got that package.
 
 | primitive | arguments | answers |
 |---|---|---|

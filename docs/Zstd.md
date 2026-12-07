@@ -4,7 +4,38 @@ The ZstdPlugin (`plugins/ZstdPlugin`) gives Pharo 12 to 15 (64-bit) zstd 1.6.0, 
 Inputs of at most 256 KiB are one synchronous primitive; larger ones are cut into jobs of 1 MiB that run on the core's pool of threads natively, and in `vm_resume()` after each slice on WebAssembly, while the image keeps running.
 The Smalltalk side is the package `Zstd` of the submodule `plugins/ZstdPlugin/zstd.st` (`Zstd compress:level:`, `Zstd decompress:maxSize:`, the `...Async:` forms, `ZstdWriteStream`, `ZstdReadStream`).
 
-The primitives, the streams, the budget of held C memory, the unloading and the tests are described in `plugins/ZstdPlugin/README.md`, and the Smalltalk API in the README of zstd.st; this page records the gate that decided the design and what it left open.
+The primitives, the streams, the unloading and the tests are described in `plugins/ZstdPlugin/README.md`, and the whole Smalltalk API in the README of zstd.st; this page summarises the API, the budget of held C memory, and the gate that decided the design with what it left open. The jobs themselves are `docs/AsyncJobs.md`.
+
+## API
+
+```smalltalk
+compressed := Zstd compress: bytes.                       "level 3"
+compressed := Zstd compress: bytes level: 19 workers: 4.   "with zstd's own threads (natively)"
+bytes := Zstd decompress: compressed maxSize: 100 * 1024 * 1024.   "the cap is mandatory"
+job := Zstd compressAsync: bytes level: 3.                 "an AsyncJob; job wait, job whenDone: [ :done | done result ]"
+job := Zstd decompressAsync: compressed maxSize: 1 << 30.
+(ZstdWriteStream on: aBinaryWriteStream) level: 3; workers: 0; checksum: true; nextPutAll: bytes; close.
+(ZstdReadStream on: aBinaryReadStream maxSize: 1 << 30) upToEnd.
+bytes zstdCompressed. bytes zstdCompressedLevel: 9. compressed zstdDecompressedMaxSize: 1 << 30.
+Zstd isAvailable. Zstd version. Zstd maxWorkers. Zstd info.
+```
+
+- Inputs of at most 256 KiB (and decompressions whose frames declare at most 1 MiB) are one synchronous primitive; larger ones are cut into chunks of 1 MiB, each worked on by one job of a zstd stream, and **the caller waits while the image does not**.
+- The synchronous forms (`compress:...`, `decompress:maxSize:`, `ZstdWriteStream>>#close`, the reads of `ZstdReadStream`) cancel and discard their jobs and free their stream when their caller unwinds or is terminated; the jobs of the `...Async:` forms are the caller's.
+- `workers:` is 0 by default (at most `Zstd maxWorkers`: min(4, CPUs) natively, 0 on WebAssembly); the frames made with workers differ from those made without, and both decompress to the same bytes.
+- Errors: `ZstdError` (`code`: zstd's -1001 .. -1999, the plugin's -2001 output above the cap, -2002 the budget, -2003 no C memory, -2004 a truncated frame, -2005 a broken stream) and its subclasses `ZstdLimitExceeded`, `ZstdUnavailable` (no plugin), `ZstdStale` (a stream or a wait of an earlier session); the `...Async:` forms signal `AsyncJobFailed` with the same codes, and `AsyncJobStale`.
+- zstd is BSD-3-Clause (the BSD option of its dual licence): `LICENSE.zstd-plugin` next to the plugin natively (in `Contents/Resources` on macOS), `THIRD-PARTY-NOTICES.txt` on WebAssembly.
+
+## The budget of held C memory
+
+Every byte the plugin holds in C counts against one budget shared by all its streams: inputs not yet worked on, outputs not yet taken, and zstd's contexts.
+It is 2 GiB natively and 256 MiB on WebAssembly (`Zstd info at: #budget`).
+A submit beyond it fails (`ZstdError` -2002, not the jobs' `AsyncJobsLimit`), and so does a step that would pass it.
+
+- A context without workers is counted as zstd measures it after each step (`ZSTD_sizeof_CCtx`, `ZSTD_sizeof_DCtx`); a decompressor holds up to its window, 2^`windowLogMax` (27 unless lowered), and about 128 KiB.
+- A compressor with workers cannot be measured while zstd's workers reset their contexts, so it reserves zstd's estimate when it is made: `ZSTD_estimateCStreamSize_usingCParams` of the level's parameters for the pledged size (or `ZSTD_estimateCStreamSize(level)` when the size is unknown), once per worker and once for itself. Level 22 with 2 workers for 300 KiB so counts some 31 MB, not the 2.6 GB of an unknown size. When the budget cannot hold the reservation, the stream's first step fails its job with -2002 before zstd allocates.
+- **Known undercount (decision D6, documented, to be fixed later).** zstd 1.6.0 has no estimate for its multithreaded compressor (`ZSTD_estimateCStreamSize_usingCCtxParams` refuses `nbWorkers > 0`), and the per-worker estimate misses zstdmt's own buffers: at level 3 with 1 to 4 workers a compressor really holds 43-98 MB while 7-18 MB are counted (0.11-0.99 of the real size over levels 1-9). So natively, with `workers:`, the plugin can hold more C memory than its budget says; WebAssembly has no workers and is not affected. Until it is fixed, size the compressions with workers that run at once by the real figures above, not by `Zstd info at: #heldBytes`.
+- The output of an `...Async:` form stays in C until its result is collected, so it counts in full; the synchronous forms move their output into the image past 64 MiB.
 
 ## Gate G-A: accepted on 2026-12-06, with two misses
 

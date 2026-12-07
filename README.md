@@ -61,5 +61,8 @@ Every configure of a default tree (`BUILD_BUNDLE` on) needs these tools, even on
   - [JIT compiler](https://github.com/pharo-project/pharo-vm/wiki/JIT-Compiler)
   - [Debugging - GDB](https://github.com/pharo-project/pharo-vm/wiki/gdb)
   - [Debugging Windows ARM64 builds with Visual Studio](https://github.com/pharo-project/pharo-vm/wiki/Debugging-ARM64-on-Windows-with-Visual-Studio)
+  - [Plugin services](docs/PluginServices.md): what a plugin may use, and where a new service goes
+  - [Asynchronous jobs](docs/AsyncJobs.md), [the callback kit](docs/CallbackKit.md) and [batched cursors](docs/BatchedCursors.md)
+  - [The GC policy for freed old space](docs/GC.md)
 - [How to contribute](https://github.com/pharo-project/pharo-vm/wiki/How-to-contribute)
 - [Glossary](https://github.com/pharo-project/pharo-vm/wiki/Glossary)
