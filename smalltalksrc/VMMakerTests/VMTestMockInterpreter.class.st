@@ -3,7 +3,8 @@ Class {
 	#superclass : 'StackInterpreterSimulatorLSB',
 	#instVars : [
 		'interpreteBlock',
-		'allocatedElements'
+		'allocatedElements',
+		'testPrimitiveBlock'
 	],
 	#category : 'VMMakerTests',
 	#package : 'VMMakerTests'
@@ -34,8 +35,15 @@ VMTestMockInterpreter >> basicInitialize [
 ]
 
 { #category : 'accessing' }
-VMTestMockInterpreter >> enterSmalltalkExecutiveImplementation [ 
+VMTestMockInterpreter >> enterSmalltalkExecutiveImplementation [
+	"Run the test's interpreteBlock instead of the bytecodes, after what
+	 StackInterpreter>>#enterSmalltalkExecutiveImplementation does before it interprets: the
+	 setjmp for reentry (a longjmp to reenterInterpreter enters this again: see
+	 StackInterpreter>>#enterSmalltalkExecutive), and the drop of the entries of the meta
+	 primitives that a reentry abandons"
 
+	self sigset: reenterInterpreter jmp: 0.
+	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
 	interpreteBlock value
 ]
 
@@ -60,4 +68,18 @@ VMTestMockInterpreter >> interpreteBlock: anObject [
 VMTestMockInterpreter >> malloc: aSize [
 
 	^ allocatedElements add: (super malloc: aSize)
+]
+
+{ #category : 'primitives - tests' }
+VMTestMockInterpreter >> primitiveEvaluateTestBlock [
+	"A primitive for the tests: it evaluates the block of the test (which may fail it).
+	 The tests put it in the primitive table, or name it in a named primitive's method."
+
+	^ testPrimitiveBlock value
+]
+
+{ #category : 'primitives - tests' }
+VMTestMockInterpreter >> testPrimitiveBlock: aBlock [
+
+	testPrimitiveBlock := aBlock
 ]

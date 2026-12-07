@@ -204,7 +204,11 @@ CogObjectRepresentationForSpur >> branchIf: reg notInstanceOfBehaviors: arrayObj
 CogObjectRepresentationForSpur >> cacheTagIsMarked: cacheTag [
 	"Answer if the cacheTag is not unmarked, i.e. answer true for compact class
 	 indices and immediates; only answer false for unmarked objects.  In Spur
-	 linked send cache tags are class indices so effectively they're always marked."
+	 linked send cache tags are class indices, not objects: they neither keep a class
+	 alive nor say whether it is marked.  So a full GC can free a class that send sites
+	 and closed PICs still use as a tag, and give its index to another class later.
+	 Those sites are not unlinked here, but after the GC, by
+	 Cogit>>#unlinkSendsLinkedForInvalidClasses (see StackInterpreter>>#forgetFreedClassIndices)."
 	^true
 ]
 

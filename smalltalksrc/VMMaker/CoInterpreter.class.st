@@ -875,7 +875,10 @@ CoInterpreter >> callEnilopmart: anElinopmart [
 	"Since the called method lives outside of the interpreter, use a perform to convey it.
 	This is a limitation of Slang that does not distinguish between: 
 	 - methods outside the interpreter (but within the VM)
-	 - built in methods with special translations"
+	 - built in methods with special translations
+	 An enilopmart never returns: machine code runs on the C stack of the innermost executive,
+	 so the C frames above it, and the activations of 118 and 218 among them, are gone."
+	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
 	^ cogit perform: anElinopmart
 ]
 
@@ -931,7 +934,9 @@ CoInterpreter >> ceActivateFailingPrimitiveMethod: aPrimitiveMethod [
 	 activate as appropriate.  Enter either the interpreter or machine
 	 code depending on whether aPrimitiveMethod has been or is still
 	 cogged.  Note that we could always interpret but want the efficiency
-	 of executing machine code if it is available."
+	 of executing machine code if it is available.
+	 The retry below may run the scavenger and then the full GC, which can move the
+	 method, so aPrimitiveMethod is stale after it: use newMethod, which the GC updates."
 
 	<api>
 	| methodHeader result |
@@ -940,12 +945,12 @@ CoInterpreter >> ceActivateFailingPrimitiveMethod: aPrimitiveMethod [
 	"If we're on Spur, retry the primitive, if appropriate,
 	 returning if successful after retry."
 	self retryPrimitiveOnFailure.
-	self successful ifTrue: [ 
+	self successful ifTrue: [
 		result := self stackTop.
 		self stackTopPut: instructionPointer.
 		self push: result.
 		self callEnilopmart: #ceEnterCogCodePopReceiverReg ].
-	methodHeader := self rawHeaderOf: aPrimitiveMethod.
+	methodHeader := self rawHeaderOf: newMethod.
 	(self isCogMethodReference: methodHeader)
 		ifTrue: [ self activateCoggedNewMethod: false ]
 		ifFalse: [ self activateNewMethod ]
@@ -2313,6 +2318,7 @@ CoInterpreter >> enterSmalltalkExecutiveImplementation [
 	cogit ceCaptureCStackPointers.
 	"Setjmp for reentry into interpreter from elsewhere, e.g. machine-code trampolines."
 	self sigset: reenterInterpreter jmp: 0.
+	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
 	(self isMachineCodeFrame: framePointer) ifTrue: [
 		self returnToExecutive: false postContextSwitch: true.
 		self unreachable ].
@@ -2547,6 +2553,13 @@ CoInterpreter >> flushExternalPrimitiveOf: methodObj [
 		[cogit
 			rewritePrimInvocationIn: (self cogMethodOf: methodObj)
 			to: #primitiveExternalCall]
+]
+
+{ #category : 'object memory support' }
+CoInterpreter >> flushFreedClassIndicesInMethodZone [
+	"Unlink the sends and free the closed PICs whose class tags are freed class indices."
+	<inline: true>
+	cogit unlinkSendsLinkedForInvalidClasses
 ]
 
 { #category : 'message sending' }

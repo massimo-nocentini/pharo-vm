@@ -61,6 +61,35 @@ static SignalRequest *signalRequests = 0;
 static int numSignalRequests = 0;
 static volatile sqInt checkSignalRequests;
 
+/* signalSemaphoreWithIndex writes an entry's requests count and checkSignalRequests
+ * under requestMutex, but the VM thread reads the counts in the drain loop of
+ * doSignalExternalSemaphores without it, and the heartbeat and aio threads read
+ * checkSignalRequests (isPendingSemaphores) without it: those accesses are atomic, so
+ * that they are not data races (C11) and no compiler may tear, hoist or cache them.
+ * The increment is atomic and relaxed (it is ordered by requestMutex against the
+ * other writers); the stores of the flag release, the unlocked loads acquire.
+ * cl.exe has no __atomic builtins: there volatile accesses fenced by MemoryBarrier
+ * (windows.h, which atomic.h includes for it) stand in. */
+#if defined(_MSC_VER) && !defined(__clang__)
+static __inline int
+loadRequests(SignalRequest *r)
+{ int n = ((volatile SignalRequest *)r)->requests; MemoryBarrier(); return n; }
+static __inline void
+incrementRequests(SignalRequest *r)
+{ MemoryBarrier(); ((volatile SignalRequest *)r)->requests += 1; MemoryBarrier(); }
+static __inline sqInt
+loadCheckSignalRequests(void)
+{ sqInt flag = checkSignalRequests; MemoryBarrier(); return flag; }
+static __inline void
+storeCheckSignalRequests(sqInt flag)
+{ MemoryBarrier(); checkSignalRequests = flag; MemoryBarrier(); }
+#else
+# define loadRequests(r) __atomic_load_n(&(r)->requests, __ATOMIC_ACQUIRE)
+# define incrementRequests(r) ((void)__atomic_fetch_add(&(r)->requests, 1, __ATOMIC_RELAXED))
+# define loadCheckSignalRequests() __atomic_load_n(&checkSignalRequests, __ATOMIC_ACQUIRE)
+# define storeCheckSignalRequests(flag) __atomic_store_n(&checkSignalRequests, (flag), __ATOMIC_RELEASE)
+#endif
+
 Semaphore* requestMutex;
 static Semaphore *initRequestMutex(void);
 
@@ -92,13 +121,19 @@ static void restoreSignalMask(sigset_t *savedMask);
 
 /* The table grows on the VM thread at start-up and whenever the image enlarges its
  * ExternalSemaphoreTable (vmParameterAt: 49 put:), while other threads and signal
- * handlers may be signalling it.  The realloc moves the table, so it holds
- * requestMutex with the asynchronous signals blocked (see blockAsynchronousSignals),
- * as signalSemaphoreWithIndex does while it reads the table's address and size and
- * bumps an entry: a signal is either counted in the old table before it is copied,
- * or in the new one, never written into freed memory nor lost.  If the realloc fails the table
- * keeps its size (callers read it back with ioGetMaxExtSemTableSize).  Only the VM
- * thread writes signalRequests and numSignalRequests, so it reads them unlocked.
+ * handlers may be signalling it.  The new table is allocated (and zeroed) before
+ * taking requestMutex; under requestMutex, with the asynchronous signals blocked (see
+ * blockAsynchronousSignals), as signalSemaphoreWithIndex holds it while it reads the
+ * table's address and size and bumps an entry, the old entries are copied into the
+ * new table and the two are swapped: a signal is either counted in the old table
+ * before it is copied, or in the new one, never written into freed memory nor lost.
+ * The old table is freed after the lock is released and the signal mask restored.
+ * Nothing allocates or frees while holding requestMutex: a signal handler that
+ * interrupted a thread inside malloc or free, holding the malloc arena's lock, may be
+ * waiting for requestMutex, and a VM thread that then waited for the arena's lock
+ * under requestMutex would deadlock with it.  If the allocation fails the table keeps
+ * its size (callers read it back with ioGetMaxExtSemTableSize).  Only the VM thread
+ * writes signalRequests and numSignalRequests, so it reads them unlocked.
  */
 void
 ioSetMaxExtSemTableSize(int n)
@@ -115,24 +150,25 @@ ioSetMaxExtSemTableSize(int n)
 		assert(ioOSThreadsEqual(ioCurrentOSThread(),getVMOSThread()));
 	if (numSignalRequests < n) {
 		int sz = 1 << highBit(n-1);
-		SignalRequest *grown;
+		SignalRequest *grown, *old;
 		assert(sz >= n);
+		grown = calloc(sz, sizeof(SignalRequest));
+		if (!grown)
+			return;
 #if !defined(_WIN32)
 		blockAsynchronousSignals(&savedMask);
 #endif
 		requestMutex->wait(requestMutex);
-		grown = realloc(signalRequests, sz * sizeof(SignalRequest));
-		if (grown) {
-			memset(grown + numSignalRequests,
-					0,
-					(sz - numSignalRequests) * sizeof(SignalRequest));
-			signalRequests = grown;
-			numSignalRequests = sz;
-		}
+		old = signalRequests;
+		if (old)
+			memcpy(grown, old, numSignalRequests * sizeof(SignalRequest));
+		signalRequests = grown;
+		numSignalRequests = sz;
 		requestMutex->signal(requestMutex);
 #if !defined(_WIN32)
 		restoreSignalMask(&savedMask);
 #endif
+		free(old);
 	}
 }
 
@@ -311,21 +347,25 @@ restoreSignalMask(sigset_t *savedMask)
 /* Signal the external semaphore with the given index.  Answer non-zero on
  * success, zero otherwise.  This function is (should be) thread-safe;
  * multiple threads may attempt to signal the same semaphore without error.
- * An index of zero should be and is silently ignored.
+ * An index of zero should be and is silently ignored; a negative one, or one past
+ * the table, is refused.  The index is compared as an sqInt, before it is narrowed
+ * to the int that indexes the table: 2^32 + 1 must not wrap to 1.
  */
 
 sqInt
 signalSemaphoreWithIndex(sqInt index)
 {
-	int i = index - 1;
+	int i;
 
 #if !defined(_WIN32)
 	sigset_t savedMask;
 #endif
 
 	/* An index of zero should be and is silently ignored. */
-	if (i < 0)
+	if (index <= 0) {
+		assert(index == 0);
 		return 0;
+	}
 
 #if !defined(_WIN32)
 	blockAsynchronousSignals(&savedMask);
@@ -335,16 +375,17 @@ signalSemaphoreWithIndex(sqInt index)
 	/* The table's size and address are read under requestMutex: the VM thread may be
 	 * growing it (ioSetMaxExtSemTableSize). */
 	assert(index <= numSignalRequests);
-	if (i >= numSignalRequests) {
+	if (index > numSignalRequests) {
 		requestMutex->signal(requestMutex);
 #if !defined(_WIN32)
 		restoreSignalMask(&savedMask);
 #endif
 		return 0;
 	}
+	i = (int)(index - 1);
 
 	sqLowLevelMFence();
-	signalRequests[i].requests += 1;
+	incrementRequests(&signalRequests[i]);
 
 	if (useTideA) {
 		if(lowTideA > i) lowTideA = i;
@@ -354,7 +395,7 @@ signalSemaphoreWithIndex(sqInt index)
 		if (highTideB < i) highTideB = i;
 	}
 
-	checkSignalRequests = 1;
+	storeCheckSignalRequests(1);
 	forceInterruptCheck();
 
 	requestMutex->signal(requestMutex);
@@ -369,7 +410,7 @@ signalSemaphoreWithIndex(sqInt index)
 }
 
 int isPendingSemaphores(){
-	return checkSignalRequests;
+	return (int)loadCheckSignalRequests();
 }
 
 /* Signal any external semaphores for which signal requests exist.
@@ -378,7 +419,9 @@ int isPendingSemaphores(){
  * Instead its size is settable at startup from a value in the image header via
  * ioSetMaxExtSemTableSize, which also grows it later under requestMutex.  The
  * entries are read here without the lock: this runs on the VM thread, the only one
- * that moves the table.  externalSemaphoreTableSize bounds the indices scanned.
+ * that moves the table, and their requests counts, which other threads keep
+ * incrementing meanwhile, are loaded atomically (loadRequests).
+ * externalSemaphoreTableSize bounds the indices scanned.
  */
 sqInt
 doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
@@ -403,7 +446,7 @@ doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
 	}
 
 	switched = 0;
-	checkSignalRequests = 0;
+	storeCheckSignalRequests(0);
 
 	sqLowLevelMFence();
 	if (useTideA) {
@@ -430,7 +473,7 @@ doSignalExternalSemaphores(sqInt externalSemaphoreTableSize)
 	if (highTide >= externalSemaphoreTableSize)
 		highTide = externalSemaphoreTableSize - 1;
 	for (i = lowTide; i <= highTide; i++)
-		while (signalRequests[i].responses != signalRequests[i].requests) {
+		while (signalRequests[i].responses != loadRequests(&signalRequests[i])) {
 			if (doSignalSemaphoreWithIndex(i+1))
 				switched = 1;
 			++signalRequests[i].responses;

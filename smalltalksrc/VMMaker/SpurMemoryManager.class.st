@@ -16,6 +16,7 @@ Instance Variables
 	becomeEffectsFlags		<Integer>
 	bogon						<Integer oop>
 	checkForLeaks				<Boolean>
+	classIndicesFreed		<Boolean>
 	classTableFirstPage		<Integer oop>
 	classTableIndex			<Integer>
 	coInterpreter				<StackInterpreter|CoInterpreter (StackInterpreterSimulator|CogVMSimulator)>
@@ -611,6 +612,7 @@ Class {
 		'hiddenRootsObj',
 		'classTableFirstPage',
 		'classTableIndex',
+		'classIndicesFreed',
 		'numClassTablePages',
 		'mournQueue',
 		'unscannedEphemerons',
@@ -3932,6 +3934,19 @@ SpurMemoryManager >> classIndexOfHeader: aHeader [
 	^aHeader bitAnd: self classIndexMask
 ]
 
+{ #category : 'class table' }
+SpurMemoryManager >> classIndicesFreed [
+	"Answer whether a class-table entry that held a class was set to nil (by a full GC that
+	 expunged an unmarked or duplicate class, or by a scan that purged a duplicate) since
+	 the caches keyed by class indices were last told about it (StackInterpreter>>#forgetFreedClassIndices)."
+	^classIndicesFreed
+]
+
+{ #category : 'class table' }
+SpurMemoryManager >> classIndicesFreed: aBoolean [
+	classIndicesFreed := aBoolean
+]
+
 { #category : 'class table puns' }
 SpurMemoryManager >> classIsItselfClassIndexPun [
 	"Class puns are class indices not used by any class.  There is an entry
@@ -5217,6 +5232,8 @@ SpurMemoryManager >> expungeDuplicateAndUnmarkedClasses: expungeUnmarked [
 						 self storePointerUnchecked: j
 							ofObject: classTablePage
 							withValue: nilObj.
+						 "Machine-code send sites and closed PICs may still hold classIndex as their tag."
+						 classIndicesFreed := true.
 						 "but if it is marked, it should still be in the table at its correct index."
 						 self assert: ((expungeUnmarked and: [(self isMarkedOrPermanent: classOrNil) not])
 									or: [(self classAtIndex: (self rawHashBitsOf: classOrNil)) = classOrNil]).
@@ -5242,6 +5259,7 @@ SpurMemoryManager >> expungeFromClassTable: aBehavior [
 	self assert: (self numSlotsOf: classTablePage) = self classTablePageSize.
 	self assert: (self fetchPointer: minorIndex ofObject: classTablePage) = aBehavior.
 	self storePointerUnchecked: minorIndex ofObject: classTablePage withValue: nilObj.
+	classIndicesFreed := true.
 	"If the removed class is before the classTableIndex, set the
 	 classTableIndex to point to the empty slot so as to reuse it asap."
 	classIndex < classTableIndex ifTrue:
@@ -5730,6 +5748,7 @@ SpurMemoryManager >> followClassTable [
 					 self storePointer: j ofObject: page withValue: classOrNil].
 				 (self rawHashBitsOf: classOrNil) = 0 ifTrue:
 					[self storePointerUnchecked: j ofObject: page withValue: nilObj.
+					 classIndicesFreed := true.
 					 "If the removed class is before the classTableIndex, set the
 					  classTableIndex to point to the empty slot so as to reuse it asap."
 					 (i << self classTableMajorIndexShift + j) < classTableIndex ifTrue:
@@ -6326,6 +6345,8 @@ SpurMemoryManager >> fullGC [
 	coInterpreter preGCAction: GCModeFull.
 	self globalGarbageCollect.
 	coInterpreter postGCAction: GCModeFull.
+	"Before the mutator can create a class at an index this GC freed"
+	coInterpreter forgetFreedClassIndices.
 	statistics statGCEndUsecs: coInterpreter ioUTCMicrosecondsNow.
 	statistics
 		updateFullGCStatsStartUsecs: gcStartUsecs
@@ -7127,7 +7148,7 @@ SpurMemoryManager >> initialize [
 	failedRoomBytes := fullGCsAtFailedRoom := failedGrowthBytes := fullGCsAtFailedGrowth := 0.
 	largeSegmentGivenBack := fullGCsAtLargeGiveBack := largeSegmentRegrownBytes := 0.
 	checkForLeaks := 0.
-	needGCFlag := signalLowSpace := marking := heapInitialized := givesBackAllFreeSpace := false.
+	needGCFlag := signalLowSpace := marking := heapInitialized := givesBackAllFreeSpace := classIndicesFreed := false.
 	heapGrowthToSizeGCRatio := 0.0. "as in C until initializeObjectMemory: sets it (reclaimedSpaceToKeep reads it)"
 	becomeEffectsFlags := gcPhaseInProgress := 0.
 	gcSweepEndUsecs := 0.
@@ -8563,8 +8584,10 @@ SpurMemoryManager >> isValidClassTag: classIndex [
 
 	self assert: (classIndex between: 0 and: 1 << self classIndexFieldWidth - 1).
 	classOrNil := self classOrNilAtIndex: classIndex.
+	"A forwarded entry is a class that was becommed: its index may soon hold another class."
 	^classOrNil ~= nilObj
-	 and: [(self rawHashBitsOf: classOrNil) = classIndex]
+	 and: [(self isForwarded: classOrNil) not
+	 and: [(self rawHashBitsOf: classOrNil) = classIndex]]
 ]
 
 { #category : 'obj stacks' }
@@ -11255,14 +11278,20 @@ SpurMemoryManager >> postBecomeScanClassTable: effectsFlags [
 		page := self fetchPointer: i ofObject: hiddenRootsObj.
 		self assert: (self isForwarded: page) not.
 		0 to: (self numSlotsOf: page) - 1 do:
-			[:j| | classOrNil |
+			[:j| | classOrNil wasForwarded |
 			classOrNil := self fetchPointer: j ofObject: page.
 			classOrNil ~= nilObj ifTrue:
-				[(self isForwarded: classOrNil) ifTrue:
+				[(wasForwarded := self isForwarded: classOrNil) ifTrue:
 					[classOrNil := self followForwarded: classOrNil.
 					 self storePointer: j ofObject: page withValue: classOrNil].
 				 (self rawHashBitsOf: classOrNil) = 0 ifTrue:
 					[self storePointerUnchecked: j ofObject: page withValue: nilObj.
+					 "The index is free for another class.  The caches keyed by it must forget it
+					  (StackInterpreter>>#forgetFreedClassIndices), unless the entry was forwarded: then
+					  postBecomeAction:, which the callers that scan run first, has flushed its method
+					  cache entries and unlinked its sends (isValidClassTag: rejects a forwarded entry)."
+					 wasForwarded ifFalse:
+						[classIndicesFreed := true].
 					 "If the removed class is before the classTableIndex, set the
 					  classTableIndex to point to the empty slot so as to reuse it asap."
 					 (i << self classTableMajorIndexShift + j) < classTableIndex ifTrue:
@@ -11888,10 +11917,13 @@ SpurMemoryManager >> purgeDuplicateClassTableEntriesFor: aClass [
 		  and: [index ~= expectedIndex
 		  and: [index > self lastClassIndexPun]]) ifTrue:
 			[self classAtIndex: index put: nilObj.
+			 classIndicesFreed := true.
 			 index < classTableIndex ifTrue:
 				[classTableIndex := index]]].
 	"classTableIndex must never index the first page, which is reserved for classes known to the VM."
-	self assert: classTableIndex >= (1 << self classTableMajorIndexShift)
+	self assert: classTableIndex >= (1 << self classTableMajorIndexShift).
+	"No instance has a purged index any more, but the caches keyed by class indices may still hold it."
+	coInterpreter forgetFreedClassIndices
 ]
 
 { #category : 'simulation only' }

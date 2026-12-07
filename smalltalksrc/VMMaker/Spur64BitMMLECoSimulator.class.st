@@ -210,8 +210,14 @@ Spur64BitMMLECoSimulator >> longAt: byteAddress [
 
 { #category : 'memory access' }
 Spur64BitMMLECoSimulator >> longAt: byteAddress put: a64BitValue [
-	"Store an unsigned word-sized value at byteAddress which must be 0 mod 8."
-	^memoryManager unsignedLong64At: byteAddress put: a64BitValue
+	"Store a word-sized value at byteAddress which must be 0 mod 8.  longAt: answers it signed,
+	 as C does, so a header with its top bit set (the numSlots byte of an overflow header is 255)
+	 read, changed and written back (e.g. by setIsPinnedOf:to:) arrives here negative."
+	^memoryManager
+		unsignedLong64At: byteAddress
+		put: (a64BitValue < 0
+				ifTrue: [a64BitValue + (1 << 64)]
+				ifFalse: [a64BitValue])
 ]
 
 { #category : 'gc - global' }

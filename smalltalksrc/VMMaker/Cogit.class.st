@@ -6202,7 +6202,7 @@ Cogit >> followForwardedMethods [
 	<var: #cogMethod type: #'CogMethod *'>
 	<var: #cogMethod type: #'CogMethod *'>
 	| cogMethod freedPIC |
-	freedPIC := false.
+	codeModified := freedPIC := false.
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
 
 	self enableCodeZoneWriteDuring: [ 
@@ -6312,7 +6312,7 @@ Cogit >> freeUnmarkedMachineCode [
 	<option: #SpurObjectMemory>
 	| cogMethod freedMethod |
 	<var: #cogMethod type: #'CogMethod *'>
-	freedMethod := false.
+	codeModified := freedMethod := false.
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
 
 	self enableCodeZoneWriteDuring: [   
@@ -8444,6 +8444,17 @@ Cogit >> isTrampolineArgConstant: n [
 	^n < NoReg
 ]
 
+{ #category : 'in-line cacheing' }
+Cogit >> isValidInlineCacheTag: classTag [
+	"Answer if the class tag of a linked send or of a closed PIC case still names the class it
+	 was linked for.  The tags of immediates (SmallInteger 1 and Character 0 on 32 bits; 1, 2 and 4
+	 on 64 bits) index the first page of the class table, which is never freed; the others are
+	 class indices, valid while their entry is the unforwarded class with that hash."
+	<inline: true>
+	^classTag <= objectMemory tagMask
+	 or: [objectMemory isValidClassTag: classTag]
+]
+
 { #category : 'disassembly' }
 Cogit >> labelForPC: address [
 	<doNotGenerate>
@@ -10056,25 +10067,6 @@ Cogit >> picCompactAndIsNowEmpty: aPIC [
 ]
 
 { #category : 'in-line cacheing' }
-Cogit >> picHasForwardedClass: aPIC [ 
-	"The first case in a PIC doesn't have a class reference so we need only step over actually usd subsequent cases."
-	
-	| pc |
-	<var: #aPIC type: #'CogMethod *'>
-	"start by finding the address of the topmost case, the picNumCases'th one"
-	pc := (self addressOfEndOfCase: aPIC picNumCases inPIC: aPIC)
-				- backEnd jumpLongConditionalByteSize.
-	2 to: aPIC picNumCases do: 
-			[:i |  | classIndex |
-			classIndex := backEnd literal32BeforeFollowingAddress: pc.
-			(objectMemory isForwardedClassIndex: classIndex)
-				ifTrue: [^ true].
-			"since we started at the top, we can just add the case size each time to move on to the next case"
-			pc := pc + picCaseSize].
-	^ false
-]
-
-{ #category : 'in-line cacheing' }
 Cogit >> picHasFreedTargets: aPIC [
 	"scan the PIC for target methods that have been freed. "
 	
@@ -10095,6 +10087,29 @@ Cogit >> picHasFreedTargets: aPIC [
 			 targetMethod cmType = CMFree ifTrue:
 				[^true]]].
 	^false
+]
+
+{ #category : 'in-line cacheing' }
+Cogit >> picHasInvalidClass: aPIC [
+	"Answer if a case of aPIC has a class tag that is no longer valid: the class at that
+	 index was freed (by a full GC; the index may then be given to another class) or becommed.
+	 The first case in a PIC doesn't have a class reference (its tag is in the send site,
+	 checked by unlinkIfInvalidClassSend:pc:ignored:) so we need only step over actually used
+	 subsequent cases."
+	
+	| pc |
+	<var: #aPIC type: #'CogMethod *'>
+	"start by finding the address of the topmost case, the picNumCases'th one"
+	pc := (self addressOfEndOfCase: aPIC picNumCases inPIC: aPIC)
+				- backEnd jumpLongConditionalByteSize.
+	2 to: aPIC picNumCases do: 
+			[:i |  | classIndex |
+			classIndex := backEnd literal32BeforeFollowingAddress: pc.
+			(self isValidInlineCacheTag: classIndex)
+				ifFalse: [^ true].
+			"since we started at the top, we can just add the case size each time to move on to the next case"
+			pc := pc + picCaseSize].
+	^ false
 ]
 
 { #category : 'in-line cacheing' }
@@ -11729,7 +11744,7 @@ Cogit >> unlinkIfInvalidClassSend: annotation pc: mcpc ignored: superfluity [
 				[:targetMethod :sendTable|
 				 ((self annotationIsForUncheckedEntryPoint: annotation)
 				  or: [targetMethod cmType = CMMegamorphicIC]) ifFalse:
-					[(objectMemory isValidClassTag: (backEnd inlineCacheTagAt: mcpc asInteger)) ifFalse:
+					[(self isValidInlineCacheTag: (backEnd inlineCacheTagAt: mcpc asInteger)) ifFalse:
 						[self unlinkSendAt: mcpc targetMethod: targetMethod sendTable: sendTable]]]]].
 
 	^0 "keep scanning"
@@ -11817,7 +11832,12 @@ Cogit >> unlinkSendAt: mcpc targetMethod: targetMethod sendTable: sendTable [
 Cogit >> unlinkSendsLinkedForInvalidClasses [
 	<api>
 	<option: #SpurObjectMemory>
-	"Unlink all sends in cog methods whose class tag is that of a forwarded class."
+	"Unlink all sends in cog methods whose class tag is no longer a valid class index (see
+	 SpurMemoryManager>>#isValidClassTag:), and free the closed PICs that have a case with such
+	 a tag.  Run after a class is becommed (its entry is forwarded) and, before a freed index
+	 can be given to another class, after a full GC that expunged a class from the class table
+	 (StackInterpreter>>#forgetFreedClassIndices): otherwise a send site or a PIC case would
+	 run the freed class's machine code for the instances of the class that gets its index."
 	| cogMethod freedPIC |
 	<var: #cogMethod type: #'CogMethod *'>
 	methodZoneBase ifNil: [^self].
@@ -11833,7 +11853,7 @@ self enableCodeZoneWriteDuring:  [
 					 arg: 0]
 			ifFalse:
 				[(cogMethod cmType = CMPolymorphicIC
-				  and: [self picHasForwardedClass: cogMethod]) ifTrue:
+				  and: [self picHasInvalidClass: cogMethod]) ifTrue:
 					[methodZone freeMethod: cogMethod.
 					 freedPIC := true]].
 		cogMethod := methodZone methodAfter: cogMethod].
@@ -11933,14 +11953,17 @@ Cogit >> unlinkSendsTo: targetMethodObject andFreeIf: freeIfTrue [
 			freeIfTrue ifTrue: [self freeMethod: targetMethod].
 			freedPIC
 				ifTrue: [self unlinkSendsToFree]]  
-		flushingCacheWith: [ (freedPIC not and: [ codeModified ]) 
+		flushingCacheWith: [ codeModified
 			ifTrue: [ self flushICacheFrom: methodZoneBase asUnsignedInteger to: methodZone limitZony asUnsignedInteger ] ] 
 		
 ]
 
 { #category : 'garbage collection' }
 Cogit >> unlinkSendsToFree [
-	"Unlink all sends in cog methods to free methods and/or pics."
+	"Unlink all sends in cog methods to free methods and/or pics.  Set codeModified if any send
+	 is unlinked, and leave it set if it already is: the callers clear it before their own
+	 changes to machine code (which precede this) and flush the instruction cache if it is set
+	 when they are done (see enableCodeZoneWriteDuring:flushingCacheWith:)."
 
 	<api>
 	| cogMethod |
@@ -11948,7 +11971,6 @@ Cogit >> unlinkSendsToFree [
 
 	methodZoneBase ifNil: [^self].
 	
-	codeModified := false.
 	cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.
 	[cogMethod < methodZone limitZony] whileTrue:
 		[cogMethod cmType = CMMethod

@@ -55,12 +55,12 @@ numSlotsOf fetchPointerofObject splObj rawHeaderOf literalCountOfMethodHeader
 '''.split()
 # the functions that may use the caches: (method cache, at cache)
 CACHE_USERS = {
-    'methodCache': 'primitiveFlushCache primitiveFlushExternalPrimitives primitiveUnloadModule fullGC scavengingGCTenuringIf '
+    'methodCache': 'primitiveFlushCache primitiveFlushExternalPrimitives primitiveUnloadModule fullGC forgetFreedClassIndices scavengingGCTenuringIf '
         'addNewMethodToCache inlineLookupInMethodCacheSelclassTag lookupInMethodCacheSelclassTag postBecomeAction '
         'printMethodCacheFor rewriteMethodCacheEntryForExternalPrimitiveToFunction primitiveFlushCacheByMethod '
         'primitiveFlushCacheBySelector readImageNamed',
     'atCache': 'interpret primitiveAdoptInstance primitiveChangeClass primitiveFlushCache primitiveFlushExternalPrimitives '
-        'primitiveUnloadModule fullGC scavengingGCTenuringIf postBecomeAction primitiveFlushCacheByMethod '
+        'primitiveUnloadModule fullGC forgetFreedClassIndices scavengingGCTenuringIf postBecomeAction primitiveFlushCacheByMethod '
         'primitiveFlushCacheBySelector readImageNamed'}
 
 functions = {}
