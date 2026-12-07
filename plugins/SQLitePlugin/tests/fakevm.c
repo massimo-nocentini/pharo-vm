@@ -19,6 +19,8 @@ typedef struct {
 	uint32_t magic;
 	int format;		/* Spur's: 0, 1, 2, 4, 7, 9, 10, 12, 16, 24 */
 	int immutable;
+	long immutableAfter;	/* > 0: isOopImmutable answers as above that many more times, then the
+				   object becomes immutable (fake_set_immutable_after); 0: off */
 	size_t pretended;	/* what byteSizeOf answers, when not 0 */
 	int madeInCall;		/* by instantiateClassindexableSize in this call */
 	int old;		/* in old space */
@@ -54,6 +56,8 @@ static FakeAnswer current;
 static char lastError[256];
 
 static sqInt storeTarget;
+static sqInt opTarget;			/* fake_allow_op: the kit's op object */
+static int (*kitProbe)(void);		/* fake_set_kit_probe */
 
 static sqInt sessionID = 0x5e55;
 
@@ -436,6 +440,12 @@ fake_set_slot(sqInt oop, size_t index0, sqInt value)
 }
 
 void
+fake_set_immutable_after(sqInt oop, long queries)
+{
+	((Obj *)oop)->immutableAfter = queries + 1;
+}
+
+void
 fake_set_immutable(sqInt oop, int immutable)
 {
 	((Obj *)oop)->immutable = immutable;
@@ -466,6 +476,27 @@ fake_allow_store(sqInt oop)
 	storeTarget = oop;
 }
 
+void
+fake_allow_op(sqInt oop)
+{
+	opTarget = oop;
+}
+
+void
+fake_set_kit_probe(int (*probe)(void))
+{
+	kitProbe = probe;
+}
+
+/* R-K2: a proxy function the callback kit forbids on an operation's stack */
+static void
+kitForbidden(const char *who)
+{
+	if (kitProbe != NULL && kitProbe()) {
+		protocolError("%s on an operation's stack (R-K2)", who);
+	}
+}
+
 int
 fake_is_small_float_value(double value)
 {
@@ -493,6 +524,7 @@ static sqInt fMajorVersion(void) { return VM_PROXY_MAJOR; }
 static sqInt
 fStackValue(sqInt offset)
 {
+	kitForbidden("stackValue");
 	if (!inCall || offset < 0 || offset > stackArgs) {
 		protocolError("stackValue(%lld) outside the %d arguments", (long long)offset, stackArgs);
 		return fakeNil;
@@ -500,7 +532,7 @@ fStackValue(sqInt offset)
 	return stack[stackArgs - offset];
 }
 
-static sqInt fMethodArgumentCount(void) { return stackArgs; }
+static sqInt fMethodArgumentCount(void) { kitForbidden("methodArgumentCount"); return stackArgs; }
 
 static sqInt
 fByteSizeOf(sqInt oop)
@@ -526,6 +558,7 @@ fFetchClassOf(sqInt oop)
 static sqInt
 fIsMemberOf(sqInt oop, char *className)
 {
+	kitForbidden("isMemberOf");
 	sqInt cls = isImmediateOop(oop) ? fake_class_of(oop) : objectOf(oop, "isMemberOf") ? ((Obj *)oop)->cls : 0;
 
 	return cls != 0 && fake_is_object(cls) && ((Obj *)cls)->name != NULL && strcmp(((Obj *)cls)->name, className) == 0;
@@ -536,7 +569,7 @@ fFetchPointerofObject(sqInt index, sqInt oop)
 {
 	Obj *o = bodyOf(oop, "fetchPointerofObject");
 
-	if (oop == storeTarget) {
+	if (oop == storeTarget && oop != opTarget) {
 		protocolError("fetchPointerofObject of the destination");
 	}
 	if (!o || (o->format != 1 && o->format != 2 && o->format != 4) || index < 0 || (size_t)index >= o->size) {
@@ -589,7 +622,7 @@ fStorePointerofObjectwithValue(sqInt index, sqInt oop, sqInt value)
 			o ? fake_class_name(o->cls) : "non-object");
 		return value;
 	}
-	if (!o->madeInCall && oop != storeTarget) {
+	if (!o->madeInCall && oop != storeTarget && oop != opTarget) {
 		protocolError("storePointerofObjectwithValue into an object the call did not make");
 	}
 	if (o->immutable) {
@@ -612,7 +645,7 @@ formatOf(sqInt oop, const char *who)
 
 static sqInt fIsBytes(sqInt oop) { return formatOf(oop, "isBytes") >= 16; }
 static sqInt fIsWords(sqInt oop) { int f = formatOf(oop, "isWords"); return f == 10 || f == 11; }
-static sqInt fIsWordsOrBytes(sqInt oop) { int f = formatOf(oop, "isWordsOrBytes"); return f >= 9 && f < 24; }
+static sqInt fIsWordsOrBytes(sqInt oop) { int f = formatOf(oop, "isWordsOrBytes"); return f >= 9 && f < 24; }	/* (the kit's destinationsOk, VM stack) */
 static sqInt fIsPointers(sqInt oop) { int f = formatOf(oop, "isPointers"); return f >= 0 && f <= 5; }
 static sqInt fIsArray(sqInt oop) { return formatOf(oop, "isArray") == 2; }
 static sqInt fIsIntegerObject(sqInt oop) { return fake_is_int(oop); }
@@ -621,6 +654,7 @@ static sqInt fIsImmediate(sqInt oop) { return isImmediateOop(oop); }
 static sqInt
 fIsFloatObject(sqInt oop)
 {
+	kitForbidden("isFloatObject");
 	if (!isImmediateOop(oop)) {
 		objectOf(oop, "isFloatObject");
 	}
@@ -630,6 +664,7 @@ fIsFloatObject(sqInt oop)
 static double
 fFloatValueOf(sqInt oop)
 {
+	kitForbidden("floatValueOf");
 	if (!fake_is_float(oop)) {
 		protocolError("floatValueOf of a non-Float");
 		primFailCode = PrimErrBadArgument;
@@ -641,7 +676,17 @@ fFloatValueOf(sqInt oop)
 static sqInt
 fIsOopImmutable(sqInt oop)
 {
-	return isImmediateOop(oop) || (objectOf(oop, "isOopImmutable") && ((Obj *)oop)->immutable);
+	kitForbidden("isOopImmutable");
+	if (isImmediateOop(oop)) {
+		return 1;
+	}
+	if (!objectOf(oop, "isOopImmutable")) {
+		return 0;
+	}
+	if (((Obj *)oop)->immutableAfter > 0 && --((Obj *)oop)->immutableAfter == 0) {
+		((Obj *)oop)->immutable = 1;
+	}
+	return ((Obj *)oop)->immutable;
 }
 
 static sqInt
@@ -668,7 +713,7 @@ fIntegerValueOf(sqInt oop)
 	return fake_int_value(oop);
 }
 
-static sqInt fGetThisSessionID(void) { return sessionID; }
+static sqInt fGetThisSessionID(void) { kitForbidden("getThisSessionID"); return sessionID; }
 
 void
 fake_set_session(sqInt id)
@@ -743,11 +788,12 @@ fPrimitiveFailFor(sqInt code)
 	return primFailCode = code;
 }
 
-static sqInt fPrimitiveFailureCode(void) { return primFailCode; }
+static sqInt fPrimitiveFailureCode(void) { kitForbidden("primitiveFailureCode"); return primFailCode; }
 
 static sqInt
 fMethodReturnValue(sqInt oop)
 {
+	kitForbidden("methodReturnValue");
 	if (primFailCode) {
 		protocolError("methodReturnValue while failing with %lld", (long long)primFailCode);
 	}

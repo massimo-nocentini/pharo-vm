@@ -1,6 +1,8 @@
 /* slFunc.c -- the C authorizer of the SQLitePlugin's engine (SPEC 3.15),
  * and its SQL functions instr, replace, unhex, trim, ltrim and rtrim,
- * registered on every connection at open; none calls the image.
+ * registered on every connection at open; none calls the image, but the
+ * authorizer hands what it allows to the image's authorizer block when one
+ * is set (slCallback.c, Phase 2 SPEC 4.5).
  *
  * The authorizer answers SQLITE_OK for every action except:
  *   - PRAGMA hard_heap_limit, soft_heap_limit, mmap_size and writable_schema
@@ -199,13 +201,25 @@ sl_uri_refused(const char *uri)
 	return 0;
 }
 
+static int plainAuthorize(const sl_conn *c, int action, const char *arg1, const char *arg2);
+
 SL_API int
 sl_authorize(void *conn, int action, const char *arg1, const char *arg2, const char *dbName, const char *trigger)
 {
-	const sl_conn *c = conn;
+	sl_conn *c = conn;
+	int rc = plainAuthorize(c, action, arg1, arg2);
 
-	(void)dbName;
-	(void)trigger;
+	/* the image's authorizer block (slCallback.c) sees what this one allows,
+	   but sqlite3_deserialize's own ATTACH */
+	if (rc == SQLITE_OK && c->authorizerTag != 0 && !c->internalAttach) {
+		rc = sl_cb_authorize(c, action, arg1, arg2, dbName, trigger);
+	}
+	return rc;
+}
+
+static int
+plainAuthorize(const sl_conn *c, int action, const char *arg1, const char *arg2)
+{
 	switch (action) {
 	case SQLITE_PRAGMA:
 		/* process-wide state (the heap limits, the temporary and data

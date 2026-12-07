@@ -5,7 +5,8 @@
  * matched in place) through pcEngine.h.  This is the only file of the plugin
  * that includes VM headers, and it never includes a PCRE2 header.
  *
- * The twelve primitives (protocol 1) are the class-side methods of
+ * The sixteen primitives (protocol 1: the twelve of the first version, the
+ * callouts' enumerate and the callback kit's three) are the class-side methods of
  * PCRE2Primitives in pcre2.st; docs/PCRE2.md, "Primitive contract", gives
  * each one.  Every primitive checks its arguments in the same order and
  * fails, without writing anything, at the first wrong one:
@@ -55,7 +56,10 @@
  * function is static and the VM finds them through PCRE2Plugin_exports,
  * whose rows cmake/emscripten/genPrimitiveTable.cmake parses line by line
  * (keep the layout: a tab, then {(void*)_m, "name\000\ddd", (void*)fn},).
- * No primitive reads an object inside an argument: every accessor depth is 0.
+ * primitiveScanCallouts (the scans with callouts, with an operation of the
+ * callback kit) and the kit's primitiveCallbackResume read objects inside their
+ * arguments (the op's slots, op.buffers' slots): accessor depth 2; every
+ * other accessor depth is 0.
  */
 
 #include <stdint.h>
@@ -72,6 +76,8 @@
 # undef EXPORT
 # define EXPORT(returnType) static returnType
 #endif
+
+#include "cbkGlue.h"
 
 /* The answers hold SmallIntegers above 2^30 (handles >= 2^56): a 64-bit VM
    only (cmake refuses the plugin on 32-bit targets).  A C99 static
@@ -90,6 +96,10 @@ static const char *moduleName =
 
 EXPORT(const char*) getModuleName(void);
 EXPORT(sqInt) initialiseModule(void);
+EXPORT(sqInt) primitiveCallbackClose(void);
+EXPORT(sqInt) primitiveCallbackInfo(void);
+EXPORT(sqInt) primitiveCallbackResume(void);
+EXPORT(sqInt) primitiveCalloutEnumerate(void);
 EXPORT(sqInt) primitiveCompile(void);
 EXPORT(sqInt) primitiveErrorMessage(void);
 EXPORT(sqInt) primitiveFree(void);
@@ -97,6 +107,7 @@ EXPORT(sqInt) primitiveFreeAll(void);
 EXPORT(sqInt) primitiveInfo(void);
 EXPORT(sqInt) primitiveNameTable(void);
 EXPORT(sqInt) primitiveScan(void);
+EXPORT(sqInt) primitiveScanCallouts(void);
 EXPORT(sqInt) primitiveSetBudgets(void);
 EXPORT(sqInt) primitiveStatistics(void);
 EXPORT(sqInt) primitiveSubstitute(void);
@@ -132,18 +143,39 @@ getModuleName(void)
 	return moduleName;
 }
 
+static const cbk_kind_config *const kitKinds[1];   /* the kit's kind of this plugin: the scan with callouts */
+
 EXPORT(sqInt)
 initialiseModule(void)
 {
 	/* reads PHARO_PCRE2_NO_JIT and probes the JIT, once per load */
 	pc_init(loadSeed());
+	cbk_declare_kinds(kitKinds, 1);
 	return 1;
 }
 
+/* The class WideString, once an object of it was found by name: then
+   compared by identity, as classString is, right after it and before the
+   format (agy's review of workflow 5, cbkit A2: the name's comparison and
+   the format's tests at every scan of a WideString cost 3 to 4 % on short
+   searches).  A GC root of the VM (addGCRoot), so that it follows the
+   class when a compaction moves it; 0 until then. */
+static sqInt wideStringClass;
+static int wideStringRooted;
+
+/* Refused while a scan with callouts is live: its stack runs the plugin */
 EXPORT(sqInt)
 shutdownModule(void)
 {
+	if (!cbk_shutdown()) {
+		return 0;
+	}
 	pc_shutdown();
+	if (wideStringRooted) {
+		interpreterProxy->removeGCRoot(&wideStringClass);
+		wideStringRooted = 0;
+		wideStringClass = 0;
+	}
 	return 1;
 }
 
@@ -152,8 +184,13 @@ setInterpreter(struct VirtualMachine *anInterpreter)
 {
 	interpreterProxy = anInterpreter;
 	return interpreterProxy->majorVersion() == VM_PROXY_MAJOR
-	    && interpreterProxy->minorVersion() >= VM_PROXY_MINOR;
+	    && interpreterProxy->minorVersion() >= VM_PROXY_MINOR
+	    && cbk_init(interpreterProxy);
 }
+
+/* primCallbackClose: anOp, primCallbackInfo, primCallbackResume: anOp
+   answer: anObject: the callback kit's (SPEC 4.2, 4.6) */
+CBK_PRIMITIVES
 
 
 
@@ -281,6 +318,24 @@ sameWordArrayOf(sqInt oop, size_t min, const Units *known, Units *u)
 	    && knownUnitsOf(oop, 1, u) && u->units >= min;
 }
 
+/* Whether oop, a words object of class cls, is a WideString exactly */
+static int
+isWideString(sqInt oop, sqInt cls)
+{
+	if (wideStringRooted && cls == wideStringClass) {
+		return 1;
+	}
+	if (!interpreterProxy->isMemberOf(oop, (char *)"WideString")) {
+		return 0;
+	}
+	if (!wideStringRooted) {
+		/* an oop in the variable before it is a root */
+		wideStringClass = cls;
+		wideStringRooted = interpreterProxy->addGCRoot(&wideStringClass) != 0;
+	}
+	return 1;
+}
+
 /* Text read by the engine (a pattern, a subject, a replacement), of the
    classes the image passes: a ByteString (the proxy's classString), a
    ByteArray or a ByteSymbol for 8-bit units, a WideString or a WideSymbol
@@ -298,6 +353,10 @@ textUnitsOf(sqInt oop, sqInt wideString, Units *u)
 	if (cls == interpreterProxy->classString()) {
 		return knownUnitsOf(oop, 0, u);
 	}
+	if (wideStringRooted && cls == wideStringClass) {
+		/* a WideString, once one was found by name: no name, no format test */
+		return knownUnitsOf(oop, 1, u);
+	}
 	if (cls == interpreterProxy->classByteArray()) {
 		if (!knownUnitsOf(oop, 0, u)) {
 			return 0;
@@ -311,8 +370,7 @@ textUnitsOf(sqInt oop, sqInt wideString, Units *u)
 	if (!unitsOf(oop, 1, 1, u)) {
 		return 0;
 	}
-	return u->words ? interpreterProxy->isMemberOf(oop, (char *)"WideString")
-	                      || interpreterProxy->isMemberOf(oop, (char *)"WideSymbol")
+	return u->words ? isWideString(oop, cls) || interpreterProxy->isMemberOf(oop, (char *)"WideSymbol")
 	                : interpreterProxy->isMemberOf(oop, (char *)"ByteSymbol");
 }
 
@@ -331,12 +389,14 @@ byteArrayOf(sqInt oop, Units *u)
 static int
 destinationOf(sqInt oop, int width, Units *u)
 {
-	sqInt cls;
+	sqInt cls = interpreterProxy->fetchClassOf(oop);
 
 	if (width == 32) {
-		return unitsOf(oop, 0, 1, u) && interpreterProxy->isMemberOf(oop, (char *)"WideString");
+		if (wideStringRooted && cls == wideStringClass) {
+			return knownUnitsOf(oop, 1, u);
+		}
+		return unitsOf(oop, 0, 1, u) && isWideString(oop, cls);
 	}
-	cls = interpreterProxy->fetchClassOf(oop);
 	return (cls == interpreterProxy->classString() || cls == interpreterProxy->classByteArray()) && knownUnitsOf(oop, 0, u);
 }
 
@@ -614,6 +674,219 @@ primitiveCompile(void)
 	return answerInteger(answer);
 }
 
+/*** Callouts (Phase 2 SPEC 4.5, WP-D6): a scan whose callouts ask the image ***/
+
+/* A scan with callouts is one operation of the callback kit (a scan of the
+ * image's PCRE2MatchContext with a callout block): the engine matches on the
+ * operation's stack (512 KiB) with a match context, match data and JIT
+ * stack of its own (pc_scan_callouts), never windowed (DC-32), over a C copy
+ * of the subject (R-K4: the image runs between two callouts, and the
+ * subject may move); every callout makes a request of tag 1 (the match
+ * context's registry has the callout block at 1) whose answer, an Integer
+ * of int32, goes back to PCRE2 (0 go on, > 0 fail here, < 0 end the match
+ * with that code; an aborted operation answers PCRE2_ERROR_CALLOUT -37).
+ * The records go into a C buffer and, at the end of the scan on the
+ * operation's stack, where no block runs any more, into the buffer of the
+ * first send (op.buffers; checked mutable and large enough at every resume
+ * by scanDestinationsValid). */
+
+#define PC_KIT_STACK ((size_t)512 << 10)
+#define PC_CALLOUT_TAG 1
+#define PC_LOCAL_INTS 32
+
+typedef struct {
+	int64_t handle;
+	pc_text text;           /* .units: the subject in the object, read before the first switch only; then the copy */
+	void *copy;             /* the C copy of the subject, the op's */
+	size_t from, need, unitBytes;
+	uint32_t options, max, mode;
+	uint32_t lim[PC_LIMIT_WORDS], headerIn[PC_HEADER_WORDS];
+	uint32_t *records;      /* need units, the op's */
+	int status;
+	int written;            /* the records (or the header of none) reached the buffer */
+	int budget;             /* the copy and the records were over the transient budget */
+	cbk_op *op;
+} ScanOp;
+
+static sqInt scanFinishFor(int64_t opIndex, int result);
+
+/* The buffer of a live scan before each resume (VM stack): still a mutable
+   WordArray large enough for the records */
+static int
+scanDestinationsValid(const void *state, int64_t buffers, int64_t wideProto)
+{
+	const ScanOp *s = state;
+	sqInt buffer = interpreterProxy->fetchPointerofObject(0, (sqInt)buffers);
+
+	(void)wideProto;
+	return interpreterProxy->isWords(buffer) && !interpreterProxy->isOopImmutable(buffer)
+	       && (size_t)interpreterProxy->byteSizeOf(buffer) >= s->need * 4
+	       && interpreterProxy->isMemberOf(buffer, (char *)"WordArray");
+}
+
+static int64_t
+scanFinish(int64_t opIndex, int result)
+{
+	return (int64_t)scanFinishFor(opIndex, result);
+}
+
+/* destination: the buffer (argument 6); timed: its elapsed time leaves out
+   the image's (DC-31) */
+static const cbk_kind_config scanKind = {
+	"PCRE2 scan", PC_KIT_STACK, sizeof(ScanOp), 1u << 6, 1, scanDestinationsValid, scanFinish
+};
+static const cbk_kind_config *const kitKinds[1] = { &scanKind };
+
+/* CBK_KIT_STACK_BEGIN: the code below runs on the operation's stack (R-K2) */
+
+/* A text of a callout (its string or its mark) in the units of the code */
+static void
+calloutText(cbk_value *v, const void *units, size_t n, int wide, uint32_t mode)
+{
+	if (units == NULL) {
+		v->kind = CBK_NIL;
+		return;
+	}
+	v->kind = wide ? CBK_UCS4 : mode == PC_MODE_UTF8 ? CBK_UTF8 : CBK_LATIN1;
+	v->u.s.p = units;
+	v->u.s.n = n;
+}
+
+static void
+intOf(cbk_value *v, int64_t i)
+{
+	v->kind = CBK_INT;
+	v->u.i = i;
+}
+
+/* A callout: the request {number. string or nil. position. start of the
+   match. capture top. capture last. offsets (an Array of 2 x capture top
+   Integers, -1 unset). mark or nil. pattern position. next item length.
+   flags}, offsets in code units; the answer clamped to int32 */
+static int
+scanCallout(void *ctx, const pc_callout *c)
+{
+	ScanOp *s = ctx;
+	cbk_value args[11], answer;
+	int64_t local[PC_LOCAL_INTS], *ints = local;
+	uint32_t n = 2 * c->captureTop, i;
+	int rc;
+
+	if (n > PC_LOCAL_INTS && (ints = pc_scratch((size_t)n * sizeof *ints)) == NULL) {
+		return PC_ERROR_CALLOUT;
+	}
+	for (i = 0; i < n; i++) {
+		ints[i] = c->ovector[i] == SIZE_MAX ? -1 : (int64_t)c->ovector[i];
+	}
+	intOf(&args[0], c->number);
+	calloutText(&args[1], c->string, c->stringLength, c->wide, s->mode);
+	intOf(&args[2], (int64_t)c->position);
+	intOf(&args[3], (int64_t)c->startMatch);
+	intOf(&args[4], c->captureTop);
+	intOf(&args[5], c->captureLast);
+	args[6].kind = CBK_INTS;
+	args[6].u.s.p = ints;
+	args[6].u.s.n = n;
+	calloutText(&args[7], c->mark, c->markLength, c->wide, s->mode);
+	intOf(&args[8], (int64_t)c->patternPosition);
+	intOf(&args[9], (int64_t)c->nextItemLength);
+	intOf(&args[10], c->flags);
+	rc = cbk_call(s->op, PC_CALLOUT_TAG, args, 11, CBK_ACCEPT(CBK_INT), &answer);
+	if (ints != local) {
+		pc_scratch_free(ints);
+	}
+	if (rc != CBK_OK) {
+		return PC_ERROR_CALLOUT;
+	}
+	return answer.u.i < INT32_MIN ? INT32_MIN : answer.u.i > INT32_MAX ? INT32_MAX : (int)answer.u.i;
+}
+
+static int
+scanBody(cbk_op *op, void *state)
+{
+	ScanOp *s = state;
+	size_t bytes = s->text.length * s->unitBytes;
+	sqInt buffer;
+
+	s->op = op;
+	/* the copy and the records count against the transient budget, as the
+	   widened and guarded copies of a scan do (agy's review of workflow 5,
+	   cbkit A8) */
+	if (!pc_scratch_fits(bytes + s->need * sizeof *s->records)) {
+		s->copy = s->records = NULL;
+		s->budget = 1;
+	} else {
+		s->copy = pc_scratch(bytes);
+		s->records = pc_scratch(s->need * sizeof *s->records);
+	}
+	if (s->copy == NULL || s->records == NULL) {
+		/* PCRE2_ERROR_NOMEMORY, before anything is matched: a header of no
+		   records (never the records of an earlier call) is the answer's */
+		s->status = -48;
+		buffer = cbk_destination(op, 0);
+		if (!cbk_aborting(op) && interpreterProxy->isWords(buffer)
+		    && (size_t)interpreterProxy->byteSizeOf(buffer) >= PC_HEADER_WORDS * 4) {
+			uint32_t *header = interpreterProxy->firstIndexableField(buffer);
+
+			memset(header, 0, PC_HEADER_WORDS * 4);
+			header[1] = (uint32_t)s->from;
+			header[3] = s->max != 0 ? (uint32_t)((s->need - PC_HEADER_WORDS) / (2 * (size_t)s->max)) : 0;
+			header[4] = s->budget ? PC_H_BUDGET : 0;
+			s->written = 1;
+		}
+	} else {
+		if (bytes != 0) {
+			memcpy(s->copy, s->text.units, bytes);
+		}
+		s->text.units = s->copy;        /* (the object is not read again) */
+		s->status = pc_scan_callouts(s->handle, &s->text, s->from, s->options, s->lim, s->max, s->headerIn,
+		                             s->records, s->need, scanCallout, s);
+		/* the records into the buffer here, where no block runs before the
+		   end (scanDestinationsValid accepted it at the last resume) */
+		buffer = cbk_destination(op, 0);
+		if (!cbk_aborting(op) && !isMisuse(s->status) && interpreterProxy->isWords(buffer)
+		    && (size_t)interpreterProxy->byteSizeOf(buffer) >= s->need * 4) {
+			uint64_t image = cbk_image_us(op);
+
+			/* header [7]: the time of the call in PCRE2, the image's left out */
+			s->records[7] = s->records[7] > image ? s->records[7] - (uint32_t)(image > UINT32_MAX ? UINT32_MAX : image) : 0;
+			memcpy(interpreterProxy->firstIndexableField(buffer), s->records, s->need * 4);
+			s->written = 1;
+		}
+	}
+	pc_scratch_free(s->records);
+	pc_scratch_free(s->copy);
+	s->records = NULL;
+	s->copy = NULL;
+	return 0;
+}
+
+/* CBK_KIT_STACK_END */
+
+/* The end of a scan with callouts (VM stack): its answer */
+static sqInt
+scanFinishFor(int64_t opIndex, int result)
+{
+	ScanOp *f = cbk_state(cbk_finished());
+	int status = f->status, written = f->written;
+
+	(void)opIndex;
+	(void)result;
+	if (isMisuse(status)) {
+		cbk_release();
+		return failEngine(status);
+	}
+	if (!written) {
+		/* the buffer refused at the end: the op keeps its id, the image
+		   signals the kit's error */
+		cbk_release_refused();
+		return fail(PrimErrBadArgument);
+	}
+	cbk_release();
+	sliceOver(status);
+	return answerInteger(status);
+}
+
 /*	PCRE2Primitives class>>primScan: handle subject: subject from: start
 		options: matchOptions limits: limitsWords max: maxMatches into: buffer
 	<primitive: 'primitiveScan' module: 'PCRE2Plugin' error: ec>
@@ -674,6 +947,130 @@ primitiveScan(void)
 	}
 	sliceOver(status);
 	return answerInteger(status);
+}
+
+/*	PCRE2Primitives class>>primScan: handle subject: subject from: start
+		options: matchOptions limits: limitsWords max: maxMatches into: buffer
+		op: anOperation
+	<primitive: 'primitiveScanCallouts' module: 'PCRE2Plugin' error: ec>
+	primitiveScan's scan (the same arguments, checked in the same order)
+	whose callouts ask the image, as an operation of the callback kit
+	(anOperation, a CallbackKitOperation, run by its run:; Phase 2 SPEC
+	4.5, DC-7): the primitive answers the op while a callout waits for its
+	answer (the scan with callouts above).  A primitive of its own (agy's
+	review of workflow 5, cbkit A2): primitiveScan, the eager scan, keeps
+	its code and its accessor depth 0. */
+EXPORT(sqInt)
+primitiveScanCallouts(void)
+{
+	Units subject, limits, buffer;
+	uint32_t lim[PC_LIMIT_WORDS], headerIn[PC_HEADER_WORDS], options, pairs;
+	sqInt start, max, op;
+	size_t from, need;
+	int64_t handle;
+	pc_text text;
+	int width, status, mode;
+	ScanOp s;
+	int r;
+
+	if (interpreterProxy->methodArgumentCount() != 8) {
+		return fail(PrimErrBadNumArgs);
+	}
+	op = interpreterProxy->stackValue(0);
+	if (!handleAt(7, &handle, &width, &pairs)) {
+		return 0;
+	}
+	if (op == interpreterProxy->nilObject()) {
+		return fail(PrimErrBadArgument);
+	}
+	if (cbk_op_id(op) != 0) {
+		/* the resend of a live scan: its other arguments are the first
+		   send's, kept by the operation (the kit's resume skips even this) */
+		memset(&s, 0, sizeof s);
+		if ((status = (int)cbk_run(&scanKind, 0, (uint64_t)handle, scanBody, &s, &r)) == CBK_RUN_FAILED) {
+			return 0;
+		}
+		return status == CBK_RUN_PENDING ? cbk_return_pending(0) : scanFinishFor(0, r);
+	}
+	if (!wordArrayOf(interpreterProxy->stackValue(1), PC_HEADER_WORDS, &buffer)
+	    || !sameWordArrayOf(interpreterProxy->stackValue(3), PC_LIMIT_WORDS, &buffer, &limits)
+	    || !textUnitsOf(interpreterProxy->stackValue(6), 0, &subject)
+	    || buffer.oop == subject.oop || buffer.oop == limits.oop
+	    || (width == 8 && subject.words)
+	    || op == buffer.oop || op == subject.oop || op == limits.oop) {
+		return fail(PrimErrBadArgument);
+	}
+	if (!smallIntegerAt(5, &start) || !wordAt(4, &options) || !smallIntegerAt(2, &max)
+	    || max < 1 || max > PC_MAX_MATCHES) {
+		return fail(PrimErrBadArgument);
+	}
+	/* out of range: the engine answers PC_E_RANGE after its other checks */
+	from = start < 0 || (usqInt)start > subject.units ? SIZE_MAX : (size_t)start;
+	memcpy(lim, limits.base, sizeof lim);
+	memcpy(headerIn, buffer.base, sizeof headerIn);
+	text = textOf(&subject);
+	if ((status = pc_scan_check(handle, &text, from, options, lim, (uint32_t)max, headerIn, &need)) != 0) {
+		return failEngine(status);
+	}
+	if (interpreterProxy->isOopImmutable(buffer.oop)) {
+		return fail(PrimErrNoModification);
+	}
+	if (buffer.units < need) {
+		return fail(PrimErrBadArgument);
+	}
+	/* a scan with callouts: one operation of the kit */
+	memset(&s, 0, sizeof s);
+	s.handle = handle;
+	s.text = text;
+	s.unitBytes = text.wide ? 4 : 1;
+	s.from = from;
+	s.need = need;
+	s.options = options;
+	s.max = (uint32_t)max;
+	pc_handle_info(handle, &width, &mode, &pairs);
+	s.mode = (uint32_t)mode;
+	memcpy(s.lim, lim, sizeof lim);
+	memcpy(s.headerIn, headerIn, sizeof headerIn);
+	if ((status = (int)cbk_run(&scanKind, 0, (uint64_t)handle, scanBody, &s, &r)) == CBK_RUN_FAILED) {
+		return 0;
+	}
+	return status == CBK_RUN_PENDING ? cbk_return_pending(0) : scanFinishFor(0, r);
+}
+
+/*	PCRE2Primitives class>>primCalloutEnumerate: handle into: words
+	<primitive: 'primitiveCalloutEnumerate' module: 'PCRE2Plugin' error: ec>
+	The callouts of the code (pcre2_callout_enumerate; no callback into the
+	image), 5 words each in words (a mutable WordArray, exactly): number
+	(255 automatic, 0 a string callout), the offset of the string in the
+	pattern (16rFFFFFFFF for a numbered callout), its length, the pattern
+	position, the next item's length.  Answer how many callouts there are
+	(more than words holds: call again with a larger one). */
+EXPORT(sqInt)
+primitiveCalloutEnumerate(void)
+{
+	Units words;
+	uint32_t pairs;
+	int64_t handle;
+	size_t count;
+	int width, status;
+
+	if (interpreterProxy->methodArgumentCount() != 2) {
+		return fail(PrimErrBadNumArgs);
+	}
+	if (!handleAt(1, &handle, &width, &pairs)) {
+		return 0;
+	}
+	if (!wordArrayOf(interpreterProxy->stackValue(0), 0, &words)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (interpreterProxy->isOopImmutable(words.oop)) {
+		return fail(PrimErrNoModification);
+	}
+	status = pc_callout_enumerate(handle, words.base, words.units / 5, &count);
+	if (status != 0) {
+		return failEngine(status);
+	}
+	return answerInteger((int64_t)count);
 }
 
 /*	PCRE2Primitives class>>primSubstitute: handle subject: subject
@@ -910,6 +1307,10 @@ static char _m[] = "PCRE2Plugin";
 void* PCRE2Plugin_exports[][3] = {
 	{(void*)_m, "getModuleName", (void*)getModuleName},
 	{(void*)_m, "initialiseModule", (void*)initialiseModule},
+	{(void*)_m, "primitiveCallbackClose\000\000", (void*)primitiveCallbackClose},
+	{(void*)_m, "primitiveCallbackInfo\000\000", (void*)primitiveCallbackInfo},
+	{(void*)_m, "primitiveCallbackResume\000\002", (void*)primitiveCallbackResume},
+	{(void*)_m, "primitiveCalloutEnumerate\000\000", (void*)primitiveCalloutEnumerate},
 	{(void*)_m, "primitiveCompile\000\000", (void*)primitiveCompile},
 	{(void*)_m, "primitiveErrorMessage\000\000", (void*)primitiveErrorMessage},
 	{(void*)_m, "primitiveFree\000\000", (void*)primitiveFree},
@@ -917,6 +1318,7 @@ void* PCRE2Plugin_exports[][3] = {
 	{(void*)_m, "primitiveInfo\000\000", (void*)primitiveInfo},
 	{(void*)_m, "primitiveNameTable\000\000", (void*)primitiveNameTable},
 	{(void*)_m, "primitiveScan\000\000", (void*)primitiveScan},
+	{(void*)_m, "primitiveScanCallouts\000\002", (void*)primitiveScanCallouts},
 	{(void*)_m, "primitiveSetBudgets\000\000", (void*)primitiveSetBudgets},
 	{(void*)_m, "primitiveStatistics\000\000", (void*)primitiveStatistics},
 	{(void*)_m, "primitiveSubstitute\000\000", (void*)primitiveSubstitute},
@@ -929,6 +1331,10 @@ void* PCRE2Plugin_exports[][3] = {
 
 #else /* ifdef SQUEAK_BUILTIN_PLUGIN */
 
+EXPORT(signed char) primitiveCallbackCloseAccessorDepth = 0;
+EXPORT(signed char) primitiveCallbackInfoAccessorDepth = 0;
+EXPORT(signed char) primitiveCallbackResumeAccessorDepth = 2;
+EXPORT(signed char) primitiveCalloutEnumerateAccessorDepth = 0;
 EXPORT(signed char) primitiveCompileAccessorDepth = 0;
 EXPORT(signed char) primitiveErrorMessageAccessorDepth = 0;
 EXPORT(signed char) primitiveFreeAccessorDepth = 0;
@@ -936,6 +1342,7 @@ EXPORT(signed char) primitiveFreeAllAccessorDepth = 0;
 EXPORT(signed char) primitiveInfoAccessorDepth = 0;
 EXPORT(signed char) primitiveNameTableAccessorDepth = 0;
 EXPORT(signed char) primitiveScanAccessorDepth = 0;
+EXPORT(signed char) primitiveScanCalloutsAccessorDepth = 2;
 EXPORT(signed char) primitiveSetBudgetsAccessorDepth = 0;
 EXPORT(signed char) primitiveStatisticsAccessorDepth = 0;
 EXPORT(signed char) primitiveSubstituteAccessorDepth = 0;

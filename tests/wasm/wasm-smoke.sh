@@ -329,7 +329,8 @@ on the host: written by Pharo' s4
     # ZipPlugin when it turns FEATURE_PLUGIN_ZIP on,
     # MD5Plugin when it turns FEATURE_PLUGIN_MD5 on, AsyncJobsPlugin when
     # it turns FEATURE_ASYNC_JOBS on, ZstdPlugin when it turns
-    # FEATURE_PLUGIN_ZSTD on, CairoPlugin
+    # FEATURE_PLUGIN_ZSTD on, CallbackKitTestPlugin when it turns
+    # FEATURE_PLUGIN_CALLBACKKIT_TEST on, CairoPlugin
     # when it turns FEATURE_PLUGIN_CAIRO on and its PHARO_CAIRO_PLUGIN_BUILT
     # is not OFF (WASM_CAIRO=OFF leaves the plugin out whatever the cached
     # option says) (never SurfacePlugin, which cmake/plugins.cmake leaves out
@@ -380,6 +381,9 @@ on the host: written by Pharo' s4
     fi
     if grep -Eiq '^FEATURE_PLUGIN_ZSTD:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
 	modules=$((modules + 1))
+    fi
+    if grep -Eiq '^FEATURE_PLUGIN_CALLBACKKIT_TEST:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
+	modules=$((modules + 1))	# the CallbackKitTestPlugin (every operation refused: no backend)
     fi
     if grep -Eiq '^FEATURE_PLUGIN_CAIRO:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null \
 	&& ! grep -Eiq '^PHARO_CAIRO_PLUGIN_BUILT:INTERNAL=(OFF|FALSE|NO|N|0)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then

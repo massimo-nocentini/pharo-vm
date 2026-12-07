@@ -39,7 +39,8 @@
 //     FEATURE_PLUGIN_ZIP on, MD5Plugin when it turns
 //     FEATURE_PLUGIN_MD5 on, AsyncJobsPlugin when it turns
 //     FEATURE_ASYNC_JOBS on, ZstdPlugin when it turns FEATURE_PLUGIN_ZSTD
-//     on, and CairoPlugin
+//     on, CallbackKitTestPlugin when it turns
+//     FEATURE_PLUGIN_CALLBACKKIT_TEST on, and CairoPlugin
 //     when it turns FEATURE_PLUGIN_CAIRO on and its PHARO_CAIRO_PLUGIN_BUILT
 //     is not OFF (a build without pharo_cairo, WASM_CAIRO=OFF, leaves the
 //     plugin out whatever the cached option says); never
@@ -468,6 +469,9 @@ function audit(js, srcdir, prims) {
     // (the ZstdPlugin: zstd 1.6.0 on the asynchronous jobs; lane 90)
     if (/^FEATURE_PLUGIN_ZSTD:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('ZstdPlugin');
+    // (the CallbackKitTestPlugin: the callback kit's test vehicle, every operation refused on wasm)
+    if (/^FEATURE_PLUGIN_CALLBACKKIT_TEST:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('CallbackKitTestPlugin');
     if (/^FEATURE_PLUGIN_CAIRO:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText)
         && !/^PHARO_CAIRO_PLUGIN_BUILT:INTERNAL=(OFF|FALSE|NO|N|0)$/mi.test(cacheText))
         expected.add('CairoPlugin');

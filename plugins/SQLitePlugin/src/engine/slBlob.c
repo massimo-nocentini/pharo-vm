@@ -120,6 +120,14 @@ sl_backup_step(int64_t backup, int64_t pages, sl_backup_info *out)
 	}
 	start = sl_clock_us();
 	s = &sl_slots[index];
+	if (!s->finished && (sl_conn_restricted(sl_conn_of((uint32_t)index)) != 0
+	                     || sl_conn_restricted(sl_slots[s->parentB - 1].obj) != 0)) {
+		/* the authorizer or progress block of either connection runs: a
+		   step reads the source and writes the destination (SQLite's rule,
+		   R-K6) */
+		SL_LEAVE();
+		return SL_E_BUSY;
+	}
 	if (s->finished) {           /* finished by an earlier step: its answer again */
 		out->remaining = s->backupRemaining;
 		out->pageCount = s->backupPages;
@@ -197,6 +205,9 @@ blobFor(int64_t blob, int64_t offset, int64_t count, sl_conn **c)
 		return SL_E_RANGE;
 	}
 	*c = sl_conn_of((uint32_t)index);
+	if ((*c)->restricted != 0) {
+		return SL_E_BUSY;        /* its connection's authorizer or progress block runs (R-K6) */
+	}
 	return (*c)->backupDestinations != 0 ? SL_BACKUP_DESTINATION : index;
 }
 
@@ -252,6 +263,10 @@ sl_blob_info(int64_t blob, int reopen, int64_t rowid, int *reopenCode, int64_t *
 	}
 	if (reopen) {
 		c = sl_conn_of((uint32_t)index);
+		if (c->restricted != 0) {
+			SL_LEAVE();
+			return SL_E_BUSY;    /* a reopen runs a statement (R-K6) */
+		}
 		if (c->backupDestinations != 0) {
 			SL_LEAVE();
 			return SL_BACKUP_DESTINATION;

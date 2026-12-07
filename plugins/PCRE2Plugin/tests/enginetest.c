@@ -264,7 +264,8 @@ static const uint32_t compileAllowed[] = {
 	PCRE2_DUPNAMES, PCRE2_EXTENDED, PCRE2_FIRSTLINE, PCRE2_MATCH_UNSET_BACKREF, PCRE2_MULTILINE,
 	PCRE2_NEVER_UCP, PCRE2_NO_AUTO_CAPTURE, PCRE2_NO_AUTO_POSSESS, PCRE2_NO_DOTSTAR_ANCHOR,
 	PCRE2_NO_START_OPTIMIZE, PCRE2_UCP, PCRE2_UNGREEDY, PCRE2_ALT_CIRCUMFLEX, PCRE2_ALT_VERBNAMES,
-	PCRE2_EXTENDED_MORE, PCRE2_LITERAL, PCRE2_ALT_EXTENDED_CLASS, PCRE2_ENDANCHORED, PCRE2_ANCHORED
+	PCRE2_EXTENDED_MORE, PCRE2_LITERAL, PCRE2_ALT_EXTENDED_CLASS, PCRE2_ENDANCHORED, PCRE2_ANCHORED,
+	PCRE2_AUTO_CALLOUT
 };
 
 static const uint32_t extraAllowed[] = {
@@ -3005,6 +3006,387 @@ testStack(int measure)
 }
 
 
+/*** Callouts (Phase 2 SPEC 4.5, WP-D6) ***/
+
+#define CO_MAX 256
+
+/* What the callout function saw, and what it answers */
+typedef struct {
+	int n;
+	uint32_t number[CO_MAX], captureTop[CO_MAX], captureLast[CO_MAX], flags[CO_MAX];
+	size_t position[CO_MAX], startMatch[CO_MAX], patternPosition[CO_MAX], nextItemLength[CO_MAX];
+	size_t ovector[CO_MAX][6];
+	char string[CO_MAX][16], mark[CO_MAX][16];
+	int answerAt, answer;        /* the answer-th call (1-based) answers answer, every other 0 */
+	int64_t nested;              /* a code to scan inside the callout (0: none) */
+	int nestedStatus;
+	uint32_t nestedCount;
+} Trace;
+
+static void
+textInto(char *dst, const void *units, size_t n, int wide)
+{
+	size_t i;
+
+	for (i = 0; i < n && i < 15; i++) {
+		dst[i] = wide ? (char)((const uint32_t *)units)[i] : ((const char *)units)[i];
+	}
+	dst[i] = 0;
+}
+
+static int
+traceCallout(void *ctx, const pc_callout *c)
+{
+	Trace *t = ctx;
+	int k = t->n;
+
+	if (k < CO_MAX) {
+		uint32_t i;
+
+		t->number[k] = c->number;
+		t->position[k] = c->position;
+		t->startMatch[k] = c->startMatch;
+		t->captureTop[k] = c->captureTop;
+		t->captureLast[k] = c->captureLast;
+		t->patternPosition[k] = c->patternPosition;
+		t->nextItemLength[k] = c->nextItemLength;
+		t->flags[k] = c->flags;
+		for (i = 0; i < 6; i++) {
+			t->ovector[k][i] = i < 2 * c->captureTop ? c->ovector[i] : (size_t)-2;
+		}
+		t->string[k][0] = t->mark[k][0] = 0;
+		if (c->string != NULL) {
+			textInto(t->string[k], c->string, c->stringLength, c->wide);
+		}
+		if (c->mark != NULL) {
+			textInto(t->mark[k], c->mark, c->markLength, c->wide);
+		}
+	}
+	t->n++;
+	if (t->nested != 0) {
+		/* a scan of the engine inside the callout: its own state */
+		uint32_t hdr[12];
+		Matches m;
+
+		memset(&m, 0, sizeof m);
+		t->nestedStatus = scanOnce(t->nested, &(pc_text){ "x1x2", 4, 0, 0, 0 }, 0, 0, limitsDefault, 16, hdr, &m);
+		t->nestedCount = hdr[0];
+		mfree(&m);
+	}
+	return t->n == t->answerAt ? t->answer : 0;
+}
+
+/* every match of h in s through pc_scan_callouts, max per call; the status */
+static int
+calloutScan(int64_t h, const pc_text *s, uint32_t noJit, uint32_t max, Trace *t, Matches *into)
+{
+	uint32_t limits[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, headerIn[12] = { 0 }, pairs = 1;
+	uint32_t *buf;
+	size_t start = 0, units;
+	int width, mode, status;
+
+	limits[5] = noJit ? PC_L_NOJIT : 0;
+	if (pc_handle_info(h, &width, &mode, &pairs) != 0) {
+		return PC_E_NOTFOUND;
+	}
+	units = 12 + (size_t)max * 2 * pairs;
+	buf = xmalloc(units * sizeof *buf);
+	for (;;) {
+		uint32_t i;
+
+		status = pc_scan_callouts(h, s, start, headerIn[2], limits, max, headerIn, buf, units, traceCallout, t);
+		if (status < 0 && status > -1000 && into != NULL) {
+			/* (the matches before the error are delivered) */
+		}
+		if (status <= -1000) {
+			break;
+		}
+		for (i = 0; into != NULL && i < buf[0]; i++) {
+			mput(into, buf + 12 + (size_t)i * 2 * pairs, pairs);
+		}
+		check(!(buf[4] & PC_H_WINDOWS), "callouts: never windowed");
+		if (status != PC_FULL && status != PC_INCOMPLETE) {
+			break;
+		}
+		start = buf[1];
+		headerIn[2] = buf[2];
+	}
+	free(buf);
+	return status;
+}
+
+static int64_t
+calloutCode(const char *pattern, int mode, uint32_t options)
+{
+	uint32_t info[16], w[64];
+	pc_text p = mode >= 2 ? wideOf(pattern, w) : bytes(pattern);
+	int64_t h = comp(&p, mode, options, 1, info);
+
+	check(isHandle(h), "callouts: %s compiles (%lld)", pattern, (long long)h);
+	return h;
+}
+
+static void
+testCallouts(void)
+{
+	Trace t, u;
+	Matches m;
+	int64_t h, inner;
+	int status, mode, k;
+	uint32_t w[64];
+	size_t i;
+
+	/* a numbered callout at the end of each word */
+	for (mode = 0; mode < 4; mode++) {
+		pc_text s = mode >= 2 ? wideOf("ab cd", w) : bytes("ab cd");
+
+		h = calloutCode("\\w+(?C1)", mode, 0);
+		memset(&t, 0, sizeof t);
+		memset(&m, 0, sizeof m);
+		status = calloutScan(h, &s, 0, 16, &t, &m);
+		check(status == PC_END && m.n == 4 && m.u[0] == 0 && m.u[1] == 2 && m.u[2] == 3 && m.u[3] == 5,
+		      "callouts mode %d: \\w+(?C1) finds ab and cd (%d, %zu)", mode, status, m.n);
+		check(t.n == 2 && t.number[0] == 1 && t.startMatch[0] == 0 && t.position[0] == 2 && t.startMatch[1] == 3
+		      && t.position[1] == 5 && t.string[0][0] == 0 && t.captureTop[0] == 1,
+		      "callouts mode %d: two callouts, number 1, at 2 and 5 (%d)", mode, t.n);
+		/* the same sequence by the interpreter */
+		memset(&u, 0, sizeof u);
+		status = calloutScan(h, &s, 1, 16, &u, NULL);
+		check(status == PC_END && u.n == t.n && memcmp(u.position, t.position, sizeof t.position) == 0
+		      && memcmp(u.startMatch, t.startMatch, sizeof t.startMatch) == 0,
+		      "callouts mode %d: the interpreter gives the JIT's sequence", mode);
+		mfree(&m);
+		pc_free(h);
+	}
+	/* > 0: fail here; no match starts at 0, the next start goes on */
+	h = calloutCode("\\w(?C1)", 0, 0);
+	memset(&t, 0, sizeof t);
+	t.answerAt = 1;
+	t.answer = 1;
+	memset(&m, 0, sizeof m);
+	status = calloutScan(h, &(pc_text){ "abc", 3, 0, 0, 0 }, 0, 16, &t, &m);
+	check(status == PC_END && m.n == 4 && m.u[0] == 1 && m.u[1] == 2 && m.u[2] == 2 && t.n == 3 && t.position[1] == 2,
+	      "callouts: answer 1 fails the match at 0 (%d, %zu, %d callouts)", status, m.n, t.n);
+	mfree(&m);
+	pc_free(h);
+	h = calloutCode("\\w+(?C1)", 0, 0);
+	/* < 0: the scan ends with that code; the matches before it are kept */
+	memset(&t, 0, sizeof t);
+	t.answerAt = 2;
+	t.answer = PC_ERROR_CALLOUT;
+	memset(&m, 0, sizeof m);
+	status = calloutScan(h, &(pc_text){ "ab cd ef", 8, 0, 0, 0 }, 0, 16, &t, &m);
+	check(status == PC_ERROR_CALLOUT && t.n == 2, "callouts: -37 ends the scan (%d)", status);
+	mfree(&m);
+	/* every match by the JIT and by the interpreter, with a match per call */
+	memset(&t, 0, sizeof t);
+	memset(&u, 0, sizeof u);
+	status = calloutScan(h, &(pc_text){ "a bb ccc dddd", 13, 0, 0, 0 }, 0, 1, &t, NULL);
+	k = calloutScan(h, &(pc_text){ "a bb ccc dddd", 13, 0, 0, 0 }, 1, 1, &u, NULL);
+	check(status == PC_END && k == PC_END && t.n == 4 && u.n == 4 && memcmp(t.position, u.position, sizeof t.position) == 0,
+	      "callouts: one match per call, JIT and interpreter alike (%d %d)", t.n, u.n);
+	pc_free(h);
+	/* a string callout, captures, a mark */
+	h = calloutCode("(*MARK:mk)(a)(b)(?C\"tag\")c", 0, 0);
+	memset(&t, 0, sizeof t);
+	status = calloutScan(h, &(pc_text){ "xabc", 4, 0, 0, 0 }, 0, 16, &t, NULL);
+	check(status == PC_END && t.n == 1 && t.number[0] == 0 && strcmp(t.string[0], "tag") == 0 && t.captureTop[0] == 3
+	      && t.captureLast[0] == 2 && t.ovector[0][2] == 1 && t.ovector[0][3] == 2 && t.ovector[0][4] == 2
+	      && t.ovector[0][5] == 3 && strcmp(t.mark[0], "mk") == 0 && t.position[0] == 3,
+	      "callouts: string \"tag\", captures 1-2 and 2-3, mark mk (%d %d '%s' '%s')", status, t.n, t.string[0], t.mark[0]);
+	pc_free(h);
+	/* automatic callouts: one before each item, number 255 */
+	h = calloutCode("ab", 0, PCRE2_AUTO_CALLOUT);
+	memset(&t, 0, sizeof t);
+	status = calloutScan(h, &(pc_text){ "ab", 2, 0, 0, 0 }, 0, 16, &t, NULL);
+	check(status == PC_END && t.n == 3 && t.number[0] == 255 && t.patternPosition[0] == 0 && t.patternPosition[1] == 1
+	      && t.patternPosition[2] == 2 && t.nextItemLength[2] == 0, "callouts: AUTO_CALLOUT before a, b and the end (%d)", t.n);
+	{
+		uint32_t e[5 * 8];
+		size_t count;
+
+		check(pc_callout_enumerate(h, e, 8, &count) == 0 && count == 3 && e[0] == 255 && e[3] == 0 && e[5 + 3] == 1,
+		      "callouts: enumerate the automatic ones (%zu)", count);
+	}
+	pc_free(h);
+	h = calloutCode("a(?C7)b(?C\"s\")", 0, 0);
+	{
+		uint32_t e[5 * 8];
+		size_t count;
+
+		check(pc_callout_enumerate(h, e, 8, &count) == 0 && count == 2 && e[0] == 7 && e[1] == PC_UNSET32
+		      && e[5] == 0 && e[5 + 2] == 1 && e[5 + 1] != PC_UNSET32, "callouts: enumerate 7 and \"s\" (%zu)", count);
+		check(pc_callout_enumerate(h, e, 1, &count) == 0 && count == 2, "callouts: enumerate counts past cap");
+	}
+	pc_free(h);
+	check(pc_callout_enumerate(INT64_C(1) << 56, w, 1, &i) == PC_E_NOTFOUND, "callouts: enumerate a stale handle");
+	/* a scan of the engine inside a callout: both answer as alone */
+	h = calloutCode("\\w+(?C1)", 0, 0);
+	inner = calloutCode("\\d", 0, 0);
+	memset(&t, 0, sizeof t);
+	t.nested = inner;
+	memset(&m, 0, sizeof m);
+	status = calloutScan(h, &(pc_text){ "ab cd", 5, 0, 0, 0 }, 0, 16, &t, &m);
+	check(status == PC_END && m.n == 4 && t.n == 2 && t.nestedStatus == PC_END && t.nestedCount == 2,
+	      "callouts: a nested scan inside the callout (%d, %zu, %d, %u)", status, m.n, t.nestedStatus, t.nestedCount);
+	mfree(&m);
+	pc_free(inner);
+	pc_free(h);
+	check(pc_scan_callouts(INT64_C(1) << 56, &(pc_text){ "a", 1, 0, 0, 0 }, 0, 0, limitsDefault, 1, (uint32_t[12]){ 0 },
+	                       w, 64, traceCallout, &t) == PC_E_NOTFOUND, "callouts: a stale handle");
+	check(pc_scan_callouts(INT64_C(1) << 56, &(pc_text){ "a", 1, 0, 0, 0 }, 0, 0, limitsDefault, 1, (uint32_t[12]){ 0 },
+	                       w, 64, NULL, &t) == PC_E_OPTION, "callouts: no function");
+	printf("-- callouts: numbered, string, automatic, enumerate, nested, JIT = interpreter\n");
+}
+
+/* What a callout does to the codes while its scan is suspended (agy's
+   review of workflow 5, cbkit A1), and the answers that would pass for
+   something else (A5) */
+typedef struct {
+	int what;                    /* 1 compile 200 codes, 2 free the scan's code, 3 free every code, 4 answer `answer` */
+	int calls, answer;
+	int64_t self;
+	int64_t made[200];
+	int nMade;
+} Lifetime;
+
+static int
+lifetimeCallout(void *ctx, const pc_callout *c)
+{
+	Lifetime *l = ctx;
+	uint32_t info[16];
+	int k;
+
+	(void)c;
+	l->calls++;
+	if (l->calls != 1) {
+		return 0;
+	}
+	switch (l->what) {
+	case 1:
+		for (k = 0; k < 200; k++) {
+			char pattern[16];
+			pc_text p;
+
+			snprintf(pattern, sizeof pattern, "x%dy", k);
+			p = bytes(pattern);
+			l->made[l->nMade++] = comp(&p, 0, 0, 1, info);
+		}
+		return 0;
+	case 2:
+		pc_free(l->self);
+		for (k = 0; k < 20; k++) {
+			pc_text p = bytes("zzzz(z)");
+
+			l->made[l->nMade++] = comp(&p, 0, 0, 1, info);
+		}
+		return 0;
+	case 3:
+		pc_free_all();
+		for (k = 0; k < 20; k++) {
+			pc_text p = bytes("yyyy(y)");
+
+			l->made[l->nMade++] = comp(&p, 0, 0, 1, info);
+		}
+		return 0;
+	default:
+		return l->answer;
+	}
+}
+
+static int
+lifetimeScan(int64_t h, uint32_t noJit, Lifetime *l, uint32_t *buf, size_t units)
+{
+	uint32_t limits[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, headerIn[12] = { 0 };
+
+	limits[5] = noJit ? PC_L_NOJIT : 0;
+	return pc_scan_callouts(h, &(pc_text){ "one two three four", 18, 0, 0, 0 }, 0, 0, limits, 16, headerIn, buf, units,
+	                        lifetimeCallout, l);
+}
+
+static void
+testCalloutLifetimes(void)
+{
+	static const int answers[] = { -1, -2, -1001, -1003, -1006 };
+	uint32_t buf[12 + 16 * 2 * 3];
+	Lifetime l;
+	int64_t h;
+	int status, k, width, mode;
+	uint32_t noJit, pairs;
+	size_t live;
+
+	/* a fresh table of 64 slots, so that the compiles in the callout grow it */
+	pc_shutdown();
+	pc_init(UINT64_C(0xC0FFEE) + 1);
+	for (noJit = 0; noJit < 2; noJit++) {
+		/* the table grows from 64 slots while the scan is suspended (its
+		   array moves) */
+		{
+			uint64_t st[PC_STAT_SLOTS];
+
+			pc_stats(st);
+			check(st[0] == 0, "callouts: no live code before (%llu)", (unsigned long long)st[0]);
+		}
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		memset(&l, 0, sizeof l);
+		l.what = 1;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == PC_END && buf[0] == 2 && buf[3] == 3 && buf[12] == 0 && buf[13] == 7 && buf[18] == 8
+		      && buf[19] == 18 && l.nMade == 200 && isHandle(l.made[199]),
+		      "callouts (jit %d): 200 codes compiled in a callout, the scan goes on (%d, %u)", !noJit, status, buf[0]);
+		for (k = 0; k < l.nMade; k++) {
+			pc_free(l.made[k]);
+		}
+		pc_free(h);
+		/* the scan's own code freed in its callout: freed when the scan ends */
+		live = pc_test_tracker_live();
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		memset(&l, 0, sizeof l);
+		l.what = 2;
+		l.self = h;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == PC_END && buf[0] == 2 && buf[3] == 3 && buf[13] == 7 && buf[19] == 18,
+		      "callouts (jit %d): the scan's code freed in its callout, the scan goes on (%d, %u)", !noJit, status,
+		      buf[0]);
+		check(pc_handle_info(h, &width, &mode, &pairs) == PC_E_NOTFOUND, "callouts: the freed code's handle is stale");
+		for (k = 0; k < l.nMade; k++) {
+			pc_free(l.made[k]);
+		}
+		check(pc_test_tracker_live() == live, "callouts (jit %d): the freed code is freed at the end (%zu, was %zu)",
+		      !noJit, pc_test_tracker_live(), live);
+		/* every code freed in a callout */
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		memset(&l, 0, sizeof l);
+		l.what = 3;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == PC_END && buf[0] == 2 && buf[13] == 7 && buf[19] == 18,
+		      "callouts (jit %d): every code freed in a callout, the scan goes on (%d, %u)", !noJit, status, buf[0]);
+		check(pc_handle_info(h, &width, &mode, &pairs) == PC_E_NOTFOUND, "callouts: free-all: the handle is stale");
+		for (k = 0; k < l.nMade; k++) {
+			pc_free(l.made[k]);
+		}
+		check(pc_test_tracker_live() == live, "callouts (jit %d): free-all: freed at the end (%zu, was %zu)", !noJit,
+		      pc_test_tracker_live(), live);
+		/* answers that pcre2_match and the engine answer for something else end the scan as -37 */
+		h = calloutCode("(\\w+)(?C1)\\s+(\\w+)", 0, 0);
+		for (k = 0; k < (int)(sizeof answers / sizeof answers[0]); k++) {
+			memset(&l, 0, sizeof l);
+			l.what = 4;
+			l.answer = answers[k];
+			status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+			check(status == PC_ERROR_CALLOUT && l.calls == 1, "callouts (jit %d): the answer %d ends the scan as -37 (%d)",
+			      !noJit, answers[k], status);
+		}
+		memset(&l, 0, sizeof l);
+		l.what = 4;
+		l.answer = -1000;
+		status = lifetimeScan(h, noJit, &l, buf, sizeof buf / sizeof buf[0]);
+		check(status == -1000, "callouts (jit %d): the answer -1000 ends the scan with it (%d)", !noJit, status);
+		pc_free(h);
+	}
+	printf("-- callouts: codes compiled and freed inside a callout; answers -1, -2, -1001..-1006 as -37\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3064,6 +3446,8 @@ main(int argc, char **argv)
 	testBudgets();
 	testMessages();
 	testUtf8();
+	testCallouts();
+	testCalloutLifetimes();
 	testStack(measure);
 	{
 		uint64_t s[PC_STAT_SLOTS];

@@ -27,6 +27,10 @@
 # define SL_API
 #endif
 
+/* The callback kit's operation (plugins/CallbackKit/include/cbk.h), which
+   the glue passes to the kit calls below; opaque here */
+struct cbk_op;
+
 #define SL_PROTOCOL 1
 #define SL_PLUGIN_VERSION "SQLitePlugin 1.0"
 
@@ -66,7 +70,9 @@ enum {
 	SL_E_OPTION = -1004,    /* an option bit or a number out of range -> PrimErrBadArgument */
 	SL_E_BUFFER = -1005,    /* a destination too small -> PrimErrBadArgument */
 	SL_E_ALIAS = -1006,     /* an output that is also an input -> PrimErrBadArgument */
-	SL_E_NOMEM = -1007      /* no row could be built, the row stays pending -> PrimErrNoMemory (R12) */
+	SL_E_NOMEM = -1007,     /* no row could be built, the row stays pending -> PrimErrNoMemory (R12) */
+	SL_E_BUSY = -1008       /* a handle a kit operation uses (R-K6), or a connection whose authorizer or
+	                           progress block is running -> PrimErrInappropriate */
 };
 
 /* SQLite's storage classes */
@@ -180,11 +186,14 @@ SL_API int64_t sl_set_heap_limit(int64_t bytes);
 SL_API int64_t sl_open(const char *pathUtf8, uint32_t flags, const char *vfs);
 
 /* 1 when a live object was released (a connection with the close cascade of
-   SPEC 3.5), 0 otherwise: never an error, for any value */
+   SPEC 3.5), 0 otherwise, for any value; SL_E_BUSY (nothing released) for
+   a statement a kit operation steps, a connection with a live operation or
+   whose authorizer or progress block runs (R-K6) */
 SL_API int sl_release(int64_t h);
 
 /* Closes every connection (with its cascade) and draws a new nonce, so that
-   every handle is stale afterwards; answers the connections closed */
+   every handle is stale afterwards; answers the connections closed, or
+   SL_E_BUSY (nothing closed) while a kit operation is live */
 SL_API int sl_release_all(void);
 
 /* 0 when h is a live handle of that kind, else SL_E_KIND or SL_E_NOTFOUND */
@@ -348,6 +357,8 @@ typedef int (*sl_row_sink)(void *ctx, const sl_value *row, uint32_t ncols);
    another SQLite code (reset); SL_E_NOMEM when the sink refused the first
    row (pending; the call may be repeated); SL_E_* for misuse. */
 SL_API int sl_fetch(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out);
+SL_API int sl_fetch_op(int64_t stmt, const sl_limits *lim, sl_row_sink sink, void *ctx, sl_fetch_result *out,
+                       struct cbk_op *op);
 /* sqlite3_reset's code (it repeats the last step's error), or
    SL_BACKUP_DESTINATION; clears the pending row, increments the execution;
    with clear also sqlite3_clear_bindings */
@@ -355,6 +366,61 @@ SL_API int sl_reset(int64_t stmt, int clear);
 /* the column count of the next rows (the values array of a fetch holds
    maxRows times it), or SL_E_* */
 SL_API int64_t sl_statement_columns(int64_t stmt);
+
+/*** Callbacks into the image (Phase 2 SPEC 4.5; slCallback.c) ***/
+
+/* A prepare or a fetch that may call back runs as an operation of the
+   callback kit (plugins/CallbackKit/include/cbk.h): on a stack of its own,
+   from which the engine's callbacks (the image's functions, aggregates,
+   collations, authorizer and progress block) ask the image with cbk_call.
+   The glue starts it for a connection that calls back (sl_calls_back) and
+   passes it as op; NULL is today's call.  While an operation is live its
+   statement and its connection are busy (R-K6: SL_E_BUSY for reset, bind,
+   another fetch of the statement, release, release-all).  A callback that
+   runs outside an operation (a non-kit call on such a connection, a
+   changeset apply, a blob open) cannot ask the image: a function answers an
+   error, an aggregate's final NULL, a collation 0 and stops the statement,
+   the authorizer SQLITE_DENY, the progress block is skipped.  (struct
+   cbk_op is declared at the top of this file.) */
+
+enum { SL_FUNC_SCALAR = 0, SL_FUNC_AGGREGATE = 1, SL_FUNC_WINDOW = 2 };
+enum { SL_FUNC_DETERMINISTIC = 1, SL_FUNC_INNOCUOUS = 2, SL_FUNC_FLAGS = 3 };
+/* The first value of an aggregate's request: {what. group id. arguments...};
+   the group id is the int64 >= 1 the engine keeps in the group's
+   sqlite3_aggregate_context (0 for a final or value of a group that saw no
+   row) */
+enum { SL_AGG_STEP = 1, SL_AGG_FINAL = 2, SL_AGG_VALUE = 3, SL_AGG_INVERSE = 4 };
+/* The image's answer of an authorizer request */
+enum { SL_AUTH_OK = 0, SL_AUTH_DENY = 1, SL_AUTH_IGNORE = 2 };
+
+/* sqlite3_create_function_v2 (scalar, aggregate) or
+   sqlite3_create_window_function (window) of name (UTF-8, NUL-terminated)
+   with nArg arguments (-1: any) and flags SL_FUNC_* on db, calling the
+   image's block at registry index tag (>= 1); tag 0 removes the function
+   (every kind).  SQLITE_UTF8, SQLITE_DIRECTONLY unless INNOCUOUS (DC-28).
+   SQLite's code, or SL_E_OPTION (kind, flags, nArg outside -1..1000, tag
+   < 0) or SL_E_*.  The connection calls back from then on. */
+SL_API int sl_create_function(int64_t db, const char *name, int nArg, uint32_t flags, int kind, int32_t tag);
+/* sqlite3_create_collation_v2 of name, SQLITE_UTF8; tag 0 removes it */
+SL_API int sl_create_collation(int64_t db, const char *name, int32_t tag);
+/* The image's authorizer, after the plugin's own (tag 0: none); 0 or SL_E_* */
+SL_API int sl_set_authorizer(int64_t db, int32_t tag);
+/* The image's progress block, at most once per periodMs (1 .. 2^31 - 1) of
+   SQLite time during an operation (tag 0: none); 0 or SL_E_* */
+SL_API int sl_set_progress(int64_t db, uint32_t periodMs, int32_t tag);
+/* 1 when h is a connection, or a statement of a connection, that calls
+   back; 0 otherwise (also for a stale or wrong handle) */
+SL_API int sl_calls_back(int64_t h);
+/* sl_prepare and sl_fetch as a kit operation (op not NULL); sql must be C
+   memory (R-K4).  sl_prepare and sl_fetch are these with NULL.  With op:
+   the fetch's timeout excludes the time spent in the image, its time slice
+   does not (DC-31), and out->elapsedUs is the time spent in SQLite when the
+   call has a deadline or a progress block (the image's time is measured only
+   then), else the wall time, the image's blocks included. */
+SL_API int64_t sl_prepare_op(int64_t db, const uint8_t *sql, size_t len, size_t from, uint32_t flags,
+                             uint32_t timeoutMs, size_t *tail, int64_t *errOffset, uint32_t info[8],
+                             struct cbk_op *op);
+
 
 /*** Backups, blobs, images (SPEC 3.10.7; slBlob.c) ***/
 
@@ -534,6 +600,8 @@ SL_API int64_t sl_test_adopt(int kind, void *object, int64_t parentA, int64_t pa
 SL_API uint32_t sl_test_table_size(void);
 SL_API uint32_t sl_test_nonce(void);
 SL_API unsigned sl_test_null_conversions(void);               /* rows refused for a NULL TEXT/BLOB (CS-M7) */
+SL_API unsigned sl_test_interrupts(void);                     /* sqlite3_interrupt calls of slCallback.c */
+SL_API uint32_t sl_test_live_ops(void);                       /* kit operations live in the engine */
 #endif
 
 

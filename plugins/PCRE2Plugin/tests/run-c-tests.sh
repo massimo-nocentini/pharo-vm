@@ -111,23 +111,30 @@
 #       instantiateClassindexableSize storePointerofObjectwithValue
 #       classArray classString classByteArray nilObject trueObject
 #       falseObject getThisSessionID isMemberOf (the exact classes of the
-#       objects a primitive writes), and majorVersion minorVersion (in
+#       objects a primitive writes), fetchPointerofObject (op.buffers of a
+#       scan with callouts), addGCRoot removeGCRoot (the class WideString,
+#       kept once found by name), and majorVersion minorVersion (in
 #       setInterpreter); never an allocator that may collect or abort
 #       (floatObjectOf signed64BitIntegerFor positive64BitIntegerFor
 #       stringForCString methodReturnString clone pushRemappableOop) nor
 #       malloc, free, getenv, printf
-#   R5  the 12 primitives declared, defined, in the builtin table (16 rows
-#       with the 4 module functions, every depth 0) and with an
-#       AccessorDepth variable of 0 are the same set
+#   R5  the 17 primitives (the 12 of the first version, the callouts'
+#       enumerate and scan, and the callback kit's three of CBK_PRIMITIVES,
+#       Phase 2 SPEC 4.5) declared, defined, in the builtin table (21 rows
+#       with the 4 module functions) and with an AccessorDepth variable are
+#       the same set, every depth 0 but primitiveScanCallouts' and
+#       primitiveCallbackResume's (2: the op's slots and op.buffers')
 #   R7  src/common holds exactly one .c file, PCRE2Plugin.c, which includes
 #       only stdint.h string.h time.h, the VM's sqConfig.h virtualMachine.h
-#       sqPlatformSpecific.h, and pcEngine.h
+#       sqPlatformSpecific.h, pcEngine.h and the callback kit's cbkGlue.h
 #   R2  pcre2.h is included only by src/engine/pcEngine.c, pcWidth8.c and
 #       pcWidth32.c among the plugin's sources (src/, include/)
 #   R3  no VM header in src/engine nor include/common
 #   R4  no printf, abort, exit, pcre2_jit_match, pcre2_serialize*,
-#       pcre2_dfa_match, pcre2_set_callout nor pcre2_substring_* in the code
-#       of the plugin's sources (comments and strings removed)
+#       pcre2_dfa_match nor pcre2_substring_* in the code of the plugin's
+#       sources (comments and strings removed), and pcre2_set_callout only
+#       once, in src/engine/pcWidth.inc on a line marked "R4:" (a scan with
+#       callouts' own match context)
 #   R6  PCRE2_DEBUG and SLJIT_DEBUG are never defined (config.h,
 #       cmake/pcre2.cmake, the plugin's sources, this script's flags)
 #   R10 no file of the plugin (src/, include/, tests/) includes
@@ -242,10 +249,20 @@ plugin_sources() {
     find "$SRCDIR/src" "$SRCDIR/include" -type f \( -name '*.c' -o -name '*.h' -o -name '*.inc' \) | sort
 }
 
-# The module functions, the 12 primitives and their accessor depths
+# The module functions, the 17 primitives and their accessor depths
 module_functions="getModuleName initialiseModule setInterpreter shutdownModule"
 primitives="primitiveCompile primitiveErrorMessage primitiveFree primitiveFreeAll primitiveInfo primitiveNameTable
- primitiveScan primitiveSetBudgets primitiveStatistics primitiveSubstitute primitiveUtf8Count primitiveUtf8Skip"
+ primitiveScan primitiveSetBudgets primitiveStatistics primitiveSubstitute primitiveUtf8Count primitiveUtf8Skip
+ primitiveCalloutEnumerate primitiveScanCallouts primitiveCallbackClose primitiveCallbackInfo primitiveCallbackResume"
+# the primitives of accessor depth 2 (the others: 0)
+deep_primitives="primitiveScanCallouts primitiveCallbackResume"
+KIT=$REPO/plugins/CallbackKit
+# kit_glue_compile DIR CC "FLAGS": the callback kit (core, coroutine, glue) for the glue's lanes; objects in $kitobjects
+kit_glue_compile() {
+    compile "$1" "$2" "-std=gnu99 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-ignored-qualifiers $3 -I$KIT/include" \
+        "$KIT/src/core/cbkCore.c" $(ls "$KIT"/src/coro/*.c) "$KIT/src/glue/cbkGlue.c" || return 1
+    kitobjects=$objects
+}
 exported_names() {
     for n in $module_functions $primitives; do
         echo "$n"
@@ -263,7 +280,7 @@ rules() {
     allowed="methodArgumentCount stackValue primitiveFailFor methodReturnValue isIntegerObject integerValueOf
  integerObjectOf isBytes isWords byteSizeOf firstIndexableField fetchClassOf isOopImmutable
  instantiateClassindexableSize storePointerofObjectwithValue classArray classString classByteArray nilObject
- trueObject falseObject getThisSessionID majorVersion minorVersion isMemberOf"
+ trueObject falseObject getThisSessionID majorVersion minorVersion isMemberOf fetchPointerofObject addGCRoot removeGCRoot"
     for f in $(code_lines "$glue" | no_strings | grep -o 'interpreterProxy->[A-Za-z0-9_]*' | sed 's/.*->//' | sort -u); do
         case " $(echo $allowed) " in
         *" $f "*) ;;
@@ -277,20 +294,22 @@ rules() {
     # R5: primitives = table rows = accessor depths
     names=$(echo $primitives | tr ' ' '\n' | sort)
     declared=$(sed -n 's/^EXPORT(sqInt) \(primitive[A-Za-z0-9]*\)(void);$/\1/p' "$glue" | sort)
-    defined=$(awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$glue" | sort)
-    rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\000", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1 \2/p' "$glue" \
-        | awk '{ print ($1 == $2 ? $1 : "mismatch:" $1) }' | sort)
-    depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = 0;$/\1/p' "$glue" | sort)
+    defined=$( { awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$glue"
+        grep -q '^CBK_PRIMITIVES$' "$glue" && printf 'primitiveCallbackClose\nprimitiveCallbackInfo\nprimitiveCallbackResume\n'; } | sort)
+    want=$(for n in $names; do case " $(echo $deep_primitives) " in *" $n "*) echo "$n 2" ;; *) echo "$n 0" ;; esac; done)
+    rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\00\([02]\)", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1 \2 \3/p' "$glue" \
+        | awk '{ print ($1 == $3 ? $1 " " $2 : "mismatch:" $1) }' | sort)
+    depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = \([02]\);$/\1 \2/p' "$glue" | sort)
     total=$(grep -c '^	{(void\*)_m, ".*", (void\*)[A-Za-z0-9]*},$' "$glue" || true)
     test "$declared" = "$names" || { echo "R5: declared:" $declared; bad=1; }
     test "$defined" = "$names" || { echo "R5: defined:" $defined; bad=1; }
-    test "$rows" = "$names" || { echo "R5: table rows:" $rows; bad=1; }
-    test "$depths" = "$names" || { echo "R5: accessor depths:" $depths; bad=1; }
-    test "$total" = 16 || { echo "R5: $total rows in PCRE2Plugin_exports, not 16"; bad=1; }
+    test "$rows" = "$want" || { echo "R5: table rows:" $rows; bad=1; }
+    test "$depths" = "$want" || { echo "R5: accessor depths:" $depths; bad=1; }
+    test "$total" = 21 || { echo "R5: $total rows in PCRE2Plugin_exports, not 21"; bad=1; }
     # R7: one .c in src/common, and its includes
     test "$(cd "$SRCDIR/src/common" && echo *.c)" = PCRE2Plugin.c || { echo "R7: src/common:" $(ls "$SRCDIR/src/common"); bad=1; }
     includes=$(sed -n 's/^#[ \t]*include[ \t]*[<"]\([^>"]*\)[>"].*/\1/p' "$glue" | sort | tr '\n' ' ')
-    test "$includes" = "pcEngine.h sqConfig.h sqPlatformSpecific.h stdint.h string.h time.h virtualMachine.h " \
+    test "$includes" = "cbkGlue.h pcEngine.h sqConfig.h sqPlatformSpecific.h stdint.h string.h time.h virtualMachine.h " \
         || { echo "R7: the glue includes $includes"; bad=1; }
     # R2: pcre2.h in the three engine files only
     for f in $sources; do
@@ -316,8 +335,16 @@ rules() {
     done
     # R4: forbidden calls and PCRE2 functions
     if code_lines $sources | no_strings \
-        | grep -E '(^|[^A-Za-z0-9_])(printf|fprintf|puts|abort|exit|_exit|pcre2_jit_match[A-Za-z0-9_]*|pcre2_serialize[A-Za-z0-9_]*|pcre2_dfa_match[A-Za-z0-9_]*|pcre2_set_callout[A-Za-z0-9_]*|pcre2_substring_[A-Za-z0-9_]*)([^A-Za-z0-9_]|$)'; then
+        | grep -E '(^|[^A-Za-z0-9_])(printf|fprintf|puts|abort|exit|_exit|pcre2_jit_match[A-Za-z0-9_]*|pcre2_serialize[A-Za-z0-9_]*|pcre2_dfa_match[A-Za-z0-9_]*|pcre2_substring_[A-Za-z0-9_]*)([^A-Za-z0-9_]|$)'; then
         echo "R4: a forbidden function"
+        bad=1
+    fi
+    callouts=$(grep -n -E '(^|[^A-Za-z0-9_])pcre2_set_callout[A-Za-z0-9_]*[ 	]*\(' $sources | grep -v '^[^:]*:[0-9]*:[ 	]*/\*\|^[^:]*:[0-9]*:[ 	]*\*' || true)
+    if test "$(echo "$callouts" | grep -c .)" != 1 || ! echo "$callouts" | grep -q 'pcWidth\.inc:'; then
+        echo "R4: pcre2_set_callout not once in pcWidth.inc:" $callouts
+        bad=1
+    elif ! grep -B1 -E 'pcre2_set_callout\(' "$SRCDIR/src/engine/pcWidth.inc" | grep -q 'R4:'; then
+        echo "R4: the pcre2_set_callout of pcWidth.inc is not marked R4:"
         bad=1
     fi
     # R6: no PCRE2_DEBUG, no SLJIT_DEBUG
@@ -672,7 +699,7 @@ cross_win_lane() {
         for mode in "" -DSQUEAK_BUILTIN_PLUGIN; do
             o=$dir/glue${mode:+-builtin}.o
             if ! clang $win -isystem "$stubs" -std=c99 -O2 $strict -Wextra $mode -DLSB_FIRST=1 -DIMMUTABILITY=1 -DCOGMTVM=0 \
-                    -DDEBUGVM=0 -I"$SRCDIR/include/common" $wvm -c "$SRCDIR/src/common/PCRE2Plugin.c" -o "$o" \
+                    -DDEBUGVM=0 -I"$SRCDIR/include/common" -I"$KIT/include" $wvm -c "$SRCDIR/src/common/PCRE2Plugin.c" -o "$o" \
                     > "$dir/glue.log" 2>&1; then
                 cat "$dir/glue.log"
                 echo "-- $target: the glue ${mode:-(DLL)}: FAILED"
@@ -847,7 +874,7 @@ glue_lane() {
     for std in gnu99 gnu11; do
         for mode in "" -DSQUEAK_BUILTIN_PLUGIN; do
             for names in "" "-include $SRCDIR/tests/windowsNames.h"; do
-                if ! clang -std=$std -fsyntax-only -Wall -Werror $vmdefs $mode $names -I"$SRCDIR/include/common" $vminc \
+                if ! clang -std=$std -fsyntax-only -Wall -Werror $vmdefs $mode $names -I"$SRCDIR/include/common" -I"$KIT/include" $vminc \
                         "$glue" > "$dir/syntax.log" 2>&1; then
                     cat "$dir/syntax.log"
                     echo "-- clang -std=$std -Wall -Werror ${mode:-(shared)}${names:+ after windowsNames.h}: FAILED"
@@ -859,10 +886,10 @@ glue_lane() {
     test $ok = 1 && echo "-- -Wall -Werror against the VM's headers: gnu99 and gnu11, shared and builtin, each also after windowsNames.h: ok"
     if cmake -DSOURCE="$glue" -DTABLE=PCRE2Plugin_exports -DOUTPUT="$dir/PCRE2Plugin_primitives.c" \
             -P "$REPO/cmake/emscripten/genPrimitiveTable.cmake" > "$dir/table.log" 2>&1 \
-        && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" $vminc \
+        && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" -I"$KIT/include" $vminc \
             "$dir/PCRE2Plugin_primitives.c" >> "$dir/table.log" 2>&1 \
-        && test "$(grep -c '^static void w_' "$dir/PCRE2Plugin_primitives.c")" = 12; then
-        echo "-- genPrimitiveTable.cmake: 12 trampolines, ok"
+        && test "$(grep -c '^static void w_' "$dir/PCRE2Plugin_primitives.c")" = 17; then
+        echo "-- genPrimitiveTable.cmake: 17 trampolines, ok"
     else
         cat "$dir/table.log"
         echo "-- genPrimitiveTable.cmake: FAILED"
@@ -872,7 +899,8 @@ glue_lane() {
     gasan="-O1 -g $asan"
     if ! { pcre2_build "$dir/pcre2" clang "$linuxdefs -fPIC $asan" && all=$pcre2_objects &&
         compile "$dir/engine" clang "-std=c99 $gasan $strict $linuxdefs -DPC_TESTING -DPCRE2_STATIC $enginc" \
-            $(engine_sources) && all="$all $objects"; } > "$dir/build.log" 2>&1; then
+            $(engine_sources) && all="$all $objects" &&
+        kit_glue_compile "$dir/kit" clang "$gasan $vmdefs $vminc" && all="$all $kitobjects"; } > "$dir/build.log" 2>&1; then
         cat "$dir/build.log"
         echo "== glue: FAILED (build)"
         failed=1
@@ -882,7 +910,7 @@ glue_lane() {
         modedefs=
         test $mode = builtin && modedefs="-DSQUEAK_BUILTIN_PLUGIN -DGLUE_BUILTIN"
         if ! { compile "$dir/$mode" clang "-std=gnu11 $gasan -Wall -Wextra -Werror -Wno-unused-parameter
- -Wno-ignored-qualifiers $vmdefs $modedefs -DPC_TESTING -I$SRCDIR/include/common -I$SRCDIR/tests $vminc" \
+ -Wno-ignored-qualifiers $vmdefs $modedefs -DPC_TESTING -I$SRCDIR/include/common -I$KIT/include -I$SRCDIR/tests $vminc" \
                 "$glue" "$SRCDIR/tests/fakevm.c" "$SRCDIR/tests/gluetest.c" &&
             clang $gasan -o "$dir/gluetest-$mode" $objects $all -lpthread; } > "$dir/build-$mode.log" 2>&1; then
             cat "$dir/build-$mode.log"
@@ -922,7 +950,7 @@ check_exports() {
         echo "   and not exactly:" $want
         return 1
     fi
-    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 12 primitives, 12 accessor depths), no pcre2_, pc_ or sljit_"
+    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 17 primitives, 17 accessor depths), no pcre2_, pc_ or sljit_"
 }
 
 # A shared libPCRE2Plugin linked as cmake links it, and the VM tree's own
@@ -942,7 +970,8 @@ symbols_lane() {
     if ! { pcre2_build "$dir/pcre2" clang "$linuxdefs -fPIC" && all=$pcre2_objects &&
         compile "$dir/engine" clang "-std=c99 -O2 -fPIC $linuxdefs -DPCRE2_STATIC $enginc" $(engine_sources) &&
         all="$all $objects" &&
-        compile "$dir/glue" clang "-std=c99 -O2 -fPIC $vmdefs -I$SRCDIR/include/common $vminc" \
+        kit_glue_compile "$dir/kit" clang "-O2 -fPIC -fvisibility=hidden $vmdefs $vminc" && all="$all $kitobjects" &&
+        compile "$dir/glue" clang "-std=c99 -O2 -fPIC $vmdefs -I$SRCDIR/include/common -I$KIT/include $vminc" \
             "$SRCDIR/src/common/PCRE2Plugin.c" &&
         clang -shared -o "$dir/libPCRE2Plugin.so" $objects $all -lpthread; } > "$dir/build.log" 2>&1; then
         cat "$dir/build.log"

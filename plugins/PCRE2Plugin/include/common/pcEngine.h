@@ -210,6 +210,62 @@ PC_API int     pc_substitute(int64_t handle, const pc_text *subject, const pc_te
                              const uint32_t limits[8], void *dest, size_t destUnits,
                              const uint32_t stateIn[12], uint32_t stateOut[12]);
 
+/* A callout of a scan with callouts (pc_scan_callouts; Phase 2 SPEC 4.5,
+   D-callbacks 8.2): PCRE2's callout block, its offsets in the code's units
+   (bytes of UTF-8 in mode 1), its texts in the code's width (wide = 1: 32-bit
+   units).  ovector has 2 * captureTop offsets, SIZE_MAX for an unset one. */
+typedef struct {
+	uint32_t number;            /* (?Cn), 255 for an automatic callout, 0 for a string callout */
+	const void *string;         /* (?C"text"): its units, NULL for a numbered callout */
+	size_t stringLength;
+	size_t stringOffset;        /* in the pattern */
+	size_t position;            /* current_position */
+	size_t startMatch;
+	uint32_t captureTop;
+	uint32_t captureLast;
+	const size_t *ovector;
+	const void *mark;           /* the latest (*MARK) name, NULL for none */
+	size_t markLength;
+	size_t patternPosition;
+	size_t nextItemLength;
+	uint32_t flags;             /* PCRE2_CALLOUT_STARTMATCH 1, PCRE2_CALLOUT_BACKTRACK 2 */
+	int wide;
+	const void *subject;        /* the units the scan matches (the caller's copy, widened when needed) */
+	size_t subjectLength;
+} pc_callout;
+
+/* What a callout answers PCRE2: 0 go on, > 0 fail here (backtrack), < 0 end
+   the match with that code (PCRE2_ERROR_CALLOUT -37 for an aborted one);
+   -1 (no match), -2 (partial) and the misuse codes PC_E_* end it with -37 */
+typedef int (*pc_callout_fn)(void *ctx, const pc_callout *callout);
+#define PC_ERROR_CALLOUT (-37)
+
+/* pc_scan with callouts: every callout of the code (numbered, string or
+   automatic) calls fn(ctx, ...), which may run anything, another scan or a
+   compile of the engine included (each call keeps its own state: this scan
+   matches with a match context, match data and JIT stack of its own, and
+   the engine's per-call state is saved around fn).  The subject must stay
+   where it is until the call returns (the glue gives a C copy: R-K4).  It
+   is never windowed (a retried window would run callouts twice, DC-32).
+   Answers as pc_scan; a negative answer of fn ends the scan with that
+   code. */
+PC_API int     pc_scan_callouts(int64_t handle, const pc_text *subject, size_t start, uint32_t options,
+                                const uint32_t limits[8], uint32_t max, const uint32_t headerIn[12],
+                                uint32_t *buf, size_t bufUnits, pc_callout_fn fn, void *ctx);
+/* The callouts of a live code (pcre2_callout_enumerate; no callback into
+   the image): count entries of 5 words into out (number, string offset in
+   the pattern or PC_UNSET32 for a numbered one, string length, pattern
+   position, next item length), up to cap entries; *count says how many
+   there are.  0, or PC_E_NOTFOUND. */
+PC_API int     pc_callout_enumerate(int64_t handle, uint32_t *out, size_t cap, size_t *count);
+
+/* C memory for the glue (which never calls malloc: rule R1): a scan with
+   callouts' copy of its subject and its records; NULL when there is none */
+PC_API void   *pc_scratch(size_t bytes);
+/* whether bytes of the plugin's own per-call copies fit the transient budget */
+PC_API int     pc_scratch_fits(size_t bytes);
+PC_API void    pc_scratch_free(void *p);
+
 /* The argument checks of pc_compile, pc_scan and pc_substitute alone, in
    the order of the primitive contract (SPEC 3.2): 0 or the PC_E_* code the
    call would answer, without compiling, matching or writing anything.  The

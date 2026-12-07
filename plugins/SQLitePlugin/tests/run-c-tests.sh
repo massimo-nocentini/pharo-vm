@@ -21,6 +21,10 @@
 # is reused from the build directory while its compiler, flags and source
 # are the same (a stamp file next to it).
 #
+# Every lane that links the engine links the callback kit's core too
+# (plugins/CallbackKit: src/core, and src/coro natively; its glue with the
+# plugin's glue), which slCallback.c's cbk_call needs.
+#
 # Lanes (one build directory each under --build):
 #
 #   engine         clang -O2, tests/enginetest.c against the engine + sqlite3.c,
@@ -87,14 +91,14 @@
 #                  SQLite is dllexported.  With --vm-build, also the glue
 #                  against the VM's Windows headers (sqPlatformSpecific.h
 #                  includes windows.h), as a DLL (its object must export
-#                  exactly the 72 names: 4 module functions, 34 primitives,
-#                  34 accessor depths) and builtin (no '-export:'), with
+#                  exactly the 86 names: 4 module functions, 41 primitives,
+#                  41 accessor depths) and builtin (no '-export:'), with
 #                  -Wall -Wextra -Werror
 #   glue           (needs --vm-build) the glue against the VM's headers:
 #                  clang -Wall -Werror, -std=gnu99 and gnu11, shared and
 #                  builtin, each also after tests/windowsNames.h (windows.h's
 #                  type names); cmake/emscripten/genPrimitiveTable.cmake must
-#                  parse its table (34 trampolines); with --emsdk the glue is
+#                  parse its table (41 trampolines); with --emsdk the glue is
 #                  also compiled by emcc -m64 -std=gnu99 for the builtin
 #                  plugin; then tests/gluetest.c + tests/fakevm.c with the
 #                  glue, the engine and sqlite3.c under ASan + UBSan, as a
@@ -103,10 +107,11 @@
 #   symbols        (needs --vm-build) libSQLitePlugin.so linked as cmake links
 #                  it (sqlite3.c hidden, the engine hidden by SL_API, the glue
 #                  with the default visibility): nm -D --defined-only shows
-#                  exactly the 72 names and nothing of sqlite3_,
+#                  exactly the 86 names and nothing of sqlite3_,
 #                  sqlite3session_, sqlite3changeset_, sqlite3changegroup_ or
 #                  sl_; nm -D --undefined-only no sqlite3 and no pthread_
-#                  name; the highest GLIBC_ version it needs is at most 2.38;
+#                  name but the callback kit's pthread_self and pthread_equal
+#                  (its thread check, R-K8); the highest GLIBC_ version it needs is at most 2.38;
 #                  the same checks on the --vm-build tree's own
 #                  build/vm/libSQLitePlugin.so when it has one
 #   fuzz           tests/fuzz_engine.c with clang -fsanitize=fuzzer,address,
@@ -142,16 +147,22 @@
 #   R2  sqlite3.h is included only by src/engine/slPrivate.h among the
 #       plugin's sources (src/, include/), and sqlite3ext.h by none
 #   R3  no VM header in src/engine nor include/common
-#   R5  the 34 primitives of SPEC 3.10 are declared, defined, in the
-#       builtin table (38 rows with the module functions) and have an
+#   R5  the 41 primitives (SPEC 3.10's 34, the four registrations and the
+#       callback kit's three of Phase 2 SPEC 4.5 and 4.6) are declared, defined (the
+#       kit's by CBK_PRIMITIVES), in the
+#       builtin table (45 rows with the module functions) and have an
 #       accessor depth variable; the depth in the table equals the
 #       variable's: 1 for primitiveBind, primitiveChangesetCombine and
-#       primitiveChangesetApply, 0 for the others
+#       primitiveChangesetApply, 2 for primitivePrepare, primitiveStep and
+#       primitiveCallbackResume
+#       (their op argument), 0 for the others
 #   R4  none of sqlite3_column_text16 sqlite3_column_bytes16
 #       sqlite3_bind_text16 SQLITE_STATIC printf fprintf puts abort exit
 #       _exit sqlite3_load_extension sqlite3_interrupt sqlite3_busy_timeout
 #       sqlite3_close_v2 in the code of the plugin's sources (comments and
-#       strings removed), except one sqlite3_close_v2 on a line marked
+#       strings removed), except one sqlite3_interrupt in
+#       src/engine/slCallback.c on a line marked "R4:" (a failed collation
+#       in the sorter, Phase 2 SPEC 4.4) and one sqlite3_close_v2 on a line marked
 #       "R4:" (the close fallback of SPEC 3.5)
 #   R6  the option list (read from cmake/sqlite.cmake: the lanes use it)
 #       holds every always-defined option of SPEC 2.2 and none of the
@@ -160,6 +171,9 @@
 #   R7  src/common holds exactly one .c file, SQLitePlugin.c
 #   R10 sqlite3_db_config, sqlite3_config and sqlite3session_object_config
 #       are named only in src/engine/slEngine.c (typed wrappers)
+#   R14 sqlite3_create_function(_v2), sqlite3_create_window_function and
+#       sqlite3_create_collation(_v2) are named only in src/engine/slFunc.c
+#       (the plugin's C functions) and src/engine/slCallback.c (the image's)
 #   R13 no function that holds the marker "R13: owned by SQLite" calls
 #       sqlite3_free (a buffer given to SQLite is SQLite's, whatever it
 #       answers)
@@ -298,9 +312,13 @@ primitives="primitiveBackupInit primitiveBackupStep primitiveBind primitiveBlobI
  primitiveInfo primitiveLastError primitiveOpen primitivePrepare primitiveRelease primitiveReleaseAll
  primitiveReset primitiveSerialize primitiveSessionAttach primitiveSessionChangeset primitiveSessionConfig
  primitiveSessionCreate primitiveSetHeapLimit primitiveSetLimit primitiveStatementInfo primitiveStatistics
- primitiveStep primitiveUtf8Count primitiveUtf8Encode"
+ primitiveStep primitiveUtf8Count primitiveUtf8Encode
+ primitiveCreateFunction primitiveCreateCollation primitiveSetAuthorizer primitiveSetProgress
+ primitiveCallbackClose primitiveCallbackInfo primitiveCallbackResume"
 # the primitives that read objects one level down (accessor depth 1)
 deep_primitives="primitiveBind primitiveChangesetApply primitiveChangesetCombine"
+# the callback-capable ones (accessor depth 2: op, its slots, op.buffers' slots)
+kit_primitives="primitivePrepare primitiveStep primitiveCallbackResume"
 module_functions="getModuleName initialiseModule setInterpreter shutdownModule"
 
 # The names a shared libSQLitePlugin exports, one per line
@@ -342,24 +360,29 @@ rules() {
     fi
     # R5: primitives = table rows = accessor depths, with the depths of SPEC 3.2
     names=$(echo $primitives | tr ' ' '\n' | sort)
+    # (the kit's three primitives come from its CBK_PRIMITIVES macro: declared, not defined, here)
     declared=$(sed -n 's/^EXPORT(sqInt) \(primitive[A-Za-z0-9]*\)(void);$/\1/p' "$glue" | sort)
-    defined=$(awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$glue" | sort)
-    rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\00\([01]\)", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1 \2 \3/p' "$glue" \
+    defined=$( { awk '/^EXPORT\(sqInt\)$/ { getline; if (match($0, /^primitive[A-Za-z0-9]*\(void\)$/)) { sub(/\(.*/, ""); print } }' "$glue"
+        grep -q '^CBK_PRIMITIVES$' "$glue" && printf 'primitiveCallbackClose\nprimitiveCallbackInfo\nprimitiveCallbackResume\n'; } | sort)
+    rows=$(sed -n 's/^	{(void\*)_m, "\(primitive[A-Za-z0-9]*\)\\000\\00\([012]\)", (void\*)\(primitive[A-Za-z0-9]*\)},$/\1 \2 \3/p' "$glue" \
         | awk '{ print ($1 == $3 ? $1 " " $2 : "mismatch:" $1) }' | sort)
-    depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = \([01]\);$/\1 \2/p' "$glue" | sort)
+    depths=$(sed -n 's/^EXPORT(signed char) \(primitive[A-Za-z0-9]*\)AccessorDepth = \([012]\);$/\1 \2/p' "$glue" | sort)
     want=$(for n in $names; do
-        case " $(echo $deep_primitives) " in *" $n "*) echo "$n 1" ;; *) echo "$n 0" ;; esac
+        case " $(echo $deep_primitives) " in
+        *" $n "*) echo "$n 1" ;;
+        *) case " $(echo $kit_primitives) " in *" $n "*) echo "$n 2" ;; *) echo "$n 0" ;; esac ;;
+        esac
     done)
     total=$(grep -c '^	{(void\*)_m, ".*", (void\*)[A-Za-z0-9]*},$' "$glue" || true)
     test "$declared" = "$names" || { echo "R5: declared:" $declared; bad=1; }
     test "$defined" = "$names" || { echo "R5: defined:" $defined; bad=1; }
     test "$rows" = "$want" || { echo "R5: table rows and depths:" $rows; bad=1; }
     test "$depths" = "$want" || { echo "R5: accessor depth variables:" $depths; bad=1; }
-    test "$total" = 38 || { echo "R5: $total rows in SQLitePlugin_exports, not 38"; bad=1; }
-    test "$(echo "$names" | wc -l)" = 34 || { echo "R5: not 34 primitives"; bad=1; }
+    test "$total" = 45 || { echo "R5: $total rows in SQLitePlugin_exports, not 45"; bad=1; }
+    test "$(echo "$names" | wc -l)" = 41 || { echo "R5: not 41 primitives"; bad=1; }
     # R7 (the glue's includes)
     includes=$(sed -n 's/^#[ \t]*include[ \t]*[<"]\([^>"]*\)[>"].*/\1/p' "$glue" | sort | tr '\n' ' ')
-    test "$includes" = "emscripten.h slEngine.h sqConfig.h sqPlatformSpecific.h stdint.h string.h time.h virtualMachine.h " \
+    test "$includes" = "cbkGlue.h emscripten.h slEngine.h sqConfig.h sqPlatformSpecific.h stdint.h string.h time.h virtualMachine.h " \
         || { echo "R7: the glue includes $includes"; bad=1; }
     # R2: sqlite3.h in slPrivate.h only, sqlite3ext.h nowhere
     for f in $sources; do
@@ -397,6 +420,8 @@ rules() {
             case $hit in
             *sqlite3_close_v2*)
                 case $raw in *"R4:"*) continue ;; esac ;;
+            "$SRCDIR/src/engine/slCallback.c:"*sqlite3_interrupt*)
+                case $raw in *"R4:"*) continue ;; esac ;;
             esac
             echo "R4: $hit"
         done > "$build/r4.txt"
@@ -405,6 +430,8 @@ rules() {
             bad=1
         fi
         marked=$(echo "$hits" | grep -c 'sqlite3_close_v2' || true)
+        interrupts=$(echo "$hits" | grep -c 'sqlite3_interrupt' || true)
+        test "$interrupts" -le 1 || { echo "R4: $interrupts sqlite3_interrupt calls (one marked, slCallback.c's)"; bad=1; }
     fi
     test "$marked" -le 1 || { echo "R4: $marked sqlite3_close_v2 calls (one marked fallback allowed)"; bad=1; }
     # R6: the option list
@@ -430,6 +457,13 @@ rules() {
     fi
     # R7: one .c in src/common
     test "$(cd "$SRCDIR/src/common" && echo *.c)" = SQLitePlugin.c || { echo "R7: src/common:" $(ls "$SRCDIR/src/common"); bad=1; }
+    # R14: the image's functions and collations are registered in slFunc.c
+    # (the plugin's own C functions) and slCallback.c (the image's) only
+    if code_lines $sources | no_strings | grep -v -e "^$SRCDIR/src/engine/slFunc.c:" -e "^$SRCDIR/src/engine/slCallback.c:" \
+            | grep -E '(^|[^A-Za-z0-9_])(sqlite3_create_function|sqlite3_create_function_v2|sqlite3_create_window_function|sqlite3_create_collation|sqlite3_create_collation_v2)([^A-Za-z0-9_]|$)'; then
+        echo "R14: a function or collation registered outside slFunc.c and slCallback.c"
+        bad=1
+    fi
     # R10: the variadic configuration functions in slEngine.c only
     if code_lines $sources | no_strings | grep -v "^$SRCDIR/src/engine/slEngine.c:" \
             | grep -E '(^|[^A-Za-z0-9_])(sqlite3_db_config|sqlite3_config|sqlite3session_object_config)([^A-Za-z0-9_]|$)'; then
@@ -466,7 +500,7 @@ rules() {
         fi
     fi
     if test $bad = 0; then
-        echo "R1 R2 R3 R4 R5 R6 R7 R10 R13 ($nr13 marked calls)${sqlite:+ V}${sqlitesrc:+ (with the source tree)} ok"
+        echo "R1 R2 R3 R4 R5 R6 R7 R10 R13 ($nr13 marked calls) R14${sqlite:+ V}${sqlitesrc:+ (with the source tree)} ok"
     else
         echo "R FAILED"
         failed=1
@@ -575,11 +609,12 @@ if test -z "$sqlite"; then
 fi
 
 options=$(cmake_options | sed 's/^/-D/' | tr '\n' ' ')
-engine_files="slEngine slTable slConn slStmt slText slBlob slSession slFunc slClock"
+engine_files="slEngine slTable slConn slStmt slText slBlob slSession slFunc slClock slCallback"
 # cmake/sqlite.cmake: -O2 -g0 and PIC natively, -Os -g0 on Emscripten
 sqliteflags="-std=c99 -O2 -g0 -fPIC -fvisibility=hidden $options"
 sqliteflags_wasm="-std=c99 -Os -g0 -fvisibility=hidden $options"
-enginc="-I$SRCDIR/include/common -I$sqlite"
+KIT=$REPO/plugins/CallbackKit
+enginc="-I$SRCDIR/include/common -I$sqlite -I$KIT/include"
 strict="-Wall -Wextra -pedantic -Werror"
 asan="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 
@@ -627,6 +662,20 @@ engine_sources() {
     done
 }
 
+# kit_compile DIR CC "FLAGS" native|wasm [glue]: the callback kit's core
+# (slCallback.c's cbk_call) and, natively, its switch (src/coro: each file
+# compiles only for its own targets), with -Wall -Wextra -Werror as the
+# kit's own lanes; with glue also src/glue (the VM side: FLAGS then carry
+# the VM's headers); the objects in $kitobjects
+kit_compile() {
+    kdir=$1 kcc=$2 kflags=$3 kwhere=$4 kglue=${5:-}
+    ksources=$KIT/src/core/cbkCore.c
+    test "$kwhere" = native && ksources="$ksources $(ls "$KIT"/src/coro/*.c)"
+    test -n "$kglue" && ksources="$ksources $KIT/src/glue/cbkGlue.c"
+    compile "$kdir" "$kcc" "-std=gnu99 -Wall -Wextra -Werror $kflags -I$KIT/include" $ksources || return 1
+    kitobjects=$objects
+}
+
 # lane_build NAME CC "OPT" "STRICT" "SQLITE EXTRA" "LINK" OUTPUT
 lane_build() {
     name=$1 ccc=$2 opt=$3 strictness=$4 sextra=$5 link=$6 output=$7
@@ -635,8 +684,10 @@ lane_build() {
     all=$sqlite_object
     compile "$dir/engine" "$ccc" "-std=c99 $opt $strictness -DSL_TESTING $options $enginc" $(engine_sources) || return 1
     all="$all $objects"
+    kit_compile "$dir/kit" "$ccc" "$opt" native || return 1
+    all="$all $kitobjects"
     compile "$dir" "$ccc" "-std=c99 $opt $strictness -DSL_TESTING $options $enginc" "$SRCDIR/tests/enginetest.c" || return 1
-    $ccc $opt -o "$dir/$output" $objects $all $link
+    $ccc $opt -o "$dir/$output" $objects $all $link -lpthread
 }
 
 answers=
@@ -748,6 +799,7 @@ engine_wasm_lane() {
     if ! { sqlite_object "$dir/sqlite" "$emcc" -m64 "$sqliteflags_wasm" && all=$sqlite_object &&
         compile "$dir/engine" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             $(engine_sources) && all="$all $objects" &&
+        kit_compile "$dir/kit" "$emcc" "-O2 -m64" wasm && all="$all $kitobjects" &&
         compile "$dir" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             "$SRCDIR/tests/enginetest.c" && all="$all $objects" &&
         "$emcc" -O2 $link -sNODERAWFS=1 -o "$dir/enginetest-noderawfs.js" $all &&
@@ -817,6 +869,7 @@ stack_native_lane() {
     if ! { sqlite_object "$build/engine/sqlite" clang "" && all=$sqlite_object &&
         compile "$dir/engine" clang "-std=c99 -O2 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             $(engine_sources) && all="$all $objects" &&
+        kit_compile "$dir/kit" clang -O2 native && all="$all $kitobjects" &&
         compile "$dir" clang "-std=c99 -O2 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             "$SRCDIR/tests/stacktest.c" && all="$all $objects" &&
         clang -O2 -o "$dir/stacktest" $all -lm -lpthread; } > "$dir/build.log" 2>&1; then
@@ -839,6 +892,7 @@ stack_wasm_lane() {
     if ! { sqlite_object "$build/engine-wasm/sqlite" "$emcc" -m64 "$sqliteflags_wasm" && all=$sqlite_object &&
         compile "$dir/engine" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             $(engine_sources) && all="$all $objects" &&
+        kit_compile "$dir/kit" "$emcc" "-O2 -m64" wasm && all="$all $kitobjects" &&
         compile "$dir" "$emcc" "-std=c99 -O2 -m64 $strict -Wshorten-64-to-32 -DSL_TESTING $options $enginc" \
             "$SRCDIR/tests/stacktest.c" && all="$all $objects" &&
         "$emcc" -O2 $wasm_link -o "$dir/stacktest.js" $all; } > "$dir/build.log" 2>&1; then
@@ -1069,7 +1123,8 @@ cross_win_lane() {
         mkdir -p "$dir"
         if ! { sqlite_object "$dir/sqlite" clang "$win" && all=$sqlite_object &&
             compile "$dir/engine" clang "-std=c99 -O2 $win $strict $options $enginc" $(engine_sources) &&
-            all="$all $objects"; } > "$dir/build.log" 2>&1; then
+            all="$all $objects" && kit_compile "$dir/kit" clang "-O2 $win" native && all="$all $kitobjects"; } \
+            > "$dir/build.log" 2>&1; then
             cat "$dir/build.log"
             echo "-- $target: FAILED (compile)"
             ok=0
@@ -1087,7 +1142,7 @@ cross_win_lane() {
             echo "-- $target: FAILED: '-export:' in .drectve of" $exports
             ok=0
         else
-            echo "-- $target: $nobj objects (sqlite3.c, the engine), $warnings warnings, no -export:"
+            echo "-- $target: $nobj objects (sqlite3.c, the engine, the kit's core and Fibers), $warnings warnings, no -export:"
         fi
         if ! vm_headers; then
             echo "-- $target: the glue skipped (no --vm-build)"
@@ -1104,7 +1159,7 @@ cross_win_lane() {
         for mode in "" -DSQUEAK_BUILTIN_PLUGIN; do
             o=$dir/glue${mode:+-builtin}.o
             if ! clang $win -isystem "$stubs" -std=gnu99 -O2 -Wall -Wextra -Werror $mode -DLSB_FIRST=1 -DIMMUTABILITY=1 \
-                    -DCOGMTVM=0 -DDEBUGVM=0 -I"$SRCDIR/include/common" $wvm -c "$SRCDIR/src/common/SQLitePlugin.c" -o "$o" \
+                    -DCOGMTVM=0 -DDEBUGVM=0 -I"$SRCDIR/include/common" -I"$KIT/include" $wvm -c "$SRCDIR/src/common/SQLitePlugin.c" -o "$o" \
                     > "$dir/glue.log" 2>&1; then
                 cat "$dir/glue.log"
                 echo "-- $target: the glue ${mode:-(DLL)}: FAILED"
@@ -1169,7 +1224,7 @@ glue_lane() {
     for std in gnu99 gnu11; do
         for mode in "" -DSQUEAK_BUILTIN_PLUGIN; do
             for names in "" "-include $SRCDIR/tests/windowsNames.h"; do
-                if ! clang -std=$std -fsyntax-only -Wall -Werror $vmdefs $mode $names -I"$SRCDIR/include/common" $vminc \
+                if ! clang -std=$std -fsyntax-only -Wall -Werror $vmdefs $mode $names -I"$SRCDIR/include/common" -I"$KIT/include" $vminc \
                         "$glue" > "$dir/syntax.log" 2>&1; then
                     cat "$dir/syntax.log"
                     echo "-- clang -std=$std -Wall -Werror ${mode:-(shared)}${names:+ after windowsNames.h}: FAILED"
@@ -1181,10 +1236,10 @@ glue_lane() {
     test $ok = 1 && echo "-- -Wall -Werror against the VM's headers: gnu99 and gnu11, shared and builtin, each also after windowsNames.h: ok"
     if cmake -DSOURCE="$glue" -DTABLE=SQLitePlugin_exports -DOUTPUT="$dir/SQLitePlugin_primitives.c" \
             -P "$REPO/cmake/emscripten/genPrimitiveTable.cmake" > "$dir/table.log" 2>&1 \
-        && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" $vminc \
+        && clang -std=gnu11 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" -I"$KIT/include" $vminc \
             "$dir/SQLitePlugin_primitives.c" >> "$dir/table.log" 2>&1 \
-        && test "$(grep -c '^static void w_' "$dir/SQLitePlugin_primitives.c")" = 34; then
-        echo "-- genPrimitiveTable.cmake: 34 trampolines, ok"
+        && test "$(grep -c '^static void w_' "$dir/SQLitePlugin_primitives.c")" = 41; then
+        echo "-- genPrimitiveTable.cmake: 41 trampolines, ok"
     else
         cat "$dir/table.log"
         echo "-- genPrimitiveTable.cmake: FAILED"
@@ -1194,7 +1249,7 @@ glue_lane() {
     # the include order of cmake/Emscripten.cmake: emscripten, then unix)
     wasm_optional
     if test -n "$emcc"; then
-        if "$emcc" -m64 -std=gnu99 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" \
+        if "$emcc" -m64 -std=gnu99 -fsyntax-only -Wall -Werror $vmdefs -DSQUEAK_BUILTIN_PLUGIN -I"$SRCDIR/include/common" -I"$KIT/include" \
                 -I"$vmconfig" -I"$vminterp" -I"$REPO/include" -I"$REPO/include/pharovm" -I"$REPO/include/pharovm/common" \
                 -I"$REPO/include/pharovm/emscripten" -I"$REPO/include/pharovm/unix" "$glue" > "$dir/emcc.log" 2>&1; then
             echo "-- emcc -m64 -std=gnu99 -Wall -Werror, builtin: ok"
@@ -1210,7 +1265,9 @@ glue_lane() {
     gasan="-O1 -g $asan"
     if ! { sqlite_object "$dir/sqlite" clang "$gasan" && all=$sqlite_object &&
         compile "$dir/engine" clang "-std=c99 $gasan $strict -DSL_TESTING $options $enginc" $(engine_sources) &&
-        all="$all $objects"; } > "$dir/build.log" 2>&1; then
+        all="$all $objects" &&
+        kit_compile "$dir/kit" clang "$gasan -Wno-ignored-qualifiers $vmdefs $vminc" native glue &&
+        all="$all $kitobjects"; } > "$dir/build.log" 2>&1; then
         cat "$dir/build.log"
         echo "== glue: FAILED (build)"
         failed=1
@@ -1220,9 +1277,9 @@ glue_lane() {
         modedefs=
         test $mode = builtin && modedefs="-DSQUEAK_BUILTIN_PLUGIN -DGLUE_BUILTIN"
         if ! { compile "$dir/$mode" clang "-std=gnu11 $gasan -Wall -Wextra -Werror -Wno-unused-parameter
- -Wno-ignored-qualifiers $vmdefs $modedefs -DSL_TESTING -I$SRCDIR/include/common -I$SRCDIR/tests $vminc" \
+ -Wno-ignored-qualifiers $vmdefs $modedefs -DSL_TESTING -I$SRCDIR/include/common -I$KIT/include -I$KIT/src -I$SRCDIR/tests $vminc" \
                 "$glue" "$SRCDIR/tests/fakevm.c" "$SRCDIR/tests/gluetest.c" &&
-            clang $gasan -o "$dir/gluetest-$mode" $objects $all -lm; } > "$dir/build-$mode.log" 2>&1; then
+            clang $gasan -o "$dir/gluetest-$mode" $objects $all -lm -lpthread; } > "$dir/build-$mode.log" 2>&1; then
             cat "$dir/build-$mode.log"
             echo "-- gluetest ($mode): FAILED (build)"
             ok=0
@@ -1264,15 +1321,16 @@ check_exports() {
         echo "   and not exactly:" $want
         return 1
     fi
-    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 34 primitives, 34 accessor depths)," \
+    echo "-- $what: exactly the $(echo "$want" | wc -l) names (4 module functions, 41 primitives, 41 accessor depths)," \
         "no sqlite3_, sqlite3session_, sqlite3changeset_, sqlite3changegroup_ or sl_"
 }
 
-# check_imports WHAT LIB: no sqlite3 or pthread_ import, the newest GLIBC_ at
-# most 2.38 (SPEC 2.8)
+# check_imports WHAT LIB: no sqlite3 import, no pthread_ import but the
+# callback kit's thread check (pthread_self, pthread_equal: R-K8; SQLite
+# itself is single-threaded), the newest GLIBC_ at most 2.38 (SPEC 2.8)
 check_imports() {
     what=$1 lib=$2
-    imported=$(nm -D --undefined-only "$lib")
+    imported=$(nm -D --undefined-only "$lib" | grep -v -E ' pthread_(self|equal)(@|$)')
     if echo "$imported" | grep -Eq ' (sqlite3|pthread_)'; then
         echo "-- $what imports:" $(echo "$imported" | grep -E ' (sqlite3|pthread_)' | awk '{ print $2 }')
         return 1
@@ -1282,7 +1340,7 @@ check_imports() {
         echo "-- $what needs $newest, above GLIBC_2.38"
         return 1
     fi
-    echo "-- $what: no sqlite3 or pthread_ import; the newest glibc version it needs: $newest"
+    echo "-- $what: no sqlite3 import, no pthread_ but the kit's pthread_self and pthread_equal; the newest glibc version it needs: $newest"
 }
 
 # A shared libSQLitePlugin linked as cmake links it, and the VM tree's own
@@ -1302,9 +1360,11 @@ symbols_lane() {
     if ! { sqlite_object "$dir/sqlite" clang "" && all=$sqlite_object &&
         compile "$dir/engine" clang "-std=c99 -O2 -fPIC $options $enginc" $(engine_sources) &&
         all="$all $objects" &&
-        compile "$dir/glue" clang "-std=gnu99 -O2 -fPIC $vmdefs -I$SRCDIR/include/common $vminc" \
+        kit_compile "$dir/kit" clang "-O2 -fPIC -fvisibility=hidden -Wno-ignored-qualifiers $vmdefs $vminc" native glue &&
+        all="$all $kitobjects" &&
+        compile "$dir/glue" clang "-std=gnu99 -O2 -fPIC $vmdefs -I$SRCDIR/include/common -I$KIT/include $vminc" \
             "$SRCDIR/src/common/SQLitePlugin.c" &&
-        clang -shared -o "$dir/libSQLitePlugin.so" $objects $all -lm; } > "$dir/build.log" 2>&1; then
+        clang -shared -o "$dir/libSQLitePlugin.so" $objects $all -lm -lpthread; } > "$dir/build.log" 2>&1; then
         cat "$dir/build.log"
         echo "== symbols: FAILED (build)"
         failed=1
@@ -1338,8 +1398,9 @@ fuzz_lane() {
     if ! { sqlite_object "$dir/sqlite" clang "-O1 -g -fsanitize=fuzzer-no-link $fsan" && all=$sqlite_object &&
         compile "$dir/engine" clang "-std=c99 -O1 -g -fsanitize=fuzzer-no-link $fsan $strict -DSL_TESTING $options
  $enginc" $(engine_sources) && all="$all $objects" &&
+        kit_compile "$dir/kit" clang "-O1 -g -fsanitize=fuzzer-no-link $fsan" native && all="$all $kitobjects" &&
         clang -std=c99 -O1 -g -fsanitize=fuzzer $fsan $strict -DSL_TESTING -I"$SRCDIR/include/common" \
-            "$SRCDIR/tests/fuzz_engine.c" $all -lm -o "$dir/fuzz"; } > "$dir/build.log" 2>&1; then
+            "$SRCDIR/tests/fuzz_engine.c" $all -lm -lpthread -o "$dir/fuzz"; } > "$dir/build.log" 2>&1; then
         cat "$dir/build.log"
         echo "== fuzz: FAILED (build)"
         failed=1

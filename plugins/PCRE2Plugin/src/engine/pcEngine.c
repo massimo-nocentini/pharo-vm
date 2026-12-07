@@ -48,7 +48,9 @@
 #endif
 
 /* The compile options the image may pass (SPEC 3.9.3); MATCH_INVALID_UTF in
-   the UTF modes only.  UTF, NEVER_UTF, NO_UTF_CHECK, AUTO_CALLOUT,
+   the UTF modes only; AUTO_CALLOUT (a callout before every item: the image
+   matches such a code with a callout block, pc_scan_callouts; without one
+   PCRE2 skips its callouts).  UTF, NEVER_UTF, NO_UTF_CHECK,
    NEVER_BACKSLASH_C and USE_OFFSET_LIMIT are refused: the plugin sets the
    ones it wants itself. */
 #define PC_COMPILE_ALLOWED (PCRE2_ALLOW_EMPTY_CLASS | PCRE2_ALT_BSUX | PCRE2_CASELESS | PCRE2_DOLLAR_ENDONLY \
@@ -56,7 +58,7 @@
 	| PCRE2_MULTILINE | PCRE2_NEVER_UCP | PCRE2_NO_AUTO_CAPTURE | PCRE2_NO_AUTO_POSSESS \
 	| PCRE2_NO_DOTSTAR_ANCHOR | PCRE2_NO_START_OPTIMIZE | PCRE2_UCP | PCRE2_UNGREEDY | PCRE2_ALT_CIRCUMFLEX \
 	| PCRE2_ALT_VERBNAMES | PCRE2_EXTENDED_MORE | PCRE2_LITERAL | PCRE2_ALT_EXTENDED_CLASS \
-	| PCRE2_ENDANCHORED | PCRE2_ANCHORED | PCRE2_MATCH_INVALID_UTF)
+	| PCRE2_ENDANCHORED | PCRE2_ANCHORED | PCRE2_MATCH_INVALID_UTF | PCRE2_AUTO_CALLOUT)
 /* The extra options (context word [4]); ALLOW_SURROGATE_ESCAPES in the UTF
    modes only; ALLOW_LOOKAROUND_BSK is refused (it lets \K make start > end) */
 #define PC_EXTRA_ALLOWED (PCRE2_EXTRA_ALLOW_SURROGATE_ESCAPES | PCRE2_EXTRA_BAD_ESCAPE_IS_LITERAL \
@@ -188,9 +190,79 @@ pc_init(uint64_t seed)
 	return 0;
 }
 
-/* Frees the code of a removed slot and its accounting */
+/* The codes that a scan with callouts runs (agy's review of workflow 5,
+   cbkit A1).  A callout may compile (the table grows: its array moves) or
+   free codes (release, primFreeAll, a finalization), the scan's own among
+   them, while PCRE2 is suspended in that scan's code on the operation's
+   stack.  So such a scan matches with a copy of its slot, and its code
+   stays in this list, one node on the scan's own stack, until it returns:
+   a free of a code in the list removes its slot (the handle is stale at
+   once) but keeps the code and its JIT memory until the last scan of it
+   ends.  The scans without callouts never call out, and are not listed. */
+typedef struct pcBusy {
+	struct pcBusy *next;
+	void *code;
+	int doomed;             /* freed while running: the last scan of the code frees it */
+	pc_slot removed;        /* the removed slot, when doomed */
+} pcBusy;
+
+static pcBusy *busyCodes;
+
+static void freeCodeNow(const pc_slot *slot);
+
+/* Frees the code of a removed slot and its accounting, or leaves that to
+   the end of the scans with callouts that run it */
 static void
 freeCode(const pc_slot *slot)
+{
+	pcBusy *b;
+
+	for (b = busyCodes; b != NULL; b = b->next) {
+		if (b->code == slot->code) {
+			b->doomed = 1;
+			b->removed = *slot;
+			return;
+		}
+	}
+	freeCodeNow(slot);
+}
+
+static void
+busyBegin(pcBusy *node, void *code)
+{
+	node->code = code;
+	node->doomed = 0;
+	node->next = busyCodes;
+	busyCodes = node;
+}
+
+static void
+busyEnd(pcBusy *node)
+{
+	pcBusy **link, *b;
+
+	for (link = &busyCodes; *link != NULL; link = &(*link)->next) {
+		if (*link == node) {
+			*link = node->next;
+			break;
+		}
+	}
+	if (!node->doomed) {
+		return;
+	}
+	/* another scan of the same code still runs: the free is its own */
+	for (b = busyCodes; b != NULL; b = b->next) {
+		if (b->code == node->code) {
+			b->doomed = 1;
+			b->removed = node->removed;
+			return;
+		}
+	}
+	freeCodeNow(&node->removed);
+}
+
+static void
+freeCodeNow(const pc_slot *slot)
 {
 	compiledBytes -= slot->chargedBytes;
 	jitBytes -= slot->jitBytes;
@@ -920,11 +992,106 @@ pc_scan_check(int64_t handle, const pc_text *subject, size_t start, uint32_t opt
 	                 needUnits);
 }
 
+/* A callout of pc_scan_callouts: the image's function runs outside this
+   engine call (it may compile or scan: its own engine calls are not nested
+   ones), and the per-call state of the engine (the tracker's budget of the
+   call) is this scan's again after it */
+typedef struct {
+	pc_callout_fn fn;
+	void *ctx;
+} engineCallout;
+
+static int
+calloutAround(void *data, const pc_callout *c)
+{
+	engineCallout *e = data;
+	size_t cap = pc_tracker.cap, peak = pc_tracker.peak;
+	int refused = pc_tracker.refused, rc;
+
+	leave();
+	rc = e->fn(e->ctx, c);
+	enter();
+	/* a negative answer ends the match with that code, but not one that
+	   pcre2_match or this engine answer for something else (agy's review
+	   of workflow 5, cbkit A5): no match and partial (not errors: the end
+	   would pass for a search that found nothing), and the engine's misuse
+	   codes (the plugin would take them for its own failures) */
+	if (rc == PCRE2_ERROR_NOMATCH || rc == PCRE2_ERROR_PARTIAL || (rc <= PC_E_NOTFOUND && rc >= PC_E_ALIAS)) {
+		rc = PC_ERROR_CALLOUT;
+	}
+	pc_tracker.cap = cap;
+	pc_tracker.peak = peak > pc_tracker.peak ? peak : pc_tracker.peak;
+	pc_tracker.refused = refused;
+	return rc;
+}
+
+static int scanWith(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+                    uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits, engineCallout *callout);
+
 PC_API int
 pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
         uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits)
 {
+	return scanWith(handle, subject, start, options, limits, max, headerIn, buf, bufUnits, NULL);
+}
+
+PC_API int
+pc_scan_callouts(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+                 uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits, pc_callout_fn fn, void *ctx)
+{
+	engineCallout e;
+
+	if (fn == NULL) {
+		return PC_E_OPTION;
+	}
+	e.fn = fn;
+	e.ctx = ctx;
+	return scanWith(handle, subject, start, options, limits, max, headerIn, buf, bufUnits, &e);
+}
+
+PC_API void *
+pc_scratch(size_t bytes)
+{
+	return malloc(bytes != 0 ? bytes : 1);
+}
+
+PC_API int
+pc_scratch_fits(size_t bytes)
+{
+	return (uint64_t)bytes <= transientBudget;
+}
+
+PC_API void
+pc_scratch_free(void *p)
+{
+	free(p);
+}
+
+PC_API int
+pc_callout_enumerate(int64_t handle, uint32_t *out, size_t cap, size_t *count)
+{
 	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	int rc;
+
+	*count = 0;
+	if (slot == NULL) {
+		pc_stat[PC_ST_STALE]++;
+		return PC_E_NOTFOUND;
+	}
+	enter();
+	rc = slot->width == 8 ? pc_w8_callout_enumerate(slot->code, out, cap, count)
+	                      : pc_w32_callout_enumerate(slot->code, out, cap, count);
+	leave();
+	return rc < 0 ? PC_E_INTERNAL : 0;
+}
+
+static int
+scanWith(int64_t handle, const pc_text *subject, size_t start, uint32_t options, const uint32_t limits[8],
+         uint32_t max, const uint32_t headerIn[12], uint32_t *buf, size_t bufUnits, engineCallout *callout)
+{
+	pc_slot *slot = initialised ? pc_table_get(handle) : NULL;
+	pc_slot copy;
+	pcBusy busy;
 	pc_scan_args args;
 	pc_scan_out out;
 	pc_limits lim;
@@ -940,6 +1107,14 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 	if (bufUnits < need) {
 		return PC_E_BUFFER;
 	}
+	if (callout != NULL) {
+		/* the callouts may move the table or free the code (busyCodes):
+		   this scan reads a copy, and its code stays until it returns (a
+		   scan with callouts never writes its slot: no BIGSTACK) */
+		copy = *slot;
+		slot = &copy;
+		busyBegin(&busy, copy.code);
+	}
 	enter();
 	t0 = pc_now_us();
 	pc_stat[PC_ST_CALLS]++;
@@ -953,6 +1128,11 @@ pc_scan(int64_t handle, const pc_text *subject, size_t start, uint32_t options, 
 	args.window = windowSize(headerIn[6], lim.matchLimit);
 	args.max = max;
 	args.records = buf + PC_HEADER_WORDS;
+	if (callout != NULL) {
+		args.callout = calloutAround;
+		args.calloutCtx = callout;
+		lim.noWindows = 1;	/* DC-32: a retried window would run callouts twice */
+	}
 	/* the validated flag: a read-only subject already checked by an
 	   earlier call, starting on a character boundary (SPEC 3.9.4) */
 	args.validated = (limits[5] & PC_L_VALIDATED) && (slot->flags & PC_S_UTF) && subject->readOnly
@@ -1014,6 +1194,9 @@ done:
 	buf[8] = 0;	/* the resume flag: reserved, always 0 (SPEC section 10) */
 	buf[9] = out.retries;
 	buf[10] = buf[11] = 0;
+	if (callout != NULL) {
+		busyEnd(&busy);
+	}
 	leave();
 	return status;
 }

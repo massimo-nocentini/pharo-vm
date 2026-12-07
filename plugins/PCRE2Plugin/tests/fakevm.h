@@ -120,6 +120,8 @@ void fake_set_eden(long allowed);
 
 /* The one object, not made by the call, that a call may store into (0: none) */
 void fake_allow_store(sqInt oop);
+/* the call may read and write the slots of oop, an operation of the callback kit */
+void fake_allow_op(sqInt oop);
 
 /* Whether a 64-bit Spur has an immediate for value (written from Spur's
    definition: a zero, or 8 bits of exponent around 1.0) */
@@ -146,5 +148,8 @@ void fake_set_session(sqInt id);
    first) and answers what it did */
 FakeAnswer fake_call(sqInt (*primitive)(void), sqInt receiver, int nargs, const sqInt *args);
 const char *fake_last_error(void);
+
+/* the GC roots the plugin holds (addGCRoot minus removeGCRoot) */
+int fake_gc_roots(void);
 
 #endif /* PC_FAKEVM_H */

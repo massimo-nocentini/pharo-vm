@@ -71,7 +71,19 @@
 #            pages), through packaging/emscripten/web/vm-driver.js and the
 #            REPL of the Console page, as lanes 69, 79 and 87 run theirs: host
 #            #web (no pharoNodeRawFS: MEMFS), persistence #onImageSave, and
-#            the 40 MiB round trip in /tmp of MEMFS.
+#            the 40 MiB round trip in /tmp of MEMFS;
+#   callbacks  tests/wasm/st/sqlite-callbacks-lane.st loads the group
+#            Callbacks of plugins/UtilsPlugin/vm-plugins-primitives.st (the
+#            image's half of the callback kit) and the groups Callbacks and
+#            CallbacksTests of the submodule sqlite.st into the loaded image:
+#            WebAssembly has no backend of the kit (docs/CallbackKit.md), so
+#            CallbackKit answers the backend #none, each of the six
+#            registrations (createFunction:, the aggregate and the window
+#            function, createCollation:, authorizer:, progressEvery:do:)
+#            signals CallbackKitUnavailable, the connection answers its
+#            query as without the group (42), and SQLiteCallbackTest has no
+#            failure and no error, its testUnavailable passing (the others
+#            skip themselves without a backend).
 #
 # The threshold of slice: SQLite steps on the VM thread and the plugin ends a
 # batch between rows when its slice is over, so a call can outlast its slice
@@ -105,19 +117,21 @@ lane=sqlite
 started=$(date +%s)
 PLUGIN=$SRCDIR/plugins/SQLitePlugin
 LANE_ST=$SRCDIR/tests/wasm/st/sqlite-lane.st
+CALLBACKS_ST=$SRCDIR/tests/wasm/st/sqlite-callbacks-lane.st
+VPP=$SRCDIR/plugins/UtilsPlugin/vm-plugins-primitives.st
 cache=$WASM_DIR/cmake/CMakeCache.txt
 # (milliseconds: see the threshold above)
 threshold=200
 # (the VM of node reads the environment of the host: the lane's own
 # variables and SQLite's temporary directories are this lane's choice)
 unset SQLITE_LANE_STEP SQLITE_LANE_DIR SQLITE_PROBE_DIR SQLITE_ST_DIR SQLITE_GROUPS SQLITE_EXPECT_PLUGIN \
-    SQLITE_PLUGIN_DIR SQLITE_TMPDIR NODE_OPTIONS_WASM
+    SQLITE_PLUGIN_DIR SQLITE_TMPDIR NODE_OPTIONS_WASM VPP_DIR
 
 if ! grep -Eiq '^FEATURE_PLUGIN_SQLITE:BOOL=(ON|TRUE|YES|Y|1)$' "$cache" 2>/dev/null; then
     skip "the build has no SQLitePlugin (FEATURE_PLUGIN_SQLITE is off)"
 fi
 for f in "$WASM_DIR/node/pharo" "$WASM_DIR/web/pharo-web.js" "$WASM_DIR/web/pharo-web.wasm" \
-    "$PLUGIN/tests/ci-load.st" "$PLUGIN/tests/load-sqlite.st" "$LANE_ST"; do
+    "$PLUGIN/tests/ci-load.st" "$PLUGIN/tests/load-sqlite.st" "$LANE_ST" "$CALLBACKS_ST"; do
     if ! test -f "$f"; then
 	echo "FAIL 88-sqlite: no $f"
 	exit 1
@@ -193,6 +207,11 @@ load() (
 )
 # step STEP [NODE_OPTIONS_WASM]: sqlite-lane.st's STEP, its databases and
 # SQLite's temporary files in the check's directory
+callbacks() (
+    SQLITE_PLUGIN_DIR=$PLUGIN VPP_DIR=$VPP
+    export SQLITE_PLUGIN_DIR VPP_DIR
+    limit 900 "$WASM_DIR/node/pharo" --headless Pharo.image --no-default-preferences st --quit "$CALLBACKS_ST"
+)
 step() (
     SQLITE_LANE_STEP=$1 SQLITE_LANE_DIR=$check_dir/db SQLITE_TMPDIR=$check_dir/db
     export SQLITE_LANE_STEP SQLITE_LANE_DIR SQLITE_TMPDIR
@@ -386,6 +405,22 @@ while run slice step slice; do
     fi
     break
 done
+
+fresh callbacks "$loaded"
+if ! test -d "$VPP/src/CallbackKit" || ! test -d "$PLUGIN/sqlite.st/src/SQLite-Callbacks"; then
+    fail callbacks "no $VPP/src/CallbackKit or $PLUGIN/sqlite.st/src/SQLite-Callbacks (the submodules' commits are older than the callback kit)"
+elif run callbacks callbacks; then
+    line=$(grep '^SQLite callbacks' smoke.out | head -n 1)
+    # shellcheck disable=SC2086
+    set -- $line
+    if test "$status" -ne 0 || test "x$2" != xcallbacks:; then
+	fail callbacks "exit status $status: ${line:-no 'SQLite callbacks:' line}"
+    elif test "x$4 $6 $8 ${10} ${13} ${15} ${20}" != "x#none, 6 6, 42, 0 0 passed"; then
+	fail callbacks "$line $(grep -E '^(failed|error) ' smoke.out | head -n 5 | tr '\n' ' ')"
+    else
+	ok callbacks "${line#SQLite callbacks: }"
+    fi
+fi
 
 fresh web "$loaded"
 if run web web; then
