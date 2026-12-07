@@ -88,6 +88,17 @@
 # scripts/cairo-stack/watch.sh, run by hand, compares the pins with the
 # latest upstream releases.
 #
+# Every native job also checks the services of Phase 2 (docs/PluginServices.md):
+# the C tests of the asynchronous jobs of the VM core (tests/async, on Linux
+# and macOS: it needs fork() and POSIX signals) and of the callback kit
+# (plugins/CallbackKit/tests), a load probe each for the AsyncJobsPlugin
+# (its probe jobs on the pool of threads), the ZstdPlugin (a round trip
+# through the jobs) and the CallbackKitTestPlugin (the kit's coroutine
+# backend, which every native zip must have), and on Windows the exports
+# and the winpthreads of libPharoVMCore; the external semaphore table's C
+# test (tests/semtable) and its smoke test on the VM of the zip
+# (tests/semtable/smoke) run on Linux only.
+#
 # The batteries image (docs/Batteries.md) is the stock Pharo 15 image of
 # the site with the Smalltalk projects of this VM's plugins and libraries
 # (vm-plugins-primitives.st, simdjson.st, simdutf.st, simdcsv.st,
@@ -563,6 +574,63 @@ jobs:
           newest=$(printf '%s\n%s\n' "$plugin" "$floor" | sort -V | tail -n 1)
           test "$newest" = "$floor" || { echo "libSQLitePlugin.so needs $plugin, the VM and its libraries only $floor"; exit 1; }
           echo "libSQLitePlugin.so needs $plugin, the VM and its libraries $floor"
+
+      # The C tests of Phase 2, which need no VM and no image: the
+      # asynchronous jobs of the VM core (tests/async/run-c-tests.sh, every
+      # lane that runs on Linux: unit, asan, tsan, stress, fork, signals,
+      # forksig, forkprep, and semtable, the external semaphore table under
+      # TSan and ASan and against malloc in signal handlers, which runs on
+      # Linux only), and the callback kit with its test plugin
+      # (plugins/CallbackKit/tests/run-c-tests.sh: the rules R, core, and coro
+      # and coro-asan against the headers of this configured tree).  The
+      # kernels of the runners randomise mmap with more bits than the TSan of
+      # clang 18 can map around: 28 for this job
+      - name: Run the C tests of the asynchronous jobs and of the callback kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          sh tests/async/run-c-tests.sh
+          sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build
+
+      # The VM core's asynchronous jobs and their first users, on the VMMaker
+      # image, which has none of their packages: each probe compiles its own
+      # primitive methods.  tests/async/ci-load.st submits the
+      # AsyncJobsPlugin's probe jobs on the pool (min(4, CPUs) threads) and in
+      # slice mode; plugins/ZstdPlugin/tests/ci-load.st makes a synchronous
+      # and a streamed zstd round trip through the jobs, and a cap;
+      # plugins/CallbackKitTestPlugin/tests/ci-load.st runs operations of the
+      # callback kit, which must have its coroutine backend on every native
+      # job (the switch of the architecture: asm-x86_64-sysv, asm-aarch64).
+      # The plugins and zstd's licence must be in the zip.  shell: bash runs
+      # the step with pipefail, so that a VM that dies after printing fails
+      # the step
+      - name: Load the AsyncJobsPlugin, the ZstdPlugin and the CallbackKitTestPlugin of the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() { "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st "$1"; }
+          probe tests/async/ci-load.st | tee "$RUNNER_TEMP/async.txt"
+          grep -Eq '^AsyncJobsPlugin 1\.0 threads [1-9][0-9]* ok' "$RUNNER_TEMP/async.txt"
+          probe plugins/ZstdPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/zstd.txt"
+          grep -Eq '^ZstdPlugin 1\.0 zstd 10600 workers [1-4] ok' "$RUNNER_TEMP/zstd.txt"
+          probe plugins/CallbackKitTestPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/callbackkit.txt"
+          if [ "$(uname -m)" = x86_64 ]; then switch=asm-x86_64-sysv; else switch=asm-aarch64; fi
+          grep -q "^CallbackKitTestPlugin coroutine $switch ok" "$RUNNER_TEMP/callbackkit.txt"
+          for f in libAsyncJobsPlugin.so libZstdPlugin.so libCallbackKitTestPlugin.so LICENSE.zstd-plugin; do
+            test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
+          done
+
+      # The external semaphore table on the VM of the zip (decision D7 of
+      # Phase 2, Linux only): tests/semtable/smoke/run.sh grows the table to
+      # 65535 while Delays run, signals it through the C function from a
+      # library of its own, refuses indices out of range, and runs the
+      # image's Semaphore, Delay, Mutex and Process tests
+      - name: Run the semaphore smoke test on the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tests/semtable/smoke/run.sh "$RUNNER_TEMP/vm/pharo" build/build/vmmaker/image/VMMaker.image
 
       # The CairoPlugin (C, and the C++ engine of the SimdUTFPlugin for its
       # text, cmake/plugins.cmake): bound to the libcairo of the zip that the
@@ -1128,6 +1196,40 @@ jobs:
             grep -E '(^| )_+sqlite3_' <<<"$imported" | head -n 20
             echo "libSQLitePlugin.dylib imports names of SQLite"; exit 1
           fi
+
+      # As on Linux, the C tests of the asynchronous jobs and of the callback
+      # kit: the lanes of tests/async that run on macOS (unit, asan, tsan,
+      # stress, fork, forksig; the external semaphore table's lane runs on
+      # Linux only, decision D7), without LeakSanitizer, which macOS does
+      # not have; and the kit's rules, core and coro (the switch in Mach-O's
+      # spelling; its coro-asan lane needs LeakSanitizer)
+      - name: Run the C tests of the asynchronous jobs and of the callback kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASAN_OPTIONS=detect_leaks=0 sh tests/async/run-c-tests.sh --only unit,asan,tsan,stress,fork,forksig
+          sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build --only R,core,coro
+
+      # As on Linux: the AsyncJobsPlugin's probe jobs on the pool (kevent
+      # wakes it here), a zstd round trip through the jobs, and the callback
+      # kit's coroutine backend, with the plugins in Contents/MacOS/Plugins
+      # and zstd's licence in Contents/Resources
+      - name: Load the AsyncJobsPlugin, the ZstdPlugin and the CallbackKitTestPlugin of the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() { "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st "$1"; }
+          probe tests/async/ci-load.st | tee "$RUNNER_TEMP/async.txt"
+          grep -Eq '^AsyncJobsPlugin 1\.0 threads [1-9][0-9]* ok' "$RUNNER_TEMP/async.txt"
+          probe plugins/ZstdPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/zstd.txt"
+          grep -Eq '^ZstdPlugin 1\.0 zstd 10600 workers [1-4] ok' "$RUNNER_TEMP/zstd.txt"
+          probe plugins/CallbackKitTestPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/callbackkit.txt"
+          if [ "$(uname -m)" = x86_64 ]; then switch=asm-x86_64-sysv; else switch=asm-aarch64; fi
+          grep -q "^CallbackKitTestPlugin coroutine $switch ok" "$RUNNER_TEMP/callbackkit.txt"
+          for f in libAsyncJobsPlugin.dylib libZstdPlugin.dylib libCallbackKitTestPlugin.dylib; do
+            test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/$f" || { echo "missing $f"; exit 1; }
+          done
+          test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/LICENSE.zstd-plugin" || { echo "missing LICENSE.zstd-plugin"; exit 1; }
 
       # As on Linux: the CairoPlugin bound to the libcairo of the zip (the
       # pinned cairo), in Contents/MacOS/Plugins with the other plugins, and
@@ -1780,6 +1882,68 @@ jobs:
             echo "$(basename "$dll") exports or imports names of SQLite or the engine"; exit 1
           fi
           grep -q '\bprimitiveStep\b' <<<"$tables" || { echo "$(basename "$dll") does not export primitiveStep"; exit 1; }
+
+      # The callback kit's C tests in MSYS2's shell, with its clang: the
+      # rules R and the core lane, whose switch here is Windows' Fibers (the
+      # coro lanes compile the glue against the headers of a Unix tree).  The
+      # C test of the asynchronous jobs (tests/async) needs fork() and POSIX
+      # signals, which Windows has not: the next step checks the jobs on the
+      # zip, and the test's cross-win lane compiles the core for Windows
+      - name: Run the C tests of the callback kit
+        run: |
+          set -euo pipefail
+          sh plugins/CallbackKit/tests/run-c-tests.sh --only R,core
+
+      # The pool of the VM core runs on winpthreads (CMakeLists.txt keeps
+      # FEATURE_LIB_PTHREADW32 off: cmake/Windows.cmake links MSYS2's
+      # pthread): libPharoVMCore must export the 15 async_* functions of
+      # include/pharovm/asyncJobs.h, and import winpthreads from a
+      # libwinpthread-1.dll that the zip has (or link it statically).  Then,
+      # as on Linux, with the same PATH as the other probes, the
+      # AsyncJobsPlugin's probe jobs on the pool, a zstd round trip through
+      # the jobs, and the callback kit's coroutine backend (Fibers), with
+      # zstd's licence next to the plugins
+      - name: Check the asynchronous jobs of libPharoVMCore
+        run: |
+          set -euo pipefail
+          t=$(cygpath -u "$RUNNER_TEMP")
+          core=$t/vm/PharoVMCore.dll
+          test -f "$core" || core=$t/vm/libPharoVMCore.dll
+          objdump=$(command -v llvm-objdump || command -v objdump) || { echo "no objdump"; exit 1; }
+          tables=$("$objdump" -p "$core")
+          exports=$(grep -Eo '\basync_[a-z_]+' <<<"$tables" | sort -u)
+          echo "$exports"
+          test "$(wc -l <<<"$exports")" = 15 || { echo "$(basename "$core") does not export the 15 async_* functions"; exit 1; }
+          if grep -qi 'DLL Name: libwinpthread-1.dll' <<<"$tables"; then
+            test -f "$t/vm/libwinpthread-1.dll" || { echo "$(basename "$core") imports libwinpthread-1.dll, which the zip has not"; exit 1; }
+            echo "$(basename "$core") imports winpthreads from the zip's libwinpthread-1.dll"
+          else
+            echo "$(basename "$core") links winpthreads statically"
+          fi
+
+      - name: Load the AsyncJobsPlugin, the ZstdPlugin and the CallbackKitTestPlugin of the zip
+        shell: pwsh
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          function Probe($file) {
+            $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st $file
+            if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
+            $out
+          }
+          $out = Probe 'tests/async/ci-load.st'
+          $out
+          if (-not ($out -match '^AsyncJobsPlugin 1\.0 threads [1-9][0-9]* ok')) { exit 1 }
+          $out = Probe 'plugins/ZstdPlugin/tests/ci-load.st'
+          $out
+          if (-not ($out -match '^ZstdPlugin 1\.0 zstd 10600 workers [1-4] ok')) { exit 1 }
+          $out = Probe 'plugins/CallbackKitTestPlugin/tests/ci-load.st'
+          $out
+          if (-not ($out -match '^CallbackKitTestPlugin coroutine fibers ok')) { exit 1 }
+          foreach ($p in 'AsyncJobsPlugin', 'ZstdPlugin', 'CallbackKitTestPlugin') {
+            if (-not ((Test-Path "$vm\$p.dll") -or (Test-Path "$vm\lib$p.dll"))) { "missing $p.dll"; exit 1 }
+          }
+          if (-not (Test-Path "$vm\LICENSE.zstd-plugin")) { "missing LICENSE.zstd-plugin"; exit 1 }
 
       # As on Linux, with the same PATH: the CairoPlugin (CairoPlugin.dll, or
       # libCairoPlugin.dll as MinGW names it) bound to the libcairo of the

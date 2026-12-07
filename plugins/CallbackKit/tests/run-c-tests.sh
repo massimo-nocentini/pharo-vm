@@ -106,6 +106,11 @@ while test $# -gt 0; do
     shift
 done
 
+# the lanes compile in their own directories: the VM tree as an absolute path
+if test -n "$vmbuild"; then
+    vmbuild=$(cd "$vmbuild" && pwd) || { echo "run-c-tests: no directory $vmbuild" >&2; exit 2; }
+fi
+
 all_lanes="core coro coro-asan cross-win wasm"
 for name in $(echo "$only" | tr ',' ' '); do
     case " R rules $all_lanes " in
