@@ -551,13 +551,18 @@ caseBroken(void)
 		&& zs_stream_take(h, in, 10) == ZS_E_NOT_FOUND, "stale handle");
 	CHECK(zs_stream_free(0) == ZS_E_NOT_FOUND && zs_stream_free(12345) == ZS_E_NOT_FOUND
 		&& zs_stream_free(((int64_t)1 << 56) | 1) == ZS_E_NOT_FOUND, "not handles");
-	/* a failed job breaks the jobs after it */
+	/* a failed job breaks the jobs after it: the one queued behind it fails with ZS_E_BROKEN, or,
+	   when a worker failed the first before the second submit (it happens under TSan), the
+	   submit itself answers ZS_E_BROKEN */
 	h = zs_decompressor_new(1000, 0);
 	id1 = zs_stream_submit(h, "garbage garbage!", 16, 0, 1);
 	id2 = zs_stream_submit(h, "more", 4, 1, 2);
 	CHECK(waitJob(id1, &value) == ASYNC_FAILED, "garbage");
-	state = waitJob(id2, &value);
-	CHECK(state == ASYNC_FAILED && value == ZS_E_BROKEN, "after a failure: %d %lld", state, (long long)value);
+	if (id2 > 0) {
+		state = waitJob(id2, &value);
+		CHECK(state == ASYNC_FAILED && value == ZS_E_BROKEN, "after a failure: %d %lld", state, (long long)value);
+	} else
+		CHECK(id2 == ZS_E_BROKEN, "a submit after a failure: %lld", (long long)id2);
 	CHECK(zs_stream_submit(h, "x", 1, 1, 3) == ZS_E_ENDED || zs_stream_submit(h, "x", 1, 1, 3) == ZS_E_BROKEN, "submit");
 	zs_stream_free(h);
 	CHECK(zs_stream_submit(zs_compressor_new(3, 0, 0, -1), in, (size_t)ZS_SUBMIT_MAX + 1, 0, 1) == ZS_E_ARGUMENT,
