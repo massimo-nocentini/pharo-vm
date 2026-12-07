@@ -30,7 +30,7 @@ The block therefore runs **in the caller's process**: its exception handlers, it
 The switch is TimSort's (`plugins/TimSortPlugin/src/coro`), generalised to a size per stack: hand-written for x86-64 System V and AArch64 with BTI (Linux and macOS), Windows Fibers on x64 and arm64 (the VM thread is converted to a fiber only when `IsThreadAFiber()` is false).
 The kit needs **no VM change**: it is a static library linked into each plugin that uses it, which loads on any VM with the 1.15 `interpreterProxy` (`docs/PluginServices.md`).
 
-**Where it is unavailable.** WebAssembly, 32-bit VMs, x86-64 processes with CET user shadow stacks, AArch64 processes with GCS, and any process run with `PHARO_CBK_BACKEND=none` have no backend: every operation fails with `PrimErrUnsupported`, and the image signals `CallbackKitUnavailable` from `createFunction:...`, `createAggregate:...`, `createCollation:do:`, `authorizer:`, `progressEvery:do:` and `callout:` (WebAssembly lanes 87 and 88 check it).
+**Where it is unavailable.** WebAssembly, 32-bit VMs, x86-64 processes with CET user shadow stacks, AArch64 processes with GCS, and any process run with `PHARO_CBK_BACKEND=none` have no backend: every operation fails with `PrimErrUnsupported`, and the image signals `CallbackKitUnavailable` from `createFunction:...`, `createAggregate:...`, `createCollation:do:`, `authorizer:`, `progressEvery:do:` and `callout:` (WebAssembly lane 88 checks it for SQLite's six registrations; no lane runs PCRE2's `callout:` on WebAssembly).
 glibc enables shadow stacks only for programs marked for them, so the native hosts affected are rare.
 `CallbackKit backendFor: aPrimitivesClass` answers `#coroutine` or `#none`; every native CI job checks `coroutine` (`plugins/CallbackKitTestPlugin/tests/ci-load.st`).
 
@@ -114,8 +114,8 @@ Cells of T4's second row and of T6 move by 2-4 % (PCRE2's interpreter and compil
 
 ## Tests
 
-- `plugins/CallbackKit/tests/run-c-tests.sh`: the rules R1-R5 and the lanes `core` (the operation table, ids, numbering, the switch, a 4 MiB stack recursed to 3.5 MiB; once with `PHARO_CBK_BACKEND=none`), `coro` and `coro-asan` (the glue and the test plugin over a fake VM that refuses every proxy call R-K2 forbids on a kit stack), `cross-win` (compile only) and `wasm` (no backend, every operation refused).
+- `plugins/CallbackKit/tests/run-c-tests.sh`: the rules R1-R5 and the lanes `core` (the operation table, ids, numbering, the switch, a 4 MiB stack recursed to 3.5 MiB; once with `PHARO_CBK_BACKEND=none`), `coro` and `coro-asan` (the glue and the test plugin over a fake VM that refuses every proxy call R-K2 forbids on a kit stack), `cross-win` (compile only, `tests/kittest.c` included) and `wasm` (no backend, every operation refused).
 - `plugins/CallbackKitTestPlugin/tests/ci-load.st`: the CI's load probe (`CallbackKitTestPlugin coroutine <switch> ok`); `plugins/CallbackKitTestPlugin/tests/kitstack.st`: the kit on a real VM, for the release and the assert VM; `plugins/CallbackKitTestPlugin/probe/probe.st`: the cost of a call.
 - vm-plugins-primitives.st's `CallbackKit-Tests`; sqlite.st's `SQLite-Callbacks-Tests`, pcre2.st's `PCRE2-Callouts-Tests`; `tests/callbackkit/restart.st` (a save and a restart inside blocks, run twice on a copy of an image).
-- WebAssembly lanes 87 and 88: the refusals.
+- WebAssembly lane 88 (its `callbacks` check): the refusals of SQLite's six registrations.
 - CI (`.github/workflows/build.yml`): the rules and the core lane on every native job, the coro lanes on Linux (with coro-asan) and macOS, and the load probe, which must answer `coroutine`, on every native zip.
