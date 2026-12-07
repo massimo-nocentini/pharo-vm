@@ -15,7 +15,8 @@
  *                               any-thread functions (lane tsan)
  *   asyncTest stress ROUNDS     owner shutdown with 64 running and 1000
  *                               queued jobs, ROUNDS times: never longer than
- *                               one step plus 5 ms, every state released
+ *                               one step plus 5 ms per turn of the 64 workers
+ *                               on the CPUs, every state released
  *   asyncTest fork              fork() while jobs run: the child sees them
  *                               FAILED with ASYNC_E_NORUNNER and runs new ones
  *   asyncTest signals           a storm of process-directed signals while
@@ -1505,10 +1506,19 @@ static void
 stress(int rounds)
 {
 	enum { RUNNING = 64, QUEUED = 1000 };
-	int64_t worst = 0, total = 0;
+	int64_t worst = 0, total = 0, cpus, bound;
 
 	currentCase = "stress";
 	threads(RUNNING);
+	/* One step plus 5 ms for each turn that the 64 spinning workers take on the CPUs: a worker
+	 * may wait for a CPU before it sees the cancel.  With 64 CPUs or more that is one step plus
+	 * 5 ms; on a CI runner with 4 CPUs (16 turns) 80 ms, where one step plus 5 ms failed 3 runs
+	 * of 5 (shutdowns of 5.3 to 24 ms).  A shutdown that waited for the jobs to finish never
+	 * ends: these jobs spin until they are cancelled. */
+	cpus = infoSlot(ASYNC_INFO_CPUS);
+	if (cpus < 1)
+		cpus = 1;
+	bound = 200000 + 5000000 * ((RUNNING + cpus - 1) / cpus);
 	for (int round = 0; round < rounds; round++) {
 		AsyncOwner *owner = async_owner_new("stress");
 		static Rec recs[RUNNING + QUEUED];
@@ -1533,12 +1543,12 @@ stress(int rounds)
 		if (elapsed > worst)
 			worst = elapsed;
 		total += elapsed;
-		CHECK(elapsed < 200000 + 5000000);	/* one step + 5 ms */
+		CHECK(elapsed < bound);
 		CHECK_EQ(liveStates, 0);
 		CHECK_EQ(collect(recs, RUNNING + QUEUED, 1000), RUNNING + QUEUED);
 	}
-	printf("   (stress: %d shutdowns of %d running + %d queued, mean %.2f ms, worst %.2f ms)\n",
-		rounds, RUNNING, QUEUED, total / 1e6 / rounds, worst / 1e6);
+	printf("   (stress: %d shutdowns of %d running + %d queued, mean %.2f ms, worst %.2f ms, bound %.1f ms for %lld CPUs)\n",
+		rounds, RUNNING, QUEUED, total / 1e6 / rounds, worst / 1e6, bound / 1e6, (long long)cpus);
 	releases = 0;
 	endCase();
 }

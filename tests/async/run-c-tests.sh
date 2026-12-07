@@ -18,8 +18,9 @@
 #              any-thread functions (clang)
 #   stress     async_owner_shutdown with 64 running and 1000 queued jobs,
 #              --rounds times (default 1000): each never longer than one step
-#              (0.2 ms) plus 5 ms, every state released, no leak (ASan's
-#              LeakSanitizer)
+#              (0.2 ms) plus 5 ms per turn of the 64 workers on the CPUs
+#              (5 ms with 64 CPUs, 80 ms with 4), every state released, no
+#              leak (ASan's LeakSanitizer)
 #   fork       fork() while jobs run: in the child every job of the parent is
 #              FAILED with ASYNC_E_NORUNNER and new jobs run on new threads
 #   signals    2000 process-directed SIGUSR1 and SIGIO while jobs run: every
