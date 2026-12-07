@@ -989,7 +989,7 @@ StackInterpreter class >> initializeMiscConstants [
 	MaxExternalPrimitiveTableSize := 4096. "entries"
 
 	MaxJumpBuf := 32. "max. callback depth"
-	MetaPrimitiveMaxDepth := 32. "entries for the nesting of the meta primitives 118 (one each) and 218 (two) (see metaPrimitiveRoots): 32 nested 118s or 16 nested 218s (through callbacks), whichever comes first"
+	MetaPrimitiveMaxDepth := 16. "entries for the nesting of the meta primitives 118 (one each) and 218 (two) (see metaPrimitiveRoots)"
 	FailImbalancedPrimitives := InitializationOptions at: #FailImbalancedPrimitives ifAbsentPut: [true].
 
 	ReturnToInterpreter := 1. "setjmp/longjmp code."

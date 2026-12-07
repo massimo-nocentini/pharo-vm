@@ -441,32 +441,3 @@ VMMetaPrimitiveStateTest >> testMetaPrimitivesNestedTooDeeplyFailWithLimitExceed
 		self assert: self metaPrimitiveDepth equals: 0.
 		interpreter initPrimCall ]
 ]
-
-{ #category : 'tests' }
-VMMetaPrimitiveStateTest >> testSixteenNamedPrimitivesCanNest [
-	"Each activation of 218 takes two entries.  16 activations of 218 nested (the named primitive
-	 runs 218 again, as a named primitive that calls back and a callback that runs 218 do, but
-	 without the callbacks) take 32 entries, and all of them run"
-
-	| receiver depthReached nest |
-	receiver := memory integerObjectOf: 17.
-	depthReached := 0.
-	nest := nil.
-	nest := [ :level |
-		depthReached := level.
-		level < 16 ifTrue: [
-			self pushTryNamedPrimitive: self newNamedPrimitiveMethod receiver: receiver arguments: (self newArrayWithSlots: 0).
-			interpreter testPrimitiveBlock: [ nest value: level + 1 ].
-			interpreter primitiveDoNamedPrimitiveWithArgs.
-			self deny: interpreter failed.
-			self assert: interpreter popStack equals: (memory integerObjectOf: level + 1) ].
-		interpreter pop: 1 thenPush: (memory integerObjectOf: level) ].
-	self pushTryNamedPrimitive: self newNamedPrimitiveMethod receiver: receiver arguments: (self newArrayWithSlots: 0).
-	interpreter testPrimitiveBlock: [ nest value: 1 ].
-	interpreter primitiveDoNamedPrimitiveWithArgs.
-
-	self deny: interpreter failed.
-	self assert: depthReached equals: 16.
-	self assert: interpreter popStack equals: (memory integerObjectOf: 1).
-	self assert: self metaPrimitiveDepth equals: 0
-]
