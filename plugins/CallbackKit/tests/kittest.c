@@ -74,9 +74,9 @@ typedef struct {
 	size_t copied;
 } CallState;
 
-static const cbk_kind_config smallKind = { "core small", 64 * 1024, sizeof(CallState), 0, 0, NULL };
-static const cbk_kind_config timedKind = { "core timed", 64 * 1024, sizeof(CallState), 0, 1, NULL };
-static const cbk_kind_config otherKind = { "core other", 128 * 1024, sizeof(CallState), 0, 0, NULL };
+static const cbk_kind_config smallKind = { "core small", 64 * 1024, sizeof(CallState), 0, 0, NULL, NULL };
+static const cbk_kind_config timedKind = { "core timed", 64 * 1024, sizeof(CallState), 0, 1, NULL, NULL };
+static const cbk_kind_config otherKind = { "core other", 128 * 1024, sizeof(CallState), 0, 0, NULL, NULL };
 
 static int
 returnSeven(cbk_op *op, void *s)
@@ -427,7 +427,7 @@ typedef struct {
 	int onStack;
 } ThreadState;
 
-static const cbk_kind_config threadKind = { "core thread", 64 * 1024, sizeof(ThreadState), 0, 0, NULL };
+static const cbk_kind_config threadKind = { "core thread", 64 * 1024, sizeof(ThreadState), 0, 0, NULL, NULL };
 
 static int
 threadBody(cbk_op *op, void *s)
@@ -477,7 +477,7 @@ typedef struct {
 	int status;
 } DeepState;
 
-static const cbk_kind_config deepKind = { "core deep", 4 * 1024 * 1024, sizeof(DeepState), 0, 0, NULL };
+static const cbk_kind_config deepKind = { "core deep", 4 * 1024 * 1024, sizeof(DeepState), 0, 0, NULL, NULL };
 
 static int
 deepen(cbk_op *op, DeepState *st, int64_t remaining)
@@ -541,7 +541,7 @@ testDeepStack(void)
    made at each op until the cache was full).  The reuse is seen by the
    high-water mark the first op left on the stack.  Red only where pages are
    larger than the gap the cache accepts (4 KiB): CI's 16 KiB pages */
-static const cbk_kind_config oddKind = { "core odd", 64 * 1024 + 100, sizeof(DeepState), 0, 0, NULL };
+static const cbk_kind_config oddKind = { "core odd", 64 * 1024 + 100, sizeof(DeepState), 0, 0, NULL, NULL };
 
 static void
 testOddStackSizeIsReused(void)
@@ -1398,7 +1398,7 @@ testProbeAndInfo(void)
 	   a VM: Emscripten) declares its kinds in its own file: this file is
 	   one; the test plugin's info keeps its own 7 kinds */
 	{
-		static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0, NULL };
+		static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0, NULL, NULL };
 		static const cbk_kind_config *const otherPluginKinds[1] = { &otherPluginKind };
 
 		cbk_declare_kinds(otherPluginKinds, 1);
@@ -1692,7 +1692,7 @@ testResume(void)
 /* A primitive of this test with a body that breaks R-K2: the fake VM must
    see it */
 typedef struct { int x; } PlantState;
-static const cbk_kind_config plantKind = { "planted", 64 * 1024, sizeof(PlantState), 0, 0, NULL };
+static const cbk_kind_config plantKind = { "planted", 64 * 1024, sizeof(PlantState), 0, 0, NULL, NULL };
 extern struct VirtualMachine *plantVM;
 struct VirtualMachine *plantVM;
 
@@ -1761,7 +1761,7 @@ glueTests(void)
 		{
 			/* another builtin plugin of the same kit copy declares its kinds:
 			   the test plugin's info keeps its own (the Emscripten case) */
-			static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0, NULL };
+			static const cbk_kind_config otherPluginKind = { "other plugin", 64 * 1024, 8, 0, 0, NULL, NULL };
 			static const cbk_kind_config *const otherPluginKinds[1] = { &otherPluginKind };
 
 			cbk_declare_kinds(otherPluginKinds, 1);
