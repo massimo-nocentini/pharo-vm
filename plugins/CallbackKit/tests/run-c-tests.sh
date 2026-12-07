@@ -28,6 +28,8 @@
 #              aarch64-w64-mingw32 with the MSYS2 mingw-w64 headers of
 #              --mingw-headers (-nostdlibinc): src/core and src/coro (the
 #              Fibers) -Wall -Wextra -Werror, no '-export:' in their objects;
+#              tests/kittest.c as the core lane builds it on Windows CI's
+#              MSYS2, -Wall -Wextra -Werror;
 #              with --vm-build also the glue and the test plugin against the
 #              VM's Windows headers, as a DLL's and a builtin's: the DLL's
 #              object exports exactly the plugin's module functions,
@@ -514,6 +516,13 @@ cross_win_lane() {
             ok=0
             continue
         fi
+        kitc="; tests/kittest.c compiled"
+        if ! (cd "$dir" && clang -std=gnu99 -O2 $win $strict $kitinc -c "$SRCDIR/tests/kittest.c") > "$dir/kittest.log" 2>&1; then
+            cat "$dir/kittest.log"
+            echo "-- $target: tests/kittest.c: FAILED (compile)"
+            ok=0 kitc=
+        fi
+        rm -f "$dir/kittest.o"
         if ! $nm "$dir/cbkCoroFibers.o" 2>/dev/null | grep -q 'cbk_stack_resume'; then
             echo "-- $target: cbkCoroFibers.o has no cbk_stack_resume (the Fibers were not compiled)"
             ok=0
@@ -530,7 +539,7 @@ cross_win_lane() {
             echo "-- $target: FAILED: '-export:' in" $exports
             ok=0
         else
-            echo "-- $target: src/core and src/coro (Fibers), $strict, no -export:"
+            echo "-- $target: src/core and src/coro (Fibers), $strict, no -export:$kitc"
         fi
         if ! vm_headers; then
             echo "-- $target: the glue skipped (no --vm-build)"

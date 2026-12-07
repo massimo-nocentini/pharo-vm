@@ -39,6 +39,8 @@
 #if !defined(_WIN32)
 # include <pthread.h>
 # include <unistd.h>
+#else
+# include <windows.h>
 #endif
 
 #include "cbk.h"
@@ -570,6 +572,7 @@ testOddStackSizeIsReused(void)
 			      reused);
 		}
 #else
+		(void)used;
 		(void)reused;
 #endif
 		CHECK(answerInt(op, 1) == CBK_CORE_DONE, "back up");
