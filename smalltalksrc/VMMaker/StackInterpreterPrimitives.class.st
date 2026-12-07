@@ -928,7 +928,7 @@ StackInterpreterPrimitives >> primitiveDoNamedPrimitiveWithArgs [
 	 the GC and this primitive again).  No room for them (meta primitives nested more than
 	 MetaPrimitiveMaxDepth entries deep) is the only failure from now on, other than the
 	 external primitive's."
-	entry := metaPrimitiveDepth.
+	entry := self metaPrimitiveFreeEntryFor: 2.
 	entry + 2 > MetaPrimitiveMaxDepth ifTrue: [
 		metaAccessorDepth := -2.
 		^ self primitiveFailFor: PrimErrLimitExceeded negated ].
@@ -939,6 +939,7 @@ StackInterpreterPrimitives >> primitiveDoNamedPrimitiveWithArgs [
 	1 to: arraySize do: [ :index | 
 		self push:
 			(objectMemory fetchPointer: index - 1 ofObject: argumentArray) ].
+	"the argument array in the topmost entry (see isMetaPrimitiveEntryOfTheCaller:)"
 	self pushMetaPrimitiveEntry: entry with: methodArg with: contextReceiver.
 	self pushMetaPrimitiveEntry: entry + 1 with: argumentArray with: primRcvr.
 	self callExternalPrimitive: addr.
@@ -955,7 +956,6 @@ StackInterpreterPrimitives >> primitiveDoNamedPrimitiveWithArgs [
 		  as meaning this primitive is not implemented.  So to pass back nil as an error
 		  code we use -1 to indicate generic failure."
 		primFailCode = 1 ifTrue: [ primFailCode := -1 ] ].
-	"(see primitiveDoPrimitiveWithArgs)"
 	metaPrimitiveDepth := entry
 ]
 
@@ -995,8 +995,8 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 	self isPrimitiveFunctionPointerAnIndex
 		ifTrue: [ entry := -1 ]
 		ifFalse: [
-			entry := metaPrimitiveDepth.
-			entry >= MetaPrimitiveMaxDepth ifTrue: [
+			entry := self metaPrimitiveFreeEntryFor: 1.
+			entry + 1 > MetaPrimitiveMaxDepth ifTrue: [
 				primitiveFunctionPointer := #primitiveDoPrimitiveWithArgs.
 				^ self primitiveFailFor: PrimErrLimitExceeded negated ] ].
 
@@ -1041,22 +1041,72 @@ StackInterpreterPrimitives >> primitiveDoPrimitiveWithArgs [
 		self push: (metaPrimitiveRoots at: entry * 2). "the argument array"
 		primitiveFunctionPointer := #primitiveDoPrimitiveWithArgs.
 		argumentCount := savedNumArgs ].
-	"Free the entry.  In the CoInterpreter a primitive that switches processes or activates a
-	 method (e.g. primitiveWait, primitivePerform) may not return here: it enters machine code
-	 or the interpreter's executive again, and both leave the C frame of this activation for
-	 good and drop its entry (forgetMetaPrimitiveEntriesOfAbandonedActivations)."
+	"In the CoInterpreter a primitive that switches processes or activates a method (e.g.
+	 primitiveWait, primitivePerform) may not return here; metaPrimitiveFreeEntryFor: drops the
+	 entry it leaves."
 	metaPrimitiveDepth := entry
 ]
 
 { #category : 'control primitives' }
+StackInterpreterPrimitives >> dropMetaPrimitiveEntriesOfAbandonedActivations [
+	"Drop the topmost entries of metaPrimitiveRoots above metaPrimitiveFloor that are not of the
+	 activation calling the new one (see metaPrimitiveFreeEntryFor:), and answer the new count."
+	<inline: false>
+	[ metaPrimitiveDepth > metaPrimitiveFloor and: [
+		(self isMetaPrimitiveEntryOfTheCaller: metaPrimitiveDepth - 1) not ] ]
+		whileTrue: [ metaPrimitiveDepth := metaPrimitiveDepth - 1 ].
+	^ metaPrimitiveDepth
+]
+
+{ #category : 'control primitives' }
+StackInterpreterPrimitives >> isMetaPrimitiveEntryOfTheCaller: entry [
+	"Answer if entry, the topmost entry of metaPrimitiveRoots, may be that of the activation of
+	 118 that calls the new activation of a meta primitive as its primitive.  That one pushed the
+	 elements of its argument array (the first oop of the entry), and they are the arguments of
+	 the new activation: same count (argumentCount, 2 or 3, which the raw slot count of the
+	 header holds), and the last one on top of the stack.
+	 An entry of 218 (its argument array is in the topmost of its two entries) is never that of
+	 the caller: a named primitive reaches a meta primitive only through a callback, which moves
+	 metaPrimitiveFloor.
+	 The test may keep an entry that is gone (it costs an entry), never drop a live one."
+	<inline: true>
+	^ (objectMemory isArray: (metaPrimitiveRoots at: entry * 2))
+	  and: [ (objectMemory rawNumSlotsOf: (metaPrimitiveRoots at: entry * 2)) = argumentCount
+	  and: [ (objectMemory fetchPointer: argumentCount - 1 ofObject: (metaPrimitiveRoots at: entry * 2)) = self stackTop ] ]
+]
+
+{ #category : 'control primitives' }
+StackInterpreterPrimitives >> metaPrimitiveFreeEntryFor: numEntries [
+	"Answer the index of the first free entry of metaPrimitiveRoots for a new activation of the
+	 meta primitive primitiveDoPrimitiveWithArgs (118, one entry) or primitiveDoNamedPrimitiveWithArgs
+	 (218, two entries); the caller fails if there is no room for numEntries entries from it
+	 (MetaPrimitiveMaxDepth).  Call it before changing the stack.
+	 The entries above metaPrimitiveFloor are of the activations since the innermost callback,
+	 and the topmost is alive only if its activation is calling this one (118 running 118 or 218
+	 directly).  An activation that never returned, because its primitive switched processes or
+	 activated a method in the CoInterpreter (both leave the C frames of the primitives for good),
+	 left its entry behind: drop those entries (dropMetaPrimitiveEntriesOfAbandonedActivations).
+	 Without nesting there is no entry above the floor.  The caller's entry is the last pushed
+	 (metaPrimitiveLastPush): take the topmost entry for it then, without a look at it, unless
+	 there is no room; one left behind may be taken so too, and stays until there is no room.
+	 So this is two loads and a compare, or three loads and three compares with a caller."
+	<inline: true>
+	^ (metaPrimitiveDepth > metaPrimitiveFloor and: [
+		   metaPrimitiveDepth ~= metaPrimitiveLastPush or: [
+			   metaPrimitiveDepth + numEntries > MetaPrimitiveMaxDepth ] ])
+		ifTrue: [ self dropMetaPrimitiveEntriesOfAbandonedActivations ]
+		ifFalse: [ metaPrimitiveDepth ]
+]
+
+{ #category : 'control primitives' }
 StackInterpreterPrimitives >> pushMetaPrimitiveEntry: entry with: oop0 with: oop1 [
-	"Fill entry, the first free entry (metaPrimitiveDepth when the meta primitive started), with
-	 two oops the failure code of the meta primitive restores, and make it the topmost entry, so
-	 that the GC traces and updates the oops."
+	"Fill entry, an index from metaPrimitiveFreeEntryFor:, with two oops the failure code of the
+	 meta primitive restores, and make it the topmost entry, so that the GC traces and updates
+	 the oops."
 	<inline: true>
 	metaPrimitiveRoots at: entry * 2 put: oop0.
 	metaPrimitiveRoots at: entry * 2 + 1 put: oop1.
-	metaPrimitiveDepth := entry + 1
+	metaPrimitiveLastPush := metaPrimitiveDepth := entry + 1
 ]
 
 { #category : 'control primitives' }
@@ -4064,9 +4114,8 @@ StackInterpreterPrimitives >> ptEnterInterpreterFromCallback: aPointer [
 	 0: the next outer state, 1: the VMCallbackContext, 2: argumentCount, 3: primFailCode,
 	 4: metaAccessorDepth, 5: metaPrimitiveDepth, 6: metaPrimitiveFloor.
 	 The entries of metaPrimitiveRoots below the new floor are of the meta primitives (118 and
-	 218) that are below this callback, and alive: the callback's own start above them, and the
-	 callback's executive drops only those above the floor
-	 (forgetMetaPrimitiveEntriesOfAbandonedActivations)."
+	 218) that are below this callback: the callback's own start above them, so that a meta
+	 primitive of the callback does not take them for entries of activations that are gone."
 	self cCode: [] inSmalltalk: [ primitiveState := CArrayAccessor on: (Array new: 7) ].
 	primitiveState at: 0 put: (self cCoerceSimple: callbackPrimitiveStates to: #sqInt).
 	primitiveState at: 1 put: (self cCoerceSimple: vmCallbackContext to: #sqInt).

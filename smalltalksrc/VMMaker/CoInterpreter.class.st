@@ -875,10 +875,7 @@ CoInterpreter >> callEnilopmart: anElinopmart [
 	"Since the called method lives outside of the interpreter, use a perform to convey it.
 	This is a limitation of Slang that does not distinguish between: 
 	 - methods outside the interpreter (but within the VM)
-	 - built in methods with special translations
-	 An enilopmart never returns: machine code runs on the C stack of the innermost executive,
-	 so the C frames above it, and the activations of 118 and 218 among them, are gone."
-	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
+	 - built in methods with special translations"
 	^ cogit perform: anElinopmart
 ]
 
@@ -2318,7 +2315,6 @@ CoInterpreter >> enterSmalltalkExecutiveImplementation [
 	cogit ceCaptureCStackPointers.
 	"Setjmp for reentry into interpreter from elsewhere, e.g. machine-code trampolines."
 	self sigset: reenterInterpreter jmp: 0.
-	self forgetMetaPrimitiveEntriesOfAbandonedActivations.
 	(self isMachineCodeFrame: framePointer) ifTrue: [
 		self returnToExecutive: false postContextSwitch: true.
 		self unreachable ].

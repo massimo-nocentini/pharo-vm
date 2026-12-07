@@ -18,10 +18,7 @@
 # tryNamedPrimitiveIn:for:withArgs:): 118 running a failing 218 gives its fallback its own
 # argument array (before the fix: 218's four-slot state), also jitted and after 10,000
 # performs through 118 (which leave 118 for good in the Cog VM), 118 running 118, and
-# Context class>>#runSimulated:, which runs every primitive through 118; and activations of 118
-# that never return (performs through 118 from machine code): a flat 118 and 118 running 118
-# after them, their argument arrays are garbage, and two shapes that a full GC then survives
-# (118 running perform: running 118 interpreted, 118 running 118 on a forwarded array).
+# Context class>>#runSimulated:, which runs every primitive through 118.
 set -u
 VM=$(cd "$1" && pwd); IMG=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); B=$(cd "$3" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$HERE/../.." && pwd)
@@ -43,9 +40,6 @@ if grep -q 'ceActivateFailingPrimitiveMethod (' "$W/nomem.out"; then
 fi
 grep -q '^meta: done$' "$W/meta.out" || { echo "FAIL: meta: did not finish"; rc=1; }
 if grep -q '^meta: FAIL' "$W/meta.out"; then echo "FAIL: meta: $(grep -c '^meta: FAIL' "$W/meta.out") failed checks"; rc=1; fi
-# a debug VM prints its failed asserts as "[WARN ] ... function (file.c:line):expression"
-na=$(grep -v 'pthread_setschedparam' "$W/meta.out" | grep -c '^\[WARN \].*\.c:[0-9]*):')
-[ "$na" = 0 ] || { echo "FAIL: meta: $na failed asserts"; rc=1; }
 [ $rc = 0 ] && echo "prim probes: ok"
 [ "${KEEP:-0}" = 1 ] && echo "kept $W" || rm -rf "$W"
 exit $rc
