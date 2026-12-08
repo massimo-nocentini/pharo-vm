@@ -360,7 +360,8 @@ set(PHARO_WASM_STAGE_ARGUMENTS
     --stock-image "${WASM_STOCK_IMAGE_DIR}"
     --st "${PHARO_WASM_ST_SOURCE_DIR}/web-repl.st"
     --st "${PHARO_WASM_ST_SOURCE_DIR}/web-notebook.st"
-    --st "${PHARO_WASM_ST_SOURCE_DIR}/web-libgit.st")
+    --st "${PHARO_WASM_ST_SOURCE_DIR}/web-libgit.st"
+    --st "${PHARO_WASM_ST_SOURCE_DIR}/web-channel.st")
 if(TARGET wasm-web-image)
     list(APPEND PHARO_WASM_STAGE_ARGUMENTS
         --world-image "${WASM_WEB_IMAGE_DIR}"

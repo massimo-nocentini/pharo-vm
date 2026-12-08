@@ -53,6 +53,22 @@ libgit exists ifTrue: [
 				lf;
 				flush ] ]!
 
+"SPIKE: open the command channel.  web-channel.st, which the page stages next to this script,
+ is filed in quietly (its source is not logged to the .changes), at every boot; without the file,
+ nothing.  An error of it is reported on stderr, and the rest goes on"
+| channel importer |
+channel := FileLocator imageDirectory / 'st' / 'web-channel.st'.
+channel exists ifTrue: [
+	[	importer := CodeImporter fileStream: channel contents readStream.
+		importer logSource: false; parseChunks; evaluate ]
+		on: Error
+		do: [ :error |
+			Stdio stderr
+				nextPutAll: 'web-channel.st: ';
+				nextPutAll: error description;
+				lf;
+				flush ] ]!
+
 "Define WebRepl, unless an image saved from the page has it already: Pharo 15 logs a class
  definition to the .changes, an unchanged one too, which --no-source does not prevent"
 | shared |

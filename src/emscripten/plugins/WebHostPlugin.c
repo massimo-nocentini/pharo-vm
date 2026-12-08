@@ -8,6 +8,12 @@
  * host calling vm_interrupt() between slices) signals an external semaphore
  * that the image registered here.  A process of the image that waits on it at
  * userInterruptPriority interrupts whatever is running.
+ *
+ * SPIKE: the command channel.  JavaScript calls into the image through
+ * Module.webChannel (packaging/emscripten/host/web-channel.js), whose queue
+ * holds the calls; the image registers an external semaphore with
+ * primitiveChannelOpen, takes the calls with primitiveChannelNext and
+ * answers them with primitiveChannelReply (st/web-channel.st).
  */
 
 #include "sqConfig.h"			/* Configuration options */
@@ -25,9 +31,52 @@
 # error "WebHostPlugin is a builtin plugin"
 #endif
 
+extern int ioGetMaxExtSemTableSize(void);
+extern sqInt isCompiledMethod(sqInt objOop);
+
+
+/*** Module.webChannel (web-channel.js) ***
+ *
+ * A pointer reaches JavaScript as a BigInt in wasm64: Number() it.  HEAPU8 is
+ * read in each body, since a memory growth renews it.  Nothing is thrown
+ * through the interpreter.
+ */
+EM_JS(int, js_channel_open, (int semaphoreIndex), {
+	try {
+		return Module['webChannel'] ? Module['webChannel'].open(semaphoreIndex) : 0;
+	} catch (e) { err('webChannel.open: ' + e); }
+	return 0;
+});
+
+EM_JS(int, js_channel_next_size, (int callsToo), {
+	try {
+		return Module['webChannel'] ? Module['webChannel'].nextSize(!!callsToo) : -1;
+	} catch (e) { err('webChannel.nextSize: ' + e); }
+	return -1;
+});
+
+EM_JS(int, js_channel_next, (char *to, int size, int callsToo), {
+	try {
+		var start = Number(to);
+		return Module['webChannel'].next(HEAPU8.subarray(start, start + size), !!callsToo);
+	} catch (e) { err('webChannel.next: ' + e); }
+	return -1;
+});
+
+EM_JS(int, js_channel_reply, (int id, int status, const char *bytes, int size), {
+	try {
+		var from = Number(bytes);
+		return Module['webChannel'] ? Module['webChannel'].reply(id, status, HEAPU8.slice(from, from + size)) : 0;
+	} catch (e) { err('webChannel.reply: ' + e); }
+	return 0;
+});
+
 
 /*** Function Prototypes ***/
 static const char *getModuleName(void);
+static void primitiveChannelNext(void);
+static void primitiveChannelOpen(void);
+static void primitiveChannelReply(void);
 static void primitiveIsAvailable(void);
 static void primitiveMayWait(void);
 static void primitiveSetInterruptSemaphore(void);
@@ -47,6 +96,86 @@ static const char *
 getModuleName(void)
 {
 	return moduleName;
+}
+
+
+/*	primitiveChannelNext: callsToo
+
+	Take the next message of the command channel: answer it as a new
+	ByteArray (kind, id little endian on 4 bytes, the bytes of the call), or
+	nil when there is none: the next one signals the semaphore again.  The
+	cancels come first; with callsToo false, only they come. */
+
+static void
+primitiveChannelNext(void)
+{
+	int size, callsToo;
+	sqInt record;
+
+	callsToo = interpreterProxy->stackValue(0) == interpreterProxy->trueObject();
+	size = js_channel_next_size(callsToo);
+	if (size < 0) {
+		interpreterProxy->popthenPush(2, interpreterProxy->nilObject());
+		return;
+	}
+	record = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classByteArray(), size);
+	if (!record) {
+		interpreterProxy->primitiveFailFor(PrimErrNoMemory);
+		return;
+	}
+	if (js_channel_next(interpreterProxy->firstIndexableField(record), size, callsToo) != size) {
+		interpreterProxy->primitiveFailFor(PrimErrGenericFailure);
+		return;
+	}
+	interpreterProxy->popthenPush(2, record);
+}
+
+
+/*	primitiveChannelOpen: semaphoreIndex
+
+	Register the external semaphore that a message of the command channel
+	signals, 0 closes the channel.  Answer whether the host has a channel. */
+
+static void
+primitiveChannelOpen(void)
+{
+	sqInt semaphoreIndex;
+
+	semaphoreIndex = interpreterProxy->stackIntegerValue(0);
+	if (interpreterProxy->failed()
+	 || semaphoreIndex < 0 || semaphoreIndex > ioGetMaxExtSemTableSize()) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
+		return;
+	}
+	interpreterProxy->popthenPush(2, js_channel_open((int)semaphoreIndex)
+		? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+}
+
+
+/*	primitiveChannelReply: id status: status bytes: aByteArray
+
+	Answer the call id.  Answer whether somebody still waited for it (a call
+	that timed out or was cancelled is not). */
+
+static void
+primitiveChannelReply(void)
+{
+	sqInt id, status, bytes;
+
+	id = interpreterProxy->stackIntegerValue(2);
+	status = interpreterProxy->stackIntegerValue(1);
+	bytes = interpreterProxy->stackValue(0);
+	if (interpreterProxy->failed()
+	 || id < 1 || id > INT_MAX || status < 0 || status > 255
+	 || !interpreterProxy->isKindOfClass(bytes, interpreterProxy->classByteArray())
+	 || isCompiledMethod(bytes)
+	 || interpreterProxy->byteSizeOf(bytes) > INT_MAX) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
+		return;
+	}
+	interpreterProxy->popthenPush(4, js_channel_reply((int)id, (int)status,
+		interpreterProxy->firstIndexableField(bytes), (int)interpreterProxy->byteSizeOf(bytes))
+		? interpreterProxy->trueObject() : interpreterProxy->falseObject());
 }
 
 
@@ -120,6 +249,9 @@ vm_interrupt(void)
 static char _m[] = "WebHostPlugin";
 void* WebHostPlugin_exports[][3] = {
 	{(void*)_m, "getModuleName", (void*)getModuleName},
+	{(void*)_m, "primitiveChannelNext\000\377", (void*)primitiveChannelNext},
+	{(void*)_m, "primitiveChannelOpen\000\377", (void*)primitiveChannelOpen},
+	{(void*)_m, "primitiveChannelReply\000\000", (void*)primitiveChannelReply},
 	{(void*)_m, "primitiveIsAvailable\000\377", (void*)primitiveIsAvailable},
 	{(void*)_m, "primitiveMayWait\000\377", (void*)primitiveMayWait},
 	{(void*)_m, "primitiveSetInterruptSemaphore\000\377", (void*)primitiveSetInterruptSemaphore},

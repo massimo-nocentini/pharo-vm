@@ -351,6 +351,10 @@
       resumeOutput() { if (!dead && last === BUSY) runSoon(); },
       // what the last slice reported: RUNNING before the first, EXITED once dead
       state() { return dead ? EXITED : last; },
+      // the command channel (host/web-channel.js; SPIKE): call(bytes, {timeoutMs,
+      // signal}) answers a Promise of {status, bytes}; web/channel-client.js
+      // speaks JSON over it
+      get channel() { return M.webChannel || null; },
       get FS() { return M.FS; },
       get module() { return M; },
       get dead() { return dead; },
