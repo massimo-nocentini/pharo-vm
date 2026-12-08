@@ -23,6 +23,11 @@
 // callback.  begin() runs the first slice, which loads the image.  Options:
 //
 //   args         the VM's arguments (default vmArgs('console'))
+//   channel      true: file in the image side of the command channel at boot
+//                (CHANNEL_FILE, st/web-channel.st, through withChannel()),
+//                when files holds it; a path: that file instead.  Off by
+//                default: the harnesses and lanes that stage only
+//                web-repl.st boot as they did (vm-worker.js turns it on)
 //   files        written into MEMFS before main() runs, in order, with the
 //                directories they need: {path, data, mode?, mtime?}, a file
 //                (data a Uint8Array or a string; mode its permission bits,
@@ -112,6 +117,35 @@
     if (mode === 'world') return ['--headless', image, '--no-default-preferences', '--interactive'];
     const st = mode === 'notebook' ? 'web-notebook.st' : 'web-repl.st';
     return ['--headless', image, '--no-default-preferences', 'st', '--no-source', '/pharo/st/' + st];
+  }
+
+  // The image side of the command channel (host/web-channel.js), filed in
+  // at every boot of every mode by vm-worker.js (start's option channel)
+  const CHANNEL_FILE = '/pharo/st/web-channel.st';
+
+  // args, with file (default CHANNEL_FILE) filed in first, quietly: as the
+  // first file of their st command, which gets --no-source if it had not
+  // (so neither file logs its source to the .changes at every boot), or as
+  // an st command of their own after the options of the image when they
+  // have no command (the world: --interactive st --no-source file).  Before
+  // the files of the command: web-repl.st and web-notebook.st never end.
+  // args with another command (eval, ...) are answered as they are.
+  function withChannel(args, file) {
+    file = file || CHANNEL_FILE;
+    const a = args.slice();
+    if (a.includes(file)) return a;
+    // the options of the VM, the image, the options of the image, the command
+    let i = 0;
+    while (i < a.length && a[i].startsWith('-')) i++;
+    i++;
+    while (i < a.length && a[i].startsWith('-')) i++;
+    if (i >= a.length) return a.concat(['st', '--no-source', file]);
+    if (a[i] !== 'st') return a;
+    let j = i + 1;
+    while (j < a.length && a[j].startsWith('-')) j++;
+    const add = a.slice(i + 1).includes('--no-source') ? [file] : ['--no-source', file];
+    a.splice(j, 0, ...add);
+    return a;
   }
 
   async function start(createModule, o) {
@@ -233,8 +267,13 @@
       finish('onCrash', [message, stack, stacks]);
     }
 
+    let args = o.args || vmArgs('console');
+    if (o.channel) {
+      const file = typeof o.channel === 'string' ? o.channel : CHANNEL_FILE;
+      if ((o.files || []).some(f => f.path === file && !f.dir)) args = withChannel(args, file);
+    }
     const opts = Object.assign({}, o.config, {
-      arguments: o.args || vmArgs('console'),
+      arguments: args.slice(),          // (main() puts thisProgram in front)
       thisProgram: o.thisProgram || '/pharo/pharo',
       print: t => diag(t + '\n'),
       printErr: t => diag(t + '\n'),
@@ -351,10 +390,13 @@
       resumeOutput() { if (!dead && last === BUSY) runSoon(); },
       // what the last slice reported: RUNNING before the first, EXITED once dead
       state() { return dead ? EXITED : last; },
-      // the command channel (host/web-channel.js; SPIKE): call(bytes, {timeoutMs,
-      // signal}) answers a Promise of {status, bytes}; web/channel-client.js
-      // speaks JSON over it
+      // the command channel (host/web-channel.js; experimental): call(bytes,
+      // {timeoutMs, signal}) answers a Promise of {status, bytes};
+      // web/channel-client.js speaks JSON over it.  The image opens it when
+      // it files st/web-channel.st in (option channel) or saved it
       get channel() { return M.webChannel || null; },
+      // the arguments the VM got (with the channel's file, see withChannel)
+      get args() { return args.slice(); },
       get FS() { return M.FS; },
       get module() { return M; },
       get dead() { return dead; },
@@ -368,5 +410,5 @@
     return all;
   }
 
-  return { start, vmArgs, RUNNING, WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED };
+  return { start, vmArgs, withChannel, CHANNEL_FILE, RUNNING, WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED };
 });

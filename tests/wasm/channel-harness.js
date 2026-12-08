@@ -2,8 +2,9 @@
 //
 // usage: node channel-harness.js WEB_DIR IMAGE_DIR [--quick]
 //
-// Boots IMAGE_DIR's image as the Console page does (web-repl.st, which files in
-// web-channel.st quietly), through vm-driver.js and pharo-web.js in node, then
+// Boots IMAGE_DIR's image as the Console page does (web-repl.st, and
+// web-channel.st filed in first, quietly: vm-driver.js's option channel),
+// through vm-driver.js and pharo-web.js in node, then
 // calls into it with channel-client.js: the semantics (values, errors,
 // timeouts, cancels, back pressure, the REPL next to the calls, the exit) and
 // the measures (round trip, throughput, the latency while the user's code
@@ -57,11 +58,14 @@ function stats(xs) {
   return `n=${s.length} median=${q(0.5).toFixed(3)} p90=${q(0.9).toFixed(3)} p99=${q(0.99).toFixed(3)} max=${s[s.length - 1].toFixed(3)} ms`;
 }
 
-async function boot(withChannel) {
+// withChannel: stage st/web-channel.st; option: the driver's option channel
+// (it files the file in only when it is staged)
+async function boot(withChannel, option = true) {
   const s = { out: '', err: '', exit: null, crash: null, states: 0 };
   const dec = new TextDecoder();
   s.drv = await Driver.start(createPharoVM, {
     args: Driver.vmArgs('console'),
+    channel: option,
     files: files(withChannel),
     wasmModule,
     schedule: f => setImmediate(f),
@@ -97,6 +101,25 @@ async function boot(withChannel) {
     console.log(`#   channel open ${opened.toFixed(0)} ms after the start, prompt at ${(now() - t0).toFixed(0)} ms; .changes grew ${grown} bytes`);
     assert(grown < 1024, 'the .changes grew by ' + grown);
     assert(!S.err, 'stderr: ' + S.err);
+  });
+
+  await check('1b loading: the file first in the st command; staged without the option, or the option without the file: no channel, the REPL as before', async () => {
+    const args = S.drv.args;
+    const at = args.indexOf('st');
+    assert(JSON.stringify(args.slice(at)) === JSON.stringify(['st', '--no-source', '/pharo/st/web-channel.st', '/pharo/st/web-repl.st']),
+           'args ' + JSON.stringify(args));
+    for (const [staged, option] of [[true, false], [false, true]]) {
+      const B = await boot(staged, option);
+      try {
+        assert(JSON.stringify(B.drv.args) === JSON.stringify(Driver.vmArgs('console')), 'args ' + JSON.stringify(B.drv.args));
+        await B.waitOut(/st> $/);
+        await rejects(Channel.overDriver(B.drv).whenOpen(1500), 'NoChannelError');
+        assert(!B.err, 'stderr: ' + B.err);
+      } finally {
+        B.drv.feed('Smalltalk snapshot: false andQuit: true\n');
+        await sleep(200);
+      }
+    }
   });
 
   await check('2 values: ping in the three modes, eval, JSON round trip', async () => {
@@ -278,7 +301,7 @@ async function boot(withChannel) {
     const out = { ev: '' };
     const dec = new TextDecoder();
     const drv = await Driver.start(createPharoVM, {
-      args: Driver.vmArgs('notebook'), events: true, wasmModule, schedule: f => setImmediate(f),
+      args: Driver.vmArgs('notebook'), channel: true, events: true, wasmModule, schedule: f => setImmediate(f),
       files: files(true).concat([{ path: '/pharo/st/web-notebook.st', data: st('web-notebook.st') }]),
       onOutput: (fd, bytes) => { if (fd === 3) out.ev += dec.decode(bytes, { stream: true }); },
       onDiag: () => {},

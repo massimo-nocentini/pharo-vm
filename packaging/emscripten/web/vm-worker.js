@@ -1156,6 +1156,9 @@ async function boot(m) {
   if (m.sliceMs > 0) env.PHARO_WASM_SLICE_MS = String(m.sliceMs);
   const options = {
     args: PharoVMDriver.vmArgs(mode, image),
+    // the command channel, in every mode: st/web-channel.st is filed in at
+    // every boot when the site stages it (manifest.st)
+    channel: true,
     events: mode === 'notebook',
     files,
     cwd: DIR,

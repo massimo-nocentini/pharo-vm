@@ -662,4 +662,6 @@ primReply: id epoch: epoch status: status bytes: aByteArray
 	<primitive: #primitiveChannelReply module: #WebHostPlugin>
 	^ false! !
 
-WebChannel boot!
+"The VM files this in at every boot (vm-driver.js, its option channel), as the first file of its
+ st command: an error here must not keep the REPL, the kernel or the world from starting"
+[ WebChannel boot ] on: Error do: [ :error | WebChannel report: error ]!

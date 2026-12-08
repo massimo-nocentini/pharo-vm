@@ -1,23 +1,32 @@
-// channel.spec.mjs - the command channel in the browser (SPIKE, Phase 4 item 1)
+// channel.spec.mjs - the command channel in the browser (Phase 4 item 1)
 //
 // usage: node channel.spec.mjs WEB_DIR
 //
 // A plain node script on tests/wasm/lib/pw.mjs, never a build dependency.
-// 1. The world page with ?channel (world.js files st/web-channel.st into the
-//    world once it shows): PharoWorld.call() answers; the round trip and the
-//    throughput of #now, #fork and #ui calls in the idle world, in a world
-//    that animates a morph, while the UI process loops for 3 s, while a
-//    user process loops at 40 for 3 s; #ui handlers that fail leave the UI
-//    process as it was (C2 of agy's counter-review); Stop leaves a call that
-//    loops alone (the user's decision 2: OSWebDriver>>#processToInterrupt);
-//    and the CPU of the browser's processes over 10 s of an idle world, with
-//    and without ?channel.
+// 1. The world page (vm-worker.js files st/web-channel.st in at every boot,
+//    in every mode): PharoWorld.call() answers, and the boot did not log the
+//    channel's source to the .changes; the round trip and the throughput of
+//    #now, #fork and #ui calls in the idle world, in a world that animates a
+//    morph, while the UI process loops for 3 s, while a user process loops
+//    at 40 for 3 s; #ui handlers that fail leave the UI process as it was
+//    (C2 of agy's counter-review); Stop leaves a call that loops alone (the
+//    user's decision 2: OSWebDriver>>#processToInterrupt); a world saved
+//    with a handler of the user's boots with it, and one dispatcher; and
+//    the CPU of the browser's processes over 10 s of an idle world, with and
+//    without the channel (a manifest without st/web-channel.st).
 // 2. The Console's worker (vm-worker.js, mode console) driven from the page
 //    with channel-client.js, as page.js would: the round trip, the
-//    throughput, and the REPL next to the calls.
-// Prints the measures as '# ' lines; checks only that the calls answer.
+//    throughput, and the REPL next to the calls; the notebook's worker
+//    (mode notebook) opens the channel too.
+// 3. With CHANNEL_SPEC_IMAGES (directories separated by ':', each with one
+//    .image, its .changes and one .sources: e.g. Pharo 13, 14, 15, the
+//    batteries image), each image opened (an upload) in a Console worker
+//    answers calls.
+// Prints the measures as '# ' lines.
 
 import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
 import { run } from './lib/pw.mjs';
 
 const quick = process.argv.includes('--quick');
@@ -66,7 +75,7 @@ await run(async t => {
 
   await check('the world opens the channel: PharoWorld.call answers', async () => {
     const t0 = Date.now();
-    await page.goto(base + 'world.html?channel');
+    await page.goto(base + 'world.html');
     await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 180000 });
     const v = await page.evaluate(() => PharoWorld.call('ping', 42, { timeoutMs: 120000 }));
     assert(v === 42, 'ping ' + v);
@@ -74,6 +83,16 @@ await run(async t => {
     assert(await page.evaluate(() => PharoWorld.call('eval', '3 + 4')) === 7, 'eval');
     const e = await page.evaluate(() => PharoWorld.call('eval', '1/0').then(() => 'resolved', e => e.name));
     assert(e === 'ZeroDivide', 'rejection ' + e);
+  });
+
+  await check('world: the channel was filed in quietly (the .changes did not grow with its source), once', async () => {
+    const shipped = (t.manifest.files.find(f => f.path === 'Pharo.changes') || {}).size;
+    const size = await page.evaluate(() => PharoWorld.readFile('/pharo/Pharo.changes').then(d => d.length));
+    const r = await page.evaluate(() => PharoWorld.call('eval', `{ (Process allSubInstances select: [ :p |
+      p isTerminated not and: [ p name = 'WebChannel dispatcher' ] ]) size. Smalltalk at: #WebChannel ifPresent: [ :c | c name ] }`));
+    console.log(`#   world: .changes ${shipped} -> ${size} bytes at boot; dispatchers, class: ${JSON.stringify(r)}`);
+    assert(size - shipped < 1024, 'the .changes grew by ' + (size - shipped));
+    assert(JSON.stringify(r) === '[1,"WebChannel"]', 'dispatchers ' + JSON.stringify(r));
   });
 
   await check('world: round trip and throughput, idle', async () => {
@@ -181,13 +200,44 @@ await run(async t => {
     await page.evaluate(() => PharoWorld.call('eval', `(World submorphs select: [ :m | m isSystemWindow ]) do: [ :w | w delete ]. true`, { timeoutMs: 10000 }).catch(() => null));
   });
 
-  await check('world: CPU of the browser over 10 s idle, with and without the dispatcher', async () => {
+  await check('world: saved with a handler of the user\'s, it boots with it and one dispatcher', async () => {
+    assert(await page.evaluate(() => PharoWorld.call('eval', `WebChannel at: 'spec-mine' put: [ :a | 'mine ' , a printString ]. true`,
+                                                     { timeoutMs: 10000 })) === true, 'registered');
+    await page.click('#save');
+    await page.waitForFunction(() => /saved in this browser/.test(document.getElementById('notice-text').textContent) &&
+                               !document.getElementById('notice').hidden, null, { timeout: 120000 });
+    const dialog = d => d.accept();
+    page.on('dialog', dialog);
+    try {
+      await page.reload();
+      await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 120000 });
+    } finally { page.off('dialog', dialog); }
+    assert(/Started the image saved in this browser/.test(await page.textContent('#notice-text')), 'booted the saved image');
+    const r = await page.evaluate(async () => ({
+      mine: await PharoWorld.call('spec-mine', 3, { timeoutMs: 60000 }).catch(e => e.name),
+      stats: await PharoWorld.call('stats', null, { timeoutMs: 10000 }).catch(e => e.name),
+      dispatchers: await PharoWorld.call('eval', `(Process allSubInstances select: [ :p |
+        p isTerminated not and: [ p name = 'WebChannel dispatcher' ] ]) size`, { timeoutMs: 10000 }).catch(e => e.name),
+    }));
+    console.log(`#   world saved and booted again: ${JSON.stringify(r)}`);
+    assert(r.mine === 'mine 3' && r.dispatchers === 1 && r.stats.running === 0, JSON.stringify(r));
+  });
+
+  await check('world: CPU of the browser over 10 s idle, with and without the channel', async () => {
     const measure = async () => { await sleep(3000); const a = browserCpuMs(); await sleep(10000); return browserCpuMs() - a; };
-    const withIt = await measure();
-    await page.goto(base + 'world.html');
+    await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
     await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 180000 });
-    const without = await measure();
-    console.log(`#   CPU of the browser in 10 s of an idle world: ${withIt} ms with ?channel, ${without} ms without`);
+    const withIt = await measure();
+    // a site without st/web-channel.st: the worker files nothing in
+    t.manifestOverride.st = (t.manifest.st || []).filter(p => !/web-channel\.st$/.test(p));
+    try {
+      await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
+      await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 180000 });
+      const none = await page.evaluate(() => PharoWorld.call('ping', 1, { timeoutMs: 3000 }).then(() => 'answered', e => e.name));
+      assert(none === 'TimeoutError', 'without the file: ' + none);
+      const without = await measure();
+      console.log(`#   CPU of the browser in 10 s of an idle world (one run each, noisy): ${withIt} ms with the channel, ${without} ms without`);
+    } finally { delete t.manifestOverride.st; }
   });
 
   await check('the Console worker driven by channel-client.js (as page.js would)', async () => {
@@ -204,6 +254,7 @@ await run(async t => {
       const t0 = performance.now();
       out.first = await ch.call('ping', 1, { timeoutMs: 120000 });
       out.open = Math.round(performance.now() - t0);
+
       const xs = [];
       for (let i = 0; i < N; i++) { const t = performance.now(); await ch.call('ping', i); xs.push(performance.now() - t); }
       xs.sort((a, b) => a - b);
@@ -226,4 +277,78 @@ await run(async t => {
     console.log(`#   console worker: open+first call ${r.open} ms; ping ${r.ping}; ${r.burst} calls/s all in flight`);
     assert(r.first === 1 && r.forks === 50 && r.repl, JSON.stringify(r));
   });
+
+  // a worker of mode, booting the upload of the files at urls (or the
+  // site's image): the version of Pharo, a ping and a #fork call, and the
+  // output of the boot
+  const inWorker = (mode, urls) => page.evaluate(async ([mode, urls]) => {
+    const w = new Worker('vm-worker.js');
+    const out = { text: '' };
+    const ch = PharoChannel.overWorker(m => w.postMessage(m));
+    w.onmessage = e => {
+      const m = e.data;
+      if (ch.handle(m)) return;
+      if (m.type === 'output') { out.text += m.text || ''; w.postMessage({ type: 'ack', chars: (m.text || '').length }); }
+      if (m.type === 'crash' || m.type === 'exit') out.ended = m.type + ' ' + (m.message || m.code);
+    };
+    const init = { type: 'init', manifestUrl: 'manifest.json', mode, persist: false };
+    if (urls) {
+      const blob = async url => (await fetch(url)).blob();
+      init.upload = { name: 'spec', image: await blob(urls.image), changes: await blob(urls.changes),
+                      sources: { name: urls.sourcesName, data: new Uint8Array(await (await blob(urls.sources)).arrayBuffer()) } };
+    }
+    w.postMessage(init);
+    const t0 = performance.now();
+    try {
+      out.version = await ch.call('eval', 'SystemVersion current major', { timeoutMs: 180000 });
+      out.open = Math.round(performance.now() - t0);
+      out.ping = await ch.call('ping', 'p', { timeoutMs: 10000 });
+      out.fork = await ch.call('ping-fork', 'f', { timeoutMs: 10000 });
+    } catch (e) { out.error = e.name + ': ' + e.message; }
+    w.terminate();
+    ch.fail('terminated');
+    out.text = out.text.slice(-300);
+    return out;
+  }, [mode, urls]);
+
+  await check('the notebook worker opens the channel too', async () => {
+    const r = await inWorker('notebook', null);
+    console.log(`#   notebook worker: Pharo ${r.version}, open+first call ${r.open} ms`);
+    assert(r.ping === 'p' && r.fork === 'f' && !r.error, JSON.stringify(r));
+  });
+
+  // the files of the images, from a server of their own, which the page
+  // reaches through routes of its origin (the site's CSP allows no other;
+  // a fulfill of a route carries no 80 MB image)
+  const dirs = (process.env.CHANNEL_SPEC_IMAGES || '').split(':').filter(Boolean);
+  const files = new Map();
+  const side = http.createServer((req, res) => {
+    const f = files.get(new URL(req.url, 'http://x').pathname);
+    if (!f) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fs.statSync(f).size });
+    fs.createReadStream(f).pipe(res);
+  });
+  if (dirs.length) await new Promise(r => side.listen(0, '127.0.0.1', r));
+  for (const dir of dirs) {
+    const one = ext => {
+      const names = fs.readdirSync(dir).filter(f => f.endsWith(ext));
+      if (names.length !== 1) throw new Error(`expected one ${ext} in ${dir}: ${names}`);
+      return names[0];
+    };
+    const image = one('.image'), sources = one('.sources'), changes = image.replace(/\.image$/, '.changes');
+    const urls = { sourcesName: sources };
+    for (const [k, f] of [['image', image], ['changes', changes], ['sources', sources]]) {
+      urls[k] = '/__channel_spec__/' + (files.size + 1) + '/' + encodeURIComponent(f);
+      files.set(urls[k], path.join(dir, f));
+      const to = `http://127.0.0.1:${side.address().port}${urls[k]}`;
+      await page.route('**' + urls[k], route => route.continue({ url: to }));
+    }
+    // (the console: the notebook kernel boots no upload, only slots)
+    await check(`${path.basename(dir)} (${image}) opened in a Console worker: the channel answers`, async () => {
+      const r = await inWorker('console', urls);
+      console.log(`#   ${path.basename(dir)}: Pharo ${r.version}, open+first call ${r.open} ms`);
+      assert(r.ping === 'p' && r.fork === 'f' && !r.error, JSON.stringify(r));
+    });
+  }
+  if (dirs.length) side.close();
 });

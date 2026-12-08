@@ -2,8 +2,8 @@
 //
 // usage: node channel-hardening.js WEB_DIR IMAGE_DIR
 //
-// Boots IMAGE_DIR's image as the Console page does (web-repl.st, which files
-// in web-channel.st), through vm-driver.js and pharo-web.js in node, and
+// Boots IMAGE_DIR's image as the Console page does (web-repl.st, after
+// web-channel.st: vm-driver.js's option channel), through vm-driver.js and pharo-web.js in node, and
 // checks what agy's counter-review of the spike found broken, each check a
 // repro that failed on the spike:
 //   C2  handlers that raise an Exception (not an Error), answer what cannot
@@ -72,6 +72,7 @@ async function boot({ image = stock.image, changes = stock.changes } = {}) {
   const dec = new TextDecoder();
   s.drv = await Driver.start(createPharoVM, {
     args: Driver.vmArgs('console'),
+    channel: true,
     files: [
       { path: '/pharo/Pharo.image', data: image },
       { path: '/pharo/Pharo.changes', data: changes },
