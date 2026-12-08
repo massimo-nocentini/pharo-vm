@@ -64,6 +64,18 @@
 static int failures;
 static const char *currentCase = "";
 
+/* The wall-clock bounds of the cases are multiplied by ASYNC_TEST_TIME_SCALE
+ * (an integer, 1 when unset): a slow, shared CI runner (macos-15-intel) sets
+ * it, so that the bounds still prove a cancel or a deadline is honoured
+ * there, with room for its turns on the CPUs. */
+static int64_t timeScale = 1;
+
+static int64_t
+slack(int64_t ns)
+{
+	return ns * timeScale;
+}
+
 #define CHECK(cond) do { if (!(cond)) { \
 	fprintf(stderr, "asyncTest: %s: %s:%d: CHECK(%s) failed\n", currentCase, __FILE__, __LINE__, #cond); \
 	fflush(stderr); exit(1); } } while (0)
@@ -221,7 +233,7 @@ testStep(void *data, const AsyncStepContext *ctx)
 
 		/* a step that began after its deadline (the slice runner's
 		 * contract: none does; 200 us of tolerance for the clock calls) */
-		if (ctx->worker < 0 && start > ctx->deadlineNs + 200000)
+		if (ctx->worker < 0 && start > ctx->deadlineNs + slack(200000))
 			s->lateStarts += 1;
 		s->lastStart = start;
 		s->lastDeadline = ctx->deadlineNs;
@@ -977,7 +989,7 @@ caseSliceDeadlines(void)
 		elapsed = nowNs() - t0;
 		CHECK(left >= 0);
 		/* one step at most beyond the deadline (+ 3 ms for a loaded host) */
-		CHECK(elapsed < 2000000 + 300000 + 3000000);
+		CHECK(elapsed < slack(2000000 + 300000 + 3000000));
 		rounds += 1;
 		CHECK(rounds < 1000);
 	}
@@ -1023,7 +1035,7 @@ caseShutdown(void)
 	t0 = nowNs();
 	async_owner_shutdown(owner);
 	elapsed = nowNs() - t0;
-	CHECK(elapsed < 1000000 + 5000000);	/* one step + 5 ms */
+	CHECK(elapsed < slack(1000000 + 5000000));	/* one step + 5 ms */
 	CHECK_EQ(releases, RUNNING + QUEUED);
 	CHECK_EQ(collect(recs, RUNNING + QUEUED, 1000), RUNNING + QUEUED);
 	for (int i = 0; i < RUNNING + QUEUED; i++) {
@@ -1518,7 +1530,7 @@ stress(int rounds)
 	cpus = infoSlot(ASYNC_INFO_CPUS);
 	if (cpus < 1)
 		cpus = 1;
-	bound = 200000 + 5000000 * ((RUNNING + cpus - 1) / cpus);
+	bound = slack(200000 + 5000000 * ((RUNNING + cpus - 1) / cpus));
 	for (int round = 0; round < rounds; round++) {
 		AsyncOwner *owner = async_owner_new("stress");
 		static Rec recs[RUNNING + QUEUED];
@@ -1725,6 +1737,14 @@ main(int argc, char **argv)
 	const char *mode = argc > 1 ? argv[1] : "unit";
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	{
+		const char *scale = getenv("ASYNC_TEST_TIME_SCALE");
+
+		if (scale != NULL && atoi(scale) > 1) {
+			timeScale = atoi(scale);
+			printf("   (wall-clock bounds times %lld: ASYNC_TEST_TIME_SCALE)\n", (long long)timeScale);
+		}
+	}
 #if ASYNC_THREADS
 	if (strcmp(mode, "soak") == 0) {
 		soak(argc > 2 ? atof(argv[2]) : 10.0);
