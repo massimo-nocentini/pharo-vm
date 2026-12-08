@@ -15,7 +15,9 @@ tests of a few packages pass:
 	        without the PCRE2Plugin, but those of the unavailable case, the escapes and the options), SQLite-Tests
 	        (which skip without the SQLitePlugin, but those of the unavailable case, the packages, the limits and the
 	        values; every connection of the tests has a timeout of 10 s), WebFetch-Tests and
-	        WebFetch-Zinc-Tests (on a host made by the tests: those of a real fetch skip), CMark-Tests, CMark-Roassal-Tests
+	        WebFetch-Zinc-Tests (on a host made by the tests: those of a real fetch skip), Zstd-Tests (which skip without
+	        the ZstdPlugin and the AsyncJobsPlugin, but those of the unavailable case), Lazy-Tests, Lazy-SQLite-Tests,
+	        Lazy-SimdCSV-Tests, Lazy-PCRE2-Tests and Lazy-WebFetch-Tests (those that need a plugin skip without it), CMark-Tests, CMark-Roassal-Tests
 	        and CMark-Calypso-Tests (whose tests that parse skip without the CMarkPlugin), Delimcc-Tests,
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
 	        MaterialSymbols-Tests (which put the gray pack back after each test) and
@@ -26,7 +28,7 @@ tests of a few packages pass:
 	        and FontsST-Tests when BATTERIES_FONTS_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, SimdJSON-FFI-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
-	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2 and SQLite must find their plugins.
+	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite and Zstd must find their plugins.
 
 One line per failure and error, then
 
@@ -50,7 +52,7 @@ mode := (environment at: 'BATTERIES_SMOKE' ifAbsent: [ '' ]) trimBoth ifEmpty: [
 "1. a class or two of every project, the fork's RTree and Roassal"
 classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedTreeCollection #RTGridCollection
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
-	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #WebFetch #WebFetchZinc #WebFetchWebSocket #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
+	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
 	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #GoogleSansFonts #PharoBatteriesWelcome ).
 classes do: [ :name |
@@ -139,6 +141,21 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 			mode = 'native' ifTrue: [ problems add: 'PCRE2 finds no PCRE2Plugin' ].
 			([ pcre2 compile: 'a'. false ] on: (Smalltalk globals at: #PCRE2Unavailable) do: [ :error | error return: true ])
 				ifFalse: [ problems add: 'PCRE2 compile: without the plugin does not signal PCRE2Unavailable' ] ] ].
+"(nor has Zstd: without its plugin, or without the AsyncJobsPlugin, it signals ZstdUnavailable)"
+(Smalltalk globals at: #Zstd) in: [ :zstd |
+	| bytes |
+	bytes := ((1 to: 1000) collect: [ :i | i \\ 7 ]) asByteArray.
+	zstd isAvailable
+		ifTrue: [
+			(zstd decompress: (zstd compress: bytes) maxSize: bytes size) = bytes ifFalse: [
+				problems add: 'Zstd decompress: of compress: does not answer the bytes' ] ]
+		ifFalse: [
+			mode = 'native' ifTrue: [ problems add: 'Zstd finds no ZstdPlugin or no AsyncJobsPlugin' ].
+			([ zstd compress: bytes. false ] on: (Smalltalk globals at: #ZstdUnavailable) do: [ :error | error return: true ])
+				ifFalse: [ problems add: 'Zstd compress: without the plugin does not signal ZstdUnavailable' ] ] ].
+"(lazy sequences are plain Smalltalk)"
+(((1 to: 1000000) lazy select: [ :x | x even ]) first: 3) asArray = #( 2 4 6 ) ifFalse: [
+	problems add: 'a lazy select: first: 3 does not answer #( 2 4 6 )' ].
 "(SQLite has no Smalltalk engine either: without its plugin it signals SQLiteUnavailable; the query has a timeout of 10 s,
  since a connection has none by default)"
 (Smalltalk globals at: #SQLite) in: [ :sqlite |
@@ -158,7 +175,8 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 
 "3. the tests"
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests'
-	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
+	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
+	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'SimdJSON-FFI-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'

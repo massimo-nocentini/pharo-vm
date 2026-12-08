@@ -13,13 +13,15 @@
 # The rows, in this order:
 #
 #   - the libraries compiled into the plugins on every platform: simdjson,
-#     simdutf, cmark-gfm, simdcsv, timsort.c, pcre2 and sqlite, from their
+#     simdutf, cmark-gfm, simdcsv, timsort.c, pcre2, sqlite and zstd, from their
 #     cmake/<name>.cmake (version and archive URL; the extension of the
 #     archive from the URL), with their plugin; the PCRE2Plugin's pcre2 is
 #     a copy of its own of the cairo stack's PCRE2, whose row says where
 #     that one is (GLib, libgit2); sqlite's link text is
 #     sqlite-<version>.zip, the archive itself being
-#     sqlite-amalgamation-<7 digits>.zip;
+#     sqlite-amalgamation-<7 digits>.zip; the ZstdPlugin's zstd is, like
+#     the PCRE2Plugin's pcre2, a copy of its own (on every platform, the
+#     browser too) of the one that the cairo stack builds for libarchive;
 #   - the cairo stack, from cmake/cairo-stack/pins.txt, in its order: the
 #     version and archive of the source line, its patches counted, the
 #     platforms that build it (Linux, macOS; Windows when it is a mingw
@@ -83,7 +85,8 @@ table() {
         "simdcsv simdcsv PHARO_SIMDCSV SimdCSVPlugin" \
         "timsort.c timsort PHARO_TIMSORT TimSortPlugin (CPython's listsort)" \
         "pcre2 pcre2 PHARO_PCRE2 PCRE2Plugin (8 and 32 bits, the JIT)" \
-        "sqlite sqlite PHARO_SQLITE SQLitePlugin (FTS5, R*Tree, math, session)"
+        "sqlite sqlite PHARO_SQLITE SQLitePlugin (FTS5, R*Tree, math, session)" \
+        "zstd zstd PHARO_ZSTD ZstdPlugin (multithreaded natively)"
     do
         set -- $row
         name=$1 file=$2 prefix=$3

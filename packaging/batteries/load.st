@@ -6,7 +6,7 @@
 (build.sh runs it on a copy of the image, then smoke.st on the image saved.)  The projects, in this order:
 
 	RoassalMN            github://massimo-nocentini/Roassal:Pharo15/src          Full   (Roassal and RTree of the forks)
-	VMPluginsPrimitives  github://massimo-nocentini/vm-plugins-primitives.st:master/src  default Overrides OverridesTests
+	VMPluginsPrimitives  github://massimo-nocentini/vm-plugins-primitives.st:master/src  default Overrides OverridesTests Async
 	SimdJSON             github://massimo-nocentini/simdjson.st:master/src       default (NeoJSON of svenvc too)
 	SimdUTF              github://massimo-nocentini/simdutf.st:master/src        default
 	SimdCSV              github://massimo-nocentini/simdcsv.st:master/src        default
@@ -14,6 +14,8 @@
 	PCRE2                github://massimo-nocentini/pcre2.st:master/src          default (Core and Tests)
 	SQLite               github://massimo-nocentini/sqlite.st:master/src         default (Core and Tests)
 	WebFetch             github://massimo-nocentini/web-fetch.st:master/src      default Zinc ZincTests WebSocket
+	Zstd                 github://massimo-nocentini/zstd.st:master/src           default (Core and Tests)
+	Lazy                 github://massimo-nocentini/lazy.st:master/src           default SQLite SimdCSV PCRE2 WebFetch
 	LibPangoCairo        github://massimo-nocentini/libpangocairo.st:master/src  default
 	LibPoppler           github://massimo-nocentini/libpoppler.st:master/src     default
 	CMark                github://massimo-nocentini/cmark-gfm.st:master/src      default (CMark-Roassal on the fork)
@@ -30,7 +32,10 @@ Roassal comes first: Pharo 15 ships Roassal and RTree, which the forks replace, 
 LibPangoCairo and LibPoppler then build on the fork.  LibPangoCairo comes before LibPoppler, whose baseline
 needs its GLib group: once loaded, every project is locked to the repository it came from, so that the
 reference of BaselineOfLibPoppler to github://massimo-nocentini/libpangocairo.st:master/src is honoured from
-there.  CMark comes next: its renderer uses only the Roassal API of the stock images, and draws on the fork here.
+there.  Zstd and Lazy come right after WebFetch: Zstd needs the AsyncJobs of the group Async of VMPluginsPrimitives
+(loaded with it above, so that the reference of BaselineOfZstd to vm-plugins-primitives.st is the locked one), and the
+packages of Lazy for SQLite, SimdCSV, PCRE2 and WebFetch build on those projects, which BaselineOfLazy does not name.
+CMark comes next: its renderer uses only the Roassal API of the stock images, and draws on the fork here.
 ContainersEssentials and ContainersCategory, which Delimcc needs, come before it for the same reason as LibPangoCairo:
 BaselineOfContainersEssentials names RoassalMN, VMPluginsPrimitives, LibPangoCairo and LibPoppler by the repositories
 above, which their locks hold (so a BATTERIES_<KEY> repository is the one they get, and Roassal is loaded once, by
@@ -54,7 +59,7 @@ Environment:
 	BATTERIES_HOME           the directory of this script, which the script cannot find by itself
 	BATTERIES_<KEY>          the repository of a project instead of the one above, any Metacello repository
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
-	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, WEBFETCH, LIBPANGOCAIRO,
+	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
 	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
 	                         FONTS
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
@@ -92,7 +97,7 @@ home := ((environment at: 'BATTERIES_HOME' ifAbsent: [ '' ]) trimBoth
 "{ key. baseline. default repository. default groups }"
 projects := {
 	{ 'ROASSAL'. 'RoassalMN'. 'github://massimo-nocentini/Roassal:Pharo15/src'. #( 'Full' ) }.
-	{ 'VMPLUGINSPRIMITIVES'. 'VMPluginsPrimitives'. 'github://massimo-nocentini/vm-plugins-primitives.st:master/src'. #( 'default' 'Overrides' 'OverridesTests' ) }.
+	{ 'VMPLUGINSPRIMITIVES'. 'VMPluginsPrimitives'. 'github://massimo-nocentini/vm-plugins-primitives.st:master/src'. #( 'default' 'Overrides' 'OverridesTests' 'Async' ) }.
 	{ 'SIMDJSON'. 'SimdJSON'. 'github://massimo-nocentini/simdjson.st:master/src'. #( 'default' ) }.
 	{ 'SIMDUTF'. 'SimdUTF'. 'github://massimo-nocentini/simdutf.st:master/src'. #( 'default' ) }.
 	{ 'SIMDCSV'. 'SimdCSV'. 'github://massimo-nocentini/simdcsv.st:master/src'. #( 'default' ) }.
@@ -100,6 +105,8 @@ projects := {
 	{ 'PCRE2'. 'PCRE2'. 'github://massimo-nocentini/pcre2.st:master/src'. #( 'default' ) }.
 	{ 'SQLITE'. 'SQLite'. 'github://massimo-nocentini/sqlite.st:master/src'. #( 'default' ) }.
 	{ 'WEBFETCH'. 'WebFetch'. 'github://massimo-nocentini/web-fetch.st:master/src'. #( 'default' 'Zinc' 'ZincTests' 'WebSocket' ) }.
+	{ 'ZSTD'. 'Zstd'. 'github://massimo-nocentini/zstd.st:master/src'. #( 'default' ) }.
+	{ 'LAZY'. 'Lazy'. 'github://massimo-nocentini/lazy.st:master/src'. #( 'default' 'SQLite' 'SimdCSV' 'PCRE2' 'WebFetch' ) }.
 	{ 'LIBPANGOCAIRO'. 'LibPangoCairo'. 'github://massimo-nocentini/libpangocairo.st:master/src'. #( 'default' ) }.
 	{ 'LIBPOPPLER'. 'LibPoppler'. 'github://massimo-nocentini/libpoppler.st:master/src'. #( 'default' ) }.
 	{ 'CMARK'. 'CMark'. 'github://massimo-nocentini/cmark-gfm.st:master/src'. #( 'default' ) }.
