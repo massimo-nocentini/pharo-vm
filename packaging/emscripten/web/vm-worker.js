@@ -12,7 +12,8 @@
 //                    input {text}, eof, interrupt, save, saveAs {name},
 //                    ack {chars}, fs {id, op, path, ...}, download {id},
 //                    resetStorage {id, slot, all}, flush, display {...},
-//                    gitProxy {gitProxy}, network {network}
+//                    gitProxy {gitProxy}, network {network},
+//                    call {id, payload, timeoutMs}, cancel {id} (SPIKE)
 //   worker -> page   progress {phase, loaded, total},
 //                    ready {image, source, persisted, savedAt, world,
 //                           prepared, webPackage, preparing, sources,
@@ -34,6 +35,10 @@
 //                    git {event, method, host, proxy, status, error,
 //                         credentials, redirectedTo, proxyRefused,
 //                         networkOff}
+//                    reply {id, status, payload} | reply {id, error: {name, message}}
+//                    (SPIKE: the command channel, host/web-channel.js; the
+//                    page's ids are its own, payload the bytes of the call and
+//                    of the answer, which web/channel-client.js encodes)
 //
 // Messages that arrive before "ready" are queued and replayed after it (but
 // "network", which holds at once); "ready" always precedes the first
@@ -1276,9 +1281,29 @@ function fsOp(m, f) {
   }
 }
 
+// SPIKE: the calls of the page through the command channel: page id -> channel id
+const channelCalls = new Map();
+const channelEncoder = new TextEncoder();
+function channelCall(m, live) {
+  const fail = (name, message) => post({ type: 'reply', id: m.id, error: { name, message } });
+  if (!live || !drv.channel) { fail('VMExitedError', 'the VM is not running'); return; }
+  const payload = typeof m.payload === 'string' ? channelEncoder.encode(m.payload) : new Uint8Array(m.payload);
+  drv.channel.call(payload, { timeoutMs: m.timeoutMs, onId: cid => channelCalls.set(m.id, cid) }).then(
+    r => { channelCalls.delete(m.id); post({ type: 'reply', id: m.id, status: r.status, payload: r.bytes }, [r.bytes.buffer]); },
+    e => { channelCalls.delete(m.id); fail(String((e && e.name) || 'Error'), String((e && e.message) || e)); });
+}
+
 function handle(m) {
   const live = drv && !drv.dead;
   switch (m.type) {
+  case 'call':
+    channelCall(m, live);
+    break;
+  case 'cancel': {
+    const cid = channelCalls.get(m.id);
+    if (cid && drv && drv.channel) drv.channel.cancel(cid);
+    break;
+  }
   case 'input':
     if (live) { drv.feed(m.text); stateDirty = true; }
     break;

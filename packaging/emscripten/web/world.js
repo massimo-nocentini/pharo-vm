@@ -157,6 +157,11 @@
   // ---- status, overlay and notice
 
   let worker = null, gen = 0, ready = false, alive = false, framed = false, state = null;
+  // SPIKE: the command channel of the VM (channel-client.js); ?channel files
+  // st/web-channel.st into the world once it shows (the shippable item loads
+  // it from OSWebDriver's startUp:, quietly)
+  let channel = null;
+  const wantChannel = new URLSearchParams(location.search).has('channel');
   let lastMsgAt = 0, idleAt = 0, watchdog = 0, saving = false, loadedText = 'Loading', startTimer = 0;
   let unavailable = null;               // why the page cannot run the world at all
   let heardAt = 0, pingAt = 0;          // when the worker last said anything, and was asked
@@ -324,6 +329,8 @@
     flushPaste(true);
     if (worker) worker.terminate();
     worker = null;
+    if (channel) channel.fail('the VM was restarted');
+    channel = null;
     alive = ready = framed = saving = preparing = kept = false;
     state = null;
     pingAt = 0;
@@ -406,6 +413,7 @@
       return;
     }
     worker = w;
+    channel = typeof PharoChannel === 'object' ? PharoChannel.overWorker(m => w.postMessage(m)) : null;
     w.onmessage = e => { if (g === gen) onWorker(e.data); };
     w.onerror = e => {
       if (g !== gen) return;
@@ -588,6 +596,7 @@
     sink.tabIndex = 0;
     stats.firstFrameAt = t;
     stats.firstFrameSize = [m.width, m.height];
+    if (wantChannel) loadChannel();
     hideOverlay();
     // this image has not been told yet that it has the focus
     focused = false;
@@ -595,6 +604,15 @@
     if (document.activeElement === sink) gainedFocus();
     updateControls();
     updateStatus();
+  }
+
+  // SPIKE: file st/web-channel.st in (OSWebDriver>>#fileInPending), without
+  // counting as the user's input
+  function loadChannel() {
+    request({ type: 'fs', op: 'writeFile', path: fileInList(), data: new TextEncoder().encode('/pharo/st/web-channel.st\n') })
+      .then(() => worker.postMessage({ type: 'display', kind: 'event',
+                                       event: [FILE_IN_REQUEST, Math.round(performance.now()) | 0, 0, 0, 0, 0, 0, 0] }),
+            e => console.warn('channel: ' + e.message));
   }
 
   function onDisplay(m) {
@@ -614,6 +632,7 @@
   }
 
   function onWorker(m) {
+    if (m.type === 'reply') { if (channel) channel.handle(m); return; }
     heardAt = performance.now();
     // a slice ran: the sign of life that Stop's watchdog waits for
     if (m.type !== 'interrupted' && m.type !== 'fs-result' && m.type !== 'file' && m.type !== 'error' &&
@@ -1345,6 +1364,8 @@
     get choice() { return Object.assign({}, current); },
     get images() { return images; },
     readFile: path => request({ type: 'fs', op: 'readFile', path }).then(r => r.data),
+    // SPIKE: a call into the image (channel-client.js)
+    call: (op, args, o) => channel ? channel.call(op, args, o) : Promise.reject(new Error('the VM is not running')),
     fs: (op, path, fields) => request(Object.assign({ type: 'fs', op, path }, fields || {})),
   };
 
