@@ -1034,9 +1034,18 @@ forkChild(void)
 	int signal = 0;
 	uint32_t index;
 
-	/* the forking thread held both: they are made again, unlocked */
+	/* the forking thread held both: they are made again, unlocked.  The
+	 * gate takes the static initializer: Darwin's pthread_rwlock_init answers
+	 * EBUSY for a held rwlock and leaves it write-locked, so every worker of
+	 * the child blocked in signalPool after its first job; and an unlock is no
+	 * way either, since glibc tells a writer by its thread id, another in the
+	 * child (Darwin's pthread_mutex_init has no such check) */
 	pthread_mutex_init(&lock, NULL);
-	pthread_rwlock_init(&signalGate, NULL);
+	{
+		static const pthread_rwlock_t freshGate = PTHREAD_RWLOCK_INITIALIZER;
+
+		memcpy(&signalGate, &freshGate, sizeof signalGate);
+	}
 	/* no worker exists here (their structures are left behind) */
 	for (int i = 0; i < workerCount; i++)
 		workers[i] = NULL;

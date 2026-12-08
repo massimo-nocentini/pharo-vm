@@ -59,6 +59,16 @@
 #include SEMTABLE_SOURCE
 #include "pharovm/asyncJobs.h"
 
+/* The VM's error() (src/debug.c, which this test does not link): glibc's
+ * error() of <error.h> resolved the name on Linux, with another signature,
+ * and macOS has none */
+void
+error(char *message)
+{
+	fprintf(stderr, "forkSignalTest: error: %s\n", message);
+	abort();
+}
+
 #if defined(__GLIBC__)
 /* The C library's allocator under this file's malloc family: in the child,
  * between childCounting's handler and the end of the case, every call
