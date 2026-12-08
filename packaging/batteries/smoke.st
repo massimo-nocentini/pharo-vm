@@ -144,7 +144,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 "(nor has Zstd: without its plugin, or without the AsyncJobsPlugin, it signals ZstdUnavailable)"
 (Smalltalk globals at: #Zstd) in: [ :zstd |
 	| bytes |
-	"(300000 bytes: above maxSynchronousSize, 256 KiB, so that a VM with the plugins runs both as jobs)"
+	"(300000 bytes: above maxSynchronousSize, 256 KiB, so that a VM with the plugins compresses them as jobs; the few bytes of the result decompress synchronously)"
 	bytes := ((1 to: 300000) collect: [ :i | i \\ 7 ]) asByteArray.
 	zstd isAvailable
 		ifTrue: [
