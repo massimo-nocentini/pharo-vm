@@ -536,7 +536,8 @@ jobs:
       # plugin, and be SQLite's (not another notice of the same name); the
       # plugin must export its primitives and none of SQLite's or the
       # engine's names, import no sqlite3_ name (a system libsqlite3) and no
-      # pthread_ one (THREADSAFE=0), and need no newer glibc than the VM and
+      # pthread_ one (THREADSAFE=0) but the callback kit's pthread_self and
+      # pthread_equal (its thread check, R-K8), and need no newer glibc than the VM and
       # its libraries already do.  The tables are read into variables first:
       # grep -q in a pipe under pipefail could fail the condition by a
       # SIGPIPE
@@ -559,7 +560,9 @@ jobs:
             echo "libSQLitePlugin.so exports names of SQLite or the engine"; exit 1
           fi
           grep -q ' primitiveStep$' <<<"$exported" || { echo "libSQLitePlugin.so does not export primitiveStep"; exit 1; }
-          imported=$(nm -D --undefined-only "$RUNNER_TEMP/vm/lib/libSQLitePlugin.so")
+          # the callback kit's thread check (pthread_self, pthread_equal: R-K8)
+          # is the only pthread_ import allowed, as in run-c-tests.sh's symbols lane
+          imported=$(nm -D --undefined-only "$RUNNER_TEMP/vm/lib/libSQLitePlugin.so" | { grep -v -E ' pthread_(self|equal)(@|$)' || true; })
           if grep -Eq ' (sqlite3_|pthread_)' <<<"$imported"; then
             grep -E ' (sqlite3_|pthread_)' <<<"$imported" | head -n 20
             echo "libSQLitePlugin.so imports names of SQLite or pthread"; exit 1
