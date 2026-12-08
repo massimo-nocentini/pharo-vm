@@ -9,11 +9,12 @@
  * that the image registered here.  A process of the image that waits on it at
  * userInterruptPriority interrupts whatever is running.
  *
- * SPIKE: the command channel.  JavaScript calls into the image through
- * Module.webChannel (packaging/emscripten/host/web-channel.js), whose queue
- * holds the calls; the image registers an external semaphore with
+ * The command channel (experimental).  JavaScript calls into the image
+ * through Module.webChannel (packaging/emscripten/host/web-channel.js), whose
+ * queue holds the calls; the image registers an external semaphore with
  * primitiveChannelOpen, takes the calls with primitiveChannelNext and
- * answers them with primitiveChannelReply (st/web-channel.st).
+ * answers them with primitiveChannelReply (st/web-channel.st).  The records
+ * and their header are web-channel.js's; no C memory holds a call.
  */
 
 #include "sqConfig.h"			/* Configuration options */
@@ -48,25 +49,32 @@ EM_JS(int, js_channel_open, (int semaphoreIndex), {
 	return 0;
 });
 
-EM_JS(int, js_channel_next_size, (int callsToo), {
+EM_JS(int, js_channel_next_size, (void), {
 	try {
-		return Module['webChannel'] ? Module['webChannel'].nextSize(!!callsToo) : -1;
+		return Module['webChannel'] ? Module['webChannel'].nextSize() : -1;
 	} catch (e) { err('webChannel.nextSize: ' + e); }
 	return -1;
 });
 
-EM_JS(int, js_channel_next, (char *to, int size, int callsToo), {
+EM_JS(int, js_channel_next, (char *to, int size), {
 	try {
 		var start = Number(to);
-		return Module['webChannel'].next(HEAPU8.subarray(start, start + size), !!callsToo);
+		return Module['webChannel'].next(HEAPU8.subarray(start, start + size));
 	} catch (e) { err('webChannel.next: ' + e); }
 	return -1;
 });
 
-EM_JS(int, js_channel_reply, (int id, int status, const char *bytes, int size), {
+EM_JS(int, js_channel_drop_next, (int size), {
+	try {
+		return Module['webChannel'] ? Module['webChannel'].dropNext(size) : 0;
+	} catch (e) { err('webChannel.dropNext: ' + e); }
+	return 0;
+});
+
+EM_JS(int, js_channel_reply, (int id, int epoch, int status, const char *bytes, int size), {
 	try {
 		var from = Number(bytes);
-		return Module['webChannel'] ? Module['webChannel'].reply(id, status, HEAPU8.slice(from, from + size)) : 0;
+		return Module['webChannel'] ? Module['webChannel'].reply(id, epoch, status, HEAPU8.slice(from, from + size)) : 0;
 	} catch (e) { err('webChannel.reply: ' + e); }
 	return 0;
 });
@@ -99,32 +107,39 @@ getModuleName(void)
 }
 
 
-/*	primitiveChannelNext: callsToo
+/*	primitiveChannelNext: dropIfNoMemory
 
 	Take the next message of the command channel: answer it as a new
-	ByteArray (kind, id little endian on 4 bytes, the bytes of the call), or
-	nil when there is none: the next one signals the semaphore again.  The
-	cancels come first; with callsToo false, only they come. */
+	ByteArray (the header of web-channel.js, 8 bytes, then the bytes of the
+	call), or nil when there is none: the next one signals the semaphore
+	again.  Fail with PrimErrNoMemory when the record cannot be allocated:
+	with dropIfNoMemory true, its call is rejected (NoMemoryError) and
+	forgotten first, so that the image can go on with the next message (it
+	collects the garbage before it asks with true).  Fail with
+	PrimErrInappropriate when the host could not copy the record, which it
+	then rejected and forgot too. */
 
 static void
 primitiveChannelNext(void)
 {
-	int size, callsToo;
+	int size, dropIfNoMemory;
 	sqInt record;
 
-	callsToo = interpreterProxy->stackValue(0) == interpreterProxy->trueObject();
-	size = js_channel_next_size(callsToo);
+	dropIfNoMemory = interpreterProxy->stackValue(0) == interpreterProxy->trueObject();
+	size = js_channel_next_size();
 	if (size < 0) {
 		interpreterProxy->popthenPush(2, interpreterProxy->nilObject());
 		return;
 	}
 	record = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classByteArray(), size);
 	if (!record) {
+		if (dropIfNoMemory)
+			js_channel_drop_next(size);
 		interpreterProxy->primitiveFailFor(PrimErrNoMemory);
 		return;
 	}
-	if (js_channel_next(interpreterProxy->firstIndexableField(record), size, callsToo) != size) {
-		interpreterProxy->primitiveFailFor(PrimErrGenericFailure);
+	if (js_channel_next(interpreterProxy->firstIndexableField(record), size) != size) {
+		interpreterProxy->primitiveFailFor(PrimErrInappropriate);
 		return;
 	}
 	interpreterProxy->popthenPush(2, record);
@@ -134,12 +149,15 @@ primitiveChannelNext(void)
 /*	primitiveChannelOpen: semaphoreIndex
 
 	Register the external semaphore that a message of the command channel
-	signals, 0 closes the channel.  Answer whether the host has a channel. */
+	signals: answer the epoch of this opening, a positive SmallInteger that
+	the answers of its calls carry, or false when the host has no channel.
+	0 closes the channel, and answers whether the host has one. */
 
 static void
 primitiveChannelOpen(void)
 {
 	sqInt semaphoreIndex;
+	int answer;
 
 	semaphoreIndex = interpreterProxy->stackIntegerValue(0);
 	if (interpreterProxy->failed()
@@ -147,33 +165,42 @@ primitiveChannelOpen(void)
 		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
 		return;
 	}
-	interpreterProxy->popthenPush(2, js_channel_open((int)semaphoreIndex)
-		? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+	answer = js_channel_open((int)semaphoreIndex);
+	if (semaphoreIndex == 0 || answer <= 0) {
+		interpreterProxy->popthenPush(2, answer > 0
+			? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+		return;
+	}
+	interpreterProxy->popthenPush(2, interpreterProxy->integerObjectOf(answer));
 }
 
 
-/*	primitiveChannelReply: id status: status bytes: aByteArray
+/*	primitiveChannelReply: id epoch: epoch status: status bytes: aByteArray
 
-	Answer the call id.  Answer whether somebody still waited for it (a call
-	that timed out or was cancelled is not). */
+	Answer the call id that the image took in epoch.  Answer whether somebody
+	still waited for it (a call that timed out or was cancelled is not, nor
+	is a call of another epoch: of before the channel was opened again, or of
+	another VM, for an image saved while it ran the call). */
 
 static void
 primitiveChannelReply(void)
 {
-	sqInt id, status, bytes;
+	sqInt id, epoch, status, bytes;
 
-	id = interpreterProxy->stackIntegerValue(2);
+	id = interpreterProxy->stackIntegerValue(3);
+	epoch = interpreterProxy->stackIntegerValue(2);
 	status = interpreterProxy->stackIntegerValue(1);
 	bytes = interpreterProxy->stackValue(0);
 	if (interpreterProxy->failed()
-	 || id < 1 || id > INT_MAX || status < 0 || status > 255
+	 || id < 1 || id > INT_MAX || epoch < 1 || epoch > INT_MAX
+	 || status < 0 || status > 255
 	 || !interpreterProxy->isKindOfClass(bytes, interpreterProxy->classByteArray())
 	 || isCompiledMethod(bytes)
 	 || interpreterProxy->byteSizeOf(bytes) > INT_MAX) {
 		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
 		return;
 	}
-	interpreterProxy->popthenPush(4, js_channel_reply((int)id, (int)status,
+	interpreterProxy->popthenPush(5, js_channel_reply((int)id, (int)epoch, (int)status,
 		interpreterProxy->firstIndexableField(bytes), (int)interpreterProxy->byteSizeOf(bytes))
 		? interpreterProxy->trueObject() : interpreterProxy->falseObject());
 }

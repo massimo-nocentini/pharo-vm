@@ -13,10 +13,14 @@
 //
 // The rejections: the name of the Error says why
 //   HandlerError (or the class of the Smalltalk error: ZeroDivide, ...)
-//                the handler raised it; e.detail is {error, message}
+//                the handler raised it, or ProcessTerminated; e.detail is
+//                {error, message}
 //   BadRequest   the image could not read the call
-//   NoHandler    no handler of that name in the image
-//   TimeoutError, AbortError, BusyError, VMExitedError, NoChannelError
+//   NoHandler    no handler of that name in the image (for the page)
+//   BusyError    too many calls run and wait in the image (or in the host)
+//   SerializationError  the value of the handler is not JSON
+//   TimeoutError, AbortError, VMExitedError, NoChannelError,
+//   ChannelClosedError, TooLargeError, NoMemoryError
 //                the transport (web-channel.js)
 
 (function (root, factory) {
@@ -26,7 +30,7 @@
   'use strict';
 
   const encoder = new TextEncoder(), decoder = new TextDecoder();
-  const NAMES = { 2: 'BadRequest', 3: 'NoHandler' };
+  const NAMES = { 1: 'HandlerError', 2: 'BadRequest', 3: 'NoHandler', 4: 'ChannelError' };
 
   function request(op, args) {
     return encoder.encode(JSON.stringify(args === undefined ? { op } : { op, args }));
@@ -37,13 +41,22 @@
     if (detail !== undefined) e.detail = detail;
     return e;
   }
+  // the answer of the image: the value (status 0), else a rejection named
+  // after the error of the image ({error, message}: status 1 the handler's,
+  // 2 BadRequest, 3 NoHandler, 4 the channel's own: BusyError,
+  // SerializationError); an answer that is not JSON rejects too
   function decode(status, bytes) {
     const text = decoder.decode(bytes);
-    let value;
-    try { value = JSON.parse(text); } catch (e) { value = text; }
-    if (status === 0) return value;
-    const message = (value && value.message) || text;
-    throw named(status === 1 ? (value && value.error) || 'HandlerError' : NAMES[status] || 'ChannelError', message, value);
+    let value, parsed = true;
+    try { value = JSON.parse(text); } catch (e) { parsed = false; }
+    if (status === 0) {
+      if (!parsed) throw named('SerializationError', 'the answer is not JSON: ' + text.slice(0, 100));
+      return value;
+    }
+    const detail = parsed && value && typeof value === 'object' ? value : undefined;
+    const name = (detail && typeof detail.error === 'string' && detail.error) || NAMES[status] || 'ChannelError';
+    const message = (detail && typeof detail.message === 'string' && detail.message) || name;
+    throw named(name, message, detail !== undefined ? detail : text);
   }
 
   function overDriver(drv) {

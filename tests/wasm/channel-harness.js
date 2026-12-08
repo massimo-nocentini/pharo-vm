@@ -105,9 +105,9 @@ async function boot(withChannel) {
     assert(JSON.stringify(await ch.call('ping', obj)) === JSON.stringify(obj), 'ping object');
     assert(await ch.call('ping-fork', 'f') === 'f', 'ping-fork');
     assert(await ch.call('eval', '3 + 4') === 7, 'eval');
-    // not JSON: the printString
+    // not JSON: eval (only eval) answers the printString
     assert(await ch.call('eval', 'Object new') === 'an Object', 'eval printString');
-    // #ui in a headless image: UIManager default defer: runs it as it can
+    // #ui in a headless image: as #fork
     const t = now();
     const ui = await Promise.race([ch.call('ping-ui', 'u'), sleep(5000).then(() => 'timeout')]);
     console.log(`#   ping-ui in the headless Console: ${JSON.stringify(ui)} after ${(now() - t).toFixed(1)} ms`);
@@ -151,16 +151,18 @@ async function boot(withChannel) {
     assert(S.out.slice(before).includes('42\n'), 'REPL output');
   });
 
-  await check('6 back pressure: 200 sleeps of 100 ms run at most 64 at once', async () => {
+  await check('6 back pressure: 200 sleeps of 100 ms run at most 64 at once, the others wait in the image; stats (#now) answers meanwhile', async () => {
     const t = now();
     const all = [];
     for (let i = 0; i < 200; i++) all.push(ch.call('sleep', 100));
     await sleep(30);
     const mid = await ch.call('stats');
+    const statsMs = now() - t;
     await Promise.all(all);
     const ms = now() - t;
-    console.log(`#   200 x sleep(100): ${ms.toFixed(0)} ms, running at once ${mid.running}`);
-    assert(mid.running <= 64, 'running ' + mid.running);
+    console.log(`#   200 x sleep(100): ${ms.toFixed(0)} ms, at ${statsMs.toFixed(0)} ms running ${mid.running}, waiting ${mid.waiting}`);
+    assert(mid.running === 64 && mid.waiting === 136, 'stats ' + JSON.stringify(mid));
+    assert(statsMs < 100, 'stats answered after ' + statsMs + ' ms');
     assert(ms >= 300 && ms < 3000, 'took ' + ms);
   });
 
@@ -221,6 +223,7 @@ async function boot(withChannel) {
     console.log(`#   ping-fork (#fork, priority 40) during the loop: ${stats(ys)}`);
     const procs = await ch.call('processes');
     console.log(`#   processes seen by a #now call: ${procs.length}`);
+    assert(Array.isArray(procs) && procs.some(p => p[0] === 'WebChannel dispatcher'), 'processes ' + JSON.stringify(procs).slice(0, 200));
     await S.waitOut(/#looped\nst> $/, 20000);
   });
 
