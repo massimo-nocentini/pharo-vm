@@ -363,8 +363,12 @@ booted() (
 # prepared: the image booted as the page boots one that it prepares for the
 # world (vm-worker.js: as the Console boots it, then the evaluation PREPARE),
 # with st/ as the page stages it, web-repl.st, web-libgit.st,
-# web-bootstrap.st and the site's OSWindow-Web.st: a line of the REPL files
-# web-bootstrap.st in, as PREPARE does but for its save, and the next one
+# web-bootstrap.st and the site's OSWindow-Web.st: a line of the REPL prints
+# 'prepared before: <LibGit-Core modified for Monticello> <the package of
+# LGitLibrary>>#initializeStructures, or none>' (the batteries and Bloc images load the
+# override of VM-Plugins-Primitives-Overrides-LibGit, which leaves
+# LibGit-Core modified), the next one files web-bootstrap.st in, as PREPARE
+# does but for its save, and the next one
 # prints 'prepared: <major> <version of OSWindow-Web> <free function> <its
 # package>/<its protocol> ext <an extension> modified <LibGit-Core modified
 # for Monticello> snapshot <in the snapshot of LibGit-Core> marker
@@ -381,6 +385,8 @@ prepared_boot() (
     stage_st web-libgit.st web-repl.st web-bootstrap.st || exit 1
     cp "$WASM_DIR/web/st/OSWindow-Web.st" st/ || exit 1
     {
+	echo "Stdio stdout nextPutAll: 'prepared before: ' , (MCWorkingCopy forPackageNamed: 'LibGit-Core') modified printString , ' '" \
+	    ", ((LGitLibrary compiledMethodAt: #initializeStructures ifAbsent: [ nil ]) ifNil: [ 'none' ] ifNotNil: [ :m | m package name ]); lf; flush. nil"
 	echo "CodeImporter evaluateFileNamed: (FileLocator imageDirectory / 'st' / 'web-bootstrap.st') fullName. nil"
 	echo "| m lgc in | m := LGitConfig class lookupSelector: LGitConfig freeFunctionSelector. lgc := MCWorkingCopy forPackageNamed: 'LibGit-Core'." \
 	    "in := lgc package snapshot definitions anySatisfy: [ :d | d isMethodDefinition and: [ d className = #LGitConfig and: [ d classIsMeta and: [ d selector = m selector ] ] ] ]." \
@@ -668,19 +674,30 @@ for dir in "$WASM_DIR/image/stock" "$WASM_DIR"/image/stock-*; do
     fresh "prepared-$image" "$dir"
     empty_home
     run "prepared $image" prepared_boot && quiet "prepared $image" && {
+	before=$(sed -n 's/^prepared before: //p' smoke.out | head -n 1)
 	got=$(sed -n 's/^prepared: //p' smoke.out | head -n 1)
 	find=$(sed -n 's/^prepared find: //p' smoke.out | head -n 1)
 	merge=$(sed -n 's/^prepared merge: //p' smoke.out | head -n 1)
 	extension='OSWindow-Web/*OSWindow-Web ext true snapshot false marker true'
-	if test "x$find" != "x$extension $extension modified false"; then
-	    fail "prepared $image" "config_find_global_path: and globalConfigurationPath are '$(echo "$find" | cut -c 1-300)', not extensions of OSWindow-Web compiled by web-libgit.st, out of the snapshot of an unmodified LibGit-Core"
+	# LibGit-Core is modified for Monticello only where the override of
+	# LGitLibrary>>#initializeStructures was loaded, and the preparation
+	# leaves that as it was
+	case $before in
+	    'false LibGit-Core' | 'false none') modified=false ;;
+	    'true VM-Plugins-Primitives-Overrides-LibGit') modified=true ;;
+	    *) modified= ;;
+	esac
+	if test -z "$modified"; then
+	    fail "prepared $image" "before the preparation, LibGit-Core modified and the package of LGitLibrary>>#initializeStructures are '$(echo "$before" | cut -c 1-200)', not 'false LibGit-Core' nor 'true VM-Plugins-Primitives-Overrides-LibGit' (the override, whose load modifies LibGit-Core)"
+	elif test "x$find" != "x$extension $extension modified $modified"; then
+	    fail "prepared $image" "config_find_global_path: and globalConfigurationPath are '$(echo "$find" | cut -c 1-300)', not extensions of OSWindow-Web compiled by web-libgit.st, out of the snapshot of LibGit-Core, whose modified the preparation leaves $modified"
 	elif test "x$merge" != 'xtrue true false false'; then
 	    fail "prepared $image" "the default action of IceMergeResolutionRequest and #webWorldDefaultAction are '$(echo "$merge" | cut -c 1-200)' (compiled by web-libgit.st, sends #webWorldDefaultAction), not 'true true false false': the one of web-libgit.st, which sends #webWorldDefaultAction in a world, and Iceberg's own there, which does not send itself"
 	else case $got in
-	    *' config_free: OSWindow-Web/*OSWindow-Web ext true modified false snapshot false marker true')
-		ok "prepared $image" "$got: web-libgit.st compiled it at the boot, in LibGit-Core, and again as an extension once OSWindow-Web was in; config_find_global_path: and globalConfigurationPath too" ;;
-	    *' config_free: LibGit-Core/'*' ext false modified false snapshot true marker false')
-		ok "prepared $image" "$got: the image's own free function, left as it is; config_find_global_path: and globalConfigurationPath compiled at the boot, in LibGit-Core, and again as extensions once OSWindow-Web was in" ;;
+	    *" config_free: OSWindow-Web/*OSWindow-Web ext true modified $modified snapshot false marker true")
+		ok "prepared $image" "$got (before: $before): web-libgit.st compiled it at the boot, in LibGit-Core, and again as an extension once OSWindow-Web was in; config_find_global_path: and globalConfigurationPath too" ;;
+	    *' config_free: LibGit-Core/'*" ext false modified $modified snapshot true marker false")
+		ok "prepared $image" "$got (before: $before): the image's own free function, left as it is; config_find_global_path: and globalConfigurationPath compiled at the boot, in LibGit-Core, and again as extensions once OSWindow-Web was in" ;;
 	    *) fail "prepared $image" "LGitConfig frees with '$(echo "$got" | cut -c 1-300)', not the config_free: of web-libgit.st as an extension of OSWindow-Web (nor one of LibGit-Core itself)" ;;
 	esac; fi
     }
