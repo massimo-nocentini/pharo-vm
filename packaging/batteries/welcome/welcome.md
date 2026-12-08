@@ -33,8 +33,8 @@ Open this page again with **Help > Batteries**.
 | [TimSort](https://github.com/massimo-nocentini/timsort.st) | CPython's stable, adaptive sort |
 | [PCRE2](https://github.com/massimo-nocentini/pcre2.st) | Regular expressions with PCRE2's own syntax: ByteStrings and WideStrings matched in place, without conversion, by its JIT natively |
 | [SQLite](https://github.com/massimo-nocentini/sqlite.st) | SQLite 3.54.1 in the VM, with FTS5, R*Tree, JSON, the math functions and changesets: rows in batches, transactions, backups, blobs, and a timeout per connection |
-| [VM plugins' primitives](https://github.com/massimo-nocentini/vm-plugins-primitives.st) | Fused multiply-add, strtok, de Casteljau, and the generators of Knuth and Vigna; jobs that run off the VM's thread (AsyncJobs) |
-| [Zstd](https://github.com/massimo-nocentini/zstd.st) | zstd 1.6.0 in the VM: compression one-shot, streamed, or as a job off the VM's thread |
+| [VM plugins' primitives](https://github.com/massimo-nocentini/vm-plugins-primitives.st) | Fused multiply-add, strtok, de Casteljau, and the generators of Knuth and Vigna; jobs that run off the VM's thread natively, and in slices of it in the browser (AsyncJobs) |
+| [Zstd](https://github.com/massimo-nocentini/zstd.st) | zstd 1.6.0 in the VM: compression one-shot, streamed, or as a job (off the VM's thread natively, with zstd's workers too) |
 | [Lazy](https://github.com/massimo-nocentini/lazy.st) | Lazy sequences that compute nothing until asked (`(1 to: 1000000) lazy select: [ :x \| x isPrime ]`), with cursors over SQLite queries, CSV files, PCRE2 matches and fetched responses, read in batches |
 
 ### Network
@@ -112,7 +112,7 @@ Every library that the VM bundles or compiles in, with its version and the archi
 | SDL2 | 2.32.10 | [SDL2-2.32.10.tar.gz](https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz) | Linux, macOS; Windows: MSYS2's sdl2-compat 2.32.74-5 |
 | SDL3 | 3.4.20 | [SDL3-3.4.20.tar.gz](https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz) | Linux, macOS; Windows: MSYS2 3.4.20-1 |
 | xz | 5.8.4 | [xz-5.8.4.tar.xz](https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz) | Linux, macOS |
-| zstd | 1.6.0 | [zstd-1.6.0.tar.gz](https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz) | Linux, macOS |
+| zstd (in libarchive) | 1.6.0 | [zstd-1.6.0.tar.gz](https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz) | Linux, macOS |
 | libarchive | 3.8.11 | [libarchive-3.8.11.tar.xz](https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz) | Linux, macOS |
 | libgcc | 16.2.0-7 | [MSYS2 source package](https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-7.src.tar.zst) | Windows x86_64, the C/C++ runtime |
 | libstdc++ | 16.2.0-7 | [MSYS2 source package](https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-7.src.tar.zst) | Windows x86_64, the C/C++ runtime |

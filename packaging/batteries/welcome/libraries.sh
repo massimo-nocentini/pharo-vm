@@ -110,6 +110,7 @@ table() {
             for (i = 1; i in a; i += 2) shown[a[i]] = a[i + 1]
             # (the PCRE2Plugin has a copy of its own, in the rows of the plugins)
             shown["pcre2"] = "PCRE2 (in GLib, libgit2)"
+            shown["zstd"] = "zstd (in libarchive)"
             # the MSYS2 package of a source pin, when the names differ
             package["glib"] = "glib2"; package["SDL2"] = "sdl2-compat"; package["SDL3"] = "sdl3"
             arch["ucrt64"] = "x86_64"; arch["clangarm64"] = "ARM64"

@@ -72,7 +72,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	| canvas |
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
-		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'web-fetch.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
+		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
 		'Containers-Category' 'fonts.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
@@ -144,7 +144,8 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 "(nor has Zstd: without its plugin, or without the AsyncJobsPlugin, it signals ZstdUnavailable)"
 (Smalltalk globals at: #Zstd) in: [ :zstd |
 	| bytes |
-	bytes := ((1 to: 1000) collect: [ :i | i \\ 7 ]) asByteArray.
+	"(300000 bytes: above maxSynchronousSize, 256 KiB, so that a VM with the plugins runs both as jobs)"
+	bytes := ((1 to: 300000) collect: [ :i | i \\ 7 ]) asByteArray.
 	zstd isAvailable
 		ifTrue: [
 			(zstd decompress: (zstd compress: bytes) maxSize: bytes size) = bytes ifFalse: [
