@@ -26,7 +26,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "sqConfig.h"
+/* kittest.c includes sqConfig.h before this header; the macOS and Windows
+ * sqConfig.h refuse a second inclusion (SQ_CONFIG_DONE) */
+#ifndef SQ_CONFIG_DONE
+# include "sqConfig.h"
+#endif
 #include "virtualMachine.h"
 
 extern sqInt fakeNil, fakeTrue, fakeFalse;

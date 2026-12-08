@@ -177,7 +177,7 @@ kit_stack_helpers() {
     : > "$hout.seen"
     while :; do
         hnew=0
-        for hname in $(grep -o -E '(^|[^A-Za-z0-9_>.])[A-Za-z_][A-Za-z0-9_]*[ \t]*\(' "$hout" | sed -E 's/^[^A-Za-z_]//; s/[ \t]*\($//' | sort -u); do
+        for hname in $(grep -o -E '(^|[^A-Za-z0-9_>.])[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*\(' "$hout" | sed -E 's/^[^A-Za-z_]//; s/[[:blank:]]*\($//' | sort -u); do
             grep -q -x -- "$hname" "$hout.seen" && continue
             hrange=$(awk -v n="$hname" '$1 == n { print $2 " " $3; exit }' "$hout.defs")
             test -n "$hrange" || continue
@@ -211,11 +211,11 @@ kit_stack_rule() {
         *) echo "R2: a kit stack calls the proxy's $kcall:"; grep -E -- "->$kcall[^A-Za-z0-9_]" "$1.regions.tmp" | head -3; kbad=1 ;;
         esac
     done
-    grep -o -E '(^|[^A-Za-z0-9_])cbk_[a-z_]+[ \t]*\(' "$1.regions.tmp" | sed 's/^[^c]*//; s/[ \t]*(//' | sort -u > "$1.kit.tmp"
+    grep -o -E '(^|[^A-Za-z0-9_])cbk_[a-z_]+[[:blank:]]*\(' "$1.regions.tmp" | sed 's/^[^c]*//; s/[[:blank:]]*(//' | sort -u > "$1.kit.tmp"
     for kcall in $(cat "$1.kit.tmp"); do
         case " $(echo $kit_calls_allowed) " in
         *" $kcall "*) ;;
-        *) echo "R2: a kit stack calls $kcall:"; grep -E "$kcall[ \t]*\(" "$1.regions.tmp" | head -3; kbad=1 ;;
+        *) echo "R2: a kit stack calls $kcall:"; grep -E "$kcall[[:blank:]]*\(" "$1.regions.tmp" | head -3; kbad=1 ;;
         esac
     done
     rm -f "$1.regions.tmp" "$1.calls.tmp" "$1.kit.tmp"
@@ -279,7 +279,7 @@ rules() {
         echo "R2: the planted helper's call is refused: $(head -n 1 "$tmp/plantedhelper.log")"
     fi
     # R3
-    if code_lines "$glue" "$plugin" | grep -E '(^|[^A-Za-z0-9_])(signed64BitIntegerFor|positive64BitIntegerFor|clone|stringForCString|methodReturnString|instantiateClassindexableSizeisPinned)[ \t]*\('; then
+    if code_lines "$glue" "$plugin" | grep -E '(^|[^A-Za-z0-9_])(signed64BitIntegerFor|positive64BitIntegerFor|clone|stringForCString|methodReturnString|instantiateClassindexableSizeisPinned)[[:blank:]]*\('; then
         echo "R3: an eden-only allocator"
         bad=1
     fi
