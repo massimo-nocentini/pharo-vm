@@ -50,8 +50,10 @@
 //   - the VM is gone (exit, crash: shutdown() of host-events.js)
 //     (VMExitedError).
 // whenOpen(ms) rejects with NoChannelError when the image does not open the
-// channel in time.  The image's own failures are statuses of an answer (the
-// client turns them into rejections).
+// channel in time; watch(f) calls f() after the image opened or closed the
+// channel, and after the shutdown (later, never inside a primitive: f reads
+// isOpen, epoch and gone).  The image's own failures are statuses of an
+// answer (the client turns them into rejections).
 //
 // The methods the primitives call are synchronous, never throw and never
 // call the VM.  A plain script as host-events.js: a node test evaluates it
@@ -109,6 +111,16 @@ var PharoWebChannel = (() => {
     const pending = new Map();  // id -> {resolve, reject, timer, abort, taken, epoch, message}
     const openWaiters = new Set();
     let opened = 0;             // how many times the image opened it
+    const watchers = new Set();
+
+    // tell the watchers, after the primitive (a microtask: the slice ends
+    // first); what one throws is its own
+    function changed() {
+      if (!watchers.size) return;
+      Promise.resolve().then(() => {
+        for (const f of [...watchers]) { try { f(); } catch (e) { /* the watcher's */ } }
+      });
+    }
 
     function hasWork() { return cancels.length > 0 || queued > 0; }
     function wake() {
@@ -208,6 +220,13 @@ var PharoWebChannel = (() => {
       get epoch() { return epoch; },
       get pendingCount() { return pending.size; },
       get queuedCount() { return queued; },
+      get gone() { return gone; },
+      // f() after every opening and closing, and after the shutdown; answers
+      // a function that forgets f
+      watch(f) {
+        watchers.add(f);
+        return () => watchers.delete(f);
+      },
       whenOpen(timeoutMs) {
         if (index) return Promise.resolve();
         if (gone) return Promise.reject(error('VMExitedError', 'the VM is not running'));
@@ -240,6 +259,7 @@ var PharoWebChannel = (() => {
               settle(id, p => p.reject(error('ChannelClosedError', 'the image closed the command channel')));
           }
           epoch = 0;
+          if (was) changed();
           return 1;
         }
         if (was) forgetTaken('ChannelClosedError', 'the image opened the command channel again');
@@ -248,6 +268,7 @@ var PharoWebChannel = (() => {
         epoch = nextEpoch;
         for (const w of [...openWaiters]) { openWaiters.delete(w); if (w.timer) clearTimer(w.timer); w.resolve(); }
         wake();
+        changed();
         return epoch;
       },
       // the size of the next record, -1 when there is none, which ends the
@@ -310,6 +331,7 @@ var PharoWebChannel = (() => {
         const e = () => error('VMExitedError', 'the VM is gone');
         for (const id of [...pending.keys()]) settle(id, p => p.reject(e()));
         for (const w of [...openWaiters]) { openWaiters.delete(w); if (w.timer) clearTimer(w.timer); w.reject(e()); }
+        changed();
       },
     };
   }

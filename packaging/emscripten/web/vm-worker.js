@@ -13,7 +13,7 @@
 //                    ack {chars}, fs {id, op, path, ...}, download {id},
 //                    resetStorage {id, slot, all}, flush, display {...},
 //                    gitProxy {gitProxy}, network {network},
-//                    call {id, payload, timeoutMs}, cancel {id} (SPIKE)
+//                    call {id, payload, timeoutMs}, cancel {id}, channel
 //   worker -> page   progress {phase, loaded, total},
 //                    ready {image, source, persisted, savedAt, world,
 //                           prepared, webPackage, preparing, sources,
@@ -36,9 +36,14 @@
 //                         credentials, redirectedTo, proxyRefused,
 //                         networkOff}
 //                    reply {id, status, payload} | reply {id, error: {name, message}}
-//                    (SPIKE: the command channel, host/web-channel.js; the
-//                    page's ids are its own, payload the bytes of the call and
-//                    of the answer, which web/channel-client.js encodes)
+//                    channel {open, epoch, gone}
+//                    (the command channel, host/web-channel.js; experimental:
+//                    the page's ids are its own, payload the bytes of the call
+//                    (a Uint8Array, an ArrayBuffer or a string) and of the
+//                    answer, which web/channel-client.js encodes; every call
+//                    gets one reply.  channel says whether the image opened
+//                    the channel, whenever that changes and when the page
+//                    asks (a channel message); gone: the VM is gone)
 //
 // Messages that arrive before "ready" are queued and replayed after it (but
 // "network", which holds at once); "ready" always precedes the first
@@ -1187,6 +1192,9 @@ async function boot(m) {
   drv = await PharoVMDriver.start(createPharoVM, options);
   options.files = null;                 // in MEMFS now
   if (!drv) return;                     // the crash is reported
+  // the page hears when the image opens or closes the channel, and when the
+  // VM is gone (after the replies of its calls)
+  if (drv.channel && drv.channel.watch) drv.channel.watch(() => post(channelState()));
   setNetwork(network);                  // ("network" may have come meanwhile)
   // the display paints from the VM's memory: let it know the VM before any
   // slice, whatever the page sends first
@@ -1284,16 +1292,26 @@ function fsOp(m, f) {
   }
 }
 
-// SPIKE: the calls of the page through the command channel: page id -> channel id
+// The calls of the page through the command channel: page id -> channel id
 const channelCalls = new Map();
 const channelEncoder = new TextEncoder();
 function channelCall(m, live) {
   const fail = (name, message) => post({ type: 'reply', id: m.id, error: { name, message } });
   if (!live || !drv.channel) { fail('VMExitedError', 'the VM is not running'); return; }
-  const payload = typeof m.payload === 'string' ? channelEncoder.encode(m.payload) : new Uint8Array(m.payload);
+  const p = m.payload;
+  const payload = typeof p === 'string' ? channelEncoder.encode(p)
+    : p instanceof ArrayBuffer ? new Uint8Array(p)
+    : ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength)
+    : null;
+  if (!payload) { fail('TypeError', 'the payload of a call is a Uint8Array, an ArrayBuffer or a string'); return; }
   drv.channel.call(payload, { timeoutMs: m.timeoutMs, onId: cid => channelCalls.set(m.id, cid) }).then(
     r => { channelCalls.delete(m.id); post({ type: 'reply', id: m.id, status: r.status, payload: r.bytes }, [r.bytes.buffer]); },
     e => { channelCalls.delete(m.id); fail(String((e && e.name) || 'Error'), String((e && e.message) || e)); });
+}
+// whether the image opened the channel; gone once the VM is
+function channelState() {
+  const c = drv && !drv.dead ? drv.channel : null;
+  return { type: 'channel', open: !!(c && c.isOpen), epoch: c ? c.epoch : 0, gone: !drv || drv.dead };
 }
 
 function handle(m) {
@@ -1307,6 +1325,9 @@ function handle(m) {
     if (cid && drv && drv.channel) drv.channel.cancel(cid);
     break;
   }
+  case 'channel':
+    post(channelState());
+    break;
   case 'input':
     if (live) { drv.feed(m.text); stateDirty = true; }
     break;

@@ -11,13 +11,15 @@
 //    at 40 for 3 s; #ui handlers that fail leave the UI process as it was
 //    (C2 of agy's counter-review); Stop leaves a call that loops alone (the
 //    user's decision 2: OSWebDriver>>#processToInterrupt); a world saved
-//    with a handler of the user's boots with it, and one dispatcher; and
+//    with a handler of the user's boots with it, and one dispatcher; a
+//    worker that fails (error, messageerror) rejects the calls (agy's M5);
 //    the CPU of the browser's processes over 10 s of an idle world, with and
 //    without the channel (a manifest without st/web-channel.st).
 // 2. The Console's worker (vm-worker.js, mode console) driven from the page
 //    with channel-client.js, as page.js would: the round trip, the
-//    throughput, and the REPL next to the calls; the notebook's worker
-//    (mode notebook) opens the channel too.
+//    throughput, the REPL next to the calls, and payloads that are not bytes
+//    (agy's M5); the notebook's worker (mode notebook) opens the channel
+//    too.
 // 3. With CHANNEL_SPEC_IMAGES (directories separated by ':', each with one
 //    .image, its .changes and one .sources: e.g. Pharo 13, 14, 15, the
 //    batteries image), each image opened (an upload) in a Console worker
@@ -48,6 +50,12 @@ function browserCpuMs() {
 await run(async t => {
   const { check, assert, base, page } = t;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // the workers of the page, for the checks that play a failing worker
+  await page.addInitScript(() => {
+    const W = self.Worker;
+    self.__workers = [];
+    self.Worker = class extends W { constructor(...a) { super(...a); self.__workers.push(this); } };
+  });
 
   // in the page: n sequential calls, answering their stats
   const seq = (op, args, n) => page.evaluate(async ([op, args, n]) => {
@@ -83,6 +91,8 @@ await run(async t => {
     assert(await page.evaluate(() => PharoWorld.call('eval', '3 + 4')) === 7, 'eval');
     const e = await page.evaluate(() => PharoWorld.call('eval', '1/0').then(() => 'resolved', e => e.name));
     assert(e === 'ZeroDivide', 'rejection ' + e);
+    const open = await page.evaluate(() => PharoWorld.channel.whenOpen(1000).then(() => PharoWorld.channel.isOpen));
+    assert(open === true, 'whenOpen, isOpen');
   });
 
   await check('world: the channel was filed in quietly (the .changes did not grow with its source), once', async () => {
@@ -223,6 +233,34 @@ await run(async t => {
     assert(r.mine === 'mine 3' && r.dispatchers === 1 && r.stats.running === 0, JSON.stringify(r));
   });
 
+  await check('M5: a world whose worker fails (error, messageerror) rejects the calls that wait (VMExitedError), and those after', async () => {
+    for (const event of ['onerror', 'onmessageerror']) {
+      if (event !== 'onerror') {
+        await page.goto(base + 'world.html');
+        await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 180000 });
+      }
+      const r = await page.evaluate(async event => {
+        await PharoWorld.channel.whenOpen(60000);
+        const waiting = PharoWorld.call('sleep', 60000).then(() => 'resolved', e => e.name);
+        const opening = PharoWorld.channel.whenOpen(60000).then(() => 'open', e => e.name);
+        await new Promise(r => setTimeout(r, 100));
+        const w = self.__workers[self.__workers.length - 1];
+        // as the browser does: an uncaught error of the worker, a message that cannot be decoded
+        w[event](event === 'onerror' ? new ErrorEvent('error', { message: 'channel.spec: a failing worker', cancelable: true }) : new MessageEvent('messageerror'));
+        const t = performance.now();
+        const out = { waiting: await Promise.race([waiting, new Promise(r => setTimeout(() => r('still waiting'), 5000))]) };
+        out.ms = Math.round(performance.now() - t);
+        out.opening = await opening;
+        out.after = await PharoWorld.call('ping', 1).then(() => 'resolved', e => e.name);
+        return out;
+      }, event);
+      console.log(`#   world, ${event}: ${JSON.stringify(r)}`);
+      assert(r.waiting === 'VMExitedError' && r.after === 'VMExitedError' && r.opening === 'open', event + ' ' + JSON.stringify(r));
+    }
+    // (the fatal notices are the checks')
+    t.errors.length = 0;
+  });
+
   await check('world: CPU of the browser over 10 s idle, with and without the channel', async () => {
     const measure = async () => { await sleep(3000); const a = browserCpuMs(); await sleep(10000); return browserCpuMs() - a; };
     await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
@@ -244,9 +282,11 @@ await run(async t => {
     const r = await page.evaluate(async ([N, quick]) => {
       const w = new Worker('vm-worker.js');
       const out = { text: '' };
-      const ch = PharoChannel.overWorker(m => w.postMessage(m));
+      const ch = PharoChannel.overWorker((m, transfer) => w.postMessage(m, transfer || []));
+      const raw = new Map();            // the replies of the calls posted by hand
       w.onmessage = e => {
         const m = e.data;
+        if (m.type === 'reply' && typeof m.id === 'string') { raw.set(m.id, m); return; }
         if (ch.handle(m)) return;
         if (m.type === 'output') { out.text += m.text || ''; w.postMessage({ type: 'ack', chars: (m.text || '').length }); }
       };
@@ -254,7 +294,15 @@ await run(async t => {
       const t0 = performance.now();
       out.first = await ch.call('ping', 1, { timeoutMs: 120000 });
       out.open = Math.round(performance.now() - t0);
-
+      out.isOpen = ch.isOpen;
+      // payloads that are not bytes: a reply (TypeError), not an uncaught
+      // RangeError of the worker (agy's M5: new Uint8Array(1e12))
+      w.postMessage({ type: 'call', id: 'number', payload: 1e12, timeoutMs: 0 });
+      w.postMessage({ type: 'call', id: 'object', payload: { op: 'ping' }, timeoutMs: 0 });
+      w.postMessage({ type: 'call', id: 'string', payload: '{"op":"ping","args":"s"}', timeoutMs: 0 });
+      const t1 = performance.now();
+      while (raw.size < 3 && performance.now() - t1 < 10000) await new Promise(r => setTimeout(r, 20));
+      out.raw = ['number', 'object', 'string'].map(id => raw.has(id) ? (raw.get(id).error ? raw.get(id).error.name : raw.get(id).status) : 'none');
       const xs = [];
       for (let i = 0; i < N; i++) { const t = performance.now(); await ch.call('ping', i); xs.push(performance.now() - t); }
       xs.sort((a, b) => a - b);
@@ -275,7 +323,8 @@ await run(async t => {
       return out;
     }, [N, quick]);
     console.log(`#   console worker: open+first call ${r.open} ms; ping ${r.ping}; ${r.burst} calls/s all in flight`);
-    assert(r.first === 1 && r.forks === 50 && r.repl, JSON.stringify(r));
+    assert(r.first === 1 && r.forks === 50 && r.repl && r.isOpen === true, JSON.stringify(r));
+    assert(JSON.stringify(r.raw) === '["TypeError","TypeError",0]', 'payloads ' + JSON.stringify(r.raw));
   });
 
   // a worker of mode, booting the upload of the files at urls (or the

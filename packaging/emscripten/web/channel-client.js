@@ -1,17 +1,24 @@
-// channel-client.js - JSON calls into a Pharo VM through the command channel (SPIKE)
+// channel-client.js - JSON calls into a Pharo VM through the command channel
+// (experimental)
 //
 // UMD: a CommonJS module in node, the global PharoChannel on a page or in a
 // worker.  The transport is bytes (packaging/emscripten/host/web-channel.js);
 // this client sends {op, args} as JSON and turns the answer into a value or
-// a rejection:
+// a rejection.  Over a driver (node, the main thread) and over a worker
+// (vm-worker.js, from its page) it has the same surface:
 //
-//   const ch = PharoChannel.overDriver(drv);           // node, the main thread
-//   const ch = PharoChannel.overWorker(m => worker.postMessage(m));
+//   const ch = PharoChannel.overDriver(drv);
+//   const ch = PharoChannel.overWorker((m, transfer) => worker.postMessage(m, transfer));
 //   //   ... and give every message of the worker to ch.handle(m) first
+//   await ch.whenOpen(30000);                          // NoChannelError after 30 s
+//   ch.isOpen;                                         // the image opened it
 //   await ch.call('ping', 42);                         // 42
 //   await ch.call('eval', '3 + 4', {timeoutMs: 5000, signal});
+//   ch.pendingCount;                                   // the calls not settled
 //
-// The rejections: the name of the Error says why
+// call() never throws: whatever goes wrong is a rejection, the arguments
+// that are not JSON (a BigInt, a cycle) included, which are refused before
+// the call is anyone's.  The rejections: the name of the Error says why
 //   HandlerError (or the class of the Smalltalk error: ZeroDivide, ...)
 //                the handler raised it, or ProcessTerminated; e.detail is
 //                {error, message}
@@ -22,6 +29,14 @@
 //   TimeoutError, AbortError, VMExitedError, NoChannelError,
 //   ChannelClosedError, TooLargeError, NoMemoryError
 //                the transport (web-channel.js)
+//   TypeError    the arguments are not JSON
+//
+// Over a worker, the worker says whether the image opened the channel
+// (messages channel {open, epoch, gone}, which handle() takes, and which a
+// channel message of the page asks for); timeouts and aborts reject at
+// once on the page too, whatever the worker does, and fail() (the page's,
+// when the worker failed, ended or was terminated) rejects every call and
+// every whenOpen() that waits, and the calls made after it.
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -31,6 +46,7 @@
 
   const encoder = new TextEncoder(), decoder = new TextDecoder();
   const NAMES = { 1: 'HandlerError', 2: 'BadRequest', 3: 'NoHandler', 4: 'ChannelError' };
+  const MAX_TIMEOUT_MS = 0x7fffffff;    // setTimeout's limit (2^31 - 1)
 
   function request(op, args) {
     return encoder.encode(JSON.stringify(args === undefined ? { op } : { op, args }));
@@ -40,6 +56,12 @@
     e.name = name;
     if (detail !== undefined) e.detail = detail;
     return e;
+  }
+  // a timeout in ms, or 0 for none (as web-channel.js reads it)
+  function timeoutOf(ms) {
+    const t = Number(ms);
+    if (!(t > 0) || t === Infinity) return 0;
+    return Math.min(Math.ceil(t), MAX_TIMEOUT_MS);
   }
   // the answer of the image: the value (status 0), else a rejection named
   // after the error of the image ({error, message}: status 1 the handler's,
@@ -60,58 +82,120 @@
   }
 
   function overDriver(drv) {
-    const channel = drv.channel;
-    if (!channel) throw new Error('this VM has no command channel');
+    const channel = (drv && drv.channel) || null;
+    const none = () => named('NoChannelError', 'this VM has no command channel');
     return {
       call(op, args, o = {}) {
-        return channel.call(request(op, args), o).then(r => decode(r.status, r.bytes));
+        try {
+          if (!channel) throw none();
+          return channel.call(request(op, args), o).then(r => decode(r.status, r.bytes));
+        } catch (e) { return Promise.reject(e); }
       },
-      whenOpen: ms => channel.whenOpen(ms),
-      get isOpen() { return channel.isOpen; },
+      whenOpen(ms) {
+        try { return channel ? channel.whenOpen(ms) : Promise.reject(none()); }
+        catch (e) { return Promise.reject(e); }
+      },
+      get isOpen() { return !!channel && channel.isOpen; },
+      get pendingCount() { return channel ? channel.pendingCount : 0; },
     };
   }
 
   function overWorker(post) {
-    let lastId = 0;
-    const pending = new Map();
-    return {
+    let lastId = 0, open = false, epoch = 0;
+    let gone = null;                    // why the VM is gone, once it is
+    const pending = new Map();          // id -> {resolve, reject, timer, done}
+    const waiters = new Set();          // the whenOpen()s: {resolve, reject, timer}
+    const send = (m, transfer) => { try { post(m, transfer); return true; } catch (e) { return false; } };
+
+    function settle(id) {
+      const p = pending.get(id);
+      if (!p) return null;
+      pending.delete(id);
+      if (p.timer) clearTimeout(p.timer);
+      if (p.done) p.done();
+      return p;
+    }
+    // the page gives up the call: reject it now, and cancel it in the worker
+    function giveUp(id, why) {
+      const p = settle(id);
+      if (!p) return;
+      p.reject(why);
+      send({ type: 'cancel', id });
+    }
+    function opened() {
+      for (const w of [...waiters]) { waiters.delete(w); if (w.timer) clearTimeout(w.timer); w.resolve(); }
+    }
+
+    const client = {
       call(op, args, o = {}) {
-        const id = ++lastId;
         return new Promise((resolve, reject) => {
-          if (o.signal && o.signal.aborted) { reject(named('AbortError', 'the call was aborted')); return; }
-          const p = { resolve, reject, done: null };
+          if (gone !== null) throw named('VMExitedError', gone);
+          if (o.signal && o.signal.aborted) throw named('AbortError', 'the call was aborted');
+          const payload = request(op, args);   // (what is not JSON throws: no call yet)
+          const id = lastId = lastId >= Number.MAX_SAFE_INTEGER ? 1 : lastId + 1;
+          const timeoutMs = timeoutOf(o.timeoutMs);
+          const p = { resolve, reject, timer: null, done: null };
           pending.set(id, p);
+          try { post({ type: 'call', id, payload, timeoutMs }, [payload.buffer]); }
+          catch (e) { pending.delete(id); throw e; }
+          if (timeoutMs) p.timer = setTimeout(() => giveUp(id, named('TimeoutError', 'no answer after ' + timeoutMs + ' ms')), timeoutMs);
           if (o.signal) {
-            const onAbort = () => post({ type: 'cancel', id });
+            const onAbort = () => { p.done = null; giveUp(id, named('AbortError', 'the call was aborted')); };
             o.signal.addEventListener('abort', onAbort, { once: true });
             p.done = () => o.signal.removeEventListener('abort', onAbort);
           }
-          post({ type: 'call', id, payload: request(op, args), timeoutMs: o.timeoutMs || 0 });
         });
       },
-      // a message of the worker: answers whether it was a reply
+      whenOpen(ms) {
+        if (gone !== null) return Promise.reject(named('VMExitedError', gone));
+        if (open) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+          const w = { resolve, reject, timer: null };
+          const t = timeoutOf(ms);
+          if (t) w.timer = setTimeout(() => {
+            waiters.delete(w);
+            reject(named('NoChannelError', 'the image did not open the command channel in ' + t + ' ms'));
+          }, t);
+          waiters.add(w);
+        });
+      },
+      get isOpen() { return open; },
+      get epoch() { return epoch; },
+      get pendingCount() { return pending.size; },
+      // a message of the worker: answers whether it was the channel's
       handle(m) {
-        if (!m || m.type !== 'reply') return false;
-        const p = pending.get(m.id);
+        if (!m || (m.type !== 'reply' && m.type !== 'channel')) return false;
+        if (m.type === 'channel') {
+          if (m.gone) client.fail('the VM is gone');
+          else {
+            open = !!m.open;
+            epoch = open ? Number(m.epoch) || 0 : 0;
+            if (open) opened();
+          }
+          return true;
+        }
+        const p = settle(m.id);
         if (!p) return true;
-        pending.delete(m.id);
-        if (p.done) p.done();
-        if (m.error) p.reject(named(m.error.name, m.error.message));
+        if (m.error) p.reject(named(String(m.error.name || 'Error'), String(m.error.message || '')));
         else {
           try { p.resolve(decode(m.status, m.payload)); } catch (e) { p.reject(e); }
         }
         return true;
       },
-      // the worker is gone (terminated, replaced): reject what waits
+      // the worker is gone (it failed, the VM ended, the page terminated or
+      // replaced it): reject what waits, and every call from now on
       fail(message) {
-        for (const [id, p] of pending) {
-          pending.delete(id);
-          if (p.done) p.done();
-          p.reject(named('VMExitedError', message || 'the VM is gone'));
-        }
+        if (gone === null) gone = String(message || 'the VM is gone');
+        open = false;
+        epoch = 0;
+        for (const id of [...pending.keys()]) settle(id).reject(named('VMExitedError', gone));
+        for (const w of [...waiters]) { waiters.delete(w); if (w.timer) clearTimeout(w.timer); w.reject(named('VMExitedError', gone)); }
       },
-      get pendingCount() { return pending.size; },
     };
+    // a client made after the worker said it: ask again (the worker queues
+    // the question until it is ready)
+    send({ type: 'channel' });
+    return client;
   }
 
   return { overDriver, overWorker, request, decode };

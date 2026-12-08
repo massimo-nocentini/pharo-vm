@@ -13,7 +13,8 @@
 // Several checks are the repros of agy's counter-review of the spike (U1 the
 // PrimErrNoMemory deadlock, U2 timeoutMs Infinity, U5 the O(N^2) abort of
 // 10,000 calls, U6 a close that left calls pending, U7 an answer that is not
-// JSON); they failed on the spike.
+// JSON); they failed on the spike.  watch() tells vm-worker.js when the image
+// opens or closes the channel (M5: whenOpen and isOpen over a worker).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -242,6 +243,33 @@ await check('whenOpen; shutdown rejects everything', async () => {
   await rejects(ch.call(bytes('z')), 'VMExitedError');
   await rejects(ch.whenOpen(10), 'VMExitedError');
   assert(ch.open(2) === 0 && ch.nextSize() === -1, 'dead');
+});
+
+await check('M5: watch() tells after the primitive (never inside it) every opening, closing and the shutdown; it can be forgotten', async () => {
+  const { ch } = fresh();
+  const seen = [];
+  const forget = ch.watch(() => seen.push([ch.isOpen, ch.epoch > 0, ch.gone]));
+  ch.watch(() => { throw new Error('a watcher that fails'); });
+  ch.open(5);
+  assert(seen.length === 0, 'inside the primitive: ' + JSON.stringify(seen));
+  await sleep(0);
+  ch.open(0);
+  ch.open(0);                           // (already closed: no news)
+  await sleep(0);
+  ch.open(6);
+  await sleep(0);
+  ch.shutdown();
+  await sleep(0);
+  assert(JSON.stringify(seen) === JSON.stringify([[true, true, false], [false, false, false], [true, true, false], [false, false, true]]),
+         'seen ' + JSON.stringify(seen));
+  forget();
+  const { ch: other } = fresh();
+  let n = 0;
+  const f = other.watch(() => n++);
+  f();
+  other.open(5);
+  await sleep(0);
+  assert(n === 0, 'forgotten');
 });
 
 await check('U7 + minor: the client rejects an answer that is not JSON, and names an error whose text is empty', async () => {

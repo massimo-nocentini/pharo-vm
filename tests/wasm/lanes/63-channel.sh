@@ -11,7 +11,7 @@
 # keeps the measures short.  Stopped after 600 s.  Before it,
 # web-channel.test.mjs (the host service, host/web-channel.js, alone),
 # channel-client.test.mjs (where the driver puts the channel's file in the
-# arguments of the VM) and
+# arguments of the VM; the JSON clients over a driver and over a worker) and
 # channel-hardening.js (the channel under abuse: failing handlers, a full
 # image, saved images, origins, limits; agy's counter-review of the spike).
 #

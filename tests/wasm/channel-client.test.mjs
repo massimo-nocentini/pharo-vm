@@ -7,6 +7,12 @@
 //    (st/web-channel.st) goes in the arguments of the VM, for every mode
 //    and for the arguments that the specs make (an st file of their own in
 //    the world).
+// 2. channel-client.js over a driver and over a worker (a fake one): the
+//    same surface (call, whenOpen, isOpen, pendingCount), rejections only,
+//    never a throw, arguments that are not JSON refused before anything is
+//    pending (agy's U3, U3b), whenOpen/isOpen over a worker (B2), fail()
+//    and the worker's channel {gone}, and the page's own timeouts and
+//    aborts.  Each of agy's checks failed on the client of the spike.
 
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -52,6 +58,131 @@ await check('withChannel: once; another command, or another file', async () => {
   const args = Driver.vmArgs('console');
   Driver.withChannel(args);
   same(args, Driver.vmArgs('console'), 'the arguments given are not changed');
+});
+
+
+// ---- 2. the clients (agy's M5: U3, U3b, B2; the lifecycle of a worker's)
+
+const Channel = require(path.join(web, 'channel-client.js'));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function rejects(p, name) {
+  assert(p && typeof p.then === 'function', 'not a Promise: ' + p);
+  try { await p; } catch (e) { assert(e.name === name, `${e.name}: ${e.message}, not ${name}`); return e; }
+  throw new Error('resolved, not ' + name);
+}
+// call f, which must answer a Promise and not throw
+function async(f) {
+  try { return f(); } catch (e) { throw new Error('threw synchronously: ' + e.name + ': ' + e.message); }
+}
+const settledIn = (p, ms = 30) => Promise.race([p.then(v => ({ v }), e => ({ e: e.name })), sleep(ms).then(() => 'pending')]);
+// a worker's client, with the messages it posts
+function worker() {
+  const posted = [];
+  const ch = Channel.overWorker((m, transfer) => posted.push(m));
+  return { ch, posted, calls: () => posted.filter(m => m.type === 'call') };
+}
+const reply = (id, value) => ({ type: 'reply', id, status: 0, payload: new TextEncoder().encode(JSON.stringify(value)) });
+
+await check('U3: overWorker: arguments that are not JSON reject (TypeError) before the call is anyone\'s: nothing pending, nothing posted', async () => {
+  const { ch, calls } = worker();
+  const ac = new AbortController();
+  await rejects(async(() => ch.call('ping', 1n, { signal: ac.signal })), 'TypeError');
+  const cycle = []; cycle.push(cycle);
+  await rejects(async(() => ch.call('ping', cycle)), 'TypeError');
+  assert(ch.pendingCount === 0, 'pending ' + ch.pendingCount);
+  assert(calls().length === 0, 'posted ' + JSON.stringify(calls()));
+});
+
+await check('U3b: overDriver: what goes wrong is a rejection, never a throw (not JSON, no channel)', async () => {
+  const fake = { channel: { call: () => Promise.resolve({ status: 0, bytes: new TextEncoder().encode('1') }),
+                            whenOpen: () => Promise.resolve(), isOpen: true, pendingCount: 0 } };
+  const ch = Channel.overDriver(fake);
+  await rejects(async(() => ch.call('ping', 1n)), 'TypeError');
+  assert(await ch.call('ping', 1) === 1, 'a call');
+  let none;
+  try { none = Channel.overDriver({ channel: null }); } catch (e) { throw new Error('overDriver threw: ' + e.message); }
+  await rejects(async(() => none.call('ping', 1)), 'NoChannelError');
+  await rejects(async(() => none.whenOpen(10)), 'NoChannelError');
+  assert(none.isOpen === false && none.pendingCount === 0, 'isOpen, pendingCount');
+});
+
+await check('a post that throws (a worker that cannot take the message): the call rejects, and is not pending', async () => {
+  const ch = Channel.overWorker(m => { if (m.type === 'call') throw Object.assign(new Error('could not clone'), { name: 'DataCloneError' }); });
+  await rejects(async(() => ch.call('ping', 1)), 'DataCloneError');
+  assert(ch.pendingCount === 0, 'pending ' + ch.pendingCount);
+});
+
+await check('B2: overWorker has whenOpen and isOpen: NoChannelError while the worker says nothing, resolved when it says the image opened it', async () => {
+  const { ch, posted } = worker();
+  assert(typeof ch.whenOpen === 'function', 'no whenOpen');
+  assert(posted.length && posted[0].type === 'channel', 'the client asks the worker first: ' + JSON.stringify(posted));
+  assert(ch.isOpen === false, 'isOpen before');
+  await rejects(async(() => ch.whenOpen(20)), 'NoChannelError');
+  const later = ch.whenOpen(5000), never = ch.whenOpen();
+  assert(ch.handle({ type: 'channel', open: true, epoch: 7, gone: false }) === true, 'handled');
+  await later;
+  await never;
+  assert(ch.isOpen === true && ch.epoch === 7, 'isOpen, epoch');
+  await ch.whenOpen(1);
+  ch.handle({ type: 'channel', open: false, epoch: 0, gone: false });
+  assert(ch.isOpen === false, 'closed');
+});
+
+await check('the same surface over a driver and over a worker', async () => {
+  const d = Channel.overDriver({ channel: null }), { ch: w } = worker();
+  for (const c of [d, w]) {
+    for (const k of ['call', 'whenOpen']) assert(typeof c[k] === 'function', k);
+    for (const k of ['isOpen', 'pendingCount']) assert(k in c, k);
+  }
+});
+
+await check('M5: fail() (the worker failed or ended) rejects the calls, the whenOpen()s that wait and the calls after (VMExitedError); so does channel {gone}', async () => {
+  for (const how of ['fail', 'gone']) {
+    const { ch } = worker();
+    const a = ch.call('sleep', 1000), b = ch.call('ping', 1, { timeoutMs: 60000 }), o = ch.whenOpen(60000);
+    if (how === 'fail') ch.fail('the worker failed'); else ch.handle({ type: 'channel', open: false, epoch: 0, gone: true });
+    await rejects(a, 'VMExitedError');
+    await rejects(b, 'VMExitedError');
+    await rejects(o, 'VMExitedError');
+    await rejects(async(() => ch.call('ping', 2)), 'VMExitedError');
+    await rejects(async(() => ch.whenOpen(10)), 'VMExitedError');
+    assert(ch.pendingCount === 0 && ch.isOpen === false, how);
+  }
+});
+
+await check('overWorker: timeouts and aborts reject at once on the page (a worker that never answers), cancel in the worker, and a late reply is ignored', async () => {
+  const { ch, posted, calls } = worker();
+  const t = ch.call('sleep', 1000, { timeoutMs: 30 });
+  const ac = new AbortController();
+  const a = ch.call('sleep', 1000, { signal: ac.signal });
+  ac.abort();
+  await rejects(a, 'AbortError');
+  await rejects(t, 'TimeoutError');
+  const cancels = posted.filter(m => m.type === 'cancel').map(m => m.id).sort();
+  assert(JSON.stringify(cancels) === JSON.stringify(calls().map(m => m.id).sort()), 'cancels ' + JSON.stringify(posted));
+  assert(ch.handle(reply(calls()[0].id, 1)) === true && ch.pendingCount === 0, 'a late reply');
+  // an aborted signal: no call at all
+  await rejects(async(() => ch.call('ping', 1, { signal: AbortSignal.abort() })), 'AbortError');
+  assert(calls().length === 2, 'calls ' + calls().length);
+  // the timeouts that setTimeout cannot take: none (Infinity), clamped
+  const inf = ch.call('ping', 1, { timeoutMs: Infinity });
+  assert(await settledIn(inf, 50) === 'pending', 'Infinity is no timeout');
+  assert(calls()[2].timeoutMs === 0, 'sent ' + calls()[2].timeoutMs);
+  ch.handle(reply(calls()[2].id, 5));
+  assert(await inf === 5, 'answered');
+});
+
+await check('overWorker: a reply resolves its call; the payload is transferred bytes', async () => {
+  const { ch, calls } = worker();
+  const p = ch.call('ping', { a: 'é' });
+  const c = calls()[0];
+  assert(c.payload instanceof Uint8Array && new TextDecoder().decode(c.payload) === '{"op":"ping","args":{"a":"é"}}', 'payload');
+  ch.handle(reply(c.id, { a: 'é' }));
+  assert(JSON.stringify(await p) === '{"a":"é"}', 'value');
+  const q = ch.call('x', null);
+  ch.handle({ type: 'reply', id: calls()[1].id, error: { name: 'BusyError', message: 'busy' } });
+  await rejects(q, 'BusyError');
+  assert(ch.handle({ type: 'output' }) === false, 'not the channel\'s');
 });
 
 console.log(`# ${passes} passed, ${failures} failed`);

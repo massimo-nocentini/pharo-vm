@@ -19,7 +19,8 @@
 // and acks the output it gets.  Every session has a URL prefix of its own,
 // so that the server can log its requests and serve it as asked (with
 // Content-Encoding: gzip, or other contents for some files).  Besides the
-// protocol, Stop, the output credit, the downloads and the persistence, it
+// protocol, Stop, the output credit, the downloads, the persistence and
+// the command channel (case 7b), it
 // checks what Open gives the worker: an image with a .sources of its own,
 // which the slot keeps with it, and the preparation for the world of an
 // image without OSWindow-Web (init.prepare).  It also checks the versions
@@ -462,6 +463,40 @@ const manifestFile = name => zlib.gunzipSync(fs.readFileSync(path.join(webDir, m
       assert(image.data.length === sizeOf(imageName), 'image of ' + image.data.length + ' bytes');
       assert(changes.data.length >= sizeOf(changesName), 'changes of ' + changes.data.length + ' bytes');
     } finally { await X.close(); }
+  });
+
+  await check('7b the command channel: on in the Console, channel {open} when the image opens it; calls posted before ready answer; payloads that are not bytes get TypeError; the exit says gone and rejects the call that waits', async () => {
+    const C = session({ persist: false });
+    const enc = o => new TextEncoder().encode(JSON.stringify(o));
+    const replyOf = id => C.msgs.find(m => m.type === 'reply' && m.id === id);
+    try {
+      C.post({ type: 'channel' });
+      C.post({ type: 'call', id: 'early', payload: enc({ op: 'ping', args: 'e' }), timeoutMs: 60000 });
+      await C.started();
+      await waitFor('channel open', () => C.msgs.some(m => m.type === 'channel' && m.open), 30000);
+      const first = C.msgs.find(m => m.type === 'channel');
+      assert(first.open === false && first.gone === false, 'the answer to the question: ' + JSON.stringify(first));
+      const open = C.msgs.find(m => m.type === 'channel' && m.open);
+      assert(open.epoch > 0 && !open.gone, 'open ' + JSON.stringify(open));
+      await waitFor('early reply', () => replyOf('early'), 30000);
+      assert(replyOf('early').status === 0 && new TextDecoder().decode(replyOf('early').payload) === '"e"', JSON.stringify(replyOf('early')));
+      C.post({ type: 'call', id: 'number', payload: 1e12, timeoutMs: 0 });
+      C.post({ type: 'call', id: 'missing', timeoutMs: 0 });
+      C.post({ type: 'call', id: 'view', payload: new Uint8Array(enc({ op: 'ping', args: 2 }).buffer), timeoutMs: 0 });
+      await waitFor('3 replies', () => replyOf('number') && replyOf('missing') && replyOf('view'), 30000);
+      assert(replyOf('number').error.name === 'TypeError' && replyOf('missing').error.name === 'TypeError', 'TypeError');
+      assert(replyOf('view').status === 0, 'view ' + JSON.stringify(replyOf('view')));
+      C.post({ type: 'call', id: 'sleep', payload: enc({ op: 'sleep', args: 30000 }), timeoutMs: 0 });
+      await sleep(200);
+      C.send('Smalltalk exit: 0\n');
+      await waitFor('exit', () => C.exit !== null || C.crash, 30000);
+      await waitFor('sleep reply', () => replyOf('sleep'), 10000);
+      assert(replyOf('sleep').error.name === 'VMExitedError', 'sleep ' + JSON.stringify(replyOf('sleep')));
+      await waitFor('gone', () => C.msgs.some(m => m.type === 'channel' && m.gone), 10000);
+      C.post({ type: 'call', id: 'after', payload: enc({ op: 'ping' }), timeoutMs: 0 });
+      await waitFor('after reply', () => replyOf('after'), 10000);
+      assert(replyOf('after').error.name === 'VMExitedError', 'after ' + JSON.stringify(replyOf('after')));
+    } finally { await C.close(); }
   });
 
   await check('8 an upload of a truncated image: crash {message}, the slot as it was; resetStorage still answers, and deletes no other slot', async () => {

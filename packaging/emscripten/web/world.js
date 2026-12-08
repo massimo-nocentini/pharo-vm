@@ -411,7 +411,7 @@
       return;
     }
     worker = w;
-    channel = typeof PharoChannel === 'object' ? PharoChannel.overWorker(m => w.postMessage(m)) : null;
+    channel = typeof PharoChannel === 'object' ? PharoChannel.overWorker((m, transfer) => w.postMessage(m, transfer || [])) : null;
     w.onmessage = e => { if (g === gen) onWorker(e.data); };
     w.onerror = e => {
       if (g !== gen) return;
@@ -619,8 +619,14 @@
     if (fd === 2) console.warn('[pharo] ' + t); else console.log('[pharo] ' + t);
   }
 
+  function vmGone() {
+    const e = new Error('the VM is not running');
+    e.name = 'VMExitedError';
+    return e;
+  }
+
   function onWorker(m) {
-    if (m.type === 'reply') { if (channel) channel.handle(m); return; }
+    if (m.type === 'reply' || m.type === 'channel') { if (channel) channel.handle(m); return; }
     heardAt = performance.now();
     // a slice ran: the sign of life that Stop's watchdog waits for
     if (m.type !== 'interrupted' && m.type !== 'fs-result' && m.type !== 'file' && m.type !== 'error' &&
@@ -1352,8 +1358,11 @@
     get choice() { return Object.assign({}, current); },
     get images() { return images; },
     readFile: path => request({ type: 'fs', op: 'readFile', path }).then(r => r.data),
-    // a call into the image (channel-client.js; experimental)
-    call: (op, args, o) => channel ? channel.call(op, args, o) : Promise.reject(new Error('the VM is not running')),
+    // the command channel (channel-client.js; experimental): a call into the
+    // image, and the client of the VM that runs (call, whenOpen, isOpen),
+    // which a restart replaces
+    call: (op, args, o) => channel ? channel.call(op, args, o) : Promise.reject(vmGone()),
+    get channel() { return channel; },
     fs: (op, path, fields) => request(Object.assign({ type: 'fs', op, path }, fields || {})),
   };
 
