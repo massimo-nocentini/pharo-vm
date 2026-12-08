@@ -1543,6 +1543,9 @@ stress(int rounds)
 		if (elapsed > worst)
 			worst = elapsed;
 		total += elapsed;
+		if (elapsed >= bound)
+			fprintf(stderr, "asyncTest: stress: round %d of %d: shutdown %.2f ms, bound %.1f ms for %lld CPUs (mean so far %.2f ms)\n",
+				round + 1, rounds, elapsed / 1e6, bound / 1e6, (long long)cpus, total / 1e6 / (round + 1));
 		CHECK(elapsed < bound);
 		CHECK_EQ(liveStates, 0);
 		CHECK_EQ(collect(recs, RUNNING + QUEUED, 1000), RUNNING + QUEUED);
