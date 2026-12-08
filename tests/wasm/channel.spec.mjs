@@ -7,8 +7,11 @@
 //    world once it shows): PharoWorld.call() answers; the round trip and the
 //    throughput of #now, #fork and #ui calls in the idle world, in a world
 //    that animates a morph, while the UI process loops for 3 s, while a
-//    user process loops at 40 for 3 s; and the CPU of the browser's
-//    processes over 10 s of an idle world, with and without ?channel.
+//    user process loops at 40 for 3 s; #ui handlers that fail leave the UI
+//    process as it was (C2 of agy's counter-review); Stop leaves a call that
+//    loops alone (the user's decision 2: OSWebDriver>>#processToInterrupt);
+//    and the CPU of the browser's processes over 10 s of an idle world, with
+//    and without ?channel.
 // 2. The Console's worker (vm-worker.js, mode console) driven from the page
 //    with channel-client.js, as page.js would: the round trip, the
 //    throughput, and the REPL next to the calls.
@@ -128,6 +131,54 @@ await run(async t => {
     });
     console.log(`#   world, user loop at 40: ${JSON.stringify(r)} ms`);
     await sleep(3000);
+  });
+
+  await check('world: a #ui handler that fails is answered, and the UI process stays itself, at 40 (C2)', async () => {
+    const r = await page.evaluate(async () => {
+      await PharoWorld.call('eval', `WebChannel at: 'ui-proto' mode: #ui put: [ :a | ProtoObject new ].
+        WebChannel at: 'ui-exception' mode: #ui put: [ :a | Exception new signal: 'boom' ].
+        WebChannel at: 'ui-info' mode: #ui put: [ :a | { Processor activeProcess priority. Processor activeProcess name asString. Processor activeProcess identityHash } ].
+        true`, { timeoutMs: 10000 });
+      const out = {};
+      out.before = await PharoWorld.call('ui-info', null, { timeoutMs: 10000 }).catch(e => e.name);
+      out.proto = await PharoWorld.call('ui-proto', null, { timeoutMs: 10000 }).then(() => 'resolved', e => e.name);
+      out.exception = await PharoWorld.call('ui-exception', null, { timeoutMs: 10000 }).then(() => 'resolved', e => e.name);
+      out.after = await PharoWorld.call('ui-info', null, { timeoutMs: 10000 }).catch(e => e.name);
+      out.at41 = await PharoWorld.call('eval', `(Process allSubInstances select: [ :p | p isTerminated not and: [ p priority = 41 ] ])
+        asArray collect: [ :p | p name asString ]`, { timeoutMs: 10000 }).catch(e => e.name);
+      return out;
+    });
+    console.log(`#   world #ui failures: ${JSON.stringify(r)}`);
+    assert(r.proto === 'SerializationError' && r.exception === 'Exception', 'rejections ' + JSON.stringify(r));
+    assert(Array.isArray(r.before) && r.before[0] === 40 && r.before[1] === 'Morphic UI Process', 'before ' + JSON.stringify(r.before));
+    assert(JSON.stringify(r.after) === JSON.stringify(r.before), 'the UI process changed: ' + JSON.stringify(r));
+    assert(JSON.stringify(r.at41) === '["WebChannel dispatcher"]', 'at 41: ' + JSON.stringify(r.at41));
+  });
+
+  await check('world: Stop leaves the channel alone: a call that loops ends with its value, the dispatcher answers (decision 2)', async () => {
+    // the UI process waits on a semaphore (not on a Delay, which a loop
+    // makes ready to run): Stop then looks for the busy process, which was
+    // the call's on the spike (its debugger opened, the call timed out)
+    await page.evaluate(() => PharoWorld.call('eval', `WebChannel at: 'spin' put: [ :ms | | t |
+      t := Time millisecondClockValue. [ Time millisecondClockValue - t < ms ] whileTrue. ms ].
+      Smalltalk at: #ChannelSpecSemaphore put: Semaphore new.
+      UIManager default defer: [ (Smalltalk at: #ChannelSpecSemaphore) wait ].
+      true`, { timeoutMs: 10000 }));
+    await sleep(300);
+    const spin = page.evaluate(() => PharoWorld.call('spin', 2500, { timeoutMs: 15000 }).then(v => v, e => e.name));
+    await sleep(500);
+    await page.click('#stop');
+    const v = await spin;
+    await page.evaluate(() => PharoWorld.call('eval', `(Smalltalk at: #ChannelSpecSemaphore) signal. true`, { timeoutMs: 10000 }));
+    const after = await page.evaluate(async () => ({
+      ping: await PharoWorld.call('ping', 5, { timeoutMs: 5000 }).catch(e => e.name),
+      stats: await PharoWorld.call('stats', null, { timeoutMs: 5000 }).catch(e => e.name),
+    }));
+    console.log(`#   world Stop during a call: ${JSON.stringify(v)}, then ${JSON.stringify(after)}`);
+    assert(v === 2500, 'the call: ' + v);
+    assert(after.ping === 5 && after.stats.running === 0, JSON.stringify(after));
+    // close the debugger that Stop opened on another process
+    await page.evaluate(() => PharoWorld.call('eval', `(World submorphs select: [ :m | m isSystemWindow ]) do: [ :w | w delete ]. true`, { timeoutMs: 10000 }).catch(() => null));
   });
 
   await check('world: CPU of the browser over 10 s idle, with and without the dispatcher', async () => {

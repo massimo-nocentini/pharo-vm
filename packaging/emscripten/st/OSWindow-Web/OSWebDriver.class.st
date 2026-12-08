@@ -70,14 +70,14 @@ OSWebDriver class >> isSupported [
 OSWebDriver class >> packageMarker [
 	"A symbol of its own for each #packageVersion, which the image keeps as a literal of this method: the worker of the page finds the version of an image in its bytes without booting it. It is the name of the package and the version"
 
-	^ #OSWindowWebPackage10
+	^ #OSWindowWebPackage11
 ]
 
 { #category : 'versions' }
 OSWebDriver class >> packageVersion [
-	"The version of this package: web-bootstrap.st files the package in again over an older one, and the page sets an image of an older version up again (see #setUpImage). Version 1 had neither this method nor #setUpImage, and bitmap fonts; 2 keeps the FreeType fonts of the stock image when the VM has FreeType; 3 draws Athens with cairo without the SurfacePlugin, which the web VMs lack (the AthensCairoSurface extension of this package); 4 gives Iceberg https:// remotes (#setUpGit); 5 draws the world in device pixels on high-density displays (OSWebFormRenderer>>#outputExtent); 6 gives LGitConfig the free function of Pharo 12 (#setUpLibGit); 7 gives Iceberg the credentials of a push without a dialog inside libgit2's callback, which would hang the page (OSWebCredentialsProvider, #setUpGit); 8 gives LGitConfig>>#config_find_global_path: the git_buf (an LGitBuf) that git_config_find_global fills, where LibGit-Core gives it a String, and #globalConfigurationPath the path or nil, and gives Iceberg its own dialog of the merge back in a world whose IceMergeResolutionRequest>>#webWorldDefaultAction the web-libgit.st of before made call itself (#setUpLibGit); 9 adds the file-in request, event type 12, which files in the .st files that the page lists (#fileInPending); 10 gives Iceberg's clone from github.com no error where the web VM cannot resolve api.github.com, whose API it asks whether the repository is a fork (IceTipGitHubRepositoryPanel>>#getGitHubRepository, #setUpLibGit). Change #packageMarker with it. packaging/emscripten/tools/stage.mjs reads both from this file, for the manifest of the page"
+	"The version of this package: web-bootstrap.st files the package in again over an older one, and the page sets an image of an older version up again (see #setUpImage). Version 1 had neither this method nor #setUpImage, and bitmap fonts; 2 keeps the FreeType fonts of the stock image when the VM has FreeType; 3 draws Athens with cairo without the SurfacePlugin, which the web VMs lack (the AthensCairoSurface extension of this package); 4 gives Iceberg https:// remotes (#setUpGit); 5 draws the world in device pixels on high-density displays (OSWebFormRenderer>>#outputExtent); 6 gives LGitConfig the free function of Pharo 12 (#setUpLibGit); 7 gives Iceberg the credentials of a push without a dialog inside libgit2's callback, which would hang the page (OSWebCredentialsProvider, #setUpGit); 8 gives LGitConfig>>#config_find_global_path: the git_buf (an LGitBuf) that git_config_find_global fills, where LibGit-Core gives it a String, and #globalConfigurationPath the path or nil, and gives Iceberg its own dialog of the merge back in a world whose IceMergeResolutionRequest>>#webWorldDefaultAction the web-libgit.st of before made call itself (#setUpLibGit); 9 adds the file-in request, event type 12, which files in the .st files that the page lists (#fileInPending); 10 gives Iceberg's clone from github.com no error where the web VM cannot resolve api.github.com, whose API it asks whether the repository is a fork (IceTipGitHubRepositoryPanel>>#getGitHubRepository, #setUpLibGit); 11 leaves the command channel alone at Stop: neither its dispatcher nor the processes of its calls are interrupted (#processToInterrupt). Change #packageMarker with it. packaging/emscripten/tools/stage.mjs reads both from this file, for the manifest of the page"
 
-	^ 10
+	^ 11
 ]
 
 { #category : 'primitives' }
@@ -278,16 +278,36 @@ OSWebDriver >> interruptLoop [
 
 { #category : 'events' }
 OSWebDriver >> interruptUser [
-	"Interrupt the busy process, as the user interrupt key does on desktop VMs. UserInterruptHandler>>#processToInterrupt takes the first process ready to run below my priority, which can be another process of the priority of the UI, while the UI process runs a loop: no debugger can open then, since the UI process draws it. So interrupt the UI process when it is ready to run, that is, waits on no semaphore, and leave the other cases to UserInterruptHandler"
+	"Interrupt the busy process, as the user interrupt key does on desktop VMs. UserInterruptHandler>>#processToInterrupt takes the first process ready to run below my priority, which can be another process of the priority of the UI, while the UI process runs a loop: no debugger can open then, since the UI process draws it. So interrupt the UI process when it is ready to run, that is, waits on no semaphore, and else the busy process as UserInterruptHandler>>#handleUserInterrupt does, but never one of the command channel (#processToInterrupt)"
 
 	| ui |
-	ui := MorphicUIManager uiProcess.
-	(ui isNil or: [ (self isReadyToRun: ui) not ]) ifTrue: [
-		^ UserInterruptHandler new handleUserInterrupt ].
 	UserInterruptHandler cmdDotEnabled ifFalse: [ ^ self ].
+	ui := MorphicUIManager uiProcess.
+	(ui isNil or: [ (self isReadyToRun: ui) not ]) ifTrue: [ ui := self processToInterrupt ].
+	ui ifNil: [ ^ self ].
 	[ ui debugWithTitle: 'User Interrupt' ]
 		on: Error
 		fork: [ :ex | ex pass ]
+]
+
+{ #category : 'events' }
+OSWebDriver >> processToInterrupt [
+	"UserInterruptHandler>>#processToInterrupt (the first process ready to run below my priority that has run, but the idle and the finalization processes, else the UI process), but never the dispatcher of the command channel nor the process of one of its calls (WebChannel>>#ownsProcess:, when the image has the channel): Stop leaves the calls alone, their callers cancel them"
+
+	| fallback channel |
+	channel := Smalltalk at: #WebChannel ifAbsent: [ nil ].
+	fallback := MorphicUIManager uiProcess.
+	Processor
+		scanSchedule: [ :process |
+			(process ~~ Processor backgroundProcess
+				and: [ process suspendedContext notNil
+				and: [ process suspendedContext sender notNil
+				and: [ channel isNil or: [ (channel ownsProcess: process) not ] ] ] ]) ifTrue: [
+					process ~~ FinalizationProcess runningFinalizationProcess
+						ifTrue: [ ^ process ]
+						ifFalse: [ fallback := process ] ] ]
+		startingAt: Processor activePriority.
+	^ fallback
 ]
 
 { #category : 'testing' }
