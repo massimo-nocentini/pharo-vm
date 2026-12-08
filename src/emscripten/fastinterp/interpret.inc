@@ -11,8 +11,11 @@
  * and nothing else lives across bytecodes.  No extension is pending here: extA and extB are the generic code's.
  * All the back edges go to the one loop head, hotH0, which dispatches both states: two loop heads would be irreducible.
  * Calls are made with the state in the interpreter's globals (EXTERNALIZE), so that no register is spilled on the
- * paths without calls.  NOS1B leaves out hotS1b, the second dispatch of state 1, reached by forward jumps only: it is
- * faster with it in Chromium 156 and Firefox, and without it in node 24 and 25.  */
+ * paths without calls.  NOS1B leaves out hotS1b, the second dispatch of state 1, reached by forward jumps only.
+ * Measured 2026-12-08 over 42 benchmarks and 5 link layouts: without it the VM is faster in node 24 (7 %), node 25
+ * (5 %) and Chromium 156 (4.5 %), and slower in Firefox 157 (3.5 %; 30 benchmarks more than 2 % slower).  With a
+ * 32-bit memory in both, the web VM and the node VM link one object of this interpreter, so it keeps hotS1b there,
+ * for Firefox.  */
 #ifndef NOS1B
 # ifdef PHARO_WASM_ADDRESS32
 #  define NOS1B 0
