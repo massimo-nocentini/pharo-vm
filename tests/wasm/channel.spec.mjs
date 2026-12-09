@@ -236,6 +236,34 @@ await run(async t => {
     await page.evaluate(() => PharoWorld.call('eval', `(World submorphs select: [ :m | m isSystemWindow ]) do: [ :w | w delete ]. true`, { timeoutMs: 10000 }).catch(() => null));
   });
 
+  await check('agy round 2 M4: Stop leaves alone the cleanup of a call that its caller cancelled (WebChannel cancel): it ends, and no debugger opens on it', async () => {
+    // as above, the UI process waits on a semaphore: Stop looks for the busy
+    // process, which was the cancelled call's (its ensure: loops) before
+    const windows = `((World submorphs select: [ :m | m isSystemWindow ]) collect: [ :w | w label asString ]) asArray`;
+    const before = await page.evaluate(w => PharoWorld.call('eval', `WebChannel at: 'spin-cleanup' put: [ :ms | [ (Delay forSeconds: 30) wait ] ensure: [ | t |
+      t := Time millisecondClockValue. [ Time millisecondClockValue - t < ms ] whileTrue. Smalltalk at: #ChannelSpecCleanup put: true ] ].
+      Smalltalk at: #ChannelSpecCleanup put: false.
+      Smalltalk at: #ChannelSpecSemaphore put: Semaphore new.
+      UIManager default defer: [ (Smalltalk at: #ChannelSpecSemaphore) wait ].
+      ${w}`, { timeoutMs: 10000 }), windows);
+    await sleep(300);
+    const cancelled = await page.evaluate(() => PharoWorld.call('spin-cleanup', 2500, { timeoutMs: 200 }).then(() => 'resolved', e => e.name));
+    await sleep(300);
+    const procs = (await page.evaluate(() => PharoWorld.call('processes', null, { timeoutMs: 5000 }))).map(p => p[0]).filter(n => /^WebChannel/.test(n));
+    await page.click('#stop');
+    await sleep(3000);
+    await page.evaluate(() => PharoWorld.call('eval', `(Smalltalk at: #ChannelSpecSemaphore) signal. true`, { timeoutMs: 10000 }));
+    const after = await page.evaluate(w => PharoWorld.call('eval', `{ Smalltalk at: #ChannelSpecCleanup. ${w} }`, { timeoutMs: 10000 }), windows);
+    const opened = after[1].filter(l => !before.includes(l));
+    console.log(`#   world Stop during the cleanup of a cancelled call: ${JSON.stringify({ cancelled, procs, done: after[0], opened })}`);
+    assert(cancelled === 'TimeoutError', 'the call ' + cancelled);
+    assert(procs.includes('WebChannel cancel'), 'no WebChannel cancel: ' + JSON.stringify(procs));
+    assert(after[0] === true, 'the cleanup did not end: ' + JSON.stringify(after));
+    assert(!opened.some(l => /millisecondClockValue|spin-cleanup/.test(l)), 'a debugger on the cleanup: ' + JSON.stringify(opened));
+    // close the debugger that Stop opened on another process
+    await page.evaluate(() => PharoWorld.call('eval', `(World submorphs select: [ :m | m isSystemWindow ]) do: [ :w | w delete ]. true`, { timeoutMs: 10000 }).catch(() => null));
+  });
+
   await check('world: saved with a handler of the user\'s, it boots with it and one dispatcher', async () => {
     assert(await page.evaluate(() => PharoWorld.call('eval', `WebChannel at: 'spec-mine' put: [ :a | 'mine ' , a printString ]. true`,
                                                      { timeoutMs: 10000 })) === true, 'registered');

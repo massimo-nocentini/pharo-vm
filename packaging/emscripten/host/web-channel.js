@@ -64,7 +64,8 @@
 var PharoWebChannel = (() => {
   const CALL = 1, CANCEL = 2;
   const FORMAT_JSON = 0;
-  const ORIGINS = { page: 1, vm: 2 };
+  // (no prototype: 'toString', say, is no origin)
+  const ORIGINS = Object.freeze(Object.assign(Object.create(null), { page: 1, vm: 2 }));
   const HEADER = 8;
   const MAX_QUEUED = 10000;
   const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -110,7 +111,8 @@ var PharoWebChannel = (() => {
     // the calls not taken, in order: a queue with a head index; a call
     // dropped while queued is only marked (dropped), and skipped
     let queue = [], head = 0, queued = 0;
-    const cancels = [];         // the cancels of calls taken: they come first
+    // the cancels of calls taken: they come first (a queue with a head index too)
+    let cancels = [], cancelHead = 0;
     const pending = new Map();  // id -> {resolve, reject, timer, abort, taken, epoch, message}
     const openWaiters = new Set();
     let opened = 0;             // how many times the image opened it
@@ -125,7 +127,7 @@ var PharoWebChannel = (() => {
       });
     }
 
-    function hasWork() { return cancels.length > 0 || queued > 0; }
+    function hasWork() { return cancelHead < cancels.length || queued > 0; }
     function wake() {
       if (!index || signalled || !hasWork()) return;
       signalled = true;
@@ -173,12 +175,19 @@ var PharoWebChannel = (() => {
     }
     // reject the calls that the image took, which it will never answer
     function forgetTaken(name, message) {
-      cancels.length = 0;
+      cancels = []; cancelHead = 0;
       for (const [id, p] of [...pending]) if (p.taken) settle(id, q => q.reject(error(name, message)));
     }
     // the next message: the cancels first
-    function peek() { return cancels.length ? cancels[0] : first(); }
-    function take() { return cancels.length ? cancels.shift() : shift(); }
+    function peek() { return cancelHead < cancels.length ? cancels[cancelHead] : first(); }
+    function take() {
+      if (cancelHead >= cancels.length) return shift();
+      const m = cancels[cancelHead];
+      cancels[cancelHead++] = undefined;
+      if (cancelHead === cancels.length) { cancels = []; cancelHead = 0; }
+      else if (cancelHead > 1024 && cancelHead * 2 > cancels.length) { cancels = cancels.slice(cancelHead); cancelHead = 0; }
+      return m;
+    }
     function sizeOf(m) { return HEADER + (m.bytes ? m.bytes.length : 0); }
 
     function call(bytes, o = {}) {
@@ -188,8 +197,8 @@ var PharoWebChannel = (() => {
       if (!data) return Promise.reject(error('TypeError', 'a call is bytes: a Uint8Array or an ArrayBuffer'));
       if (data.length > maxRequestBytes)
         return Promise.reject(error('TooLargeError', `a call of ${data.length} bytes, more than ${maxRequestBytes}`));
-      const origin = o.origin === undefined ? ORIGINS.page : ORIGINS[o.origin];
-      if (!origin) return Promise.reject(error('TypeError', 'origin is page or vm, not ' + o.origin));
+      const origin = o.origin === undefined ? ORIGINS.page : typeof o.origin === 'string' ? ORIGINS[o.origin] : undefined;
+      if (!origin) return Promise.reject(error('TypeError', 'origin is page or vm, not ' + String(o.origin)));
       if (queued >= MAX_QUEUED) return Promise.reject(error('BusyError', 'the image takes no more calls for now'));
       if (o.signal && o.signal.aborted) return Promise.reject(error('AbortError', 'the call was aborted'));
       do lastId = lastId >= 0x7fffffff ? 1 : lastId + 1; while (pending.has(lastId));
@@ -260,7 +269,7 @@ var PharoWebChannel = (() => {
           // closed: nobody answers the calls, taken or not
           if (was) {
             queue = []; head = 0; queued = 0;
-            cancels.length = 0;
+            cancels = []; cancelHead = 0;
             for (const id of [...pending.keys()])
               settle(id, p => p.reject(error('ChannelClosedError', 'the image closed the command channel')));
           }
@@ -334,7 +343,7 @@ var PharoWebChannel = (() => {
         index = 0;
         epoch = 0;
         queue = []; head = 0; queued = 0;
-        cancels.length = 0;
+        cancels = []; cancelHead = 0;
         const e = () => error('VMExitedError', 'the VM is gone');
         for (const id of [...pending.keys()]) settle(id, p => p.reject(e()));
         for (const w of [...openWaiters]) { openWaiters.delete(w); if (w.timer) clearTimer(w.timer); w.reject(e()); }

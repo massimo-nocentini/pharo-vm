@@ -121,7 +121,8 @@
 // worker (call, whenOpen, isOpen, pendingCount), a new one at every spawn,
 // or null before the first and once disposed; call() without a kernel
 // rejects with VMExitedError (it starts none: start() does), and so do the
-// calls that wait when the kernel is stopped, restarted, exits or crashes.
+// calls that wait when the kernel is stopped, restarted, exits or crashes
+// (a message of its worker that cannot be decoded is a crash).
 // Stop does not cancel them: a timeout or an AbortSignal does.
 
 (function (root, factory) {
@@ -516,7 +517,15 @@
             const why = reasonOf(e);
             order(g, () => { if (ready) gone('crashed', why); else unavailable(why); });
           };
-          worker.onmessageerror = () => { if (g === gen) log('protocol', 'a message of the worker could not be decoded'); };
+          // a message that cannot be decoded may have been anything, an
+          // answer of the channel say: the kernel is lost, as on the other
+          // pages (the calls that wait reject)
+          worker.onmessageerror = () => {
+            if (g !== gen) return;
+            const why = 'a message of the worker could not be decoded';
+            log('protocol', why);
+            order(g, () => { if (ready) gone('crashed', why); else unavailable(why); });
+          };
           const init = Object.assign({}, get(o.init, {}));
           if (gitProxy !== undefined) init.gitProxy = gitProxy;
           if (network !== undefined) init.network = network;

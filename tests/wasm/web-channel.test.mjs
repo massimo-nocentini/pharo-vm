@@ -306,5 +306,50 @@ await check('U7 + minor: the client rejects an answer that is not JSON, and name
   }
 });
 
+await check('agy round 2 m2: an origin is page or vm, never a name that every object has (toString, __proto__, ...): TypeError, never a throw', async () => {
+  const { ch } = fresh();
+  ch.open(3);
+  for (const origin of ['toString', '__proto__', 'constructor', 'hasOwnProperty', 'valueOf', 1, null, {}, Symbol('page')]) {
+    let p;
+    try { p = ch.call(bytes('{"op":"ping"}'), { origin }); } catch (e) { throw new Error('call threw for ' + String(origin) + ': ' + e.message); }
+    const r = await settled(p);
+    assert(r.e === 'TypeError', String(origin) + ': ' + JSON.stringify(r));
+  }
+  assert(ch.take().length === 0, 'something reached the image');
+  ch.call(bytes('p'), { origin: 'page' });
+  ch.call(bytes('v'), { origin: 'vm' });
+  assert(ch.take().map(m => m.origin).join() === '1,2', 'page and vm');
+});
+
+await check('agy round 2 m2: cancelling 150,000 calls that the image took is linear (the cancels are a queue with a head index), in order', async () => {
+  const { ch } = fresh();
+  const epoch = ch.open(4);
+  const ids = [];
+  const all = [];
+  for (let k = 0; k < 15; k++) {
+    for (let i = 0; i < 10000; i++) all.push(ch.call(bytes('x'), { onId: id => ids.push(id) }).catch(e => e.name));
+    assert(ch.take().length === 10000, 'taken');
+  }
+  for (const id of ids) ch.cancel(id);
+  const t = performance.now();
+  let n = 0, last = 0, ordered = true;
+  for (;;) {
+    const size = ch.nextSize();
+    if (size < 0) break;
+    const d = new Uint8Array(size);
+    ch.next(d);
+    const id = d[4] | d[5] << 8 | d[6] << 16 | d[7] << 24;
+    if (d[0] !== 2 || id <= last) ordered = false;
+    last = id;
+    n++;
+  }
+  const ms = performance.now() - t;
+  console.log(`#   150,000 cancels taken in ${ms.toFixed(1)} ms`);
+  assert(n === 150000 && ordered, `cancels ${n}, in order ${ordered}`);
+  assert(ms < 300, 'took ' + ms.toFixed(0) + ' ms');
+  assert((await Promise.all(all)).every(x => x === 'AbortError'), 'rejected');
+  assert(epoch === ch.epoch, 'epoch');
+});
+
 console.log(`# ${passes} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);

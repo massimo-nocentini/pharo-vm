@@ -11,8 +11,11 @@
  web-channel.js), then the call, strict JSON in format 0: {""op"": name, ""args"": anything},
  the op first (as channel-client.js sends it), so that the dispatcher reads the op only
  and the process of the call reads the arguments.  WebChannelJSON reads it: JSON and
- nothing else (no STON: no class is instantiated), at most 512 deep.  The dispatcher reads
- at most 64 KiB itself (maxNowBytes): a #now call, or a call whose op does not come first.
+ nothing else (no STON: no class is instantiated), at most 512 deep, each key of an object
+ once.  The dispatcher reads at most 64 KiB of a call itself: the first 4 KiB of a call
+ whose op comes first (maxHeaderBytes; an op has at most 512 characters, maxOpSize), else
+ the call, when it is a #now call or its op does not come first, of at most 64 KiB
+ (maxNowBytes); a larger one is refused.
  The answer is JSON too, with a status: 0 the value; 1 the error that the handler raised
  ({""error"": class name, ""message"": text}), or that its process was terminated
  (ProcessTerminated); 2 a request that is not a JSON call (BadRequest); 3 no handler of
@@ -38,8 +41,10 @@
  MaxWaiting more wait for their turn in the image; past that, a call is refused
  (BusyError).  #now calls never wait for them.  A cancel terminates the process of a call
  from a process of its own at userSchedulingPriority (WebChannel cancel), never in the
- dispatcher: a cleanup of the call that waits keeps nothing else waiting.  Stop leaves the
- channel alone (the dispatcher and the calls' processes): callers cancel their own calls.
+ dispatcher: a cleanup of the call that waits keeps nothing else waiting.  A call that its
+ caller cancelled, or that a new session forgot, drops its arguments at once (discard).
+ Stop leaves the channel alone (the dispatcher, the processes of the #fork calls and those
+ that terminate them, ownsProcess:): callers cancel their own calls.
 
  Every opening of the channel has an epoch (primitiveChannelOpen answers it), which the
  answers carry: an image saved while calls ran forgets them in the startUp: of its next
@@ -55,7 +60,7 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ (Smalltalk at: #WebChannel) classVarNames asSet = shared asSet ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -63,7 +68,7 @@ shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Bu
 			package: 'WebChannel') install ]!
 
 | slots |
-slots := #(#id #epoch #mode #block #args #record #argsAt #process #state #answer).
+slots := #(#id #epoch #mode #block #args #record #argsAt #process #state #answer #ownedAt).
 ((Smalltalk hasClassNamed: #WebChannelCall) and: [ (Smalltalk at: #WebChannelCall) instVarNames asArray = slots ])
 	ifFalse: [
 		(Object << #WebChannelCall
@@ -134,11 +139,23 @@ readArgs
 	"Read the arguments that the dispatcher did not read (in the process of the call)"
 
 	| text |
+	argsAt < 0 ifTrue: [ ^ self error: 'the call was dropped' ].
 	argsAt = 0 ifTrue: [ ^ args ].
 	text := WebChannel stringOfUtf8: record from: argsAt.
 	record := nil.
 	argsAt := 0.
 	^ args := (WebChannelJSON on: text) parseRestOfCall! !
+
+!WebChannelCall methodsFor: 'accessing'!
+discard
+	"Nobody waits for the answer (a cancel, a new session): drop the arguments, read or not,
+	 and the handler.  A process that runs the call meanwhile reads no arguments any more
+	 (readArgs fails, see WebChannel class>>#run:), so its handler never gets nil in their place"
+
+	record := nil.
+	args := nil.
+	argsAt := -1.
+	block := nil! !
 
 !WebChannelCall methodsFor: 'accessing'!
 process
@@ -150,6 +167,17 @@ process
 process: aProcess
 
 	process := aProcess! !
+
+!WebChannelCall methodsFor: 'accessing'!
+ownedAt
+	"The slot of its process in Owned (see WebChannel class>>#own:), else nil"
+
+	^ ownedAt! !
+
+!WebChannelCall methodsFor: 'accessing'!
+ownedAt: anInteger
+
+	ownedAt := anInteger! !
 
 !WebChannelCall methodsFor: 'accessing'!
 state
@@ -234,7 +262,7 @@ parseRestOfCall
 		self skipSpace.
 		(self peekIs: $") ifFalse: [ self fail: 'a key is a string' ].
 		key := self parseString.
-		((#('op' 'args') includes: key) or: [ keys includes: key ]) ifTrue: [ self fail: 'the key ' , key printString , ' twice' ].
+		((#('op' 'args') includes: key) or: [ keys includes: key ]) ifTrue: [ self failTwice: key ].
 		keys add: key.
 		self expect: $:.
 		self parseValue ].
@@ -272,6 +300,7 @@ parseObject
 			self skipSpace.
 			(self peekIs: $") ifFalse: [ self fail: 'a key is a string' ].
 			key := self parseString.
+			(dictionary includesKey: key) ifTrue: [ self failTwice: key ].
 			self expect: $:.
 			dictionary at: key put: self parseValue.
 			self skipSpace.
@@ -328,16 +357,17 @@ parseEscapeOn: aStream
 		i := '"\/bfnrt' indexOf: c.
 		i = 0 ifTrue: [ self fail: 'an escape that JSON has not' ].
 		^ aStream nextPut: ({ $". $\. $/. Character value: 8. Character value: 12. Character value: 10. Character value: 13. Character value: 9 } at: i) ].
+	"\uD800-\uDBFF and \uDC00-\uDFFF only as a pair, the character beyond 16rFFFF that it
+	 encodes: a lone surrogate is no character (and UTF-8 cannot encode it)"
 	code := self parseHex.
+	(code between: 16rDC00 and: 16rDFFF) ifTrue: [ self fail: 'a lone surrogate' ].
 	(code between: 16rD800 and: 16rDBFF) ifTrue: [
-		(position + 5 <= string size and: [ (string at: position) = $\ and: [ (string at: position + 1) = $u ] ]) ifTrue: [
-			| here |
-			here := position.
-			position := position + 2.
-			low := self parseHex.
-			(low between: 16rDC00 and: 16rDFFF)
-				ifTrue: [ code := 16r10000 + ((code - 16rD800) bitShift: 10) + (low - 16rDC00) ]
-				ifFalse: [ position := here ] ] ].
+		(position + 5 <= string size and: [ (string at: position) = $\ and: [ (string at: position + 1) = $u ] ])
+			ifFalse: [ self fail: 'a lone surrogate' ].
+		position := position + 2.
+		low := self parseHex.
+		(low between: 16rDC00 and: 16rDFFF) ifFalse: [ self fail: 'a lone surrogate' ].
+		code := 16r10000 + ((code - 16rD800) bitShift: 10) + (low - 16rDC00) ].
 	aStream nextPut: (Character value: code)! !
 
 !WebChannelJSON methodsFor: 'reading'!
@@ -357,9 +387,10 @@ parseHex
 !WebChannelJSON methodsFor: 'reading'!
 parseNumber
 	"-?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?: an Integer, or a Float when it has a
-	 fraction or an exponent.  At most 1000 digits, an exponent of at most 400"
+	 fraction or an exponent, the Float nearest to its value (0.0 below the smallest one).
+	 At most 1000 digits before the exponent; a value beyond the largest Float is an error"
 
-	| negative mantissa digits fraction exponent exponentNegative |
+	| negative digits fraction exponent exponentNegative all first last mantissa scale magnitude value |
 	negative := self peekIs: $-.
 	negative ifTrue: [ position := position + 1 ].
 	(position <= string size and: [ (string at: position) between: $0 and: $9 ]) ifFalse: [ self fail: 'a number without digits' ].
@@ -371,30 +402,59 @@ parseNumber
 		fraction := self digits.
 		fraction isEmpty ifTrue: [ self fail: 'a fraction without digits' ] ].
 	exponent := nil.
+	exponentNegative := false.
 	((self peekIs: $e) or: [ self peekIs: $E ]) ifTrue: [
 		position := position + 1.
 		exponentNegative := self peekIs: $-.
 		(exponentNegative or: [ self peekIs: $+ ]) ifTrue: [ position := position + 1 ].
 		exponent := self digits.
-		exponent isEmpty ifTrue: [ self fail: 'an exponent without digits' ].
-		exponent size > 3 ifTrue: [ self fail: 'an exponent out of range' ].
-		exponent := exponent asNumber.
-		exponentNegative ifTrue: [ exponent := exponent negated ] ].
+		exponent isEmpty ifTrue: [ self fail: 'an exponent without digits' ] ].
 	digits size + fraction size > 1000 ifTrue: [ self fail: 'a number of more than 1000 digits' ].
-	mantissa := (digits , fraction) asNumber.
-	(fraction isEmpty and: [ exponent isNil ]) ifTrue: [ ^ negative ifTrue: [ mantissa negated ] ifFalse: [ mantissa ] ].
-	exponent := (exponent ifNil: [ 0 ]) - fraction size.
-	exponent > 400 ifTrue: [ self fail: 'a number out of range' ].
-	mantissa := mantissa = 0
+	(fraction isEmpty and: [ exponent isNil ]) ifTrue: [
+		value := digits asNumber.
+		^ negative ifTrue: [ value negated ] ifFalse: [ value ] ].
+	"the value is mantissa * (10 raisedTo: scale), the mantissa its significant digits"
+	all := digits , fraction.
+	first := all findFirst: [ :c | c ~= $0 ].
+	value := first = 0
 		ifTrue: [ 0.0 ]
 		ifFalse: [
-			exponent < -400
-				ifTrue: [ 0.0 ]
+			last := all findLast: [ :c | c ~= $0 ].
+			mantissa := (all copyFrom: first to: last) asNumber.
+			"the exponent without its leading zeros: of more than 6 digits, it is beyond any range"
+			exponent := exponent
+				ifNil: [ '' ]
+				ifNotNil: [ :text |
+					| nonZero |
+					nonZero := text findFirst: [ :c | c ~= $0 ].
+					nonZero = 0 ifTrue: [ '' ] ifFalse: [ text copyFrom: nonZero to: text size ] ].
+			exponent size > 6
+				ifTrue: [
+					exponentNegative ifFalse: [ self fail: 'a number out of range' ].
+					0.0 ]
 				ifFalse: [
-					exponent >= 0
-						ifTrue: [ (mantissa * (10 raisedTo: exponent)) asFloat ]
-						ifFalse: [ (mantissa / (10 raisedTo: exponent negated)) asFloat ] ] ].
-	^ negative ifTrue: [ mantissa negated ] ifFalse: [ mantissa ]! !
+					exponent := exponent isEmpty ifTrue: [ 0 ] ifFalse: [ exponent asNumber ].
+					exponentNegative ifTrue: [ exponent := exponent negated ].
+					scale := exponent - fraction size + (all size - last).
+					"10 ^ magnitude <= the value < 10 ^ (magnitude + 1)"
+					magnitude := last - first + scale.
+					magnitude > 308 ifTrue: [ self fail: 'a number out of range' ].
+					magnitude < -324
+						ifTrue: [ 0.0 ]
+						ifFalse: [ self floatOf: mantissa scale: scale ] ] ].
+	^ negative ifTrue: [ value negated ] ifFalse: [ value ]! !
+
+!WebChannelJSON methodsFor: 'reading'!
+floatOf: mantissa scale: scale
+	"The Float nearest to mantissa * (10 raisedTo: scale), exact arithmetic rounded once; an
+	 error beyond the largest Float"
+
+	| value |
+	value := scale >= 0
+		ifTrue: [ (mantissa * (10 raisedTo: scale)) asFloat ]
+		ifFalse: [ (mantissa / (10 raisedTo: scale negated)) asFloat ].
+	value isInfinite ifTrue: [ self fail: 'a number out of range' ].
+	^ value! !
 
 !WebChannelJSON methodsFor: 'reading'!
 digits
@@ -451,6 +511,11 @@ expect: aCharacter
 	self skipSpace.
 	(self peekIs: aCharacter) ifFalse: [ self fail: aCharacter asString , ' expected' ].
 	position := position + 1! !
+
+!WebChannelJSON methodsFor: 'private'!
+failTwice: aKey
+
+	^ self fail: 'the key ' , (aKey printStringLimitedTo: 60) , ' twice'! !
 
 !WebChannelJSON methodsFor: 'private'!
 fail: aString
@@ -554,25 +619,82 @@ forgetCalls
 	Waiting := OrderedCollection new.
 	RunningCount := 0.
 	Finished := WaitfreeQueue new.
+	"(Owned stays: the processes of before post their ends to the new Finished)"
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
 		call state: #forgotten.
+		call discard.
 		call process ifNotNil: [ :process |
 			(process == Processor activeProcess or: [ self isSaving: process ])
-				ifFalse: [ self terminateLater: process ] ] ]! !
+				ifFalse: [ self terminateLater: process ownedAt: call ownedAt ] ] ]! !
 
 !WebChannel class methodsFor: 'running'!
-terminateLater: aProcess
-	"Terminate aProcess from a process of its own at userSchedulingPriority: its unwind blocks
-	 run there, never in the dispatcher (nor in the startUp: of a session), and one that waits
-	 keeps only that process waiting"
+terminateLater: aProcess ownedAt: anIndex
+	"Terminate aProcess, whose slot in Owned is anIndex (or nil), from a process of its own at
+	 userSchedulingPriority: its unwind blocks run there, never in the dispatcher (nor in the
+	 startUp: of a session), and one that waits keeps only that process waiting.  Stop leaves
+	 both alone until then (own:)"
 
-	| terminator |
-	terminator := [ aProcess isTerminated ifFalse: [ aProcess terminate ] ] newProcess.
+	| terminator index |
+	terminator := [
+		[ aProcess isTerminated ifFalse: [ aProcess terminate ] ]
+			ensure: [ self disownLater: { Processor activeProcess. index. aProcess. anIndex } ] ] newProcess.
 	terminator
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel cancel'.
+	index := self own: terminator.
 	terminator resume! !
+
+!WebChannel class methodsFor: 'running'!
+own: aProcess
+	"Stop leaves aProcess alone (ownsProcess:) until it is disowned: answer its slot in Owned.
+	 Stop's process reads Owned above the dispatcher, which may be halfway through a change of
+	 its own: a slot is written at once (at:put:), and a larger array takes the place of a full
+	 one once it has all the slots of before.  Its references are weak: a process that waits
+	 forever on a semaphore that nobody else knows (a cleanup that hangs) is garbage still.
+	 Only the dispatcher calls this, or a process that retired it (forgetCalls)"
+
+	| index |
+	(FreeOwned isNil or: [ FreeOwned isEmpty ]) ifTrue: [ self growOwned ].
+	index := FreeOwned removeLast.
+	Owned at: index put: aProcess.
+	^ index! !
+
+!WebChannel class methodsFor: 'running'!
+growOwned
+	"Free slots for own:: those that the garbage collector emptied (their processes never
+	 ended), else those of an array twice as large"
+
+	| old free taken new |
+	old := Owned ifNil: [ #() ].
+	free := FreeOwned ifNil: [ OrderedCollection new ].
+	taken := free asSet.
+	(1 to: old size) do: [ :i | ((old at: i) isNil and: [ (taken includes: i) not ]) ifTrue: [ free addLast: i ] ].
+	FreeOwned := free.
+	free isEmpty ifFalse: [ ^ self ].
+	new := WeakArray new: (old size * 2 max: 64).
+	new replaceFrom: 1 to: old size with: old startingAt: 1.
+	Owned := new.
+	new size to: old size + 1 by: -1 do: [ :i | free addLast: i ]! !
+
+!WebChannel class methodsFor: 'running'!
+disown: aProcess at: anIndex
+	"aProcess ended (see own:): free its slot, unless another process has it already"
+
+	| owned |
+	owned := Owned.
+	(anIndex notNil and: [ owned notNil and: [ anIndex <= owned size and: [ (owned at: anIndex) == aProcess ] ] ])
+		ifFalse: [ ^ self ].
+	owned at: anIndex put: nil.
+	FreeOwned addLast: anIndex! !
+
+!WebChannel class methodsFor: 'running'!
+disownLater: anArray
+	"A process that terminated the process of a call ends: the dispatcher disowns both
+	 ({terminator. its slot. process. its slot}, see takeFinished)"
+
+	Finished ifNotNil: [ :queue | queue nextPut: anArray ].
+	self wake! !
 
 !WebChannel class methodsFor: 'running'!
 isSaving: aProcess
@@ -620,12 +742,16 @@ isOpen
 
 !WebChannel class methodsFor: 'running'!
 ownsProcess: aProcess
-	"Whether aProcess is the dispatcher or runs a call: Stop leaves them alone
-	 (OSWebDriver>>#processToInterrupt)"
+	"Whether aProcess is the dispatcher, runs a #fork call, or terminates one (WebChannel
+	 cancel): Stop leaves them alone (OSWebDriver>>#processToInterrupt).  Stop's process runs
+	 above the dispatcher, maybe halfway through a change of the calls: it reads Owned only,
+	 whose slots change one at a time (see own:)"
 
 	aProcess ifNil: [ ^ false ].
 	aProcess == Dispatcher ifTrue: [ ^ true ].
-	^ Calls notNil and: [ Calls anySatisfy: [ :call | call process == aProcess ] ]! !
+	^ Owned
+		ifNil: [ false ]
+		ifNotNil: [ :slots | slots identityIncludes: aProcess ]! !
 
 !WebChannel class methodsFor: 'running'!
 wake
@@ -697,6 +823,19 @@ maxNowBytes
 	 come first): its JSON, in bytes"
 
 	^ 65536! !
+
+!WebChannel class methodsFor: 'settings'!
+maxHeaderBytes
+	"How far the dispatcher reads a call whose op comes first, for its op: from its start to the
+	 value of args, in bytes (an op of maxOpSize characters fits, escaped)"
+
+	^ 4096! !
+
+!WebChannel class methodsFor: 'settings'!
+maxOpSize
+	"The longest op, in characters"
+
+	^ 512! !
 
 !WebChannel class methodsFor: 'system startup'!
 startUp: isImageStarting
@@ -863,9 +1002,16 @@ safely: aBlock
 takeFinished
 	"Answer the #fork and #ui calls that ended"
 
-	| queue call |
+	| queue item |
 	queue := Finished ifNil: [ ^ self ].
-	[ (call := queue nextOrNil) notNil ] whileTrue: [ self end: call ]! !
+	[ (item := queue nextOrNil) notNil ] whileTrue: [
+		item isArray
+			ifTrue: [
+				self disown: (item at: 1) at: (item at: 2).
+				self disown: (item at: 3) at: (item at: 4) ]
+			ifFalse: [
+				self disown: item process at: item ownedAt.
+				self end: item ] ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
 take: record
@@ -898,7 +1044,8 @@ call: id format: format origin: originByte record: record
 		ifNil: [
 			record size - 8 > self maxNowBytes ifTrue: [
 				^ self refuse: id status: 4 value: (self problem: 'TooLargeError' text: 'a call of ' , (record size - 8) printString ,
-					' bytes whose op does not come first: more than ' , self maxNowBytes printString) ].
+					' bytes whose op does not come first (in its first ' , self maxHeaderBytes printString , ' bytes): more than ' ,
+					self maxNowBytes printString) ].
 			request := [ WebChannelJSON parse: (self stringOfUtf8: record from: 9) ]
 				on: Error
 				do: [ :error | ^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: ((self describe: error) at: 'message')) ].
@@ -908,10 +1055,12 @@ call: id format: format origin: originByte record: record
 		ifNotNil: [ op := header first ].
 	op isString ifFalse: [
 		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'the op of a call is a string') ].
+	op size > self maxOpSize ifTrue: [
+		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'an op of more than ' , self maxOpSize printString , ' characters') ].
 	origin := #(#page #vm) at: originByte ifAbsent: [ nil ].
 	handler := Handlers at: op ifAbsent: [ nil ].
 	(handler isNil or: [ ((handler at: 2) includes: origin) not ]) ifTrue: [
-		^ self refuse: id status: 3 value: (self problem: 'NoHandler' text: 'no handler named ' , op printString ,
+		^ self refuse: id status: 3 value: (self problem: 'NoHandler' text: 'no handler named ' , (self printStringOf: op limitedTo: 100) ,
 			(handler ifNil: [ '' ] ifNotNil: [ ' for this origin' ])) ].
 	mode := handler first.
 	(mode == #ui and: [ self isHeadless ]) ifTrue: [ mode := #fork ].
@@ -940,42 +1089,54 @@ call: id format: format origin: originByte record: record
 headerOf: record
 	"The op of a call {""op"": name, ""args"": ...} (the op first, as channel-client.js sends it),
 	 read from its bytes without reading the rest: {op. the index of the first byte of the value
-	 of args, or 0 when there are none}; nil when the call is not of that shape (WebChannelJSON
-	 then reads it all)"
+	 of args, or 0 when there are none}; nil when the call is not of that shape within its first
+	 maxHeaderBytes (WebChannelJSON then reads it all, when it is not too large).  Never reads
+	 beyond those bytes; an op that does not end within them is an error"
 
-	| i end op |
-	i := self skipSpaceIn: record from: 9.
-	(i <= record size and: [ (record at: i) = 123 ]) ifFalse: [ ^ nil ].
-	i := self skipSpaceIn: record from: i + 1.
-	(self in: record at: i is: '"op"') ifFalse: [ ^ nil ].
-	i := self skipSpaceIn: record from: i + 4.
-	(i <= record size and: [ (record at: i) = 58 ]) ifFalse: [ ^ nil ].
-	i := self skipSpaceIn: record from: i + 1.
-	(i <= record size and: [ (record at: i) = 34 ]) ifFalse: [ ^ nil ].
+	| limit i end op |
+	limit := record size min: 8 + self maxHeaderBytes.
+	i := self skipSpaceIn: record from: 9 to: limit.
+	(i <= limit and: [ (record at: i) = 123 ]) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 1 to: limit.
+	(self in: record at: i is: '"op"' to: limit) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 4 to: limit.
+	(i <= limit and: [ (record at: i) = 58 ]) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 1 to: limit.
+	(i <= limit and: [ (record at: i) = 34 ]) ifFalse: [ ^ nil ].
 	end := i + 1.
-	[ end <= record size and: [ (record at: end) ~= 34 ] ] whileTrue: [
+	[ end <= limit and: [ (record at: end) ~= 34 ] ] whileTrue: [
 		end := (record at: end) = 92 ifTrue: [ end + 2 ] ifFalse: [ end + 1 ] ].
-	end > record size ifTrue: [ ^ nil ].
+	end > limit ifTrue: [
+		limit < record size ifTrue: [
+			^ self error: 'an op that does not end in the first ' , self maxHeaderBytes printString , ' bytes of the call' ].
+		^ nil ].
 	op := WebChannelJSON parse: (self stringOfUtf8: (record copyFrom: i to: end) from: 1).
-	i := self skipSpaceIn: record from: end + 1.
-	i > record size ifTrue: [ ^ nil ].
+	i := self skipSpaceIn: record from: end + 1 to: limit.
+	i > limit ifTrue: [ ^ nil ].
 	(record at: i) = 125 ifTrue: [
-		(self skipSpaceIn: record from: i + 1) > record size ifFalse: [ ^ nil ].
+		(self skipSpaceIn: record from: i + 1 to: limit) > record size ifFalse: [ ^ nil ].
 		^ { op. 0 } ].
 	(record at: i) = 44 ifFalse: [ ^ nil ].
-	i := self skipSpaceIn: record from: i + 1.
-	(self in: record at: i is: '"args"') ifFalse: [ ^ nil ].
-	i := self skipSpaceIn: record from: i + 6.
-	(i <= record size and: [ (record at: i) = 58 ]) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 1 to: limit.
+	(self in: record at: i is: '"args"' to: limit) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 6 to: limit.
+	(i <= limit and: [ (record at: i) = 58 ]) ifFalse: [ ^ nil ].
 	^ { op. i + 1 }! !
 
 !WebChannel class methodsFor: 'dispatching'!
-skipSpaceIn: bytes from: start
+skipSpaceIn: bytes from: start to: limit
+	"The index of the first byte from start on that is not a space, at most limit + 1"
 
 	| i |
 	i := start.
-	[ i <= bytes size and: [ #(32 9 10 13) includes: (bytes at: i) ] ] whileTrue: [ i := i + 1 ].
+	[ i <= limit and: [ #(32 9 10 13) includes: (bytes at: i) ] ] whileTrue: [ i := i + 1 ].
 	^ i! !
+
+!WebChannel class methodsFor: 'dispatching'!
+in: bytes at: start is: aString to: limit
+
+	start + aString size - 1 > limit ifTrue: [ ^ false ].
+	^ self in: bytes at: start is: aString! !
 
 !WebChannel class methodsFor: 'dispatching'!
 in: bytes at: start is: aString
@@ -1004,6 +1165,7 @@ launch: aCall
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel call ' , aCall id printString.
 	aCall process: process.
+	aCall ownedAt: (self own: process).
 	process resume! !
 
 !WebChannel class methodsFor: 'dispatching'!
@@ -1022,12 +1184,23 @@ cancel: id
 	 terminate its process (later, from a process of its own: terminateLater:).  A #ui call that
 	 the UI process runs already goes on, unanswered, and still catches its errors"
 
-	| call |
+	| call waited |
 	call := Calls removeKey: id ifAbsent: [ ^ self ].
+	waited := call state == #waiting.
 	call state == #running ifTrue: [ RunningCount := RunningCount - 1 ].
 	call state: #cancelled.
-	call process ifNotNil: [ :process | self terminateLater: process ].
+	call discard.
+	call process ifNotNil: [ :process | self terminateLater: process ownedAt: call ownedAt ].
+	waited ifTrue: [ self compactWaiting ].
 	self launchWaiting! !
+
+!WebChannel class methodsFor: 'dispatching'!
+compactWaiting
+	"Drop the calls cancelled while they waited, once they are more than half of Waiting and
+	 1024 (amortized O(1) a cancel; launchWaiting skips the others)"
+
+	Waiting size > ((Calls size - RunningCount) * 2 + 1024) ifTrue: [
+		Waiting := Waiting select: [ :call | call state == #waiting ] ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
 run: aCall
@@ -1036,8 +1209,10 @@ run: aCall
 	 raised); then finish: hands it to the dispatcher, whatever happens (a process terminated
 	 answers ProcessTerminated)"
 
-	| args value status |
+	| block args value status |
 	aCall state == #running ifFalse: [ ^ self ].
+	"(nil: the call was cancelled meanwhile, and dropped, see WebChannelCall>>#discard)"
+	block := aCall block ifNil: [ ^ self ].
 	[	args := [ aCall readArgs ]
 			on: Error
 			do: [ :error |
@@ -1045,7 +1220,7 @@ run: aCall
 				error return: (self problem: 'BadRequest' text: ((self describe: error) at: 'message')) ].
 		status
 			ifNil: [
-				value := [ aCall block cull: args ]
+				value := [ block cull: args ]
 					on: Exception
 					do: [ :exception |
 						"a call forgotten (in the startUp: of the next session, for the process of a call

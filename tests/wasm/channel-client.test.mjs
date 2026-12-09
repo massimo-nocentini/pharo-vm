@@ -68,7 +68,17 @@ await check('review F1 (boot cost): the loader of the file, next to it, which fi
   assert(/\(CodeImporter fileNamed: '\/pharo\/st\/web-channel\.st'\) logSource: false; parseChunks; evaluate\. \(Smalltalk at: #WebChannel\) stampFile: /.test(loader), 'else files it in, quietly, and stamps it');
   assert(/!\n$/.test(loader) && loader.split('!').length === 2, 'one chunk');
   assert(/load: '\/x\/it''s\.st'/.test(Driver.channelLoader("/x/it's.st")), 'a quote in the path');
-  assert(loader.split('\n').length <= 4, 'it stays short: its compilation is paid at every boot');
+  assert(loader.split('\n').length <= 6, 'it stays short: its compilation is paid at every boot');
+});
+
+await check('agy round 2 m1: the loader catches the errors of the file (a broken web-channel.st leaves the boot alone), and doubles the ! of a path', async () => {
+  const loader = Driver.channelLoader(C);
+  assert(/^\[ .*\]\n\ton: Error\n\tdo: \[ :error \| .*error return: nil \]!\n$/s.test(loader.replace(/^"[^"]*"\n/, '')), 'guarded: ' + loader);
+  const bang = Driver.channelLoader('/pharo/st/my!channel.st');
+  // in chunk format a ! ends the chunk, !! is one !: one chunk, the path whole
+  const chunks = bang.replace(/!!/g, '').split('!');
+  assert(chunks.length === 2 && chunks[1] === '\n', 'one chunk: ' + JSON.stringify(bang));
+  assert(bang.includes("class load: '/pharo/st/my!!channel.st'") && bang.includes("stampFile: '/pharo/st/my!!channel.st'"), 'the path: ' + bang);
 });
 
 
@@ -194,6 +204,29 @@ await check('overWorker: a reply resolves its call; the payload is transferred b
   ch.handle({ type: 'reply', id: calls()[1].id, error: { name: 'BusyError', message: 'busy' } });
   await rejects(q, 'BusyError');
   assert(ch.handle({ type: 'output' }) === false, 'not the channel\'s');
+});
+
+await check('agy round 2 m3: the notebook kernel whose worker posts a message that cannot be decoded is lost, and its calls that wait reject (VMExitedError), as on the other pages', async () => {
+  const Kernel = require(path.join(web, 'nb-kernel.js'));
+  let w = null;
+  const logs = [];
+  const k = Kernel.create({
+    createWorker: () => (w = { posted: [], postMessage(m) { this.posted.push(m); }, terminate() { this.terminated = true; } }),
+    channel: Channel,
+    schedule: f => setTimeout(f, 0),
+    onLog: (kind, text) => logs.push(kind + ': ' + text),
+  });
+  const started = k.start().then(() => 'hello', e => 'failed: ' + ((e && e.reason) || e));
+  for (let i = 0; i < 100 && !(w && k.channel); i++) await sleep(5);
+  assert(w && k.channel, 'no worker');
+  const waiting = k.call('sleep', 60000);
+  w.onmessageerror({ type: 'messageerror' });
+  assert(JSON.stringify(await settledIn(waiting, 1000)) === '{"e":"VMExitedError"}', 'the call ' + JSON.stringify(await settledIn(waiting, 10)));
+  await rejects(k.call('ping', 1), 'VMExitedError');
+  assert(w.terminated === true, 'the worker was not terminated');
+  assert(/could not be decoded/.test(await started), 'start ' + (await started));
+  assert(logs.some(l => /^protocol: .*could not be decoded/.test(l)), 'logs ' + JSON.stringify(logs));
+  k.dispose();
 });
 
 console.log(`# ${passes} passed, ${failures} failed`);

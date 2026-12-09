@@ -23,6 +23,13 @@
 //       new VM: no stale answer resolves a call of the new VM, the channel
 //       opens once, the built-in handlers are the site's, the user's stay;
 //       opening the channel again in one VM rejects the calls it took.
+// Then agy's adversarial review of the hardened channel (review ...), and its
+// round 2 (agy round 2 ...): the dispatcher reads at most 4 KiB of a call
+// whose op comes first (M1); cancelled calls drop their arguments and Waiting
+// stays compact (M2); numbers, surrogates and keys twice (M3); the processes
+// that cancel calls are the channel's for Stop, which never reads the calls
+// (M4); a broken web-channel.st, or a ! in its path, never stops the boot
+// (m1).
 // Prints every check; exits 1 if one fails.
 
 'use strict';
@@ -70,18 +77,21 @@ async function rejects(p, name) {
   throw new Error('resolved, but should have rejected with ' + name);
 }
 
-async function boot({ image = stock.image, changes = stock.changes, ms = 60000, sliceMs } = {}) {
+// channel: the path of the channel's file (channelBytes, else web-channel.st);
+// open: wait until the image opened the channel
+async function boot({ image = stock.image, changes = stock.changes, ms = 60000, sliceMs,
+                      channel = Driver.CHANNEL_FILE, channelBytes = st('web-channel.st'), open = true } = {}) {
   const s = { out: '', err: '', exit: null, crash: null, hosts: [] };
   const dec = new TextDecoder();
   s.drv = await Driver.start(createPharoVM, {
     args: Driver.vmArgs('console'),
-    channel: true,
+    channel,
     files: [
       { path: '/pharo/Pharo.image', data: image },
       { path: '/pharo/Pharo.changes', data: changes },
       { path: '/pharo/' + sourcesName, data: sources },
       { path: '/pharo/st/web-repl.st', data: st('web-repl.st') },
-      { path: '/pharo/st/web-channel.st', data: st('web-channel.st') },
+      { path: channel, data: channelBytes },
     ],
     wasmModule,
     sliceMs,
@@ -127,7 +137,7 @@ async function boot({ image = stock.image, changes = stock.changes, ms = 60000, 
     if (!s.drv.dead) { s.drv.feed('Smalltalk snapshot: false andQuit: true\n'); await sleep(200); }
   };
   await s.waitOut(/st> $/, ms);
-  await s.ch.whenOpen(15000);
+  if (open) await s.ch.whenOpen(15000);
   return s;
 }
 
@@ -388,6 +398,126 @@ true`;
     assert(Object.keys(got).join() === 'ok:1', 'pings ' + JSON.stringify(got));
   });
 
+  // ---- agy's round 2 (each a repro that failed before its fix)
+
+  await check('agy round 2 M1: the dispatcher reads at most 4 KiB of a call whose op comes first: an 8 MiB op, 8 MiB of spaces around a call, long ops, from a VM too, are refused at once, and a #now ping answers meanwhile', async () => {
+    const big = 8 * 1024 * 1024;
+    for (const [what, body, name, origin] of [
+      ['an 8 MiB op', '{"op":"' + 'a'.repeat(big) + '","args":1}', 'BadRequest', 'vm'],
+      ['8 MiB of spaces before the call', ' '.repeat(big) + '{"op":"ping","args":1}', 'TooLargeError', 'vm'],
+      ['8 MiB of spaces after the call', '{"op":"ping"}' + ' '.repeat(big), 'TooLargeError', 'page'],
+      ['an op of 600 characters', '{"op":"' + 'a'.repeat(600) + '","args":1}', 'BadRequest', 'page'],
+      ['an op of 600 characters after args', '{"args":1,"op":"' + 'a'.repeat(600) + '"}', 'BadRequest', 'page'],
+    ]) {
+      // (a full GC first: the image's GC of the 8 MiB records of before is
+      // not what is measured)
+      await ch().call('eval', 'Smalltalk garbageCollect. true', T);
+      const t = now();
+      const p = raw(body, { origin }).then(v => [v, now() - t]);
+      const pingMs = await ch().call('ping', 1, T).then(() => now() - t);
+      const [got, ms] = await p;
+      console.log(`#   ${what} (${origin}): ${got} in ${ms.toFixed(1)} ms, a #now ping meanwhile in ${pingMs.toFixed(1)} ms`);
+      assert(got === name, what + ': ' + got);
+      assert(ms < 150 && pingMs < 150, `${what}: ${ms.toFixed(0)} ms, the ping ${pingMs.toFixed(0)} ms`);
+    }
+    // the text of NoHandler names the op, cut short
+    const e = await S.drv.channel.call(new TextEncoder().encode('{"op":"' + 'b'.repeat(500) + '","args":1}'), T)
+      .then(r => Channel.decode(r.status, r.bytes)).then(() => null, e => e);
+    assert(e && e.name === 'NoHandler' && e.message.length < 200, 'NoHandler: ' + (e && e.message.length));
+    assert(await ch().call('ping', 2, T) === 2, 'ping after');
+  });
+
+  await check('agy round 2 M2: calls cancelled while they wait drop their arguments, Waiting stays compact, the stats true (3000 cancelled 4 KiB calls while 64 run)', async () => {
+    assert(await ch().call('eval', `WebChannel at: 'waiting-info' mode: #now put: [ :a | | w |
+        w := WebChannel classVarNamed: #Waiting.
+        { w size. (w count: [ :c | (c instVarNamed: #record) notNil or: [ (c instVarNamed: #args) notNil ] ]) } ]. true`, T) === true, 'registered');
+    const sleeps = Array.from({ length: 64 }, () => ch().call('sleep', 4000, { timeoutMs: 30000 }));
+    await sleep(50);
+    const ac = new AbortController();
+    const chunk = 'x'.repeat(4096);
+    const waiting = Array.from({ length: 3000 }, () => outcome(ch().call('ping-fork', chunk, { signal: ac.signal, timeoutMs: 30000 })));
+    let stats;
+    for (let i = 0; i < 300; i++) {
+      stats = await ch().call('stats', null, T);
+      if (stats.waiting === 3000) break;
+      await sleep(10);
+    }
+    assert(stats.waiting === 3000 && stats.running === 64, 'before ' + JSON.stringify(stats));
+    const [held] = await ch().call('waiting-info', null, T);
+    ac.abort();
+    const got = await Promise.all(waiting);
+    assert(got.every(x => x === 'AbortError'), 'aborted ' + [...new Set(got)].join());
+    let info;
+    for (let i = 0; i < 300; i++) {
+      stats = await ch().call('stats', null, T);
+      info = await ch().call('waiting-info', null, T);
+      if (stats.waiting === 0) break;
+      await sleep(10);
+    }
+    console.log(`#   Waiting: ${held} calls, then ${info[0]} once 3000 were cancelled, ${info[1]} holding arguments; ${JSON.stringify(stats)}`);
+    assert(stats.waiting === 0 && stats.running === 64, 'after ' + JSON.stringify(stats));
+    assert(info[0] <= 1024 && info[1] === 0, 'Waiting ' + JSON.stringify(info));
+    assert((await Promise.all(sleeps)).every(v => v === 4000), 'the sleeps');
+    stats = await ch().call('stats', null, T);
+    assert(stats.running === 0 && stats.waiting === 0, 'at the end ' + JSON.stringify(stats));
+  });
+
+  await check('agy round 2 M3: a number is the nearest Float whatever its digits, beyond the largest one BadRequest, its exponent may have leading zeros; lone surrogates and keys twice are BadRequest', async () => {
+    const z = n => '0'.repeat(n);
+    for (const [args, want] of [
+      ['1.5' + z(400), 'ok:1.5'], ['1' + z(401) + 'e-401', 'ok:1'], ['0.' + z(400) + '15e401', 'ok:1.5'],
+      ['1e0000', 'ok:1'], ['-2.5E+0001', 'ok:-25'], ['1e-400', 'ok:0'], ['5e-324', 'ok:5e-324'],
+      ['1.7976931348623157e308', 'ok:1.7976931348623157e+308'], ['9007199254740993.0', 'ok:9007199254740992'],
+      ['1e309', 'BadRequest'], ['-1e309', 'BadRequest'], ['1e99999999', 'BadRequest'], ['1.7976931348623159e308', 'BadRequest'],
+      ['"\\ud800"', 'BadRequest'], ['"\\udc00x"', 'BadRequest'], ['"\\ud83dx"', 'BadRequest'], ['"\\ud83d\\u0041"', 'BadRequest'],
+      ['"\\ud83d\\ude00"', 'ok:"\u{1F600}"'],
+      ['{"a":1,"a":2}', 'BadRequest'], ['[{"b":{"c":1,"c":1}}]', 'BadRequest'], ['{"a":1,"b":2}', 'ok:{"a":1,"b":2}'],
+    ]) for (const op of ['ping-fork', 'ping']) {
+      const got = await raw(`{"op":"${op}","args":${args}}`);
+      assert(got === want, `${op} ${args.slice(0, 40)}: ${got}, not ${want}`);
+    }
+    assert(await raw('{"args":1,"op":"ping","op":"ping-fork"}') === 'BadRequest', 'op twice, args first');
+    assert(await raw('{"op":"ping","args":1,"op":"ping-fork"}') === 'BadRequest', 'op twice, op first');
+  });
+
+  await check('agy round 2 M4: the process that cancels a call (WebChannel cancel) is the channel\'s for Stop, as the calls\' and the dispatcher; ownsProcess: never reads the calls; nothing stays owned, nor alive (weakly owned: a cleanup that hangs forever is garbage)', async () => {
+    assert(await ch().call('eval', `WebChannel at: 'slow-cleanup' put: [ :a | [ (Delay forSeconds: 30) wait ] ensure: [ | t |
+        t := Time millisecondClockValue. [ Time millisecondClockValue - t < 1500 ] whileTrue ] ].
+      WebChannel at: 'owned' mode: #now put: [ :a |
+        (Process allSubInstances select: [ :p | p isTerminated not and: [ p name asString beginsWith: 'WebChannel' ] ]) asArray
+          collect: [ :p | { p name asString. WebChannel ownsProcess: p } ] ].
+      WebChannel at: 'owned-without-calls' mode: #now put: [ :a | | calls answer |
+        calls := WebChannel classVarNamed: #Calls.
+        WebChannel classVarNamed: #Calls put: Object new.
+        answer := [ (Process allSubInstances select: [ :p | p isTerminated not and: [ p name asString beginsWith: 'WebChannel call' ] ]) asArray
+            collect: [ :p | WebChannel ownsProcess: p ] ]
+          on: Error do: [ :e | e return: e class name asString ].
+        WebChannel classVarNamed: #Calls put: calls.
+        answer ].
+      WebChannel at: 'owned-size' mode: #now put: [ :a | Smalltalk garbageCollect. ((WebChannel classVarNamed: #Owned) ifNil: [ #() ]) count: [ :p | p notNil ] ].
+      true`, T) === true, 'registered');
+    const sleeping = ch().call('sleep', 1000, T);
+    await rejects(ch().call('slow-cleanup', null, { timeoutMs: 200 }), 'TimeoutError');
+    await sleep(100);
+    const owned = await ch().call('owned', null, T);
+    const names = owned.map(([n]) => n.replace(/ \d+$/, ' N'));
+    console.log(`#   while a cleanup runs: ${JSON.stringify(owned)}`);
+    assert(names.includes('WebChannel cancel') && names.includes('WebChannel call N') && names.includes('WebChannel dispatcher'), 'processes ' + JSON.stringify(owned));
+    assert(owned.every(([, mine]) => mine === true), 'not owned: ' + JSON.stringify(owned));
+    const without = await ch().call('owned-without-calls', null, T);
+    assert(Array.isArray(without) && without.length >= 1 && without.every(x => x === true), 'without the calls: ' + JSON.stringify(without));
+    assert(await sleeping === 1000, 'the sleep');
+    let size;
+    for (let i = 0; i < 100; i++) {
+      size = await ch().call('owned-size', null, T);
+      if (size === 0) break;
+      await sleep(50);
+    }
+    assert(size === 0, 'still owned: ' + size);
+    const left = (await ch().call('owned', null, T)).filter(([n]) => n !== 'WebChannel dispatcher');
+    assert(left.length === 0, 'left ' + JSON.stringify(left));
+  });
+
   await check('review API-1: a call to a channel that the image closed rejects at once (ChannelClosedError); it answers again once the image opens it', async () => {
     await S.repl('WebChannel stop');
     assert(!S.drv.channel.isOpen, 'open');
@@ -477,6 +607,19 @@ true`;
       await sleep(100);
     }
     assert(dispatchers.length === 1, 'dispatchers ' + JSON.stringify(dispatchers));
+    await S.quit();
+  });
+
+  await check('agy round 2 m1: a web-channel.st that does not compile leaves the boot alone (the REPL answers, the channel is absent, stderr says why); a ! in the path of the file is no end of chunk', async () => {
+    S = await boot({ channelBytes: new TextEncoder().encode('1 + !\n'), open: false });
+    assert((await S.repl('3 + 4')).trim() === '7', 'the REPL');
+    assert(/WebChannel: the command channel was not loaded/.test(S.err), 'stderr ' + JSON.stringify(S.err.slice(-300)));
+    await rejects(S.ch.whenOpen(500), 'NoChannelError');
+    assert(!S.drv.dead && S.exit === null, 'the VM ended');
+    await S.quit();
+    S = await boot({ channel: '/pharo/st/my!channel.st' });
+    assert(await S.ch.call('ping', 'bang', T) === 'bang', 'ping');
+    assert((await S.repl('1 + 1')).trim() === '2', 'the REPL');
     await S.quit();
   });
 

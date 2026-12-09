@@ -139,14 +139,19 @@
   // in, quietly (nothing in the .changes), and stamps the image with its
   // bytes.  Compiling web-channel.st costs about 300 ms at every boot; the
   // loader, about 10 (another file of the st command, and its compilation:
-  // it stays short).
+  // it stays short).  A file that fails to load (a broken web-channel.st)
+  // leaves the image without the channel, and says why on stderr: the REPL,
+  // the kernel or the world start all the same.  One chunk, whose ! are
+  // doubled (a path may have one).
   function channelLoader(file) {
     const path = "'" + file.replace(/'/g, "''") + "'";
     return [
       '"The loader of ' + file.replace(/"/g, '') + ', written by vm-driver.js (channelLoader)"',
-      '((Smalltalk at: #WebChannel ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
-      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebChannel) stampFile: ' + path + ' ]!',
-      ''].join('\n');
+      '[ ((Smalltalk at: #WebChannel ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
+      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebChannel) stampFile: ' + path + ' ] ]',
+      '\ton: Error',
+      "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebChannel: the command channel was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. error return: nil ]",
+    ].join('\n').replace(/!/g, '!!') + '!\n';
   }
 
 
