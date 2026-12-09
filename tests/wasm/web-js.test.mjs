@@ -447,7 +447,7 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
   const held = [];
   for (let i = 0; i < 92; i++) held.push(decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle);
   const gcBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
-  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.CONTROL_RECORD_SIZE);
   assert.equal(gcBuf[12], W.EVENT_FLAG_FULL_GC, 'first crossing of 90% emits FULL_GC');
   // Immediate second alloc at same timestamp must be throttled
   const extra1 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
@@ -457,7 +457,7 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
   fakeNow += 1000;
   const extra2 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
   gcSvc.release(extra2, gcSvc.epoch);
-  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.CONTROL_RECORD_SIZE);
   assert.equal(gcBuf[12], W.EVENT_FLAG_FULL_GC);
   // Advance 1500 ms (< 2000 ms backed-off interval) -> still throttled!
   fakeNow += 1500;
@@ -468,12 +468,12 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
   fakeNow += 600;
   const extra4 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
   gcSvc.release(extra4, gcSvc.epoch);
-  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.CONTROL_RECORD_SIZE);
   // Release all held handles -> backoff must reset to gcMinFullIntervalMs (1000 ms), not stay stuck at 4000 ms
   while (held.length) gcSvc.release(held.pop(), gcSvc.epoch);
   fakeNow += 1200;
   for (let i = 0; i < 92; i++) held.push(decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle);
-  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE, 'GC backoff resets once handles drop below threshold');
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.CONTROL_RECORD_SIZE, 'GC backoff resets once handles drop below threshold');
   assert.equal(gcBuf[12], W.EVENT_FLAG_FULL_GC);
   // Clock starting at t=0 must still enforce cooldown on subsequent allocations
   let zeroClock = 0;
@@ -518,6 +518,101 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
   assert.equal(child._l.length, 0);
 
   svc.shutdown();
+});
+
+await check('Round 3: pre-exec headroom check, imageReleased-delta GC backoff, snapshotted currentTarget/eventPhase, pending reply eviction & buildId', () => {
+  // 1. Pre-exec headroom check: side effect MUST NOT run when handle table is full
+  let sideEffects = 0;
+  const g1 = { addRow: () => ({ id: ++sideEffects }) };
+  const s1 = W.create({ global: g1, maxHandles: 5, signal: () => true });
+  const ep1 = s1.open(1);
+  for (let i = 0; i < 5; i++) {
+    const r = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
+    assert.equal(r.ok, true);
+  }
+  assert.equal(sideEffects, 5);
+  const fullReply = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
+  assert.equal(fullReply.ok, false);
+  assert.equal(fullReply.name, 'WebJSHandleFullError');
+  assert.equal(sideEffects, 5, 'side effect must NOT execute when handle table is full');
+  // Non-handle-minting ops (OP_STATS, OP_TYPEOF) still work when full
+  const statsFull = decodeReply(call(s1, req(W.OP_STATS, ep1, 0)));
+  assert.equal(statsFull.ok, true);
+  assert.equal(statsFull.value[0], 5);
+  s1.shutdown();
+
+  // 2. imageReleased-delta GC backoff: LIVE=80% releasing garbage keeps 1000 ms cadence (no false 16 s backoff)
+  let tNow = 0;
+  const s2 = W.create({ global: { mk: () => ({}) }, maxHandles: 100, now: () => tNow, signal: () => true });
+  const ep2 = s2.open(2);
+  const live = [];
+  for (let i = 0; i < 80; i++) live.push(decodeReply(call(s2, req(W.OP_CALL_METHOD, ep2, 0, strTlv('mk'), u32le(0)))).value.$handle);
+  let garbage = [];
+  const fullTimes = [];
+  const cBuf = new Uint8Array(W.CONTROL_RECORD_SIZE);
+  for (tNow = 0; tNow < 10000; tNow += 10) {
+    const r = decodeReply(call(s2, req(W.OP_CALL_METHOD, ep2, 0, strTlv('mk'), u32le(0))));
+    if (r.ok && r.value.$handle) garbage.push(r.value.$handle);
+    while (s2.nextEventSize(true) > 0) {
+      assert.equal(s2.nextEvent(cBuf, true), W.CONTROL_RECORD_SIZE);
+      if (cBuf[12] === W.EVENT_FLAG_FULL_GC) {
+        fullTimes.push(tNow);
+        for (const h of garbage) s2.release(h, ep2);
+        garbage = [];
+      }
+    }
+  }
+  assert.ok(fullTimes.length >= 9, 'LIVE=80% effective GCs did not falsely back off: ' + JSON.stringify(fullTimes));
+  for (let i = 1; i < fullTimes.length; i++) {
+    assert.equal(fullTimes[i] - fullTimes[i - 1], 1000, 'steady 1000 ms gap when GC frees handles');
+  }
+  s2.shutdown();
+
+  // 3. Snapshotted currentTarget & eventPhase in 17-byte event record AND via OP_GET after reset
+  const row = { id: 'row-1', _l: [], addEventListener(t, fn) { this._l.push({ t, fn }); }, removeEventListener() {} };
+  const s3 = W.create({ global: { row }, signal: () => true });
+  const ep3 = s3.open(3);
+  const rowH = decodeReply(call(s3, req(W.OP_GET, ep3, 0, strTlv('row')))).value.$handle;
+  decodeReply(call(s3, req(W.OP_ADD_LISTENER, ep3, rowH, u32le(9), new Uint8Array([0]), strTlv('click'))));
+  const evObj = { type: 'click', currentTarget: row, eventPhase: 3 };
+  row._l[0].fn(evObj);
+  // Simulate browser resetting currentTarget & eventPhase right after synchronous dispatch
+  evObj.currentTarget = null;
+  evObj.eventPhase = 0;
+  assert.equal(s3.nextEventSize(false), W.EVENT_RECORD_SIZE);
+  const eBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
+  assert.equal(s3.nextEvent(eBuf, false), W.EVENT_RECORD_SIZE);
+  const edv = new DataView(eBuf.buffer);
+  const evH = edv.getUint32(4, true);
+  const targetH = edv.getUint32(13, true);
+  assert.ok(targetH > 0, 'targetHandle present in 17-byte event record');
+  assert.equal(decodeReply(call(s3, req(W.OP_SAME, ep3, targetH, u32le(rowH)))).value, true, 'targetHandle === row');
+  const ctReply = decodeReply(call(s3, req(W.OP_GET, ep3, evH, strTlv('currentTarget'))));
+  assert.equal(decodeReply(call(s3, req(W.OP_SAME, ep3, ctReply.value.$handle, u32le(rowH)))).value, true, 'OP_GET currentTarget returns snapshotted row');
+  assert.equal(decodeReply(call(s3, req(W.OP_GET, ep3, evH, strTlv('eventPhase')))).value, 3, 'OP_GET eventPhase returns snapshotted 3');
+  s3.shutdown();
+
+  // 4. Pending reply cap FIFO eviction frees handles and fails late copyReplyToken with -3
+  const s4 = W.create({ global: { mk: () => ({}) }, maxPendingReplies: 4, signal: () => true });
+  const ep4 = s4.open(4);
+  const tokens = [];
+  for (let i = 0; i < 6; i++) {
+    const meta = s4.invokeToken(req(W.OP_CALL_METHOD, ep4, 0, strTlv('mk'), u32le(0)));
+    assert.equal(typeof meta, 'object');
+    tokens.push(meta.token);
+  }
+  assert.equal(s4.pendingReplyCount, 4, 'pending replies capped at maxPendingReplies');
+  assert.equal(s4.handleCount, 4, 'evicted pending replies released their handles');
+  assert.equal(s4.copyReplyToken(new Uint8Array(64), tokens[0], true), -3, 'evicted token copy returns -3 (not found)');
+  assert.equal(s4.claimReplyToken(tokens[1]), false, 'evicted token claim returns false');
+  // Newest token still copies and claims cleanly
+  const lastBuf = new Uint8Array(64);
+  assert.ok(s4.copyReplyToken(lastBuf, tokens[5], true) > 0, 'newest token still valid');
+  assert.equal(s4.claimReplyToken(tokens[5]), true);
+  s4.shutdown();
+
+  // 5. buildId exposed for multi-build coexistence
+  assert.equal(typeof W.buildId, 'string');
 });
 
 await (async () => {

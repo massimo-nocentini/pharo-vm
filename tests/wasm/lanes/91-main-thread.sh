@@ -27,9 +27,9 @@ done
 limit 60 "$NODE" "$SRCDIR/tests/wasm/web-js.test.mjs"
 limit 300 "$NODE" "$SRCDIR/tests/wasm/embed.test.mjs" "$WASM_DIR/web"
 if test -d "$WASM_DIR/image/stock-batteries"; then
-    limit 420 "$NODE" "$SRCDIR/tests/wasm/js-bridge-harness.js" "$WASM_DIR/web" "$WASM_DIR/image/stock-batteries"
+    limit 420 "$NODE" --expose-gc "$SRCDIR/tests/wasm/js-bridge-harness.js" "$WASM_DIR/web" "$WASM_DIR/image/stock-batteries"
 else
-    limit 300 "$NODE" "$SRCDIR/tests/wasm/js-bridge-harness.js" "$WASM_DIR/web"
+    limit 300 "$NODE" --expose-gc "$SRCDIR/tests/wasm/js-bridge-harness.js" "$WASM_DIR/web"
 fi
 
 # Node CLI must include WebJSPlugin but keep it disabled at the host boundary

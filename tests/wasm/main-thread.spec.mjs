@@ -752,6 +752,94 @@ await run(async t => {
     assert(r.hitsA === 1 && r.hitsB === 1, 'detached-but-reachable listeners survived release/GC: ' + JSON.stringify(r));
   });
 
+  await check('Round 3 (browser): snapshotted currentTarget/eventPhase, 2nd target arg, 1000-row table GC to baseline & build-keyed PharoWebJS', async () => {
+    await page.goto(base + 'embed.html?manual=1');
+    const cdp = t.name === 'chromium' ? await t.context.newCDPSession(page) : null;
+    const jsGC = async () => {
+      if (!cdp) return;
+      for (let i = 0; i < 3; i++) {
+        await cdp.send('HeapProfiler.collectGarbage');
+        await page.waitForTimeout(80);
+      }
+    };
+    const setup = await page.evaluate(async buildId => {
+      // Item 8: plant a foreign global PharoWebJS (wrong build) to verify PharoEmbed loads this build's own web-js.js
+      let foreignUsed = false;
+      window.PharoWebJS = {
+        buildId: 'foreign-build-0000',
+        attach() { foreignUsed = true; throw new Error('foreign PharoWebJS must not be used'); },
+      };
+      const vm = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6, bridge: true });
+      window.__r3vm = vm;
+      await vm.whenOpen(120000);
+      // Item 2: check both 2nd target arg and e at: 'currentTarget' / 'eventPhase' on child click
+      await vm.call('eval', `| doc tr td |
+        doc := JSObject document.
+        tr := doc createElement: 'div'. tr id: 'r3-row'.
+        td := doc createElement: 'span'. td id: 'r3-cell'. td textContent: 'x'.
+        tr appendChild: td. doc body appendChild: tr.
+        Smalltalk at: #R3Seen put: nil.
+        tr on: 'click' do: [ :e :el |
+          Smalltalk at: #R3Seen put: {
+            (el at: 'id').
+            ((e at: 'currentTarget') at: 'id').
+            ((e at: 'target') at: 'id').
+            (e at: 'eventPhase').
+            (e at: 'type').
+            (el = (e at: 'currentTarget')) } ].
+        true`);
+      document.getElementById('r3-cell').click();
+      await new Promise(res => setTimeout(res, 250));
+      const seen = await vm.call('eval', 'Smalltalk at: #R3Seen');
+      await vm.call('eval', `WebJS removeListenersIn: (JSObject document getElementById: 'r3-row'). (JSObject document getElementById: 'r3-row') call: 'remove'. Smalltalk globals removeKey: #R3Seen ifAbsent: [ nil ]. true`);
+      return { foreignUsed, seen, ownBuildKeyed: !!(window.__PharoWebJSByBuild && window.__PharoWebJSByBuild[buildId]) };
+    }, t.manifest.build);
+    assert(setup.foreignUsed === false && setup.ownBuildKeyed === true, 'Item 8 build-keyed PharoWebJS: ' + JSON.stringify(setup));
+    assert(JSON.stringify(setup.seen) === '["r3-row","r3-row","r3-cell",3,"click",true]', 'Item 2 snapshotted currentTarget & target arg: ' + JSON.stringify(setup.seen));
+
+    try {
+      const snap = async () => {
+        await page.evaluate(() => window.__r3vm.call('eval', `3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 60) wait ]. true`));
+        await jsGC();
+        return page.evaluate(async () => {
+          await new Promise(res => setTimeout(res, 200));
+          return window.__r3vm.call('eval', `Smalltalk garbageCollect. (Delay forMilliseconds: 60) wait. { WebJS handleCount. WebJS listenerCount. (WebJS classPool at: #Listeners) size }`);
+        });
+      };
+      const b0 = await snap();
+      for (const variant of ['targetArg', 'currentTarget']) {
+        const handler = variant === 'targetArg'
+          ? `tr on: 'click' do: [ :e :row | (row at: 'classList') toggle: 'sel'. Smalltalk at: #R3Hits put: (Smalltalk at: #R3Hits) + 1 ]`
+          : `tr on: 'click' do: [ :e | ((e at: 'currentTarget') at: 'classList') toggle: 'sel'. Smalltalk at: #R3Hits put: (Smalltalk at: #R3Hits) + 1 ]`;
+        const built = await page.evaluate(h => window.__r3vm.call('eval', `| doc table body |
+          doc := JSObject document.
+          table := doc createElement: 'table'. table id: 'r3-tbl'.
+          body := doc createElement: 'tbody'. table appendChild: body.
+          doc body appendChild: table.
+          Smalltalk at: #R3Hits put: 0.
+          1 to: 1000 do: [ :i | | tr td |
+            tr := doc createElement: 'tr'. tr setAttribute: 'data-row' with: i printString.
+            td := doc createElement: 'td'. td textContent: 'row ' , i printString. tr appendChild: td.
+            ${h}.
+            body appendChild: tr ].
+          (table call: 'querySelectorAll' with: 'tr') length`, { timeoutMs: 120000 }), handler);
+        for (let i = 1; i <= 20; i++) await page.click(`#r3-tbl tr[data-row="${i * 45}"]`, { timeout: 15000 });
+        await page.waitForTimeout(400);
+        const hits = await page.evaluate(() => window.__r3vm.call('eval', 'Smalltalk at: #R3Hits'));
+        const sel = await page.evaluate(() => document.querySelectorAll('#r3-tbl tr.sel').length);
+        assert(built === 1000 && hits === 20 && sel === 20, `1000-row table (${variant}): built=${built} hits=${hits} sel=${sel}`);
+        await page.evaluate(() => window.__r3vm.call('eval', `(JSObject document getElementById: 'r3-tbl') call: 'remove'. true`));
+        const after = await snap();
+        assert(after[0] <= b0[0] + 2, `1000-row table (${variant}) handles back to baseline: ${JSON.stringify(b0)} -> ${JSON.stringify(after)}`);
+        if (cdp) {
+          assert(after[1] === b0[1] && after[2] === b0[2], `1000-row table (${variant}) listeners back to baseline: ${JSON.stringify(b0)} -> ${JSON.stringify(after)}`);
+        }
+      }
+    } finally {
+      await page.evaluate(() => { if (window.__r3vm) { window.__r3vm.dispose(); delete window.__r3vm; } const el = document.getElementById('r3-tbl'); if (el) el.remove(); });
+    }
+  });
+
   if (t.manifest.world) {
     await check('main-thread Morphic world: renders frames on page canvas, opens bridge before whenOpen() resolves, resizes, and refuses #ui #vm origin', async () => {
       await page.goto(base + 'embed.html?manual=1');

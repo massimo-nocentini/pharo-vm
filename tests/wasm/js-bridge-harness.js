@@ -11,13 +11,15 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 
+const isTermStressMode = process.argv[2] === '--termination-stress';
 const srcdir = path.resolve(__dirname, '../..');
-const webDir = path.resolve(process.argv[2] || path.join(srcdir, 'build-wasm/web'));
-const extraDirs = process.argv.slice(3).filter(Boolean);
+const webDir = path.resolve((isTermStressMode ? process.argv[3] : process.argv[2]) || path.join(srcdir, 'build-wasm/web'));
+const extraDirs = (isTermStressMode ? process.argv.slice(4) : process.argv.slice(3)).filter(Boolean);
 
 const PharoVMDriver = require(path.join(srcdir, 'packaging/emscripten/web/vm-driver.js'));
 const PharoChannel = require(path.join(srcdir, 'packaging/emscripten/web/channel-client.js'));
@@ -199,7 +201,82 @@ async function main() {
     data: new Uint8Array(0),
   }));
 
-  const targets = [loadWebDirImage(), ...extraDirs.map(loadImageDir)];
+  if (isTermStressMode) {
+    const img = extraDirs.length ? loadImageDir(extraDirs[0]) : loadWebDirImage();
+    const mockTerm = makeMockDOM();
+    mockTerm.win.mk = n => Array.from({ length: n }, (_, i) => ({ i }));
+    const vmTerm = await PharoEmbed.start({
+      image: img,
+      files: [...libFiles, ...stFiles],
+      createPharoVM,
+      wasmModule,
+      sliceMs: 6,
+      yieldToFrame: false,
+      bridge: { global: mockTerm.win, maxHandles: 4000 },
+      PharoVMDriver,
+      PharoChannel,
+      PharoCatalog,
+    });
+    try {
+      await vmTerm.whenOpen(30000);
+      // 1. n8c: terminating a priority-40 bridge-looping process from priority 50 (40 trials)
+      const n8cDone = await vmTerm.call('eval', `
+        | doc done |
+        doc := JSObject document.
+        done := Semaphore new.
+        Smalltalk at: #R2N8 put: 0.
+        [
+          1 to: 40 do: [ :trial |
+            | p |
+            p := [ [ true ] whileTrue: [ doc createElement: 'span' ] ] newProcess.
+            p priority: 40.
+            p resume.
+            (Delay forMilliseconds: 1 + (trial \\\\ 5)) wait.
+            p terminate.
+            Smalltalk at: #R2N8 put: trial ].
+          done signal
+        ] forkAt: 50.
+        done wait.
+        doc release.
+        Smalltalk at: #R2N8
+      `, { timeoutMs: 25000 });
+      assert.equal(n8cDone, 40, 'n8c CTRL=50 completed 40/40');
+
+      // 2. Round 3 Item 1 (n8d KIND=arr): 60 terminations of priority-40 callers decoding 200-handle replies
+      const n8dRes = await vmTerm.call('eval', `
+        | w done |
+        w := JSObject window.
+        done := Semaphore new.
+        Smalltalk at: #R3N8D put: 0.
+        [
+          1 to: 60 do: [ :trial |
+            | p |
+            p := [ [ true ] whileTrue: [ w call: 'mk' with: 200 ] ] newProcess.
+            p priority: 40.
+            p resume.
+            (Delay forMilliseconds: 1 + (trial \\\\ 7)) wait.
+            p terminate.
+            Smalltalk at: #R3N8D put: trial ].
+          done signal
+        ] forkAt: 50.
+        done wait.
+        w release.
+        3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 50) wait ].
+        { Smalltalk at: #R3N8D. WebJS handleCount }
+      `, { timeoutMs: 30000 });
+      assert.equal(n8dRes[0], 60, 'n8d KIND=arr completed 60/60 without FinalizationRegistry crash');
+      assert.equal(n8dRes[1], 0, 'n8d KIND=arr leaked 0 handles: ' + JSON.stringify(n8dRes));
+      assert.equal(vmTerm.bridge.pendingReplyCount, 0, 'n8d KIND=arr left 0 pending replies');
+    } finally {
+      vmTerm.dispose();
+    }
+    process.exit(0);
+  }
+
+  const targets = [
+    Object.assign(loadWebDirImage(), { dir: '' }),
+    ...extraDirs.map(d => Object.assign(loadImageDir(d), { dir: path.resolve(d) })),
+  ];
 
   let passed = 0, failed = 0;
   async function check(name, fn) {
@@ -1168,8 +1245,23 @@ async function main() {
       }
     });
 
-    // Round 2 regressions: n8c (high-priority terminate), throughput guard, n2 (suspend), n3 (per-listener cap), n1 (GC storm), enc3b, n4 (order)
-    await check(tag + 'Round 2: high-priority terminate (n8c), bridge throughput guard, suspended caller (n2), per-listener non-starvation (n3), GC storm limit (n1), cumulative encode budget (enc3b) & callback order (n4)', async () => {
+    // Round 2 & 3 Item 1 & 7: isolated child-process termination stress (n8c + n8d KIND=arr) under short timeout
+    await check(tag + 'Round 2 & 3: high-priority terminate (n8c) & 200-handle decode terminate (n8d KIND=arr) in isolated child process (<60s)', async () => {
+      const args = [__filename, '--termination-stress', webDir];
+      if (img.dir) args.push(img.dir);
+      const child = spawnSync(process.execPath, args, {
+        encoding: 'utf8',
+        timeout: 60000,
+        killSignal: 'SIGKILL',
+      });
+      if (child.error && child.error.code === 'ETIMEDOUT') {
+        assert.fail('n8c / n8d KIND=arr timed out after 60s (possible VM freeze)');
+      }
+      assert.equal(child.status, 0, `n8c / n8d KIND=arr child exited ${child.status} (signal=${child.signal}): ${(child.stderr || child.stdout || '').slice(0, 600)}`);
+    });
+
+    // Round 2 regressions: throughput guard (ratio < 15), n2 (suspend), n3 (per-listener cap), n1 (GC storm), enc3b, n4 (order)
+    await check(tag + 'Round 2: bridge throughput ratio guard (<15x), suspended caller (n2), per-listener non-starvation (n3), GC storm limit (n1), cumulative encode budget (enc3b) & callback order (n4)', async () => {
       const mockR2 = makeMockDOM();
       const big3MB = 'x'.repeat(3 * 1024 * 1024);
       mockR2.win.nestedRollback = () => Array.from({ length: 5 }, () => Array.from({ length: 1100 }, () => [big3MB, big3MB]));
@@ -1188,33 +1280,11 @@ async function main() {
       try {
         await vmR2.whenOpen(60000);
 
-        // 1. Item 1 (n8c): terminating a priority-40 bridge-looping process from priority 50 (40 trials) must never freeze VM
-        const n8Done = await vmR2.call('eval', `
-          | doc done |
-          doc := JSObject document.
-          done := Semaphore new.
-          Smalltalk at: #R2N8 put: 0.
-          [
-            1 to: 40 do: [ :trial |
-              | p |
-              p := [ [ true ] whileTrue: [ doc createElement: 'span' ] ] newProcess.
-              p priority: 40.
-              p resume.
-              (Delay forMilliseconds: 1 + (trial \\\\ 5)) wait.
-              p terminate.
-              Smalltalk at: #R2N8 put: trial ].
-            done signal
-          ] forkAt: 50.
-          done wait.
-          doc release.
-          Smalltalk at: #R2N8
-        `, { timeoutMs: 30000 });
-        assert.equal(n8Done, 40, 'n8c CTRL=50 completed 40/40 without VM freeze');
-
-        // 2. Item 2: throughput guard (5000 x document title vs plain Smalltalk send loop)
+        // 2. Item 2 & Round 3 Item 7: throughput guard bounded by ratio to plain Smalltalk loop (< 15)
         const perf = await vmR2.call('eval', `
           | d t0 plainUs bridgeUs s |
           d := JSObject document.
+          1 to: 1500 do: [ :i | d title ].
           Smalltalk garbageCollect.
           t0 := Time microsecondClockValue.
           s := 0.
@@ -1229,7 +1299,7 @@ async function main() {
         const bridgeMs = perf[0] / 1000;
         const ratio = perf[0] / perf[1];
         console.log(`#   ${tag}bridge 5k title: ${bridgeMs.toFixed(1)} ms (plain 500k: ${(perf[1] / 1000).toFixed(1)} ms, ratio=${ratio.toFixed(2)})`);
-        assert.ok(bridgeMs < 800, '5k bridge calls stayed fast (<800 ms): ' + bridgeMs.toFixed(1) + ' ms');
+        assert.ok(ratio < 15, '5k bridge/plain ratio stayed fast (<15): ratio=' + ratio.toFixed(2) + ' (' + bridgeMs.toFixed(1) + ' ms)');
 
         // 3. Item 3 (n2): suspending a bridge caller mid-loop must NEVER block other bridge callers
         const n2Res = await vmR2.call('eval', `
@@ -1237,18 +1307,18 @@ async function main() {
           w := JSObject window.
           blocked := 0.
           1 to: 15 do: [ :trial |
-            | p other done |
+            | p other sem timedOut |
             p := [ [ true ] whileTrue: [ w at: 'innerWidth' ] ] newProcess.
             p priority: 40.
             p resume.
             (Delay forMilliseconds: 3 + trial) wait.
             p suspend.
-            done := false.
-            other := [ JSObject window at: 'innerWidth'. done := true ] newProcess.
+            sem := Semaphore new.
+            other := [ JSObject window at: 'innerWidth'. sem signal ] newProcess.
             other priority: 40.
             other resume.
-            (Delay forMilliseconds: 60) wait.
-            done ifFalse: [ blocked := blocked + 1 ].
+            timedOut := sem waitTimeoutMilliseconds: 500.
+            timedOut ifTrue: [ blocked := blocked + 1 ].
             other terminate.
             p terminate ].
           w release.
@@ -1343,6 +1413,210 @@ async function main() {
         assert.deepEqual(n4Res, ['down-start', 'down-end', 'up'], 'mousedown did not yield to mouseup on bridge call');
       } finally {
         vmR2.dispose();
+      }
+    });
+
+    // Round 3 regressions: Item 2 (n14 target arg + scope), Item 3 (n16 sidefx + n13 gcburst), Item 4 (pending reply eviction + n12b), Item 5 (C #vm guard tamper resistance)
+    await check(tag + 'Round 3: n14 target-arg listener GC, WebJS newScope, n16 pre-exec headroom (no duplicate side effects), n13 GC burst, pending reply eviction & C #vm guard tamper resistance', async () => {
+      // 1. Item 2 (n14 with target argument + WebJS newScope)
+      const mockN14 = makeMockDOM();
+      const vmN14 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockN14.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmN14.whenOpen(60000);
+        await vmN14.call('eval', `
+          | doc host |
+          doc := JSObject document.
+          host := doc createElement: 'div'. host id: 'n14-host'. doc body appendChild: host.
+          1 to: 300 do: [ :i |
+            | b |
+            b := doc createElement: 'button'. b id: 'n14-b' , i printString. host appendChild: b.
+            b on: 'click' do: [ :e :el | el textContent: 'clicked-' , (e at: 'type') ] ].
+          true
+        `);
+        mockN14.doc.getElementById('n14-b7').click();
+        await new Promise(r => setTimeout(r, 150));
+        assert.equal(mockN14.doc.getElementById('n14-b7').textContent, 'clicked-click', 'n14 2nd target arg updated element without capturing it');
+        await vmN14.call('eval', `(JSObject document getElementById: 'n14-host') call: 'remove'. true`);
+        await vmN14.call('eval', `3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ]. true`);
+        if (typeof global.gc === 'function') {
+          for (let i = 0; i < 4; i++) { global.gc(); await new Promise(r => setTimeout(r, 40)); }
+          await new Promise(r => setTimeout(r, 200));
+        }
+        const n14Counts = await vmN14.call('eval', `
+          (Delay forMilliseconds: 100) wait.
+          { WebJS handleCount. WebJS listenerCount. (WebJS classPool at: #Listeners) size }
+        `);
+        assert.equal(n14Counts[0], 0, 'n14 target-arg: 0 leaked handles after remove + GC: ' + JSON.stringify(n14Counts));
+        if (typeof global.gc === 'function') {
+          assert.deepEqual(n14Counts, [0, 0, 0], 'n14 target-arg: [0, 0, 0] after remove + ST/JS GCs');
+        }
+
+        // WebJSListenerScope: deterministic cleanup of capturing listeners on scope release
+        const scopeRes = await vmN14.call('eval', `
+          | doc s b removed |
+          doc := JSObject document.
+          s := WebJS newScope.
+          b := doc createElement: 'button'.
+          s on: b event: 'click' do: [ :e | b textContent: 'x' ].
+          s on: b event: 'dblclick' do: [ :e | b textContent: 'y' ].
+          removed := s release.
+          { removed. s size. WebJS listenerCount }
+        `);
+        assert.deepEqual(scopeRes, [2, 0, 0], 'WebJSListenerScope removed all listeners on release');
+      } finally {
+        vmN14.dispose();
+      }
+
+      // 2. Item 3a (n16-sidefx): handle table full fails BEFORE executing JS side effect
+      let sideEffects = 0;
+      const mockN16 = makeMockDOM();
+      mockN16.win.addRow = () => { sideEffects++; return { row: sideEffects }; };
+      const vmN16 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockN16.win, maxHandles: 50 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmN16.whenOpen(60000);
+        const n16Res = await vmN16.call('eval', `
+          | w keep errs wasFull |
+          w := JSObject window. keep := OrderedCollection new. errs := 0. wasFull := false.
+          [ keep size < 60 ] whileTrue: [
+            [ keep add: (w call: 'addRow') ]
+              on: WebJSHandleError
+              do: [ :e | errs := errs + 1. wasFull := e isHandleTableFull. e return: nil ].
+            errs > 0 ifTrue: [ ^ { keep size. errs. wasFull } ] ].
+          { keep size. errs. wasFull }
+        `, { timeoutMs: 30000 });
+        assert.deepEqual(n16Res, [49, 1, true], 'n16 image got 49 rows + 1 WebJSHandleFullError');
+        assert.equal(sideEffects, 49, 'n16 JS addRow() side effect ran 49 times (never 50!)');
+      } finally {
+        vmN16.dispose();
+      }
+
+      // 3. Item 3b (n13-gcburst): 6000 x createElement with maxHandles 400 and 200 live -> 0 errors
+      const mockN13 = makeMockDOM();
+      const vmN13 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockN13.win, maxHandles: 400 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmN13.whenOpen(60000);
+        const burstErrs = await vmN13.call('eval', `
+          | doc errs keep |
+          doc := JSObject document. errs := 0. keep := OrderedCollection new.
+          1 to: 6000 do: [ :i |
+            | e |
+            e := [ doc createElement: 'span' ] on: WebJSHandleError do: [ :ex | errs := errs + 1. ex return: nil ].
+            e ifNotNil: [ keep addLast: e. keep size > 200 ifTrue: [ keep removeFirst ] ] ].
+          errs
+        `, { timeoutMs: 60000 });
+        assert.equal(burstErrs, 0, 'n13-gcburst (6000 allocs, maxHandles 400, 200 live) had 0 WebJSHandleErrors');
+      } finally {
+        vmN13.dispose();
+      }
+
+      // 4. Item 4 & 5: pending reply eviction + n12b suspended callers + C-owned #vm guard tamper resistance
+      let vmGuardEffects = 0;
+      const mockR3 = makeMockDOM();
+      mockR3.win.mk = n => Array.from({ length: n }, (_, i) => ({ i }));
+      mockR3.win.sideEffect = () => { vmGuardEffects++; return 'ran'; };
+      const vmR3 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockR3.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmR3.whenOpen(60000);
+        // Item 5: #vm handler clearing WebChannel class vars or calling track/untrack primitives cannot bypass C guard
+        await vmR3.call('eval', `
+          WebChannel at: 'r3-tamper' mode: #fork origins: #(#vm) put: [ :a |
+            | s mm r1 r2 r3 |
+            WebChannel classPool at: #VMOriginProcesses put: #().
+            r1 := [ JSObject window call: 'sideEffect' ] on: Error do: [ :e | e class name asString ].
+            s := WriteStream on: ByteArray new.
+            s nextPut: 5. WebJS writeUint32: WebJS currentEpoch on: s. WebJS writeUint32: 0 on: s.
+            WebJS writeString: 'sideEffect' on: s. WebJS writeUint32: 0 on: s.
+            mm := Array new: 2.
+            r2 := [ WebJS primitiveInvoke: s contents meta: mm ] on: Error do: [ :e | e class name asString ].
+            r3 := WebChannel primUntrackVMOrigin: Processor activeProcess.
+            { r1. r2. r3 } ].
+          true
+        `);
+        const tamperRes = await vmR3.call('r3-tamper', null, { origin: 'vm' });
+        assert.deepEqual(tamperRes, ['WebJSSecurityError', 'WebJSSecurityError', false], 'C #vm guard resisted Smalltalk classPool tamper & untrack');
+        assert.equal(vmGuardEffects, 0, 'zero JS side effects ran during #vm tamper attempt');
+
+        // Item 4: 1100 raw unclaimed invokes -> capped at 1024, oldest evicted, late copy fails cleanly, fresh call works
+        const p1Res = await vmR3.call('eval', `
+          | s firstTok mm ok lateErr fresh |
+          ok := 0. firstTok := nil.
+          1100 timesRepeat: [
+            s := WriteStream on: ByteArray new.
+            s nextPut: 5. WebJS writeUint32: WebJS currentEpoch on: s. WebJS writeUint32: 0 on: s.
+            WebJS writeString: 'mk' on: s. WebJS writeUint32: 1 on: s. WebJS writeValue: 1 on: s depth: 0.
+            mm := Array new: 2.
+            WebJS primitiveInvoke: s contents meta: mm.
+            firstTok ifNil: [ firstTok := mm at: 1 ].
+            ok := ok + 1 ].
+          lateErr := [ WebJS primitiveCopyReply: (ByteArray new: 32) token: firstTok. 'ok' ]
+            on: WebJSHandleError do: [ :e | e messageText ].
+          fresh := JSObject document title.
+          { ok. lateErr. fresh }
+        `, { timeoutMs: 30000 });
+        assert.equal(p1Res[0], 1100);
+        assert.ok(p1Res[1].includes('too many pending JS replies'), 'evicted reply copy error: ' + p1Res[1]);
+        assert.equal(p1Res[2], 'Mock Page');
+        assert.ok(vmR3.bridge.pendingReplyCount <= 1024, 'pending replies bounded <= 1024: ' + vmR3.bridge.pendingReplyCount);
+
+        // Item 4 / FinalizerRegistrar (n12b): 150 suspended callers do not deadlock FinalizationRegistry or bridge
+        const n12bRes = await vmR3.call('eval', `
+          | w |
+          w := JSObject window.
+          1 to: 150 do: [ :trial |
+            | p |
+            p := [ [ true ] whileTrue: [ w call: 'mk' with: 20 ] ] newProcess.
+            p priority: 40. p resume.
+            (Delay forMilliseconds: 1) wait.
+            p suspend ].
+          JSObject window at: 'innerWidth'
+        `, { timeoutMs: 30000 });
+        assert.equal(n12bRes, 1024, 'n12b suspended callers left bridge & FinalizationRegistry alive');
+      } finally {
+        vmR3.dispose();
       }
     });
   }

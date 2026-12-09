@@ -408,6 +408,53 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
       vmNoInt.dispose();
     }
   });
+
+  await check('PharoEmbed Round 3: setImmediate timer fairness in Node, hidden-tab scheduler stays on MessageChannel, and build-keyed PharoWebJS isolation', async () => {
+    // 1. Node timer fairness during a busy Smalltalk loop (setImmediate burst yield, Item 6a)
+    const vmFair = await startEmbedded({ yieldToFrame: false });
+    try {
+      await vmFair.whenOpen(60000);
+      let ticks = 0;
+      const iv = setInterval(() => { ticks++; }, 10);
+      await vmFair.call('eval', '| t | t := Time millisecondClockValue. [ Time millisecondClockValue - t < 300 ] whileTrue: [ 50 factorial ]. 1', { timeoutMs: 30000 });
+      clearInterval(iv);
+      assert.ok(ticks >= 10, '10 ms setInterval fired fairly during 300 ms busy loop: ticks=' + ticks);
+    } finally {
+      vmFair.dispose();
+    }
+
+    // 2. Hidden-tab scheduler (Item 6b): with no setImmediate and document.visibilityState === "hidden",
+    // stays on MessageChannel for bursts < 1000 ms instead of hitting setTimeout(0) every 10 ms.
+    const origDoc = globalThis.document;
+    const origSetImm = globalThis.setImmediate;
+    const origSetTO = globalThis.setTimeout;
+    let toZeroCalls = 0;
+    try {
+      globalThis.document = { visibilityState: 'hidden' };
+      globalThis.setImmediate = undefined;
+      globalThis.setTimeout = (fn, ms, ...rest) => {
+        if (!ms) toZeroCalls++;
+        return origSetTO(fn, ms, ...rest);
+      };
+      const sched = PharoEmbed.createMainThreadScheduler({ sliceMs: 6, frameBudgetMs: 10, yieldToFrame: true });
+      let ran = 0;
+      await new Promise(resolve => {
+        const step = () => {
+          const t0 = performance.now();
+          while (performance.now() - t0 < 12) {} // > frameBudgetMs (10 ms) per slice
+          if (++ran < 6) sched.schedule(step);
+          else { sched.close(); resolve(); }
+        };
+        sched.schedule(step);
+      });
+      assert.equal(ran, 6);
+      assert.equal(toZeroCalls, 0, 'hidden tab stayed on MessageChannel across 6 bursts (~72 ms) with 0 setTimeout(0) calls');
+    } finally {
+      globalThis.document = origDoc;
+      globalThis.setImmediate = origSetImm;
+      globalThis.setTimeout = origSetTO;
+    }
+  });
 } else {
   console.log('# skipping real pharo-web checks (no ' + webDir + '/pharo-web.js)');
 }
