@@ -23,7 +23,7 @@
 #   nomemory a body that JavaScript cannot copy: 'insufficient C memory';
 #   unavailable  a node without fetch: availability 0, 'unsupported operation';
 #   off      PHARO_WASM_NETWORK=0: availability 2, 'unsupported operation',
-#            and, with the smart-HTTP transport of libgit2, a clone that says
+#            and, with libgit2 and its smart-HTTP transport, a clone that says
 #            so and makes no request;
 #   missing  the host VM, without the plugin: 'not found' (skipped without
 #            HOST_PHARO);
@@ -91,6 +91,10 @@ for f in "$WASM_DIR/node/pharo" "$WASM_DIR/node/pharo.js" "$WASM_DIR/web/pharo-w
     fi
 done
 cached() { grep -Eiq "^$1:BOOL=(ON|TRUE|YES|Y|1)\$" "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; }
+# git_http: the build has libgit2 with its smart-HTTP transport, and the FFI
+# that loads it (WASM_LIBGIT2_HTTP is ON by default, also when WASM_LIBGIT2,
+# OFF by default, leaves libgit2 out: cmake/emscripten/deps/options.cmake)
+git_http() { cached WASM_LIBGIT2 && cached WASM_LIBGIT2_HTTP && cached FEATURE_FFI; }
 
 # The server, with every request and whether the client went before its end
 # in <url>/_stats
@@ -118,7 +122,7 @@ probe() {
 }
 probe_off() (
     PHARO_WASM_NETWORK=0; export PHARO_WASM_NETWORK
-    if cached WASM_LIBGIT2_HTTP && cached FEATURE_FFI; then WEBFETCH_LANE_GIT=yes; export WEBFETCH_LANE_GIT; fi
+    if git_http; then WEBFETCH_LANE_GIT=yes; export WEBFETCH_LANE_GIT; fi
     probe off
 )
 # with_js PROBE: the probe in a node that runs before.cjs first
@@ -198,7 +202,7 @@ if run unavailable with_js unavailable; then probed unavailable unavailable 3; f
 # git's request, had it been made, would be in the log of the server; with
 # git there are 3 checks
 off_checks=2
-if cached WASM_LIBGIT2_HTTP && cached FEATURE_FFI; then off_checks=3; fi
+if git_http; then off_checks=3; fi
 fresh off
 if run off probe_off; then
     if "$NODE" -e 'fetch(process.argv[1] + "/_stats").then(r => r.json()).then(s => process.exit(s.requests.some(r => /^\/git/.test(r.url)) ? 1 : 0))' "$url"; then
