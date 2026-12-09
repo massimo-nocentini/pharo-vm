@@ -138,13 +138,20 @@ record: aByteArray argsAt: anInteger
 readArgs
 	"Read the arguments that the dispatcher did not read (in the process of the call)"
 
-	| text |
-	argsAt < 0 ifTrue: [ ^ self error: 'the call was dropped' ].
-	argsAt = 0 ifTrue: [ ^ args ].
-	text := WebChannel stringOfUtf8: record from: argsAt.
-	record := nil.
-	argsAt := 0.
-	^ args := (WebChannelJSON on: text) parseRestOfCall! !
+	| value raw at parsed |
+	"The fields first and argsAt last: discard sets argsAt first, so a discard that preempts
+	 this process anywhere here makes at negative, or leaves value and raw as they were"
+	value := args.
+	raw := record.
+	at := argsAt.
+	at < 0 ifTrue: [ ^ self error: 'the call was dropped' ].
+	at = 0 ifTrue: [ ^ value ].
+	parsed := (WebChannelJSON on: (WebChannel stringOfUtf8: raw from: at)) parseRestOfCall.
+	argsAt = at ifTrue: [
+		record := nil.
+		args := parsed.
+		argsAt := 0 ].
+	^ parsed! !
 
 !WebChannelCall methodsFor: 'accessing'!
 discard
@@ -152,9 +159,9 @@ discard
 	 and the handler.  A process that runs the call meanwhile reads no arguments any more
 	 (readArgs fails, see WebChannel class>>#run:), so its handler never gets nil in their place"
 
+	argsAt := -1.
 	record := nil.
 	args := nil.
-	argsAt := -1.
 	block := nil! !
 
 !WebChannelCall methodsFor: 'accessing'!
@@ -683,7 +690,7 @@ disown: aProcess at: anIndex
 
 	| owned |
 	owned := Owned.
-	(anIndex notNil and: [ owned notNil and: [ anIndex <= owned size and: [ (owned at: anIndex) == aProcess ] ] ])
+	(aProcess notNil and: [ anIndex notNil and: [ owned notNil and: [ anIndex <= owned size and: [ (owned at: anIndex) == aProcess ] ] ] ])
 		ifFalse: [ ^ self ].
 	owned at: anIndex put: nil.
 	FreeOwned addLast: anIndex! !
