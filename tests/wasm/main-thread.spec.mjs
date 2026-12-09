@@ -275,29 +275,38 @@ await run(async t => {
 
   await check('main-thread display: direct 2D canvas blit without OffscreenCanvas transfer, pointer input, and scoped keyboard', async () => {
     await page.goto(base + 'embed.html?manual=1');
-    const r = await page.evaluate(async () => {
-      const canvas = document.createElement('canvas');
-      canvas.id = 'direct-canvas';
-      canvas.width = 200;
-      canvas.height = 120;
-      canvas.style.width = '200px';
-      canvas.style.height = '120px';
-      document.body.appendChild(canvas);
+    try {
+      const init = await page.evaluate(async () => {
+        const host = document.createElement('div');
+        host.id = 'display-test-host';
+        host.style.cssText = 'position:fixed;top:8px;left:8px;z-index:9999;background:#fff;padding:8px;display:flex;gap:12px;align-items:flex-start';
 
-      const hostInput = document.createElement('input');
-      hostInput.id = 'host-input';
-      document.body.appendChild(hostInput);
+        const canvas = document.createElement('canvas');
+        canvas.id = 'direct-canvas';
+        canvas.width = 200;
+        canvas.height = 120;
+        canvas.style.width = '200px';
+        canvas.style.height = '120px';
+        host.appendChild(canvas);
 
-      const vm = await PharoEmbed.start({
-        manifestUrl: 'manifest.json',
-        mode: 'headless',
-        canvas,
-        width: 200,
-        height: 120,
-        sliceMs: 6,
-      });
-      await vm.whenOpen(120000);
-      try {
+        const hostInput = document.createElement('input');
+        hostInput.id = 'host-input';
+        hostInput.type = 'text';
+        host.appendChild(hostInput);
+
+        document.body.appendChild(host);
+
+        const vm = await PharoEmbed.start({
+          manifestUrl: 'manifest.json',
+          mode: 'headless',
+          canvas,
+          width: 200,
+          height: 120,
+          sliceMs: 6,
+        });
+        window.__specDisplay = { vm, host, canvas, hostInput };
+        await vm.whenOpen(120000);
+
         await vm.call('eval', `
           | cls |
           cls := (Object << #CanvasProbe package: 'CanvasProbe') install.
@@ -314,30 +323,96 @@ await run(async t => {
           true
         `);
         const px = Array.from(canvas.getContext('2d').getImageData(10, 10, 1, 1).data);
-        // Dispatch pointerdown on the canvas and verify Smalltalk receives PRESS
-        const rect = canvas.getBoundingClientRect();
-        canvas.dispatchEvent(new PointerEvent('pointerdown', {
-          bubbles: true, cancelable: true, clientX: rect.left + 35, clientY: rect.top + 45, button: 0, buttons: 1, pointerId: 1,
-        }));
-        const events = await vm.call('eval', `
-          | buf out |
-          buf := IntegerArray new: 8.
-          out := OrderedCollection new.
-          [ CanvasProbe nextEvent: buf ] whileTrue: [ out add: buf asArray ].
-          out asArray
-        `);
-        const gotPress = events.some(e => e[0] === 2 && e[4] === 1);
-        return { px, gotPress, frames: vm.stats.frames };
-      } finally {
-        vm.dispose();
-        canvas.remove();
-        hostInput.remove();
-      }
-    });
-    // 0xFF1188CC -> R=0x11(17), G=0x88(136), B=0xCC(204), A=255
-    assert(JSON.stringify(r.px) === '[17,136,204,255]', 'canvas pixel: ' + JSON.stringify(r.px));
-    assert(r.gotPress === true, 'pointerdown reached WebDisplayPlugin');
-    assert(r.frames >= 1, 'frame counted: ' + r.frames);
+        return { px, frames: vm.stats.frames };
+      });
+      // 0xFF1188CC -> R=0x11(17), G=0x88(136), B=0xCC(204), A=255
+      assert(JSON.stringify(init.px) === '[17,136,204,255]', 'canvas pixel: ' + JSON.stringify(init.px));
+      assert(init.frames >= 1, 'frame counted: ' + init.frames);
+
+      const drainEvents = () => page.evaluate(() => window.__specDisplay.vm.call('eval', `
+        | buf out |
+        buf := IntegerArray new: 8.
+        out := OrderedCollection new.
+        [ CanvasProbe nextEvent: buf ] whileTrue: [ out add: buf asArray ].
+        out asArray
+      `));
+
+      // 1. Real pointer click on canvas focuses the hidden keyboard sink and delivers FOCUS(1), PRESS(1), RELEASE(1)
+      const box = await page.locator('#direct-canvas').boundingBox();
+      assert(box && box.width >= 200 && box.height >= 120, 'canvas visible: ' + JSON.stringify(box));
+      await page.mouse.click(box.x + 35, box.y + 45);
+      const afterClick = await page.evaluate(() => ({
+        tag: document.activeElement && document.activeElement.tagName,
+        id: document.activeElement && document.activeElement.id,
+      }));
+      assert(afterClick.tag === 'TEXTAREA' && afterClick.id !== 'host-input', 'canvas click focused keyboard sink: ' + JSON.stringify(afterClick));
+
+      const clickEvents = await drainEvents();
+      // Types: PRESS=2, RELEASE=3, FOCUS=9
+      assert(clickEvents.some(e => e[0] === 9 && e[4] === 1), 'FOCUS(1) delivered on click: ' + JSON.stringify(clickEvents));
+      assert(clickEvents.some(e => e[0] === 2 && e[4] === 1 && Math.abs(e[2] - 35) <= 2 && Math.abs(e[3] - 45) <= 2),
+        'PRESS(1) at (35,45) reached WebDisplayPlugin: ' + JSON.stringify(clickEvents));
+      assert(clickEvents.some(e => e[0] === 3 && e[4] === 1), 'RELEASE(1) reached WebDisplayPlugin: ' + JSON.stringify(clickEvents));
+
+      // 2. Typing while canvas sink is focused delivers KEY_DOWN, TEXT (once, no duplicate from input), KEY_UP
+      await page.keyboard.press('KeyA');
+      await page.keyboard.press('ArrowLeft');
+      await page.keyboard.press('Enter');
+      const keyEvents = await drainEvents();
+      // Types: KEY_DOWN=5, KEY_UP=6, TEXT=7; 'a' sym=97 scan=4; ArrowLeft sym=0x40000050 scan=80; Enter sym=13 scan=40
+      const aDown = keyEvents.filter(e => e[0] === 5 && e[4] === 97 && e[6] === 4);
+      const aText = keyEvents.filter(e => e[0] === 7 && e[6] === 97);
+      const aUp = keyEvents.filter(e => e[0] === 6 && e[4] === 97 && e[6] === 4);
+      const leftDown = keyEvents.filter(e => e[0] === 5 && e[4] === (0x40000000 | 80) && e[6] === 80);
+      const leftUp = keyEvents.filter(e => e[0] === 6 && e[4] === (0x40000000 | 80) && e[6] === 80);
+      const enterDown = keyEvents.filter(e => e[0] === 5 && e[4] === 13 && e[6] === 40);
+      const enterText = keyEvents.filter(e => e[0] === 7 && e[6] === 13);
+      const enterUp = keyEvents.filter(e => e[0] === 6 && e[4] === 13 && e[6] === 40);
+      assert(aDown.length === 1 && aText.length === 1 && aUp.length === 1, 'KeyA events: ' + JSON.stringify(keyEvents));
+      assert(leftDown.length === 1 && leftUp.length === 1, 'ArrowLeft events: ' + JSON.stringify(keyEvents));
+      assert(enterDown.length === 1 && enterText.length === 0 && enterUp.length === 1, 'Enter events: ' + JSON.stringify(keyEvents));
+
+      // 3. Hold a key, move focus to #host-input: blur releases held key + FOCUS(0); typing stays scoped to #host-input
+      await page.keyboard.down('KeyB');
+      const bDownEvents = await drainEvents();
+      assert(bDownEvents.some(e => e[0] === 5 && e[4] === 98 && e[6] === 5), 'KeyB down reached VM: ' + JSON.stringify(bDownEvents));
+
+      await page.click('#host-input');
+      const activeIsHost = await page.evaluate(() => document.activeElement && document.activeElement.id === 'host-input');
+      assert(activeIsHost === true, '#host-input received focus');
+
+      const blurEvents = await drainEvents();
+      assert(blurEvents.some(e => e[0] === 6 && e[4] === 98 && e[6] === 5), 'blur released held KeyB: ' + JSON.stringify(blurEvents));
+      assert(blurEvents.some(e => e[0] === 9 && e[4] === 0), 'blur sent FOCUS(0): ' + JSON.stringify(blurEvents));
+
+      await page.keyboard.up('KeyB');
+      await page.keyboard.type('host-text');
+      await page.keyboard.press('ArrowLeft');
+      await page.keyboard.press('Enter');
+      const hostValue = await page.inputValue('#host-input');
+      assert(hostValue === 'host-text', '#host-input received typed text: ' + JSON.stringify(hostValue));
+
+      const leakedEvents = await drainEvents();
+      const leakedKeys = leakedEvents.filter(e => e[0] === 5 || e[0] === 6 || e[0] === 7);
+      assert(leakedKeys.length === 0, 'typing in #host-input must not leak key events to WebDisplayPlugin: ' + JSON.stringify(leakedEvents));
+
+      // 4. Clicking back on the canvas regains focus and delivers modified keys (Shift+KeyA -> sym=97, mods=1, text=65 'A')
+      await page.mouse.click(box.x + 20, box.y + 20);
+      await drainEvents();
+      await page.keyboard.press('Shift+KeyA');
+      const refocusEvents = await drainEvents();
+      const shiftADown = refocusEvents.filter(e => e[0] === 5 && e[4] === 97 && (e[5] & 1) === 1 && e[6] === 4);
+      const shiftAText = refocusEvents.filter(e => e[0] === 7 && e[6] === 65);
+      assert(shiftADown.length === 1 && shiftAText.length === 1, 'Shift+KeyA after refocus: ' + JSON.stringify(refocusEvents));
+    } finally {
+      await page.evaluate(() => {
+        const d = window.__specDisplay;
+        if (!d) return;
+        delete window.__specDisplay;
+        try { d.vm.dispose(); } catch (e) {}
+        try { d.host.remove(); } catch (e) {}
+      });
+    }
   });
 
   await check('trust boundary: bridge: false and #vm-origin calls on main thread, plus Console & Notebook workers cannot reach WebJSPlugin', async () => {
