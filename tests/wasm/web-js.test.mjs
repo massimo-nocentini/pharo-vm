@@ -1,0 +1,239 @@
+// web-js.test.mjs - standalone unit tests of packaging/emscripten/host/web-js.js
+//
+// usage: node tests/wasm/web-js.test.mjs
+//
+// Evaluates host/web-js.js in a fresh vm context (as web-channel.test.mjs does
+// for host/web-channel.js) and drives open/invoke/copyReply/dropReply/release/
+// nextEvent/shutdown as WebJSPlugin.c would.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+const srcdir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+const code = fs.readFileSync(path.join(srcdir, 'packaging/emscripten/host/web-js.js'), 'utf8');
+const sandbox = {
+  TextEncoder, TextDecoder, DataView, Uint8Array, Uint32Array, ArrayBuffer,
+  BigInt, Map, Set, Reflect, Object, Error, TypeError, Number, String, Array, Math, crypto,
+};
+vm.runInNewContext(code, sandbox);
+const W = sandbox.PharoWebJS;
+assert.ok(W && typeof W.create === 'function', 'PharoWebJS.create exported');
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function u32le(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n >>> 0, true);
+  return b;
+}
+function i32le(n) {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setInt32(0, n | 0, true);
+  return b;
+}
+function strTlv(s) {
+  const b = enc.encode(s);
+  return concat([new Uint8Array([W.TAG_STRING]), u32le(b.length), b]);
+}
+function concat(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+function req(op, epoch, target, ...parts) {
+  return concat([new Uint8Array([op]), u32le(epoch), u32le(target), ...parts]);
+}
+function call(svc, bytes) {
+  const n = svc.invoke(bytes);
+  assert.ok(n > 0, 'invoke returned ' + n);
+  const out = new Uint8Array(n);
+  assert.equal(svc.copyReply(out), n);
+  return out;
+}
+function decodeReply(buf) {
+  const status = buf[0];
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let pos = 1;
+  function readVal() {
+    const tag = buf[pos++];
+    if (tag === W.TAG_NULL) return null;
+    if (tag === W.TAG_UNDEFINED) return undefined;
+    if (tag === W.TAG_FALSE) return false;
+    if (tag === W.TAG_TRUE) return true;
+    if (tag === W.TAG_INT32) { const v = view.getInt32(pos, true); pos += 4; return v; }
+    if (tag === W.TAG_FLOAT64) { const v = view.getFloat64(pos, true); pos += 8; return v; }
+    if (tag === W.TAG_INT64) { const v = Number(view.getBigInt64(pos, true)); pos += 8; return v; }
+    if (tag === W.TAG_STRING) { const len = view.getUint32(pos, true); pos += 4; const s = dec.decode(buf.subarray(pos, pos + len)); pos += len; return s; }
+    if (tag === W.TAG_HANDLE) { const id = view.getUint32(pos, true); const ep = view.getUint32(pos + 4, true); pos += 8; return { $handle: id, $epoch: ep }; }
+    if (tag === W.TAG_ARRAY) { const n = view.getUint32(pos, true); pos += 4; const a = []; for (let i = 0; i < n; i++) a.push(readVal()); return a; }
+    if (tag === W.TAG_BYTES) { const len = view.getUint32(pos, true); pos += 4; const s = buf.subarray(pos, pos + len).slice(); pos += len; return s; }
+    throw new Error('unknown tag ' + tag);
+  }
+  if (status === W.STATUS_OK) return { ok: true, value: readVal() };
+  return { ok: false, status, name: readVal(), message: readVal() };
+}
+
+let passed = 0, failed = 0;
+function check(name, fn) {
+  try { fn(); passed++; console.log('ok - ' + name); }
+  catch (e) { failed++; console.error('not ok - ' + name); console.error('  ' + ((e && e.stack) || e)); }
+}
+
+check('disabled by default unless Module.enableWebJS is set', () => {
+  const s1 = { ...sandbox, Module: { pharoHost: { signal() { return true; }, add() {} } } };
+  vm.runInNewContext(code, s1);
+  assert.equal(s1.Module.webJS, undefined);
+
+  const s2 = { ...sandbox, Module: { enableWebJS: true, pharoHost: { signal() { return true; }, add() {} } } };
+  vm.runInNewContext(code, s2);
+  assert.ok(s2.Module.webJS && s2.Module.webJS.isAvailable);
+});
+
+check('primitives, objects, methods, new, handles, release, and dropReply on OOM', () => {
+  const fakeGlobal = {
+    num: 42,
+    big: 1700000000000,
+    flt: 3.5,
+    str: 'hello \u2603',
+    arr: [1, 'two', true, null, { x: 9 }],
+    Maker: class Maker { constructor(v) { this.v = v; } double() { return this.v * 2; } },
+    fail() { throw new TypeError('bad input'); },
+  };
+  const svc = W.create({ global: fakeGlobal });
+  const epoch = svc.open(5);
+  assert.ok(epoch > 0);
+
+  // Get primitives
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('num')))), { ok: true, value: 42 });
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('big')))), { ok: true, value: 1700000000000 });
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('flt')))), { ok: true, value: 3.5 });
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('str')))), { ok: true, value: 'hello \u2603' });
+
+  // Array with nested object handle
+  const arrRes = decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('arr'))));
+  assert.equal(arrRes.ok, true);
+  assert.equal(arrRes.value[0], 1);
+  assert.equal(arrRes.value[1], 'two');
+  assert.equal(arrRes.value[2], true);
+  assert.equal(arrRes.value[3], null);
+  assert.ok(arrRes.value[4].$handle > 0);
+  const nestedHandle = arrRes.value[4].$handle;
+  assert.equal(svc.handleCount, 1);
+  assert.equal(decodeReply(call(svc, req(W.OP_GET, epoch, nestedHandle, strTlv('x')))).value, 9);
+
+  // Release handle -> handleCount back to 0, subsequent access errors
+  assert.equal(svc.release(nestedHandle, epoch), 1);
+  assert.equal(svc.release(nestedHandle, epoch), 0);
+  assert.equal(svc.handleCount, 0);
+  const stale = decodeReply(call(svc, req(W.OP_GET, epoch, nestedHandle, strTlv('x'))));
+  assert.equal(stale.ok, false);
+  assert.equal(stale.status, W.STATUS_BRIDGE_ERROR);
+  assert.equal(stale.name, 'WebJSHandleError');
+
+  // new Maker(21) -> call double() -> 42
+  const ctorH = decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('Maker')))).value.$handle;
+  const instH = decodeReply(call(svc, req(W.OP_NEW, epoch, ctorH, u32le(1), new Uint8Array([W.TAG_INT32]), i32le(21)))).value.$handle;
+  assert.equal(decodeReply(call(svc, req(W.OP_CALL_METHOD, epoch, instH, strTlv('double'), u32le(0)))).value, 42);
+
+  // JS exception -> STATUS_JS_ERROR
+  const ex = decodeReply(call(svc, req(W.OP_CALL_METHOD, epoch, 0, strTlv('fail'), u32le(0))));
+  assert.equal(ex.ok, false);
+  assert.equal(ex.status, W.STATUS_JS_ERROR);
+  assert.equal(ex.name, 'TypeError');
+  assert.equal(ex.message, 'bad input');
+
+  // dropReply releases minted handles cleanly on C OOM
+  const before = svc.handleCount;
+  const len = svc.invoke(req(W.OP_NEW, epoch, ctorH, u32le(1), new Uint8Array([W.TAG_INT32]), i32le(7)));
+  assert.ok(len > 0);
+  assert.equal(svc.handleCount, before + 1);
+  svc.dropReply();
+  assert.equal(svc.handleCount, before);
+
+  svc.shutdown();
+  assert.equal(svc.isAvailable, false);
+  assert.equal(svc.handleCount, 0);
+});
+
+check('DOM events: addEventListener, preventDefault, stopPropagation, once, queue, signal, shutdown cleanup', () => {
+  const signals = [];
+  const registered = [];
+  const removed = [];
+  const target = {
+    addEventListener(type, fn, opts) { registered.push({ type, fn, opts }); },
+    removeEventListener(type, fn, cap) { removed.push({ type, fn, cap }); },
+  };
+  const svc = W.create({ global: { btn: target }, signal: idx => { signals.push(idx); return true; } });
+  const epoch = svc.open(9);
+  const btnH = decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('btn')))).value.$handle;
+
+  // Register listener id=1 with preventDefault(2) | stopPropagation(4) | once(8) = 14
+  const addRes = decodeReply(call(svc, req(W.OP_ADD_LISTENER, epoch, btnH, u32le(1), new Uint8Array([14]), strTlv('click'))));
+  assert.deepEqual(addRes, { ok: true, value: true });
+  assert.equal(svc.listenerCount, 1);
+  assert.equal(registered.length, 1);
+
+  // Fire event
+  let prevented = false, stopped = false;
+  const fakeEvent = { type: 'click', preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } };
+  registered[0].fn(fakeEvent);
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.deepEqual(signals, [9]);
+  assert.equal(svc.listenerCount, 0); // once auto-unregistered
+  assert.equal(svc.queuedEventCount, 1);
+
+  // Pop event record
+  assert.equal(svc.nextEventSize(), W.EVENT_RECORD_SIZE);
+  const rec = new Uint8Array(W.EVENT_RECORD_SIZE);
+  assert.equal(svc.nextEvent(rec), W.EVENT_RECORD_SIZE);
+  const dv = new DataView(rec.buffer);
+  assert.equal(dv.getUint32(0, true), 1);       // listenerId
+  const evHandle = dv.getUint32(4, true);
+  assert.ok(evHandle > 0);
+  assert.equal(dv.getUint32(8, true), epoch);
+  assert.equal(rec[12], 1);                     // onceFired
+  assert.equal(svc.nextEventSize(), -1);        // drained
+
+  // Read event.type through evHandle
+  assert.equal(decodeReply(call(svc, req(W.OP_GET, epoch, evHandle, strTlv('type')))).value, 'click');
+
+  // Add another listener and verify shutdown removes it
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, epoch, btnH, u32le(2), new Uint8Array([0]), strTlv('keydown'))));
+  assert.equal(svc.listenerCount, 1);
+  svc.shutdown();
+  assert.equal(svc.listenerCount, 0);
+  assert.equal(removed.length, 1);
+  assert.equal(removed[0].type, 'keydown');
+});
+
+check('cyclic array falls back to handle without crashing', () => {
+  const cyc = [1];
+  cyc.push(cyc);
+  const svc = W.create({ global: { cyc } });
+  const epoch = svc.open(3);
+  const res = decodeReply(call(svc, req(W.OP_GET, epoch, 0, strTlv('cyc'))));
+  assert.equal(res.ok, true);
+  assert.equal(res.value[0], 1);
+  assert.ok(res.value[1].$handle > 0, 'cyclic inner ref became a handle');
+});
+
+check('stale epoch rejects calls and releases nothing', () => {
+  const svc = W.create({ global: { obj: { a: 1 } } });
+  const ep1 = svc.open(3);
+  const h1 = decodeReply(call(svc, req(W.OP_GET, ep1, 0, strTlv('obj')))).value.$handle;
+  const ep2 = svc.open(3);
+  assert.notEqual(ep1, ep2);
+  assert.equal(svc.handleCount, 0);
+  const res = decodeReply(call(svc, req(W.OP_GET, ep1, h1, strTlv('a'))));
+  assert.equal(res.ok, false);
+  assert.equal(res.name, 'WebJSHandleError');
+  assert.equal(svc.release(h1, ep1), 0);
+});
+
+console.log(`# ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

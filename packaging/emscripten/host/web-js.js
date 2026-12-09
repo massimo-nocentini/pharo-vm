@@ -1,0 +1,690 @@
+// web-js.js - --pre-js of both Pharo VMs on wasm: synchronous JavaScript/DOM
+// bridge for main-thread embedding (experimental)
+//
+// Security boundary: this service is DISABLED by default.  Module.webJS is
+// created ONLY when the host explicitly opts in via Module.enableWebJS (true
+// or an options object).  Web Workers (Console, World, Notebook) and the node
+// CLI never set Module.enableWebJS, so WebJSPlugin primitives see no bridge
+// and fail cleanly with PrimErrUnsupported.
+//
+// Value tags (little-endian binary TLV, shared with st/web-js.st):
+//   0  null                (0 bytes)
+//   1  undefined           (0 bytes)
+//   2  false               (0 bytes)
+//   3  true                (0 bytes)
+//   4  int32               (4 bytes LE)
+//   5  float64             (8 bytes IEEE-754 LE)
+//   6  string              (u32 byteLen + UTF-8 bytes)
+//   7  handle              (u32 handleId + u32 epoch)
+//   8  array               (u32 count + count encoded values)
+//   9  bytes (Uint8Array)  (u32 byteLen + raw bytes)
+//  10  int64               (8 bytes signed LE; exact JS safe integers)
+//  11  dict (ST -> JS)     (u32 pairCount + pairs of (key, value))
+//
+// Request frame: [u8 op][u32 epoch][u32 targetHandle][op payload...]
+// Reply frame:   [u8 status][payload]
+//   status 0: OK           -> encoded value
+//   status 1: JS error     -> encoded name string + encoded message string
+//   status 2: bridge error -> encoded name string + encoded message string
+//
+// Queued event record (13 bytes):
+//   [u32 listenerId][u32 eventHandle][u32 epoch][u8 onceFired]
+//
+// All methods called by WebJSPlugin.c are synchronous, never throw, and never
+// re-enter the VM.
+
+var PharoWebJS = (() => {
+  const TAG_NULL = 0;
+  const TAG_UNDEFINED = 1;
+  const TAG_FALSE = 2;
+  const TAG_TRUE = 3;
+  const TAG_INT32 = 4;
+  const TAG_FLOAT64 = 5;
+  const TAG_STRING = 6;
+  const TAG_HANDLE = 7;
+  const TAG_ARRAY = 8;
+  const TAG_BYTES = 9;
+  const TAG_INT64 = 10;
+  const TAG_DICT = 11;
+
+  const OP_GET = 1;
+  const OP_SET = 2;
+  const OP_DELETE = 3;
+  const OP_HAS = 4;
+  const OP_CALL_METHOD = 5;
+  const OP_APPLY = 6;
+  const OP_NEW = 7;
+  const OP_EVAL = 8;
+  const OP_SAME = 9;
+  const OP_TYPEOF = 10;
+  const OP_INSTANCEOF = 11;
+  const OP_KEYS = 12;
+  const OP_DNU1 = 13;
+  const OP_TO_STRING = 14;
+  const OP_AS_BYTES = 15;
+  const OP_ADD_LISTENER = 16;
+  const OP_REMOVE_LISTENER = 17;
+  const OP_STATS = 18;
+
+  const STATUS_OK = 0;
+  const STATUS_JS_ERROR = 1;
+  const STATUS_BRIDGE_ERROR = 2;
+
+  const EVENT_RECORD_SIZE = 13;
+  const MAX_EPOCH = 0x3fffffff;
+  const MAX_HANDLE_ID = 0x3fffffff;
+  const DEFAULT_MAX_HANDLES = 100000;
+  const DEFAULT_MAX_EVENTS = 4096;
+  const MAX_ARRAY_DEPTH = 32;
+  const MAX_ARRAY_LENGTH = 100000;
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function randomEpoch() {
+    try {
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        const a = new Uint32Array(1);
+        crypto.getRandomValues(a);
+        return (a[0] % MAX_EPOCH) || 1;
+      }
+    } catch (e) {}
+    return (Math.floor(Math.random() * MAX_EPOCH)) || 1;
+  }
+
+  class Writer {
+    constructor(cap = 64) {
+      this.buf = new Uint8Array(cap);
+      this.view = new DataView(this.buf.buffer);
+      this.pos = 0;
+    }
+    ensure(n) {
+      const need = this.pos + n;
+      if (need <= this.buf.length) return;
+      let cap = this.buf.length;
+      while (cap < need) cap *= 2;
+      const next = new Uint8Array(cap);
+      next.set(this.buf.subarray(0, this.pos), 0);
+      this.buf = next;
+      this.view = new DataView(this.buf.buffer);
+    }
+    u8(v) { this.ensure(1); this.buf[this.pos++] = v & 0xff; }
+    u32(v) { this.ensure(4); this.view.setUint32(this.pos, v >>> 0, true); this.pos += 4; }
+    i32(v) { this.ensure(4); this.view.setInt32(this.pos, v | 0, true); this.pos += 4; }
+    f64(v) { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }
+    i64(v) { this.ensure(8); this.view.setBigInt64(this.pos, BigInt(v), true); this.pos += 8; }
+    bytes(u8arr) {
+      this.ensure(u8arr.length);
+      this.buf.set(u8arr, this.pos);
+      this.pos += u8arr.length;
+    }
+    str(s) {
+      const b = encoder.encode(String(s));
+      this.u8(TAG_STRING);
+      this.u32(b.length);
+      this.bytes(b);
+    }
+    finish() { return this.buf.subarray(0, this.pos); }
+  }
+
+  class Reader {
+    constructor(bytes) {
+      this.buf = bytes;
+      this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      this.pos = 0;
+    }
+    need(n) {
+      if (this.pos + n > this.buf.length) throw new BridgeError('WebJSProtocolError', 'truncated request');
+    }
+    u8() { this.need(1); return this.buf[this.pos++]; }
+    u32() { this.need(4); const v = this.view.getUint32(this.pos, true); this.pos += 4; return v; }
+    i32() { this.need(4); const v = this.view.getInt32(this.pos, true); this.pos += 4; return v; }
+    f64() { this.need(8); const v = this.view.getFloat64(this.pos, true); this.pos += 8; return v; }
+    i64() { this.need(8); const v = this.view.getBigInt64(this.pos, true); this.pos += 8; return Number(v); }
+    slice(n) { this.need(n); const s = this.buf.subarray(this.pos, this.pos + n); this.pos += n; return s; }
+  }
+
+  class BridgeError extends Error {
+    constructor(name, message) {
+      super(message);
+      this.name = name;
+      this.isBridgeError = true;
+    }
+  }
+
+  function create(o = {}) {
+    const signal = o.signal || (() => false);
+    const rootGlobal = o.global || (typeof globalThis !== 'undefined' ? globalThis : self);
+    const maxHandles = o.maxHandles > 0 ? o.maxHandles : DEFAULT_MAX_HANDLES;
+    const maxEvents = o.maxEvents > 0 ? o.maxEvents : DEFAULT_MAX_EVENTS;
+
+    let semaphoreIndex = 0;
+    let epoch = 0;
+    let nextEpoch = randomEpoch();
+    let signalled = false;
+    let gone = false;
+
+    const handles = new Map();      // id -> jsValue
+    let nextHandleId = 1;
+    let totalAllocated = 0;
+    let totalReleased = 0;
+
+    // listenerId -> { target, type, fn, capture }
+    const listeners = new Map();
+    // queued events: { listenerId, eventHandle, epoch, onceFired }
+    let events = [], eventHead = 0;
+
+    // Last reply buffer waiting for WebJSPlugin.c to allocate and copy
+    let replyBytes = null;
+    let replyHandles = null;
+
+    function allocHandle(val, trackList) {
+      if (handles.size >= maxHandles) {
+        throw new BridgeError('WebJSHandleError', 'JS handle limit (' + maxHandles + ') exceeded');
+      }
+      let tries = 0;
+      while (handles.has(nextHandleId)) {
+        nextHandleId = nextHandleId >= MAX_HANDLE_ID ? 1 : nextHandleId + 1;
+        if (++tries > maxHandles + 2) {
+          throw new BridgeError('WebJSHandleError', 'no free JS handle ids');
+        }
+      }
+      const id = nextHandleId;
+      nextHandleId = nextHandleId >= MAX_HANDLE_ID ? 1 : nextHandleId + 1;
+      handles.set(id, val);
+      totalAllocated++;
+      if (trackList) trackList.push(id);
+      return id;
+    }
+
+    function resolveHandle(id, reqEpoch) {
+      if (id === 0) return rootGlobal;
+      if (reqEpoch !== epoch) {
+        throw new BridgeError('WebJSHandleError', 'stale JS handle epoch ' + reqEpoch + ' (current ' + epoch + ')');
+      }
+      if (!handles.has(id)) {
+        throw new BridgeError('WebJSHandleError', 'invalid or released JS handle ' + id);
+      }
+      return handles.get(id);
+    }
+
+    function decodeValue(r, depth = 0) {
+      if (depth > MAX_ARRAY_DEPTH) throw new BridgeError('WebJSProtocolError', 'value nesting too deep');
+      const tag = r.u8();
+      switch (tag) {
+      case TAG_NULL: return null;
+      case TAG_UNDEFINED: return undefined;
+      case TAG_FALSE: return false;
+      case TAG_TRUE: return true;
+      case TAG_INT32: return r.i32();
+      case TAG_FLOAT64: return r.f64();
+      case TAG_INT64: return r.i64();
+      case TAG_STRING: {
+        const len = r.u32();
+        return decoder.decode(r.slice(len));
+      }
+      case TAG_HANDLE: {
+        const id = r.u32();
+        const hEpoch = r.u32();
+        return resolveHandle(id, hEpoch);
+      }
+      case TAG_ARRAY: {
+        const n = r.u32();
+        if (n > MAX_ARRAY_LENGTH) throw new BridgeError('WebJSProtocolError', 'array too large: ' + n);
+        const arr = new Array(n);
+        for (let i = 0; i < n; i++) arr[i] = decodeValue(r, depth + 1);
+        return arr;
+      }
+      case TAG_BYTES: {
+        const len = r.u32();
+        return r.slice(len).slice();    // owned Uint8Array copy
+      }
+      case TAG_DICT: {
+        const n = r.u32();
+        if (n > MAX_ARRAY_LENGTH) throw new BridgeError('WebJSProtocolError', 'dictionary too large: ' + n);
+        const obj = {};
+        for (let i = 0; i < n; i++) {
+          const k = decodeValue(r, depth + 1);
+          const v = decodeValue(r, depth + 1);
+          obj[String(k)] = v;
+        }
+        return obj;
+      }
+      default:
+        throw new BridgeError('WebJSProtocolError', 'unknown value tag ' + tag);
+      }
+    }
+
+    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null) {
+      if (forceHandle && val !== null && val !== undefined && (typeof val === 'object' || typeof val === 'function')) {
+        const id = allocHandle(val, trackList);
+        w.u8(TAG_HANDLE);
+        w.u32(id);
+        w.u32(epoch);
+        return;
+      }
+      if (val === null) { w.u8(TAG_NULL); return; }
+      if (val === undefined) { w.u8(TAG_UNDEFINED); return; }
+      const t = typeof val;
+      if (t === 'boolean') { w.u8(val ? TAG_TRUE : TAG_FALSE); return; }
+      if (t === 'number') {
+        if (Number.isInteger(val) && !Object.is(val, -0)) {
+          if (val >= -2147483648 && val <= 2147483647) {
+            w.u8(TAG_INT32);
+            w.i32(val);
+            return;
+          }
+          if (Number.isSafeInteger(val)) {
+            w.u8(TAG_INT64);
+            w.i64(val);
+            return;
+          }
+        }
+        w.u8(TAG_FLOAT64);
+        w.f64(val);
+        return;
+      }
+      if (t === 'string') {
+        w.str(val);
+        return;
+      }
+      if (Array.isArray(val) && depth < MAX_ARRAY_DEPTH && val.length <= MAX_ARRAY_LENGTH) {
+        if (!seen) seen = new Set();
+        if (!seen.has(val)) {
+          seen.add(val);
+          w.u8(TAG_ARRAY);
+          w.u32(val.length);
+          for (let i = 0; i < val.length; i++) {
+            encodeValue(w, val[i], trackList, false, depth + 1, seen);
+          }
+          seen.delete(val);
+          return;
+        }
+      }
+      // Objects, functions, symbols, bigints, cyclic/deep arrays -> handle
+      const id = allocHandle(val, trackList);
+      w.u8(TAG_HANDLE);
+      w.u32(id);
+      w.u32(epoch);
+    }
+
+    function encodeError(status, name, message) {
+      const w = new Writer(64);
+      w.u8(status);
+      w.str(name || 'Error');
+      w.str(message || name || 'Error');
+      return w.finish();
+    }
+
+    function removeAllListeners() {
+      for (const entry of listeners.values()) {
+        try {
+          if (entry.target && typeof entry.target.removeEventListener === 'function') {
+            entry.target.removeEventListener(entry.type, entry.fn, entry.capture);
+          }
+        } catch (e) { /* target may already be detached */ }
+      }
+      listeners.clear();
+    }
+
+    function clearEventQueue() {
+      for (let i = eventHead; i < events.length; i++) {
+        const ev = events[i];
+        if (ev && ev.eventHandle && handles.delete(ev.eventHandle)) totalReleased++;
+      }
+      events = [];
+      eventHead = 0;
+    }
+
+    function wakeEvents() {
+      if (!semaphoreIndex || signalled || eventHead >= events.length) return;
+      signalled = true;
+      if (!signal(semaphoreIndex)) signalled = false;
+    }
+
+    function pushEvent(listenerId, ev, onceFired) {
+      if (gone || !epoch) return;
+      const queued = events.length - eventHead;
+      if (queued >= maxEvents) {
+        // Drop oldest event and release its handle to bound memory under floods
+        const dropped = events[eventHead++];
+        if (dropped && dropped.eventHandle && handles.delete(dropped.eventHandle)) totalReleased++;
+      }
+      let evHandle;
+      try {
+        evHandle = allocHandle(ev, null);
+      } catch (e) {
+        return; // handle limit hit: drop event cleanly without crashing page
+      }
+      events.push({ listenerId, eventHandle: evHandle, epoch, onceFired: onceFired ? 1 : 0 });
+      if (eventHead > 256 && eventHead * 2 > events.length) {
+        events = events.slice(eventHead);
+        eventHead = 0;
+      }
+      wakeEvents();
+    }
+
+    function registerListener(target, listenerId, flags, eventType) {
+      if (!target || typeof target.addEventListener !== 'function') {
+        throw new TypeError('target does not support addEventListener');
+      }
+      if (listeners.has(listenerId)) unregisterListener(listenerId);
+      const capture = !!(flags & 1);
+      const preventDefault = !!(flags & 2);
+      const stopPropagation = !!(flags & 4);
+      const once = !!(flags & 8);
+      const myEpoch = epoch;
+      const fn = ev => {
+        if (gone || epoch !== myEpoch || !listeners.has(listenerId)) return;
+        if (preventDefault && ev && typeof ev.preventDefault === 'function') {
+          try { ev.preventDefault(); } catch (e) {}
+        }
+        if (stopPropagation && ev && typeof ev.stopPropagation === 'function') {
+          try { ev.stopPropagation(); } catch (e) {}
+        }
+        if (once) {
+          listeners.delete(listenerId);
+        }
+        pushEvent(listenerId, ev, once);
+      };
+      listeners.set(listenerId, { target, type: eventType, fn, capture });
+      target.addEventListener(eventType, fn, once ? { capture, once: true } : capture);
+      return true;
+    }
+
+    function unregisterListener(listenerId) {
+      const entry = listeners.get(listenerId);
+      if (!entry) return false;
+      listeners.delete(listenerId);
+      try {
+        if (entry.target && typeof entry.target.removeEventListener === 'function') {
+          entry.target.removeEventListener(entry.type, entry.fn, entry.capture);
+        }
+      } catch (e) {}
+      return true;
+    }
+
+    function execute(bytes) {
+      const r = new Reader(bytes);
+      const op = r.u8();
+      const reqEpoch = r.u32();
+      const targetId = r.u32();
+
+      if (!epoch || reqEpoch !== epoch) {
+        throw new BridgeError('WebJSHandleError', 'stale or unopened JS bridge epoch');
+      }
+
+      if (op === OP_STATS) {
+        return { value: [handles.size, listeners.size, events.length - eventHead, totalAllocated, totalReleased, epoch], forceHandle: false };
+      }
+      if (op === OP_REMOVE_LISTENER) {
+        const listenerId = r.u32();
+        return { value: unregisterListener(listenerId), forceHandle: false };
+      }
+      if (op === OP_EVAL) {
+        const code = decodeValue(r);
+        // Indirect eval runs in global scope
+        return { value: (0, eval)(String(code)), forceHandle: false };
+      }
+
+      const target = resolveHandle(targetId, reqEpoch);
+
+      switch (op) {
+      case OP_GET: {
+        const prop = decodeValue(r);
+        return { value: target[prop], forceHandle: false };
+      }
+      case OP_SET: {
+        const prop = decodeValue(r);
+        const val = decodeValue(r);
+        target[prop] = val;
+        return { value: null, forceHandle: false };
+      }
+      case OP_DELETE: {
+        const prop = decodeValue(r);
+        return { value: delete target[prop], forceHandle: false };
+      }
+      case OP_HAS: {
+        const prop = decodeValue(r);
+        return { value: prop in Object(target), forceHandle: false };
+      }
+      case OP_CALL_METHOD: {
+        const name = decodeValue(r);
+        const argc = r.u32();
+        if (argc > 1024) throw new BridgeError('WebJSProtocolError', 'too many arguments: ' + argc);
+        const args = new Array(argc);
+        for (let i = 0; i < argc; i++) args[i] = decodeValue(r);
+        const fn = target[name];
+        if (typeof fn !== 'function') {
+          throw new TypeError(String(name) + ' is not a function');
+        }
+        return { value: Reflect.apply(fn, target, args), forceHandle: false };
+      }
+      case OP_APPLY: {
+        const thisArg = decodeValue(r);
+        const argc = r.u32();
+        if (argc > 1024) throw new BridgeError('WebJSProtocolError', 'too many arguments: ' + argc);
+        const args = new Array(argc);
+        for (let i = 0; i < argc; i++) args[i] = decodeValue(r);
+        if (typeof target !== 'function') {
+          throw new TypeError('target is not a function');
+        }
+        return { value: Reflect.apply(target, thisArg, args), forceHandle: false };
+      }
+      case OP_NEW: {
+        const argc = r.u32();
+        if (argc > 1024) throw new BridgeError('WebJSProtocolError', 'too many arguments: ' + argc);
+        const args = new Array(argc);
+        for (let i = 0; i < argc; i++) args[i] = decodeValue(r);
+        if (typeof target !== 'function') {
+          throw new TypeError('target is not a constructor');
+        }
+        return { value: Reflect.construct(target, args), forceHandle: true };
+      }
+      case OP_SAME: {
+        const otherId = r.u32();
+        const other = resolveHandle(otherId, reqEpoch);
+        return { value: target === other, forceHandle: false };
+      }
+      case OP_TYPEOF:
+        return { value: typeof target, forceHandle: false };
+      case OP_INSTANCEOF: {
+        const ctorId = r.u32();
+        const ctor = resolveHandle(ctorId, reqEpoch);
+        return { value: target instanceof ctor, forceHandle: false };
+      }
+      case OP_KEYS:
+        return { value: Object.keys(target), forceHandle: false };
+      case OP_DNU1: {
+        const name = decodeValue(r);
+        const arg = decodeValue(r);
+        const prop = target[name];
+        if (typeof prop === 'function') {
+          return { value: Reflect.apply(prop, target, [arg]), forceHandle: false };
+        }
+        target[name] = arg;
+        return { value: arg, forceHandle: false };
+      }
+      case OP_TO_STRING:
+        return { value: String(target), forceHandle: false };
+      case OP_AS_BYTES: {
+        let u8;
+        if (target instanceof ArrayBuffer) u8 = new Uint8Array(target);
+        else if (ArrayBuffer.isView(target)) u8 = new Uint8Array(target.buffer, target.byteOffset, target.byteLength);
+        else throw new TypeError('value is not an ArrayBuffer or TypedArray');
+        return { value: u8, forceHandle: false, rawBytes: true };
+      }
+      case OP_ADD_LISTENER: {
+        const listenerId = r.u32();
+        const flags = r.u8();
+        const eventType = String(decodeValue(r));
+        return { value: registerListener(target, listenerId, flags, eventType), forceHandle: false };
+      }
+      default:
+        throw new BridgeError('WebJSProtocolError', 'unknown op ' + op);
+      }
+    }
+
+    function dropReply() {
+      if (replyHandles) {
+        for (const id of replyHandles) {
+          if (handles.delete(id)) totalReleased++;
+        }
+      }
+      replyBytes = null;
+      replyHandles = null;
+    }
+
+    const service = {
+      get isAvailable() { return !gone; },
+      get epoch() { return epoch; },
+      get handleCount() { return handles.size; },
+      get listenerCount() { return listeners.size; },
+      get queuedEventCount() { return events.length - eventHead; },
+      get totalAllocated() { return totalAllocated; },
+      get totalReleased() { return totalReleased; },
+      get gone() { return gone; },
+
+      // ---- Primitives (WebJSPlugin.c): synchronous, never throw
+
+      open(semIdx) {
+        if (gone) return 0;
+        dropReply();
+        removeAllListeners();
+        clearEventQueue();
+        handles.clear();
+        semaphoreIndex = semIdx | 0;
+        signalled = false;
+        if (!semaphoreIndex) {
+          epoch = 0;
+          return 1;
+        }
+        nextEpoch = nextEpoch >= MAX_EPOCH ? 1 : nextEpoch + 1;
+        epoch = nextEpoch;
+        return epoch;
+      },
+
+      invoke(reqView) {
+        if (gone) return -2;
+        dropReply();
+        const minted = [];
+        try {
+          const res = execute(reqView);
+          const w = new Writer(64);
+          w.u8(STATUS_OK);
+          if (res.rawBytes) {
+            w.u8(TAG_BYTES);
+            w.u32(res.value.length);
+            w.bytes(res.value);
+          } else {
+            encodeValue(w, res.value, minted, res.forceHandle);
+          }
+          replyBytes = w.finish();
+          replyHandles = minted.length ? minted : null;
+          return replyBytes.length;
+        } catch (e) {
+          // Release any handles minted before the exception
+          for (const id of minted) {
+            if (handles.delete(id)) totalReleased++;
+          }
+          const isBridge = !!(e && e.isBridgeError);
+          const name = (e && e.name) ? String(e.name) : (isBridge ? 'WebJSError' : 'Error');
+          const msg = (e && e.message !== undefined && e.message !== '') ? String(e.message) : String(e);
+          replyBytes = encodeError(isBridge ? STATUS_BRIDGE_ERROR : STATUS_JS_ERROR, name, msg);
+          replyHandles = null;
+          return replyBytes.length;
+        }
+      },
+
+      copyReply(destView) {
+        if (!replyBytes || !destView || destView.length < replyBytes.length) {
+          dropReply();
+          return -1;
+        }
+        const len = replyBytes.length;
+        destView.set(replyBytes, 0);
+        replyBytes = null;
+        replyHandles = null;
+        return len;
+      },
+
+      dropReply,
+
+      release(handleId, reqEpoch) {
+        if (gone || !epoch || reqEpoch !== epoch || handleId <= 0) return 0;
+        if (!handles.delete(handleId)) return 0;
+        totalReleased++;
+        return 1;
+      },
+
+      nextEventSize() {
+        if (gone || !semaphoreIndex || eventHead >= events.length) {
+          signalled = false;
+          return -1;
+        }
+        return EVENT_RECORD_SIZE;
+      },
+
+      nextEvent(destView) {
+        if (gone || !semaphoreIndex || eventHead >= events.length) return -1;
+        const ev = events[eventHead++];
+        if (eventHead === events.length) { events = []; eventHead = 0; }
+        else if (eventHead > 256 && eventHead * 2 > events.length) {
+          events = events.slice(eventHead);
+          eventHead = 0;
+        }
+        if (!destView || destView.length < EVENT_RECORD_SIZE) {
+          if (ev.eventHandle && handles.delete(ev.eventHandle)) totalReleased++;
+          return -1;
+        }
+        const v = new DataView(destView.buffer, destView.byteOffset, destView.byteLength);
+        v.setUint32(0, ev.listenerId >>> 0, true);
+        v.setUint32(4, ev.eventHandle >>> 0, true);
+        v.setUint32(8, ev.epoch >>> 0, true);
+        destView[12] = ev.onceFired & 1;
+        return EVENT_RECORD_SIZE;
+      },
+
+      dropNextEvent() {
+        if (gone || !semaphoreIndex || eventHead >= events.length) return 0;
+        const ev = events[eventHead++];
+        if (eventHead === events.length) { events = []; eventHead = 0; }
+        if (ev && ev.eventHandle && handles.delete(ev.eventHandle)) totalReleased++;
+        return 1;
+      },
+
+      // ---- pharoHost service interface
+      networkOff() {},
+      shutdown() {
+        if (gone) return;
+        gone = true;
+        dropReply();
+        removeAllListeners();
+        clearEventQueue();
+        handles.clear();
+        semaphoreIndex = 0;
+        epoch = 0;
+        signalled = false;
+      },
+    };
+    return service;
+  }
+
+  return {
+    create,
+    TAG_NULL, TAG_UNDEFINED, TAG_FALSE, TAG_TRUE, TAG_INT32, TAG_FLOAT64,
+    TAG_STRING, TAG_HANDLE, TAG_ARRAY, TAG_BYTES, TAG_INT64, TAG_DICT,
+    OP_GET, OP_SET, OP_DELETE, OP_HAS, OP_CALL_METHOD, OP_APPLY, OP_NEW,
+    OP_EVAL, OP_SAME, OP_TYPEOF, OP_INSTANCEOF, OP_KEYS, OP_DNU1,
+    OP_TO_STRING, OP_AS_BYTES, OP_ADD_LISTENER, OP_REMOVE_LISTENER, OP_STATS,
+    STATUS_OK, STATUS_JS_ERROR, STATUS_BRIDGE_ERROR, EVENT_RECORD_SIZE,
+  };
+})();
+
+// Opt-in only: Workers (Console, World, Notebook) and CLI never set enableWebJS.
+if (typeof Module !== 'undefined' && Module['pharoHost'] && Module['enableWebJS']) {
+  const opts = typeof Module['enableWebJS'] === 'object' ? Object.assign({}, Module['enableWebJS']) : {};
+  opts.signal = index => Module['pharoHost'].signal(index);
+  Module['webJS'] = PharoWebJS.create(opts);
+  Module['pharoHost'].add(Module['webJS']);
+}

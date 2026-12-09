@@ -333,7 +333,8 @@ set(PHARO_WASM_HOST_SCRIPTS
     ${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/host-events.js
     ${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/web-fetch.js
     ${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/web-socket.js
-    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/web-channel.js)
+    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/web-channel.js
+    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/web-js.js)
 foreach(script IN LISTS PHARO_WASM_HOST_SCRIPTS)
     list(APPEND PHARO_WASM_LINK_FLAGS --pre-js ${script})
 endforeach()

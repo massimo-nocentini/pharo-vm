@@ -912,13 +912,18 @@
 
     reportProgress('boot', 1, 1);
 
+    const enableBridge = o.bridge !== false;
     const moduleConfig = Object.assign({}, o.config);
     if (o.network === false) moduleConfig.hostNetwork = false;
     if (displayCtl) moduleConfig.webDisplay = displayCtl.display;
+    if (enableBridge) {
+      moduleConfig.enableWebJS = typeof o.bridge === 'object' ? o.bridge : true;
+    }
 
     const drv = await Driver.start(createModule, {
       args,
       channel: o.channel !== false ? (typeof o.channel === 'string' ? o.channel : true) : false,
+      bridge: enableBridge ? (typeof o.bridge === 'string' ? o.bridge : true) : false,
       files: memFiles,
       cwd: o.cwd || DIR,
       env,
@@ -1024,6 +1029,7 @@
       get exitedCode() { return exitedCode; },
       get crashed() { return crashedError; },
       get channel() { return channel; },
+      get bridge() { return drv.bridge; },
       get display() { return displayCtl ? displayCtl.display : null; },
       get canvas() { return displayCtl ? displayCtl.canvas : null; },
       get driver() { return drv; },

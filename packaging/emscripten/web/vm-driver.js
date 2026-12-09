@@ -126,10 +126,24 @@
   // The image side of the command channel (host/web-channel.js), loaded at
   // every boot of every mode by vm-worker.js (start's option channel)
   const CHANNEL_FILE = '/pharo/st/web-channel.st';
+  // The image side of the main-thread JavaScript/DOM bridge (host/web-js.js),
+  // loaded opt-in by PharoEmbed (start's option bridge)
+  const BRIDGE_FILE = '/pharo/st/web-js.st';
 
   // The path of the loader of the channel's file: next to it, *-boot.st
   function channelLoaderPath(file) {
     return file.replace(/(\.st)?$/, '-boot.st');
+  }
+
+  function bridgeLoader(file) {
+    const path = "'" + file.replace(/'/g, "''") + "'";
+    return [
+      '"The loader of ' + file.replace(/"/g, '') + ', written by vm-driver.js (bridgeLoader)"',
+      '[ ((Smalltalk at: #WebJS ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
+      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebJS) stampFile: ' + path + ' ] ]',
+      '\ton: Error',
+      "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebJS: the JS bridge was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. error return: nil ]",
+    ].join('\n').replace(/!/g, '!!') + '!\n';
   }
 
   // The loader of the channel's file (chunk format): WebChannel class>>#load:
@@ -315,6 +329,16 @@
         args = withChannel(args, loader);
       }
     }
+    // Bridge loader goes before the channel loader so WebJS / JSObject are
+    // ready as soon as whenOpen() resolves on the command channel.
+    if (o.bridge) {
+      const file = typeof o.bridge === 'string' ? o.bridge : BRIDGE_FILE;
+      if (files.some(f => f.path === file && !f.dir)) {
+        const loader = channelLoaderPath(file);
+        files = files.filter(f => f.path !== loader).concat([{ path: loader, data: bridgeLoader(file) }]);
+        args = withChannel(args, loader);
+      }
+    }
     const opts = Object.assign({}, o.config, {
       arguments: args.slice(),          // (main() puts thisProgram in front)
       thisProgram: o.thisProgram || '/pharo/pharo',
@@ -460,6 +484,9 @@
       // web/channel-client.js speaks JSON over it.  The image opens it when
       // it loads st/web-channel.st (option channel) or saved it
       get channel() { return M.webChannel || null; },
+      // the main-thread JavaScript/DOM bridge (host/web-js.js; experimental),
+      // null unless explicitly enabled via config.enableWebJS
+      get bridge() { return M.webJS || null; },
       // the arguments the VM got (with the channel's loader, see withChannel)
       get args() { return args.slice(); },
       get FS() { return M.FS; },
@@ -475,5 +502,5 @@
     return all;
   }
 
-  return { start, vmArgs, withChannel, channelLoader, channelLoaderPath, CHANNEL_FILE, RUNNING, WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED };
+  return { start, vmArgs, withChannel, channelLoader, channelLoaderPath, bridgeLoader, CHANNEL_FILE, BRIDGE_FILE, RUNNING, WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED };
 });
