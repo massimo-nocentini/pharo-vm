@@ -72,6 +72,24 @@
     return null;
   }
 
+  function getDisplayLib(o) {
+    if (o && o.PharoDisplay) return o.PharoDisplay;
+    if (root && root.PharoDisplay) return root.PharoDisplay;
+    if (typeof require === 'function') {
+      try { return require('./display-worker.js'); } catch (e) { return null; }
+    }
+    return null;
+  }
+
+  function getKeymapLib(o) {
+    if (o && o.PharoKeymap) return o.PharoKeymap;
+    if (root && root.PharoKeymap) return root.PharoKeymap;
+    if (typeof require === 'function') {
+      try { return require('./keymap.js'); } catch (e) { return null; }
+    }
+    return null;
+  }
+
   function resolveUrl(rel, base) {
     if (!rel) return base || '';
     if (/^(https?:|blob:|data:|\/)/i.test(rel)) return rel;
@@ -305,6 +323,425 @@
     return { schedule, later, cancel, resetBurst, close };
   }
 
+  // Main-thread display & input controller:
+  // Renders WebDisplayPlugin frames directly onto an HTMLCanvasElement via 2D
+  // putImageData (no OffscreenCanvas transfer needed) and forwards scoped
+  // pointer, wheel, keyboard, IME, paste, focus and resize events.
+  function createMainThreadDisplay(o, stats) {
+    const Display = getDisplayLib(o);
+    if (!Display) throw new Error('PharoEmbed: PharoDisplay (display-worker.js) is not loaded');
+    const Keymap = getKeymapLib(o);
+
+    // Event record types matching OSWebDriver (packaging/emscripten/st/OSWindow-Web)
+    const MOVE = 1, PRESS = 2, RELEASE = 3, WHEEL = 4, KEY_DOWN = 5, KEY_UP = 6, TEXT = 7, FOCUS = 9;
+    const RESIZE_MS = 100, PASTE_MS = 200;
+    const NOTCH = 40, LINE = NOTCH / 3, PAGE = 800;
+    const BUTTONS = [[1, 1], [2, 2], [4, 3]];
+
+    const container = o.container || null;
+    let canvas = o.canvas || null;
+    let createdCanvas = false;
+    let sink = null;
+    let drv = null;
+    let disposed = false;
+    let framed = false;
+    let focused = false;
+    let staleClipboard = false;
+    let moveFrame = 0, moveMods = 0, resizeTimer = 0;
+    let pendingPaste = null;
+    let sentSize = null;
+    let resizeObserver = null;
+    let dprQuery = null;
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const sig = ac ? { signal: ac.signal } : undefined;
+    const pointer = { x: 0, y: 0, buttons: 0 };
+    const held = new Map();
+    const cursors = new Map();
+    const OS = Keymap ? Keymap.platform() : 'other';
+
+    if (!canvas && container && typeof document !== 'undefined') {
+      canvas = document.createElement('canvas');
+      canvas.setAttribute('aria-label', o.ariaLabel || 'Pharo world');
+      canvas.style.display = 'block';
+      canvas.style.width = o.width ? o.width + 'px' : '100%';
+      canvas.style.height = o.height ? o.height + 'px' : '100%';
+      canvas.style.cursor = 'default';
+      canvas.tabIndex = -1;
+      container.appendChild(canvas);
+      createdCanvas = true;
+    }
+
+    if (canvas && typeof document !== 'undefined') {
+      sink = document.createElement('textarea');
+      sink.setAttribute('aria-label', o.ariaLabel || 'Pharo keyboard input');
+      sink.setAttribute('autocomplete', 'off');
+      sink.setAttribute('autocorrect', 'off');
+      sink.setAttribute('autocapitalize', 'off');
+      sink.spellcheck = false;
+      sink.tabIndex = -1;
+      Object.assign(sink.style, {
+        position: 'fixed',
+        top: '0',
+        left: '-9999px',
+        width: '1px',
+        height: '1px',
+        opacity: '0',
+        padding: '0',
+        border: '0',
+        overflow: 'hidden',
+        resize: 'none',
+      });
+      (container || canvas.parentNode || document.body).appendChild(sink);
+    }
+
+    const ratio = () => (typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1);
+    const measureSize = () => {
+      const el = container || canvas;
+      const w = o.width || (el && el.clientWidth) || (canvas && canvas.width) || 800;
+      const h = o.height || (el && el.clientHeight) || (canvas && canvas.height) || 600;
+      return { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) };
+    };
+
+    function fnv(bytes) {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193);
+      return (h >>> 0).toString(16);
+    }
+
+    function applyCursor(m) {
+      if (o.onCursor) { o.onCursor(m); return; }
+      if (!canvas || typeof document === 'undefined') return;
+      const { rgba, width, height, hotX, hotY } = m;
+      const bytes = new Uint8Array(rgba);
+      const key = width + 'x' + height + '@' + hotX + ',' + hotY + ':' + fnv(bytes);
+      let css = cursors.get(key);
+      if (!css) {
+        let visible = false;
+        for (let i = 3; i < bytes.length; i += 4) if (bytes[i]) { visible = true; break; }
+        if (!width || !height || width > 128 || height > 128) css = 'default';
+        else if (!visible) css = 'none';
+        else {
+          const c = document.createElement('canvas');
+          c.width = width;
+          c.height = height;
+          c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+          css = 'url(' + c.toDataURL('image/png') + ') ' + hotX + ' ' + hotY + ', default';
+        }
+        if (cursors.size >= 64) cursors.delete(cursors.keys().next().value);
+        cursors.set(key, css);
+      }
+      canvas.style.cursor = css;
+    }
+
+    function writeClipboard(text) {
+      if (o.onClipboard) { o.onClipboard(text); return; }
+      try {
+        if (typeof navigator === 'undefined' || !navigator.clipboard || !navigator.clipboard.writeText) {
+          staleClipboard = true;
+          return;
+        }
+        navigator.clipboard.writeText(String(text).replace(/\r\n?/g, '\n'))
+          .then(() => { staleClipboard = false; }, () => { staleClipboard = true; });
+      } catch (e) { staleClipboard = true; }
+    }
+
+    function focusSink() {
+      if (sink && typeof document !== 'undefined' && document.activeElement !== sink) {
+        sink.focus({ preventScroll: true });
+      }
+    }
+
+    // Safely forward a display message to PharoDisplay.handle() between slices
+    function deliver(msg) {
+      if (disposed || !drv || drv.dead) return;
+      if (drv.inSlice) {
+        Promise.resolve().then(() => { if (!disposed && drv && !drv.dead) display.handle(msg, drv); });
+      } else {
+        display.handle(msg, drv);
+      }
+    }
+
+    const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const live = () => !disposed && !!drv && !drv.dead && framed;
+
+    function sendEvent(rec) {
+      if (!drv || drv.dead || disposed) return;
+      deliver({ kind: 'event', event: rec });
+    }
+
+    function record(type, a = 0, c = 0, d = 0, mods = 0) {
+      if (!live()) return;
+      sendEvent([type, Math.round(now()) | 0, pointer.x, pointer.y, a, mods | (pointer.buttons << 8), c, d]);
+    }
+
+    function flushMove() {
+      if (!moveFrame) return;
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
+      record(MOVE, 0, 0, 0, moveMods);
+    }
+
+    function moveTo(x, y, mods) {
+      if (x === pointer.x && y === pointer.y) return;
+      pointer.x = x;
+      pointer.y = y;
+      moveMods = mods;
+      if (!moveFrame && typeof requestAnimationFrame === 'function') {
+        moveFrame = requestAnimationFrame(() => { moveFrame = 0; record(MOVE, 0, 0, 0, moveMods); });
+      } else if (!moveFrame) {
+        record(MOVE, 0, 0, 0, moveMods);
+      }
+    }
+
+    function positionOf(e) {
+      const r = canvas.getBoundingClientRect();
+      return [Math.round(e.clientX - r.left), Math.round(e.clientY - r.top)];
+    }
+
+    function onPointer(e) {
+      if (!live() || !Keymap) return;
+      const [x, y] = positionOf(e), mods = Keymap.modifiers(e, OS), b = Keymap.buttons(e.buttons);
+      moveTo(x, y, mods);
+      if (b === pointer.buttons) return;
+      flushMove();
+      for (const [mask, n] of BUTTONS) {
+        if ((b & mask) && !(pointer.buttons & mask)) {
+          pointer.buttons |= mask;
+          record(PRESS, n, 0, 0, mods);
+        } else if (!(b & mask) && (pointer.buttons & mask)) {
+          pointer.buttons &= ~mask;
+          record(RELEASE, n, 0, 0, mods);
+        }
+      }
+    }
+
+    function releaseButtons() {
+      flushMove();
+      for (const [mask, n] of BUTTONS) {
+        if (!(pointer.buttons & mask)) continue;
+        pointer.buttons &= ~mask;
+        record(RELEASE, n);
+      }
+    }
+
+    function sendKey(type, k, repeat) {
+      record(type, k.sym, k.scan, repeat ? 1 : 0, k.mods);
+    }
+
+    function flushPaste(drop) {
+      if (!pendingPaste) return;
+      const { k, repeat, timer } = pendingPaste;
+      pendingPaste = null;
+      clearTimeout(timer);
+      if (!drop) sendKey(KEY_DOWN, k, repeat);
+    }
+
+    function releaseAll(notify) {
+      flushPaste(true);
+      flushMove();
+      for (const k of held.values()) sendKey(KEY_UP, Object.assign({}, k, { mods: 0 }), false);
+      held.clear();
+      releaseButtons();
+      if (notify) record(FOCUS, 0);
+    }
+
+    function sendSize(w, h, dpr) {
+      if (disposed || !drv || drv.dead) return;
+      const measured = (w && h) ? { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) } : measureSize();
+      const r = dpr > 0 ? dpr : ratio();
+      const pixelWidth = Math.max(1, Math.round(measured.width * r));
+      const pixelHeight = Math.max(1, Math.round(measured.height * r));
+      if (sentSize && sentSize.width === measured.width && sentSize.height === measured.height &&
+          sentSize.pixelWidth === pixelWidth && sentSize.pixelHeight === pixelHeight) return;
+      sentSize = { width: measured.width, height: measured.height, pixelWidth, pixelHeight };
+      deliver({ kind: 'resize', width: measured.width, height: measured.height, pixelWidth, pixelHeight });
+    }
+
+    const display = Display.create({ canvas }, m => {
+      if (disposed || !m || m.type !== 'display') return;
+      switch (m.kind) {
+      case 'frame': {
+        const t = now();
+        stats.frames++;
+        stats.lastFrameAt = t;
+        if (!framed) {
+          framed = true;
+          stats.firstFrameAt = t;
+          stats.firstFrameSize = [m.width, m.height];
+          if (sink) sink.tabIndex = 0;
+        }
+        if (o.onFrame) o.onFrame(m);
+        break;
+      }
+      case 'displayOpen':
+      case 'title':
+        if (o.onTitle) o.onTitle(m.title);
+        break;
+      case 'cursor':
+        applyCursor(m);
+        break;
+      case 'clipboardSet':
+        writeClipboard(m.text);
+        break;
+      case 'focus':
+        if (o.autoFocus) focusSink();
+        break;
+      }
+    });
+
+    // Wire scoped DOM input listeners when running in a browser with a canvas
+    if (canvas && Keymap && typeof window !== 'undefined') {
+      const add = (el, type, fn, opts) => {
+        const merged = opts ? Object.assign({}, opts, sig) : sig;
+        el.addEventListener(type, fn, merged);
+      };
+      add(canvas, 'pointerdown', e => {
+        e.preventDefault();
+        focusSink();
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+        onPointer(e);
+      });
+      add(canvas, 'pointermove', onPointer);
+      add(canvas, 'pointerup', onPointer);
+      add(canvas, 'pointercancel', () => releaseButtons());
+      add(canvas, 'mousedown', e => e.preventDefault());
+      add(canvas, 'contextmenu', e => e.preventDefault());
+      add(canvas, 'focus', focusSink);
+      add(canvas, 'blur', e => {
+        if (e.relatedTarget === sink || e.relatedTarget === canvas) return;
+        releaseAll(focused);
+        focused = false;
+      });
+
+      let wheelX = 0, wheelY = 0;
+      add(canvas, 'wheel', e => {
+        e.preventDefault();
+        if (!live()) return;
+        const unit = e.deltaMode === 1 ? LINE : e.deltaMode === 2 ? PAGE : 1;
+        wheelX += e.deltaX * unit;
+        wheelY += e.deltaY * unit;
+        const nx = Math.trunc(wheelX / NOTCH), ny = Math.trunc(wheelY / NOTCH);
+        if (!nx && !ny) return;
+        wheelX -= nx * NOTCH;
+        wheelY -= ny * NOTCH;
+        const [x, y] = positionOf(e), mods = Keymap.modifiers(e, OS);
+        moveTo(x, y, mods);
+        flushMove();
+        record(WHEEL, 0, nx, -ny, mods);
+      }, { passive: false });
+
+      if (sink) {
+        // Scoped keyboard handling: only when the embedded sink has focus,
+        // leaving ordinary inputs/buttons on the host page untouched.
+        add(sink, 'keydown', e => {
+          if (!live()) return;
+          if (e.isComposing || e.keyCode === 229) return;
+          const k = Keymap.key(e, OS);
+          if (!k.sym && !k.text) return;
+          if (k.prevent) e.preventDefault();
+          held.set(e.code || e.key, k);
+          flushMove();
+          flushPaste();
+          if (k.paste) {
+            pendingPaste = { k, repeat: e.repeat, timer: setTimeout(() => flushPaste(), PASTE_MS) };
+            return;
+          }
+          sendKey(KEY_DOWN, k, e.repeat);
+          if (k.text) record(TEXT, 0, k.text, 0, k.mods);
+        });
+        add(sink, 'keyup', e => {
+          const id = e.code || e.key;
+          if (!held.has(id) && document.activeElement !== sink) return;
+          held.delete(id);
+          if (!live()) return;
+          const k = Keymap.key(e, OS);
+          if (k.prevent) e.preventDefault();
+          flushPaste();
+          sendKey(KEY_UP, k, false);
+        });
+        add(sink, 'paste', e => {
+          e.preventDefault();
+          const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+          if (text && live() && !staleClipboard) deliver({ kind: 'clipboard', text });
+          flushPaste();
+        });
+        const typed = () => {
+          const text = sink.value;
+          sink.value = '';
+          if (!live()) return;
+          for (const ch of text) {
+            const c = ch.codePointAt(0);
+            if (c >= 32 && c !== 127) record(TEXT, 0, c);
+          }
+        };
+        add(sink, 'input', e => { if (!e.isComposing) typed(); });
+        add(sink, 'compositionend', typed);
+        add(sink, 'focus', () => {
+          if (focused) return;
+          focused = true;
+          record(FOCUS, 1);
+        });
+        add(sink, 'blur', e => {
+          if (e.relatedTarget === sink || e.relatedTarget === canvas) return;
+          releaseAll(focused);
+          focused = false;
+        });
+      }
+
+      add(window, 'blur', () => { staleClipboard = false; });
+
+      if (typeof ResizeObserver === 'function' && (container || canvas)) {
+        let observed = false;
+        resizeObserver = new ResizeObserver(() => {
+          clearTimeout(resizeTimer);
+          if (!observed) { observed = true; sendSize(); }
+          else resizeTimer = setTimeout(() => sendSize(), RESIZE_MS);
+        });
+        resizeObserver.observe(container || canvas);
+      }
+
+      if (typeof matchMedia === 'function') {
+        const watchDpr = () => {
+          if (disposed) return;
+          const r = ratio();
+          dprQuery = matchMedia('(resolution: ' + r + 'dppx)');
+          dprQuery.addEventListener('change', () => { watchDpr(); sendSize(); }, Object.assign({ once: true }, sig));
+        };
+        watchDpr();
+      }
+    }
+
+    function attach(driver) {
+      drv = driver;
+      display.handle({ kind: 'attach' }, drv);
+      const { width, height } = measureSize();
+      const r = ratio();
+      if (canvas) {
+        canvas.width = Math.max(1, Math.round(width * r));
+        canvas.height = Math.max(1, Math.round(height * r));
+      }
+      sendSize(width, height, r);
+    }
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearTimeout(resizeTimer);
+      flushPaste(true);
+      if (moveFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveFrame);
+      moveFrame = 0;
+      if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+      if (ac) ac.abort();
+      held.clear();
+      cursors.clear();
+      if (sink && sink.parentNode) sink.parentNode.removeChild(sink);
+      sink = null;
+      if (createdCanvas && canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
+      else if (canvas) canvas.style.cursor = '';
+    }
+
+    return { display, canvas, attach, sendEvent, sendSize, focus: focusSink, dispose };
+  }
   // Pick a catalog entry from manifest by id or default
   function selectCatalogEntry(manifest, imageId, catalogLib) {
     if (catalogLib && catalogLib.find && catalogLib.defaultEntry) {
@@ -435,13 +872,13 @@
     }
 
     // 4. Determine mode & arguments
-    const hasDisplay = !!(o.canvas || o.container);
+    const hasDisplay = !!(o.canvas || o.container || o.display);
     const mode = o.mode || (hasDisplay ? 'world' : 'headless');
     const vmMode = mode === 'world' ? 'world' : mode === 'notebook' ? 'notebook' : 'console';
     const args = o.args ? o.args.slice() : Driver.vmArgs(vmMode);
     const env = Object.assign({ HOME }, o.env || {});
 
-    // 5. Create main-thread scheduler & stats
+    // 5. Create main-thread scheduler, display (if requested) & stats
     const stats = {
       slices: 0,
       maxSliceMs: 0,
@@ -452,6 +889,7 @@
       firstFrameSize: null,
       startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     };
+    const displayCtl = hasDisplay ? createMainThreadDisplay(o, stats) : null;
     const scheduler = createMainThreadScheduler({
       schedule: o.schedule,
       later: o.later,
@@ -476,6 +914,7 @@
 
     const moduleConfig = Object.assign({}, o.config);
     if (o.network === false) moduleConfig.hostNetwork = false;
+    if (displayCtl) moduleConfig.webDisplay = displayCtl.display;
 
     const drv = await Driver.start(createModule, {
       args,
@@ -521,8 +960,11 @@
 
     if (!drv) {
       scheduler.close();
+      if (displayCtl) displayCtl.dispose();
       throw new Error('PharoEmbed: the VM failed to start' + (crashedError ? ': ' + crashedError.message : ''));
     }
+
+    if (displayCtl) displayCtl.attach(drv);
 
     const channel = Channel.overDriver(drv);
 
@@ -549,12 +991,22 @@
         if (disposed) return;
         disposed = true;
         handle.stop();
+        if (displayCtl) displayCtl.dispose();
       },
       feed(data) {
         drv.feed(data);
       },
       eof() {
         drv.eof();
+      },
+      sendEvent(rec) {
+        if (displayCtl) displayCtl.sendEvent(rec);
+      },
+      resize(width, height, dpr) {
+        if (displayCtl) displayCtl.sendSize(width, height, dpr);
+      },
+      focus() {
+        if (displayCtl) displayCtl.focus();
       },
       setSliceMs(ms) {
         const n = Number(ms);
@@ -572,6 +1024,8 @@
       get exitedCode() { return exitedCode; },
       get crashed() { return crashedError; },
       get channel() { return channel; },
+      get display() { return displayCtl ? displayCtl.display : null; },
+      get canvas() { return displayCtl ? displayCtl.canvas : null; },
       get driver() { return drv; },
       get module() { return drv.module; },
       get FS() { return drv.FS; },

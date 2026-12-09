@@ -187,6 +187,72 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
       vm2.dispose();
     }
   });
+
+  await check('PharoEmbed (M2): display framebuffer, resize, blit/present, and input events', async () => {
+    const frames = [];
+    const titles = [];
+    const vm = await startEmbedded({
+      mode: 'headless',
+      display: true,
+      width: 320,
+      height: 200,
+      onFrame(m) { frames.push(m); },
+      onTitle(t) { titles.push(t); },
+    });
+    try {
+      await vm.whenOpen(60000);
+      assert.ok(vm.display, 'display controller created');
+      // Exercise WebDisplayPlugin primitives from Smalltalk through PharoEmbed's main-thread display
+      const avail = await vm.call('eval', `
+        | cls |
+        cls := (Object << #EmbedDisplayProbe package: 'EmbedDisplayProbe') install.
+        cls class compile: 'isAvailable <primitive: #primitiveWebDisplayIsAvailable module: #WebDisplayPlugin> ^ false'.
+        cls class compile: 'canvasExtent <primitive: #primitiveWebCanvasExtent module: #WebDisplayPlugin> ^ nil'.
+        cls class compile: 'setTitle: bytes <primitive: #primitiveWebSetTitle module: #WebDisplayPlugin> ^ nil'.
+        cls class compile: 'blit: bits w: w h: h d: d l: l t: t r: r b: b <primitive: #primitiveWebBlit module: #WebDisplayPlugin> ^ nil'.
+        cls class compile: 'present <primitive: #primitiveWebPresent module: #WebDisplayPlugin> ^ nil'.
+        cls class compile: 'nextEvent: buf <primitive: #primitiveWebNextEvent module: #WebDisplayPlugin> ^ false'.
+        { cls isAvailable. cls canvasExtent x. cls canvasExtent y }
+      `);
+      assert.deepEqual(avail, [true, 320, 200]);
+
+      // Blit a solid red pixel block (0xFFFF0000 -> RGBA FF 00 00 FF) and present
+      await vm.call('eval', `
+        | bits |
+        EmbedDisplayProbe setTitle: 'Embedded Pharo' utf8Encoded.
+        bits := Bitmap new: 16 * 16 withAll: 16rFFFF0000.
+        EmbedDisplayProbe blit: bits w: 16 h: 16 d: 32 l: 0 t: 0 r: 16 b: 16.
+        EmbedDisplayProbe present.
+        true
+      `);
+      assert.equal(titles[0], 'Embedded Pharo');
+      assert.ok(frames.length >= 1, 'onFrame called: ' + frames.length);
+      assert.equal(vm.stats.frames >= 1, true);
+      assert.equal(vm.display.frame.width, 16);
+      assert.equal(vm.display.frame.height, 16);
+      // Pixel 0 should be RGBA (255, 0, 0, 255)
+      assert.deepEqual([...vm.display.frame.data.slice(0, 4)], [255, 0, 0, 255]);
+
+      // Push a synthetic mouse press event and read it from Smalltalk
+      vm.sendEvent([2, 1000, 42, 84, 1, 0, 0, 0]);
+      const ev = await vm.call('eval', `
+        | buf out |
+        buf := IntegerArray new: 8.
+        out := OrderedCollection new.
+        [ EmbedDisplayProbe nextEvent: buf ] whileTrue: [ out add: buf asArray ].
+        out asArray
+      `);
+      assert.ok(ev.some(r => r[0] === 2 && r[2] === 42 && r[3] === 84 && r[4] === 1),
+                'expected press event in ' + JSON.stringify(ev));
+
+      // Resize display and verify new extent
+      vm.resize(640, 480, 2);
+      const ext = await vm.call('eval', '{ EmbedDisplayProbe canvasExtent x. EmbedDisplayProbe canvasExtent y }');
+      assert.deepEqual(ext, [640, 480]);
+    } finally {
+      vm.dispose();
+    }
+  });
 } else {
   console.log('# skipping real pharo-web checks (no ' + webDir + '/pharo-web.js)');
 }
