@@ -1,0 +1,195 @@
+// embed.test.mjs - unit and integration tests for PharoEmbed (main-thread embedding)
+//
+// usage: node tests/wasm/embed.test.mjs [WEB_DIR]
+//
+// Runs scheduler unit tests, validation tests, and real pharo-web VM tests
+// (channel calls, short slices, cooperative interrupt, cooperative stop,
+// dispose and reopen) in node.
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import zlib from 'node:zlib';
+
+const require = createRequire(import.meta.url);
+const srcdir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+const webDir = path.resolve(process.argv[2] || path.join(srcdir, 'build-wasm/web'));
+
+const PharoVMDriver = require(path.join(srcdir, 'packaging/emscripten/web/vm-driver.js'));
+const PharoChannel = require(path.join(srcdir, 'packaging/emscripten/web/channel-client.js'));
+const PharoCatalog = require(path.join(srcdir, 'packaging/emscripten/web/catalog.js'));
+const PharoEmbed = require(path.join(srcdir, 'packaging/emscripten/web/pharo-embed.js'));
+
+let passed = 0, failed = 0;
+async function check(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log('ok - ' + name);
+  } catch (e) {
+    failed++;
+    console.error('not ok - ' + name);
+    console.error('  ' + ((e && e.stack) || e));
+  }
+}
+
+await check('scheduler: schedule, later, cancel, and close stop pending work', async () => {
+  const ran = [];
+  const s = PharoEmbed.createMainThreadScheduler({ sliceMs: 6, yieldToFrame: false });
+  await new Promise(resolve => {
+    s.schedule(() => { ran.push('a'); resolve(); });
+  });
+  const h = s.later(() => { ran.push('cancelled'); }, 20);
+  s.cancel(h);
+  await new Promise(resolve => {
+    s.later(() => { ran.push('b'); resolve(); }, 10);
+  });
+  s.close();
+  s.schedule(() => { ran.push('after-close'); });
+  await new Promise(r => setTimeout(r, 40));
+  assert.deepEqual(ran, ['a', 'b']);
+});
+
+await check('validation: invalid sliceMs and missing image reject cleanly', async () => {
+  await assert.rejects(() => PharoEmbed.start({ sliceMs: 0, PharoVMDriver, PharoChannel }), /sliceMs/);
+  await assert.rejects(() => PharoEmbed.start({ sliceMs: -5, PharoVMDriver, PharoChannel }), /sliceMs/);
+  await assert.rejects(() => PharoEmbed.start({ sliceMs: NaN, PharoVMDriver, PharoChannel }), /sliceMs/);
+  await assert.rejects(() => PharoEmbed.start({ image: {}, PharoVMDriver, PharoChannel }), /image\.image/);
+});
+
+// Load stock/default image bytes from webDir for real pharo-web tests
+const manifestPath = path.join(webDir, 'manifest.json');
+if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js'))) {
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const createPharoVM = require(path.join(webDir, 'pharo-web.js'));
+  const wasmBytes = fs.readFileSync(path.join(webDir, 'pharo-web.wasm'));
+  const wasmModule = await WebAssembly.compile(wasmBytes);
+
+  const readGz = rel => {
+    const raw = fs.readFileSync(path.join(webDir, rel));
+    return raw[0] === 0x1f && raw[1] === 0x8b ? new Uint8Array(zlib.gunzipSync(raw)) : new Uint8Array(raw);
+  };
+  const imgMeta = manifest.files.find(f => f.path === 'Pharo.image');
+  const chgMeta = manifest.files.find(f => f.path === 'Pharo.changes');
+  const srcMeta = manifest.files.find(f => f.path.endsWith('.sources'));
+  const imageBytes = readGz(imgMeta.url);
+  const changesBytes = readGz(chgMeta.url);
+  const sourcesBytes = srcMeta ? readGz(srcMeta.url) : null;
+  const stFiles = (manifest.st || []).map(rel => ({
+    path: '/pharo/' + rel,
+    data: new Uint8Array(fs.readFileSync(path.join(webDir, rel))),
+  }));
+  const libFiles = (manifest.libraries || []).map(name => ({
+    path: '/pharo/' + name,
+    data: new Uint8Array(0),
+  }));
+
+  function startEmbedded(extra = {}) {
+    return PharoEmbed.start(Object.assign({
+      image: {
+        image: imageBytes,
+        changes: changesBytes,
+        sources: srcMeta ? { name: srcMeta.path, data: sourcesBytes } : undefined,
+      },
+      files: [...libFiles, ...stFiles],
+      createPharoVM,
+      wasmModule,
+      sliceMs: 6,
+      yieldToFrame: false,
+      PharoVMDriver,
+      PharoChannel,
+      PharoCatalog,
+    }, extra));
+  }
+
+  await check('PharoEmbed.start: boots pharo-web with short slices and answers channel calls', async () => {
+    let out = '';
+    const vm = await startEmbedded({
+      onOutput(fd, text) { if (fd === 1) out += text; },
+    });
+    try {
+      assert.equal(vm.isRunning, true);
+      assert.equal(vm.sliceMs, 6);
+      await vm.whenOpen(60000);
+      assert.equal(vm.isOpen, true);
+      assert.equal(await vm.call('ping', { a: 1, b: [true, null, 'hi'] }).then(v => JSON.stringify(v)),
+                   '{"a":1,"b":[true,null,"hi"]}');
+      assert.equal(await vm.call('eval', '6 * 7'), 42);
+      const errName = await vm.call('eval', '1 / 0').then(() => 'resolved', e => e.name);
+      assert.equal(errName, 'ZeroDivide');
+      assert.ok(vm.stats.slices > 0, 'slices ran: ' + vm.stats.slices);
+      // Dynamic setSliceMs
+      vm.setSliceMs(4);
+      assert.equal(vm.sliceMs, 4);
+      assert.equal(await vm.call('ping', 99), 99);
+    } finally {
+      vm.dispose();
+    }
+    assert.equal(vm.isRunning, false);
+    assert.equal(vm.disposed, true);
+    const afterName = await vm.call('ping', 1).then(() => 'resolved', e => e.name);
+    assert.equal(afterName, 'VMExitedError');
+  });
+
+  await check('PharoEmbed: cooperative interrupt() stops a busy REPL loop while VM stays alive', async () => {
+    let out = '', err = '';
+    const vm = await startEmbedded({
+      onOutput(fd, text) { if (fd === 1) out += text; else if (fd === 2) err += text; },
+    });
+    try {
+      await vm.whenOpen(60000);
+      // Wait for REPL prompt
+      const t0 = Date.now();
+      while (!/st> $/.test(out) && Date.now() - t0 < 15000) await new Promise(r => setTimeout(r, 20));
+      assert.ok(/st> $/.test(out), 'prompt appeared');
+      const before = out.length;
+      vm.feed('| t | t := Time millisecondClockValue. [ Time millisecondClockValue - t < 30000 ] whileTrue. #finished\n');
+      await new Promise(r => setTimeout(r, 150));
+      const reg = vm.interrupt();
+      assert.equal(reg, true, 'interrupt semaphore was registered');
+      const t1 = Date.now();
+      while (!/st> $/.test(out.slice(before)) && Date.now() - t1 < 10000) await new Promise(r => setTimeout(r, 20));
+      assert.ok(/Interrupted\./.test(err), 'stderr had Interrupted., got: ' + err);
+      assert.ok(!/#finished/.test(out.slice(before)), 'loop was interrupted before finishing');
+      assert.equal(await vm.call('ping', 'still-alive'), 'still-alive');
+    } finally {
+      vm.dispose();
+    }
+  });
+
+  await check('PharoEmbed: cooperative stop() halts a busy loop, rejects pending calls, and allows reopen', async () => {
+    let stopped = false;
+    const vm1 = await startEmbedded({
+      onStop() { stopped = true; },
+    });
+    await vm1.whenOpen(60000);
+    // Launch a long sleeping call and a busy background loop
+    const pending = vm1.call('sleep', 60000).then(() => 'resolved', e => e.name);
+    await vm1.call('eval', '[ [ true ] whileTrue ] forkAt: 40. 1');
+    await new Promise(r => setTimeout(r, 50));
+    const slicesAtStop = vm1.stats.slices;
+    vm1.stop();
+    vm1.stop(); // idempotent
+    assert.equal(vm1.isRunning, false);
+    assert.equal(stopped, true);
+    assert.equal(await pending, 'VMExitedError');
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(vm1.stats.slices, slicesAtStop, 'no more slices after stop()');
+    vm1.dispose();
+
+    // Reopen a fresh VM right after
+    const vm2 = await startEmbedded();
+    try {
+      await vm2.whenOpen(60000);
+      assert.equal(await vm2.call('eval', '100 + 23'), 123);
+    } finally {
+      vm2.dispose();
+    }
+  });
+} else {
+  console.log('# skipping real pharo-web checks (no ' + webDir + '/pharo-web.js)');
+}
+
+console.log(`# ${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

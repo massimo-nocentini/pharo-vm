@@ -252,6 +252,16 @@ vm_set_slice_ms(double ms)
 		sliceMs = ms;
 }
 
+/* Cooperatively cut the current slice short at the next event check (e.g. a
+ * main-thread host calling stop() while a synchronous JS bridge callback runs
+ * inside a slice).  Between slices this is a no-op.
+ */
+EMSCRIPTEN_KEEPALIVE void
+vm_request_yield(void)
+{
+	emscriptenRequestYield();
+}
+
 /* Signal an external semaphore of the image for a host event (pharoHost.signal
  * of packaging/emscripten/host/host-events.js); answer whether the table holds
  * its index.  It only counts a request, which the next event check of the

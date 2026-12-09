@@ -185,7 +185,7 @@
     const later = o.later || ((f, ms) => setTimeout(f, ms));
     const cancel = o.cancel || (h => clearTimeout(h));
     const diag = o.onDiag || (t => console.warn(t));
-    let M = null, FS = null, dead = false, inSlice = false, last = RUNNING;
+    let M = null, FS = null, dead = false, inSlice = false, stopRequested = false, last = RUNNING;
     let next = null;                    // the coming slice: true (schedule) or {timer}
     const notes = [];                   // the onPharoHost notifications of the slice
     let capture = null;                 // collects what _vm_dump_stacks() prints
@@ -254,6 +254,10 @@
     function pump() {
       next = null;
       if (dead) return;
+      if (stopRequested) {
+        finish(o.onStop ? 'onStop' : 'onExit', o.onStop ? [] : [0]);
+        return;
+      }
       let st, failure = null;
       inSlice = true;
       try { st = M._vm_resume(); } catch (e) { failure = e; }
@@ -261,7 +265,9 @@
       // the notifications of the slice come before how it ended: a save
       // before the exit that followed it
       while (notes.length) host('onHost', notes.shift());
-      if (failure) fail(failure); else report(st);
+      if (failure) fail(failure);
+      else if (stopRequested) finish(o.onStop ? 'onStop' : 'onExit', o.onStop ? [] : [0]);
+      else report(st);
     }
     function report(st) {
       if (dead) return;
@@ -421,12 +427,34 @@
         runSoon();
         return registered;
       },
+      // Cooperative stop: halt slice scheduling, shut down host services
+      // (channel, JS bridge, fetch, sockets) and end the driver.  Between
+      // slices this takes effect at once; inside a slice it cuts the slice
+      // short and stops as soon as _vm_resume() returns.
+      stop() {
+        if (dead) return;
+        stopRequested = true;
+        if (inSlice) {
+          if (M._vm_request_yield) {
+            try { M._vm_request_yield(); } catch (e) { /* shutting down */ }
+          }
+          return;
+        }
+        finish(o.onStop ? 'onStop' : 'onExit', o.onStop ? [] : [0]);
+      },
+      // change the slice duration (ms) for subsequent slices
+      setSliceMs(ms) {
+        if (dead || !(ms > 0)) return;
+        M._vm_set_slice_ms(ms);
+      },
       // run a slice soon, e.g. after an event given to the VM through an export
       kick() { runSoon(); },
       // canRun() may answer true again
       resumeOutput() { if (!dead && last === BUSY) runSoon(); },
       // what the last slice reported: RUNNING before the first, EXITED once dead
       state() { return dead ? EXITED : last; },
+      // whether a slice (_vm_resume) is currently on the call stack
+      get inSlice() { return inSlice; },
       // the command channel (host/web-channel.js; experimental): call(bytes,
       // {timeoutMs, signal}) answers a Promise of {status, bytes};
       // web/channel-client.js speaks JSON over it.  The image opens it when
