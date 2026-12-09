@@ -19,12 +19,13 @@
 // page: with an image of another Pharo than the site's (another .sources),
 // that image is the Console's slot, which the kernel boots from; and init
 // as a function, called at each start (notebook.js gives it the Console's
-// choice of slot), boots the slot it names (C24).  With
+// choice of slot), boots the slot it names (C24); the command channel of
+// the kernel's worker answers nb-kernel.js's call() next to the cells (C25).  With
 // HOST_PHARO set, K31 also runs the kernel in that native VM, with
 // NOTEBOOK_EVENTS=/dev/fd/3.
 //
 // NB_CASES=<regexp> runs only the cases whose names match it.
-// The cases follow the plan's tests (K1-K31, F1-F3, C1-C24); they branch on
+// The cases follow the plan's tests (K1-K31, F1-F3, C1-C24; C25 the channel); they branch on
 // hello.major only where Pharo 12 and 15 really differ.  Prints every case
 // and their count, and exits with status 1 if any fails.  Lane 61
 // (tests/wasm/lanes/61-notebook-harness.sh) runs it once in default node
@@ -44,6 +45,7 @@ const srcWeb = path.join(srcDir, 'packaging', 'emscripten', 'web');
 const createPharoVM = require(path.join(webDir, 'pharo-web.js'));
 const Driver = require(path.join(srcWeb, 'vm-driver.js'));
 const Kernel = require(path.join(srcWeb, 'nb-kernel.js'));
+const Channel = require(path.join(srcWeb, 'channel-client.js'));
 const PharoStorage = require(path.join(webDir, 'vm-storage.js'));
 const PharoCatalog = require(path.join(webDir, 'catalog.js'));
 const WorkerShim = require('./lib/worker-shim.js');
@@ -1454,6 +1456,41 @@ async function partC() {
     } finally { N.k.dispose(); }
     const keys = [...memory.map.keys()].sort().join();
     assert(memory.map.get('last').slot === sid, 'the Console worker set last, the kernel never: ' + keys);
+  });
+
+  // the command channel next to the kernel's protocol (nb-kernel.js's
+  // call(), channel; Phase 4 item 1, M3): out of the cells' order
+  await check('C25 the command channel: no kernel, no call; a #now call answers while a cell runs; a restart and dispose() reject the calls that wait', async () => {
+    const N = client({ channel: Channel });
+    try {
+      eq(await N.k.call('ping', 0).then(() => 'resolved', e => e.name), 'VMExitedError', 'before start()');
+      eq(N.k.channel, null, 'no client before start()');
+      await N.k.start();
+      await N.k.channel.whenOpen(60000);
+      eq(await N.k.call('ping', { a: [1, 'b'] }), { a: [1, 'b'] }, 'ping');
+      const cell = N.k.run('slow', '(Delay forMilliseconds: 1500) wait. 6 * 7');
+      await waitFor('the cell starts', () => N.types('slow').includes('start'), 30000);
+      const t = now();
+      eq(await N.k.call('ping', 'during'), 'during', 'ping while the cell runs');
+      const ms = now() - t;
+      eq(N.k.current, 'slow', 'the cell still runs');
+      eq(await N.k.call('eval', '3 + 4'), 7, 'eval while the cell runs');
+      eq((await cell).values, ['42'], 'the cell');
+      console.log(`#   C25: a #now call while a cell waits: ${ms.toFixed(1)} ms`);
+      const first = N.k.channel;
+      const waiting = N.k.call('sleep', 60000).then(() => 'resolved', e => e.name);
+      await sleep(100);
+      await N.k.restart();
+      eq(await within(waiting, 5000, 'the call of before the restart'), 'VMExitedError', 'a call that waited');
+      assert(N.k.channel && N.k.channel !== first, 'a new client');
+      await N.k.channel.whenOpen(60000);
+      eq(await N.k.call('ping', 2), 2, 'ping after the restart');
+      const late = N.k.call('sleep', 60000).then(() => 'resolved', e => e.name);
+      await sleep(100);
+      N.k.dispose();
+      eq(await within(late, 5000, 'the call of before dispose()'), 'VMExitedError', 'dispose()');
+      eq(await N.k.call('ping', 3).then(() => 'resolved', e => e.name), 'VMExitedError', 'after dispose()');
+    } finally { N.k.dispose(); }
   });
 }
 

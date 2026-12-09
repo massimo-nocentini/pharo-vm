@@ -15,7 +15,12 @@
 //    worker that fails (error, messageerror) rejects the calls (agy's M5);
 //    the CPU of the browser's processes over 10 s of an idle world, with and
 //    without the channel (a manifest without st/web-channel.st).
-// 2. The Console's worker (vm-worker.js, mode console) driven from the page
+// 2. The Console page (index.html): PharoConsole.call answers, Stop ends the
+//    REPL's evaluation and leaves a call that sleeps alone (decision 2),
+//    Restart rejects the calls that wait and gives a new client; its
+//    Notebook tab: PharoNotebook.call rejects before the kernel starts, then
+//    answers from the kernel's image, not the Console's.
+//    The Console's worker (vm-worker.js, mode console) driven from the page
 //    with channel-client.js, as page.js would: the round trip, the
 //    throughput, the REPL next to the calls, and payloads that are not bytes
 //    (agy's M5); the notebook's worker (mode notebook) opens the channel
@@ -276,6 +281,75 @@ await run(async t => {
       const without = await measure();
       console.log(`#   CPU of the browser in 10 s of an idle world (one run each, noisy): ${withIt} ms with the channel, ${without} ms without`);
     } finally { delete t.manifestOverride.st; }
+  });
+
+  // the Console page (page.js) and its Notebook tab (notebook.js, nb-kernel.js): M3's clients
+  const consoleUrl = base + 'index.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12');
+  const prompt = () => page.waitForFunction(() => document.getElementById('status').dataset.state === 'waiting' &&
+    /(^|\n)st> $/.test(document.getElementById('term').textContent), null, { timeout: 180000 });
+
+  await check('the Console page: PharoConsole.call answers; Stop ends the REPL\'s evaluation and leaves a call alone; Restart rejects the calls that wait', async () => {
+    await page.goto(consoleUrl);
+    await prompt();
+    const r = await page.evaluate(async () => {
+      await PharoConsole.channel.whenOpen(60000);
+      return { isOpen: PharoConsole.channel.isOpen, ping: await PharoConsole.call('ping', [1, 'two']),
+               eval: await PharoConsole.call('eval', '3 + 4'),
+               error: await PharoConsole.call('eval', '1/0').then(() => 'resolved', e => e.name) };
+    });
+    assert(JSON.stringify(r) === '{"isOpen":true,"ping":[1,"two"],"eval":7,"error":"ZeroDivide"}', JSON.stringify(r));
+    // Stop (decision 2): the REPL loops at 40 while a call sleeps
+    const at = await page.$eval('#term', e => e.textContent.length);
+    await page.fill('#line', '| t | t := Time millisecondClockValue. [ Time millisecondClockValue - t < 30000 ] whileTrue. #looped');
+    await page.press('#line', 'Enter');
+    await page.waitForFunction(() => /^(running|busy)$/.test(document.getElementById('status').dataset.state));
+    await page.evaluate(() => { self.__sleep = PharoConsole.call('sleep', 2000, { timeoutMs: 20000 }).then(v => v, e => e.name); });
+    await sleep(500);
+    const pending = await page.evaluate(() => PharoConsole.channel.pendingCount);
+    const t0 = Date.now();
+    await page.click('#stop');
+    await page.waitForFunction(at => /\nst> $/.test(document.getElementById('term').textContent.slice(at)), at, { timeout: 20000 });
+    const stopped = Date.now() - t0;
+    const slept = await page.evaluate(() => self.__sleep);
+    const tail = await page.$eval('#term', (e, at) => e.textContent.slice(at), at);
+    console.log(`#   console: Stop ended the evaluation in ${stopped} ms; the call that slept answered ${JSON.stringify(slept)}`);
+    // (the input is echoed: the value would be a line of its own)
+    assert(pending === 1 && slept === 2000 && !/\n#looped\n/.test(tail) && /Interrupted/.test(tail),
+           JSON.stringify({ pending, slept, tail: tail.slice(-300) }));
+    // Restart: a new VM, a new client; the call of before rejects
+    const after = await page.evaluate(async () => {
+      const old = PharoConsole.channel;
+      const waiting = PharoConsole.call('sleep', 60000).then(() => 'resolved', e => e.name);
+      await new Promise(r => setTimeout(r, 200));
+      document.getElementById('restart').click();
+      const out = { waiting: await Promise.race([waiting, new Promise(r => setTimeout(() => r('still waiting'), 5000))]) };
+      await PharoConsole.channel.whenOpen(120000);
+      out.fresh = PharoConsole.channel !== old;
+      out.ping = await PharoConsole.call('ping', 'again');
+      out.old = await old.call('ping', 1).then(() => 'resolved', e => e.name);
+      return out;
+    });
+    assert(JSON.stringify(after) === '{"waiting":"VMExitedError","fresh":true,"ping":"again","old":"VMExitedError"}', JSON.stringify(after));
+    await prompt();
+  });
+
+  await check('the Notebook tab: no kernel, no call; then PharoNotebook.call answers from the kernel\'s own image', async () => {
+    const before = await page.evaluate(() => PharoNotebook.call('ping', 1).then(() => 'resolved', e => e.name));
+    assert(before === 'VMExitedError', 'before the kernel: ' + before);
+    await page.evaluate(() => PharoConsole.call('eval', "Smalltalk at: #ChannelSpecWhere put: 'console'. 1"));
+    await page.click('#tab-notebook');
+    const r = await page.evaluate(async () => {
+      const t0 = performance.now();
+      while (!PharoNotebook.channel && performance.now() - t0 < 60000) await new Promise(r => setTimeout(r, 50));
+      await PharoNotebook.channel.whenOpen(180000);
+      return { open: Math.round(performance.now() - t0), ping: await PharoNotebook.call('ping', { nb: true }),
+               where: await PharoNotebook.call('eval', "Smalltalk at: #ChannelSpecWhere ifAbsent: [ 'kernel' ]"),
+               console: await PharoConsole.call('eval', "Smalltalk at: #ChannelSpecWhere ifAbsent: [ 'kernel' ]"),
+               fork: await PharoNotebook.call('ping-fork', 'f') };
+    });
+    console.log(`#   notebook tab: the kernel's channel open ${r.open} ms after the click`);
+    assert(JSON.stringify(r.ping) === '{"nb":true}' && r.where === 'kernel' && r.console === 'console' && r.fork === 'f', JSON.stringify(r));
+    await page.click('#tab-console');
   });
 
   await check('the Console worker driven by channel-client.js (as page.js would)', async () => {

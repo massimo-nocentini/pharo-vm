@@ -37,8 +37,43 @@
 // once on the page too, whatever the worker does, and fail() (the page's,
 // when the worker failed, ended or was terminated) rejects every call and
 // every whenOpen() that waits, and the calls made after it.
+//
+// The types (JSDoc; the API is experimental until the mailbox between VMs
+// has used it):
+//
+/**
+ * @typedef {object} PharoCallOptions
+ * @property {number} [timeoutMs]   reject with TimeoutError (and cancel the
+ *   call in the image) after this many ms; 0, a negative number, NaN or
+ *   Infinity: no timeout; at most 2^31 - 1
+ * @property {AbortSignal} [signal] reject with AbortError (and cancel the
+ *   call in the image) when it aborts
+ */
+/**
+ * An Error whose name says why a call failed (see above), with the error
+ * of the image in detail when the image answered one.
+ * @typedef {Error & {detail: (undefined|string|{error: string, message: string})}} PharoChannelError
+ */
+/**
+ * The JSON client of one VM: overDriver(drv) and overWorker(post) give the
+ * same surface; the worker's has handle(m), fail(message) and epoch too.
+ * @typedef {object} PharoChannelClient
+ * @property {(op: string, args?: any, options?: PharoCallOptions) => Promise<any>} call
+ *   the JSON value of the handler named op of the image, given args (JSON);
+ *   never throws: rejects with a PharoChannelError
+ * @property {(ms?: number) => Promise<void>} whenOpen
+ *   resolves once the image opened the channel; rejects with NoChannelError
+ *   after ms (none: it waits), VMExitedError when the VM is gone
+ * @property {boolean} isOpen        the image opened the channel
+ * @property {number} pendingCount   the calls not settled
+ * @property {number} [epoch]        (worker) the epoch of this opening, 0 when closed
+ * @property {(m: any) => boolean} [handle]  (worker) give it every message of
+ *   the worker: answers whether it was the channel's (reply, channel)
+ * @property {(message?: string) => void} [fail] (worker) the worker is gone:
+ *   reject what waits, and every call from now on (VMExitedError)
+ */
 
-(function (root, factory) {
+(function (/** @type {any} */ root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.PharoChannel = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
@@ -48,11 +83,13 @@
   const NAMES = { 1: 'HandlerError', 2: 'BadRequest', 3: 'NoHandler', 4: 'ChannelError' };
   const MAX_TIMEOUT_MS = 0x7fffffff;    // setTimeout's limit (2^31 - 1)
 
+  /** @param {string} op @param {*} [args] @returns {Uint8Array} the bytes of the call */
   function request(op, args) {
     return encoder.encode(JSON.stringify(args === undefined ? { op } : { op, args }));
   }
+  /** @param {string} name @param {string} message @param {*} [detail] @returns {PharoChannelError} */
   function named(name, message, detail) {
-    const e = new Error(message);
+    const e = /** @type {PharoChannelError} */ (new Error(message));
     e.name = name;
     if (detail !== undefined) e.detail = detail;
     return e;
@@ -67,6 +104,7 @@
   // after the error of the image ({error, message}: status 1 the handler's,
   // 2 BadRequest, 3 NoHandler, 4 the channel's own: BusyError,
   // SerializationError); an answer that is not JSON rejects too
+  /** @param {number} status @param {Uint8Array} bytes @returns {*} the value, else throws */
   function decode(status, bytes) {
     const text = decoder.decode(bytes);
     let value, parsed = true;
@@ -81,6 +119,11 @@
     throw named(name, message, detail !== undefined ? detail : text);
   }
 
+  /**
+   * The client of a VM that runs here (node, the main thread): drv.channel of vm-driver.js
+   * @param {{channel: ?object}} drv
+   * @returns {PharoChannelClient}
+   */
   function overDriver(drv) {
     const channel = (drv && drv.channel) || null;
     const none = () => named('NoChannelError', 'this VM has no command channel');
@@ -100,6 +143,11 @@
     };
   }
 
+  /**
+   * The client of a VM in a worker (vm-worker.js), from its page
+   * @param {(m: object, transfer?: Transferable[]) => void} post  posts a message to the worker
+   * @returns {PharoChannelClient}
+   */
   function overWorker(post) {
     let lastId = 0, open = false, epoch = 0;
     let gone = null;                    // why the VM is gone, once it is

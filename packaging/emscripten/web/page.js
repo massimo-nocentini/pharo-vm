@@ -4,7 +4,8 @@
 // for the message protocol), renders its output, and handles input,
 // history, Stop, Save, Save as, Download, Open, Images, Delete and the
 // theme.  No dependencies but open-image.js, vm-storage.js, catalog.js,
-// git-proxy.js, network-setting.js, interpreter-setting.js and images.js.
+// git-proxy.js, network-setting.js, interpreter-setting.js, images.js and
+// channel-client.js.
 //
 // - pharo-web.wasm is compiled once here and handed to every worker, so
 //   Restart only instantiates it.  With the upstream interpreter chosen
@@ -368,6 +369,9 @@
   // ---- status
 
   let worker = null, gen = 0, ready = false, alive = false, prompted = false, state = null;
+  // the command channel of the VM (channel-client.js; experimental): the
+  // worker files st/web-channel.st in at every boot; a client per worker
+  let channel = null;
   let lastMsgAt = 0, watchdog = 0, eofSent = false, loadedText = 'Loading';
   let world = false, prepared = false, unavailable = null;
   let persisted = false;                // an image is saved in this browser (ready, saved, Reset)
@@ -505,6 +509,8 @@
     clearTimeout(watchdog);
     if (worker) worker.terminate();
     worker = null;
+    if (channel) channel.fail('the VM was restarted');
+    channel = null;
     alive = ready = false;
     state = null;
     evaluated = edited = storing = false;
@@ -548,6 +554,7 @@
     try { w = new Worker(workerUrl()); }
     catch (e) { fatal('Could not start the VM worker: ' + ((e && e.message) || e) + '\n' + HTTP_HINT); return; }
     worker = w;
+    channel = typeof PharoChannel === 'object' ? PharoChannel.overWorker((m, transfer) => w.postMessage(m, transfer || [])) : null;
     w.onmessage = e => { if (g === gen) onWorker(e.data); };
     w.onerror = e => {
       if (g !== gen) return;
@@ -649,6 +656,7 @@
   }
 
   function onWorker(m) {
+    if (m.type === 'reply' || m.type === 'channel') { if (channel) channel.handle(m); return; }
     lastMsgAt = performance.now();
     switch (m.type) {
     case 'progress': {
@@ -1370,6 +1378,32 @@
     openSettings, cycleTheme,
     themeLabel: () => THEMES[theme],    // System, Light or Dark
     activeTab,                          // 'console' or 'notebook'
+  });
+
+  // ---- the command channel (experimental)
+
+  function vmGone() {
+    const e = new Error('the VM is not running');
+    e.name = 'VMExitedError';
+    return e;
+  }
+
+  /**
+   * The Console's VM for the page's own scripts (experimental: the API may
+   * change until the mailbox between VMs has used it).  call() sends a
+   * command to a handler that the image registered by name
+   * (st/web-channel.st, WebChannel at:put:), with JSON arguments, and
+   * answers a Promise of its JSON value; it never throws (see
+   * channel-client.js for the rejections).  Stop does not cancel a call: a
+   * timeout or an AbortSignal does.  A restart, Images or Open replaces the
+   * VM: its calls reject with VMExitedError, and channel is a new client.
+   * @type {{call: (op: string, args?: any, options?: PharoCallOptions) => Promise<any>,
+   *         channel: PharoChannelClient | null}}
+   */
+  window.PharoConsole = Object.freeze({
+    call: (op, args, o) => channel ? channel.call(op, args, o) : Promise.reject(vmGone()),
+    // the client of the VM that runs (call, whenOpen, isOpen, pendingCount), or null
+    get channel() { return channel; },
   });
 
   // ---- start

@@ -23,7 +23,9 @@
 //                     requestAnimationFrame while the page is visible,
 //                     setTimeout 0 while it is hidden)
 //     onCell(cellId, ev), onState(state, info), onLog(kind, text),
-//     onGit(m) });
+//     onGit(m),
+//     channel,        the module of channel-client.js (optional: the global
+//                     PharoChannel, when there is one) });
 //
 // Then k.start() (a promise of hello), run(cellId, source), runMany([{cellId,
 // source}]), cancel(cellId) (a queued cell), stop(), restart(),
@@ -33,9 +35,10 @@
 // it as it does a cell), writeFile(path, data) (a promise of null once
 // written, or of why not; it never rejects), setGitProxy(p) (a URL, '' for
 // none, null for the site's default), setNetwork(on) (whether the image may
-// use the network) and dispose(); k.state, k.info, k.count
-// (the last cell's), k.current (the cellId of the cell in flight),
-// k.queueLength and k.filingIn (a file-in is in flight).  The module also exports FrameReader,
+// use the network), call(op, args, {timeoutMs, signal}) and dispose();
+// k.state, k.info, k.count (the last cell's), k.current (the cellId of the
+// cell in flight), k.queueLength, k.filingIn (a file-in is in flight) and
+// k.channel.  The module also exports FrameReader,
 // bgraToPng and pngOf (below), with crc32 and base64.
 //
 // The kernel is a second Pharo VM, booted read-only from the image that the
@@ -108,6 +111,18 @@
 //
 // Output is credit based (vm-worker.js): the client acks the characters of
 // fd 1 and 2 and the bytes of fd 3 as they arrive, once per schedule() call.
+//
+// The command channel (experimental; host/web-channel.js, st/web-channel.st,
+// which vm-worker.js files in before web-notebook.st): call() sends a
+// command to a handler that the kernel's image registered by name, next to
+// the kernel's own protocol and out of its order (a #now handler answers
+// while a cell runs), and answers a Promise of the value, as
+// channel-client.js's call does.  k.channel is the client of the kernel's
+// worker (call, whenOpen, isOpen, pendingCount), a new one at every spawn,
+// or null before the first and once disposed; call() without a kernel
+// rejects with VMExitedError (it starts none: start() does), and so do the
+// calls that wait when the kernel is stopped, restarted, exits or crashes.
+// Stop does not cancel them: a timeout or an AbortSignal does.
 
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -402,6 +417,9 @@
     // stopBackground()'s, fileIn()'s and writeFile()'s answers to come
     let stopWaiters = [], fileInWaiters = new Map(), fileInRid = 0x20000000, fsWaiters = new Map(), fsId = 0;
     let gitProxy;                       // setGitProxy()'s, else init's
+    // the command channel: the client of the worker that runs
+    const Channel = o.channel || (typeof PharoChannel === 'object' ? PharoChannel : null);
+    let channel = null;
     let network;                        // setNetwork()'s, else init's
     let disposed = false;
 
@@ -420,6 +438,8 @@
     function kill() {
       gen++;                            // later messages of this worker are ignored
       if (w) { try { w.terminate(); } catch (e) { /* gone */ } }
+      if (channel) channel.fail('the kernel was stopped');
+      channel = null;
       w = null; ready = false; hello = false; ackChars = 0; ackPending = false; reader = null;
       tasks = [];
       frames.length = 0;
@@ -487,6 +507,7 @@
           if (g !== gen || disposed) return;
           const worker = o.createWorker();
           w = worker;
+          channel = Channel ? Channel.overWorker((m, transfer) => worker.postMessage(m, transfer || [])) : null;
           reader = new FrameReader((ev, att) => frames.push([ev, att]), text => frames.push([null, text]));
           worker.onmessage = e => { if (g === gen) receive(e.data, g); };
           worker.onerror = e => {
@@ -533,6 +554,8 @@
     // at once, and everything is then handled in order
     function receive(m, g) {
       if (!m || typeof m !== 'object') return;
+      // the channel's answers, out of the kernel's order
+      if (m.type === 'reply' || m.type === 'channel') { if (channel) channel.handle(m); return; }
       if (m.type === 'output') {
         const n = m.fd === 3 ? (m.bytes ? m.bytes.length : 0) : String(m.text || '').length;
         ack(n, g);
@@ -923,6 +946,13 @@
         network = on !== false;
         post({ type: 'network', network });
       },
+      // a call into the kernel's image through the command channel (above)
+      call(op, args, opts) {
+        if (channel) return channel.call(op, args, opts);
+        const e = new Error(disposed ? 'the kernel was disposed' : 'the kernel is not running');
+        e.name = 'VMExitedError';
+        return Promise.reject(e);
+      },
       dispose() {
         if (disposed) return;
         disposed = true;
@@ -939,6 +969,7 @@
       get count() { return execCount; },
       get execCount() { return execCount; },
       get info() { return info; },
+      get channel() { return channel; },
     };
     return api;
   }

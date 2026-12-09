@@ -14,6 +14,9 @@
 # arguments of the VM; the JSON clients over a driver and over a worker) and
 # channel-hardening.js (the channel under abuse: failing handlers, a full
 # image, saved images, origins, limits; agy's counter-review of the spike).
+# After it, packaging/emscripten/dist/channel-example.mjs, the node example
+# of the WebAssembly zip, on the site's default image: it must answer what
+# it expects.
 #
 # Environment (from make wasm-check): NODE, WASM_DIR, SRCDIR, TEST_DIR.
 
@@ -32,3 +35,4 @@ limit 60 "$NODE" "$SRCDIR/tests/wasm/web-channel.test.mjs"
 limit 60 "$NODE" "$SRCDIR/tests/wasm/channel-client.test.mjs"
 limit 600 "$NODE" "$SRCDIR/tests/wasm/channel-hardening.js" "$WASM_DIR/web" "$WASM_DIR/image/stock"
 limit 600 "$NODE" "$SRCDIR/tests/wasm/channel-harness.js" "$WASM_DIR/web" "$WASM_DIR/image/stock" --quick
+limit 300 "$NODE" "$SRCDIR/packaging/emscripten/dist/channel-example.mjs" "$WASM_DIR/web"

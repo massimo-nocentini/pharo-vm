@@ -40,6 +40,11 @@
 //   outputs) or .html (a static page of what the notebook shows).
 // - Files uploaded (More, or dropped on the tab) go into the kernel's /pharo,
 //   and again into every new kernel.
+// - window.PharoNotebook.call(op, args, {timeoutMs, signal}) calls into the
+//   kernel's image through the command channel (experimental; nb-kernel.js's
+//   call, with channel-client.js, which index.html loads first): out of the
+//   cells' order, a #now handler answers while a cell runs.  It starts no
+//   kernel: without one it rejects with VMExitedError.
 
 (function () {
   'use strict';
@@ -177,6 +182,17 @@
     });
     return kernel;
   }
+  // the command channel of the kernel (experimental)
+  window.PharoNotebook = Object.freeze({
+    call(op, args, o) {
+      if (kernel) return kernel.call(op, args, o);
+      const e = new Error('the notebook kernel is not running');
+      e.name = 'VMExitedError';
+      return Promise.reject(e);
+    },
+    // the client of the kernel that runs (call, whenOpen, isOpen, pendingCount), or null
+    get channel() { return kernel ? kernel.channel : null; },
+  });
   function startKernel() {
     const k = ensureKernel();
     if (!k) return;

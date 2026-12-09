@@ -7,7 +7,8 @@
 // size of the canvas and its input, as the event records of the image's
 // OSWebDriver (packaging/emscripten/st/OSWindow-Web), and shows what the
 // display asks for.  No dependencies but keymap.js, open-image.js,
-// vm-storage.js, catalog.js, git-proxy.js, network-setting.js and images.js.
+// vm-storage.js, catalog.js, git-proxy.js, network-setting.js, images.js and
+// channel-client.js.
 //
 // - pharo-web.wasm is compiled once here and handed to every worker, so a
 //   restart only instantiates it.  A canvas can be transferred only once:
@@ -113,7 +114,8 @@
 // status pill), unsaved (whether closing the page would ask), choice (the
 // image that runs: {slot}, {fresh} or {}), images (the Images dialog),
 // readFile(path), a file of the VM, and fs(op, path, fields), the worker's
-// other "fs" requests.
+// other "fs" requests; and call(op, args, {timeoutMs, signal}) and channel,
+// the command channel into the image (channel-client.js; experimental).
 
 (function () {
   'use strict';
@@ -1358,10 +1360,18 @@
     get choice() { return Object.assign({}, current); },
     get images() { return images; },
     readFile: path => request({ type: 'fs', op: 'readFile', path }).then(r => r.data),
-    // the command channel (channel-client.js; experimental): a call into the
-    // image, and the client of the VM that runs (call, whenOpen, isOpen),
-    // which a restart replaces
+    /**
+     * The command channel (channel-client.js; experimental: the API may
+     * change until the mailbox between VMs has used it): a call to a handler
+     * that the image registered by name (st/web-channel.st), with JSON
+     * arguments; a Promise of its JSON value, never a throw.  Stop does not
+     * cancel a call (a timeout or an AbortSignal does); a restart, another
+     * image or a failing worker rejects the calls that wait (VMExitedError).
+     * @type {(op: string, args?: any, options?: PharoCallOptions) => Promise<any>}
+     */
     call: (op, args, o) => channel ? channel.call(op, args, o) : Promise.reject(vmGone()),
+    /** the client of the VM that runs (call, whenOpen, isOpen, pendingCount), which a restart replaces
+     *  @type {PharoChannelClient | null} */
     get channel() { return channel; },
     fs: (op, path, fields) => request(Object.assign({ type: 'fs', op, path }, fields || {})),
   };
