@@ -838,6 +838,56 @@ await run(async t => {
     } finally {
       await page.evaluate(() => { if (window.__r3vm) { window.__r3vm.dispose(); delete window.__r3vm; } const el = document.getElementById('r3-tbl'); if (el) el.remove(); });
     }
+
+    // Item 8: two distinct staged builds loaded concurrently via root-relative baseUrl use distinct build-keyed PharoWebJS instances
+    const origBuild = t.manifest.build;
+    const routePattern = /\/(build-a|build-b)\/(.*)$/;
+    await page.route(routePattern, async route => {
+      const reqUrl = new URL(route.request().url());
+      const m = reqUrl.pathname.match(routePattern);
+      const id = m[1] === 'build-a' ? 'r3-multi-A' : 'r3-multi-B';
+      const rest = m[2];
+      const fetched = await route.fetch({ url: base + rest + reqUrl.search });
+      if (rest === 'manifest.json') {
+        const json = await fetched.json();
+        json.build = id;
+        await route.fulfill({ response: fetched, body: JSON.stringify(json), contentType: 'application/json' });
+      } else if (rest === 'web-js.js') {
+        const text = (await fetched.text()).replaceAll(origBuild, id);
+        await route.fulfill({ response: fetched, body: text, contentType: 'application/javascript' });
+      } else {
+        await route.fulfill({ response: fetched });
+      }
+    });
+    try {
+      const multi = await page.evaluate(async () => {
+        const [vmA, vmB] = await Promise.all([
+          PharoEmbed.start({ baseUrl: '/build-a/', manifestUrl: 'manifest.json', mode: 'headless', bridge: true, sliceMs: 6 }),
+          PharoEmbed.start({ baseUrl: '/build-b/', manifestUrl: 'manifest.json', mode: 'headless', bridge: true, sliceMs: 6 }),
+        ]);
+        try {
+          await Promise.all([vmA.whenOpen(120000), vmB.whenOpen(120000)]);
+          const [tA, tB] = await Promise.all([
+            vmA.call('eval', 'JSObject document title'),
+            vmB.call('eval', 'JSObject document title'),
+          ]);
+          const byBuild = window.__PharoWebJSByBuild || {};
+          return {
+            aId: byBuild['r3-multi-A'] && byBuild['r3-multi-A'].buildId,
+            bId: byBuild['r3-multi-B'] && byBuild['r3-multi-B'].buildId,
+            distinct: byBuild['r3-multi-A'] !== byBuild['r3-multi-B'],
+            okTitles: typeof tA === 'string' && tA.length > 0 && tA === tB,
+          };
+        } finally {
+          vmA.dispose();
+          vmB.dispose();
+        }
+      });
+      assert(multi.aId === 'r3-multi-A' && multi.bId === 'r3-multi-B' && multi.distinct && multi.okTitles,
+        'Item 8 concurrent two-build isolation (root-relative baseUrl): ' + JSON.stringify(multi));
+    } finally {
+      await page.unroute(routePattern);
+    }
   });
 
   if (t.manifest.world) {

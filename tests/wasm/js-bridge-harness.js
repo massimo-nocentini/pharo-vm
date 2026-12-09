@@ -1281,15 +1281,19 @@ async function main() {
         await vmR2.whenOpen(60000);
 
         // 2. Item 2 & Round 3 Item 7: throughput guard bounded by ratio to plain Smalltalk loop (< 15)
+        // Warm up once and take the minimum of 3 plain-loop samples so a one-off post-boot/GC pause
+        // never inflates plainUs and masks a bridge throughput regression.
         const perf = await vmR2.call('eval', `
           | d t0 plainUs bridgeUs s |
           d := JSObject document.
           1 to: 1500 do: [ :i | d title ].
           Smalltalk garbageCollect.
-          t0 := Time microsecondClockValue.
-          s := 0.
-          1 to: 500000 do: [ :i | s := s + (i bitAnd: 7) ].
-          plainUs := (Time microsecondClockValue - t0) max: 1.
+          s := 0. 1 to: 100000 do: [ :i | s := s + (i bitAnd: 7) ].
+          plainUs := ((1 to: 3) collect: [ :k |
+            t0 := Time microsecondClockValue.
+            s := 0.
+            1 to: 500000 do: [ :i | s := s + (i bitAnd: 7) ].
+            (Time microsecondClockValue - t0) max: 1 ]) min.
           t0 := Time microsecondClockValue.
           1 to: 5000 do: [ :i | d title ].
           bridgeUs := Time microsecondClockValue - t0.
@@ -1478,10 +1482,14 @@ async function main() {
         vmN14.dispose();
       }
 
-      // 2. Item 3a (n16-sidefx): handle table full fails BEFORE executing JS side effect
+      // 2. Item 3a (n16-sidefx): handle table full fails BEFORE executing JS side effect;
+      // spoofed { isBridgeError: true, name: 'WebJSHandleFullError' } is NOT retried;
+      // high-priority (45/50) callers still reclaim handles via sync GC retry.
       let sideEffects = 0;
+      let spoofRuns = 0;
       const mockN16 = makeMockDOM();
       mockN16.win.addRow = () => { sideEffects++; return { row: sideEffects }; };
+      mockN16.win.spoofFull = () => { spoofRuns++; throw { isBridgeError: true, name: 'WebJSHandleFullError', message: 'spoofed' }; };
       const vmN16 = await PharoEmbed.start({
         image: img,
         files: [...libFiles, ...stFiles],
@@ -1496,6 +1504,33 @@ async function main() {
       });
       try {
         await vmN16.whenOpen(60000);
+        // Spoofed BridgeError must NOT be retried and must signal plain WebJSError
+        const spoofErr = await vmN16.call('eval', `
+          [ JSObject window call: 'spoofFull'. #ok ] on: Error do: [ :e | e class name asString ]
+        `);
+        assert.equal(spoofRuns, 1, 'spoofed isBridgeError ran JS side effect exactly once (not retried)');
+        assert.equal(spoofErr, 'WebJSError', 'spoofed isBridgeError signaled WebJSError (not WebJSHandleError)');
+
+        // High-priority callers (45 & 50) must still reclaim dead handles via FinalizerQueue drain + sync GC
+        const hiPrioErrs = await vmN16.call('eval', `
+          | doc res |
+          doc := JSObject document.
+          res := #(45 50) collect: [ :prio |
+            | sem errs |
+            sem := Semaphore new. errs := 0.
+            [
+              1 to: 150 do: [ :i |
+                [ doc createElement: 'div' ] on: WebJSHandleError do: [ :e | errs := errs + 1. e return: nil ] ].
+              sem signal
+            ] forkAt: prio.
+            sem wait.
+            errs ].
+          doc release.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          res
+        `, { timeoutMs: 30000 });
+        assert.deepEqual(hiPrioErrs, [0, 0], 'high-priority (45/50) callers hit 0 handle errors under maxHandles=50: ' + JSON.stringify(hiPrioErrs));
+
         const n16Res = await vmN16.call('eval', `
           | w keep errs wasFull |
           w := JSObject window. keep := OrderedCollection new. errs := 0. wasFull := false.
@@ -1579,6 +1614,52 @@ async function main() {
         const tamperRes = await vmR3.call('r3-tamper', null, { origin: 'vm' });
         assert.deepEqual(tamperRes, ['WebJSSecurityError', 'WebJSSecurityError', false], 'C #vm guard resisted Smalltalk classPool tamper & untrack');
         assert.equal(vmGuardEffects, 0, 'zero JS side effects ran during #vm tamper attempt');
+
+        // Item 5 edge cases: #now #vm call interrupted by WebChannel boot restart must NOT escape #vm tracking,
+        // and #now #vm error / self-terminate must clean up VMOriginProcesses
+        await vmR3.call('eval', `
+          WebChannel at: 'r3-now-vm-slow' mode: #now origins: #(#vm) put: [ :a |
+            (Delay forMilliseconds: 250) wait.
+            Smalltalk at: #R3NowVMEscape put: ([ JSObject window call: 'sideEffect' ] on: Error do: [ :e | e class name asString ]).
+            #done ].
+          WebChannel at: 'r3-now-vm-err' mode: #now origins: #(#vm) put: [ :a | Error signal: 'boom' ].
+          WebChannel at: 'r3-now-vm-term' mode: #now origins: #(#vm) put: [ :a | Processor activeProcess terminate ].
+          [ (Delay forMilliseconds: 80) wait. WebChannel boot ] forkAt: 45.
+          true
+        `);
+        const slowP = vmR3.call('r3-now-vm-slow', null, { origin: 'vm', timeoutMs: 5000 }).catch(e => e.name);
+        await new Promise(r => setTimeout(r, 450));
+        await slowP;
+        assert.equal(vmGuardEffects, 0, '#now #vm call interrupted by dispatcher restart ran 0 JS side effects');
+        const nowErr = await vmR3.call('r3-now-vm-err', null, { origin: 'vm' }).catch(e => e.name);
+        const nowTerm = await vmR3.call('r3-now-vm-term', null, { origin: 'vm' }).catch(e => e.name);
+        assert.equal(nowErr, 'Error');
+        assert.equal(nowTerm, 'ProcessTerminated');
+        const vmAfterNow = await vmR3.call('eval', '(WebChannel classPool at: #VMOriginProcesses) size');
+        assert.equal(vmAfterNow, 0, 'VMOriginProcesses empty after #now #vm restart/error/terminate');
+
+        // Item 1 edge case: terminating FinalizerRegistrar directly during handle minting leaks 0 handles and respawns
+        const regKillRes = await vmR3.call('eval', `
+          | w stop kills done |
+          w := JSObject window.
+          stop := false. kills := 0. done := Semaphore new.
+          [
+            1 to: 25 do: [ :i |
+              | reg |
+              (Delay forMilliseconds: 2) wait.
+              reg := WebJS classPool at: #FinalizerRegistrar.
+              reg ifNotNil: [ reg terminate. kills := kills + 1 ] ].
+            stop := true. done signal
+          ] forkAt: 50.
+          [ stop ] whileFalse: [ w call: 'mk' with: 40 ].
+          done wait.
+          w release.
+          4 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 40) wait ].
+          { kills. WebJS handleCount. (WebJS classPool at: #FinalizerRegistrar) isTerminated }
+        `, { timeoutMs: 30000 });
+        assert.equal(regKillRes[0], 25);
+        assert.equal(regKillRes[1], 0, 'terminating FinalizerRegistrar 25x leaked 0 handles: ' + JSON.stringify(regKillRes));
+        assert.equal(regKillRes[2], false, 'FinalizerRegistrar respawned cleanly');
 
         // Item 4: 1100 raw unclaimed invokes -> capped at 1024, oldest evicted, late copy fails cleanly, fresh call works
         const p1Res = await vmR3.call('eval', `

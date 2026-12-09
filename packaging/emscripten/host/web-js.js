@@ -1131,7 +1131,7 @@ var PharoWebJS = (() => {
           deleteHandle(id);
         }
         const isObj = e !== null && (typeof e === 'object' || typeof e === 'function');
-        const isBridge = !!(isObj && safeProp(e, 'isBridgeError'));
+        const isBridge = e instanceof BridgeError;
         const fallbackName = isBridge ? 'WebJSError' : 'Error';
         const rawName = isObj ? safeProp(e, 'name') : undefined;
         const name = rawName ? safeString(rawName, fallbackName) : fallbackName;

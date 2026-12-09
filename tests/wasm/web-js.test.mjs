@@ -521,11 +521,17 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
 });
 
 await check('Round 3: pre-exec headroom check, imageReleased-delta GC backoff, snapshotted currentTarget/eventPhase, pending reply eviction & buildId', () => {
-  // 1. Pre-exec headroom check: side effect MUST NOT run when handle table is full
+  // 1. Pre-exec headroom check: side effect MUST NOT run when handle table is full,
+  // and a JS-thrown object with { isBridgeError: true, name: 'WebJSHandleFullError' } must encode STATUS_JS_ERROR (1), not STATUS_BRIDGE_ERROR (2)
   let sideEffects = 0;
-  const g1 = { addRow: () => ({ id: ++sideEffects }) };
+  const g1 = {
+    addRow: () => ({ id: ++sideEffects }),
+    spoofBridgeErr: () => { throw { isBridgeError: true, name: 'WebJSHandleFullError', message: 'spoofed' }; },
+  };
   const s1 = W.create({ global: g1, maxHandles: 5, signal: () => true });
   const ep1 = s1.open(1);
+  const spoofRaw = call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('spoofBridgeErr'), u32le(0)));
+  assert.equal(spoofRaw[0], W.STATUS_JS_ERROR, 'spoofed isBridgeError must encode STATUS_JS_ERROR (1), not STATUS_BRIDGE_ERROR (2)');
   for (let i = 0; i < 5; i++) {
     const r = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
     assert.equal(r.ok, true);

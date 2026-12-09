@@ -96,12 +96,23 @@
 
   function resolveUrl(rel, base) {
     if (!rel) return base || '';
-    if (/^(https?:|blob:|data:|\/)/i.test(rel)) return rel;
-    if (base) {
-      try { return new URL(rel, base).href; } catch (e) { /* relative */ }
+    const href = (typeof location !== 'undefined' && location.href) ? location.href : '';
+    if (/^(https?:|blob:|data:)/i.test(rel)) return rel;
+    if (rel.startsWith('/')) {
+      if (href) {
+        try { return new URL(rel, href).href; } catch (e) { /* relative */ }
+      }
+      return rel;
     }
-    if (typeof location !== 'undefined' && location.href) {
-      try { return new URL(rel, location.href).href; } catch (e) { /* relative */ }
+    if (base) {
+      let absBase = base;
+      if (href && !/^(https?:|blob:|data:)/i.test(base)) {
+        try { absBase = new URL(base, href).href; } catch (e) { /* relative */ }
+      }
+      try { return new URL(rel, absBase).href; } catch (e) { /* relative */ }
+    }
+    if (href) {
+      try { return new URL(rel, href).href; } catch (e) { /* relative */ }
     }
     return rel;
   }
@@ -1022,12 +1033,24 @@
           if (webJSCache.has(scriptUrl)) {
             webJSLib = webJSCache.get(scriptUrl);
           } else {
-            await raceAbort(loadScript(scriptUrl), signal);
-            checkAborted(signal);
-            webJSLib = (buildId && root && root.__PharoWebJSByBuild && root.__PharoWebJSByBuild[buildId])
-              || (root && root.PharoWebJS)
-              || null;
-            if (webJSLib) webJSCache.set(scriptUrl, webJSLib);
+            let loadErr = null;
+            try {
+              await raceAbort(loadScript(scriptUrl), signal);
+              checkAborted(signal);
+            } catch (e) {
+              if (signal && signal.aborted) throw e;
+              loadErr = e;
+            }
+            if (!loadErr) {
+              webJSLib = (buildId && root && root.__PharoWebJSByBuild && root.__PharoWebJSByBuild[buildId])
+                || (root && root.PharoWebJS)
+                || null;
+              if (webJSLib) webJSCache.set(scriptUrl, webJSLib);
+            } else if (!o.bridgeHostUrl && root && root.PharoWebJS) {
+              webJSLib = root.PharoWebJS;
+            } else {
+              throw loadErr;
+            }
           }
         }
       }

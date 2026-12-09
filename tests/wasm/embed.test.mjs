@@ -424,10 +424,11 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
     }
 
     // 2. Hidden-tab scheduler (Item 6b): with no setImmediate and document.visibilityState === "hidden",
-    // stays on MessageChannel for bursts < 1000 ms instead of hitting setTimeout(0) every 10 ms.
+    // stays on MessageChannel for bursts < 1000 ms and yields to setTimeout(0) once per ~1 s of continuous busy work.
     const origDoc = globalThis.document;
     const origSetImm = globalThis.setImmediate;
     const origSetTO = globalThis.setTimeout;
+    const origPerfNow = performance.now.bind(performance);
     let toZeroCalls = 0;
     try {
       globalThis.document = { visibilityState: 'hidden' };
@@ -440,8 +441,8 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
       let ran = 0;
       await new Promise(resolve => {
         const step = () => {
-          const t0 = performance.now();
-          while (performance.now() - t0 < 12) {} // > frameBudgetMs (10 ms) per slice
+          const t0 = origPerfNow();
+          while (origPerfNow() - t0 < 12) {} // > frameBudgetMs (10 ms) per slice
           if (++ran < 6) sched.schedule(step);
           else { sched.close(); resolve(); }
         };
@@ -449,7 +450,25 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
       });
       assert.equal(ran, 6);
       assert.equal(toZeroCalls, 0, 'hidden tab stayed on MessageChannel across 6 bursts (~72 ms) with 0 setTimeout(0) calls');
+
+      // Now simulate > 1000 ms of continuous hidden busy work via virtual clock: must insert periodic setTimeout(0) yield
+      let fakeNow = 0;
+      performance.now = () => fakeNow;
+      toZeroCalls = 0;
+      const sched2 = PharoEmbed.createMainThreadScheduler({ sliceMs: 6, frameBudgetMs: 10, yieldToFrame: true });
+      let ran2 = 0;
+      await new Promise(resolve => {
+        const step = () => {
+          fakeNow += 250; // burstMs updates after step() returns, so 7 slices cross the 1000 ms cap once
+          if (++ran2 < 7) sched2.schedule(step);
+          else { sched2.close(); resolve(); }
+        };
+        sched2.schedule(step);
+      });
+      assert.equal(ran2, 7);
+      assert.equal(toZeroCalls, 1, 'hidden tab inserted exactly 1 setTimeout(0) yield after crossing 1000 ms busy budget');
     } finally {
+      performance.now = origPerfNow;
       globalThis.document = origDoc;
       globalThis.setImmediate = origSetImm;
       globalThis.setTimeout = origSetTO;

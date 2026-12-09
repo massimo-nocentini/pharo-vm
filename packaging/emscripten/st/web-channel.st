@@ -1189,14 +1189,21 @@ call: id format: format origin: originByte record: record
 	mode == #now ifTrue: [
 		call state: #running.
 		origin == #vm ifTrue: [
-			| sem proc |
+			| sem proc ownedIdx |
 			sem := Semaphore new.
 			proc := [ [ self run: call ] ensure: [ sem signal ] ] newProcess.
 			proc
 				priority: self priority;
 				name: 'WebChannel now-vm ' , id printString.
+			ownedIdx := self own: proc.
 			self trackVMOriginProcess: proc.
-			[ proc resume. sem wait ] ensure: [ self untrackVMOriginProcess: proc ].
+			[ proc resume. sem wait ] ensure: [
+				proc isTerminated
+					ifTrue: [
+						self disown: proc at: ownedIdx.
+						self untrackVMOriginProcess: proc ]
+					ifFalse: [
+						self terminateLater: proc ownedAt: ownedIdx isVM: true ] ].
 			^ self ].
 		^ self run: call ].
 	Calls size - RunningCount >= MaxWaiting ifTrue: [

@@ -484,9 +484,17 @@ registerFinalizer
 registerFinalizerUnchecked
 	"Must only be called from inside an active ensure: unwind block (typically in FinalizerRegistrar)."
 
-	(handle notNil and: [ handle > 0 and: [ finalizer isNil ] ]) ifTrue: [
-		finalizer := WebJSFinalizer new handle: handle epoch: epoch.
-		FinalizationRegistry default add: self finalizer: finalizer ]! !
+	| h e f |
+	h := handle.
+	e := epoch.
+	(h notNil and: [ h > 0 and: [ finalizer isNil ] ]) ifTrue: [
+		f := WebJSFinalizer new handle: h epoch: e.
+		finalizer := f.
+		(handle notNil and: [ handle > 0 ])
+			ifTrue: [ FinalizationRegistry default add: self finalizer: f ]
+			ifFalse: [
+				finalizer := nil.
+				f cancel ] ]! !
 
 !JSObject methodsFor: 'accessing'!
 handle
@@ -875,7 +883,17 @@ close
 	EventSemaphore ifNotNil: [ :old |
 		EventSemaphore := nil.
 		self primitiveOpen: 0.
-		Smalltalk unregisterExternalObject: old ]! !
+		Smalltalk unregisterExternalObject: old ].
+	self retireFinalizerRegistrar! !
+
+!WebJS class methodsFor: 'running'!
+retireFinalizerRegistrar
+
+	| reg |
+	reg := FinalizerRegistrar.
+	FinalizerRegistrar := nil.
+	(reg notNil and: [ reg ~~ Processor activeProcess ]) ifTrue: [
+		reg terminate ]! !
 
 !WebJS class methodsFor: 'running'!
 retire
@@ -914,7 +932,7 @@ ensureFinalizerRegistrar
 	(FinalizerRegistrar notNil and: [ FinalizerRegistrar isTerminated not ]) ifTrue: [ ^ self ].
 	FinalizerRegistrar := [ self runFinalizerRegistrar ] newProcess.
 	FinalizerRegistrar
-		priority: Processor userSchedulingPriority + 2;
+		priority: Processor userInterruptPriority - 1;
 		name: 'WebJS finalizer registrar'.
 	FinalizerRegistrar resume! !
 
@@ -924,6 +942,7 @@ runFinalizerRegistrar
 	| me |
 	me := Processor activeProcess.
 	[ [ FinalizerRegistrar == me ] whileTrue: [
+		FinalizerSemaphore consumeAllSignals.
 		self drainFinalizerQueue.
 		FinalizerRegistrar == me ifTrue: [ FinalizerSemaphore wait ] ] ]
 		ensure: [
@@ -936,16 +955,19 @@ runFinalizerRegistrar
 !WebJS class methodsFor: 'running'!
 drainFinalizerQueue
 
-	| batch |
 	FinalizerQueue ifNil: [ ^ self ].
-	[ (batch := FinalizerQueue nextOrNil) notNil ] whileTrue: [
+	[
+		| batch |
 		[ ] ensure: [
-			[
-				batch isArray
-					ifTrue: [ batch do: [ :each | each registerFinalizerUnchecked ] ]
-					ifFalse: [ batch registerFinalizerUnchecked ] ]
-				on: Error
-				do: [ :e | self reportError: e ] ] ]! !
+			batch := FinalizerQueue nextOrNil.
+			batch ifNotNil: [
+				[
+					batch isArray
+						ifTrue: [ batch do: [ :each | each registerFinalizerUnchecked ] ]
+						ifFalse: [ batch registerFinalizerUnchecked ] ]
+					on: Error
+					do: [ :e | self reportError: e ] ] ].
+		batch notNil ] whileTrue! !
 
 !WebJS class methodsFor: 'running'!
 enqueueFinalizerObject: aJSObject
@@ -1357,10 +1379,19 @@ deliverEventBuffer: aByteArray size: aSize
 		counted := false.
 		enqueued := false.
 		[
-			event := JSObject fromHandle: eventHandle epoch: recEpoch.
+			event := JSObject basicNew initializeHandle: eventHandle epoch: recEpoch register: false.
 			target := targetHandle > 0
-				ifTrue: [ JSObject fromHandle: targetHandle epoch: recEpoch ]
+				ifTrue: [ JSObject basicNew initializeHandle: targetHandle epoch: recEpoch register: false ]
 				ifFalse: [ nil ].
+			[ ] ensure: [
+				Processor activeProcess isTerminating
+					ifTrue: [
+						event release.
+						target ifNotNil: [ target release ] ]
+					ifFalse: [
+						target
+							ifNil: [ self enqueueFinalizerObject: event ]
+							ifNotNil: [ self enqueueFinalizerBatch: { event. target } ] ] ].
 			self incrementPendingCount.
 			counted := true.
 			listener enqueueBlock: block event: event target: target onEnqueued: [ enqueued := true ] ]
@@ -1468,16 +1499,22 @@ isHandleFullResult: aTuple
 invokeRequestChecked: aByteArray
 	"Execute a binary TLV request lock-free using host-side token-keyed pending replies.
 	 If the host refuses before executing because the handle table is full
-	 (WebJSHandleFullError, zero side effects ran), run a synchronous scavenge and retry,
-	 falling back to a full GC and one final retry."
+	 (WebJSHandleFullError, zero side effects ran), drain any pending finalizer registrations,
+	 run a synchronous scavenge and retry, falling back to a full GC and one final retry."
 
 	| result |
 	result := self invokeRequestOnce: aByteArray.
 	(self isHandleFullResult: result) ifTrue: [
+		self drainFinalizerQueue.
 		Smalltalk garbageCollectMost.
+		Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
+			Processor yield ].
 		result := self invokeRequestOnce: aByteArray.
 		(self isHandleFullResult: result) ifTrue: [
+			self drainFinalizerQueue.
 			Smalltalk garbageCollect.
+			Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
+				Processor yield ].
 			result := self invokeRequestOnce: aByteArray ] ].
 	^ self handleDecodedReply: result! !
 
