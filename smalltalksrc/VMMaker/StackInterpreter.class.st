@@ -2226,7 +2226,15 @@ StackInterpreter >> baseFrameArguments: baseFrameFP inPage: thePage do: aBlock [
 
 { #category : 'return bytecodes' }
 StackInterpreter >> baseFrameCannotReturnTo: contextToReturnTo [
+	"baseFrameReturn has freed the stack page before finding that it cannot return.
+	 cannotReturn: is sent from the base frame, which stays on that page, so the page
+	 must be in use again, and the most recently used one, as it was before being freed;
+	 otherwise the next newStackPage (a stack overflow in the handler of cannotReturn:, a
+	 process switch) answers this very page and divorces or overwrites the running frames."
 
+	<inline: true>
+	stackPage baseFP: framePointer.
+	stackPages markStackPageMostRecentlyUsed: stackPage.
 	^ self sendCannotReturn: localReturnValue
 ]
 
