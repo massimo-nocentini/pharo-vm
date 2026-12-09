@@ -353,11 +353,18 @@ check('deferred claimReply frees unclaimed handles on next invoke, custom global
   decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('inp'))));
   assert.equal(svc.handleCount, 1, 'unclaimed handle from prior reply was freed');
 
-  // 2. OP_EVAL refuses custom global without its own eval
+  // 2. OP_EVAL refuses any custom global (even one with its own eval property)
   const evErr = decodeReply(call(svc, req(W.OP_EVAL, ep, 0, strTlv('1 + 1'))));
   assert.equal(evErr.ok, false);
   assert.equal(evErr.status, W.STATUS_BRIDGE_ERROR);
   assert.equal(evErr.name, 'WebJSSecurityError');
+  const svcWithEval = W.create({ global: { eval: () => 999 } });
+  const epEv = svcWithEval.open(8);
+  const evErr2 = decodeReply(call(svcWithEval, req(W.OP_EVAL, epEv, 0, strTlv('1 + 1'))));
+  assert.equal(evErr2.ok, false);
+  assert.equal(evErr2.status, W.STATUS_BRIDGE_ERROR);
+  assert.equal(evErr2.name, 'WebJSSecurityError');
+  svcWithEval.shutdown();
 
   // 3. OP_VALUE gets/sets property on non-function and calls function
   const inpH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('inp')))).value.$handle;
@@ -380,6 +387,25 @@ check('deferred claimReply frees unclaimed handles on next invoke, custom global
   const dv = new DataView(goneBuf.buffer);
   assert.equal(dv.getUint32(0, true), 55);
   assert.equal(dv.getUint32(4, true), 0);
+  assert.equal(goneBuf[12], W.EVENT_FLAG_GONE);
+
+  // 4b. Releasing a detached ancestor container cleans up descendant listeners whose own handles are already released
+  const parentBox = new Node('div');
+  const childBtn = new Node('button');
+  parentBox.appendChild(childBtn);
+  body.appendChild(parentBox);
+  g.parentBox = parentBox;
+  g.childBtn = childBtn;
+  const pBoxH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('parentBox')))).value.$handle;
+  const cBtnH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('childBtn')))).value.$handle;
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, cBtnH, u32le(58), new Uint8Array([0]), strTlv('click'))));
+  assert.equal(svc.release(cBtnH, ep), 1);
+  assert.equal(svc.listenerCount, 1, 'connected child listener stays alive after child handle release');
+  parentBox.remove();
+  assert.equal(svc.release(pBoxH, ep), 1);
+  assert.equal(svc.listenerCount, 0, 'detached ancestor release cleaned up descendant listener');
+  assert.equal(svc.nextEvent(goneBuf, true), W.EVENT_RECORD_SIZE);
+  assert.equal(dv.getUint32(0, true), 58);
   assert.equal(goneBuf[12], W.EVENT_FLAG_GONE);
 
   // 5. Dropped events counted in OP_STATS and GC pressure emitted near 75% of maxHandles

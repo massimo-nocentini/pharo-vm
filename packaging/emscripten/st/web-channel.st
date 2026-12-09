@@ -60,11 +60,13 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #ActiveNowOrigin. #ActiveNowProcess. #ActiveUIOrigin. #ActiveUIProcess. #VMOriginProcesses }.
-((Smalltalk hasClassNamed: #WebChannel) and: [ (Smalltalk at: #WebChannel) classVarNames asSet = shared asSet ])
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses }.
+((Smalltalk hasClassNamed: #WebChannel) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebChannel) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebChannel
-			sharedVariables: shared;
+			sharedVariables: ((Smalltalk hasClassNamed: #WebChannel)
+				ifTrue: [ ((Smalltalk at: #WebChannel) classVarNames asSet addAll: shared; yourself) asArray ]
+				ifFalse: [ shared ]);
 			package: 'WebChannel') install ]!
 
 | slots |
@@ -783,13 +785,9 @@ isVMOriginCall
 	"Whether the active process is running a #vm-origin command channel call (used by WebJS to
 	 refuse DOM/JS bridge access from untrusted VM-origin calls)."
 
-	| me |
-	me := Processor activeProcess.
-	(ActiveNowOrigin == #vm and: [ me == ActiveNowProcess ]) ifTrue: [ ^ true ].
-	(ActiveUIOrigin == #vm and: [ me == ActiveUIProcess ]) ifTrue: [ ^ true ].
 	^ VMOriginProcesses
 		ifNil: [ false ]
-		ifNotNil: [ :procs | procs identityIncludes: me ]! !
+		ifNotNil: [ :procs | procs identityIncludes: Processor activeProcess ]! !
 
 !WebChannel class methodsFor: 'running'!
 isVMOriginProcess: aProcess
@@ -1278,21 +1276,21 @@ run: aCall
 	 raised); then finish: hands it to the dispatcher, whatever happens (a process terminated
 	 answers ProcessTerminated)"
 
-	| block args value status prevNow prevNowProc prevUI prevUIProc |
+	| block args value status trackedProc |
 	(aCall state == #running and: [ (block := aCall block) notNil ]) ifFalse: [
 		(aCall mode == #fork and: [ aCall origin == #vm ]) ifTrue: [
 			self untrackVMOriginProcess: aCall process ].
 		^ self ].
-	prevNow := ActiveNowOrigin.
-	prevNowProc := ActiveNowProcess.
-	prevUI := ActiveUIOrigin.
-	prevUIProc := ActiveUIProcess.
-	aCall mode == #now ifTrue: [
-		ActiveNowOrigin := aCall origin.
-		ActiveNowProcess := Processor activeProcess ].
-	aCall mode == #ui ifTrue: [
-		ActiveUIOrigin := aCall origin.
-		ActiveUIProcess := Processor activeProcess ].
+	trackedProc := nil.
+	aCall origin == #vm ifTrue: [
+		aCall mode == #fork
+			ifTrue: [ trackedProc := aCall process ]
+			ifFalse: [
+				| me |
+				me := Processor activeProcess.
+				(self isVMOriginProcess: me) ifFalse: [
+					self trackVMOriginProcess: me.
+					trackedProc := me ] ] ].
 	[	args := [ aCall readArgs ]
 			on: Error
 			do: [ :error |
@@ -1315,14 +1313,7 @@ run: aCall
 			ifNotNil: [ value := args ].
 		aCall answer: (self encode: value status: status) ]
 		ensure: [
-			aCall mode == #now ifTrue: [
-				ActiveNowOrigin := prevNow.
-				ActiveNowProcess := prevNowProc ].
-			aCall mode == #ui ifTrue: [
-				ActiveUIOrigin := prevUI.
-				ActiveUIProcess := prevUIProc ].
-			(aCall mode == #fork and: [ aCall origin == #vm ]) ifTrue: [
-				self untrackVMOriginProcess: aCall process ].
+			trackedProc ifNotNil: [ :p | self untrackVMOriginProcess: p ].
 			self finish: aCall ]! !
 
 !WebChannel class methodsFor: 'dispatching'!

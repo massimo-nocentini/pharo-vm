@@ -5,7 +5,8 @@
 //        [--web <dir>] [--memory64 1|2] [--git <sha>] [--ffi 0|1]
 //        [--interpreter fast|stock] [--stock-module <pharo-web-stock.js>]
 //        [--fonts freetype|bitmap] [--libgit2 0|1] [--libgit2-http 0|1]
-//        [--notices <file>] [--st <file>]... [--library-file <name>]...
+//        [--notices <file>] [--st <file>]... [--embed-st <file>]...
+//        [--library-file <name>]...
 //        [--world-image <dir> [--world-st <file>]...]
 //        [--image-id <id>] [--extra-image <id>=<dir>]...
 //        [--extra-world-image <id>=<dir>]... [--extra-sources <file>]...
@@ -114,6 +115,9 @@
 //          before the boot, for the image to find the library there as a
 //          file (FFIUnix64LibraryFinder); the VM has it built in
 //   st     ["st/<file>", ...]: each file is at that url, and goes to /pharo/st
+//   embedSt  ["st/<file>", ...]: optional scripts staged in st/ for opt-in
+//          main-thread embedding (PharoEmbed with bridge: true), omitted from
+//          st so worker pages do not fetch them; no key when empty
 //   stockModule  "pharo-web-stock.js" when the build has the web module of
 //          the generated interpreter (--stock-module): the pages load it
 //          instead of pharo-web.js when the user chooses it (Settings, or
@@ -502,6 +506,7 @@ const main = async () => {
                          ...catalog.map((image) => `image ${image.id} ${image.label} ${image.pharo} ` +
                                         `${image.pharoBuild} ${image.world}`),
                          `extraSources ${[...extraSources.keys()].sort().join(' ')}`,
+                         ...(embedStList.length ? [`embedSt ${embedStList.join(' ')}`] : []),
                          `libraries ${options.libraries.join(' ')}`,
                          `memory64 ${options.memory64}`,
                          `webPackage ${webPackage}`, `world ${world}`,

@@ -171,12 +171,17 @@
       const reader = stream.getReader();
       const chunks = [];
       let total = 0;
-      for (;;) {
-        const { done, value } = await raceAbort(reader.read(), signal);
-        if (done) break;
-        chunks.push(value);
-        total += value.length;
-        if (onBytes) onBytes(value.length);
+      try {
+        for (;;) {
+          const { done, value } = await raceAbort(reader.read(), signal);
+          if (done) break;
+          chunks.push(value);
+          total += value.length;
+          if (onBytes) onBytes(value.length);
+        }
+      } catch (e) {
+        reader.cancel().catch(() => {});
+        throw e;
       }
       const out = new Uint8Array(total);
       let at = 0;
@@ -999,9 +1004,10 @@
       firstFrameSize: null,
       startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     };
-    const displayCtl = hasDisplay ? createMainThreadDisplay(o, stats) : null;
+    let displayCtl = null;
     let scheduler = null;
     let drv = null;
+    let started = false;
     const decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
     const diag = o.onDiag || (t => console.warn('[pharo-embed] ' + t));
     let stderrBuf = '';
@@ -1017,6 +1023,7 @@
     let currentSliceMs = sliceMs;
 
     try {
+      displayCtl = hasDisplay ? createMainThreadDisplay(o, stats) : null;
       scheduler = createMainThreadScheduler({
         schedule: o.schedule,
         later: o.later,
@@ -1078,7 +1085,7 @@
         onStop() {
           flushStderr();
           scheduler.close();
-          if (o.onStop) o.onStop();
+          if (started && o.onStop) o.onStop();
         },
         onExit(code) {
           exitedCode = code;
@@ -1116,6 +1123,7 @@
     const waitForBridge = !!(enableBridge && drv.bridge && drv.args.includes(bridgeLoaderFile));
 
     // Start the first slice!
+    started = true;
     drv.begin();
 
     const handle = {

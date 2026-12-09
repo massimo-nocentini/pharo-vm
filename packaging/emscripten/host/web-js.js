@@ -36,8 +36,8 @@
 //
 // Custom global option ({ global: obj }): intended only for tests / custom root
 // objects and is NOT a confinement sandbox (JS functions on it still reach the
-// realm's Function constructor).  When a custom global is provided without its
-// own eval function, OP_EVAL refuses to fall back to the host global eval.
+// realm's Function constructor).  OP_EVAL refuses whenever rootGlobal is not
+// the real host global.
 //
 // All methods called by WebJSPlugin.c are synchronous, never throw, and never
 // re-enter the VM.
@@ -418,6 +418,7 @@ var PharoWebJS = (() => {
         return;
       }
       if (t === 'string') {
+        if (depth > 0 && w.pos + 5 + val.length > budget.maxBytes) throw BUDGET_EXCEEDED;
         const b = encoder.encode(val);
         if (depth > 0 && w.pos + 5 + b.length > budget.maxBytes) throw BUDGET_EXCEEDED;
         w.u8(TAG_STRING);
@@ -624,10 +625,7 @@ var PharoWebJS = (() => {
       if (op === OP_EVAL) {
         const code = decodeValue(r);
         if (rootGlobal !== realGlobal) {
-          if (rootGlobal && typeof rootGlobal.eval === 'function') {
-            return { value: rootGlobal.eval.call(rootGlobal, String(code)), forceHandle: false };
-          }
-          throw new BridgeError('WebJSSecurityError', 'eval is not available on a custom bridge global without its own eval');
+          throw new BridgeError('WebJSSecurityError', 'eval is refused when the bridge uses a custom global');
         }
         return { value: (0, eval)(String(code)), forceHandle: false };
       }
@@ -890,16 +888,32 @@ var PharoWebJS = (() => {
         const val = handles.get(handleId);
         handles.delete(handleId);
         totalReleased++;
-        if (targetListeners && val && (typeof val === 'object' || typeof val === 'function')) {
-          const set = targetListeners.get(val);
-          if (set && set.size > 0 && isDetachedNode(val)) {
-            let stillHeld = false;
-            for (const other of handles.values()) {
-              if (other === val) { stillHeld = true; break; }
+        if (listeners.size > 0 && val && (typeof val === 'object' || typeof val === 'function') && isDetachedNode(val)) {
+          let stillHeld = false;
+          for (const other of handles.values()) {
+            if (other === val) { stillHeld = true; break; }
+          }
+          if (!stillHeld) {
+            if (targetListeners) {
+              const set = targetListeners.get(val);
+              if (set && set.size > 0) {
+                for (const lid of Array.from(set)) {
+                  detachListenerEntry(lid, true, true);
+                }
+              }
             }
-            if (!stillHeld) {
-              for (const lid of Array.from(set)) {
-                detachListenerEntry(lid, true, true);
+            if (listeners.size > 0) {
+              for (const [lid, entry] of Array.from(listeners.entries())) {
+                const t = getEntryTarget(entry);
+                if (!t) {
+                  detachListenerEntry(lid, false, true);
+                } else if (t === val || isDescendantOf(t, val)) {
+                  let tHeld = false;
+                  for (const other of handles.values()) {
+                    if (other === t) { tHeld = true; break; }
+                  }
+                  if (!tHeld) detachListenerEntry(lid, true, true);
+                }
               }
             }
           }

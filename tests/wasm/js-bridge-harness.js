@@ -38,6 +38,22 @@ function makeMockDOM() {
       this.parentNode = null;
       this._listeners = [];
     }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === body) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
     setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'id') this.id = String(v); }
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
     appendChild(child) {
@@ -478,9 +494,18 @@ async function main() {
             WebJS writeUint32: 0 on: s.
             WebJS writeString: 'innerWidth' on: s.
             WebJS primInvoke: s contents ].
+          WebChannel at: 'raw-invoke-req' mode: #fork origins: #(#page #vm) put: [ :a |
+            | s |
+            s := WriteStream on: ByteArray new.
+            s nextPut: 1.
+            WebJS writeUint32: WebJS currentEpoch on: s.
+            WebJS writeUint32: 0 on: s.
+            WebJS writeString: 'innerWidth' on: s.
+            WebJS invokeRequest: s contents ].
           WebChannel at: 'close-start' mode: #fork origins: #(#page #vm) put: [ :a | WebJS close. WebJS start ].
           WebChannel at: 'open-raw' mode: #fork origins: #(#page #vm) put: [ :a | WebJS primOpen: 0 ].
           WebChannel at: 'hijack-err' mode: #fork origins: #(#page #vm) put: [ :a | WebJS onCallbackError: nil ].
+          WebChannel at: 'kill-listener' mode: #fork origins: #(#page #vm) put: [ :a | (Smalltalk at: #TrustedL) markRemoved ].
           Smalltalk at: #CancelEnsureLeak put: nil.
           WebChannel at: 'cancel-ensure' mode: #fork origins: #(#page #vm) put: [ :a |
             [ (Delay forMilliseconds: 2000) wait ]
@@ -508,9 +533,34 @@ async function main() {
         assert.equal(await vm.call('read-title-fork', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('read-title-now', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('raw-prim', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('raw-invoke-req', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('close-start', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('open-raw', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('hijack-err', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('kill-listener', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        // Concurrent #ui #vm call on p1 must stay refused even while a second UI process p2 runs a #ui #page call
+        const uiConcurrent = await vm.call('eval', `
+          | s1 s2 res1 res2 c1 c2 |
+          s1 := Semaphore new.
+          s2 := Semaphore new.
+          c1 := WebChannelCall new id: 9901 epoch: 1 mode: #ui origin: #vm block: [ :a |
+            s1 wait.
+            res1 := [ JSObject document title ] on: Error do: [ :e | e class name asString ] ].
+          c1 state: #running.
+          c2 := WebChannelCall new id: 9902 epoch: 1 mode: #ui origin: #page block: [ :a |
+            s1 signal.
+            s2 wait.
+            res2 := [ JSObject document title ] on: Error do: [ :e | e class name asString ] ].
+          c2 state: #running.
+          [ WebChannel run: c1 ] forkAt: 40.
+          (Delay forMilliseconds: 20) wait.
+          [ WebChannel run: c2 ] forkAt: 40.
+          (Delay forMilliseconds: 50) wait.
+          s2 signal.
+          (Delay forMilliseconds: 50) wait.
+          { res1. res2 }
+        `);
+        assert.deepEqual(uiConcurrent, ['WebJSSecurityError', 'Mock Page'], 'concurrent #ui #page must not clobber #ui #vm tracking');
         // Cancelled #vm call: ensure block runs on terminator process, which MUST stay tracked
         const cancelRes = await vm.call('cancel-ensure', null, { origin: 'vm', timeoutMs: 120 }).then(() => 'resolved', e => e.name);
         assert.equal(cancelRes, 'TimeoutError');
@@ -621,6 +671,34 @@ async function main() {
           { clicks. removed. afterCount. (WebJS classPool at: #Listeners) size }
         `);
         assert.deepEqual(liveRes, [1, 1, 0, 0], 'live button survived GC and removeListenersIn: cleaned it: ' + JSON.stringify(liveRes));
+
+        // Detached ancestor release breaks cross-heap closure cycle (child listener capturing sibling label)
+        await vm.call('eval', `
+          | doc box label btn |
+          doc := JSObject document.
+          box := doc createElement: 'div'.
+          label := doc createElement: 'p'.
+          btn := doc createElement: 'button'.
+          btn on: 'click' do: [ :ev | label textContent: 'clicked' ].
+          box appendChild: label.
+          box appendChild: btn.
+          doc body appendChild: box.
+          Smalltalk at: #CycleBox put: box.
+          true
+        `);
+        // GC while live so btn's handles are finalized while connected
+        await vm.call('eval', `5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 25) wait ]. true`);
+        const cycleRes = await vm.call('eval', `
+          | box |
+          box := Smalltalk at: #CycleBox.
+          Smalltalk globals removeKey: #CycleBox ifAbsent: [ nil ].
+          box call: 'remove'.
+          box release.
+          box := nil.
+          5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          { WebJS listenerCount. (WebJS classPool at: #Listeners) size }
+        `);
+        assert.deepEqual(cycleRes, [0, 0], 'detached ancestor release cleaned child listener closing over sibling: ' + JSON.stringify(cycleRes));
       });
 
       await check(tag + 'Round 1: encoder budget (dag/square), live-getter arrays, WebJSProtocolError, value/value:/jsCall, custom global OP_EVAL, sync interrupt()', async () => {
@@ -732,6 +810,44 @@ async function main() {
           { cnt. ok }
         `);
         assert.deepEqual(fifoRes, [200, true], 'strict FIFO order & exact count: ' + JSON.stringify(fifoRes));
+
+        // Terminating a listener worker process mid-queue must respawn so queued & subsequent events still run and PendingEventCount returns to 0
+        await vm.call('eval', `
+          | b |
+          b := JSObject document createElement: 'button'.
+          b id: 'term-btn'.
+          JSObject document body appendChild: b.
+          Smalltalk at: #TermSem put: Semaphore new.
+          Smalltalk at: #TermCount put: 0.
+          Smalltalk at: #TermWorker put: nil.
+          Smalltalk at: #TermL put: (b on: 'click' do: [ :ev |
+            | c |
+            c := (Smalltalk at: #TermCount) + 1.
+            Smalltalk at: #TermCount put: c.
+            c = 1 ifTrue: [
+              Smalltalk at: #TermWorker put: Processor activeProcess.
+              (Smalltalk at: #TermSem) wait ] ]).
+          true
+        `);
+        const tb = mock.doc.getElementById('term-btn');
+        for (let i = 0; i < 5; i++) tb.click();
+        await new Promise(r => setTimeout(r, 120));
+        await vm.call('eval', '(Smalltalk at: #TermWorker) terminate. true');
+        await new Promise(r => setTimeout(r, 120));
+        tb.click();
+        await new Promise(r => setTimeout(r, 150));
+        const termRes = await vm.call('eval', `
+          | cnt pend |
+          cnt := Smalltalk at: #TermCount.
+          pend := WebJS classPool at: #PendingEventCount.
+          (Smalltalk at: #TermL) remove.
+          (JSObject document getElementById: 'term-btn') call: 'remove'.
+          Smalltalk globals removeKey: #TermL ifAbsent: [ nil ].
+          Smalltalk globals removeKey: #TermWorker ifAbsent: [ nil ].
+          Smalltalk globals removeKey: #TermSem ifAbsent: [ nil ].
+          { cnt. pend }
+        `);
+        assert.deepEqual(termRes, [6, 0], 'worker termination recovered queued & future events with zero PendingEventCount leak: ' + JSON.stringify(termRes));
       });
 
       await check(tag + 'shutdown/dispose removes all remaining DOM listeners', async () => {

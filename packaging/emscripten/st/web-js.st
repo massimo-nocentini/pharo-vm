@@ -205,6 +205,7 @@ markOnceFired
 markRemoved
 
 	| dropped |
+	WebJS checkOrigin.
 	removed := true.
 	block := nil.
 	dropped := [
@@ -217,12 +218,13 @@ markRemoved
 				items ] ] valueUnpreemptively.
 	dropped isEmpty ifFalse: [
 		WebJS releasePendingCount: dropped size.
-		dropped do: [ :item | item second releaseUnchecked ] ]! !
+		dropped do: [ :item | item second release ] ]! !
 
 !WebJSListener methodsFor: 'lifecycle'!
 terminateWorker
 
 	| w |
+	WebJS checkOrigin.
 	w := [
 		| cur |
 		cur := worker.
@@ -233,16 +235,31 @@ terminateWorker
 !WebJSListener methodsFor: 'dispatching'!
 enqueueBlock: aBlock event: anEvent
 
-	| startWorker |
-	startWorker := [
+	| proc |
+	proc := [
 		(queue ifNil: [ queue := OrderedCollection new ]) addLast: { aBlock. anEvent }.
-		worker isNil ifTrue: [
+		(worker isNil or: [ worker isTerminated ]) ifTrue: [
 			worker := [ WebJS runListenerLoop: self ] newProcess.
 			worker
 				priority: Processor userSchedulingPriority;
 				name: 'WebJS event ' , eventType.
-			true ] ifFalse: [ false ] ] valueUnpreemptively.
-	startWorker ifTrue: [ worker resume ]! !
+			worker ] ifFalse: [ nil ] ] valueUnpreemptively.
+	proc ifNotNil: [ proc resume ]! !
+
+!WebJSListener methodsFor: 'dispatching'!
+workerExited: aProcess
+
+	| proc |
+	proc := [
+		(worker == aProcess or: [ worker notNil and: [ worker isTerminated ] ]) ifTrue: [
+			worker := nil.
+			(removed ~= true and: [ queue notNil and: [ queue isEmpty not ] ]) ifTrue: [
+				worker := [ WebJS runListenerLoop: self ] newProcess.
+				worker
+					priority: Processor userSchedulingPriority;
+					name: 'WebJS event ' , eventType.
+				worker ] ifFalse: [ nil ] ] ifFalse: [ nil ] ] valueUnpreemptively.
+	proc ifNotNil: [ proc resume ]! !
 
 !WebJSListener methodsFor: 'dispatching'!
 dequeueOrClearWorker
@@ -340,20 +357,6 @@ release
 
 	| h e f |
 	WebJS checkOrigin.
-	h := handle.
-	e := epoch.
-	f := finalizer.
-	(h isNil or: [ h <= 0 ]) ifTrue: [ ^ false ].
-	handle := -1.
-	finalizer := nil.
-	f ifNotNil: [ f cancel ].
-	^ WebJS basicPrimRelease: h epoch: e! !
-
-!JSObject methodsFor: 'private'!
-releaseUnchecked
-	"Internal handle release used by dispatcher cleanup (never called from untrusted user code)."
-
-	| h e f |
 	h := handle.
 	e := epoch.
 	f := finalizer.
@@ -1074,17 +1077,30 @@ deliverEventBuffer: aByteArray size: aSize
 	block ifNil: [
 		self basicPrimRelease: eventHandle epoch: recEpoch.
 		^ self ].
-	event := JSObject fromHandle: eventHandle epoch: recEpoch.
-	[ PendingEventCount := (PendingEventCount ifNil: [ 0 ]) + 1 ] valueUnpreemptively.
-	listener enqueueBlock: block event: event! !
+	[
+		| counted |
+		counted := false.
+		[
+			event := JSObject fromHandle: eventHandle epoch: recEpoch.
+			[ PendingEventCount := (PendingEventCount ifNil: [ 0 ]) + 1 ] valueUnpreemptively.
+			counted := true.
+			listener enqueueBlock: block event: event ]
+			ifCurtailed: [
+				counted ifTrue: [ self releasePendingCount: 1 ].
+				event
+					ifNil: [ self basicPrimRelease: eventHandle epoch: recEpoch ]
+					ifNotNil: [ event release ] ] ] value! !
 
 !WebJS class methodsFor: 'events'!
 runListenerLoop: aListener
 
-	| item |
-	[ (item := aListener dequeueOrClearWorker) notNil ] whileTrue: [
-		[ self runCallback: item first with: item second listener: aListener ]
-			ensure: [ self releasePendingCount: 1 ] ]! !
+	| me item |
+	me := Processor activeProcess.
+	[
+		[ (item := aListener dequeueOrClearWorker) notNil ] whileTrue: [
+			[ self runCallback: item first with: item second listener: aListener ]
+				ensure: [ self releasePendingCount: 1 ] ] ]
+		ensure: [ aListener workerExited: me ]! !
 
 !WebJS class methodsFor: 'events'!
 runCallback: aBlock with: anEvent listener: aListener
@@ -1145,6 +1161,7 @@ invokeOp: opCode target: targetHandle with: bodyBlock
 invokeRequest: aByteArray
 
 	| decoded |
+	self checkOrigin.
 	decoded := (InvokeLock ifNil: [ InvokeLock := Semaphore forMutualExclusion ]) critical: [
 		| size reply claimed minted result |
 		claimed := false.

@@ -132,7 +132,7 @@
       observeLongTasks = true;
       return vm;
     } catch (e) {
-      if (started && gen !== startGen) {
+      if (started) {
         if (vm === started) vm = null;
         started.dispose();
       }

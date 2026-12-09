@@ -320,13 +320,28 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
       vmDiag.dispose();
     }
 
-    // 2. AbortSignal cancels start cleanly with AbortError (Finding 12)
+    // 2. AbortSignal cancels start cleanly with AbortError (Finding 12), including mid-Driver.start without firing onStop
     const ac = new AbortController();
     ac.abort();
     await assert.rejects(
       () => startEmbedded({ signal: ac.signal }),
       err => err && err.name === 'AbortError'
     );
+    const ac2 = new AbortController();
+    let abortedStopFired = false;
+    await assert.rejects(
+      () => startEmbedded({
+        signal: ac2.signal,
+        onStop() { abortedStopFired = true; },
+        createPharoVM: async opts => {
+          const m = await createPharoVM(opts);
+          ac2.abort();
+          return m;
+        },
+      }),
+      err => err && err.name === 'AbortError'
+    );
+    assert.equal(abortedStopFired, false, 'aborted start must not invoke onStop callback');
 
     // 3. Failed Driver.start cleans up scheduler and display without leaking (Finding 13)
     const failingCreate = () => Promise.reject(new Error('synthetic wasm failure'));
