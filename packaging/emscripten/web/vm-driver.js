@@ -199,7 +199,7 @@
     const later = o.later || ((f, ms) => setTimeout(f, ms));
     const cancel = o.cancel || (h => clearTimeout(h));
     const diag = o.onDiag || (t => console.warn(t));
-    let M = null, FS = null, dead = false, inSlice = false, stopRequested = false, last = RUNNING;
+    let M = null, FS = null, dead = false, inSlice = false, stopRequested = false, interruptRequested = false, last = RUNNING;
     let next = null;                    // the coming slice: true (schedule) or {timer}
     const notes = [];                   // the onPharoHost notifications of the slice
     let capture = null;                 // collects what _vm_dump_stacks() prints
@@ -279,9 +279,18 @@
       // the notifications of the slice come before how it ended: a save
       // before the exit that followed it
       while (notes.length) host('onHost', notes.shift());
-      if (failure) fail(failure);
-      else if (stopRequested) finish(o.onStop ? 'onStop' : 'onExit', o.onStop ? [] : [0]);
-      else report(st);
+      if (failure) { interruptRequested = false; fail(failure); }
+      else if (stopRequested) { interruptRequested = false; finish(o.onStop ? 'onStop' : 'onExit', o.onStop ? [] : [0]); }
+      else {
+        if (interruptRequested) {
+          interruptRequested = false;
+          if (st === BUSY || st === SLEEPING) {
+            try { M._vm_interrupt(); } catch (e) { fail(e); return; }
+            st = BUSY;
+          }
+        }
+        report(st);
+      }
     }
     function report(st) {
       if (dead) return;
@@ -441,11 +450,19 @@
         inputArrived();
       },
       // Stop: signal the semaphore the image registered with the WebHostPlugin
-      // (WebRepl, OSWebDriver).  Answers whether there was one.  Not from
-      // onOutput, which runs inside a slice.
+      // (WebRepl, OSWebDriver).  Answers whether there was one (or true when
+      // deferred from inside a slice, e.g. from a synchronous DOM bridge call,
+      // in which case the slice yields early and _vm_interrupt() runs right
+      // after _vm_resume() returns).
       interrupt() {
         if (dead) return false;
-        if (inSlice) throw new Error('vm-driver: interrupt() inside a slice');
+        if (inSlice) {
+          interruptRequested = true;
+          if (M._vm_request_yield) {
+            try { M._vm_request_yield(); } catch (e) { /* shutting down */ }
+          }
+          return true;
+        }
         let registered = false;
         try { registered = M._vm_interrupt() === 1; } catch (e) { fail(e); return false; }
         runSoon();

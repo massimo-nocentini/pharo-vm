@@ -194,7 +194,7 @@ const idAndDir = (name, value) => {
 };
 
 const parseArguments = (argv) => {
-  const options = { st: [], worldSt: [], libraries: [], memory64: '2', git: '', ffi: '0', fonts: 'bitmap',
+  const options = { st: [], embedSt: [], worldSt: [], libraries: [], memory64: '2', git: '', ffi: '0', fonts: 'bitmap',
                     interpreter: 'fast', stockModule: '',
                     libgit2: '0', libgit2Http: '0', imageId: '', worldDefault: '', gitProxyDefault: '',
                     extraImages: [], extraWorldImages: [], extraSources: [] };
@@ -204,7 +204,7 @@ const parseArguments = (argv) => {
                    '--libgit2': 'libgit2', '--libgit2-http': 'libgit2Http',
                    '--stock-image': 'stockImage', '--web-package': 'webPackage', '--world-image': 'worldImage',
                    '--image-id': 'imageId', '--world-default': 'worldDefault', '--git-proxy-default': 'gitProxyDefault' };
-  const many = { '--st': 'st', '--world-st': 'worldSt', '--library-file': 'libraries',
+  const many = { '--st': 'st', '--embed-st': 'embedSt', '--world-st': 'worldSt', '--library-file': 'libraries',
                  '--extra-image': 'extraImages', '--extra-world-image': 'extraWorldImages',
                  '--extra-sources': 'extraSources' };
   for (let i = 0; i < argv.length; i++) {
@@ -471,10 +471,23 @@ const main = async () => {
   }
   const st = [...options.st];
   if (world) st.push(join(options.worldImage, 'OSWindow-Web.st'), ...options.worldSt);
+  const stSet = new Set();
   for (const file of st) {
-    if (existsSync(file)) entries.push([`st/${basename(file)}`, file, 'copy']);
-    else process.stderr.write(`stage.mjs: warning: ${file} does not exist, web/ goes without it\n`);
+    if (existsSync(file)) {
+      const rel = `st/${basename(file)}`;
+      entries.push([rel, file, 'copy']);
+      stSet.add(rel);
+    } else process.stderr.write(`stage.mjs: warning: ${file} does not exist, web/ goes without it\n`);
   }
+  const embedStList = [];
+  for (const file of options.embedSt) {
+    if (existsSync(file)) {
+      const rel = `st/${basename(file)}`;
+      entries.push([rel, file, 'copy']);
+      embedStList.push(rel);
+    } else process.stderr.write(`stage.mjs: warning: ${file} does not exist, web/ goes without it\n`);
+  }
+  embedStList.sort();
 
   const inputs = new Map();
   for (const [rel, source] of entries) {
@@ -556,6 +569,7 @@ const main = async () => {
   })).sort(catalogOrder);
   const manifest = sortKeys({
     build,
+    ...(embedStList.length ? { embedSt: embedStList } : {}),
     ...(extraSourcesListed.length ? { extraSources: extraSourcesListed } : {}),
     ffi,
     files: first.listed,
@@ -569,7 +583,7 @@ const main = async () => {
     images,
     libraries: options.libraries,
     memory64: Number(options.memory64),
-    st: entries.filter(([rel]) => rel.startsWith('st/')).map(([rel]) => rel).sort(),
+    st: [...stSet].sort(),
     ...(options.stockModule ? { stockModule: basename(options.stockModule) } : {}),
     webPackage,
     world,

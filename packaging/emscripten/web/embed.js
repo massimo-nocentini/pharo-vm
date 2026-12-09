@@ -8,6 +8,8 @@
   const $ = id => document.getElementById(id);
 
   let vm = null;
+  let startGen = 0;
+  let startAbort = null;
   let longTasks = [];
 
   // Observe main-thread long tasks (>50 ms) after the VM becomes ready
@@ -70,6 +72,10 @@
   }
 
   async function startVM(opts) {
+    const gen = ++startGen;
+    if (startAbort) { startAbort.abort(); startAbort = null; }
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    startAbort = ac;
     if (vm) { vm.dispose(); vm = null; }
     observeLongTasks = false;
     longTasks = [];
@@ -78,11 +84,15 @@
     $('result').textContent = 'Starting Pharo on the main thread…';
     $('dom-stage').textContent = 'Waiting for Pharo…';
     const sliceMs = Number($('slice-select').value) || 6;
+    let started = null;
     try {
-      vm = await PharoEmbed.start(Object.assign({
+      started = await PharoEmbed.start(Object.assign({
         manifestUrl: 'manifest.json' + Q,
         sliceMs,
+        bridge: true,
+        signal: ac ? ac.signal : undefined,
         onProgress({ phase, loaded, total }) {
+          if (gen !== startGen) return;
           if (phase === 'fetch' && total) {
             setStatus('loading', 'Loading ' + Math.floor(100 * loaded / total) + '%');
           } else if (phase === 'boot') {
@@ -90,24 +100,43 @@
           }
         },
         onExit(code) {
+          if (gen !== startGen) return;
           setStatus('stopped', 'Stopped (' + code + ')');
         },
         onStop() {
+          if (gen !== startGen) return;
           setStatus('stopped', 'Stopped');
         },
         onCrash(msg) {
+          if (gen !== startGen) return;
           setStatus('error', 'Crashed');
           $('result').textContent = 'VM crashed: ' + msg;
         },
       }, opts || {}));
-      await vm.whenOpen(120000);
+      if (gen !== startGen) {
+        started.dispose();
+        return null;
+      }
+      vm = started;
+      await started.whenOpen(120000);
+      if (gen !== startGen) {
+        if (vm === started) vm = null;
+        started.dispose();
+        return null;
+      }
       if (!opts || opts.autoRun !== false) {
         await runCode($('st-code').value);
       }
+      if (gen !== startGen) return null;
       setStatus('ready', 'Running (main thread)');
       observeLongTasks = true;
       return vm;
     } catch (e) {
+      if (started && gen !== startGen) {
+        if (vm === started) vm = null;
+        started.dispose();
+      }
+      if (gen !== startGen || (e && e.name === 'AbortError')) return null;
       setStatus('error', 'Failed');
       $('result').textContent = 'Start failed: ' + ((e && e.message) || e);
       throw e;
@@ -127,7 +156,7 @@
       $('handle-count').textContent = '0';
     }
   });
-  $('btn-reopen').addEventListener('click', () => startVM());
+  $('btn-reopen').addEventListener('click', () => { startVM().catch(() => {}); });
   $('slice-select').addEventListener('change', () => {
     if (vm && vm.isRunning) vm.setSliceMs(Number($('slice-select').value) || 6);
   });
@@ -139,7 +168,11 @@
     start: startVM,
     run: runCode,
     stop() { if (vm) vm.stop(); },
-    dispose() { if (vm) { vm.dispose(); vm = null; } },
+    dispose() {
+      startGen++;
+      if (startAbort) { startAbort.abort(); startAbort = null; }
+      if (vm) { vm.dispose(); vm = null; }
+    },
   };
 
   // Skip auto-boot when ?manual=1 is passed (for Playwright specs that construct custom PharoEmbed instances)

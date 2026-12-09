@@ -6,8 +6,10 @@
 //   const vm = await PharoEmbed.start({
 //     manifestUrl: 'manifest.json',   // or manifest, or image: {image, changes, sources}
 //     image: 'p12',                   // optional catalog id, or {image, changes, sources}
-//     canvas,                         // or container (M2: renders world directly in page)
+//     canvas,                         // or container (renders world directly in page)
 //     sliceMs: 6,                     // short slices to keep the page responsive (default 6)
+//     bridge: true,                   // opt-in (default false): synchronous JS/DOM bridge
+//     signal,                         // optional AbortSignal to cancel startup
 //     files: [],                      // extra MEMFS files {path, data, mode?, mtime?}
 //   });
 //   await vm.whenOpen(30000);
@@ -124,13 +126,43 @@
     return new Uint8Array(0);
   }
 
+  function abortError() {
+    const e = new Error('PharoEmbed: start aborted');
+    e.name = 'AbortError';
+    return e;
+  }
+
+  function checkAborted(signal) {
+    if (signal && signal.aborted) throw abortError();
+  }
+
+  function raceAbort(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return Promise.reject(abortError());
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        promise.catch(() => {});
+        reject(abortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        v => { signal.removeEventListener('abort', onAbort); resolve(v); },
+        e => { signal.removeEventListener('abort', onAbort); reject(e); }
+      );
+    });
+  }
+
   // Fetch a file (optionally gzipped) and inflate with DecompressionStream if
   // its magic bytes are gzip's 1f 8b (a server sending Content-Encoding: gzip
   // has the browser inflate it already).
-  async function fetchInflated(url, expectedSize, onBytes) {
-    const res = await fetch(url);
+  async function fetchInflated(url, expectedSize, onBytes, signal) {
+    const res = await raceAbort(fetch(url), signal);
     if (!res.ok) throw new Error('PharoEmbed: failed to fetch ' + url + ' (HTTP ' + res.status + ')');
-    const raw = new Uint8Array(await res.arrayBuffer());
+    const raw = new Uint8Array(await raceAbort(res.arrayBuffer(), signal));
+    checkAborted(signal);
     if (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b) {
       if (typeof DecompressionStream === 'undefined') {
         throw new Error('PharoEmbed: this browser lacks DecompressionStream to inflate ' + url);
@@ -140,7 +172,7 @@
       const chunks = [];
       let total = 0;
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await raceAbort(reader.read(), signal);
         if (done) break;
         chunks.push(value);
         total += value.length;
@@ -155,10 +187,10 @@
     return raw;
   }
 
-  async function fetchText(url) {
-    const res = await fetch(url);
+  async function fetchText(url, signal) {
+    const res = await raceAbort(fetch(url), signal);
     if (!res.ok) throw new Error('PharoEmbed: failed to fetch ' + url + ' (HTTP ' + res.status + ')');
-    return new Uint8Array(await res.arrayBuffer());
+    return new Uint8Array(await raceAbort(res.arrayBuffer(), signal));
   }
 
   function loadScript(url) {
@@ -638,8 +670,8 @@
 
       let wheelX = 0, wheelY = 0;
       add(canvas, 'wheel', e => {
-        e.preventDefault();
         if (!live()) return;
+        e.preventDefault();
         const unit = e.deltaMode === 1 ? LINE : e.deltaMode === 2 ? PAGE : 1;
         wheelX += e.deltaX * unit;
         wheelY += e.deltaY * unit;
@@ -836,6 +868,8 @@
    */
   async function start(options) {
     const o = Object.assign({}, options);
+    const signal = o.signal || null;
+    checkAborted(signal);
     const Driver = getDriverLib(o);
     const Channel = getChannelLib(o);
     const Catalog = getCatalogLib(o);
@@ -843,6 +877,7 @@
     if (!(sliceMs > 0) || !Number.isFinite(sliceMs)) {
       throw new Error('PharoEmbed: sliceMs must be a positive number, got ' + o.sliceMs);
     }
+    const enableBridge = !!o.bridge;
 
     const reportProgress = (phase, loaded, total) => {
       if (o.onProgress) {
@@ -860,9 +895,10 @@
     if (!manifest && manifestUrl) {
       const mUrl = resolveUrl(manifestUrl, baseUrl);
       baseUrl = o.baseUrl || dirOf(mUrl);
-      const res = await fetch(mUrl);
+      const res = await raceAbort(fetch(mUrl), signal);
       if (!res.ok) throw new Error('PharoEmbed: failed to fetch manifest ' + mUrl + ' (HTTP ' + res.status + ')');
-      manifest = await res.json();
+      manifest = await raceAbort(res.json(), signal);
+      checkAborted(signal);
     }
     const buildQuery = manifest && manifest.build ? 'v=' + encodeURIComponent(manifest.build) : '';
 
@@ -897,22 +933,29 @@
         const data = await fetchInflated(url, f.size, n => {
           loadedBytes += n;
           reportProgress('fetch', Math.min(loadedBytes, totalBytes), totalBytes);
-        });
+        }, signal);
         return { path: DIR + '/' + f.path, data };
       }));
       memFiles.push(...fetched);
     }
+    checkAborted(signal);
 
-    // Fetch st/* scripts listed in manifest (web-repl.st, web-channel.st, web-js.st, web-libgit.st, ...)
-    const stList = (manifest && manifest.st) || [];
+    // Fetch st/* scripts listed in manifest (and opt-in embedSt such as st/web-js.st only when bridge is enabled)
+    const stList = ((manifest && manifest.st) || []).slice();
+    if (enableBridge && manifest && Array.isArray(manifest.embedSt)) {
+      for (const rel of manifest.embedSt) {
+        if (!stList.includes(rel)) stList.push(rel);
+      }
+    }
     if (stList.length) {
       const fetchedSt = await Promise.all(stList.map(async rel => {
         const url = withQuery(resolveUrl(rel, baseUrl), buildQuery);
-        const data = await fetchText(url);
+        const data = await fetchText(url, signal);
         return { path: DIR + '/' + rel, data };
       }));
       memFiles.push(...fetchedSt);
     }
+    checkAborted(signal);
 
     // Caller-supplied extra files (written last so they can override if desired)
     for (const f of o.files || []) {
@@ -920,19 +963,22 @@
       else if (f.link !== undefined) memFiles.push({ path: f.path, link: f.link });
       else memFiles.push({ path: f.path, data: await toBytes(f.data), mode: f.mode, mtime: f.mtime });
     }
+    checkAborted(signal);
 
     // 3. Obtain createPharoVM factory and precompile wasm module
     let createModule = o.createPharoVM || (root && root.createPharoVM) || null;
     const moduleFile = o.moduleUrl || resolveUrl('pharo-web.js', baseUrl);
     const wasmFile = o.wasmUrl || moduleFile.replace(/\.js(\?.*)?$/, '.wasm$1');
     if (!createModule) {
-      await loadScript(withQuery(moduleFile, buildQuery));
+      await raceAbort(loadScript(withQuery(moduleFile, buildQuery)), signal);
+      checkAborted(signal);
       createModule = (root && root.createPharoVM) || null;
       if (!createModule) throw new Error('PharoEmbed: createPharoVM was not defined after loading ' + moduleFile);
     }
     let wasmModule = o.wasmModule || null;
     if (!wasmModule && typeof fetch === 'function' && typeof WebAssembly !== 'undefined') {
-      wasmModule = await compileWasm(withQuery(wasmFile, buildQuery));
+      wasmModule = await raceAbort(compileWasm(withQuery(wasmFile, buildQuery)), signal);
+      checkAborted(signal);
     }
 
     // 4. Determine mode & arguments
@@ -954,86 +1000,115 @@
       startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     };
     const displayCtl = hasDisplay ? createMainThreadDisplay(o, stats) : null;
-    const scheduler = createMainThreadScheduler({
-      schedule: o.schedule,
-      later: o.later,
-      cancel: o.cancel,
-      sliceMs,
-      frameBudgetMs: o.frameBudgetMs,
-      yieldToFrame: o.yieldToFrame,
-      _onSliceDuration(dt) {
-        stats.slices++;
-        stats.lastSliceMs = dt;
-        if (dt > stats.maxSliceMs) stats.maxSliceMs = dt;
-      },
-    });
-
+    let scheduler = null;
+    let drv = null;
     const decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
+    const diag = o.onDiag || (t => console.warn('[pharo-embed] ' + t));
+    let stderrBuf = '';
+    const flushStderr = () => {
+      if (!stderrBuf) return;
+      const out = stderrBuf;
+      stderrBuf = '';
+      diag(out);
+    };
     let disposed = false;
     let exitedCode = null;
     let crashedError = null;
     let currentSliceMs = sliceMs;
 
-    reportProgress('boot', 1, 1);
+    try {
+      scheduler = createMainThreadScheduler({
+        schedule: o.schedule,
+        later: o.later,
+        cancel: o.cancel,
+        sliceMs,
+        frameBudgetMs: o.frameBudgetMs,
+        yieldToFrame: o.yieldToFrame,
+        _onSliceDuration(dt) {
+          stats.slices++;
+          stats.lastSliceMs = dt;
+          if (dt > stats.maxSliceMs) stats.maxSliceMs = dt;
+        },
+      });
 
-    const enableBridge = o.bridge !== false;
-    const moduleConfig = Object.assign({}, o.config);
-    if (o.network === false) moduleConfig.hostNetwork = false;
-    if (displayCtl) moduleConfig.webDisplay = displayCtl.display;
-    if (enableBridge) {
-      moduleConfig.enableWebJS = typeof o.bridge === 'object' ? o.bridge : true;
-    }
+      reportProgress('boot', 1, 1);
 
-    const drv = await Driver.start(createModule, {
-      args,
-      channel: o.channel !== false ? (typeof o.channel === 'string' ? o.channel : true) : false,
-      bridge: enableBridge ? (typeof o.bridge === 'string' ? o.bridge : true) : false,
-      files: memFiles,
-      cwd: o.cwd || DIR,
-      env,
-      sliceMs,
-      config: moduleConfig,
-      wasmModule: wasmModule || undefined,
-      locateFile: o.locateFile || (file => withQuery(resolveUrl(file, dirOf(moduleFile) || baseUrl), buildQuery)),
-      schedule: scheduler.schedule,
-      later: scheduler.later,
-      cancel: scheduler.cancel,
-      onOutput(fd, bytes) {
-        if (!o.onOutput) return;
-        const text = decoders[fd] ? decoders[fd].decode(bytes, { stream: true }) : '';
-        o.onOutput(fd, text, bytes);
-      },
-      onState(st) {
-        if (st === Driver.SLEEPING || st === Driver.WAITING) scheduler.resetBurst();
-        if (o.onState) o.onState(st);
-      },
-      onHost(kind, text) {
-        if (o.onHost) o.onHost(kind, text);
-      },
-      onStop() {
-        scheduler.close();
-        if (o.onStop) o.onStop();
-      },
-      onExit(code) {
-        exitedCode = code;
-        scheduler.close();
-        if (o.onExit) o.onExit(code);
-      },
-      onCrash(message, stack, stacks) {
-        crashedError = { message, stack, stacks };
-        scheduler.close();
-        if (o.onCrash) o.onCrash(message, stack, stacks);
-      },
-      onDiag: o.onDiag || (t => console.warn('[pharo-embed] ' + t)),
-    });
+      const moduleConfig = Object.assign({}, o.config);
+      if (o.network === false) moduleConfig.hostNetwork = false;
+      if (displayCtl) moduleConfig.webDisplay = displayCtl.display;
+      if (enableBridge) {
+        moduleConfig.enableWebJS = typeof o.bridge === 'object' ? o.bridge : true;
+      }
 
-    if (!drv) {
-      scheduler.close();
+      drv = await Driver.start(createModule, {
+        args,
+        channel: o.channel !== false ? (typeof o.channel === 'string' ? o.channel : true) : false,
+        bridge: enableBridge ? (typeof o.bridge === 'string' ? o.bridge : true) : false,
+        files: memFiles,
+        cwd: o.cwd || DIR,
+        env,
+        sliceMs,
+        config: moduleConfig,
+        wasmModule: wasmModule || undefined,
+        locateFile: o.locateFile || (file => withQuery(resolveUrl(file, dirOf(moduleFile) || baseUrl), buildQuery)),
+        schedule: scheduler.schedule,
+        later: scheduler.later,
+        cancel: scheduler.cancel,
+        onOutput(fd, bytes) {
+          const text = decoders[fd] ? decoders[fd].decode(bytes, { stream: true }) : '';
+          if (o.onOutput) {
+            o.onOutput(fd, text, bytes);
+          } else if (fd === 2 && text) {
+            stderrBuf += text;
+            let nl;
+            while ((nl = stderrBuf.indexOf('\n')) >= 0) {
+              const line = stderrBuf.slice(0, nl);
+              stderrBuf = stderrBuf.slice(nl + 1);
+              if (line) diag(line);
+            }
+          }
+        },
+        onState(st) {
+          if (st === Driver.SLEEPING || st === Driver.WAITING) scheduler.resetBurst();
+          if (o.onState) o.onState(st);
+        },
+        onHost(kind, text) {
+          if (o.onHost) o.onHost(kind, text);
+        },
+        onStop() {
+          flushStderr();
+          scheduler.close();
+          if (o.onStop) o.onStop();
+        },
+        onExit(code) {
+          exitedCode = code;
+          flushStderr();
+          scheduler.close();
+          if (o.onExit) o.onExit(code);
+        },
+        onCrash(message, stack, stacks) {
+          crashedError = { message, stack, stacks };
+          flushStderr();
+          scheduler.close();
+          if (o.onCrash) o.onCrash(message, stack, stacks);
+        },
+        onDiag: diag,
+      });
+
+      if (!drv) {
+        throw new Error('PharoEmbed: the VM failed to start' + (crashedError ? ': ' + crashedError.message : ''));
+      }
+
+      checkAborted(signal);
+
+      if (displayCtl) displayCtl.attach(drv);
+    } catch (e) {
+      flushStderr();
+      if (scheduler) scheduler.close();
+      if (drv && !drv.dead) { try { drv.stop(); } catch (_) {} }
       if (displayCtl) displayCtl.dispose();
-      throw new Error('PharoEmbed: the VM failed to start' + (crashedError ? ': ' + crashedError.message : ''));
+      throw e;
     }
-
-    if (displayCtl) displayCtl.attach(drv);
 
     const channel = Channel.overDriver(drv);
     const bridgeFile = typeof o.bridge === 'string' ? o.bridge : Driver.BRIDGE_FILE;
