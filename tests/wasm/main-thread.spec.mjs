@@ -30,17 +30,31 @@ await run(async t => {
     });
     assert(metricsCss.flexWrap === 'wrap' && metricsCss.spansNowrap, 'metrics CSS: ' + JSON.stringify(metricsCss));
 
-    // Finding 2: repeated "Run in Pharo" must not leak DOM listeners (stays at 2, not 8)
+    // Finding 2 & Round 2 Item 11: repeated "Run in Pharo" must not leak DOM listeners (stays at 2) and must not flake
     for (let i = 0; i < 3; i++) {
+      await page.evaluate(() => { document.getElementById('result').textContent = ''; });
       await page.click('#btn-run');
-      await page.waitForFunction(() => /Widget mounted/.test(document.getElementById('result').textContent), null, { timeout: 30000 });
+      await page.waitForFunction(() => /Widget mounted/.test(document.getElementById('result').textContent) && !document.getElementById('btn-run').disabled, null, { timeout: 30000 });
     }
     const listenersAfterRuns = await page.evaluate(() => PharoEmbedDemo.vm.bridge.listenerCount);
     assert(listenersAfterRuns === 2, 'listeners after 3 Runs must stay 2, got ' + listenersAfterRuns);
 
+    // Round 2 Item 2: 3 overlapping programmatic Runs must leave 1 widget and 2 listeners (no interleaving)
+    const overlap = await page.evaluate(async () => {
+      const code = document.getElementById('st-code').value;
+      await Promise.all([PharoEmbedDemo.run(code), PharoEmbedDemo.run(code), PharoEmbedDemo.run(code)]);
+      await new Promise(r => setTimeout(r, 200));
+      return {
+        widgets: document.querySelectorAll('#dom-stage #pharo-widget').length,
+        listeners: PharoEmbedDemo.vm.bridge.listenerCount,
+      };
+    });
+    assert(overlap.widgets === 1 && overlap.listeners === 2, 'overlapping Runs: ' + JSON.stringify(overlap));
+
     // Live DOM widget survives Spur GC button and stays clickable
+    await page.evaluate(() => { document.getElementById('result').textContent = ''; });
     await page.click('#btn-gc');
-    await page.waitForFunction(() => /"listeners":2/.test(document.getElementById('result').textContent), null, { timeout: 30000 });
+    await page.waitForFunction(() => /"listeners":2/.test(document.getElementById('result').textContent) && !document.getElementById('btn-gc').disabled, null, { timeout: 30000 });
 
     await page.click('#pharo-inc');
     await page.waitForFunction(() => /Clicks from Pharo: 1/.test(document.getElementById('pharo-count').textContent), null, { timeout: 10000 });
@@ -667,7 +681,8 @@ await run(async t => {
     assert(typeof mt.pageOk === 'string' && mt.pageOk.length > 0, 'page origin ok');
     assert(mt.vmBlocked === 'WebJSSecurityError' && mt.vmCloseBlocked === 'WebJSSecurityError' && mt.vmEvalBlocked === 'NoHandler', JSON.stringify(mt));
 
-    // 2. Console worker & Notebook worker (index.html) cannot reach WebJSPlugin at all
+    // 2. Console worker & Notebook worker (index.html) cannot reach WebJSPlugin and do not fetch web-js.js or st/web-js.st
+    const reqBefore = t.requests.length;
     await page.goto(base + 'index.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
     await page.waitForFunction(() => window.PharoConsole && window.PharoConsole.channel && window.PharoConsole.channel.isOpen, null, { timeout: 120000 });
     const workerProbe = `
@@ -685,10 +700,60 @@ await run(async t => {
     await page.waitForFunction(() => window.PharoNotebook && window.PharoNotebook.channel && window.PharoNotebook.channel.isOpen, null, { timeout: 180000 });
     const nbRes = await page.evaluate(code => PharoNotebook.call('eval', code, { timeoutMs: 30000 }), workerProbe);
     assert(JSON.stringify(nbRes) === '[false,"unsupported operation"]', 'notebook worker: ' + JSON.stringify(nbRes));
+    const workerWebJsReqs = t.requests.slice(reqBefore).filter(u => u.includes('web-js.js') || u.includes('web-js.st'));
+    assert(workerWebJsReqs.length === 0, 'worker page must not fetch web-js.js or web-js.st: ' + JSON.stringify(workerWebJsReqs));
+  });
+
+  await check('listener lifetime (browser): detached-but-reachable offscreen and tab-panel listeners survive handle release + GC', async () => {
+    await page.goto(base + 'embed.html?manual=1');
+    const r = await page.evaluate(async () => {
+      const vm = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6, bridge: true });
+      await vm.whenOpen(120000);
+      try {
+        await vm.call('eval', `| doc box btn |
+          Smalltalk at: #SpecOffHits put: 0.
+          doc := JSObject document.
+          box := doc createElement: 'div'. box id: 'spec-offscreen'.
+          btn := doc createElement: 'button'. btn id: 'spec-offbtn'.
+          box appendChild: btn.
+          btn on: 'click' do: [ :e | Smalltalk at: #SpecOffHits put: (Smalltalk at: #SpecOffHits) + 1 ].
+          JSObject window at: '__specOffBox' put: box.
+          btn release. box release. doc release.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ]. true`);
+        document.body.appendChild(window.__specOffBox);
+        document.getElementById('spec-offbtn').click();
+        await new Promise(res => setTimeout(res, 200));
+        const hitsA = await vm.call('eval', 'Smalltalk at: #SpecOffHits');
+
+        await vm.call('eval', `| doc panel btn |
+          Smalltalk at: #SpecPanelHits put: 0.
+          doc := JSObject document.
+          panel := doc createElement: 'div'. panel id: 'spec-panel'. doc body appendChild: panel.
+          btn := doc createElement: 'button'. btn id: 'spec-pbtn'. panel appendChild: btn.
+          btn on: 'click' do: [ :e | Smalltalk at: #SpecPanelHits put: (Smalltalk at: #SpecPanelHits) + 1 ].
+          Smalltalk at: #SpecOldBtn put: btn. true`);
+        const panel = document.getElementById('spec-panel');
+        panel.remove();
+        await vm.call('eval', `Smalltalk globals removeKey: #SpecOldBtn. 3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ]. true`);
+        document.body.appendChild(panel);
+        panel.querySelector('#spec-pbtn').click();
+        await new Promise(res => setTimeout(res, 200));
+        const hitsB = await vm.call('eval', 'Smalltalk at: #SpecPanelHits');
+        return { hitsA, hitsB };
+      } finally {
+        vm.dispose();
+        delete window.__specOffBox;
+        for (const id of ['spec-offscreen', 'spec-panel']) {
+          const el = document.getElementById(id);
+          if (el) el.remove();
+        }
+      }
+    });
+    assert(r.hitsA === 1 && r.hitsB === 1, 'detached-but-reachable listeners survived release/GC: ' + JSON.stringify(r));
   });
 
   if (t.manifest.world) {
-    await check('main-thread Morphic world: renders frames on page canvas, opens bridge before whenOpen() resolves, resizes, and enforces #ui #vm-origin boundary', async () => {
+    await check('main-thread Morphic world: renders frames on page canvas, opens bridge before whenOpen() resolves, resizes, and refuses #ui #vm origin', async () => {
       await page.goto(base + 'embed.html?manual=1');
       const r = await page.evaluate(async () => {
         const box = document.createElement('div');
@@ -739,9 +804,76 @@ await run(async t => {
       assert(r.distinctColors >= 2, 'Morphic canvas non-blank: ' + r.distinctColors);
       assert(r.domTitle.includes('Pharo'), 'JSObject ready at whenOpen: ' + r.domTitle);
       assert(r.uiPage === r.domTitle, '#ui page origin ok');
-      assert(r.uiVm === 'WebJSSecurityError', '#ui vm origin refused: ' + r.uiVm);
+      assert(r.uiVm === 'NoHandler', '#ui vm origin refused with NoHandler: ' + r.uiVm);
       assert(r.hostKeptFocus === true, 'host input kept focus');
       assert(r.resizedExtent === '(700@440)', 'Morphic World resized: ' + r.resizedExtent);
+    });
+  }
+
+  const battEntry = Array.isArray(t.manifest.images) && t.manifest.images.find(im => im.id === 'batteries' && im.world);
+  if (battEntry) {
+    await check('main-thread batteries (Pharo 15) world: DOM bridge, events, handle cleanup & interrupt() during #ui bridge loop', async () => {
+      await page.goto(base + 'embed.html?manual=1');
+      const r = await page.evaluate(async () => {
+        const box = document.createElement('div');
+        box.style.width = '800px';
+        box.style.height = '500px';
+        document.body.appendChild(box);
+        let frames = 0;
+        const vm = await PharoEmbed.start({
+          manifestUrl: 'manifest.json',
+          image: 'batteries',
+          container: box,
+          mode: 'world',
+          bridge: true,
+          sliceMs: 6,
+          onFrame() { frames++; },
+        });
+        try {
+          await vm.whenOpen(180000);
+          const t0 = performance.now();
+          while (frames === 0 && performance.now() - t0 < 60000) await new Promise(res => setTimeout(res, 50));
+          await vm.call('eval', `WebChannel at: 'ui-eval' mode: #ui origins: #(#page) put: [ :code | Smalltalk compiler evaluate: code ]. true`);
+          const info = await vm.call('eval', `{ SystemVersion current printString. WebJS isAvailable. (Smalltalk hasClassNamed: #RSCanvas) }`);
+          const b0 = { handles: vm.bridge.handleCount, listeners: vm.bridge.listenerCount };
+          const dom = await vm.call('eval', `| doc host btn |
+            doc := JSObject document.
+            host := doc createElement: 'div'. host id: 'batt-spec-host'. doc body appendChild: host.
+            1 to: 50 do: [ :i | | p | p := doc createElement: 'p'. p textContent: 'row ' , i printString. host appendChild: p ].
+            btn := doc createElement: 'button'. btn id: 'batt-spec-btn'. host appendChild: btn.
+            Smalltalk at: #BattSpecHits put: 0.
+            Smalltalk at: #BattSpecL put: (btn on: 'click' do: [ :e | Smalltalk at: #BattSpecHits put: (Smalltalk at: #BattSpecHits) + 1 ]).
+            (host call: 'querySelectorAll' with: 'p') length`);
+          for (let i = 0; i < 10; i++) document.getElementById('batt-spec-btn').click();
+          await new Promise(res => setTimeout(res, 400));
+          const hits = await vm.call('eval', 'Smalltalk at: #BattSpecHits');
+          await vm.call('ui-eval', `
+            (Smalltalk at: #BattSpecL) remove.
+            Smalltalk globals removeKey: #BattSpecL ifAbsent: [ nil ].
+            (JSObject document getElementById: 'batt-spec-host') call: 'remove'.
+            true`);
+          await vm.call('eval', `3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 80) wait ]. true`);
+          const b1 = { handles: vm.bridge.handleCount, listeners: vm.bridge.listenerCount };
+
+          // User interrupt during #ui bridge loop must leave the bridge alive (no lock held!)
+          const loopP = vm.call('ui-eval', `| w | w := JSObject window. 1 to: 200000 do: [ :i | w at: 'innerWidth' ]. 'done'`, { timeoutMs: 60000 }).catch(() => 'interrupted');
+          await new Promise(res => setTimeout(res, 400));
+          const intOk = vm.interrupt();
+          await new Promise(res => setTimeout(res, 800));
+          const probe = await vm.call('eval', `JSObject window at: 'innerHeight'`, { timeoutMs: 15000 });
+          loopP.catch(() => {});
+          return { frames, info, b0, dom, hits, b1, intOk, probe };
+        } finally {
+          vm.dispose();
+          box.remove();
+          const h = document.getElementById('batt-spec-host');
+          if (h) h.remove();
+        }
+      });
+      assert(r.frames >= 1 && r.info[1] === true && r.info[2] === true, 'batteries world booted: ' + JSON.stringify(r.info));
+      assert(r.dom === 50 && r.hits === 10, 'batteries DOM + events: ' + JSON.stringify(r));
+      assert(r.b1.handles <= r.b0.handles + 2 && r.b1.listeners === r.b0.listeners, 'batteries handles cleaned: ' + JSON.stringify({ b0: r.b0, b1: r.b1 }));
+      assert(r.intOk === true && typeof r.probe === 'number' && r.probe > 0, 'batteries bridge alive after #ui interrupt: ' + JSON.stringify({ intOk: r.intOk, probe: r.probe }));
     });
   }
 });

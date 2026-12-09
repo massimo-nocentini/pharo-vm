@@ -349,6 +349,38 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
       () => startEmbedded({ createPharoVM: failingCreate, display: true, width: 100, height: 80 }),
       /synthetic wasm failure/
     );
+
+    // 4. Round 2 Item 13: bridge: false must strip config.enableWebJS
+    const vmStrip = await startEmbedded({ bridge: false, config: { enableWebJS: true } });
+    try {
+      assert.equal(vmStrip.bridge, null, 'bridge: false must not attach host bridge even with config.enableWebJS: true');
+      await vmStrip.whenOpen(60000);
+      assert.equal(await vmStrip.call('eval', '3 + 4'), 7);
+    } finally {
+      vmStrip.dispose();
+    }
+
+    // 5. Round 2 Nit 14a: deferred interrupt() inside a slice answers false when no interrupt semaphore is registered
+    let intRet = null;
+    const g = { trigger: () => { intRet = vmNoInt.interrupt(); return 'triggered'; } };
+    const vmNoInt = await startEmbedded({
+      bridge: { global: g },
+      files: [...libFiles, ...stFiles, { path: '/pharo/st/web-js.st', data: fs.readFileSync(path.join(srcdir, 'packaging/emscripten/st/web-js.st')) }],
+    });
+    try {
+      await vmNoInt.whenOpen(60000);
+      await vmNoInt.call('eval', `
+        | cls |
+        cls := (Object << #NoIntProbe package: 'NoIntProbe') install.
+        cls class compile: 'clearInt: i <primitive: #primitiveSetInterruptSemaphore module: #WebHostPlugin> ^ nil'.
+        cls clearInt: 0.
+        true
+      `);
+      assert.equal(await vmNoInt.call('eval', "JSObject global call: 'trigger'"), 'triggered');
+      assert.equal(intRet, false, 'deferred interrupt without registered interrupt semaphore must answer false');
+    } finally {
+      vmNoInt.dispose();
+    }
   });
 } else {
   console.log('# skipping real pharo-web checks (no ' + webDir + '/pharo-web.js)');

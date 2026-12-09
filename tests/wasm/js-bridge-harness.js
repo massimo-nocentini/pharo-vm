@@ -482,18 +482,34 @@ async function main() {
         console.log(`#   ${tag}event handle finalization: base=${baseHandles} after50=${afterHandles}`);
       });
 
-      await check(tag + 'trust boundary: #vm-origin channel calls cannot reach eval, WebJS, raw prims, close/start, or cancel unwinds', async () => {
+      await check(tag + 'trust boundary: #vm-origin channel calls cannot reach eval, #ui, WebJS, C primitives, close/start, or cancel unwinds', async () => {
+        let vmSideEffects = 0;
+        mock.win.vmSideEffect = () => { vmSideEffects++; return 'ran'; };
         await vm.call('eval', `
+          | probeCls |
+          probeCls := (Object << #VMOriginPrimProbe package: 'VMOriginPrimProbe') install.
+          probeCls class compile: 'inv: b meta: m <primitive: #primitiveJSInvoke module: #WebJSPlugin error: ec> ^ ec asString'.
           WebChannel at: 'read-title-fork' mode: #fork origins: #(#page #vm) put: [ :a | JSObject document title ].
           WebChannel at: 'read-title-now' mode: #now origins: #(#page #vm) put: [ :a | JSObject document title ].
+          WebChannel at: 'read-title-ui' mode: #ui origins: #(#page #vm) put: [ :a | JSObject document title ].
           WebChannel at: 'raw-prim' mode: #fork origins: #(#page #vm) put: [ :a |
             | s |
             s := WriteStream on: ByteArray new.
-            s nextPut: 1.
+            s nextPut: 5.
             WebJS writeUint32: WebJS currentEpoch on: s.
             WebJS writeUint32: 0 on: s.
-            WebJS writeString: 'innerWidth' on: s.
-            WebJS primInvoke: s contents ].
+            WebJS writeString: 'vmSideEffect' on: s.
+            WebJS writeUint32: 0 on: s.
+            WebJS primitiveInvoke: s contents meta: (Array new: 2) ].
+          WebChannel at: 'direct-c-prim' mode: #fork origins: #(#page #vm) put: [ :a |
+            | s |
+            s := WriteStream on: ByteArray new.
+            s nextPut: 5.
+            WebJS writeUint32: WebJS currentEpoch on: s.
+            WebJS writeUint32: 0 on: s.
+            WebJS writeString: 'vmSideEffect' on: s.
+            WebJS writeUint32: 0 on: s.
+            probeCls inv: s contents meta: (Array new: 2) ].
           WebChannel at: 'raw-invoke-req' mode: #fork origins: #(#page #vm) put: [ :a |
             | s |
             s := WriteStream on: ByteArray new.
@@ -503,7 +519,7 @@ async function main() {
             WebJS writeString: 'innerWidth' on: s.
             WebJS invokeRequest: s contents ].
           WebChannel at: 'close-start' mode: #fork origins: #(#page #vm) put: [ :a | WebJS close. WebJS start ].
-          WebChannel at: 'open-raw' mode: #fork origins: #(#page #vm) put: [ :a | WebJS primOpen: 0 ].
+          WebChannel at: 'open-raw' mode: #fork origins: #(#page #vm) put: [ :a | WebJS primitiveOpen: 0 ].
           WebChannel at: 'hijack-err' mode: #fork origins: #(#page #vm) put: [ :a | WebJS onCallbackError: nil ].
           WebChannel at: 'kill-listener' mode: #fork origins: #(#page #vm) put: [ :a | (Smalltalk at: #TrustedL) markRemoved ].
           Smalltalk at: #CancelEnsureLeak put: nil.
@@ -513,6 +529,14 @@ async function main() {
                 Smalltalk at: #CancelEnsureLeak put: ([ JSObject document title ] on: Error do: [ :e | e class name asString ]) ] ].
           true
         `);
+        // Public raw prim* and basicPrim* must not exist on WebJS
+        const removedPrims = await vm.call('eval', `{
+          WebJS class includesSelector: #primInvoke:.
+          WebJS class includesSelector: #basicPrimInvoke:.
+          WebJS class includesSelector: #primOpen:.
+          WebJS class includesSelector: #basicPrimOpen:
+        }`);
+        assert.deepEqual(removedPrims, [false, false, false, false], 'raw prim/basicPrim selectors removed');
         // Set up a trusted #page button + listener to verify #vm close-start cannot DoS it
         await vm.call('eval', `
           | b |
@@ -525,42 +549,23 @@ async function main() {
             Smalltalk at: #TrustedClicks put: (Smalltalk at: #TrustedClicks) + 1 ]).
           true
         `);
-        // #page origin succeeds
+        // #page origin succeeds (including #ui)
         assert.equal(await vm.call('read-title-fork', null, { origin: 'page' }), 'Mock Page');
         assert.equal(await vm.call('read-title-now', null, { origin: 'page' }), 'Mock Page');
-        // #vm origin: eval refused with NoHandler; all WebJS entry points refused with WebJSSecurityError
+        assert.equal(await vm.call('read-title-ui', null, { origin: 'page' }), 'Mock Page');
+        // #vm origin: eval & #ui refused with NoHandler; all WebJS entry points and direct C prims refused
         assert.equal(await vm.call('eval', 'JSObject document title', { origin: 'vm' }).then(() => 'resolved', e => e.name), 'NoHandler');
+        assert.equal(await vm.call('read-title-ui', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'NoHandler');
         assert.equal(await vm.call('read-title-fork', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('read-title-now', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('raw-prim', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('direct-c-prim', null, { origin: 'vm' }), 'no modification', 'C primitive refuses #vm directly');
+        assert.equal(vmSideEffects, 0, 'JS vmSideEffect must NEVER run from #vm');
         assert.equal(await vm.call('raw-invoke-req', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('close-start', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('open-raw', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('hijack-err', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
         assert.equal(await vm.call('kill-listener', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
-        // Concurrent #ui #vm call on p1 must stay refused even while a second UI process p2 runs a #ui #page call
-        const uiConcurrent = await vm.call('eval', `
-          | s1 s2 res1 res2 c1 c2 |
-          s1 := Semaphore new.
-          s2 := Semaphore new.
-          c1 := WebChannelCall new id: 9901 epoch: 1 mode: #ui origin: #vm block: [ :a |
-            s1 wait.
-            res1 := [ JSObject document title ] on: Error do: [ :e | e class name asString ] ].
-          c1 state: #running.
-          c2 := WebChannelCall new id: 9902 epoch: 1 mode: #ui origin: #page block: [ :a |
-            s1 signal.
-            s2 wait.
-            res2 := [ JSObject document title ] on: Error do: [ :e | e class name asString ] ].
-          c2 state: #running.
-          [ WebChannel run: c1 ] forkAt: 40.
-          (Delay forMilliseconds: 20) wait.
-          [ WebChannel run: c2 ] forkAt: 40.
-          (Delay forMilliseconds: 50) wait.
-          s2 signal.
-          (Delay forMilliseconds: 50) wait.
-          { res1. res2 }
-        `);
-        assert.deepEqual(uiConcurrent, ['WebJSSecurityError', 'Mock Page'], 'concurrent #ui #page must not clobber #ui #vm tracking');
         // Cancelled #vm call: ensure block runs on terminator process, which MUST stay tracked
         const cancelRes = await vm.call('cancel-ensure', null, { origin: 'vm', timeoutMs: 120 }).then(() => 'resolved', e => e.name);
         assert.equal(cancelRes, 'TimeoutError');
@@ -584,7 +589,7 @@ async function main() {
         assert.deepEqual(appCheck, [1, 'trusted-app-btn']);
       });
 
-      await check(tag + 'Round 1: OOM near heap limit runs JS side effect ONCE; unclaimed reply handles drop cleanly', async () => {
+      await check(tag + 'Round 1 & 2: OOM near heap limit runs JS side effect ONCE; OOM handler can re-enter bridge without deadlocking; token drop frees handles', async () => {
         let sideEffectCalls = 0;
         mock.win.sideEffect = n => { sideEffectCalls++; return 'x'.repeat(n); };
         mock.win.makeObj = () => ({ ok: true });
@@ -594,17 +599,21 @@ async function main() {
           p67 := Smalltalk vm parameterAt: 67.
           Smalltalk garbageCollect.
           Smalltalk vm parameterAt: 67 put: (Smalltalk vm parameterAt: 1) + (16 * 1024 * 1024).
-          r := [ (w call: 'sideEffect' with: 200000000) size ] on: Error do: [ :e | e class name asString ].
+          r := [ (w call: 'sideEffect' with: 200000000) size ]
+            on: OutOfMemory do: [ :e |
+              Smalltalk vm parameterAt: 67 put: p67.
+              'handled, innerWidth=' , (w at: 'innerWidth') printString ].
           Smalltalk vm parameterAt: 67 put: p67.
           w release.
           r
         `, { timeoutMs: 120000 });
         assert.equal(sideEffectCalls, 1, 'JS sideEffect() must run ONCE on OOM, ran ' + sideEffectCalls);
-        assert.ok(typeof oomRes === 'string', 'OOM raised error: ' + oomRes);
+        assert.equal(oomRes, 'handled, innerWidth=1024', 'OOM handler re-entered bridge cleanly: ' + oomRes);
+        assert.equal(await vm.call('eval', "JSObject window at: 'innerWidth'"), 1024, 'unrelated bridge call succeeds after OOM handler');
 
-        // Finding 14: unclaimed reply handle is freed automatically on primDropReply or next invoke
+        // Token-keyed replies: an in-flight invoke is not clobbered by another invoke, and drop frees its handle
         const dropRes = await vm.call('eval', `
-          | before afterUnclaimed s size buf |
+          | before afterOther afterDrop s m1 size1 tok1 |
           3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 20) wait ].
           before := WebJS handleCount.
           s := WriteStream on: ByteArray new.
@@ -613,45 +622,89 @@ async function main() {
           WebJS writeUint32: 0 on: s.
           WebJS writeString: 'makeObj' on: s.
           WebJS writeUint32: 0 on: s.
-          size := WebJS primInvoke: s contents.
-          buf := ByteArray new: size.
-          WebJS primCopyReply: buf.
-          "Calling WebJS handleCount without primClaimReply triggers dropReply() on the next invoke"
-          afterUnclaimed := WebJS handleCount.
-          { before. afterUnclaimed }
+          m1 := Array new: 2.
+          size1 := WebJS primitiveInvoke: s contents meta: m1.
+          tok1 := m1 at: 1.
+          "Another bridge call does NOT drop tok1's pending handle"
+          afterOther := WebJS handleCount.
+          WebJS primitiveDropReply: tok1.
+          afterDrop := WebJS handleCount.
+          { before. afterOther. afterDrop }
         `);
-        assert.equal(dropRes[1], dropRes[0], 'unclaimed reply handle freed automatically on next invoke: ' + JSON.stringify(dropRes));
+        assert.equal(dropRes[1], dropRes[0] + 1, 'concurrent bridge call preserved tok1 handle: ' + JSON.stringify(dropRes));
+        assert.equal(dropRes[2], dropRes[0], 'primitiveDropReply: freed tok1 handle cleanly: ' + JSON.stringify(dropRes));
       });
 
-      await check(tag + 'Round 1: DOM listener lifetime (detached release cleanup, live DOM survives GC, removeAllListeners/removeListenersIn:)', async () => {
-        const leakRes = await vm.call('eval', `
-          | doc before |
+      await check(tag + 'Round 1 & 2: DOM listener lifetime (detached-but-reachable survives handle release/GC, live DOM survives GC, removeListenersIn: cleans subtree)', async () => {
+        // Item 5 (a): build subtree offscreen, drop wrappers + GC, then attach -> click must STILL fire
+        await vm.call('eval', `
+          | doc box btn |
+          Smalltalk at: #OffHits put: 0.
           doc := JSObject document.
-          before := WebJS listenerCount.
-          1 to: 500 do: [ :i |
-            | b big |
-            big := Array new: 100.
-            b := doc createElement: 'button'.
-            doc body appendChild: b.
-            b on: 'click' do: [ :ev | big size ].
-            b call: 'remove'.
-            b release ].
-          5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
-          doc release.
-          { before. WebJS listenerCount. (WebJS classPool at: #Listeners) size }
+          box := doc createElement: 'div'. box id: 'offscreen'.
+          btn := doc createElement: 'button'. btn id: 'offbtn'.
+          box appendChild: btn.
+          Smalltalk at: #OffL put: (btn on: 'click' do: [ :ev | Smalltalk at: #OffHits put: (Smalltalk at: #OffHits) + 1 ]).
+          JSObject window at: '__offbox' put: box.
+          btn release. box release. doc release.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 20) wait ].
+          true
         `);
-        assert.deepEqual(leakRes, [0, 0, 0], '500 removed+released buttons leaked listeners: ' + JSON.stringify(leakRes));
+        mock.body.appendChild(mock.win.__offbox);
+        mock.doc.getElementById('offbtn').click();
+        await new Promise(r => setTimeout(r, 80));
+        const offRes = await vm.call('eval', `
+          | h |
+          h := Smalltalk at: #OffHits.
+          (Smalltalk at: #OffL) remove.
+          (JSObject document getElementById: 'offscreen') call: 'remove'.
+          JSObject window deleteProperty: '__offbox'.
+          h
+        `);
+        assert.equal(offRes, 1, 'offscreen listener stayed alive after handle release + GC');
+
+        // Item 5 (b): live panel detached by page (still referenced), stale wrapper finalized, re-attached -> click fires
+        await vm.call('eval', `
+          | doc panel btn |
+          Smalltalk at: #PanelHits put: 0.
+          doc := JSObject document.
+          panel := doc createElement: 'div'. panel id: 'tab-panel'.
+          btn := doc createElement: 'button'. btn id: 'tab-btn'.
+          panel appendChild: btn.
+          doc body appendChild: panel.
+          Smalltalk at: #PanelL put: (btn on: 'click' do: [ :ev | Smalltalk at: #PanelHits put: (Smalltalk at: #PanelHits) + 1 ]).
+          Smalltalk at: #StaleBtn put: btn.
+          true
+        `);
+        const panelNode = mock.doc.getElementById('tab-panel');
+        panelNode.remove();
+        await vm.call('eval', `Smalltalk globals removeKey: #StaleBtn. 3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 20) wait ]. true`);
+        mock.body.appendChild(panelNode);
+        mock.doc.getElementById('tab-btn').click();
+        await new Promise(r => setTimeout(r, 80));
+        const panelRes = await vm.call('eval', `
+          | h |
+          h := Smalltalk at: #PanelHits.
+          (Smalltalk at: #PanelL) remove.
+          (JSObject document getElementById: 'tab-panel') call: 'remove'.
+          h
+        `);
+        assert.equal(panelRes, 1, 're-attached tab panel listener stayed alive after stale wrapper GC');
 
         // Live DOM button keeps working after Smalltalk JSObject is GC'd, and removeListenersIn: cleans subtree
         await vm.call('eval', `
-          | doc box b |
+          | doc box label b |
           doc := JSObject document.
           box := doc createElement: 'div'.
           box id: 'live-box'.
+          label := doc createElement: 'p'.
           b := doc createElement: 'button'.
           b id: 'live-btn'.
           Smalltalk at: #LiveBtnClicks put: 0.
-          b on: 'click' do: [ :ev | Smalltalk at: #LiveBtnClicks put: (Smalltalk at: #LiveBtnClicks) + 1 ].
+          b on: 'click' do: [ :ev |
+            label textContent: 'clicked'.
+            Smalltalk at: #LiveBtnClicks put: (Smalltalk at: #LiveBtnClicks) + 1 ].
+          box appendChild: label.
           box appendChild: b.
           doc body appendChild: box.
           b release.
@@ -671,34 +724,6 @@ async function main() {
           { clicks. removed. afterCount. (WebJS classPool at: #Listeners) size }
         `);
         assert.deepEqual(liveRes, [1, 1, 0, 0], 'live button survived GC and removeListenersIn: cleaned it: ' + JSON.stringify(liveRes));
-
-        // Detached ancestor release breaks cross-heap closure cycle (child listener capturing sibling label)
-        await vm.call('eval', `
-          | doc box label btn |
-          doc := JSObject document.
-          box := doc createElement: 'div'.
-          label := doc createElement: 'p'.
-          btn := doc createElement: 'button'.
-          btn on: 'click' do: [ :ev | label textContent: 'clicked' ].
-          box appendChild: label.
-          box appendChild: btn.
-          doc body appendChild: box.
-          Smalltalk at: #CycleBox put: box.
-          true
-        `);
-        // GC while live so btn's handles are finalized while connected
-        await vm.call('eval', `5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 25) wait ]. true`);
-        const cycleRes = await vm.call('eval', `
-          | box |
-          box := Smalltalk at: #CycleBox.
-          Smalltalk globals removeKey: #CycleBox ifAbsent: [ nil ].
-          box call: 'remove'.
-          box release.
-          box := nil.
-          5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
-          { WebJS listenerCount. (WebJS classPool at: #Listeners) size }
-        `);
-        assert.deepEqual(cycleRes, [0, 0], 'detached ancestor release cleaned child listener closing over sibling: ' + JSON.stringify(cycleRes));
       });
 
       await check(tag + 'Round 1: encoder budget (dag/square), live-getter arrays, WebJSProtocolError, value/value:/jsCall, custom global OP_EVAL, sync interrupt()', async () => {
@@ -892,7 +917,7 @@ async function main() {
           {
             WebJS isAvailable.
             [ JSObject window. 'ok' ] on: WebJSUnavailableError do: [ :e | e class name asString ].
-            [ WebJS primInvoke: #[1 1 0 0 0 0 0 0 0]. 'ok' ] on: WebJSUnavailableError do: [ :e | e class name asString ]
+            [ WebJS primitiveInvoke: #[1 1 0 0 0 0 0 0 0] meta: (Array new: 2). 'ok' ] on: WebJSUnavailableError do: [ :e | e class name asString ]
           }
         `);
         assert.deepEqual(res, [false, 'WebJSUnavailableError', 'WebJSUnavailableError']);
@@ -904,6 +929,7 @@ async function main() {
     // Snapshot + reload: saved JSObject handles must NEVER alias new-session handles
     await check(tag + 'snapshot + reload rejects stale JSObject handles without aliasing new-session handles', async () => {
       const mock1 = makeMockDOM();
+      let replOut1 = '';
       const vm1 = await PharoEmbed.start({
         image: img,
         files: [...libFiles, ...stFiles],
@@ -912,6 +938,7 @@ async function main() {
         sliceMs: 6,
         yieldToFrame: false,
         bridge: { global: mock1.win },
+        onOutput(fd, text) { if (fd === 1) replOut1 += text; },
         PharoVMDriver,
         PharoChannel,
         PharoCatalog,
@@ -919,6 +946,11 @@ async function main() {
       let savedImg, savedChg;
       try {
         await vm1.whenOpen(60000);
+        // Wait for REPL prompt so ClapSTFileEvaluator has finished reading web-repl.st before snapshot (Pharo 15)
+        const tPrompt = Date.now();
+        while (!/st> $/.test(replOut1) && Date.now() - tPrompt < 30000) {
+          await new Promise(r => setTimeout(r, 20));
+        }
         await vm1.call('eval', `
           Smalltalk at: #SavedCounter put: (JSObject new: 'Counter' withArguments: #(111)).
           Smalltalk snapshot: true andQuit: false.
@@ -1133,6 +1165,184 @@ async function main() {
         assert.equal(appCall[1], 'object', 'app call succeeds after 1500 events with maxHandles=300: ' + JSON.stringify(appCall));
       } finally {
         vmBP.dispose();
+      }
+    });
+
+    // Round 2 regressions: n8c (high-priority terminate), throughput guard, n2 (suspend), n3 (per-listener cap), n1 (GC storm), enc3b, n4 (order)
+    await check(tag + 'Round 2: high-priority terminate (n8c), bridge throughput guard, suspended caller (n2), per-listener non-starvation (n3), GC storm limit (n1), cumulative encode budget (enc3b) & callback order (n4)', async () => {
+      const mockR2 = makeMockDOM();
+      const big3MB = 'x'.repeat(3 * 1024 * 1024);
+      mockR2.win.nestedRollback = () => Array.from({ length: 5 }, () => Array.from({ length: 1100 }, () => [big3MB, big3MB]));
+      const vmR2 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockR2.win, maxHandles: 400 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmR2.whenOpen(60000);
+
+        // 1. Item 1 (n8c): terminating a priority-40 bridge-looping process from priority 50 (40 trials) must never freeze VM
+        const n8Done = await vmR2.call('eval', `
+          | doc done |
+          doc := JSObject document.
+          done := Semaphore new.
+          Smalltalk at: #R2N8 put: 0.
+          [
+            1 to: 40 do: [ :trial |
+              | p |
+              p := [ [ true ] whileTrue: [ doc createElement: 'span' ] ] newProcess.
+              p priority: 40.
+              p resume.
+              (Delay forMilliseconds: 1 + (trial \\\\ 5)) wait.
+              p terminate.
+              Smalltalk at: #R2N8 put: trial ].
+            done signal
+          ] forkAt: 50.
+          done wait.
+          doc release.
+          Smalltalk at: #R2N8
+        `, { timeoutMs: 30000 });
+        assert.equal(n8Done, 40, 'n8c CTRL=50 completed 40/40 without VM freeze');
+
+        // 2. Item 2: throughput guard (5000 x document title vs plain Smalltalk send loop)
+        const perf = await vmR2.call('eval', `
+          | d t0 plainUs bridgeUs s |
+          d := JSObject document.
+          Smalltalk garbageCollect.
+          t0 := Time microsecondClockValue.
+          s := 0.
+          1 to: 500000 do: [ :i | s := s + (i bitAnd: 7) ].
+          plainUs := (Time microsecondClockValue - t0) max: 1.
+          t0 := Time microsecondClockValue.
+          1 to: 5000 do: [ :i | d title ].
+          bridgeUs := Time microsecondClockValue - t0.
+          d release.
+          { bridgeUs. plainUs. s }
+        `, { timeoutMs: 30000 });
+        const bridgeMs = perf[0] / 1000;
+        const ratio = perf[0] / perf[1];
+        console.log(`#   ${tag}bridge 5k title: ${bridgeMs.toFixed(1)} ms (plain 500k: ${(perf[1] / 1000).toFixed(1)} ms, ratio=${ratio.toFixed(2)})`);
+        assert.ok(bridgeMs < 800, '5k bridge calls stayed fast (<800 ms): ' + bridgeMs.toFixed(1) + ' ms');
+
+        // 3. Item 3 (n2): suspending a bridge caller mid-loop must NEVER block other bridge callers
+        const n2Res = await vmR2.call('eval', `
+          | w blocked |
+          w := JSObject window.
+          blocked := 0.
+          1 to: 15 do: [ :trial |
+            | p other done |
+            p := [ [ true ] whileTrue: [ w at: 'innerWidth' ] ] newProcess.
+            p priority: 40.
+            p resume.
+            (Delay forMilliseconds: 3 + trial) wait.
+            p suspend.
+            done := false.
+            other := [ JSObject window at: 'innerWidth'. done := true ] newProcess.
+            other priority: 40.
+            other resume.
+            (Delay forMilliseconds: 60) wait.
+            done ifFalse: [ blocked := blocked + 1 ].
+            other terminate.
+            p terminate ].
+          w release.
+          blocked
+        `, { timeoutMs: 30000 });
+        assert.equal(n2Res, 0, 'suspended bridge caller blocked 0/15 other callers');
+
+        // 4. Item 4 (n3): blocked listener A with 40 clicks must NOT starve listener B
+        await vmR2.call('eval', `
+          | doc a b |
+          doc := JSObject document.
+          a := doc createElement: 'button'. a id: 'n3-a'. doc body appendChild: a.
+          b := doc createElement: 'button'. b id: 'n3-b'. doc body appendChild: b.
+          Smalltalk at: #R2Gate put: Semaphore new.
+          Smalltalk at: #R2ACount put: 0.
+          Smalltalk at: #R2BCount put: 0.
+          Smalltalk at: #R2LA put: (a on: 'click' do: [ :ev | (Smalltalk at: #R2Gate) wait. Smalltalk at: #R2ACount put: (Smalltalk at: #R2ACount) + 1 ]).
+          Smalltalk at: #R2LB put: (b on: 'click' do: [ :ev | Smalltalk at: #R2BCount put: (Smalltalk at: #R2BCount) + 1. (Smalltalk at: #R2Gate) signal ]).
+          true
+        `);
+        const btnA = mockR2.doc.getElementById('n3-a');
+        const btnB = mockR2.doc.getElementById('n3-b');
+        for (let i = 0; i < 40; i++) btnA.click();
+        await new Promise(r => setTimeout(r, 150));
+        btnB.click();
+        await new Promise(r => setTimeout(r, 250));
+        const n3Res = await vmR2.call('eval', `
+          | b c |
+          b := Smalltalk at: #R2BCount.
+          c := Smalltalk at: #R2ACount.
+          (Smalltalk at: #R2LA) remove.
+          (Smalltalk at: #R2LA) terminateWorker.
+          (Smalltalk at: #R2LB) remove.
+          (JSObject document getElementById: 'n3-a') call: 'remove'.
+          (JSObject document getElementById: 'n3-b') call: 'remove'.
+          { b. c }
+        `);
+        assert.ok(n3Res[0] === 1 && n3Res[1] >= 1, 'listener B was delivered despite 40 blocked A clicks: ' + JSON.stringify(n3Res));
+
+        // 5. Item 6 (n1): 92% live handles + 100 bridge calls must NOT cause a full-GC storm
+        const n1Res = await vmR2.call('eval', `
+          | doc w keep full0 t0 gcs elapsed |
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          doc := JSObject document. w := JSObject window.
+          keep := (1 to: 368) collect: [ :i | doc createElement: 'span' ].
+          Smalltalk garbageCollect. (Delay forMilliseconds: 50) wait.
+          full0 := Smalltalk vm parameterAt: 7.
+          t0 := Time millisecondClockValue.
+          1 to: 100 do: [ :i | (w at: 'document') release ].
+          (Delay forMilliseconds: 50) wait.
+          gcs := (Smalltalk vm parameterAt: 7) - full0.
+          elapsed := Time millisecondClockValue - t0.
+          keep do: [ :k | k release ].
+          doc release. w release.
+          { gcs. elapsed }
+        `, { timeoutMs: 30000 });
+        assert.ok(n1Res[0] <= 1, '92% live handles triggered <= 1 full GC during 100 calls, got ' + JSON.stringify(n1Res));
+
+        // 6. Item 7 (enc3b): cumulative encoder work budget bounds repeated rollback work
+        const encT0 = Date.now();
+        const encIsHandle = await vmR2.call('eval', `
+          | r ok |
+          r := JSObject window call: 'nestedRollback'.
+          ok := r isKindOf: JSObject.
+          ok ifTrue: [ r release ].
+          ok
+        `, { timeoutMs: 10000 });
+        assert.equal(encIsHandle, true, 'nested rollback fell back to handle');
+        assert.ok(Date.now() - encT0 < 1000, 'nested rollback bounded in ' + (Date.now() - encT0) + ' ms');
+
+        // 7. Item 10 (n4): mousedown callback calling bridge does not yield to mouseup listener
+        await vmR2.call('eval', `
+          | doc el |
+          doc := JSObject document.
+          el := doc createElement: 'div'. el id: 'n4-el'. doc body appendChild: el.
+          Smalltalk at: #R2Order put: OrderedCollection new.
+          Smalltalk at: #R2O1 put: (el on: 'mousedown' do: [ :ev | (Smalltalk at: #R2Order) add: 'down-start'. ev at: 'type'. (Smalltalk at: #R2Order) add: 'down-end' ]).
+          Smalltalk at: #R2O2 put: (el on: 'mouseup' do: [ :ev | (Smalltalk at: #R2Order) add: 'up' ]).
+          true
+        `);
+        const n4El = mockR2.doc.getElementById('n4-el');
+        n4El.dispatchEvent({ type: 'mousedown' });
+        n4El.dispatchEvent({ type: 'mouseup' });
+        await new Promise(r => setTimeout(r, 150));
+        const n4Res = await vmR2.call('eval', `
+          | log |
+          log := (Smalltalk at: #R2Order) asArray.
+          (Smalltalk at: #R2O1) remove. (Smalltalk at: #R2O2) remove.
+          (JSObject document getElementById: 'n4-el') call: 'remove'.
+          log
+        `);
+        assert.deepEqual(n4Res, ['down-start', 'down-end', 'up'], 'mousedown did not yield to mouseup on bridge call');
+      } finally {
+        vmR2.dispose();
       }
     });
   }

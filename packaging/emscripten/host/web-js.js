@@ -440,12 +440,13 @@ var PharoWebJS = (() => {
 
     function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null, budget = null) {
       if (!budget) {
+        const availHandles = Math.max(1, maxHandles - handles.size - 1);
         budget = {
           values: 0,
           handles: 0,
           bytesAttempted: 0,
           maxValues: maxReplyValues,
-          maxHandles: maxReplyHandles,
+          maxHandles: Math.min(maxReplyHandles, availHandles),
           maxBytes: maxReplyBytes,
           maxWorkBytes,
         };
@@ -570,10 +571,27 @@ var PharoWebJS = (() => {
       return w.finish();
     }
 
+    function purgeQueuedEventsForListener(listenerId) {
+      if (!queuedByListener.has(listenerId)) return;
+      advanceEventHead();
+      for (let i = eventHead; i < events.length; i++) {
+        const ev = events[i];
+        if (ev !== null && ev.listenerId === listenerId) {
+          events[i] = null;
+          if (ev.eventHandle && handles.delete(ev.eventHandle)) totalReleased++;
+          decListenerQueued(listenerId);
+        }
+      }
+      compactEventsIfNeeded();
+    }
+
     function detachListenerEntry(listenerId, callRemoveEventListener, notifyImage) {
       const entry = listeners.get(listenerId);
       if (!entry) return false;
       listeners.delete(listenerId);
+      if (callRemoveEventListener) {
+        purgeQueuedEventsForListener(listenerId);
+      }
       if (pausedListeners.delete(listenerId)) {
         deliverableEvents += (queuedByListener.get(listenerId) || 0);
       }

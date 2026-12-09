@@ -323,8 +323,9 @@ check('reply encoder budget, shared sub-arrays, and live-getter arrays (no DoS o
   svc.shutdown();
 });
 
-check('deferred claimReply frees unclaimed handles on next invoke, custom global refuses OP_EVAL, OP_VALUE, detached listener cleanup, GC pressure & droppedEvents', () => {
+check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detached listener preservation, per-listener pause, GC throttling & cumulative encoder work budget', () => {
   const signals = [];
+  let fakeNow = 1000;
   class Node {
     constructor(tag) { this.tag = tag; this.parentNode = null; this.children = []; this._l = []; }
     appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
@@ -341,17 +342,29 @@ check('deferred claimReply frees unclaimed handles on next invoke, custom global
     inp: { value: 'hello' },
     fn: x => (x === undefined ? 'noarg' : 'arg:' + x),
   };
-  const svc = W.create({ global: g, maxHandles: 12, maxEvents: 2, signal: idx => { signals.push(idx); return true; } });
+  const svc = W.create({ global: g, maxHandles: 12, maxEvents: 4, now: () => fakeNow, signal: idx => { signals.push(idx); return true; } });
   const ep = svc.open(7);
 
-  // 1. Deferred claimReply: copyReply(buf, true) without claimReply() frees handles on next invoke()
-  const n1 = svc.invoke(req(W.OP_CALL_METHOD, ep, 0, strTlv('makeObj'), u32le(0)));
-  assert.equal(svc.handleCount, 1);
-  assert.equal(svc.copyReply(new Uint8Array(n1), true), n1);
-  assert.equal(svc.handleCount, 1, 'handle still pending until claim or next invoke');
-  // Next invoke drops unclaimed reply handle before running
-  decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('inp'))));
-  assert.equal(svc.handleCount, 1, 'unclaimed handle from prior reply was freed');
+  // 1. Token-keyed replies: two overlapping invokes never clobber each other
+  const r1 = svc.invokeToken(req(W.OP_CALL_METHOD, ep, 0, strTlv('makeObj'), u32le(0)));
+  const r2 = svc.invokeToken(req(W.OP_CALL_METHOD, ep, 0, strTlv('makeObj'), u32le(0)));
+  assert.notEqual(r1.token, r2.token);
+  assert.equal(r1.hasHandles, true);
+  assert.equal(svc.pendingReplyCount, 2);
+  assert.equal(svc.handleCount, 2);
+  // Copy r1 with deferClaim=true, then drop r1 -> only r1's handle is freed; r2 stays intact
+  assert.equal(svc.copyReplyToken(new Uint8Array(r1.size), r1.token, true), r1.size);
+  assert.equal(svc.dropReplyToken(r1.token), true);
+  assert.equal(svc.dropReplyToken(r1.token), false, 'dropping already-dropped token returns false');
+  assert.equal(svc.handleCount, 1, 'only r1 handle was freed');
+  const buf2 = new Uint8Array(r2.size);
+  assert.equal(svc.copyReplyToken(buf2, r2.token, true), r2.size);
+  assert.equal(svc.claimReplyToken(r2.token), true);
+  assert.equal(svc.dropReplyToken(r2.token), false, 'dropping claimed token returns false');
+  assert.equal(svc.pendingReplyCount, 0);
+  const h2 = decodeReply(buf2).value.$handle;
+  assert.equal(svc.release(h2, ep), 1);
+  assert.equal(svc.handleCount, 0);
 
   // 2. OP_EVAL refuses any custom global (even one with its own eval property)
   const evErr = decodeReply(call(svc, req(W.OP_EVAL, ep, 0, strTlv('1 + 1'))));
@@ -374,61 +387,104 @@ check('deferred claimReply frees unclaimed handles on next invoke, custom global
   const fnH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('fn')))).value.$handle;
   assert.equal(decodeReply(call(svc, req(W.OP_VALUE, ep, fnH, new Uint8Array([0])))).value, 'noarg');
   assert.equal(decodeReply(call(svc, req(W.OP_VALUE, ep, fnH, new Uint8Array([1]), strTlv('42')))).value, 'arg:42');
+  svc.release(inpH, ep);
+  svc.release(fnH, ep);
 
-  // 4. Detached node listener cleanup emits EVENT_FLAG_GONE record on release
-  const btnH = decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('makeBtn'), u32le(0)))).value.$handle;
+  // 4. Releasing a handle of a detached-but-reachable node does NOT unregister its listener (Item 5)
+  const offscreenBtn = new Node('button');
+  g.offscreenBtn = offscreenBtn;
+  const btnH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('offscreenBtn')))).value.$handle;
   decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, btnH, u32le(55), new Uint8Array([0]), strTlv('click'))));
   assert.equal(svc.listenerCount, 1);
   assert.equal(svc.release(btnH, ep), 1);
-  assert.equal(svc.listenerCount, 0, 'detached button listener unregistered on release');
-  const goneBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
-  assert.equal(svc.nextEventSize(true), W.EVENT_RECORD_SIZE);
-  assert.equal(svc.nextEvent(goneBuf, true), W.EVENT_RECORD_SIZE);
-  const dv = new DataView(goneBuf.buffer);
-  assert.equal(dv.getUint32(0, true), 55);
-  assert.equal(dv.getUint32(4, true), 0);
-  assert.equal(goneBuf[12], W.EVENT_FLAG_GONE);
+  assert.equal(svc.listenerCount, 1, 'detached-but-reachable node keeps its listener after handle release');
+  assert.equal(offscreenBtn._l.length, 1);
+  decodeReply(call(svc, req(W.OP_REMOVE_LISTENER, ep, 0, u32le(55))));
+  assert.equal(svc.listenerCount, 0);
 
-  // 4b. Releasing a detached ancestor container cleans up descendant listeners whose own handles are already released
-  const parentBox = new Node('div');
-  const childBtn = new Node('button');
-  parentBox.appendChild(childBtn);
-  body.appendChild(parentBox);
-  g.parentBox = parentBox;
-  g.childBtn = childBtn;
-  const pBoxH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('parentBox')))).value.$handle;
-  const cBtnH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('childBtn')))).value.$handle;
-  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, cBtnH, u32le(58), new Uint8Array([0]), strTlv('click'))));
-  assert.equal(svc.release(cBtnH, ep), 1);
-  assert.equal(svc.listenerCount, 1, 'connected child listener stays alive after child handle release');
-  parentBox.remove();
-  assert.equal(svc.release(pBoxH, ep), 1);
-  assert.equal(svc.listenerCount, 0, 'detached ancestor release cleaned up descendant listener');
-  assert.equal(svc.nextEvent(goneBuf, true), W.EVENT_RECORD_SIZE);
-  assert.equal(dv.getUint32(0, true), 58);
-  assert.equal(goneBuf[12], W.EVENT_FLAG_GONE);
+  // 5. Per-listener pause/unpause: paused listener A does not starve active listener B (Item 4)
+  const btnA = new Node('button'), btnB = new Node('button');
+  body.appendChild(btnA); body.appendChild(btnB);
+  g.btnA = btnA; g.btnB = btnB;
+  const aH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('btnA')))).value.$handle;
+  const bH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('btnB')))).value.$handle;
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, aH, u32le(61), new Uint8Array([0]), strTlv('click'))));
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, bH, u32le(62), new Uint8Array([0]), strTlv('click'))));
+  svc.setListenerPaused(61, true);
+  // Flood A up to maxEvents=4, then fire B: B must evict one of A's paused events and deliver immediately
+  for (let i = 0; i < 4; i++) btnA.fire({ type: 'click', who: 'A', i });
+  assert.equal(svc.nextEventSize(false), -1, 'only paused events queued -> not deliverable');
+  btnB.fire({ type: 'click', who: 'B' });
+  assert.equal(svc.nextEventSize(false), W.EVENT_RECORD_SIZE, 'active listener B is deliverable immediately');
+  const evBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
+  const dv = new DataView(evBuf.buffer);
+  assert.equal(svc.nextEvent(evBuf, false), W.EVENT_RECORD_SIZE);
+  assert.equal(dv.getUint32(0, true), 62, 'B event popped while A stayed paused');
+  svc.release(dv.getUint32(4, true), ep);
+  assert.equal(svc.nextEventSize(false), -1, 'remaining events are still paused A');
+  // Unpause A -> remaining 3 A events drain in FIFO order
+  svc.setListenerPaused(61, false);
+  let aDrained = 0;
+  while (svc.nextEvent(evBuf, false) === W.EVENT_RECORD_SIZE) {
+    assert.equal(dv.getUint32(0, true), 61);
+    svc.release(dv.getUint32(4, true), ep);
+    aDrained++;
+  }
+  assert.equal(aDrained, 3);
+  svc.release(aH, ep); svc.release(bH, ep);
+  decodeReply(call(svc, req(W.OP_REMOVE_LISTENER, ep, 0, u32le(61))));
+  decodeReply(call(svc, req(W.OP_REMOVE_LISTENER, ep, 0, u32le(62))));
 
-  // 5. Dropped events counted in OP_STATS and GC pressure emitted near 75% of maxHandles
-  const liveBtn = new Node('button');
-  body.appendChild(liveBtn);
-  g.liveBtn = liveBtn;
-  const lbH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('liveBtn')))).value.$handle;
-  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, lbH, u32le(56), new Uint8Array([0]), strTlv('click'))));
-  for (let i = 0; i < 5; i++) liveBtn.fire({ type: 'click', i });
-  assert.equal(svc.droppedEventCount, 3, '5 events with maxEvents=2 dropped 3');
-  const stats = decodeReply(call(svc, req(W.OP_STATS, ep, 0))).value;
-  assert.equal(stats[6], 3, 'OP_STATS element 7 reports droppedEvents');
-
-  // Push handles over 75% of maxHandles (9 of 12) -> controlOnly nextEvent yields FLAG_GC
-  const hs = [];
-  for (let i = 0; i < 6; i++) hs.push(decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('makeObj'), u32le(0)))).value.$handle);
+  // 6. GC pressure: time-limited, exponential backoff when ineffective, ignores queued events (Item 6)
+  const gcSvc = W.create({ global: g, maxHandles: 100, maxEvents: 100, now: () => fakeNow, signal: idx => { signals.push(idx); return true; } });
+  const gcEp = gcSvc.open(9);
+  const qBtn = new Node('button'); body.appendChild(qBtn); g.qBtn = qBtn;
+  const qH = decodeReply(call(gcSvc, req(W.OP_GET, gcEp, 0, strTlv('qBtn')))).value.$handle;
+  decodeReply(call(gcSvc, req(W.OP_ADD_LISTENER, gcEp, qH, u32le(70), new Uint8Array([0]), strTlv('click'))));
+  for (let i = 0; i < 95; i++) qBtn.fire({ type: 'click', i });
+  assert.equal(gcSvc.nextEventSize(true), -1, '95 queued event handles must NOT trigger Spur GC');
+  gcSvc.open(9); // reset for image-held handles test
+  const held = [];
+  for (let i = 0; i < 92; i++) held.push(decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle);
   const gcBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
-  assert.equal(svc.nextEventSize(true), W.EVENT_RECORD_SIZE);
-  assert.equal(svc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
-  assert.ok((gcBuf[12] & (W.EVENT_FLAG_GC | W.EVENT_FLAG_FULL_GC)) !== 0, 'GC pressure flag emitted: ' + gcBuf[12]);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  assert.equal(gcBuf[12], W.EVENT_FLAG_FULL_GC, 'first crossing of 90% emits FULL_GC');
+  // Immediate second alloc at same timestamp must be throttled
+  const extra1 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
+  gcSvc.release(extra1, gcSvc.epoch);
+  assert.equal(gcSvc.nextEventSize(true), -1, 'throttled within 1000 ms cooldown');
+  // Advance 1000 ms with handles still at 92 -> emits FULL_GC and doubles backoff to 2000 ms
+  fakeNow += 1000;
+  const extra2 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
+  gcSvc.release(extra2, gcSvc.epoch);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  assert.equal(gcBuf[12], W.EVENT_FLAG_FULL_GC);
+  // Advance 1500 ms (< 2000 ms backed-off interval) -> still throttled!
+  fakeNow += 1500;
+  const extra3 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
+  gcSvc.release(extra3, gcSvc.epoch);
+  assert.equal(gcSvc.nextEventSize(true), -1, 'exponential backoff blocks FULL_GC at 1500 ms');
+  // Advance another 600 ms (total 2100 ms >= 2000 ms) -> allowed again
+  fakeNow += 600;
+  const extra4 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
+  gcSvc.release(extra4, gcSvc.epoch);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  gcSvc.shutdown();
 
-  // OP_REMOVE_TARGET_LISTENERS (subtree)
-  for (const h of hs) svc.release(h, ep);
+  // 7. Cumulative encoder work budget bounds repeated rollback work (Item 7)
+  const big = 'x'.repeat(3 * 1024 * 1024);
+  const encGlobal = { nested: Array.from({ length: 5 }, () => Array.from({ length: 1100 }, () => [big, big])) };
+  const encSvc = W.create({ global: encGlobal });
+  const encEp = encSvc.open(10);
+  const t0 = Date.now();
+  const encReply = decodeReply(call(encSvc, req(W.OP_GET, encEp, 0, strTlv('nested'))));
+  const encElapsed = Date.now() - t0;
+  assert.equal(encReply.ok, true);
+  assert.ok(encReply.value.$handle > 0, 'over-budget rollback array returned as single handle');
+  assert.ok(encElapsed < 500, 'cumulative work budget bounded encode time to ' + encElapsed + ' ms');
+  encSvc.shutdown();
+
+  // 8. OP_REMOVE_TARGET_LISTENERS (subtree)
   const box = new Node('div');
   const child = new Node('button');
   box.appendChild(child);
