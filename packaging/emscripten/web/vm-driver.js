@@ -23,11 +23,15 @@
 // callback.  begin() runs the first slice, which loads the image.  Options:
 //
 //   args         the VM's arguments (default vmArgs('console'))
-//   channel      true: file in the image side of the command channel at boot
-//                (CHANNEL_FILE, st/web-channel.st, through withChannel()),
-//                when files holds it; a path: that file instead.  Off by
-//                default: the harnesses and lanes that stage only
-//                web-repl.st boot as they did (vm-worker.js turns it on)
+//   channel      true: open the command channel at boot (CHANNEL_FILE,
+//                st/web-channel.st), when files holds it; a path: that
+//                file instead.  The driver writes the loader of the file
+//                next to it (channelLoader(), *-boot.st), which goes in the
+//                arguments (withChannel()): it files the file in only when
+//                the image has not got that text of it, else only opens the
+//                channel.  Off by default: the harnesses and lanes that
+//                stage only web-repl.st boot as they did (vm-worker.js turns
+//                it on)
 //   files        written into MEMFS before main() runs, in order, with the
 //                directories they need: {path, data, mode?, mtime?}, a file
 //                (data a Uint8Array or a string; mode its permission bits,
@@ -119,9 +123,32 @@
     return ['--headless', image, '--no-default-preferences', 'st', '--no-source', '/pharo/st/' + st];
   }
 
-  // The image side of the command channel (host/web-channel.js), filed in
-  // at every boot of every mode by vm-worker.js (start's option channel)
+  // The image side of the command channel (host/web-channel.js), loaded at
+  // every boot of every mode by vm-worker.js (start's option channel)
   const CHANNEL_FILE = '/pharo/st/web-channel.st';
+
+  // The path of the loader of the channel's file: next to it, *-boot.st
+  function channelLoaderPath(file) {
+    return file.replace(/(\.st)?$/, '-boot.st');
+  }
+
+  // The loader of the channel's file (chunk format): WebChannel class>>#load:
+  // opens the channel (WebChannel boot) when the image has the code of those
+  // bytes of the file already (a saved image, or an image that
+  // prepare-web-image.st prepared with it); else the loader files the file
+  // in, quietly (nothing in the .changes), and stamps the image with its
+  // bytes.  Compiling web-channel.st costs about 300 ms at every boot; the
+  // loader, about 10 (another file of the st command, and its compilation:
+  // it stays short).
+  function channelLoader(file) {
+    const path = "'" + file.replace(/'/g, "''") + "'";
+    return [
+      '"The loader of ' + file.replace(/"/g, '') + ', written by vm-driver.js (channelLoader)"',
+      '((Smalltalk at: #WebChannel ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
+      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebChannel) stampFile: ' + path + ' ]!',
+      ''].join('\n');
+  }
+
 
   // args, with file (default CHANNEL_FILE) filed in first, quietly: as the
   // first file of their st command, which gets --no-source if it had not
@@ -268,9 +295,14 @@
     }
 
     let args = o.args || vmArgs('console');
+    let files = o.files || [];
     if (o.channel) {
       const file = typeof o.channel === 'string' ? o.channel : CHANNEL_FILE;
-      if ((o.files || []).some(f => f.path === file && !f.dir)) args = withChannel(args, file);
+      if (files.some(f => f.path === file && !f.dir)) {
+        const loader = channelLoaderPath(file);
+        files = files.filter(f => f.path !== loader).concat([{ path: loader, data: channelLoader(file) }]);
+        args = withChannel(args, loader);
+      }
     }
     const opts = Object.assign({}, o.config, {
       arguments: args.slice(),          // (main() puts thisProgram in front)
@@ -290,7 +322,7 @@
         const cwd = o.cwd || '/pharo';
         FS.mkdirTree(cwd);
         FS.chdir(cwd);
-        for (const f of o.files || []) {
+        for (const f of files) {
           if (f.dir) {
             FS.mkdirTree(f.path);
             if (f.mode) FS.chmod(f.path, f.mode & 0o7777);
@@ -393,9 +425,9 @@
       // the command channel (host/web-channel.js; experimental): call(bytes,
       // {timeoutMs, signal}) answers a Promise of {status, bytes};
       // web/channel-client.js speaks JSON over it.  The image opens it when
-      // it files st/web-channel.st in (option channel) or saved it
+      // it loads st/web-channel.st (option channel) or saved it
       get channel() { return M.webChannel || null; },
-      // the arguments the VM got (with the channel's file, see withChannel)
+      // the arguments the VM got (with the channel's loader, see withChannel)
       get args() { return args.slice(); },
       get FS() { return M.FS; },
       get module() { return M; },
@@ -410,5 +442,5 @@
     return all;
   }
 
-  return { start, vmArgs, withChannel, CHANNEL_FILE, RUNNING, WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED };
+  return { start, vmArgs, withChannel, channelLoader, channelLoaderPath, CHANNEL_FILE, RUNNING, WAITING, BUSY, EXITED, SLEEPING, HOST_IMAGE_SAVED };
 });

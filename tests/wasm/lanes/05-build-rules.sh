@@ -42,8 +42,8 @@
 #     libpango-1.0.so.0 in its manifest);
 #   - a class of OSWindow-Web that comes, goes or changes prepares the image
 #     of the world again (and one that goes breaks nothing), and so does an
-#     edit of web-libgit.st, which the preparation evaluates, and nothing
-#     else does; the preparation runs the command line that both Pharo 12
+#     edit of web-libgit.st or web-channel.st, which the preparation
+#     evaluates, and nothing else does; the preparation runs the command line that both Pharo 12
 #     and Pharo 15 take, and leaves no image of an earlier build, nor the
 #     .sources of another stock image, next to the world image;
 #   - the fonts of the world image follow PHARO_WASM_HAS_FREETYPE, freetype
@@ -630,6 +630,7 @@ mkdir -p "$wi/cmake/emscripten" "$st/OSWindow-Web" "$wi/stock"
 cp "$SRCDIR/cmake/emscripten/webimage.cmake" "$wi/cmake/emscripten/"
 : >"$st/prepare-web-image.st"
 : >"$st/web-libgit.st"
+: >"$st/web-channel.st"
 echo 'Class { #name : #OSWebA }' >"$st/OSWindow-Web/OSWebA.class.st"
 echo 'Class { #name : #OSWebB }' >"$st/OSWindow-Web/OSWebB.class.st"
 : >"$wi/stock/Pharo.image"
@@ -722,6 +723,14 @@ echo '"edited"' >>"$st/web-libgit.st"
 wbuild
 calls "prepare"
 step="webimage.cmake, nothing changed after web-libgit.st"
+wbuild
+calls
+step="webimage.cmake, web-channel.st changes"
+sleep 1
+echo '"edited"' >>"$st/web-channel.st"
+wbuild
+calls "prepare"
+step="webimage.cmake, nothing changed after web-channel.st"
 wbuild
 calls
 step="webimage.cmake, configured again with the same fonts"

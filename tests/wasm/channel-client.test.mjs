@@ -4,9 +4,9 @@
 // usage: node tests/wasm/channel-client.test.mjs
 //
 // 1. vm-driver.js's withChannel(): where the image side of the channel
-//    (st/web-channel.st) goes in the arguments of the VM, for every mode
-//    and for the arguments that the specs make (an st file of their own in
-//    the world).
+//    (st/web-channel.st, through its loader) goes in the arguments of the
+//    VM, for every mode and for the arguments that the specs make (an st
+//    file of their own in the world); the loader (channelLoader()).
 // 2. channel-client.js over a driver and over a worker (a fake one): the
 //    same surface (call, whenOpen, isOpen, pendingCount), rejections only,
 //    never a throw, arguments that are not JSON refused before anything is
@@ -58,6 +58,17 @@ await check('withChannel: once; another command, or another file', async () => {
   const args = Driver.vmArgs('console');
   Driver.withChannel(args);
   same(args, Driver.vmArgs('console'), 'the arguments given are not changed');
+});
+
+await check('review F1 (boot cost): the loader of the file, next to it, which files it in only when the image has not got it', async () => {
+  same(Driver.channelLoaderPath(C), '/pharo/st/web-channel-boot.st', 'the loader of CHANNEL_FILE');
+  same(Driver.channelLoaderPath('/pharo/lane/c'), '/pharo/lane/c-boot.st', 'a file without .st');
+  const loader = Driver.channelLoader(C);
+  assert(/class load: '\/pharo\/st\/web-channel\.st'/.test(loader), 'asks WebChannel class>>#load: first');
+  assert(/\(CodeImporter fileNamed: '\/pharo\/st\/web-channel\.st'\) logSource: false; parseChunks; evaluate\. \(Smalltalk at: #WebChannel\) stampFile: /.test(loader), 'else files it in, quietly, and stamps it');
+  assert(/!\n$/.test(loader) && loader.split('!').length === 2, 'one chunk');
+  assert(/load: '\/x\/it''s\.st'/.test(Driver.channelLoader("/x/it's.st")), 'a quote in the path');
+  assert(loader.split('\n').length <= 4, 'it stays short: its compilation is paid at every boot');
 });
 
 

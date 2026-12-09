@@ -14,9 +14,10 @@
  provides a display.  <out dir> receives
  Pharo-web.image, Pharo-web.changes and OSWindow-Web.st, the package filed out for
  web-bootstrap.st.  The --save of st saves the image once more after this script, so
- the image starts in the browser with nothing of the preparation left to run."
+ the image starts in the browser with nothing of the preparation left to run.  The image
+ gets the command channel too (web-channel.st of <st dir>), with the stamp of its bytes."
 
-| environment stDir outDir undeclared package snapshot |
+| environment stDir outDir undeclared package snapshot channel |
 environment := OSEnvironment current.
 stDir := (environment
 	at: 'PHARO_WEB_ST_DIR'
@@ -120,6 +121,15 @@ OSWindowDriver classPool
 	classes do: [ :class |
 		(class classSide includesSelector: #initialize) ifTrue: [
 			chunk value: class name , ' initialize' ] ] ].
+
+"The command channel (web-channel.st of <st dir>), compiled into the image with the stamp
+ of its text: at every boot of the site, the loader that vm-driver.js writes next to
+ st/web-channel.st (its option channel) then only opens the channel, and compiles nothing
+ (about 300 ms less to the prompt of the Console and the Notebook).  This VM has no
+ WebHostPlugin: WebChannel boot, at the end of the file, opens nothing here"
+channel := (stDir / 'web-channel.st') binaryReadStreamDo: [ :stream | stream upToEnd ].
+(CodeImporter fileStream: channel utf8Decoded readStream) parseChunks; evaluate.
+(Smalltalk at: #WebChannel) stamp: channel.
 
 Smalltalk saveAs: (outDir / 'Pharo-web') fullName.
 Stdio stdout

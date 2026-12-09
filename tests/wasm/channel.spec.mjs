@@ -9,12 +9,15 @@
 //    #now, #fork and #ui calls in the idle world, in a world that animates a
 //    morph, while the UI process loops for 3 s, while a user process loops
 //    at 40 for 3 s; #ui handlers that fail leave the UI process as it was
-//    (C2 of agy's counter-review); Stop leaves a call that loops alone (the
-//    user's decision 2: OSWebDriver>>#processToInterrupt); a world saved
-//    with a handler of the user's boots with it, and one dispatcher; a
-//    worker that fails (error, messageerror) rejects the calls (agy's M5);
+//    (C2 of agy's counter-review), also when their caller cancelled them
+//    first (F4 of the adversarial review); Stop leaves a call that loops
+//    alone (the user's decision 2: OSWebDriver>>#processToInterrupt); a
+//    world saved with a handler of the user's boots with it, and one
+//    dispatcher; a worker that fails (error, messageerror) rejects the calls
+//    (agy's M5);
 //    the CPU of the browser's processes over 10 s of an idle world, with and
-//    without the channel (a manifest without st/web-channel.st).
+//    without the channel (a manifest without st/web-channel.st, and the
+//    channel that the site's image opens anyway closed).
 // 2. The Console page (index.html): PharoConsole.call answers, Stop ends the
 //    REPL's evaluation and leaves a call that sleeps alone (decision 2),
 //    Restart rejects the calls that wait and gives a new client; its
@@ -289,13 +292,19 @@ await run(async t => {
     await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
     await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 180000 });
     const withIt = await measure();
-    // a site without st/web-channel.st: the worker files nothing in
+    // a site without st/web-channel.st: the worker loads nothing, but the
+    // site's image, which prepare-web-image.st prepared with the channel,
+    // opens it in its startUp:; closed (WebChannel stop) for the measure
     t.manifestOverride.st = (t.manifest.st || []).filter(p => !/web-channel\.st$/.test(p));
     try {
       await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
       await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.stats.frames > 0, null, { timeout: 180000 });
-      const none = await page.evaluate(() => PharoWorld.call('ping', 1, { timeoutMs: 3000 }).then(() => 'answered', e => e.name));
-      assert(none === 'TimeoutError', 'without the file: ' + none);
+      const none = await page.evaluate(async () => {
+        const open = await PharoWorld.call('eval', '[ WebChannel stop ] fork. true', { timeoutMs: 30000 }).then(v => v, e => e.name);
+        await new Promise(r => setTimeout(r, 500));
+        return [open, await PharoWorld.call('ping', 1, { timeoutMs: 3000 }).then(() => 'answered', e => e.name)];
+      });
+      assert(JSON.stringify(none) === '[true,"ChannelClosedError"]', 'without the file: ' + JSON.stringify(none));
       const without = await measure();
       console.log(`#   CPU of the browser in 10 s of an idle world (one run each, noisy): ${withIt} ms with the channel, ${without} ms without`);
     } finally { delete t.manifestOverride.st; }

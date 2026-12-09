@@ -34,9 +34,13 @@ const only = (dir, ext) => {
 };
 const imageName = only(imageDir, '.image');
 const sourcesName = only(imageDir, '.sources');
-const files = withChannel => [
-  { path: '/pharo/Pharo.image', data: fs.readFileSync(path.join(imageDir, imageName)) },
-  { path: '/pharo/Pharo.changes', data: fs.readFileSync(path.join(imageDir, imageName.replace(/\.image$/, '.changes'))) },
+const stock = {
+  image: fs.readFileSync(path.join(imageDir, imageName)),
+  changes: fs.readFileSync(path.join(imageDir, imageName.replace(/\.image$/, '.changes'))),
+};
+const files = (withChannel, image = stock) => [
+  { path: '/pharo/Pharo.image', data: image.image },
+  { path: '/pharo/Pharo.changes', data: image.changes },
   { path: '/pharo/' + sourcesName, data: fs.readFileSync(path.join(imageDir, sourcesName)) },
   { path: '/pharo/st/web-repl.st', data: st('web-repl.st') },
 ].concat(withChannel ? [{ path: '/pharo/st/web-channel.st', data: st('web-channel.st') }] : []);
@@ -59,17 +63,18 @@ function stats(xs) {
 }
 
 // withChannel: stage st/web-channel.st; option: the driver's option channel
-// (it files the file in only when it is staged)
-async function boot(withChannel, option = true) {
-  const s = { out: '', err: '', exit: null, crash: null, states: 0 };
+// (it loads the file only when it is staged); image: {image, changes}
+async function boot(withChannel, option = true, image = stock) {
+  const s = { out: '', err: '', exit: null, crash: null, states: 0, hosts: 0 };
   const dec = new TextDecoder();
   s.drv = await Driver.start(createPharoVM, {
     args: Driver.vmArgs('console'),
     channel: option,
-    files: files(withChannel),
+    files: files(withChannel, image),
     wasmModule,
     schedule: f => setImmediate(f),
     onOutput: (fd, bytes) => { const t = dec.decode(bytes, { stream: true }); s.out += t; if (fd === 2) s.err += t; },
+    onHost: () => { s.hosts++; },
     onState: st => { s.states++; s.state = st; },
     onExit: code => { s.exit = code; },
     onCrash: m => { s.crash = m; },
@@ -103,11 +108,12 @@ async function boot(withChannel, option = true) {
     assert(!S.err, 'stderr: ' + S.err);
   });
 
-  await check('1b loading: the file first in the st command; staged without the option, or the option without the file: no channel, the REPL as before', async () => {
+  await check('1b loading: the loader of the file first in the st command; staged without the option, or the option without the file: no channel, the REPL as before', async () => {
     const args = S.drv.args;
     const at = args.indexOf('st');
-    assert(JSON.stringify(args.slice(at)) === JSON.stringify(['st', '--no-source', '/pharo/st/web-channel.st', '/pharo/st/web-repl.st']),
+    assert(JSON.stringify(args.slice(at)) === JSON.stringify(['st', '--no-source', '/pharo/st/web-channel-boot.st', '/pharo/st/web-repl.st']),
            'args ' + JSON.stringify(args));
+    assert(new TextDecoder().decode(S.drv.FS.readFile('/pharo/st/web-channel-boot.st')) === Driver.channelLoader('/pharo/st/web-channel.st'), 'the loader');
     for (const [staged, option] of [[true, false], [false, true]]) {
       const B = await boot(staged, option);
       try {
@@ -120,6 +126,43 @@ async function boot(withChannel, option = true) {
         await sleep(200);
       }
     }
+  });
+
+  await check('1c review F1: the boot of an image that has the channel compiles nothing: its time to the prompt is within 10 % (+ 30 ms) of a boot without the channel', async () => {
+    // an image saved with the channel (as the site's images, which
+    // prepare-web-image.st prepares with it, and the images users save)
+    const A = await boot(true);
+    let saved;
+    try {
+      await A.waitOut(/st> $/);
+      await Channel.overDriver(A.drv).whenOpen(15000);
+      A.drv.feed('Smalltalk snapshot: true andQuit: false\n');
+      const t = now();
+      while (!A.hosts) { if (now() - t > 30000) throw new Error('not saved'); await sleep(5); }
+      saved = { image: A.drv.FS.readFile('/pharo/Pharo.image').slice(), changes: A.drv.FS.readFile('/pharo/Pharo.changes').slice() };
+    } finally {
+      A.drv.feed('Smalltalk snapshot: false andQuit: true\n');
+      await sleep(200);
+    }
+    const times = { with: [], without: [] };
+    for (let r = 0; r < (quick ? 3 : 5); r++) {
+      for (const k of (r % 2 ? ['without', 'with'] : ['with', 'without'])) {
+        const t = now();
+        const B = await boot(k === 'with', true, saved);
+        try {
+          await B.waitOut(/st> $/);
+          if (k === 'with') await Channel.overDriver(B.drv).whenOpen(15000);
+          times[k].push(now() - t);
+          if (k === 'with') assert(B.drv.channel.isOpen && !B.err, 'stderr: ' + B.err);
+        } finally {
+          B.drv.feed('Smalltalk snapshot: false andQuit: true\n');
+          await sleep(200);
+        }
+      }
+    }
+    const med = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+    console.log(`#   time to the prompt of a saved image: with the channel ${times.with.map(x => x.toFixed(0)).join(' ')} (median ${med(times.with).toFixed(0)} ms), without ${times.without.map(x => x.toFixed(0)).join(' ')} (median ${med(times.without).toFixed(0)} ms)`);
+    assert(med(times.with) <= med(times.without) * 1.10 + 30, 'the channel costs the boot ' + (med(times.with) - med(times.without)).toFixed(0) + ' ms');
   });
 
   await check('2 values: ping in the three modes, eval, JSON round trip', async () => {
@@ -252,14 +295,20 @@ async function boot(withChannel, option = true) {
     await S.waitOut(/#looped\nst> $/, 20000);
   });
 
-  await check('11 idle CPU: slices in 5 s of an idle image, with and without the dispatcher', async () => {
+  await check('11 idle CPU: the dispatcher wakes once per call, never by itself (5 s idle); slices in 5 s with and without it', async () => {
     const count = async drv => {
       const before = drv.module._vm_stats();
       await sleep(5000);
       return drv.module._vm_stats() - before;
     };
     await sleep(500);
+    // the wakes of the dispatcher (its semaphore): the second stats call is
+    // the one wake of the 5 s (a poll of even 1 Hz would add 5)
+    const wakes = (await ch.call('stats')).wakes;
     const withIt = await count(S.drv);
+    const woke = (await ch.call('stats')).wakes - wakes;
+    console.log(`#   wakes of the dispatcher in 5 s idle: ${woke} (the call that asks included)`);
+    assert(woke === 1, 'the dispatcher woke ' + woke + ' times');
     const B = await boot(false);
     await B.waitOut(/st> $/);
     await sleep(500);
@@ -270,7 +319,7 @@ async function boot(withChannel, option = true) {
     await sleep(500);
   });
 
-  await check('12 benchmark: the same loop with and without the dispatcher (no slowdown)', async () => {
+  await check('12 measure (printed, not asserted): the same loop with and without the dispatcher', async () => {
     // a channel-less VM and this one, alternately
     const B = await boot(false);
     await B.waitOut(/st> $/);
