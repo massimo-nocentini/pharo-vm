@@ -15,7 +15,8 @@ const srcdir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..
 const code = fs.readFileSync(path.join(srcdir, 'packaging/emscripten/host/web-js.js'), 'utf8');
 const sandbox = {
   TextEncoder, TextDecoder, DataView, Uint8Array, Uint32Array, ArrayBuffer,
-  BigInt, Map, Set, Reflect, Object, Error, TypeError, Number, String, Array, Math, crypto,
+  BigInt, Map, Set, WeakMap, WeakRef, FinalizationRegistry, Proxy, Reflect,
+  Object, Error, TypeError, Number, String, Array, Math, crypto,
   Promise, setTimeout, clearTimeout,
 };
 vm.runInNewContext(code, sandbox);
@@ -266,6 +267,155 @@ check('exotic throws (null-proto, throwing getters, Symbol, null) and __proto__ 
   const dictVal = concat([new Uint8Array([W.TAG_DICT]), u32le(1), strTlv('__proto__'), new Uint8Array([W.TAG_INT32]), i32le(7)]);
   const protoRes = decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('checkProto'), u32le(1), dictVal)));
   assert.deepEqual(protoRes, { ok: true, value: true });
+});
+
+check('reply encoder budget, shared sub-arrays, and live-getter arrays (no DoS or TLV desync)', () => {
+  const row = new Array(10000).fill(7);
+  const square10k = new Array(10000).fill(row);
+  let dag = [1];
+  for (let i = 0; i < 26; i++) dag = [dag, dag];
+  const bigStrings = new Array(500).fill('x'.repeat(20000)); // 10 MB > 4 MiB reply budget
+  const shrinking = () => {
+    const inner = [0, 'b', 'c'];
+    Object.defineProperty(inner, 0, { get() { inner.length = 1; return 'a'; }, configurable: true, enumerable: true });
+    return [inner, 'x', 'y'];
+  };
+  const growing = () => {
+    const inner = ['a'];
+    Object.defineProperty(inner, 0, { get() { inner.length = 1; inner.push('INJECTED'); return 'a'; }, configurable: true, enumerable: true });
+    return [inner, 'z'];
+  };
+  const lenProxy = () => {
+    let n = 0;
+    return new Proxy([1, 2, 3], { get(t, k) { if (k === 'length') return (n++ === 0) ? 3 : 1; return Reflect.get(t, k); } });
+  };
+  const revoked = () => { const r = Proxy.revocable([], {}); r.revoke(); return r.proxy; };
+
+  const svc = W.create({ global: { square10k, dag, bigStrings, shrinking, growing, lenProxy, revoked } });
+  const ep = svc.open(3);
+
+  const t0 = Date.now();
+  const sq = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('square10k'))));
+  assert.ok(Date.now() - t0 < 500, 'square10k fast');
+  assert.equal(sq.ok, true);
+  assert.ok(sq.value.$handle > 0, 'square10k fell back to a single handle');
+  assert.equal(svc.handleCount, 1, 'no leaked handles from rollback');
+  svc.release(sq.value.$handle, ep);
+
+  const bs = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('bigStrings'))));
+  assert.equal(bs.ok, true);
+  assert.ok(bs.value.$handle > 0, 'over-byte-budget array fell back to handle');
+  svc.release(bs.value.$handle, ep);
+
+  const dg = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('dag'))));
+  assert.equal(dg.ok, true);
+  assert.ok(Array.isArray(dg.value) && dg.value.length === 2 && dg.value[1].$handle > 0, 'dag shared branch became handle');
+
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('shrinking'), u32le(0)))),
+    { ok: true, value: [['a', undefined, undefined], 'x', 'y'] });
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('growing'), u32le(0)))),
+    { ok: true, value: [['a'], 'z'] });
+  assert.deepEqual(decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('lenProxy'), u32le(0)))),
+    { ok: true, value: [1, 2, 3] });
+  const rev = decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('revoked'), u32le(0))));
+  assert.equal(rev.ok, true);
+  assert.ok(rev.value.$handle > 0, 'revoked proxy encoded as handle without throwing');
+  svc.shutdown();
+});
+
+check('deferred claimReply frees unclaimed handles on next invoke, custom global refuses OP_EVAL, OP_VALUE, detached listener cleanup, GC pressure & droppedEvents', () => {
+  const signals = [];
+  class Node {
+    constructor(tag) { this.tag = tag; this.parentNode = null; this.children = []; this._l = []; }
+    appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+    remove() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; } }
+    addEventListener(type, fn, opts) { this._l.push({ type, fn, capture: typeof opts === 'boolean' ? opts : !!(opts && opts.capture) }); }
+    removeEventListener(type, fn, cap) { this._l = this._l.filter(l => !(l.type === type && l.fn === fn && l.capture === cap)); }
+    fire(ev) { for (const l of this._l.slice()) l.fn(ev); }
+  }
+  const body = new Node('body');
+  const g = {
+    document: { body },
+    makeObj: () => ({ x: 1 }),
+    makeBtn: () => new Node('button'),
+    inp: { value: 'hello' },
+    fn: x => (x === undefined ? 'noarg' : 'arg:' + x),
+  };
+  const svc = W.create({ global: g, maxHandles: 12, maxEvents: 2, signal: idx => { signals.push(idx); return true; } });
+  const ep = svc.open(7);
+
+  // 1. Deferred claimReply: copyReply(buf, true) without claimReply() frees handles on next invoke()
+  const n1 = svc.invoke(req(W.OP_CALL_METHOD, ep, 0, strTlv('makeObj'), u32le(0)));
+  assert.equal(svc.handleCount, 1);
+  assert.equal(svc.copyReply(new Uint8Array(n1), true), n1);
+  assert.equal(svc.handleCount, 1, 'handle still pending until claim or next invoke');
+  // Next invoke drops unclaimed reply handle before running
+  decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('inp'))));
+  assert.equal(svc.handleCount, 1, 'unclaimed handle from prior reply was freed');
+
+  // 2. OP_EVAL refuses custom global without its own eval
+  const evErr = decodeReply(call(svc, req(W.OP_EVAL, ep, 0, strTlv('1 + 1'))));
+  assert.equal(evErr.ok, false);
+  assert.equal(evErr.status, W.STATUS_BRIDGE_ERROR);
+  assert.equal(evErr.name, 'WebJSSecurityError');
+
+  // 3. OP_VALUE gets/sets property on non-function and calls function
+  const inpH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('inp')))).value.$handle;
+  assert.equal(decodeReply(call(svc, req(W.OP_VALUE, ep, inpH, new Uint8Array([0])))).value, 'hello');
+  assert.equal(decodeReply(call(svc, req(W.OP_VALUE, ep, inpH, new Uint8Array([1]), strTlv('world')))).value, 'world');
+  assert.equal(g.inp.value, 'world');
+  const fnH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('fn')))).value.$handle;
+  assert.equal(decodeReply(call(svc, req(W.OP_VALUE, ep, fnH, new Uint8Array([0])))).value, 'noarg');
+  assert.equal(decodeReply(call(svc, req(W.OP_VALUE, ep, fnH, new Uint8Array([1]), strTlv('42')))).value, 'arg:42');
+
+  // 4. Detached node listener cleanup emits EVENT_FLAG_GONE record on release
+  const btnH = decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('makeBtn'), u32le(0)))).value.$handle;
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, btnH, u32le(55), new Uint8Array([0]), strTlv('click'))));
+  assert.equal(svc.listenerCount, 1);
+  assert.equal(svc.release(btnH, ep), 1);
+  assert.equal(svc.listenerCount, 0, 'detached button listener unregistered on release');
+  const goneBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
+  assert.equal(svc.nextEventSize(true), W.EVENT_RECORD_SIZE);
+  assert.equal(svc.nextEvent(goneBuf, true), W.EVENT_RECORD_SIZE);
+  const dv = new DataView(goneBuf.buffer);
+  assert.equal(dv.getUint32(0, true), 55);
+  assert.equal(dv.getUint32(4, true), 0);
+  assert.equal(goneBuf[12], W.EVENT_FLAG_GONE);
+
+  // 5. Dropped events counted in OP_STATS and GC pressure emitted near 75% of maxHandles
+  const liveBtn = new Node('button');
+  body.appendChild(liveBtn);
+  g.liveBtn = liveBtn;
+  const lbH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('liveBtn')))).value.$handle;
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, lbH, u32le(56), new Uint8Array([0]), strTlv('click'))));
+  for (let i = 0; i < 5; i++) liveBtn.fire({ type: 'click', i });
+  assert.equal(svc.droppedEventCount, 3, '5 events with maxEvents=2 dropped 3');
+  const stats = decodeReply(call(svc, req(W.OP_STATS, ep, 0))).value;
+  assert.equal(stats[6], 3, 'OP_STATS element 7 reports droppedEvents');
+
+  // Push handles over 75% of maxHandles (9 of 12) -> controlOnly nextEvent yields FLAG_GC
+  const hs = [];
+  for (let i = 0; i < 6; i++) hs.push(decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('makeObj'), u32le(0)))).value.$handle);
+  const gcBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
+  assert.equal(svc.nextEventSize(true), W.EVENT_RECORD_SIZE);
+  assert.equal(svc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  assert.ok((gcBuf[12] & (W.EVENT_FLAG_GC | W.EVENT_FLAG_FULL_GC)) !== 0, 'GC pressure flag emitted: ' + gcBuf[12]);
+
+  // OP_REMOVE_TARGET_LISTENERS (subtree)
+  for (const h of hs) svc.release(h, ep);
+  const box = new Node('div');
+  const child = new Node('button');
+  box.appendChild(child);
+  body.appendChild(box);
+  g.box = box; g.child = child;
+  const boxH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('box')))).value.$handle;
+  const childH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('child')))).value.$handle;
+  decodeReply(call(svc, req(W.OP_ADD_LISTENER, ep, childH, u32le(77), new Uint8Array([0]), strTlv('click'))));
+  const remIds = decodeReply(call(svc, req(W.OP_REMOVE_TARGET_LISTENERS, ep, boxH, new Uint8Array([1])))).value;
+  assert.deepEqual(remIds, [77]);
+  assert.equal(child._l.length, 0);
+
+  svc.shutdown();
 });
 
 await (async () => {

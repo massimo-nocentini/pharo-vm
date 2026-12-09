@@ -174,7 +174,7 @@ function loadWebDirImage() {
 async function main() {
   const manifest = JSON.parse(fs.readFileSync(path.join(webDir, 'manifest.json'), 'utf8'));
   const wasmModule = await WebAssembly.compile(fs.readFileSync(path.join(webDir, 'pharo-web.wasm')));
-  const stFiles = (manifest.st || []).map(rel => ({
+  const stFiles = [...(manifest.st || []), ...(manifest.embedSt || [])].map(rel => ({
     path: '/pharo/' + rel,
     data: new Uint8Array(fs.readFileSync(path.join(webDir, rel))),
   }));
@@ -466,22 +466,272 @@ async function main() {
         console.log(`#   ${tag}event handle finalization: base=${baseHandles} after50=${afterHandles}`);
       });
 
-      await check(tag + 'trust boundary: #vm-origin channel calls cannot reach eval or WebJS (#fork and #now)', async () => {
+      await check(tag + 'trust boundary: #vm-origin channel calls cannot reach eval, WebJS, raw prims, close/start, or cancel unwinds', async () => {
         await vm.call('eval', `
           WebChannel at: 'read-title-fork' mode: #fork origins: #(#page #vm) put: [ :a | JSObject document title ].
           WebChannel at: 'read-title-now' mode: #now origins: #(#page #vm) put: [ :a | JSObject document title ].
+          WebChannel at: 'raw-prim' mode: #fork origins: #(#page #vm) put: [ :a |
+            | s |
+            s := WriteStream on: ByteArray new.
+            s nextPut: 1.
+            WebJS writeUint32: WebJS currentEpoch on: s.
+            WebJS writeUint32: 0 on: s.
+            WebJS writeString: 'innerWidth' on: s.
+            WebJS primInvoke: s contents ].
+          WebChannel at: 'close-start' mode: #fork origins: #(#page #vm) put: [ :a | WebJS close. WebJS start ].
+          WebChannel at: 'open-raw' mode: #fork origins: #(#page #vm) put: [ :a | WebJS primOpen: 0 ].
+          WebChannel at: 'hijack-err' mode: #fork origins: #(#page #vm) put: [ :a | WebJS onCallbackError: nil ].
+          Smalltalk at: #CancelEnsureLeak put: nil.
+          WebChannel at: 'cancel-ensure' mode: #fork origins: #(#page #vm) put: [ :a |
+            [ (Delay forMilliseconds: 2000) wait ]
+              ensure: [
+                Smalltalk at: #CancelEnsureLeak put: ([ JSObject document title ] on: Error do: [ :e | e class name asString ]) ] ].
+          true
+        `);
+        // Set up a trusted #page button + listener to verify #vm close-start cannot DoS it
+        await vm.call('eval', `
+          | b |
+          b := JSObject document createElement: 'button'.
+          b id: 'trusted-app-btn'.
+          JSObject document body appendChild: b.
+          Smalltalk at: #TrustedBtn put: b.
+          Smalltalk at: #TrustedClicks put: 0.
+          Smalltalk at: #TrustedL put: (b on: 'click' do: [ :e |
+            Smalltalk at: #TrustedClicks put: (Smalltalk at: #TrustedClicks) + 1 ]).
           true
         `);
         // #page origin succeeds
         assert.equal(await vm.call('read-title-fork', null, { origin: 'page' }), 'Mock Page');
         assert.equal(await vm.call('read-title-now', null, { origin: 'page' }), 'Mock Page');
-        // #vm origin: eval refused with NoHandler, custom handlers refused with WebJSSecurityError
-        const evalVm = await vm.call('eval', 'JSObject document title', { origin: 'vm' }).then(() => 'resolved', e => e.name);
-        const forkVm = await vm.call('read-title-fork', null, { origin: 'vm' }).then(() => 'resolved', e => e.name);
-        const nowVm = await vm.call('read-title-now', null, { origin: 'vm' }).then(() => 'resolved', e => e.name);
-        assert.equal(evalVm, 'NoHandler');
-        assert.equal(forkVm, 'WebJSSecurityError');
-        assert.equal(nowVm, 'WebJSSecurityError');
+        // #vm origin: eval refused with NoHandler; all WebJS entry points refused with WebJSSecurityError
+        assert.equal(await vm.call('eval', 'JSObject document title', { origin: 'vm' }).then(() => 'resolved', e => e.name), 'NoHandler');
+        assert.equal(await vm.call('read-title-fork', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('read-title-now', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('raw-prim', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('close-start', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('open-raw', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        assert.equal(await vm.call('hijack-err', null, { origin: 'vm' }).then(() => 'resolved', e => e.name), 'WebJSSecurityError');
+        // Cancelled #vm call: ensure block runs on terminator process, which MUST stay tracked
+        const cancelRes = await vm.call('cancel-ensure', null, { origin: 'vm', timeoutMs: 120 }).then(() => 'resolved', e => e.name);
+        assert.equal(cancelRes, 'TimeoutError');
+        await new Promise(r => setTimeout(r, 250));
+        assert.equal(await vm.call('eval', 'Smalltalk at: #CancelEnsureLeak'), 'WebJSSecurityError',
+          'ensure block of cancelled #vm call must be refused with WebJSSecurityError');
+        // Trusted app listener & handle still work after #vm close-start attempt
+        mock.doc.getElementById('trusted-app-btn').click();
+        await new Promise(r => setTimeout(r, 80));
+        const appCheck = await vm.call('eval', `
+          | c id |
+          c := Smalltalk at: #TrustedClicks.
+          id := (Smalltalk at: #TrustedBtn) id.
+          (Smalltalk at: #TrustedL) remove.
+          (Smalltalk at: #TrustedBtn) call: 'remove'.
+          (Smalltalk at: #TrustedBtn) release.
+          Smalltalk globals removeKey: #TrustedL ifAbsent: [ nil ].
+          Smalltalk globals removeKey: #TrustedBtn ifAbsent: [ nil ].
+          { c. id }
+        `);
+        assert.deepEqual(appCheck, [1, 'trusted-app-btn']);
+      });
+
+      await check(tag + 'Round 1: OOM near heap limit runs JS side effect ONCE; unclaimed reply handles drop cleanly', async () => {
+        let sideEffectCalls = 0;
+        mock.win.sideEffect = n => { sideEffectCalls++; return 'x'.repeat(n); };
+        mock.win.makeObj = () => ({ ok: true });
+        const oomRes = await vm.call('eval', `
+          | w r p67 |
+          w := JSObject window.
+          p67 := Smalltalk vm parameterAt: 67.
+          Smalltalk garbageCollect.
+          Smalltalk vm parameterAt: 67 put: (Smalltalk vm parameterAt: 1) + (16 * 1024 * 1024).
+          r := [ (w call: 'sideEffect' with: 200000000) size ] on: Error do: [ :e | e class name asString ].
+          Smalltalk vm parameterAt: 67 put: p67.
+          w release.
+          r
+        `, { timeoutMs: 120000 });
+        assert.equal(sideEffectCalls, 1, 'JS sideEffect() must run ONCE on OOM, ran ' + sideEffectCalls);
+        assert.ok(typeof oomRes === 'string', 'OOM raised error: ' + oomRes);
+
+        // Finding 14: unclaimed reply handle is freed automatically on primDropReply or next invoke
+        const dropRes = await vm.call('eval', `
+          | before afterUnclaimed s size buf |
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 20) wait ].
+          before := WebJS handleCount.
+          s := WriteStream on: ByteArray new.
+          s nextPut: 5.
+          WebJS writeUint32: WebJS currentEpoch on: s.
+          WebJS writeUint32: 0 on: s.
+          WebJS writeString: 'makeObj' on: s.
+          WebJS writeUint32: 0 on: s.
+          size := WebJS primInvoke: s contents.
+          buf := ByteArray new: size.
+          WebJS primCopyReply: buf.
+          "Calling WebJS handleCount without primClaimReply triggers dropReply() on the next invoke"
+          afterUnclaimed := WebJS handleCount.
+          { before. afterUnclaimed }
+        `);
+        assert.equal(dropRes[1], dropRes[0], 'unclaimed reply handle freed automatically on next invoke: ' + JSON.stringify(dropRes));
+      });
+
+      await check(tag + 'Round 1: DOM listener lifetime (detached release cleanup, live DOM survives GC, removeAllListeners/removeListenersIn:)', async () => {
+        const leakRes = await vm.call('eval', `
+          | doc before |
+          doc := JSObject document.
+          before := WebJS listenerCount.
+          1 to: 500 do: [ :i |
+            | b big |
+            big := Array new: 100.
+            b := doc createElement: 'button'.
+            doc body appendChild: b.
+            b on: 'click' do: [ :ev | big size ].
+            b call: 'remove'.
+            b release ].
+          5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          doc release.
+          { before. WebJS listenerCount. (WebJS classPool at: #Listeners) size }
+        `);
+        assert.deepEqual(leakRes, [0, 0, 0], '500 removed+released buttons leaked listeners: ' + JSON.stringify(leakRes));
+
+        // Live DOM button keeps working after Smalltalk JSObject is GC'd, and removeListenersIn: cleans subtree
+        await vm.call('eval', `
+          | doc box b |
+          doc := JSObject document.
+          box := doc createElement: 'div'.
+          box id: 'live-box'.
+          b := doc createElement: 'button'.
+          b id: 'live-btn'.
+          Smalltalk at: #LiveBtnClicks put: 0.
+          b on: 'click' do: [ :ev | Smalltalk at: #LiveBtnClicks put: (Smalltalk at: #LiveBtnClicks) + 1 ].
+          box appendChild: b.
+          doc body appendChild: box.
+          b release.
+          box release.
+          doc release.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 20) wait ].
+          true
+        `);
+        mock.doc.getElementById('live-btn').click();
+        await new Promise(r => setTimeout(r, 80));
+        const liveRes = await vm.call('eval', `
+          | clicks removed afterCount |
+          clicks := Smalltalk at: #LiveBtnClicks.
+          removed := WebJS removeListenersIn: (JSObject document getElementById: 'live-box').
+          afterCount := WebJS listenerCount.
+          (JSObject document getElementById: 'live-box') call: 'remove'.
+          { clicks. removed. afterCount. (WebJS classPool at: #Listeners) size }
+        `);
+        assert.deepEqual(liveRes, [1, 1, 0, 0], 'live button survived GC and removeListenersIn: cleaned it: ' + JSON.stringify(liveRes));
+      });
+
+      await check(tag + 'Round 1: encoder budget (dag/square), live-getter arrays, WebJSProtocolError, value/value:/jsCall, custom global OP_EVAL, sync interrupt()', async () => {
+        mock.win.dag = k => { let x = [1]; for (let i = 0; i < k; i++) x = [x, x]; return x; };
+        mock.win.square = n => { const row = new Array(n).fill(7); return new Array(n).fill(row); };
+        mock.win.shrinking = () => { const inner = [0, 'b', 'c']; Object.defineProperty(inner, 0, { get() { inner.length = 1; return 'a'; }, configurable: true, enumerable: true }); return [inner, 'x', 'y']; };
+        mock.win.growing = () => { const inner = ['a']; Object.defineProperty(inner, 0, { get() { inner.length = 1; inner.push('INJECTED'); return 'a'; }, configurable: true, enumerable: true }); return [inner, 'z']; };
+        mock.win.lenProxy = () => { let n = 0; return new Proxy([1, 2, 3], { get(t, k) { if (k === 'length') return (n++ === 0) ? 3 : 1; return Reflect.get(t, k); } }); };
+        mock.win.revoked = () => { const r = Proxy.revocable([], {}); r.revoke(); return r.proxy; };
+        mock.win.makeInput = () => ({ value: 'typed text', size: 20, name: 'q' });
+        mock.win.addFn = (a = 10, b = 5) => a + b;
+
+        const t0 = Date.now();
+        const r = await vm.call('eval', `
+          | w sq dg sh gr lp rev inp fn evalErr truncErr trailErr |
+          w := JSObject window.
+          dg := w call: 'dag' with: 20.
+          sq := w call: 'square' with: 3000.
+          sh := w call: 'shrinking'.
+          gr := w call: 'growing'.
+          lp := w call: 'lenProxy'.
+          rev := w call: 'revoked'.
+          inp := w call: 'makeInput'.
+          fn := w at: 'addFn'.
+          evalErr := [ WebJS eval: 'typeof process' ] on: WebJSSecurityError do: [ :e | e class name asString ].
+          truncErr := [ WebJS decodeReply: #[0 6 10 0 0 0 65] ] on: WebJSProtocolError do: [ :e | e class name asString ].
+          trailErr := [ WebJS decodeReply: #[0 3 99] ] on: WebJSProtocolError do: [ :e | e class name asString ].
+          {
+            dg isArray and: [ dg size = 2 ].
+            sq isKindOf: JSObject.
+            sh.
+            gr.
+            lp.
+            rev isKindOf: JSObject.
+            inp value.
+            (inp value: 'updated').
+            inp value.
+            inp at: 'size'.
+            inp at: 'name'.
+            fn value.
+            fn value: 100.
+            fn jsCall.
+            fn jsCallWith: 20.
+            fn jsCallWith: 20 with: 3.
+            fn jsCallWithArguments: #(7 8).
+            evalErr.
+            truncErr.
+            trailErr
+          }
+        `);
+        assert.ok(Date.now() - t0 < 5000, 'dag 20 + square 3000 fast');
+        assert.deepEqual(r, [
+          true, true,
+          [['a', null, null], 'x', 'y'],
+          [['a'], 'z'],
+          [1, 2, 3],
+          true,
+          'typed text', 'updated', 'updated', 20, 'q',
+          15, 105, 15, 25, 23, 15,
+          'WebJSSecurityError', 'WebJSProtocolError', 'WebJSProtocolError',
+        ]);
+
+        // Finding 7: synchronous vm.interrupt() from a page click listener inside a bridge call must not throw
+        let intThrown = null;
+        await vm.call('eval', `
+          | b |
+          b := JSObject document createElement: 'button'.
+          b id: 'int-btn'.
+          JSObject document body appendChild: b.
+          true
+        `);
+        const intBtn = mock.doc.getElementById('int-btn');
+        const onInt = () => { try { vm.interrupt(); } catch (e) { intThrown = e.message; } };
+        intBtn.addEventListener('click', onInt);
+        const clickOk = await vm.call('eval', "(JSObject document getElementById: 'int-btn') call: 'click'. 'ok'");
+        intBtn.removeEventListener('click', onInt);
+        assert.equal(intThrown, null, 'interrupt() inside sync bridge call must not throw: ' + intThrown);
+        assert.equal(clickOk, 'ok');
+        await vm.call('eval', "(JSObject document getElementById: 'int-btn') call: 'remove'. true");
+      });
+
+      await check(tag + 'Round 1: serial FIFO event ordering (200 events, zero lost updates)', async () => {
+        await vm.call('eval', `
+          | b |
+          b := JSObject document createElement: 'button'.
+          b id: 'fifo-btn'.
+          JSObject document body appendChild: b.
+          Smalltalk at: #FifoCount put: 0.
+          Smalltalk at: #FifoSeq put: OrderedCollection new.
+          Smalltalk at: #FifoL put: (b on: 'click' do: [ :ev |
+            Smalltalk at: #FifoCount put: (Smalltalk at: #FifoCount) + 1.
+            (Smalltalk at: #FifoSeq) add: (ev at: 'seq') ]).
+          true
+        `);
+        const b = mock.doc.getElementById('fifo-btn');
+        for (let i = 1; i <= 200; i++) b.dispatchEvent({ type: 'click', seq: i });
+        const t0 = Date.now();
+        while (Date.now() - t0 < 10000) {
+          if ((await vm.call('eval', 'Smalltalk at: #FifoCount')) >= 200) break;
+          await new Promise(r => setTimeout(r, 20));
+        }
+        const fifoRes = await vm.call('eval', `
+          | cnt seq ok |
+          cnt := Smalltalk at: #FifoCount.
+          seq := (Smalltalk at: #FifoSeq) asArray.
+          ok := seq = (1 to: 200) asArray.
+          (Smalltalk at: #FifoL) remove.
+          (JSObject document getElementById: 'fifo-btn') call: 'remove'.
+          { cnt. ok }
+        `);
+        assert.deepEqual(fifoRes, [200, true], 'strict FIFO order & exact count: ' + JSON.stringify(fifoRes));
       });
 
       await check(tag + 'shutdown/dispose removes all remaining DOM listeners', async () => {
@@ -677,11 +927,96 @@ async function main() {
           { Smalltalk at: #FloodCount. afterFlood. err. afterExhaust }
         `);
         assert.ok(res[0] > 0 && res[0] <= 10, 'bounded event flood: ' + res[0]);
+        assert.ok(vmLim.bridge.droppedEventCount >= 20, 'droppedEventCount recorded: ' + vmLim.bridge.droppedEventCount);
         assert.equal(res[1], 0, 'zero handles leaked after flood: ' + res[1]);
         assert.equal(res[2], 'WebJSHandleError', 'handle limit raised WebJSHandleError');
         assert.equal(res[3], 0, 'zero handles leaked after exhaustion release: ' + res[3]);
       } finally {
         vmLim.dispose();
+      }
+    });
+
+    // Finding 8 & 9: Backpressure under slow listener burst + auto-GC under event handle pressure (maxHandles 300)
+    await check(tag + 'Round 1: slow-listener backpressure bounds handles & worker processes, and 75% auto-GC prevents event handle exhaustion', async () => {
+      const mockBP = makeMockDOM();
+      mockBP.win.makeObj = () => ({});
+      const vmBP = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockBP.win, maxHandles: 300, maxEvents: 32 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmBP.whenOpen(60000);
+        // 1. Slow listener burst: 500 clicks with maxEvents=32 -> bounded handles and <= 1 worker process
+        await vmBP.call('eval', `
+          | b |
+          b := JSObject document createElement: 'button'.
+          b id: 'slow-bp'.
+          JSObject document body appendChild: b.
+          Smalltalk at: #SlowDone put: 0.
+          Smalltalk at: #SlowBPL put: (b on: 'click' do: [ :ev |
+            | t |
+            t := Time millisecondClockValue.
+            [ Time millisecondClockValue - t < 5 ] whileTrue.
+            Smalltalk at: #SlowDone put: (Smalltalk at: #SlowDone) + 1 ]).
+          true
+        `);
+        const slowBtn = mockBP.doc.getElementById('slow-bp');
+        let peakHandles = 0;
+        for (let k = 0; k < 10; k++) {
+          for (let i = 0; i < 50; i++) slowBtn.click();
+          await new Promise(r => setTimeout(r, 5));
+          peakHandles = Math.max(peakHandles, vmBP.bridge.handleCount);
+        }
+        const bpInfo = await vmBP.call('eval', `
+          | procs dropped |
+          procs := (Process allInstances select: [ :p | p isTerminated not and: [ (p name ifNil: [ '' ]) beginsWith: 'WebJS event' ] ]) size.
+          dropped := WebJS droppedEventCount.
+          (Smalltalk at: #SlowBPL) remove.
+          (JSObject document getElementById: 'slow-bp') call: 'remove'.
+          { procs. dropped. (WebJS stats at: 'droppedEvents') }
+        `);
+        assert.ok(peakHandles < 250, 'backpressure + auto-GC bounded peak handles (<250): ' + peakHandles);
+        assert.ok(vmBP.bridge.queuedEventCount <= 32, 'JS queue bounded by maxEvents: ' + vmBP.bridge.queuedEventCount);
+        assert.ok(bpInfo[0] <= 1, 'at most 1 serial worker process per listener: ' + bpInfo[0]);
+        assert.ok(bpInfo[1] > 0 && bpInfo[1] === bpInfo[2], 'droppedEvents counted in OP_STATS: ' + JSON.stringify(bpInfo));
+
+        // 2. 1500 fast events with maxHandles=300 and NO explicit GC -> auto-GC keeps handles below limit
+        await vmBP.call('eval', `
+          | b |
+          b := JSObject document createElement: 'button'.
+          b id: 'auto-gc-btn'.
+          JSObject document body appendChild: b.
+          Smalltalk at: #AutoGCCount put: 0.
+          Smalltalk at: #AutoGCL put: (b on: 'click' do: [ :ev |
+            ev at: 'type'.
+            Smalltalk at: #AutoGCCount put: (Smalltalk at: #AutoGCCount) + 1 ]).
+          true
+        `);
+        const gcBtn = mockBP.doc.getElementById('auto-gc-btn');
+        for (let i = 0; i < 1500; i++) {
+          gcBtn.click();
+          if (i % 15 === 14) await new Promise(r => setTimeout(r, 4));
+        }
+        await new Promise(r => setTimeout(r, 300));
+        const handlesAfter = vmBP.bridge.handleCount;
+        const appCall = await vmBP.call('eval', `
+          | t |
+          t := (JSObject window call: 'makeObj') jsTypeOf.
+          (Smalltalk at: #AutoGCL) remove.
+          { Smalltalk at: #AutoGCCount. t }
+        `);
+        assert.ok(handlesAfter < 300, 'auto-GC prevented handle exhaustion (handlesAfter=' + handlesAfter + ')');
+        assert.equal(appCall[1], 'object', 'app call succeeds after 1500 events with maxHandles=300: ' + JSON.stringify(appCall));
+      } finally {
+        vmBP.dispose();
       }
     });
   }

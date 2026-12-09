@@ -112,7 +112,11 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
   const imageBytes = readGz(imgMeta.url);
   const changesBytes = readGz(chgMeta.url);
   const sourcesBytes = srcMeta ? readGz(srcMeta.url) : null;
-  const stFiles = (manifest.st || []).map(rel => ({
+  // Finding 16c: worker pages must not fetch st/web-js.st via manifest.st
+  assert.ok(!(manifest.st || []).includes('st/web-js.st'), 'manifest.st omits st/web-js.st');
+  assert.ok((manifest.embedSt || []).includes('st/web-js.st'), 'manifest.embedSt lists st/web-js.st');
+
+  const stFiles = [...(manifest.st || []), ...(manifest.embedSt || [])].map(rel => ({
     path: '/pharo/' + rel,
     data: new Uint8Array(fs.readFileSync(path.join(webDir, rel))),
   }));
@@ -146,9 +150,19 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
     });
     try {
       assert.equal(vm.isRunning, true);
+      assert.equal(vm.bridge, null, 'bridge is disabled by default (opt-in)');
       assert.equal(vm.sliceMs, 6);
       await vm.whenOpen(60000);
       assert.equal(vm.isOpen, true);
+      // Verify WebJSPlugin is disabled at the host boundary when bridge is omitted
+      const defaultBridgeProbe = await vm.call('eval', `
+        | cls |
+        cls := (Object << #DefaultBridgeOffProbe package: 'DefaultBridgeOffProbe') install.
+        cls class compile: 'avail <primitive: #primitiveJSIsAvailable module: #WebJSPlugin> ^ #fail'.
+        cls class compile: 'inv: b <primitive: #primitiveJSInvoke module: #WebJSPlugin error: ec> ^ ec asString'.
+        { cls avail. cls inv: #[1 1 0 0 0 0 0 0 0] }
+      `);
+      assert.deepEqual(defaultBridgeProbe, [false, 'unsupported operation']);
       assert.equal(await vm.call('ping', { a: 1, b: [true, null, 'hi'] }).then(v => JSON.stringify(v)),
                    '{"a":1,"b":[true,null,"hi"]}');
       assert.equal(await vm.call('eval', '6 * 7'), 42);
@@ -288,6 +302,38 @@ if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js
     } finally {
       vm.dispose();
     }
+  });
+
+  await check('PharoEmbed: stderr defaults to onDiag when onOutput is omitted, AbortSignal aborts start, and failed start cleans up', async () => {
+    // 1. Default fd 2 -> onDiag when onOutput is omitted (Finding 10)
+    const diagLines = [];
+    const vmDiag = await startEmbedded({
+      onDiag(t) { diagLines.push(t); },
+    });
+    try {
+      await vmDiag.whenOpen(60000);
+      await vmDiag.call('eval', "Stdio stderr nextPutAll: 'embed-stderr-visible'; lf; flush. true");
+      await new Promise(r => setTimeout(r, 40));
+      assert.ok(diagLines.some(l => l.includes('embed-stderr-visible')),
+        'stderr routed to onDiag by default: ' + JSON.stringify(diagLines));
+    } finally {
+      vmDiag.dispose();
+    }
+
+    // 2. AbortSignal cancels start cleanly with AbortError (Finding 12)
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () => startEmbedded({ signal: ac.signal }),
+      err => err && err.name === 'AbortError'
+    );
+
+    // 3. Failed Driver.start cleans up scheduler and display without leaking (Finding 13)
+    const failingCreate = () => Promise.reject(new Error('synthetic wasm failure'));
+    await assert.rejects(
+      () => startEmbedded({ createPharoVM: failingCreate, display: true, width: 100, height: 80 }),
+      /synthetic wasm failure/
+    );
   });
 } else {
   console.log('# skipping real pharo-web checks (no ' + webDir + '/pharo-web.js)');

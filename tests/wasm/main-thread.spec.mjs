@@ -19,6 +19,29 @@ await run(async t => {
     }, null, { timeout: 120000 });
 
     assert(await page.textContent('#pharo-count') === 'Clicks from Pharo: 0', 'initial count');
+    // Finding 16b: .metrics wraps cleanly between items, not word-by-word
+    const metricsCss = await page.evaluate(() => {
+      const m = document.querySelector('.metrics');
+      const spans = [...m.querySelectorAll(':scope > span')];
+      return {
+        flexWrap: getComputedStyle(m).flexWrap,
+        spansNowrap: spans.every(s => getComputedStyle(s).whiteSpace === 'nowrap'),
+      };
+    });
+    assert(metricsCss.flexWrap === 'wrap' && metricsCss.spansNowrap, 'metrics CSS: ' + JSON.stringify(metricsCss));
+
+    // Finding 2: repeated "Run in Pharo" must not leak DOM listeners (stays at 2, not 8)
+    for (let i = 0; i < 3; i++) {
+      await page.click('#btn-run');
+      await page.waitForFunction(() => /Widget mounted/.test(document.getElementById('result').textContent), null, { timeout: 30000 });
+    }
+    const listenersAfterRuns = await page.evaluate(() => PharoEmbedDemo.vm.bridge.listenerCount);
+    assert(listenersAfterRuns === 2, 'listeners after 3 Runs must stay 2, got ' + listenersAfterRuns);
+
+    // Live DOM widget survives Spur GC button and stays clickable
+    await page.click('#btn-gc');
+    await page.waitForFunction(() => /"listeners":2/.test(document.getElementById('result').textContent), null, { timeout: 30000 });
+
     await page.click('#pharo-inc');
     await page.waitForFunction(() => /Clicks from Pharo: 1/.test(document.getElementById('pharo-count').textContent), null, { timeout: 10000 });
     await page.click('#pharo-inc');
@@ -36,13 +59,29 @@ await run(async t => {
     }));
     assert(!afterStop.running && afterStop.listeners === 0 && afterStop.handles === 0, JSON.stringify(afterStop));
 
-    // Reopen brings back a working VM and mounts a fresh widget
+    // Finding 12: rapid double Reopen must leave exactly 1 running VM (zero orphan VMs)
+    await page.evaluate(() => {
+      window.__specVms = [];
+      const origStart = PharoEmbed.start;
+      window.__origStart = origStart;
+      PharoEmbed.start = async o => { const h = await origStart(o); window.__specVms.push(h); return h; };
+    });
+    await page.click('#btn-reopen');
     await page.click('#btn-reopen');
     await page.waitForFunction(() => {
       const s = document.getElementById('status');
       const btn = document.getElementById('pharo-inc');
-      return s && s.dataset.state === 'ready' && btn && PharoEmbedDemo.vm.isRunning;
+      return s && s.dataset.state === 'ready' && btn && PharoEmbedDemo.vm && PharoEmbedDemo.vm.isRunning;
     }, null, { timeout: 120000 });
+    await page.waitForTimeout(300);
+    const reopenState = await page.evaluate(() => {
+      PharoEmbed.start = window.__origStart;
+      return {
+        runningCount: window.__specVms.filter(v => v.isRunning).length,
+        currentRunning: !!(PharoEmbedDemo.vm && PharoEmbedDemo.vm.isRunning),
+      };
+    });
+    assert(reopenState.runningCount === 1 && reopenState.currentRunning, 'double Reopen orphan check: ' + JSON.stringify(reopenState));
     await page.click('#pharo-inc');
     await page.waitForFunction(() => /Clicks from Pharo: 1/.test(document.getElementById('pharo-count').textContent), null, { timeout: 10000 });
     await page.evaluate(() => PharoEmbedDemo.dispose());
@@ -51,7 +90,7 @@ await run(async t => {
   await check('bridge core: values, DOM creation/removal, new, calls, DNU, exceptions, handle release & GC finalization', async () => {
     await page.goto(base + 'embed.html?manual=1');
     const r = await page.evaluate(async () => {
-      const vm = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6 });
+      const vm = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6, bridge: true });
       await vm.whenOpen(120000);
       try {
         const core = await vm.call('eval', `
@@ -127,7 +166,13 @@ await run(async t => {
   await check('DOM events in browser: real MouseEvent/CustomEvent, preventDefault, stopPropagation, once, error isolation', async () => {
     await page.goto(base + 'embed.html?manual=1');
     const r = await page.evaluate(async () => {
-      const vm = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6 });
+      const diagLines = [];
+      const vm = await PharoEmbed.start({
+        manifestUrl: 'manifest.json',
+        sliceMs: 6,
+        bridge: true,
+        onDiag(t) { diagLines.push(t); },
+      });
       await vm.whenOpen(120000);
       try {
         await vm.call('eval', `
@@ -163,13 +208,22 @@ await run(async t => {
         child.dispatchEvent(ev2);
         await new Promise(res => setTimeout(res, 120));
 
+        // Finding 7: page listener calling vm.interrupt() synchronously during a bridge click must not throw
+        let intPageErr = null;
+        const syncBtn = document.createElement('button');
+        syncBtn.id = 'sync-int-btn';
+        document.body.appendChild(syncBtn);
+        syncBtn.addEventListener('click', () => { try { vm.interrupt(); } catch (e) { intPageErr = e.message; } });
+        const syncClickOk = await vm.call('eval', "(JSObject document getElementById: 'sync-int-btn') call: 'click'. 'ok'");
+        syncBtn.remove();
+
         const res = await vm.call('eval', `
           (Smalltalk at: #SpecL1) remove.
           (Smalltalk at: #SpecL2) remove.
           { (Smalltalk at: #SpecEvLog) asArray. (Smalltalk at: #SpecEvErrs) asArray. WebJS listenerCount }
         `);
         parent.remove();
-        return { notPrevented1, bubbled, res };
+        return { notPrevented1, bubbled, res, diagLines, intPageErr, syncClickOk };
       } finally {
         vm.dispose();
       }
@@ -181,6 +235,8 @@ await run(async t => {
     assert(hits.length === 2, '2 event deliveries: ' + JSON.stringify(r.res[0]));
     assert(onces.length === 1, 'once fired once: ' + JSON.stringify(r.res[0]));
     assert(r.res[1].length === 2, 'callback errors isolated: ' + JSON.stringify(r.res[1]));
+    assert(r.diagLines.some(l => l.includes('st-callback-fail')), 'callback stderr visible via default onDiag: ' + JSON.stringify(r.diagLines));
+    assert(r.intPageErr === null && r.syncClickOk === 'ok', 'sync interrupt() inside bridge call: ' + JSON.stringify(r));
     assert(r.res[2] === 0, 'all listeners removed');
   });
 
@@ -464,17 +520,43 @@ await run(async t => {
           if (origClip) Object.defineProperty(navigator, 'clipboard', origClip);
           else delete navigator.clipboard;
         }
+        // Finding 16a: wheel after stop() (before dispose()) must NOT call preventDefault()
+        vm.stop();
+        const stoppedWheel = new WheelEvent('wheel', {
+          clientX: r.left + 15, clientY: r.top + 15, deltaY: 40, deltaMode: 0, bubbles: true, cancelable: true,
+        });
+        canvas.dispatchEvent(stoppedWheel);
+        const wheelPreventedAfterStop = stoppedWheel.defaultPrevented;
+
         // dispose() must restore caller's tabindex="0"
         vm.dispose();
         const restoredTabIndex = canvas.getAttribute('tabindex');
-        return { evs, clipAfterPaste, restoredTabIndex };
+
+        // Finding 13: failed PharoEmbed.start cleans up created canvas, sink, and listeners
+        const failBox = document.createElement('div');
+        document.body.appendChild(failBox);
+        let failErr = null;
+        try {
+          await PharoEmbed.start({
+            manifestUrl: 'manifest.json',
+            container: failBox,
+            mode: 'headless',
+            createPharoVM: () => Promise.reject(new Error('boom-start')),
+          });
+        } catch (e) { failErr = e.message; }
+        const failClean = failBox.children.length === 0;
+        failBox.remove();
+
+        return { evs, clipAfterPaste, wheelPreventedAfterStop, restoredTabIndex, failErr, failClean };
       });
       const imeText = extra.evs.filter(e => e[0] === 7 && e[6] === 233);
       const wheelEvs = extra.evs.filter(e => e[0] === 4 && e[7] === 2);
       assert(imeText.length === 1, 'IME single TEXT record: ' + JSON.stringify(extra.evs));
       assert(wheelEvs.length === 1, 'Wheel +2 notches: ' + JSON.stringify(extra.evs));
       assert(extra.clipAfterPaste === 'copied-from-host', 'host copy cleared staleClipboard: ' + JSON.stringify(extra.clipAfterPaste));
+      assert(extra.wheelPreventedAfterStop === false, 'wheel after stop() must not preventDefault');
       assert(extra.restoredTabIndex === '0', 'dispose restored canvas tabindex: ' + JSON.stringify(extra.restoredTabIndex));
+      assert(extra.failErr === 'boom-start' && extra.failClean === true, 'failed start cleaned up DOM: ' + JSON.stringify(extra));
     } finally {
       await page.evaluate(() => {
         const d = window.__specDisplay;
@@ -549,28 +631,41 @@ await run(async t => {
   });
 
   await check('trust boundary: bridge: false and #vm-origin calls on main thread, plus Console & Notebook workers cannot reach WebJSPlugin', async () => {
-    // 1. Main-thread bridge: false + #vm-origin refusal
+    // 1. Main-thread default (bridge omitted -> false) + #vm-origin refusal + manifest.st omits web-js.st
+    assert(!(t.manifest.st || []).includes('st/web-js.st'), 'manifest.st omits st/web-js.st');
+    assert((t.manifest.embedSt || []).includes('st/web-js.st'), 'manifest.embedSt includes st/web-js.st');
     await page.goto(base + 'embed.html?manual=1');
     const mt = await page.evaluate(async () => {
-      const vmOff = await PharoEmbed.start({ manifestUrl: 'manifest.json', bridge: false, sliceMs: 6 });
+      const webJsSource = await (await fetch('st/web-js.st')).text();
+      // Omitting bridge option must default to disabled (Finding 4)
+      const vmOff = await PharoEmbed.start({
+        manifestUrl: 'manifest.json',
+        sliceMs: 6,
+        files: [{ path: '/pharo/st/web-js.st', data: webJsSource }],
+      });
       await vmOff.whenOpen(120000);
       await vmOff.call('eval', "(CodeImporter fileNamed: '/pharo/st/web-js.st') logSource: false; parseChunks; evaluate. true");
       const offRes = await vmOff.call('eval', `{ WebJS isAvailable. [ JSObject document ] on: WebJSUnavailableError do: [ :e | e class name asString ] }`);
       const bridgeNull = vmOff.bridge === null;
       vmOff.dispose();
 
-      const vmOn = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6 });
+      const vmOn = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6, bridge: true });
       await vmOn.whenOpen(120000);
-      await vmOn.call('eval', `WebChannel at: 'dom-peek' mode: #fork origins: #(#page #vm) put: [ :a | JSObject document title ]. true`);
+      await vmOn.call('eval', `
+        WebChannel at: 'dom-peek' mode: #fork origins: #(#page #vm) put: [ :a | JSObject document title ].
+        WebChannel at: 'dom-close' mode: #fork origins: #(#page #vm) put: [ :a | WebJS close ].
+        true
+      `);
       const pageOk = await vmOn.call('dom-peek', null, { origin: 'page' });
       const vmBlocked = await vmOn.call('dom-peek', null, { origin: 'vm' }).then(() => 'ok', e => e.name);
+      const vmCloseBlocked = await vmOn.call('dom-close', null, { origin: 'vm' }).then(() => 'ok', e => e.name);
       const vmEvalBlocked = await vmOn.call('eval', 'JSObject document title', { origin: 'vm' }).then(() => 'ok', e => e.name);
       vmOn.dispose();
-      return { bridgeNull, offRes, pageOk, vmBlocked, vmEvalBlocked };
+      return { bridgeNull, offRes, pageOk, vmBlocked, vmCloseBlocked, vmEvalBlocked };
     });
     assert(mt.bridgeNull && JSON.stringify(mt.offRes) === '[false,"WebJSUnavailableError"]', JSON.stringify(mt));
     assert(typeof mt.pageOk === 'string' && mt.pageOk.length > 0, 'page origin ok');
-    assert(mt.vmBlocked === 'WebJSSecurityError' && mt.vmEvalBlocked === 'NoHandler', JSON.stringify(mt));
+    assert(mt.vmBlocked === 'WebJSSecurityError' && mt.vmCloseBlocked === 'WebJSSecurityError' && mt.vmEvalBlocked === 'NoHandler', JSON.stringify(mt));
 
     // 2. Console worker & Notebook worker (index.html) cannot reach WebJSPlugin at all
     await page.goto(base + 'index.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
@@ -607,6 +702,7 @@ await run(async t => {
           manifestUrl: 'manifest.json',
           container: box,
           mode: 'world',
+          bridge: true,
           sliceMs: 6,
           onFrame(m) { frames.push([m.width, m.height]); },
         });
