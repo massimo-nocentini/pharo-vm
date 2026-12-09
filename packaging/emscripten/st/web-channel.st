@@ -1260,10 +1260,12 @@ run: aCall
 	 raised); then finish: hands it to the dispatcher, whatever happens (a process terminated
 	 answers ProcessTerminated)"
 
-	| block args value status |
+	| block args value status prevNow prevUI |
 	aCall state == #running ifFalse: [ ^ self ].
 	"(nil: the call was cancelled meanwhile, and dropped, see WebChannelCall>>#discard)"
 	block := aCall block ifNil: [ ^ self ].
+	prevNow := ActiveNowOrigin.
+	prevUI := ActiveUIOrigin.
 	aCall mode == #now ifTrue: [ ActiveNowOrigin := aCall origin ].
 	aCall mode == #ui ifTrue: [ ActiveUIOrigin := aCall origin ].
 	[	args := [ aCall readArgs ]
@@ -1288,8 +1290,8 @@ run: aCall
 			ifNotNil: [ value := args ].
 		aCall answer: (self encode: value status: status) ]
 		ensure: [
-			aCall mode == #now ifTrue: [ ActiveNowOrigin := nil ].
-			aCall mode == #ui ifTrue: [ ActiveUIOrigin := nil ].
+			aCall mode == #now ifTrue: [ ActiveNowOrigin := prevNow ].
+			aCall mode == #ui ifTrue: [ ActiveUIOrigin := prevUI ].
 			self finish: aCall ]! !
 
 !WebChannel class methodsFor: 'dispatching'!

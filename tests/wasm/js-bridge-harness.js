@@ -116,6 +116,20 @@ function makeMockDOM() {
     makeBytes() { return new Uint8Array([10, 20, 30, 255]); },
     describeDict(d) { return Object.keys(d).sort().map(k => k + '=' + d[k]).join(','); },
     boom(msg) { throw new RangeError(msg || 'kaboom'); },
+    throwNullProto() { throw Object.create(null); },
+    throwBadGetter() { throw { get name() { throw new Error('name-boom'); }, get message() { throw new Error('msg-boom'); } }; },
+    throwSymbol() { throw Symbol('sym'); },
+    throwNull() { throw null; },
+    getBigInt() { return 987654321098765432109876543210n; },
+    getSymbol() { return Symbol('mySym'); },
+    getNegZero() { return -0; },
+    getNaN() { return NaN; },
+    getInf() { return Infinity; },
+    getNegInf() { return -Infinity; },
+    getLoneSurrogate() { return 'a\uD800b'; },
+    getDetachedAB() { const ab = new ArrayBuffer(8); ab.transfer(); return ab; },
+    getDetachedU8() { const ab = new ArrayBuffer(8); const u8 = new Uint8Array(ab); ab.transfer(); return u8; },
+    checkProto(obj) { return Object.getPrototypeOf(obj) === Object.prototype && Object.prototype.hasOwnProperty.call(obj, '__proto__'); },
     makeObjects(n) {
       const out = [];
       for (let i = 0; i < n; i++) out.push({ idx: i });
@@ -301,6 +315,48 @@ async function main() {
         assert.deepEqual(res[1], ['WebJSHandleError', true]);
       });
 
+      await check(tag + 'JSObject =/hash contract in Set, exotic throws/values, detached ArrayBuffer, and __proto__ dict', async () => {
+        const res = await vm.call('eval', `
+          | w d1 d2 set setHasD2 hashBefore hashAfter e1 e2 e3 e4 bi sym nz nan inf ninf sur dab du8 protoOk |
+          w := JSObject window.
+          d1 := JSObject document.
+          d2 := JSObject document.
+          set := Set with: d1.
+          setHasD2 := set includes: d2.
+          hashBefore := d1 hash.
+          d1 release.
+          hashAfter := d1 hash.
+          e1 := [ w call: 'throwNullProto' ] on: WebJSError do: [ :e | e jsName ].
+          e2 := [ w call: 'throwBadGetter' ] on: WebJSError do: [ :e | e jsName ].
+          e3 := [ w call: 'throwSymbol' ] on: WebJSError do: [ :e | e jsName ].
+          e4 := [ w call: 'throwNull' ] on: WebJSError do: [ :e | e jsName ].
+          bi := (w call: 'getBigInt') jsTypeOf.
+          sym := (w call: 'getSymbol') jsTypeOf.
+          nz := (w call: 'getNegZero') isFloat.
+          nan := (w call: 'getNaN') isNaN.
+          inf := (w call: 'getInf') isInfinite.
+          ninf := (w call: 'getNegInf') isInfinite.
+          sur := w call: 'getLoneSurrogate'.
+          dab := [ (w call: 'getDetachedAB') asByteArray size ] on: WebJSError do: [ :e | e jsName ].
+          du8 := [ (w call: 'getDetachedU8') asByteArray size ] on: WebJSError do: [ :e | e jsName ].
+          protoOk := w call: 'checkProto' with: (Dictionary new at: '__proto__' put: 123; yourself).
+          {
+            d2 = (JSObject document).
+            d2 hash = (JSObject document) hash.
+            JSObject global = w.
+            JSObject global hash = w hash.
+            setHasD2.
+            hashBefore = hashAfter.
+            e1. e2. e3. e4. bi. sym. nz. nan. inf. ninf. sur. dab. du8. protoOk
+          }
+        `);
+        assert.deepEqual(res, [
+          true, true, true, true, true, true,
+          'Error', 'Error', 'Error', 'Error',
+          'bigint', 'symbol', true, true, true, true, 'a\uFFFDb', 'TypeError', 'TypeError', true,
+        ]);
+      });
+
       await check(tag + 'GC finalization releases JS handles with zero leaks', async () => {
         const res = await vm.call('eval', `
           | before during after |
@@ -476,6 +532,156 @@ async function main() {
         assert.deepEqual(res, [false, 'WebJSUnavailableError', 'WebJSUnavailableError']);
       } finally {
         vmOff.dispose();
+      }
+    });
+
+    // Snapshot + reload: saved JSObject handles must NEVER alias new-session handles
+    await check(tag + 'snapshot + reload rejects stale JSObject handles without aliasing new-session handles', async () => {
+      const mock1 = makeMockDOM();
+      const vm1 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mock1.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      let savedImg, savedChg;
+      try {
+        await vm1.whenOpen(60000);
+        await vm1.call('eval', `
+          Smalltalk at: #SavedCounter put: (JSObject new: 'Counter' withArguments: #(111)).
+          Smalltalk snapshot: true andQuit: false.
+          true
+        `);
+        savedImg = vm1.FS.readFile('/pharo/Pharo.image').slice();
+        savedChg = vm1.FS.readFile('/pharo/Pharo.changes').slice();
+      } finally {
+        vm1.dispose();
+      }
+
+      const mock2 = makeMockDOM();
+      const vm2 = await PharoEmbed.start({
+        image: { image: savedImg, changes: savedChg, sources: img.sources },
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mock2.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vm2.whenOpen(60000);
+        const res = await vm2.call('eval', `
+          | saved fresh readErr instErr evErr eqRes |
+          saved := Smalltalk at: #SavedCounter.
+          fresh := JSObject new: 'Counter' withArguments: #(999).
+          readErr := [ saved at: 'n' ] on: Error do: [ :e | e class name asString ].
+          instErr := [ saved isInstanceOf: (JSObject global at: 'Counter') ] on: Error do: [ :e | e class name asString ].
+          evErr := [ saved on: 'click' do: [ :ev | ] ] on: Error do: [ :e | e class name asString ].
+          eqRes := saved = fresh.
+          { saved handle = fresh handle. saved epoch ~= fresh epoch. readErr. instErr. evErr. eqRes. fresh at: 'n' }
+        `);
+        assert.deepEqual(res, [true, true, 'WebJSHandleError', 'WebJSHandleError', 'WebJSHandleError', false, 999]);
+      } finally {
+        vm2.dispose();
+      }
+    });
+
+    // Reentrant synchronous vm.stop() from inside a JS function invoked via WebJS
+    await check(tag + 'synchronous vm.stop() inside a JS bridge call cleanly halts the VM without crashing', async () => {
+      let vmStop = null;
+      let stopped = false;
+      let crashed = null;
+      const mockStop = makeMockDOM();
+      mockStop.win.stopFromJS = () => { vmStop.stop(); return 'stopping'; };
+      vmStop = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockStop.win },
+        onStop() { stopped = true; },
+        onCrash(m) { crashed = m; },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmStop.whenOpen(60000);
+        const errName = await vmStop.call('eval', "JSObject window call: 'stopFromJS'").then(() => 'ok', e => e.name);
+        await new Promise(r => setTimeout(r, 80));
+        assert.equal(crashed, null);
+        assert.equal(stopped, true);
+        assert.equal(vmStop.isRunning, false);
+        assert.equal(errName, 'VMExitedError');
+      } finally {
+        vmStop.dispose();
+      }
+    });
+
+    // Event flood & handle limit exhaustion with zero leaks
+    await check(tag + 'bounded event flood (3x maxEvents) and maxHandles exhaustion release cleanly with zero leaks', async () => {
+      const mockLim = makeMockDOM();
+      mockLim.win.makeObj = () => ({});
+      const vmLim = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockLim.win, maxHandles: 25, maxEvents: 10 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmLim.whenOpen(60000);
+        await vmLim.call('eval', `
+          | doc btn |
+          doc := JSObject document.
+          btn := doc createElement: 'button'.
+          btn id: 'flood-btn'.
+          doc body appendChild: btn.
+          Smalltalk at: #FloodCount put: 0.
+          Smalltalk at: #FloodL put: (btn on: 'click' do: [ :ev |
+            Smalltalk at: #FloodCount put: (Smalltalk at: #FloodCount) + 1 ]).
+          true
+        `);
+        const btnNode = mockLim.doc.getElementById('flood-btn');
+        for (let i = 0; i < 30; i++) btnNode.click();
+        await new Promise(r => setTimeout(r, 150));
+        const res = await vmLim.call('eval', `
+          | w kept err afterFlood afterExhaust |
+          (Smalltalk at: #FloodL) remove.
+          Smalltalk globals removeKey: #FloodL ifAbsent: [ nil ].
+          5 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          afterFlood := WebJS handleCount.
+          w := JSObject window.
+          kept := OrderedCollection new.
+          err := [ 35 timesRepeat: [ kept add: (w call: 'makeObj') ]. 'none' ]
+            on: WebJSHandleError do: [ :e | e class name asString ].
+          kept do: [ :h | h release ].
+          w release.
+          afterExhaust := WebJS handleCount.
+          { Smalltalk at: #FloodCount. afterFlood. err. afterExhaust }
+        `);
+        assert.ok(res[0] > 0 && res[0] <= 10, 'bounded event flood: ' + res[0]);
+        assert.equal(res[1], 0, 'zero handles leaked after flood: ' + res[1]);
+        assert.equal(res[2], 'WebJSHandleError', 'handle limit raised WebJSHandleError');
+        assert.equal(res[3], 0, 'zero handles leaked after exhaustion release: ' + res[3]);
+      } finally {
+        vmLim.dispose();
       }
     });
   }

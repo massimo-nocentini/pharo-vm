@@ -34,6 +34,8 @@
 // re-enter the VM.
 
 var PharoWebJS = (() => {
+  'use strict';
+
   const TAG_NULL = 0;
   const TAG_UNDEFINED = 1;
   const TAG_FALSE = 2;
@@ -152,6 +154,20 @@ var PharoWebJS = (() => {
     }
   }
 
+  function safeString(v, fallback) {
+    try { return String(v); } catch (_) { return fallback; }
+  }
+
+  function safeProp(obj, key) {
+    try { return obj[key]; } catch (_) { return undefined; }
+  }
+
+  function namedError(name, message) {
+    const e = new Error(message);
+    e.name = name;
+    return e;
+  }
+
   function create(o = {}) {
     const signal = o.signal || (() => false);
     const rootGlobal = o.global || (typeof globalThis !== 'undefined' ? globalThis : self);
@@ -163,6 +179,16 @@ var PharoWebJS = (() => {
     let nextEpoch = randomEpoch();
     let signalled = false;
     let gone = false;
+    const openWaiters = [];         // { resolve, reject, timer }
+
+    function settleOpenWaiters(err, value) {
+      while (openWaiters.length) {
+        const w = openWaiters.shift();
+        if (w.timer) clearTimeout(w.timer);
+        if (err) w.reject(err);
+        else w.resolve(value);
+      }
+    }
 
     const handles = new Map();      // id -> jsValue
     let nextHandleId = 1;
@@ -246,7 +272,12 @@ var PharoWebJS = (() => {
         for (let i = 0; i < n; i++) {
           const k = decodeValue(r, depth + 1);
           const v = decodeValue(r, depth + 1);
-          obj[String(k)] = v;
+          Object.defineProperty(obj, String(k), {
+            value: v,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
         return obj;
       }
@@ -423,8 +454,9 @@ var PharoWebJS = (() => {
       }
       if (op === OP_EVAL) {
         const code = decodeValue(r);
-        // Indirect eval runs in global scope
-        return { value: (0, eval)(String(code)), forceHandle: false };
+        // Indirect eval runs in global scope (preferring rootGlobal.eval when provided)
+        const fn = rootGlobal && typeof rootGlobal.eval === 'function' ? rootGlobal.eval : null;
+        return { value: fn ? fn.call(rootGlobal, String(code)) : (0, eval)(String(code)), forceHandle: false };
       }
 
       const target = resolveHandle(targetId, reqEpoch);
@@ -545,6 +577,23 @@ var PharoWebJS = (() => {
       get totalReleased() { return totalReleased; },
       get gone() { return gone; },
 
+      // Wait until the image opens the JS bridge (epoch > 0), or reject on shutdown / timeout
+      whenOpen(timeoutMs = 30000) {
+        if (epoch > 0 && !gone) return Promise.resolve(epoch);
+        if (gone) return Promise.reject(namedError('VMExitedError', 'the VM stopped before the JS bridge opened'));
+        return new Promise((resolve, reject) => {
+          const entry = { resolve, reject, timer: 0 };
+          if (timeoutMs > 0) {
+            entry.timer = setTimeout(() => {
+              const i = openWaiters.indexOf(entry);
+              if (i >= 0) openWaiters.splice(i, 1);
+              reject(namedError('TimeoutError', 'JS bridge did not open within ' + timeoutMs + ' ms'));
+            }, timeoutMs);
+          }
+          openWaiters.push(entry);
+        });
+      },
+
       // ---- Primitives (WebJSPlugin.c): synchronous, never throw
 
       open(semIdx) {
@@ -552,6 +601,7 @@ var PharoWebJS = (() => {
         dropReply();
         removeAllListeners();
         clearEventQueue();
+        totalReleased += handles.size;
         handles.clear();
         semaphoreIndex = semIdx | 0;
         signalled = false;
@@ -561,6 +611,7 @@ var PharoWebJS = (() => {
         }
         nextEpoch = nextEpoch >= MAX_EPOCH ? 1 : nextEpoch + 1;
         epoch = nextEpoch;
+        settleOpenWaiters(null, epoch);
         return epoch;
       },
 
@@ -587,9 +638,13 @@ var PharoWebJS = (() => {
           for (const id of minted) {
             if (handles.delete(id)) totalReleased++;
           }
-          const isBridge = !!(e && e.isBridgeError);
-          const name = (e && e.name) ? String(e.name) : (isBridge ? 'WebJSError' : 'Error');
-          const msg = (e && e.message !== undefined && e.message !== '') ? String(e.message) : String(e);
+          const isObj = e !== null && (typeof e === 'object' || typeof e === 'function');
+          const isBridge = !!(isObj && safeProp(e, 'isBridgeError'));
+          const fallbackName = isBridge ? 'WebJSError' : 'Error';
+          const rawName = isObj ? safeProp(e, 'name') : undefined;
+          const name = rawName ? safeString(rawName, fallbackName) : fallbackName;
+          const rawMsg = isObj ? safeProp(e, 'message') : undefined;
+          const msg = (rawMsg !== undefined && rawMsg !== '') ? safeString(rawMsg, name) : safeString(e, name);
           replyBytes = encodeError(isBridge ? STATUS_BRIDGE_ERROR : STATUS_JS_ERROR, name, msg);
           replyHandles = null;
           return replyBytes.length;
@@ -661,10 +716,12 @@ var PharoWebJS = (() => {
         dropReply();
         removeAllListeners();
         clearEventQueue();
+        totalReleased += handles.size;
         handles.clear();
         semaphoreIndex = 0;
         epoch = 0;
         signalled = false;
+        settleOpenWaiters(namedError('VMExitedError', 'the VM stopped before the JS bridge opened'));
       },
     };
     return service;

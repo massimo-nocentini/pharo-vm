@@ -292,16 +292,25 @@ activeHandle
 		WebJSHandleError signal: 'JSObject handle has already been released' name: 'WebJSHandleError' ].
 	^ handle! !
 
+!JSObject methodsFor: 'private'!
+activeHandleForEpoch: activeEpoch
+
+	self isReleased ifTrue: [
+		WebJSHandleError signal: 'JSObject handle has already been released' name: 'WebJSHandleError' ].
+	(handle > 0 and: [ epoch ~= activeEpoch ]) ifTrue: [
+		WebJSHandleError signal: 'Stale JSObject handle from an earlier session' name: 'WebJSHandleError' ].
+	^ handle! !
+
 !JSObject methodsFor: 'properties'!
 at: aPropertyName
 
-	^ WebJS invokeOp: 1 target: self activeHandle with: [ :s |
+	^ WebJS invokeOp: 1 targetObject: self with: [ :s |
 		WebJS writeValue: aPropertyName on: s depth: 0 ]! !
 
 !JSObject methodsFor: 'properties'!
 at: aPropertyName put: aValue
 
-	WebJS invokeOp: 2 target: self activeHandle with: [ :s |
+	WebJS invokeOp: 2 targetObject: self with: [ :s |
 		WebJS writeValue: aPropertyName on: s depth: 0.
 		WebJS writeValue: aValue on: s depth: 0 ].
 	^ aValue! !
@@ -309,7 +318,7 @@ at: aPropertyName put: aValue
 !JSObject methodsFor: 'properties'!
 deleteProperty: aPropertyName
 
-	^ WebJS invokeOp: 3 target: self activeHandle with: [ :s |
+	^ WebJS invokeOp: 3 targetObject: self with: [ :s |
 		WebJS writeValue: aPropertyName on: s depth: 0 ]! !
 
 !JSObject methodsFor: 'properties'!
@@ -320,7 +329,7 @@ removeKey: aPropertyName
 !JSObject methodsFor: 'properties'!
 hasProperty: aPropertyName
 
-	^ WebJS invokeOp: 4 target: self activeHandle with: [ :s |
+	^ WebJS invokeOp: 4 targetObject: self with: [ :s |
 		WebJS writeValue: aPropertyName on: s depth: 0 ]! !
 
 !JSObject methodsFor: 'properties'!
@@ -331,7 +340,7 @@ includesKey: aPropertyName
 !JSObject methodsFor: 'properties'!
 keys
 
-	^ WebJS invokeOp: 12 target: self activeHandle with: [ :s | ]! !
+	^ WebJS invokeOp: 12 targetObject: self with: [ :s | ]! !
 
 !JSObject methodsFor: 'calling'!
 call: aMethodName
@@ -351,7 +360,7 @@ call: aMethodName with: arg1 with: arg2
 !JSObject methodsFor: 'calling'!
 call: aMethodName withArguments: anArray
 
-	^ WebJS invokeOp: 5 target: self activeHandle with: [ :s |
+	^ WebJS invokeOp: 5 targetObject: self with: [ :s |
 		WebJS writeString: aMethodName asString on: s.
 		WebJS writeUint32: anArray size on: s.
 		anArray do: [ :arg | WebJS writeValue: arg on: s depth: 0 ] ]! !
@@ -359,7 +368,7 @@ call: aMethodName withArguments: anArray
 !JSObject methodsFor: 'calling'!
 applyThis: aReceiver withArguments: anArray
 
-	^ WebJS invokeOp: 6 target: self activeHandle with: [ :s |
+	^ WebJS invokeOp: 6 targetObject: self with: [ :s |
 		WebJS writeValue: aReceiver on: s depth: 0.
 		WebJS writeUint32: anArray size on: s.
 		anArray do: [ :arg | WebJS writeValue: arg on: s depth: 0 ] ]! !
@@ -392,7 +401,7 @@ new
 !JSObject methodsFor: 'calling'!
 newWithArguments: anArray
 
-	^ WebJS invokeOp: 7 target: self activeHandle with: [ :s |
+	^ WebJS invokeOp: 7 targetObject: self with: [ :s |
 		WebJS writeUint32: anArray size on: s.
 		anArray do: [ :arg | WebJS writeValue: arg on: s depth: 0 ] ]! !
 
@@ -413,7 +422,7 @@ doesNotUnderstand: aMessage
 		name := (selector endsWith: ':')
 			ifTrue: [ selector copyFrom: 1 to: selector size - 1 ]
 			ifFalse: [ selector ].
-		^ WebJS invokeOp: 13 target: self activeHandle with: [ :s |
+		^ WebJS invokeOp: 13 targetObject: self with: [ :s |
 			WebJS writeString: name on: s.
 			WebJS writeValue: args first on: s depth: 0 ] ].
 	colon := selector indexOf: $:.
@@ -449,39 +458,44 @@ removeEventListener: aListener
 !JSObject methodsFor: 'comparing'!
 = anObject
 
+	| activeEpoch |
 	self == anObject ifTrue: [ ^ true ].
 	(anObject isKindOf: JSObject) ifFalse: [ ^ false ].
 	(self isReleased or: [ anObject isReleased ]) ifTrue: [ ^ false ].
-	epoch = anObject epoch ifFalse: [ ^ false ].
-	^ WebJS invokeOp: 9 target: self activeHandle with: [ :s |
-		WebJS writeUint32: anObject activeHandle on: s ]! !
+	activeEpoch := WebJS currentEpoch ifNil: [ ^ false ].
+	(handle > 0 and: [ epoch ~= activeEpoch ]) ifTrue: [ ^ false ].
+	(anObject handle > 0 and: [ anObject epoch ~= activeEpoch ]) ifTrue: [ ^ false ].
+	^ WebJS invokeOp: 9 targetObject: self with: [ :s |
+		WebJS writeUint32: (anObject activeHandleForEpoch: activeEpoch) on: s ]! !
 
 !JSObject methodsFor: 'comparing'!
 hash
+	"Constant across all JSObject proxies so a = b => a hash = b hash holds even when
+	 distinct handles wrap the same JS object (or globalThis === window) and after release."
 
-	^ handle ifNil: [ 0 ] ifNotNil: [ :h | h hash ]! !
+	^ self class identityHash! !
 
 !JSObject methodsFor: 'inspecting'!
 jsTypeOf
 
-	^ WebJS invokeOp: 10 target: self activeHandle with: [ :s | ]! !
+	^ WebJS invokeOp: 10 targetObject: self with: [ :s | ]! !
 
 !JSObject methodsFor: 'inspecting'!
 isInstanceOf: aConstructorJSObject
 
 	(aConstructorJSObject isKindOf: JSObject) ifFalse: [ ^ false ].
-	^ WebJS invokeOp: 11 target: self activeHandle with: [ :s |
-		WebJS writeUint32: aConstructorJSObject activeHandle on: s ]! !
+	^ WebJS invokeOp: 11 targetObject: self with: [ :s |
+		WebJS writeUint32: (aConstructorJSObject activeHandleForEpoch: WebJS currentEpoch) on: s ]! !
 
 !JSObject methodsFor: 'converting'!
 asJSString
 
-	^ WebJS invokeOp: 14 target: self activeHandle with: [ :s | ]! !
+	^ WebJS invokeOp: 14 targetObject: self with: [ :s | ]! !
 
 !JSObject methodsFor: 'converting'!
 asByteArray
 
-	^ WebJS invokeOp: 15 target: self activeHandle with: [ :s | ]! !
+	^ WebJS invokeOp: 15 targetObject: self with: [ :s | ]! !
 
 !JSObject methodsFor: 'printing'!
 printOn: aStream
@@ -510,6 +524,7 @@ start
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
+	Listeners ifNotNil: [ :dict | dict valuesDo: [ :l | l markRemoved ] ].
 	Listeners := Dictionary new.
 	NextListenerId := 0.
 	self registerStartUp.
@@ -638,6 +653,12 @@ bytesOfFile: aPath
 	^ aPath asFileReference binaryReadStreamDo: [ :stream | stream upToEnd ]! !
 
 !WebJS class methodsFor: 'security'!
+currentEpoch
+
+	(OpenSession == Smalltalk session and: [ Epoch notNil ]) ifFalse: [ ^ nil ].
+	^ Epoch! !
+
+!WebJS class methodsFor: 'security'!
 checkAccess
 	"Enforce trust boundary and availability; answer the active epoch."
 
@@ -733,8 +754,9 @@ onCallbackError: aBlockOrNil
 !WebJS class methodsFor: 'events'!
 registerListenerOn: aJSObject type: anEventType block: aBlock options: aDictionaryOrNil
 
-	| epoch id flags capture prevent stop once listener |
+	| epoch targetHandle id flags capture prevent stop once listener |
 	epoch := self checkAccess.
+	targetHandle := aJSObject activeHandleForEpoch: epoch.
 	capture := false.
 	prevent := false.
 	stop := false.
@@ -757,7 +779,7 @@ registerListenerOn: aJSObject type: anEventType block: aBlock options: aDictiona
 		block: aBlock
 		once: once.
 	(Listeners ifNil: [ Listeners := Dictionary new ]) at: id put: listener.
-	[ self invokeOp: 16 target: aJSObject activeHandle with: [ :s |
+	[ self invokeOp: 16 target: targetHandle with: [ :s |
 		self writeUint32: id on: s.
 		s nextPut: flags.
 		self writeString: anEventType asString on: s ] ]
@@ -862,6 +884,21 @@ reportError: anException
 		nextPutAll: anException description asString;
 		lf;
 		flush ] on: Error do: [ :e | e return: nil ]! !
+
+!WebJS class methodsFor: 'protocol'!
+invokeOp: opCode targetObject: aJSObject with: bodyBlock
+
+	| epoch targetHandle stream req reply |
+	epoch := self checkAccess.
+	targetHandle := aJSObject activeHandleForEpoch: epoch.
+	stream := WriteStream on: (ByteArray new: 64).
+	stream nextPut: opCode.
+	self writeUint32: epoch on: stream.
+	self writeUint32: targetHandle on: stream.
+	bodyBlock value: stream.
+	req := stream contents.
+	reply := self primInvoke: req.
+	^ self decodeReply: reply! !
 
 !WebJS class methodsFor: 'protocol'!
 invokeOp: opCode target: targetHandle with: bodyBlock
@@ -1072,15 +1109,10 @@ primInvoke: aByteArray
 			signal: 'The JavaScript/DOM bridge is only available in main-thread embedded mode'
 			name: 'WebJSUnavailableError' ].
 	ec == #'insufficient object memory' ifTrue: [
-		Smalltalk garbageCollect.
-		^ self primInvokeRetry: aByteArray ].
+		WebJSError
+			signal: 'Insufficient object memory for JavaScript bridge reply'
+			name: 'RangeError' ].
 	WebJSError signal: 'WebJS primitive failed: ' , ec printString name: 'WebJSError'! !
-
-!WebJS class methodsFor: 'primitives'!
-primInvokeRetry: aByteArray
-
-	<primitive: #primitiveJSInvoke module: #WebJSPlugin error: ec>
-	WebJSError signal: 'WebJS primitive failed after GC: ' , ec printString name: 'WebJSError'! !
 
 !WebJS class methodsFor: 'primitives'!
 primRelease: aHandle epoch: anEpoch

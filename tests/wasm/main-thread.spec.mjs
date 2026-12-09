@@ -383,4 +383,61 @@ await run(async t => {
     const nbRes = await page.evaluate(code => PharoNotebook.call('eval', code, { timeoutMs: 30000 }), workerProbe);
     assert(JSON.stringify(nbRes) === '[false,"unsupported operation"]', 'notebook worker: ' + JSON.stringify(nbRes));
   });
+
+  if (t.manifest.world) {
+    await check('main-thread Morphic world: renders frames on page canvas, opens bridge before whenOpen() resolves, resizes, and enforces #ui #vm-origin boundary', async () => {
+      await page.goto(base + 'embed.html?manual=1');
+      const r = await page.evaluate(async () => {
+        const box = document.createElement('div');
+        box.style.width = '640px';
+        box.style.height = '400px';
+        document.body.appendChild(box);
+        const hostInput = document.createElement('input');
+        document.body.appendChild(hostInput);
+        const frames = [];
+        const vm = await PharoEmbed.start({
+          manifestUrl: 'manifest.json',
+          container: box,
+          mode: 'world',
+          sliceMs: 6,
+          onFrame(m) { frames.push([m.width, m.height]); },
+        });
+        try {
+          await vm.whenOpen(120000);
+          // Immediately after whenOpen(), JSObject must ALREADY be loaded & open (no race with WebChannel startUp:)
+          const domTitle = await vm.call('eval', 'JSObject document title');
+          const t0 = performance.now();
+          while (frames.length === 0 && performance.now() - t0 < 30000) {
+            await new Promise(res => setTimeout(res, 50));
+          }
+          const canvas = vm.canvas;
+          const imgData = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+          const colors = new Set();
+          for (let i = 0; i < imgData.length; i += 400) {
+            colors.add((imgData[i] << 16) | (imgData[i + 1] << 8) | imgData[i + 2]);
+          }
+          await vm.call('eval', `WebChannel at: 'ui-dom' mode: #ui origins: #(#page #vm) put: [ :a | JSObject document title ]. true`);
+          const uiPage = await vm.call('ui-dom', null, { origin: 'page' });
+          const uiVm = await vm.call('ui-dom', null, { origin: 'vm' }).then(() => 'ok', e => e.name);
+          hostInput.focus();
+          const hostKeptFocus = document.activeElement === hostInput;
+          vm.resize(700, 440, 1);
+          await new Promise(res => setTimeout(res, 200));
+          const resizedExtent = await vm.call('eval', 'World extent printString');
+          return { framesCount: frames.length, distinctColors: colors.size, domTitle, uiPage, uiVm, hostKeptFocus, resizedExtent };
+        } finally {
+          vm.dispose();
+          box.remove();
+          hostInput.remove();
+        }
+      });
+      assert(r.framesCount >= 1, 'Morphic frames painted: ' + r.framesCount);
+      assert(r.distinctColors >= 2, 'Morphic canvas non-blank: ' + r.distinctColors);
+      assert(r.domTitle.includes('Pharo'), 'JSObject ready at whenOpen: ' + r.domTitle);
+      assert(r.uiPage === r.domTitle, '#ui page origin ok');
+      assert(r.uiVm === 'WebJSSecurityError', '#ui vm origin refused: ' + r.uiVm);
+      assert(r.hostKeptFocus === true, 'host input kept focus');
+      assert(r.resizedExtent === '(700@440)', 'Morphic World resized: ' + r.resizedExtent);
+    });
+  }
 });

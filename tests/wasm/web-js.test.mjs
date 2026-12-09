@@ -16,6 +16,7 @@ const code = fs.readFileSync(path.join(srcdir, 'packaging/emscripten/host/web-js
 const sandbox = {
   TextEncoder, TextDecoder, DataView, Uint8Array, Uint32Array, ArrayBuffer,
   BigInt, Map, Set, Reflect, Object, Error, TypeError, Number, String, Array, Math, crypto,
+  Promise, setTimeout, clearTimeout,
 };
 vm.runInNewContext(code, sandbox);
 const W = sandbox.PharoWebJS;
@@ -229,11 +230,65 @@ check('stale epoch rejects calls and releases nothing', () => {
   const ep2 = svc.open(3);
   assert.notEqual(ep1, ep2);
   assert.equal(svc.handleCount, 0);
+  assert.equal(svc.totalAllocated, svc.totalReleased);
   const res = decodeReply(call(svc, req(W.OP_GET, ep1, h1, strTlv('a'))));
   assert.equal(res.ok, false);
   assert.equal(res.name, 'WebJSHandleError');
   assert.equal(svc.release(h1, ep1), 0);
 });
+
+check('exotic throws (null-proto, throwing getters, Symbol, null) and __proto__ dict key are handled safely', () => {
+  const g = {
+    throwNullProto() { throw Object.create(null); },
+    throwBadGetter() { throw { get name() { throw new Error('n'); }, get message() { throw new Error('m'); } }; },
+    throwSym() { throw Symbol('secret'); },
+    throwNull() { throw null; },
+    frozen: Object.freeze({ x: 1 }),
+    checkProto(obj) { return Object.getPrototypeOf(obj) !== null && Object.prototype.hasOwnProperty.call(obj, '__proto__') && obj.__proto__ === 7; },
+  };
+  const svc = W.create({ global: g });
+  const ep = svc.open(3);
+
+  for (const fn of ['throwNullProto', 'throwBadGetter', 'throwSym', 'throwNull']) {
+    const res = decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv(fn), u32le(0))));
+    assert.equal(res.ok, false, fn + ' returned error');
+    assert.equal(res.status, W.STATUS_JS_ERROR, fn + ' status');
+    assert.equal(res.name, 'Error', fn + ' name');
+  }
+
+  // Strict mode: writing frozen property raises TypeError
+  const frozenH = decodeReply(call(svc, req(W.OP_GET, ep, 0, strTlv('frozen')))).value.$handle;
+  const setFrozen = decodeReply(call(svc, req(W.OP_SET, ep, frozenH, strTlv('x'), new Uint8Array([W.TAG_INT32]), i32le(2))));
+  assert.equal(setFrozen.ok, false);
+  assert.equal(setFrozen.name, 'TypeError');
+
+  // TAG_DICT with __proto__ defines own property without prototype mutation
+  const dictVal = concat([new Uint8Array([W.TAG_DICT]), u32le(1), strTlv('__proto__'), new Uint8Array([W.TAG_INT32]), i32le(7)]);
+  const protoRes = decodeReply(call(svc, req(W.OP_CALL_METHOD, ep, 0, strTlv('checkProto'), u32le(1), dictVal)));
+  assert.deepEqual(protoRes, { ok: true, value: true });
+});
+
+await (async () => {
+  try {
+    const svc = W.create({ global: {} });
+    const p = svc.whenOpen(5000);
+    const ep = svc.open(4);
+    assert.equal(await p, ep);
+    assert.equal(await svc.whenOpen(5000), ep);
+
+    const svc2 = W.create({ global: {} });
+    const p2 = svc2.whenOpen(5000);
+    svc2.shutdown();
+    await assert.rejects(() => p2, { name: 'VMExitedError' });
+    await assert.rejects(() => svc2.whenOpen(5000), { name: 'VMExitedError' });
+    passed++;
+    console.log('ok - whenOpen resolves on open() and rejects with VMExitedError on shutdown()');
+  } catch (e) {
+    failed++;
+    console.error('not ok - whenOpen resolves on open() and rejects with VMExitedError on shutdown()');
+    console.error('  ' + ((e && e.stack) || e));
+  }
+})();
 
 console.log(`# ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

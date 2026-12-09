@@ -972,6 +972,9 @@
     if (displayCtl) displayCtl.attach(drv);
 
     const channel = Channel.overDriver(drv);
+    const bridgeFile = typeof o.bridge === 'string' ? o.bridge : Driver.BRIDGE_FILE;
+    const bridgeLoaderFile = Driver.channelLoaderPath(bridgeFile);
+    const waitForBridge = !!(enableBridge && drv.bridge && drv.args.includes(bridgeLoaderFile));
 
     // Start the first slice!
     drv.begin();
@@ -980,8 +983,16 @@
       call(op, callArgs, callOpts) {
         return channel.call(op, callArgs, callOpts);
       },
-      whenOpen(timeoutMs) {
-        return channel.whenOpen(timeoutMs);
+      async whenOpen(timeoutMs) {
+        const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+        const remaining = () => (deadline ? Math.max(1, deadline - Date.now()) : timeoutMs);
+        if (o.channel !== false) await channel.whenOpen(remaining());
+        // On images where WebChannel is pre-compiled (world-prepared or saved images),
+        // WebChannel>>#startUp: opens the channel before the st command loads web-js-boot.st.
+        // Wait for the bridge to open as well so JSObject/WebJS are ready on return.
+        if (waitForBridge && drv.bridge && typeof drv.bridge.whenOpen === 'function') {
+          await drv.bridge.whenOpen(remaining());
+        }
       },
       interrupt() {
         if (drv.dead) return false;
@@ -1024,7 +1035,11 @@
       },
       get sliceMs() { return currentSliceMs; },
       get isRunning() { return !drv.dead; },
-      get isOpen() { return channel.isOpen; },
+      get isOpen() {
+        const chOk = o.channel === false || channel.isOpen;
+        const brOk = !waitForBridge || !!(drv.bridge && drv.bridge.epoch > 0);
+        return !!(chOk && brOk);
+      },
       get disposed() { return disposed; },
       get exitedCode() { return exitedCode; },
       get crashed() { return crashedError; },
