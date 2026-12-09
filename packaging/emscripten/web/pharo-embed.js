@@ -48,8 +48,10 @@
 
   // Cache compiled WebAssembly.Module per URL across reopens on the same page
   const wasmCache = new Map();
-  // Cache dynamically loaded pharo-web.js script loads per URL
+  // Cache dynamically loaded scripts per URL
   const scriptCache = new Map();
+  // Cache PharoWebJS host service per resolved script URL (keyed by build id / path)
+  const webJSCache = new Map();
 
   function getDriverLib(o) {
     if (o && o.PharoVMDriver) return o.PharoVMDriver;
@@ -253,9 +255,11 @@
 
     let closed = false;
     let burstMs = 0;
+    let hiddenBusyMs = 0;
     let pendingJob = null;
     let rafId = 0;
     let rafFallbackTimer = 0;
+    let pendingImmediate = null;
     let ch = null;
     const timers = new Set();
 
@@ -283,6 +287,8 @@
       rafId = 0;
       if (rafFallbackTimer) clearTimeout(rafFallbackTimer);
       rafFallbackTimer = 0;
+      if (pendingImmediate && typeof clearImmediate === 'function') clearImmediate(pendingImmediate);
+      pendingImmediate = null;
     }
 
     function schedule(fn) {
@@ -292,8 +298,9 @@
         return;
       }
       cancelFrameYield();
+      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+      if (visible) hiddenBusyMs = 0;
       if (burstMs >= frameBudgetMs) {
-        const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
         pendingJob = fn;
         const fire = () => {
           cancelFrameYield();
@@ -307,9 +314,17 @@
           rafId = requestAnimationFrame(fire);
           // Fallback in case rAF is paused (occluded window / headless throttling)
           rafFallbackTimer = setTimeout(fire, 32);
+        } else if (typeof setImmediate === 'function') {
+          // Node: yield once via setImmediate so timers stay fair without setTimeout(0)'s >=1 ms clamp.
+          pendingImmediate = setImmediate(fire);
+        } else if (!visible && ch && hiddenBusyMs < 1000) {
+          // Hidden browser tab: browsers throttle setTimeout to ~1 Hz (or 1/min), so stay on
+          // MessageChannel and only yield to setTimeout(0) once per ~1 s of continuous busy work.
+          hiddenBusyMs += burstMs;
+          burstMs = 0;
+          ch.port2.postMessage(0);
         } else {
-          // Without rAF (Node, yieldToFrame: false, or hidden tab), yield once via
-          // setTimeout(0) so timers/intervals are never starved by MessageChannel batches.
+          hiddenBusyMs = 0;
           rafFallbackTimer = setTimeout(fire, 0);
         }
         return;
@@ -330,6 +345,7 @@
       if (closed) return 0;
       cancelFrameYield();
       burstMs = 0;
+      hiddenBusyMs = 0;
       if (customLater) return customLater(() => runMeasured(fn), ms);
       const id = setTimeout(() => {
         timers.delete(id);
@@ -347,6 +363,7 @@
 
     function resetBurst() {
       burstMs = 0;
+      hiddenBusyMs = 0;
     }
 
     function close() {
@@ -993,17 +1010,34 @@
     }
     let webJSLib = null;
     if (enableBridge) {
-      webJSLib = o.PharoWebJS || (root && root.PharoWebJS) || null;
+      webJSLib = o.PharoWebJS || null;
+      if (!webJSLib && typeof document !== 'undefined') {
+        const buildId = manifest && manifest.build ? String(manifest.build) : '';
+        const byBuild = root && root.__PharoWebJSByBuild;
+        if (buildId && byBuild && byBuild[buildId]) {
+          webJSLib = byBuild[buildId];
+        } else {
+          const hostBridgeFile = o.bridgeHostUrl || resolveUrl('web-js.js', dirOf(moduleFile) || baseUrl);
+          const scriptUrl = withQuery(hostBridgeFile, buildQuery);
+          if (webJSCache.has(scriptUrl)) {
+            webJSLib = webJSCache.get(scriptUrl);
+          } else {
+            await raceAbort(loadScript(scriptUrl), signal);
+            checkAborted(signal);
+            webJSLib = (buildId && root && root.__PharoWebJSByBuild && root.__PharoWebJSByBuild[buildId])
+              || (root && root.PharoWebJS)
+              || null;
+            if (webJSLib) webJSCache.set(scriptUrl, webJSLib);
+          }
+        }
+      }
+      if (!webJSLib) {
+        webJSLib = (root && root.PharoWebJS) || null;
+      }
       if (!webJSLib && typeof require === 'function') {
         for (const rel of ['./web-js.js', '../host/web-js.js']) {
           try { webJSLib = require(rel); if (webJSLib) break; } catch (_) {}
         }
-      }
-      if (!webJSLib && typeof document !== 'undefined') {
-        const hostBridgeFile = o.bridgeHostUrl || resolveUrl('web-js.js', dirOf(moduleFile) || baseUrl);
-        await raceAbort(loadScript(withQuery(hostBridgeFile, buildQuery)), signal);
-        checkAborted(signal);
-        webJSLib = (root && root.PharoWebJS) || null;
       }
       if (!webJSLib || typeof webJSLib.attach !== 'function') {
         throw new Error('PharoEmbed: PharoWebJS host service could not be loaded for bridge: true');

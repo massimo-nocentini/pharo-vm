@@ -10,11 +10,14 @@
  *   Web Workers (Console, World, Notebook) and the node CLI leave Module.webJS
  *   unset, so primitiveJSIsAvailable answers false and every operation
  *   primitive fails with PrimErrUnsupported.
- * - WebChannel registers its 1-element VMOriginBox array (pointing to its
- *   VMOriginProcesses array) via primitiveJSSetVMOriginBox:.  Every bridge
- *   operation primitive checks whether activeProcess() is in that array and
- *   fails with PrimErrNoModification before reaching JavaScript, so even raw
- *   primitive sends from a #vm-origin process cannot bypass the origin guard.
+ * - WebChannel registers active #vm-origin call processes (and their cancel
+ *   terminators) in a C-owned, GC-rooted slot table via
+ *   primitiveJSTrackVMOrigin: / primitiveJSUntrackVMOrigin: (both refused from
+ *   tracked #vm processes).  Every bridge operation primitive checks whether
+ *   activeProcess() is in that table and fails with PrimErrNoModification
+ *   before reaching JavaScript.  This is a best-effort process guard on the
+ *   call process itself (not a confinement sandbox: code that hands a block to
+ *   another process via fork/defer runs outside the tracked process).
  *
  * Memory, GC & concurrency safety:
  * - primitiveJSInvoke:meta: passes request bytes straight from HEAPU8 to JS,
@@ -42,6 +45,12 @@
 
 #include <limits.h>
 #include <emscripten.h>
+
+#ifndef PrimErrLimitExceeded
+# define PrimErrLimitExceeded 15
+#endif
+
+#define VM_ORIGIN_MAX 512
 
 #if !defined(SQUEAK_BUILTIN_PLUGIN)
 # error "WebJSPlugin is a builtin plugin"
@@ -153,21 +162,24 @@ static void primitiveJSCopyReply(void);
 static void primitiveJSDropReply(void);
 static void primitiveJSInvoke(void);
 static void primitiveJSIsAvailable(void);
+static void primitiveJSIsVMOrigin(void);
 static void primitiveJSNextEvent(void);
 static void primitiveJSOpen(void);
 static void primitiveJSRelease(void);
 static void primitiveJSSetListenerPaused(void);
-static void primitiveJSSetVMOriginBox(void);
+static void primitiveJSTrackVMOrigin(void);
+static void primitiveJSUntrackVMOrigin(void);
 static sqInt setInterpreter(struct VirtualMachine *anInterpreter);
 
 
 /*** Variables ***/
 static struct VirtualMachine *interpreterProxy;
 static const char *moduleName = "WebJSPlugin (i)";
-/* 1-element Array registered by WebChannel holding the current VMOriginProcesses Array.
- * Rooted via addGCRoot so Spur GC updates it across scavenges and compactions. */
-static sqInt vmOriginBox = 0;
-static int vmOriginBoxRooted = 0;
+/* C-owned table of active #vm-origin Process oops.  Only slots [0..vmOriginCount-1]
+ * are live and registered via addGCRoot so Spur GC updates them across scavenges
+ * and compactions without exposing any mutable Smalltalk Array to image code. */
+static sqInt vmOriginSlots[VM_ORIGIN_MAX];
+static int vmOriginCount = 0;
 
 
 static const char *
@@ -177,28 +189,19 @@ getModuleName(void)
 }
 
 
-/*	Answer 1 iff the active Smalltalk process is listed in WebChannel's
-	VMOriginProcesses array (fast path: 3 loads when no #vm calls are active). */
+/*	Answer 1 iff the active Smalltalk process is in the C-owned vmOriginSlots
+	table (fast path: 1 load when no #vm calls are active). */
 
 static int
 isVMOriginProcess(void)
 {
-	sqInt box;
-	sqInt procs;
 	sqInt active;
-	sqInt n, i;
+	int i;
 
-	if (!vmOriginBoxRooted) return 0;
-	box = vmOriginBox;
-	if (!box || box == interpreterProxy->nilObject()) return 0;
-	if (!interpreterProxy->isArray(box) || interpreterProxy->slotSizeOf(box) < 1) return 0;
-	procs = interpreterProxy->fetchPointerofObject(0, box);
-	if (!procs || procs == interpreterProxy->nilObject() || !interpreterProxy->isArray(procs)) return 0;
-	n = interpreterProxy->slotSizeOf(procs);
-	if (n <= 0) return 0;
+	if (vmOriginCount <= 0) return 0;
 	active = activeProcess();
-	for (i = 0; i < n; i++) {
-		if (interpreterProxy->fetchPointerofObject(i, procs) == active)
+	for (i = 0; i < vmOriginCount; i++) {
+		if (vmOriginSlots[i] == active)
 			return 1;
 	}
 	return 0;
@@ -218,15 +221,29 @@ primitiveJSIsAvailable(void)
 }
 
 
-/*	primitiveJSSetVMOriginBox: aOneElementArray
+/*	primitiveJSIsVMOrigin
 
-	Register WebChannel's 1-element Array whose first slot always points to
-	VMOriginProcesses.  Refused when called from a #vm-origin process. */
+	Answer true iff the active Smalltalk process is currently tracked as a
+	#vm-origin process in the C-owned slot table. */
 
 static void
-primitiveJSSetVMOriginBox(void)
+primitiveJSIsVMOrigin(void)
 {
-	sqInt box;
+	interpreterProxy->popthenPush(1, isVMOriginProcess()
+		? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+}
+
+
+/*	primitiveJSTrackVMOrigin: aProcess
+
+	Add aProcess to the C-owned GC-rooted #vm-origin table.  Refused when
+	called from a tracked #vm-origin process. */
+
+static void
+primitiveJSTrackVMOrigin(void)
+{
+	sqInt proc;
+	int i;
 
 	if (isVMOriginProcess()) {
 		interpreterProxy->primitiveFailFor(PrimErrNoModification);
@@ -236,17 +253,71 @@ primitiveJSSetVMOriginBox(void)
 		interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
 		return;
 	}
-	box = interpreterProxy->stackValue(0);
-	if (!interpreterProxy->isArray(box) || interpreterProxy->slotSizeOf(box) < 1) {
+	proc = interpreterProxy->stackValue(0);
+	if (!proc || proc == interpreterProxy->nilObject() || interpreterProxy->isImmediate(proc)) {
 		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
 		return;
 	}
-	vmOriginBox = box;
-	if (!vmOriginBoxRooted) {
-		vmOriginBoxRooted = interpreterProxy->addGCRoot(&vmOriginBox) != 0;
+	for (i = 0; i < vmOriginCount; i++) {
+		if (vmOriginSlots[i] == proc) {
+			interpreterProxy->popthenPush(2, interpreterProxy->trueObject());
+			return;
+		}
 	}
-	interpreterProxy->popthenPush(2, vmOriginBoxRooted
-		? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+	if (vmOriginCount >= VM_ORIGIN_MAX) {
+		interpreterProxy->primitiveFailFor(PrimErrLimitExceeded);
+		return;
+	}
+	vmOriginSlots[vmOriginCount] = proc;
+	if (!interpreterProxy->addGCRoot(&vmOriginSlots[vmOriginCount])) {
+		vmOriginSlots[vmOriginCount] = 0;
+		interpreterProxy->primitiveFailFor(PrimErrLimitExceeded);
+		return;
+	}
+	vmOriginCount++;
+	interpreterProxy->popthenPush(2, interpreterProxy->trueObject());
+}
+
+
+/*	primitiveJSUntrackVMOrigin: aProcess
+
+	Remove aProcess from the C-owned GC-rooted #vm-origin table.  Refused when
+	called from a tracked #vm-origin process.  Answers true if removed, else false. */
+
+static void
+primitiveJSUntrackVMOrigin(void)
+{
+	sqInt proc;
+	int i, last;
+
+	if (isVMOriginProcess()) {
+		interpreterProxy->primitiveFailFor(PrimErrNoModification);
+		return;
+	}
+	if (interpreterProxy->methodArgumentCount() != 1) {
+		interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
+		return;
+	}
+	proc = interpreterProxy->stackValue(0);
+	if (!proc || proc == interpreterProxy->nilObject() || interpreterProxy->isImmediate(proc)) {
+		interpreterProxy->popthenPush(2, interpreterProxy->falseObject());
+		return;
+	}
+	for (i = 0; i < vmOriginCount; i++) {
+		if (vmOriginSlots[i] == proc) {
+			last = vmOriginCount - 1;
+			if (i != last) {
+				vmOriginSlots[i] = vmOriginSlots[last];
+			}
+			vmOriginSlots[last] = interpreterProxy->nilObject();
+			interpreterProxy->removeGCRoot(&vmOriginSlots[last]);
+			vmOriginSlots[last] = 0;
+			vmOriginCount = last;
+			interpreterProxy->popthenPush(2, interpreterProxy->trueObject());
+			return;
+		}
+	}
+	interpreterProxy->popthenPush(2, interpreterProxy->falseObject());
 }
 
 
@@ -340,6 +411,11 @@ primitiveJSInvoke(void)
 		interpreterProxy->primitiveFailFor(PrimErrUnsupported);
 		return;
 	}
+	if (replySize == -3) {
+		if (token > 0) js_bridge_drop_reply(token);
+		interpreterProxy->primitiveFailFor(PrimErrLimitExceeded);
+		return;
+	}
 	if (replySize < 0 || token <= 0) {
 		if (token > 0) js_bridge_drop_reply(token);
 		interpreterProxy->primitiveFailFor(PrimErrInappropriate);
@@ -395,6 +471,10 @@ primitiveJSCopyReply(void)
 		return;
 	}
 	copied = js_bridge_copy_reply(interpreterProxy->firstIndexableField(dest), (int)destSize, (int)token);
+	if (copied == -3) {
+		interpreterProxy->primitiveFailFor(PrimErrNotFound);
+		return;
+	}
 	if (copied < 0) {
 		interpreterProxy->primitiveFailFor(PrimErrInappropriate);
 		return;
@@ -583,9 +663,11 @@ primitiveJSSetListenerPaused(void)
 static sqInt
 setInterpreter(struct VirtualMachine *anInterpreter)
 {
+	int i;
+
 	interpreterProxy = anInterpreter;
-	vmOriginBox = 0;
-	vmOriginBoxRooted = 0;
+	for (i = 0; i < VM_ORIGIN_MAX; i++) vmOriginSlots[i] = 0;
+	vmOriginCount = 0;
 	return ((interpreterProxy->majorVersion()) == (VM_PROXY_MAJOR))
 	 && ((interpreterProxy->minorVersion()) >= (VM_PROXY_MINOR));
 }
@@ -599,11 +681,13 @@ void* WebJSPlugin_exports[][3] = {
 	{(void*)_m, "primitiveJSDropReply\000\377", (void*)primitiveJSDropReply},
 	{(void*)_m, "primitiveJSInvoke\000\000", (void*)primitiveJSInvoke},
 	{(void*)_m, "primitiveJSIsAvailable\000\377", (void*)primitiveJSIsAvailable},
+	{(void*)_m, "primitiveJSIsVMOrigin\000\377", (void*)primitiveJSIsVMOrigin},
 	{(void*)_m, "primitiveJSNextEvent\000\000", (void*)primitiveJSNextEvent},
 	{(void*)_m, "primitiveJSOpen\000\377", (void*)primitiveJSOpen},
 	{(void*)_m, "primitiveJSRelease\000\377", (void*)primitiveJSRelease},
 	{(void*)_m, "primitiveJSSetListenerPaused\000\377", (void*)primitiveJSSetListenerPaused},
-	{(void*)_m, "primitiveJSSetVMOriginBox\000\000", (void*)primitiveJSSetVMOriginBox},
+	{(void*)_m, "primitiveJSTrackVMOrigin\000\000", (void*)primitiveJSTrackVMOrigin},
+	{(void*)_m, "primitiveJSUntrackVMOrigin\000\000", (void*)primitiveJSUntrackVMOrigin},
 	{(void*)_m, "setInterpreter", (void*)setInterpreter},
 	{NULL, NULL, NULL}
 };

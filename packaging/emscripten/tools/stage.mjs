@@ -494,7 +494,7 @@ const main = async () => {
   embedStList.sort();
   for (const file of options.embedJs) {
     if (existsSync(file)) {
-      entries.push([basename(file), file, 'copy']);
+      entries.push([basename(file), file, TEXT_EXTENSIONS.has(extname(file)) ? 'text' : 'copy']);
     } else process.stderr.write(`stage.mjs: warning: ${file} does not exist, web/ goes without it\n`);
   }
 

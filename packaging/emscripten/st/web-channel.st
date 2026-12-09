@@ -576,7 +576,6 @@ start
 	ChannelSemaphore := semaphore.
 	Epoch := epoch.
 	OpenSession := Smalltalk session.
-	self syncWebJSOriginBox.
 	self spawnOn: semaphore.
 	^ true! !
 
@@ -588,7 +587,6 @@ boot
 
 	(OpenSession == Smalltalk session and: [ ChannelSemaphore notNil ]) ifFalse: [ ^ self start ].
 	self registerDefaults.
-	self syncWebJSOriginBox.
 	self spawnOn: ChannelSemaphore.
 	^ true! !
 
@@ -642,10 +640,15 @@ forgetCalls
 	RunningCount := 0.
 	Finished := WaitfreeQueue new.
 	self vmOriginLock critical: [
-		| current |
-		current := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ].
-		VMOriginProcesses := current.
-		self vmOriginBox at: 1 put: current ].
+		| dead alive |
+		dead := OrderedCollection new.
+		alive := OrderedCollection new.
+		(VMOriginProcesses ifNil: [ #() ]) do: [ :each |
+			(each isNil or: [ each isTerminated ])
+				ifTrue: [ each ifNotNil: [ dead add: each ] ]
+				ifFalse: [ alive add: each ] ].
+		VMOriginProcesses := alive asArray.
+		dead do: [ :each | self primUntrackVMOrigin: each ] ].
 	"(Owned stays: the processes of before post their ends to the new Finished)"
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
@@ -653,24 +656,26 @@ forgetCalls
 		call discard.
 		call process ifNotNil: [ :process |
 			(process == Processor activeProcess or: [ self isSaving: process ])
-				ifFalse: [ self terminateLater: process ownedAt: call ownedAt ] ] ]! !
+				ifFalse: [ self terminateLater: process ownedAt: call ownedAt isVM: call origin == #vm ] ] ]! !
 
 !WebChannel class methodsFor: 'running'!
 terminateLater: aProcess ownedAt: anIndex
+
+	^ self terminateLater: aProcess ownedAt: anIndex isVM: (self isVMOriginProcess: aProcess)! !
+
+!WebChannel class methodsFor: 'running'!
+terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 	"Terminate aProcess, whose slot in Owned is anIndex (or nil), from a process of its own at
 	 userSchedulingPriority: its unwind blocks run there, never in the dispatcher (nor in the
 	 startUp: of a session), and one that waits keeps only that process waiting.  Stop leaves
 	 both alone until then (own:)"
 
 	| terminator index isVM |
-	isVM := self isVMOriginProcess: aProcess.
+	isVM := aBoolean or: [ self isVMOriginProcess: aProcess ].
 	terminator := [
 		[ aProcess isTerminated ifFalse: [ aProcess terminate ] ]
 			ensure: [
-				isVM ifTrue: [
-					self untrackVMOriginProcess: aProcess.
-					self untrackVMOriginProcess: Processor activeProcess ].
-				self disownLater: { Processor activeProcess. index. aProcess. anIndex } ] ] newProcess.
+				self disownLater: { Processor activeProcess. index. aProcess. anIndex. isVM } ] ] newProcess.
 	terminator
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel cancel'.
@@ -827,25 +832,33 @@ trackVMOriginProcess: aProcess
 
 	aProcess ifNil: [ ^ self ].
 	self vmOriginLock critical: [
-		| current |
-		current := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ].
-		(current identityIncludes: aProcess) ifFalse: [
-			current := current copyWith: aProcess ].
-		VMOriginProcesses := current.
-		self vmOriginBox at: 1 put: current ]! !
+		| dead alive |
+		dead := OrderedCollection new.
+		alive := OrderedCollection new.
+		(VMOriginProcesses ifNil: [ #() ]) do: [ :each |
+			(each isNil or: [ each isTerminated ])
+				ifTrue: [ each ifNotNil: [ dead add: each ] ]
+				ifFalse: [ alive add: each ] ].
+		(alive identityIncludes: aProcess) ifFalse: [ alive add: aProcess ].
+		VMOriginProcesses := alive asArray.
+		dead do: [ :each | self primUntrackVMOrigin: each ].
+		self primTrackVMOrigin: aProcess ]! !
 
 !WebChannel class methodsFor: 'running'!
 untrackVMOriginProcess: aProcess
 
 	aProcess ifNil: [ ^ self ].
 	self vmOriginLock critical: [
-		VMOriginProcesses ifNotNil: [ :procs |
-			(procs identityIncludes: aProcess) ifTrue: [
-				| current |
-				current := procs reject: [ :each |
-					each == aProcess or: [ each isNil or: [ each isTerminated ] ] ].
-				VMOriginProcesses := current.
-				self vmOriginBox at: 1 put: current ] ] ]! !
+		| dead alive |
+		dead := OrderedCollection new.
+		alive := OrderedCollection new.
+		(VMOriginProcesses ifNil: [ #() ]) do: [ :each |
+			(each == aProcess or: [ each isNil or: [ each isTerminated ] ])
+				ifTrue: [ each ifNotNil: [ dead add: each ] ]
+				ifFalse: [ alive add: each ] ].
+		VMOriginProcesses := alive asArray.
+		self primUntrackVMOrigin: aProcess.
+		dead do: [ :each | each == aProcess ifFalse: [ self primUntrackVMOrigin: each ] ] ]! !
 
 !WebChannel class methodsFor: 'running'!
 wake
@@ -1102,9 +1115,14 @@ takeFinished
 		item isArray
 			ifTrue: [
 				self disown: (item at: 1) at: (item at: 2).
-				self disown: (item at: 3) at: (item at: 4) ]
+				self disown: (item at: 3) at: (item at: 4).
+				(item size >= 5 and: [ (item at: 5) == true ]) ifTrue: [
+					self untrackVMOriginProcess: (item at: 1).
+					self untrackVMOriginProcess: (item at: 3) ] ]
 			ifFalse: [
 				self disown: item process at: item ownedAt.
+				(item origin == #vm and: [ item process notNil ]) ifTrue: [
+					self untrackVMOriginProcess: item process ].
 				self end: item ] ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
@@ -1170,6 +1188,16 @@ call: id format: format origin: originByte record: record
 		ifNotNil: [ header second = 0 ifFalse: [ call record: record argsAt: header second ] ].
 	mode == #now ifTrue: [
 		call state: #running.
+		origin == #vm ifTrue: [
+			| sem proc |
+			sem := Semaphore new.
+			proc := [ [ self run: call ] ensure: [ sem signal ] ] newProcess.
+			proc
+				priority: self priority;
+				name: 'WebChannel now-vm ' , id printString.
+			self trackVMOriginProcess: proc.
+			[ proc resume. sem wait ] ensure: [ self untrackVMOriginProcess: proc ].
+			^ self ].
 		^ self run: call ].
 	Calls size - RunningCount >= MaxWaiting ifTrue: [
 		^ self refuse: id status: 4 value: (self problem: 'BusyError' text: 'the image runs ' , RunningCount printString ,
@@ -1288,7 +1316,7 @@ cancel: id
 	call state: #cancelled.
 	call discard.
 	call process ifNotNil: [ :process |
-		self terminateLater: process ownedAt: call ownedAt ].
+		self terminateLater: process ownedAt: call ownedAt isVM: call origin == #vm ].
 	waited ifTrue: [ self compactWaiting ].
 	self launchWaiting! !
 
@@ -1307,21 +1335,8 @@ run: aCall
 	 raised); then finish: hands it to the dispatcher, whatever happens (a process terminated
 	 answers ProcessTerminated)"
 
-	| block args value status trackedProc |
-	(aCall state == #running and: [ (block := aCall block) notNil ]) ifFalse: [
-		(aCall mode == #fork and: [ aCall origin == #vm ]) ifTrue: [
-			self untrackVMOriginProcess: aCall process ].
-		^ self ].
-	trackedProc := nil.
-	aCall origin == #vm ifTrue: [
-		aCall mode == #fork
-			ifTrue: [ trackedProc := aCall process ]
-			ifFalse: [
-				| me |
-				me := Processor activeProcess.
-				(self isVMOriginProcess: me) ifFalse: [
-					self trackVMOriginProcess: me.
-					trackedProc := me ] ] ].
+	| block args value status |
+	(aCall state == #running and: [ (block := aCall block) notNil ]) ifFalse: [ ^ self ].
 	[	args := [ aCall readArgs ]
 			on: Error
 			do: [ :error |
@@ -1343,9 +1358,7 @@ run: aCall
 				status ifNil: [ status := 0 ] ]
 			ifNotNil: [ value := args ].
 		aCall answer: (self encode: value status: status) ]
-		ensure: [
-			trackedProc ifNotNil: [ :p | self untrackVMOriginProcess: p ].
-			self finish: aCall ]! !
+		ensure: [ self finish: aCall ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
 finish: aCall
@@ -1554,6 +1567,18 @@ primNext: dropIfNoMemory
 primReply: id epoch: epoch status: status bytes: aByteArray
 
 	<primitive: #primitiveChannelReply module: #WebHostPlugin>
+	^ false! !
+
+!WebChannel class methodsFor: 'primitives'!
+primTrackVMOrigin: aProcess
+
+	<primitive: #primitiveJSTrackVMOrigin module: #WebJSPlugin>
+	^ false! !
+
+!WebChannel class methodsFor: 'primitives'!
+primUntrackVMOrigin: aProcess
+
+	<primitive: #primitiveJSUntrackVMOrigin module: #WebJSPlugin>
 	^ false! !
 
 "The VM files this in when the image has not got it (the loader of vm-driver.js, its option
