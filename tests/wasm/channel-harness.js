@@ -223,12 +223,14 @@ async function boot(withChannel, option = true) {
       const s = (now() - t) / 1000;
       console.log(`#   ${op} ${inflight} in flight: ${(total / s).toFixed(0)} calls/s`);
     }
-    // a larger payload
-    const big = 'x'.repeat(1 << 20);
-    const t = now();
-    const back = await ch.call('ping', big);
-    console.log(`#   ping of a 1 MiB string: ${(now() - t).toFixed(1)} ms`);
-    assert(back === big, '1 MiB echo');
+    // larger payloads: #fork (the dispatcher reads at most 64 KiB itself)
+    for (const [what, big] of [['an ASCII', 'x'.repeat(1 << 20)], ['a non-ASCII', '\u00e9'.repeat(1 << 19)]]) {
+      const t = now();
+      const back = await ch.call('ping-fork', big);
+      console.log(`#   ping-fork of ${what} 1 MiB string: ${(now() - t).toFixed(1)} ms`);
+      assert(back === big, '1 MiB echo');
+    }
+    await rejects(ch.call('ping', 'x'.repeat(65536)), 'TooLargeError');
   });
 
   await check('10 latency while the user\'s code loops at 40 (a REPL evaluation)', async () => {

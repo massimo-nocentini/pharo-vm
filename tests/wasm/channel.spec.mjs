@@ -189,6 +189,24 @@ await run(async t => {
     assert(JSON.stringify(r.at41) === '["WebChannel dispatcher"]', 'at 41: ' + JSON.stringify(r.at41));
   });
 
+  await check('review F4: a #ui call that its caller cancelled while the UI process ran it still catches its error: no debugger, the same UI process', async () => {
+    const r = await page.evaluate(async () => {
+      await PharoWorld.call('eval', `WebChannel at: 'ui-late-error' mode: #ui put: [ :ms | (Delay forMilliseconds: ms) wait. 1 / 0 ]. true`, { timeoutMs: 10000 });
+      const state = `{ (World submorphs select: [ :m | m isSystemWindow ]) collect: [ :w | w label asString ]. UIManager default uiProcess identityHash }`;
+      const out = {};
+      out.before = await PharoWorld.call('eval', state, { timeoutMs: 10000 }).catch(e => e.name);
+      out.late = await PharoWorld.call('ui-late-error', 800, { timeoutMs: 200 }).then(() => 'resolved', e => e.name);
+      await new Promise(r => setTimeout(r, 2000));
+      out.after = await PharoWorld.call('eval', state, { timeoutMs: 10000 }).catch(e => e.name);
+      out.ping = await PharoWorld.call('ping-ui', 1, { timeoutMs: 10000 }).catch(e => e.name);
+      return out;
+    });
+    console.log(`#   world, a #ui call cancelled before its error: ${JSON.stringify(r)}`);
+    assert(r.late === 'TimeoutError', 'the call ' + r.late);
+    assert(Array.isArray(r.before) && JSON.stringify(r.after) === JSON.stringify(r.before), 'the world changed: ' + JSON.stringify(r));
+    assert(r.ping === 1, 'ping-ui after ' + r.ping);
+  });
+
   await check('world: Stop leaves the channel alone: a call that loops ends with its value, the dispatcher answers (decision 2)', async () => {
     // the UI process waits on a semaphore (not on a Delay, which a loop
     // makes ready to run): Stop then looks for the busy process, which was

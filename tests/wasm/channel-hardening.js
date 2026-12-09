@@ -56,7 +56,10 @@ const now = () => performance.now();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let failures = 0, passes = 0;
 function assert(c, msg) { if (!c) throw new Error('assertion failed: ' + msg); }
+// ONLY=regex runs the checks whose name matches (and the setup)
+const onlyChecks = process.env.ONLY ? new RegExp(process.env.ONLY) : null;
 async function check(name, f) {
+  if (onlyChecks && !/^setup/.test(name) && !onlyChecks.test(name)) return;
   try { await f(); passes++; console.log('ok - ' + name); }
   catch (e) { failures++; console.log('not ok - ' + name + '\n  ' + String((e && e.stack) || e)); }
 }
@@ -67,7 +70,7 @@ async function rejects(p, name) {
   throw new Error('resolved, but should have rejected with ' + name);
 }
 
-async function boot({ image = stock.image, changes = stock.changes } = {}) {
+async function boot({ image = stock.image, changes = stock.changes, ms = 60000, sliceMs } = {}) {
   const s = { out: '', err: '', exit: null, crash: null, hosts: [] };
   const dec = new TextDecoder();
   s.drv = await Driver.start(createPharoVM, {
@@ -81,6 +84,7 @@ async function boot({ image = stock.image, changes = stock.changes } = {}) {
       { path: '/pharo/st/web-channel.st', data: st('web-channel.st') },
     ],
     wasmModule,
+    sliceMs,
     schedule: f => setImmediate(f),
     onOutput: (fd, bytes) => { const t = dec.decode(bytes, { stream: true }); s.out += t; if (fd === 2) s.err += t; },
     onHost: (kind, text) => s.hosts.push([kind, text]),
@@ -122,7 +126,7 @@ async function boot({ image = stock.image, changes = stock.changes } = {}) {
   s.quit = async () => {
     if (!s.drv.dead) { s.drv.feed('Smalltalk snapshot: false andQuit: true\n'); await sleep(200); }
   };
-  await s.waitOut(/st> $/);
+  await s.waitOut(/st> $/, ms);
   await s.ch.whenOpen(15000);
   return s;
 }
@@ -256,6 +260,146 @@ true`;
     assert(await ch().call('ping', 6, T) === 6, 'ping');
   });
 
+  // ---- agy's adversarial review of the hardened channel (each a repro that
+  // failed before its fix)
+
+  await check('review F1: a cancelled #fork call whose cleanup blocks: its ensure: runs at 40, not in the dispatcher; #now, #fork and the REPL go on', async () => {
+    assert(await ch().call('eval', `WebChannel at: 'stuck-cleanup' put: [ :a | [ (Delay forSeconds: 30) wait ] ensure: [
+        Smalltalk at: #WebChannelTestCleanup put: { Processor activeProcess name asString. Processor activeProcess priority }.
+        Semaphore new wait ] ]. true`, T) === true, 'registered');
+    await rejects(ch().call('stuck-cleanup', null, { timeoutMs: 200 }), 'TimeoutError');
+    await sleep(100);
+    assert(await outcome(ch().call('ping', 1, { timeoutMs: 2000 })) === 'ok:1', 'ping (#now) after');
+    assert(await outcome(ch().call('ping-fork', 2, { timeoutMs: 2000 })) === 'ok:2', 'ping-fork after');
+    assert((await S.repl('3 + 4', 5000)).trim() === '7', 'the REPL');
+    const [name, priority] = await ch().call('eval', 'Smalltalk at: #WebChannelTestCleanup', T);
+    assert(/^WebChannel call/.test(name) && priority === 40, `the cleanup ran in ${name} at ${priority}`);
+  });
+
+  await check('review F5: a value whose serialization signals a Warning or an Exception is a SerializationError, never a call left pending', async () => {
+    assert(await ch().call('eval', `| c |
+      c := (Object << #WebChannelTestWarning) package: 'WebChannelTest'; install.
+      c compile: 'stonOn: aWriter  Warning signal: ''careful''. ^ aWriter writeNull'.
+      c compile: 'printOn: aStream  aStream nextPutAll: ''a warning'''.
+      c := (Object << #WebChannelTestException) package: 'WebChannelTest'; install.
+      c compile: 'stonOn: aWriter  Exception new signal: ''x''. ^ aWriter writeNull'.
+      WebChannel at: 'warn-value' put: [ :a | (Smalltalk at: #WebChannelTestWarning) new ].
+      WebChannel at: 'warn-value-now' mode: #now put: [ :a | (Smalltalk at: #WebChannelTestWarning) new ].
+      WebChannel at: 'exc-value' put: [ :a | (Smalltalk at: #WebChannelTestException) new ].
+      true`, T) === true, 'registered');
+    for (const op of ['warn-value', 'warn-value-now', 'exc-value'])
+      assert(await outcome(ch().call(op, null, { timeoutMs: 3000 })) === 'SerializationError', op);
+    assert(S.drv.channel.pendingCount === 0, 'pending ' + S.drv.channel.pendingCount);
+  });
+
+  await check('review SEM-2: answers and errors with a lone surrogate are answered (SerializationError, a sanitized text), in #fork, #now and eval', async () => {
+    assert(await ch().call('eval', `WebChannel at: 'lone' put: [ :a | String with: (Character value: 16rD800) ].
+      WebChannel at: 'lone-now' mode: #now put: [ :a | String with: (Character value: 16rD800) ].
+      WebChannel at: 'lone-err' put: [ :a | self error: 'bad ' , (String with: (Character value: 16rDC00)) ].
+      true`, T) === true, 'registered');
+    const t3 = { timeoutMs: 3000 };
+    assert(await outcome(ch().call('lone', null, t3)) === 'SerializationError', 'lone');
+    assert(await outcome(ch().call('lone-now', null, t3)) === 'SerializationError', 'lone-now');
+    const e = await rejects(ch().call('lone-err', null, t3), 'Error');
+    assert(e.message === 'bad ?', 'the text ' + JSON.stringify(e.message));
+    const v = await ch().call('eval', 'String with: (Character value: 16rD800)', t3);
+    assert(typeof v === 'string', 'eval ' + JSON.stringify(v));
+    assert(S.drv.channel.pendingCount === 0, 'pending ' + S.drv.channel.pendingCount);
+  });
+
+  // a call as raw bytes: its value, or the name of its rejection
+  const raw = (text, o = {}) => S.drv.channel.call(typeof text === 'string' ? new TextEncoder().encode(text) : text, Object.assign({ timeoutMs: 10000 }, o))
+    .then(r => Channel.decode(r.status, r.bytes)).then(v => 'ok:' + JSON.stringify(v), e => e.name);
+
+  await check('review SEC-1: a call is strict JSON: no STON class tags, symbols, references, single quotes, nil, trailing bytes; nothing is instantiated', async () => {
+    assert(await ch().call('eval', `| c |
+      c := (Object << #WebChannelTestGadget) package: 'WebChannelTest'; install.
+      c class compile: 'count ^ (Smalltalk at: #WebChannelTestCount ifAbsent: [ 0 ])'.
+      c compile: 'initialize  Smalltalk at: #WebChannelTestCount put: self class count + 1'.
+      c count`, T) === 0, 'registered');
+    for (const [body, o] of [
+      ['{"op":"ping-fork","args":FileReference{#path:"/etc"}}'],
+      ['{"op":"ping","args":#sym}'],
+      ['{"op":"ping-fork","args":"3+4"} trailing garbage'],
+      ['{"op":"ping","args":4} x'],
+      ["{'op':'ping','args':'sq'}"],
+      ['{"op":"ping","args":nil}'],
+      ['{"op":"ping-fork","args":[1,@1]}'],
+      ['{"op":"ping-fork","args":[WebChannelTestGadget{#x:1},WebChannelTestGadget{#x:2}]}'],
+      ['{"args":[WebChannelTestGadget{#x:1}],"op":"ping"}'],
+      ['{"op":"ping-fork","args":[WebChannelTestGadget{#x:1}]}', { origin: 'vm' }],
+      ['{"op":"ping-fork","args":"\u0001"}'],
+      ['{"op":"ping-fork","args":01}'],
+      ['{"op":"ping-fork","args":[1,]}'],
+      ['{"op":"ping-fork","args":1,"op":"eval"}'],
+    ]) assert(await raw(body, o) === 'BadRequest', 'not BadRequest: ' + body);
+    assert(await raw('{"op":"no-such-op","args":[WebChannelTestGadget{#x:1}]}', { origin: 'vm' }) === 'NoHandler', 'no-such-op');
+    assert(await ch().call('eval', '(Smalltalk at: #WebChannelTestGadget) count', T) === 0, 'a gadget was instantiated');
+    // what is JSON goes through, whatever the order of the keys
+    const value = { a: [1, 2.5, -300, 1e-7, true, false, null, 'café 😀 "q" \\ \n'], b: {} };
+    assert(await raw(JSON.stringify({ op: 'ping-fork', args: value })) === 'ok:' + JSON.stringify(value), 'ping-fork');
+    assert(await raw(JSON.stringify({ args: value, op: 'ping' })) === 'ok:' + JSON.stringify(value), 'args first');
+    assert(await raw(' { "op" : "ping" , "args" : [ 1 , { "x" : "\\u00e9\\ud83d\\ude00" } ] , "extra" : { "y" : [ ] } } ') === 'ok:[1,{"x":"é😀"}]', 'spaces, escapes, extra keys');
+    assert(await raw('{"op":"ping"}') === 'ok:null', 'no args');
+  });
+
+  await check('review SEC-2: a request nested 1,000,000 deep is refused (BadRequest, TooLargeError for #now), and the VM lives on', async () => {
+    const deep = (op, d) => `{"op":"${op}","args":` + '['.repeat(d) + ']'.repeat(d) + '}';
+    assert(await raw(deep('no-such-op', 1000000)) === 'NoHandler', 'no-such-op');
+    assert(await raw(deep('ping-fork', 1000000)) === 'BadRequest', 'ping-fork');
+    assert(await raw(deep('ping', 1000000)) === 'TooLargeError', 'ping (#now)');
+    assert(await raw(deep('ping', 600)) === 'BadRequest', 'ping, 600 deep');
+    assert(await raw(deep('ping-fork', 500)) === 'ok:' + '['.repeat(500) + ']'.repeat(500), 'ping-fork, 500 deep');
+    assert(!S.drv.dead && await ch().call('ping', 8, T) === 8, 'ping after');
+  });
+
+  await check('review SEM-1/F3: a #now ping answers in under 150 ms while an 8 MiB call is read and an 8 MiB answer written', async () => {
+    assert(await ch().call('eval', `WebChannel at: 'big-answer' put: [ :n | String new: n withAll: $x ]. true`, T) === true, 'registered');
+    const big = 'x'.repeat(8 * 1024 * 1024);
+    for (const [what, start] of [
+      ['an 8 MiB call', () => ch().call('ping-fork', big, { timeoutMs: 60000 }).then(v => v.length)],
+      ['an 8 MiB answer', () => ch().call('big-answer', 8 * 1024 * 1024, { timeoutMs: 60000 }).then(v => v.length)],
+    ]) {
+      const p = start();
+      await sleep(30);
+      const t = now();
+      assert(await ch().call('ping', 9, { timeoutMs: 5000 }) === 9, 'ping');
+      const ms = now() - t;
+      const n = await p;
+      console.log(`#   a #now ping while ${what} is in flight: ${ms.toFixed(1)} ms`);
+      assert(n === 8 * 1024 * 1024, what + ': ' + n);
+      assert(ms < 150, `the ping waited ${ms.toFixed(0)} ms behind ${what}`);
+    }
+  });
+
+  await check('review F7: the built-in handlers never go missing while registerDefaults runs (no NoHandler meanwhile)', async () => {
+    const busy = ch().call('eval', '1 to: 2000 do: [ :i | WebChannel registerDefaults ]. #done', { timeoutMs: 120000 });
+    let stop = false; const got = {};
+    busy.finally(() => { stop = true; });
+    await Promise.all(Array.from({ length: 8 }, async () => {
+      while (!stop) {
+        const r = await outcome(ch().call('ping', 1, T));
+        got[r] = (got[r] || 0) + 1;
+        await new Promise(r => setImmediate(r));
+      }
+    }));
+    console.log(`#   pings while registerDefaults ran 2000 times: ${JSON.stringify(got)}`);
+    assert(await busy === 'done', 'registerDefaults');
+    assert(Object.keys(got).join() === 'ok:1', 'pings ' + JSON.stringify(got));
+  });
+
+  await check('review API-1: a call to a channel that the image closed rejects at once (ChannelClosedError); it answers again once the image opens it', async () => {
+    await S.repl('WebChannel stop');
+    assert(!S.drv.channel.isOpen, 'open');
+    const t = now();
+    const got = await Promise.race([outcome(ch().call('ping', 1)), sleep(2000).then(() => 'pending after 2 s')]);
+    assert(got === 'ChannelClosedError', 'a call while closed: ' + got);
+    assert(now() - t < 1000, 'it waited');
+    await S.repl('WebChannel start');
+    assert(await ch().call('ping', 2, T) === 2, 'ping once open again');
+    assert(await ch().call('eval', HANDLERS, T) === true, 'registered again');
+  });
+
   await check('C1: opening the channel again in one VM rejects the calls it took (ChannelClosedError), and it goes on', async () => {
     const epoch = S.drv.channel.epoch;
     const taken = outcome(ch().call('sleep', 3000, { timeoutMs: 6000 }));
@@ -270,26 +414,32 @@ true`;
   });
 
   let saved;
-  await check('C1: an image saved while a call runs: its stale answer never resolves a call of the next VM', async () => {
-    const stale = outcome(ch().call('eval', '(Delay forMilliseconds: 1500) wait. \'STALE_FROM_SESSION_1\'', { timeoutMs: 10000 }));
+  await check('C1: an image saved while a call runs: the first call of the next VM finds its process terminated, and its stale answer never resolves a call', async () => {
+    const stale = outcome(ch().call('eval', '(Delay forSeconds: 30) wait. \'STALE_FROM_SESSION_1\'', { timeoutMs: 60000 }));
     await sleep(100);
     S.drv.feed('Smalltalk snapshot: true andQuit: false\n');
     saved = await S.save();
     await S.waitOut(/st> $/);
-    assert(await stale === 'ok:"STALE_FROM_SESSION_1"', 'session 1 ' + (await stale));
     await S.quit();
+    assert(await stale === 'VMExitedError', 'session 1 ' + (await stale));
     S = await boot(saved);
-    const t = now();
-    const first = await outcome(ch().call('sleep', 2500, { timeoutMs: 8000 }));
-    console.log(`#   the first call of the next VM: ${first} after ${(now() - t).toFixed(0)} ms`);
-    assert(first === 'ok:2500', 'the first call of the next VM: ' + first);
-    assert(S.drv.channel.opened === 1, 'opened ' + S.drv.channel.opened + ' times');
-    const calls = (await ch().call('processes', null, T)).filter(p => /^WebChannel call/.test(p[0]));
+    // the first calls of the next VM: the startUp: of its session terminates
+    // the stale process (from a process of its own, at once)
+    let calls;
+    for (let i = 0; i < 10; i++) {
+      calls = (await ch().call('processes', null, T)).filter(p => /^WebChannel call/.test(p[0]));
+      if (!calls.length) break;
+      await sleep(100);
+    }
     assert(calls.length === 0, 'stale processes ' + JSON.stringify(calls));
+    const first = await outcome(ch().call('eval', '(Delay forMilliseconds: 1500) wait. 1500', { timeoutMs: 8000 }));
+    assert(first === 'ok:1500', 'a call of the next VM: ' + first);
+    assert(S.drv.channel.opened === 1, 'opened ' + S.drv.channel.opened + ' times');
   });
 
-  await check('C1: an image saved by a call: the call does not answer the next VM; built-in handlers are the site\'s, the user\'s stay', async () => {
+  await check('C1 + review SEM-3: an image saved by a call: the call does not answer the next VM; the user\'s handlers stay, under built-in names too, a built-in removed stays removed, the built-ins of before go', async () => {
     assert(await ch().call('eval', `WebChannel at: 'mine' put: [ :a | 'mine' ].
+      WebChannel at: 'sleep' put: [ :ms | 'my own sleep' ].
       WebChannel at: 'old-builtin' put: [ :a | 'old' ].
       (WebChannel classVarNamed: #Builtins) add: 'old-builtin'.
       WebChannel removeHandler: 'stats'.
@@ -299,12 +449,34 @@ true`;
     assert(await saver === 'ok:"saved"', 'the saving call ' + (await saver));
     await S.quit();
     S = await boot(files);
-    const first = await outcome(ch().call('sleep', 1000, { timeoutMs: 8000 }));
-    assert(first === 'ok:1000', 'the first call of the next VM: ' + first);
+    const first = await outcome(ch().call('eval', '(Delay forMilliseconds: 1000) wait. #first', { timeoutMs: 8000 }));
+    assert(first === 'ok:"first"', 'the first call of the next VM: ' + first);
     assert(S.drv.channel.opened === 1, 'opened ' + S.drv.channel.opened + ' times');
     assert(await ch().call('mine', null, T) === 'mine', 'the user\'s handler');
+    assert(await ch().call('sleep', 1, T) === 'my own sleep', 'the user\'s sleep');
+    await rejects(ch().call('stats', null, T), 'NoHandler');
     await rejects(ch().call('old-builtin', null, T), 'NoHandler');
-    assert((await ch().call('stats', null, T)).running === 0, 'stats, a built-in, back');
+    assert(await ch().call('ping-fork', 3, T) === 3, 'a built-in');
+  });
+
+  await check('review F2: a #now handler that saves the image: the next VM boots it, answers, runs the REPL, with one dispatcher', async () => {
+    assert(await ch().call('eval', `WebChannel at: 'save-now' mode: #now put: [ :a | Smalltalk snapshot: true andQuit: false. #saved ]. true`, T) === true, 'registered');
+    const saver = outcome(ch().call('save-now', null, { timeoutMs: 15000 }));
+    const files = await S.save();
+    assert(await saver === 'ok:"saved"', 'the saving call ' + (await saver));
+    assert(await ch().call('ping', 1, T) === 1, 'ping in the session that saved');
+    await S.quit();
+    S = await boot(Object.assign({ ms: 20000 }, files));
+    assert(await ch().call('ping', 2, T) === 2, 'ping');
+    assert(await ch().call('eval', '3 + 4', T) === 7, 'eval');
+    assert((await S.repl('1 + 1')).trim() === '2', 'the REPL');
+    let dispatchers;
+    for (let i = 0; i < 10; i++) {
+      dispatchers = (await ch().call('processes', null, T)).filter(p => p[0] === 'WebChannel dispatcher');
+      if (dispatchers.length === 1) break;
+      await sleep(100);
+    }
+    assert(dispatchers.length === 1, 'dispatchers ' + JSON.stringify(dispatchers));
     await S.quit();
   });
 

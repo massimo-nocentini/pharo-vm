@@ -8,13 +8,19 @@
  on the semaphore, and never polls.
 
  A message is a record: a header that the host writes (kind, format, origin, id; see
- web-channel.js), then the call, JSON in format 0: {""op"": name, ""args"": anything}.
+ web-channel.js), then the call, strict JSON in format 0: {""op"": name, ""args"": anything},
+ the op first (as channel-client.js sends it), so that the dispatcher reads the op only
+ and the process of the call reads the arguments.  WebChannelJSON reads it: JSON and
+ nothing else (no STON: no class is instantiated), at most 512 deep.  The dispatcher reads
+ at most 64 KiB itself (maxNowBytes): a #now call, or a call whose op does not come first.
  The answer is JSON too, with a status: 0 the value; 1 the error that the handler raised
  ({""error"": class name, ""message"": text}), or that its process was terminated
- (ProcessTerminated); 2 a request that is not a JSON call; 3 no handler of that name for
- that origin; 4 the channel's own refusal ({""error"": BusyError or SerializationError,
- ""message"": text}).  A value that is not JSON is a SerializationError, never a string in
- its place: only the handler eval answers the printString of such a value.
+ (ProcessTerminated); 2 a request that is not a JSON call (BadRequest); 3 no handler of
+ that name for that origin; 4 the channel's own refusal ({""error"": BusyError,
+ TooLargeError or SerializationError, ""message"": text}).  A value that is not JSON is a
+ SerializationError, never a string in its place: only the handler eval answers the
+ printString of such a value.  Every call gets exactly one answer: what cannot be encoded
+ (a lone surrogate, say) is sanitized, or answered with a constant SerializationError.
 
  A handler is a one-argument block, registered under a name with a mode and the origins
  it serves (#page, the page or node; #vm, another VM, once there is a mailbox: the host
@@ -25,23 +31,31 @@
           (or a timeout of the caller) terminates;
    #ui    it runs in the UI process, deferred to the next cycle of the world; in a
           headless image (Console, Notebook) as #fork.
- At most MaxRunning #fork and #ui calls run at once, and MaxWaiting more wait for their
- turn in the image; past that, a call is refused (BusyError).  #now calls never wait for
- them.  Stop leaves the channel alone (the dispatcher and the calls' processes): callers
- cancel their own calls.
+ A #fork or #ui call reads its arguments, runs its handler and encodes its answer in its
+ own process, then posts itself to the dispatcher (a WaitfreeQueue, and a signal of the
+ semaphore), which alone does the bookkeeping of the calls and answers them: no process
+ ever changes its priority.  At most MaxRunning #fork and #ui calls run at once, and
+ MaxWaiting more wait for their turn in the image; past that, a call is refused
+ (BusyError).  #now calls never wait for them.  A cancel terminates the process of a call
+ from a process of its own at userSchedulingPriority (WebChannel cancel), never in the
+ dispatcher: a cleanup of the call that waits keeps nothing else waiting.  Stop leaves the
+ channel alone (the dispatcher and the calls' processes): callers cancel their own calls.
 
  Every opening of the channel has an epoch (primitiveChannelOpen answers it), which the
  answers carry: an image saved while calls ran forgets them in the startUp: of its next
- session (and terminates their processes), and the host ignores an answer of another
- epoch.
+ session (and terminates their processes, but the one that saved the image), and the host
+ ignores an answer of another epoch.
 
  It files in with Pharo 12 and Pharo 15 (every method has a methodsFor: section of its
- own, as in web-repl.st), ASCII only.  An image that saved it opens the channel again from
- its startUp:; the file-in at boot then only gives the dispatcher the code just filed in
- (WebChannel boot)."
+ own, as in web-repl.st), ASCII only.  The loader that vm-driver.js writes next to this
+ file (its option channel) files it in only when the image has not got this text of it
+ (stamp: of its bytes), else only opens the channel (WebChannel boot): a saved image, and an image of
+ the site, which prepare-web-image.st prepared with it, compile nothing at boot.  An
+ image that has it opens the channel from its startUp:; boot then gives the dispatcher
+ the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Calls. #Waiting. #RunningCount. #MaxRunning. #MaxWaiting. #Counts }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ (Smalltalk at: #WebChannel) classVarNames asSet = shared asSet ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -49,21 +63,29 @@ shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Bu
 			package: 'WebChannel') install ]!
 
 | slots |
-slots := #(#id #epoch #mode #block #args #process #state).
+slots := #(#id #epoch #mode #block #args #record #argsAt #process #state #answer).
 ((Smalltalk hasClassNamed: #WebChannelCall) and: [ (Smalltalk at: #WebChannelCall) instVarNames asArray = slots ])
 	ifFalse: [
 		(Object << #WebChannelCall
 			slots: slots;
 			package: 'WebChannel') install ]!
 
+| slots |
+slots := #(#string #position #depth).
+((Smalltalk hasClassNamed: #WebChannelJSON) and: [ (Smalltalk at: #WebChannelJSON) instVarNames asArray = slots ])
+	ifFalse: [
+		(Object << #WebChannelJSON
+			slots: slots;
+			package: 'WebChannel') install ]!
+
 !WebChannelCall methodsFor: 'initialization'!
-id: anInteger epoch: anEpoch mode: aSymbol block: aBlock args: anObject
+id: anInteger epoch: anEpoch mode: aSymbol block: aBlock
 
 	id := anInteger.
 	epoch := anEpoch.
 	mode := aSymbol.
 	block := aBlock.
-	args := anObject.
+	argsAt := 0.
 	state := #new! !
 
 !WebChannelCall methodsFor: 'accessing'!
@@ -82,19 +104,41 @@ mode
 	^ mode! !
 
 !WebChannelCall methodsFor: 'accessing'!
-mode: aSymbol
-
-	mode := aSymbol! !
-
-!WebChannelCall methodsFor: 'accessing'!
 block
 
 	^ block! !
 
 !WebChannelCall methodsFor: 'accessing'!
 args
+	"The arguments, once read (see #record:argsAt:)"
 
 	^ args! !
+
+!WebChannelCall methodsFor: 'accessing'!
+args: anObject
+
+	args := anObject.
+	record := nil.
+	argsAt := 0! !
+
+!WebChannelCall methodsFor: 'accessing'!
+record: aByteArray argsAt: anInteger
+	"The arguments are the bytes of aByteArray from anInteger on, not read yet: the value of
+	 args, then the rest of the call (see WebChannelJSON>>#parseRestOfCall)"
+
+	record := aByteArray.
+	argsAt := anInteger! !
+
+!WebChannelCall methodsFor: 'accessing'!
+readArgs
+	"Read the arguments that the dispatcher did not read (in the process of the call)"
+
+	| text |
+	argsAt = 0 ifTrue: [ ^ args ].
+	text := WebChannel stringOfUtf8: record from: argsAt.
+	record := nil.
+	argsAt := 0.
+	^ args := (WebChannelJSON on: text) parseRestOfCall! !
 
 !WebChannelCall methodsFor: 'accessing'!
 process
@@ -109,7 +153,9 @@ process: aProcess
 
 !WebChannelCall methodsFor: 'accessing'!
 state
-	"#new, #waiting (for a turn), #running, #done (answered) or #cancelled (nobody waits)"
+	"#new, #waiting (for a turn), #running, #done (answered), #cancelled (by its caller: it
+	 still catches its errors, and nobody hears its answer) or #forgotten (in a new session,
+	 or when the channel closed: it catches nothing, see WebChannel class>>#forgetCalls)"
 
 	^ state! !
 
@@ -118,25 +164,330 @@ state: aSymbol
 
 	state := aSymbol! !
 
+!WebChannelCall methodsFor: 'accessing'!
+answer
+	"status -> the bytes of the answer, once encoded (by the process of the call)"
+
+	^ answer! !
+
+!WebChannelCall methodsFor: 'accessing'!
+answer: anAssociation
+
+	answer := anAssociation! !
+
+!WebChannelJSON class methodsFor: 'instance creation'!
+on: aString
+
+	^ self new setString: aString! !
+
+!WebChannelJSON class methodsFor: 'reading'!
+parse: aString
+	"The value of aString, JSON and nothing after it; an Error when it is not"
+
+	^ (self on: aString) parseDocument! !
+
+!WebChannelJSON class methodsFor: 'reading'!
+maxDepth
+	"How deep arrays and objects may nest"
+
+	^ 512! !
+
+!WebChannelJSON class methodsFor: 'reading'!
+specials
+	"The characters that end a plain run of a string: control characters, the quote and the
+	 backslash (a map of ByteString class>>#findFirstInString:inSet:startingAt:)"
+
+	| map |
+	map := ByteArray new: 256.
+	1 to: 32 do: [ :i | map at: i put: 1 ].
+	map at: 35 put: 1.
+	map at: 93 put: 1.
+	^ map! !
+
+!WebChannelJSON methodsFor: 'initialization'!
+setString: aString
+
+	string := aString.
+	position := 1.
+	depth := 0! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseDocument
+
+	| value |
+	value := self parseValue.
+	self skipSpace.
+	position <= string size ifTrue: [ self fail: 'more after the value' ].
+	^ value! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseRestOfCall
+	"The value of args, then the members after it (each key once, never op or args again),
+	 the end of the object and nothing after it"
+
+	| value keys |
+	value := self parseValue.
+	keys := Set new.
+	[ self skipSpace. self peekIs: $, ] whileTrue: [
+		| key |
+		position := position + 1.
+		self skipSpace.
+		(self peekIs: $") ifFalse: [ self fail: 'a key is a string' ].
+		key := self parseString.
+		((#('op' 'args') includes: key) or: [ keys includes: key ]) ifTrue: [ self fail: 'the key ' , key printString , ' twice' ].
+		keys add: key.
+		self expect: $:.
+		self parseValue ].
+	self expect: $}.
+	self skipSpace.
+	position <= string size ifTrue: [ self fail: 'more after the call' ].
+	^ value! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseValue
+
+	| c |
+	self skipSpace.
+	position > string size ifTrue: [ ^ self fail: 'a value is missing' ].
+	c := string at: position.
+	c = ${ ifTrue: [ ^ self parseObject ].
+	c = $[ ifTrue: [ ^ self parseArray ].
+	c = $" ifTrue: [ ^ self parseString ].
+	(c = $- or: [ c between: $0 and: $9 ]) ifTrue: [ ^ self parseNumber ].
+	(self skip: 'true') ifTrue: [ ^ true ].
+	(self skip: 'false') ifTrue: [ ^ false ].
+	(self skip: 'null') ifTrue: [ ^ nil ].
+	^ self fail: 'not JSON'! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseObject
+
+	| dictionary |
+	self enter.
+	position := position + 1.
+	dictionary := Dictionary new.
+	self skipSpace.
+	(self peekIs: $}) ifFalse: [
+		[	| key |
+			self skipSpace.
+			(self peekIs: $") ifFalse: [ self fail: 'a key is a string' ].
+			key := self parseString.
+			self expect: $:.
+			dictionary at: key put: self parseValue.
+			self skipSpace.
+			self peekIs: $, ] whileTrue: [ position := position + 1 ] ].
+	self expect: $}.
+	depth := depth - 1.
+	^ dictionary! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseArray
+
+	| elements |
+	self enter.
+	position := position + 1.
+	elements := OrderedCollection new.
+	self skipSpace.
+	(self peekIs: $]) ifFalse: [
+		[	elements addLast: self parseValue.
+			self skipSpace.
+			self peekIs: $, ] whileTrue: [ position := position + 1 ] ].
+	self expect: $].
+	depth := depth - 1.
+	^ elements asArray! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseString
+	"At the opening quote"
+
+	| out stop c |
+	position := position + 1.
+	[	stop := self nextSpecial.
+		stop = 0 ifTrue: [ self fail: 'a string without its end' ].
+		c := string at: stop.
+		c = $" ifTrue: [
+			| run |
+			run := string copyFrom: position to: stop - 1.
+			position := stop + 1.
+			^ out ifNil: [ run ] ifNotNil: [ out nextPutAll: run; contents ] ].
+		c = $\ ifFalse: [ self fail: 'a control character in a string' ].
+		out ifNil: [ out := WriteStream on: (String new: stop - position + 16) ].
+		out nextPutAll: (string copyFrom: position to: stop - 1).
+		position := stop + 1.
+		self parseEscapeOn: out ] repeat! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseEscapeOn: aStream
+
+	| c code low |
+	position > string size ifTrue: [ self fail: 'a string without its end' ].
+	c := string at: position.
+	position := position + 1.
+	c = $u ifFalse: [
+		| i |
+		i := '"\/bfnrt' indexOf: c.
+		i = 0 ifTrue: [ self fail: 'an escape that JSON has not' ].
+		^ aStream nextPut: ({ $". $\. $/. Character value: 8. Character value: 12. Character value: 10. Character value: 13. Character value: 9 } at: i) ].
+	code := self parseHex.
+	(code between: 16rD800 and: 16rDBFF) ifTrue: [
+		(position + 5 <= string size and: [ (string at: position) = $\ and: [ (string at: position + 1) = $u ] ]) ifTrue: [
+			| here |
+			here := position.
+			position := position + 2.
+			low := self parseHex.
+			(low between: 16rDC00 and: 16rDFFF)
+				ifTrue: [ code := 16r10000 + ((code - 16rD800) bitShift: 10) + (low - 16rDC00) ]
+				ifFalse: [ position := here ] ] ].
+	aStream nextPut: (Character value: code)! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseHex
+
+	| code |
+	position + 3 > string size ifTrue: [ self fail: 'an escape \u without its 4 digits' ].
+	code := 0.
+	position to: position + 3 do: [ :i |
+		| d |
+		d := '0123456789abcdef' indexOf: (string at: i) asLowercase.
+		d = 0 ifTrue: [ self fail: 'an escape \u without its 4 digits' ].
+		code := code * 16 + d - 1 ].
+	position := position + 4.
+	^ code! !
+
+!WebChannelJSON methodsFor: 'reading'!
+parseNumber
+	"-?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?: an Integer, or a Float when it has a
+	 fraction or an exponent.  At most 1000 digits, an exponent of at most 400"
+
+	| negative mantissa digits fraction exponent exponentNegative |
+	negative := self peekIs: $-.
+	negative ifTrue: [ position := position + 1 ].
+	(position <= string size and: [ (string at: position) between: $0 and: $9 ]) ifFalse: [ self fail: 'a number without digits' ].
+	digits := self digits.
+	(digits size > 1 and: [ digits first = $0 ]) ifTrue: [ self fail: 'a number with a leading 0' ].
+	fraction := ''.
+	(self peekIs: $.) ifTrue: [
+		position := position + 1.
+		fraction := self digits.
+		fraction isEmpty ifTrue: [ self fail: 'a fraction without digits' ] ].
+	exponent := nil.
+	((self peekIs: $e) or: [ self peekIs: $E ]) ifTrue: [
+		position := position + 1.
+		exponentNegative := self peekIs: $-.
+		(exponentNegative or: [ self peekIs: $+ ]) ifTrue: [ position := position + 1 ].
+		exponent := self digits.
+		exponent isEmpty ifTrue: [ self fail: 'an exponent without digits' ].
+		exponent size > 3 ifTrue: [ self fail: 'an exponent out of range' ].
+		exponent := exponent asNumber.
+		exponentNegative ifTrue: [ exponent := exponent negated ] ].
+	digits size + fraction size > 1000 ifTrue: [ self fail: 'a number of more than 1000 digits' ].
+	mantissa := (digits , fraction) asNumber.
+	(fraction isEmpty and: [ exponent isNil ]) ifTrue: [ ^ negative ifTrue: [ mantissa negated ] ifFalse: [ mantissa ] ].
+	exponent := (exponent ifNil: [ 0 ]) - fraction size.
+	exponent > 400 ifTrue: [ self fail: 'a number out of range' ].
+	mantissa := mantissa = 0
+		ifTrue: [ 0.0 ]
+		ifFalse: [
+			exponent < -400
+				ifTrue: [ 0.0 ]
+				ifFalse: [
+					exponent >= 0
+						ifTrue: [ (mantissa * (10 raisedTo: exponent)) asFloat ]
+						ifFalse: [ (mantissa / (10 raisedTo: exponent negated)) asFloat ] ] ].
+	^ negative ifTrue: [ mantissa negated ] ifFalse: [ mantissa ]! !
+
+!WebChannelJSON methodsFor: 'reading'!
+digits
+
+	| start |
+	start := position.
+	[ position <= string size and: [ (string at: position) between: $0 and: $9 ] ] whileTrue: [ position := position + 1 ].
+	^ string copyFrom: start to: position - 1! !
+
+!WebChannelJSON methodsFor: 'private'!
+nextSpecial
+	"The index of the next quote, backslash or control character from position on, 0 when
+	 there is none"
+
+	string isByteString ifTrue: [
+		^ ByteString findFirstInString: string inSet: self class specials startingAt: position ].
+	position to: string size do: [ :i |
+		| c |
+		c := string at: i.
+		(c = $" or: [ c = $\ or: [ c asInteger < 32 ] ]) ifTrue: [ ^ i ] ].
+	^ 0! !
+
+!WebChannelJSON methodsFor: 'private'!
+enter
+
+	depth := depth + 1.
+	depth > self class maxDepth ifTrue: [
+		self fail: 'arrays and objects nested deeper than ' , self class maxDepth printString ]! !
+
+!WebChannelJSON methodsFor: 'private'!
+skipSpace
+
+	| c |
+	[ position <= string size and: [
+		c := (string at: position) asInteger.
+		c = 32 or: [ c = 10 or: [ c = 13 or: [ c = 9 ] ] ] ] ] whileTrue: [ position := position + 1 ]! !
+
+!WebChannelJSON methodsFor: 'private'!
+peekIs: aCharacter
+
+	^ position <= string size and: [ (string at: position) = aCharacter ]! !
+
+!WebChannelJSON methodsFor: 'private'!
+skip: aWord
+
+	(position + aWord size - 1 <= string size and: [
+		(string copyFrom: position to: position + aWord size - 1) = aWord ]) ifFalse: [ ^ false ].
+	position := position + aWord size.
+	^ true! !
+
+!WebChannelJSON methodsFor: 'private'!
+expect: aCharacter
+
+	self skipSpace.
+	(self peekIs: aCharacter) ifFalse: [ self fail: aCharacter asString , ' expected' ].
+	position := position + 1! !
+
+!WebChannelJSON methodsFor: 'private'!
+fail: aString
+
+	^ self error: aString , ' (at ' , position printString , ')'! !
+
 !WebChannel class methodsFor: 'running'!
 start
 	"Open the channel, or open it again: at the first boot of an image, and in the startUp: of
 	 every new session.  The calls of before are forgotten (see forgetCalls), and the built-in
-	 handlers registered again.  Answer whether the host has a channel"
+	 handlers registered again.  The host gets the new semaphore before the old one is
+	 unregistered (no late signal reaches an index used again, see host-events.js), and
+	 rejects the calls that the image took before (ChannelClosedError).  Answer whether the
+	 host has a channel"
 
-	| semaphore index epoch |
-	self close.
+	| semaphore index epoch old |
+	self retire.
+	Epoch := nil.
+	OpenSession := nil.
 	self registerDefaults.
 	MaxRunning ifNil: [ MaxRunning := 64 ].
 	MaxWaiting ifNil: [ MaxWaiting := 10000 ].
 	Counts := Dictionary new.
+	Wakes := 0.
 	self registerStartUp.
+	old := ChannelSemaphore.
+	ChannelSemaphore := nil.
 	semaphore := Semaphore new.
 	index := Smalltalk registerExternalObject: semaphore.
 	epoch := self primOpen: index.
 	(epoch isInteger and: [ epoch > 0 ]) ifFalse: [
 		Smalltalk unregisterExternalObject: semaphore.
+		old ifNotNil: [
+			self primOpen: 0.
+			Smalltalk unregisterExternalObject: old ].
 		^ false ].
+	old ifNotNil: [ Smalltalk unregisterExternalObject: old ].
 	ChannelSemaphore := semaphore.
 	Epoch := epoch.
 	OpenSession := Smalltalk session.
@@ -145,8 +496,9 @@ start
 
 !WebChannel class methodsFor: 'running'!
 boot
-	"The file-in at every boot ends here: open the channel, unless the startUp: of this session
-	 did; then a new dispatcher runs the code just filed in, and the calls go on"
+	"The loader ends here at every boot, and so does the file-in: open the channel, unless the
+	 startUp: of this session did; then a new dispatcher runs the code there is, and the calls
+	 go on"
 
 	(OpenSession == Smalltalk session and: [ ChannelSemaphore notNil ]) ifFalse: [ ^ self start ].
 	self registerDefaults.
@@ -162,14 +514,11 @@ stop
 !WebChannel class methodsFor: 'running'!
 close
 	"Stop the dispatcher, forget the calls and close the channel: the host rejects the calls
-	 that the image took.  The semaphore is unregistered after the channel is closed, so that
-	 no late signal reaches an index used again (see host-events.js)"
+	 that the image took, and those that come until it opens the channel again
+	 (ChannelClosedError).  The semaphore is unregistered after the channel is closed, so
+	 that no late signal reaches an index used again (see host-events.js)"
 
-	| dispatcher |
-	dispatcher := Dispatcher.
-	Dispatcher := nil.
-	(dispatcher notNil and: [ dispatcher ~~ Processor activeProcess ]) ifTrue: [ dispatcher terminate ].
-	self forgetCalls.
+	self retire.
 	Epoch := nil.
 	OpenSession := nil.
 	ChannelSemaphore ifNotNil: [ :old |
@@ -178,24 +527,52 @@ close
 		Smalltalk unregisterExternalObject: old ]! !
 
 !WebChannel class methodsFor: 'running'!
+retire
+	"Stop the dispatcher and forget the calls.  A dispatcher that saves the image (a #now
+	 handler that saved it) is left alone: it goes on in the next session, where it only
+	 ends its call, sees another dispatcher, and ends (see dispatchOn:)"
+
+	| dispatcher |
+	dispatcher := Dispatcher.
+	Dispatcher := nil.
+	(dispatcher notNil and: [ dispatcher ~~ Processor activeProcess and: [ (self isSaving: dispatcher) not ] ])
+		ifTrue: [ dispatcher terminate ].
+	self forgetCalls! !
+
+!WebChannel class methodsFor: 'running'!
 forgetCalls
-	"Nobody waits for the calls there are: terminate their processes, but the active one and one
-	 that saves the image.  SessionManager>>#snapshot:andQuit: saves in a process of its own,
-	 which runs the startUp: of the next session, while the process that asked for the save (a
-	 call that saved the image) waits for it, and then goes on with the session: the call ends
-	 unanswered (and catches nothing on its way, see #run:)"
+	"Nobody waits for the calls there are: terminate their processes (later, see
+	 terminateLater:), but the active one and one that saves the image.
+	 SessionManager>>#snapshot:andQuit: saves in a process of its own, which runs the startUp:
+	 of the next session, while the process that asked for the save (a call that saved the
+	 image) waits for it, and then goes on with the session: the call ends unanswered (and
+	 catches nothing on its way, see #run:)"
 
 	| calls |
 	calls := Calls.
 	Calls := Dictionary new.
 	Waiting := OrderedCollection new.
 	RunningCount := 0.
+	Finished := WaitfreeQueue new.
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
-		call state: #cancelled.
+		call state: #forgotten.
 		call process ifNotNil: [ :process |
 			(process == Processor activeProcess or: [ self isSaving: process ])
-				ifFalse: [ process terminate ] ] ]! !
+				ifFalse: [ self terminateLater: process ] ] ]! !
+
+!WebChannel class methodsFor: 'running'!
+terminateLater: aProcess
+	"Terminate aProcess from a process of its own at userSchedulingPriority: its unwind blocks
+	 run there, never in the dispatcher (nor in the startUp: of a session), and one that waits
+	 keeps only that process waiting"
+
+	| terminator |
+	terminator := [ aProcess isTerminated ifFalse: [ aProcess terminate ] ] newProcess.
+	terminator
+		priority: Processor userSchedulingPriority;
+		name: 'WebChannel cancel'.
+	terminator resume! !
 
 !WebChannel class methodsFor: 'running'!
 isSaving: aProcess
@@ -211,7 +588,7 @@ isSaving: aProcess
 !WebChannel class methodsFor: 'running'!
 spawnOn: aSemaphore
 	"A new dispatcher in place of the one there is, which waits on aSemaphore: terminating it
-	 loses no signal"
+	 loses no signal.  One that saves the image ends by itself (see retire)"
 
 	| old |
 	old := Dispatcher.
@@ -219,7 +596,8 @@ spawnOn: aSemaphore
 	Dispatcher
 		priority: self priority;
 		name: 'WebChannel dispatcher'.
-	(old notNil and: [ old ~~ Processor activeProcess ]) ifTrue: [ old terminate ].
+	(old notNil and: [ old ~~ Processor activeProcess and: [ (self isSaving: old) not ] ])
+		ifTrue: [ old terminate ].
 	Dispatcher resume! !
 
 !WebChannel class methodsFor: 'running'!
@@ -249,13 +627,62 @@ ownsProcess: aProcess
 	aProcess == Dispatcher ifTrue: [ ^ true ].
 	^ Calls notNil and: [ Calls anySatisfy: [ :call | call process == aProcess ] ]! !
 
+!WebChannel class methodsFor: 'running'!
+wake
+	"Have the dispatcher look at the calls again"
+
+	ChannelSemaphore ifNotNil: [ :semaphore | semaphore signal ]! !
+
+!WebChannel class methodsFor: 'loading'!
+load: aPath
+	"The loader of vm-driver.js asks first: when the image has the code of the file at aPath
+	 (its stamp), open the channel (boot) and answer true; false when the file must be filed
+	 in.  Never fails"
+
+	| bytes |
+	bytes := [ self bytesOfFile: aPath ] on: Error do: [ :error | error return: nil ].
+	bytes ifNil: [ ^ true ].
+	(self isStamped: bytes) ifFalse: [ ^ false ].
+	[ self boot ] on: Error do: [ :error | self report: error ].
+	^ true! !
+
+!WebChannel class methodsFor: 'loading'!
+stampFile: aPath
+	"The image has the code of the file at aPath, just filed in"
+
+	self stamp: (self bytesOfFile: aPath)! !
+
+!WebChannel class methodsFor: 'loading'!
+bytesOfFile: aPath
+
+	^ aPath asFileReference binaryReadStreamDo: [ :stream | stream upToEnd ]! !
+
+!WebChannel class methodsFor: 'loading'!
+stampOf: aByteArray
+	"What tells the bytes of web-channel.st that an image filed in from others (its size and
+	 its hash, which a ByteArray takes from its bytes)"
+
+	^ aByteArray size printString , '-' , aByteArray asByteArray hash printString! !
+
+!WebChannel class methodsFor: 'loading'!
+stamp: aByteArray
+	"The image has the code of web-channel.st, whose bytes are aByteArray (the loader of
+	 vm-driver.js and prepare-web-image.st, once they filed it in)"
+
+	Stamp := self stampOf: aByteArray! !
+
+!WebChannel class methodsFor: 'loading'!
+isStamped: aByteArray
+	"Whether the image has the code of web-channel.st, whose bytes are aByteArray, already"
+
+	^ Stamp notNil and: [ Stamp = (self stampOf: aByteArray) ]! !
+
 !WebChannel class methodsFor: 'settings'!
 maxRunning: anInteger
 	"How many #fork and #ui calls run at once (64 when not set)"
 
-	self exclusively: [
-		MaxRunning := anInteger max: 1.
-		Waiting ifNotNil: [ self launchWaiting ] ]! !
+	MaxRunning := anInteger max: 1.
+	self wake! !
 
 !WebChannel class methodsFor: 'settings'!
 maxWaiting: anInteger
@@ -265,16 +692,11 @@ maxWaiting: anInteger
 	MaxWaiting := anInteger max: 0! !
 
 !WebChannel class methodsFor: 'settings'!
-exclusively: aBlock
-	"Evaluate aBlock at the priority of the dispatcher at least, which therefore never sees the
-	 calls half changed (equal priorities do not preempt each other); the active process then goes
-	 on at its own priority"
+maxNowBytes
+	"The largest call that the dispatcher reads itself (a #now call, or one whose op does not
+	 come first): its JSON, in bytes"
 
-	| process priority |
-	process := Processor activeProcess.
-	priority := process priority.
-	priority < self priority ifTrue: [ process priority: self priority ].
-	^ aBlock ensure: [ process priority = priority ifFalse: [ process priority: priority ] ]! !
+	^ 65536! !
 
 !WebChannel class methodsFor: 'system startup'!
 startUp: isImageStarting
@@ -300,13 +722,14 @@ at: aName mode: aSymbol put: aBlock
 at: aName mode: aSymbol origins: anArray put: aBlock
 	"A handler of the calls named aName from the origins of anArray: #page (the page, node), #vm
 	 (another VM, once there is a mailbox).  aSymbol is #now, #fork or #ui (see the comment of
-	 the file)"
+	 the file).  A handler of the name of a built-in one stays the user's at the next boots"
 
 	aName isString ifFalse: [ ^ self error: 'the name of a handler is a string' ].
 	(#(#now #fork #ui) includes: aSymbol) ifFalse: [ ^ self error: 'the mode is #now, #fork or #ui' ].
 	(anArray allSatisfy: [ :each | #(#page #vm) includes: each ]) ifFalse: [
 		^ self error: 'the origins are #page and #vm' ].
 	Builtins ifNotNil: [ :names | names remove: aName asString ifAbsent: [ nil ] ].
+	Removed ifNotNil: [ :names | names remove: aName asString ifAbsent: [ nil ] ].
 	"a copy in place of the dictionary, which the dispatcher (above this process) never sees half
 	 changed"
 	Handlers := (Handlers ifNil: [ Dictionary new ] ifNotNil: [ :handlers | handlers copy ])
@@ -316,9 +739,12 @@ at: aName mode: aSymbol origins: anArray put: aBlock
 
 !WebChannel class methodsFor: 'handlers'!
 removeHandler: aName
+	"Remove the handler named aName: a built-in one stays removed at the next boots, until a
+	 handler of that name is registered again"
 
 	| handlers handler |
 	Builtins ifNotNil: [ :names | names remove: aName asString ifAbsent: [ nil ] ].
+	(Removed ifNil: [ Removed := Set new ]) add: aName asString.
 	Handlers ifNil: [ ^ nil ].
 	handlers := Handlers copy.
 	handler := handlers removeKey: aName asString ifAbsent: [ nil ].
@@ -331,22 +757,38 @@ handlerNames
 	^ Handlers ifNil: [ #() ] ifNotNil: [ :handlers | handlers keys asSortedCollection asArray ]! !
 
 !WebChannel class methodsFor: 'handlers'!
-registerDefaults
-	"The built-in handlers, again at every boot: an image saved with the built-in handlers of
-	 before gets the site's, and keeps the handlers of its own"
+defaults
+	"The built-in handlers: name -> {mode. origins. block}"
 
-	Builtins ifNotNil: [ :names |
-		Builtins := nil.
-		names do: [ :name | self removeHandler: name ] ].
-	self
-		at: 'ping' mode: #now origins: #(#page #vm) put: [ :args | args ];
-		at: 'ping-fork' mode: #fork origins: #(#page #vm) put: [ :args | args ];
-		at: 'ping-ui' mode: #ui origins: #(#page #vm) put: [ :args | args ];
-		at: 'eval' mode: #fork origins: #(#page) put: [ :source | self evaluate: source ];
-		at: 'sleep' mode: #fork put: [ :ms | (Delay forMilliseconds: ms) wait. ms ];
-		at: 'stats' mode: #now put: [ :args | self stats ];
-		at: 'processes' mode: #now put: [ :args | self processes ].
-	Builtins := #('ping' 'ping-fork' 'ping-ui' 'eval' 'sleep' 'stats' 'processes') asSet! !
+	^ Dictionary new
+		at: 'ping' put: { #now. #(#page #vm). [ :args | args ] };
+		at: 'ping-fork' put: { #fork. #(#page #vm). [ :args | args ] };
+		at: 'ping-ui' put: { #ui. #(#page #vm). [ :args | args ] };
+		at: 'eval' put: { #fork. #(#page). [ :source | self evaluate: source ] };
+		at: 'sleep' put: { #fork. #(#page). [ :ms | (Delay forMilliseconds: ms) wait. ms ] };
+		at: 'stats' put: { #now. #(#page). [ :args | self stats ] };
+		at: 'processes' put: { #now. #(#page). [ :args | self processes ] };
+		yourself! !
+
+!WebChannel class methodsFor: 'handlers'!
+registerDefaults
+	"The built-in handlers, again at every boot, in one table that replaces the one there is (the
+	 dispatcher never sees one without them): an image saved with the built-in handlers of before
+	 gets the site's, and keeps the handlers of its own, under the name of a built-in one too,
+	 and the built-in ones it removed stay removed"
+
+	| handlers builtins old removed |
+	handlers := Handlers ifNil: [ Dictionary new ] ifNotNil: [ :table | table copy ].
+	old := Builtins ifNil: [ #() ].
+	removed := Removed ifNil: [ #() ].
+	builtins := Set new.
+	old do: [ :name | handlers removeKey: name ifAbsent: [ nil ] ].
+	self defaults keysAndValuesDo: [ :name :handler |
+		((removed includes: name) or: [ (handlers includesKey: name) ]) ifFalse: [
+			handlers at: name put: handler.
+			builtins add: name ] ].
+	Builtins := builtins.
+	Handlers := handlers! !
 
 !WebChannel class methodsFor: 'handlers'!
 evaluate: source
@@ -365,6 +807,7 @@ stats
 		at: 'maxRunning' put: MaxRunning;
 		at: 'maxWaiting' put: MaxWaiting;
 		at: 'counts' put: Counts copy;
+		at: 'wakes' put: Wakes;
 		yourself! !
 
 !WebChannel class methodsFor: 'handlers'!
@@ -376,31 +819,38 @@ processes
 
 !WebChannel class methodsFor: 'dispatching'!
 dispatchOn: aSemaphore
-	"Take every message there is, then wait for the next one.  Should this process end anyway
-	 (a #now handler that terminates it, say), another takes its place"
+	"Take every message and every finished call there is, then wait for the next one, as long
+	 as this process is the dispatcher.  Should it end anyway (a #now handler that terminates
+	 it, say), another takes its place"
 
 	| me |
 	me := Processor activeProcess.
-	[ [	self drain.
-		aSemaphore wait ] repeat ]
+	[ [ Dispatcher == me ] whileTrue: [
+		self drain: me.
+		Dispatcher == me ifTrue: [
+			aSemaphore wait.
+			Wakes := (Wakes ifNil: [ 0 ]) + 1 ] ] ]
 		ensure: [
 			Dispatcher == me ifTrue: [
 				Dispatcher := nil.
 				self spawnOn: aSemaphore ] ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
-drain
-	"Take every message there is: the host signals again only once the image found none"
+drain: me
+	"Answer the calls that ended, take every message there is (the host signals again only once
+	 the image found none), and launch the calls that wait, while there is room"
 
 	| record |
-	[ (record := self primNext: false) notNil ] whileTrue: [
-		record == #retry ifFalse: [ self safelyTake: record ] ]! !
+	[	self safely: [ self takeFinished ].
+		Dispatcher == me and: [ (record := self primNext: false) notNil ] ] whileTrue: [
+			record == #retry ifFalse: [ self safely: [ self take: record ] ] ].
+	self safely: [ self launchWaiting ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
-safelyTake: record
+safely: aBlock
 	"A failure of the channel's own code ends the message, never the dispatcher"
 
-	[ self take: record ]
+	aBlock
 		on: Exception
 		do: [ :exception |
 			(self passes: exception)
@@ -408,6 +858,14 @@ safelyTake: record
 				ifFalse: [
 					self report: exception.
 					exception return: nil ] ]! !
+
+!WebChannel class methodsFor: 'dispatching'!
+takeFinished
+	"Answer the #fork and #ui calls that ended"
+
+	| queue call |
+	queue := Finished ifNil: [ ^ self ].
+	[ (call := queue nextOrNil) notNil ] whileTrue: [ self end: call ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
 take: record
@@ -420,25 +878,36 @@ take: record
 	id := (record at: 5) + ((record at: 6) bitShift: 8) + ((record at: 7) bitShift: 16) + ((record at: 8) bitShift: 24).
 	kind = 2 ifTrue: [ ^ self cancel: id ].
 	kind = 1 ifTrue: [
-		^ self call: id format: (record at: 2) origin: (record at: 3) bytes: (record copyFrom: 9 to: record size) ]
+		^ self call: id format: (record at: 2) origin: (record at: 3) record: record ]
 	"3 and 4 are reserved (the answer of a call of the image, an event)"! !
 
 !WebChannel class methodsFor: 'dispatching'!
-call: id format: format origin: originByte bytes: bytes
+call: id format: format origin: originByte record: record
+	"Read the op (the arguments too when the op does not come first, or for a #now call), and
+	 run the call, or launch it, or have it wait for its turn"
 
-	| request op origin handler mode call |
+	| header request op origin handler mode call |
 	format = 0 ifFalse: [
 		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'the format ' , format printString , ' is unknown') ].
-	request := [ STONJSON fromString: bytes utf8Decoded ]
-		on: Error
-		do: [ :error | ^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: ((self describe: error) at: 'message')) ].
-	request isDictionary ifFalse: [
-		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'a call is a JSON object') ].
-	op := request at: 'op' ifAbsent: [ nil ].
-	op isString ifFalse: [
-		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'the op of a call is a string') ].
 	(Calls includesKey: id) ifTrue: [
 		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'a call with the id of another') ].
+	header := [ self headerOf: record ]
+		on: Error
+		do: [ :error | ^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: ((self describe: error) at: 'message')) ].
+	header
+		ifNil: [
+			record size - 8 > self maxNowBytes ifTrue: [
+				^ self refuse: id status: 4 value: (self problem: 'TooLargeError' text: 'a call of ' , (record size - 8) printString ,
+					' bytes whose op does not come first: more than ' , self maxNowBytes printString) ].
+			request := [ WebChannelJSON parse: (self stringOfUtf8: record from: 9) ]
+				on: Error
+				do: [ :error | ^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: ((self describe: error) at: 'message')) ].
+			request isDictionary ifFalse: [
+				^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'a call is a JSON object') ].
+			op := request at: 'op' ifAbsent: [ nil ] ]
+		ifNotNil: [ op := header first ].
+	op isString ifFalse: [
+		^ self refuse: id status: 2 value: (self problem: 'BadRequest' text: 'the op of a call is a string') ].
 	origin := #(#page #vm) at: originByte ifAbsent: [ nil ].
 	handler := Handlers at: op ifAbsent: [ nil ].
 	(handler isNil or: [ ((handler at: 2) includes: origin) not ]) ifTrue: [
@@ -446,8 +915,14 @@ call: id format: format origin: originByte bytes: bytes
 			(handler ifNil: [ '' ] ifNotNil: [ ' for this origin' ])) ].
 	mode := handler first.
 	(mode == #ui and: [ self isHeadless ]) ifTrue: [ mode := #fork ].
+	(mode == #now and: [ record size - 8 > self maxNowBytes ]) ifTrue: [
+		^ self refuse: id status: 4 value: (self problem: 'TooLargeError' text: 'a #now call of ' , (record size - 8) printString ,
+			' bytes: more than ' , self maxNowBytes printString) ].
 	Counts at: mode asString put: (Counts at: mode asString ifAbsent: [ 0 ]) + 1.
-	call := WebChannelCall new id: id epoch: Epoch mode: mode block: (handler at: 3) args: (request at: 'args' ifAbsent: [ nil ]).
+	call := WebChannelCall new id: id epoch: Epoch mode: mode block: (handler at: 3).
+	header
+		ifNil: [ call args: (request at: 'args' ifAbsent: [ nil ]) ]
+		ifNotNil: [ header second = 0 ifFalse: [ call record: record argsAt: header second ] ].
 	mode == #now ifTrue: [
 		call state: #running.
 		^ self run: call ].
@@ -460,6 +935,54 @@ call: id format: format origin: originByte bytes: bytes
 		ifFalse: [
 			call state: #waiting.
 			Waiting addLast: call ]! !
+
+!WebChannel class methodsFor: 'dispatching'!
+headerOf: record
+	"The op of a call {""op"": name, ""args"": ...} (the op first, as channel-client.js sends it),
+	 read from its bytes without reading the rest: {op. the index of the first byte of the value
+	 of args, or 0 when there are none}; nil when the call is not of that shape (WebChannelJSON
+	 then reads it all)"
+
+	| i end op |
+	i := self skipSpaceIn: record from: 9.
+	(i <= record size and: [ (record at: i) = 123 ]) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 1.
+	(self in: record at: i is: '"op"') ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 4.
+	(i <= record size and: [ (record at: i) = 58 ]) ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 1.
+	(i <= record size and: [ (record at: i) = 34 ]) ifFalse: [ ^ nil ].
+	end := i + 1.
+	[ end <= record size and: [ (record at: end) ~= 34 ] ] whileTrue: [
+		end := (record at: end) = 92 ifTrue: [ end + 2 ] ifFalse: [ end + 1 ] ].
+	end > record size ifTrue: [ ^ nil ].
+	op := WebChannelJSON parse: (self stringOfUtf8: (record copyFrom: i to: end) from: 1).
+	i := self skipSpaceIn: record from: end + 1.
+	i > record size ifTrue: [ ^ nil ].
+	(record at: i) = 125 ifTrue: [
+		(self skipSpaceIn: record from: i + 1) > record size ifFalse: [ ^ nil ].
+		^ { op. 0 } ].
+	(record at: i) = 44 ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 1.
+	(self in: record at: i is: '"args"') ifFalse: [ ^ nil ].
+	i := self skipSpaceIn: record from: i + 6.
+	(i <= record size and: [ (record at: i) = 58 ]) ifFalse: [ ^ nil ].
+	^ { op. i + 1 }! !
+
+!WebChannel class methodsFor: 'dispatching'!
+skipSpaceIn: bytes from: start
+
+	| i |
+	i := start.
+	[ i <= bytes size and: [ #(32 9 10 13) includes: (bytes at: i) ] ] whileTrue: [ i := i + 1 ].
+	^ i! !
+
+!WebChannel class methodsFor: 'dispatching'!
+in: bytes at: start is: aString
+
+	start + aString size - 1 > bytes size ifTrue: [ ^ false ].
+	aString doWithIndex: [ :c :k | (bytes at: start + k - 1) = c asInteger ifFalse: [ ^ false ] ].
+	^ true! !
 
 !WebChannel class methodsFor: 'dispatching'!
 isHeadless
@@ -488,6 +1011,7 @@ launchWaiting
 	"Run the calls that wait, while there is room (a call cancelled while it waited is skipped)"
 
 	| next |
+	Waiting ifNil: [ ^ self ].
 	[ RunningCount < MaxRunning and: [ Waiting notEmpty ] ] whileTrue: [
 		next := Waiting removeFirst.
 		next state == #waiting ifTrue: [ self launch: next ] ]! !
@@ -495,84 +1019,79 @@ launchWaiting
 !WebChannel class methodsFor: 'dispatching'!
 cancel: id
 	"The caller gave up (a cancel, a timeout): forget the call, which answers nobody, and
-	 terminate its process.  A #ui call that the UI process runs already goes on, unanswered"
+	 terminate its process (later, from a process of its own: terminateLater:).  A #ui call that
+	 the UI process runs already goes on, unanswered, and still catches its errors"
 
 	| call |
 	call := Calls removeKey: id ifAbsent: [ ^ self ].
 	call state == #running ifTrue: [ RunningCount := RunningCount - 1 ].
 	call state: #cancelled.
-	call process ifNotNil: [ :process |
-		process == Processor activeProcess ifFalse: [ process terminate ] ].
+	call process ifNotNil: [ :process | self terminateLater: process ].
 	self launchWaiting! !
 
 !WebChannel class methodsFor: 'dispatching'!
 run: aCall
-	"Evaluate the handler of aCall, and answer the call: the value, the error that the handler
-	 raised, or that its process was terminated.  Whatever happens, finish:status:value: does the
-	 bookkeeping"
+	"In the process of the call (#fork), the UI process (#ui) or the dispatcher (#now): read the
+	 arguments, evaluate the handler, encode the answer (the value, the error that the handler
+	 raised); then finish: hands it to the dispatcher, whatever happens (a process terminated
+	 answers ProcessTerminated)"
 
-	| value status |
+	| args value status |
 	aCall state == #running ifFalse: [ ^ self ].
-	[	value := [ aCall block cull: aCall args ]
-			on: Exception
-			do: [ :exception |
-				"a call forgotten (in the startUp: of the next session, for the process of a call that
-				 saved the image, in which the command line and the REPL then run) catches nothing"
-				((self passes: exception) or: [ aCall state ~~ #running ])
-					ifTrue: [ exception pass ]
-					ifFalse: [
-						status := 1.
-						exception return: (self describe: exception) ] ].
-		status ifNil: [ status := 0 ] ]
-		ensure: [ self finish: aCall status: status value: value ]! !
+	[	args := [ aCall readArgs ]
+			on: Error
+			do: [ :error |
+				status := 2.
+				error return: (self problem: 'BadRequest' text: ((self describe: error) at: 'message')) ].
+		status
+			ifNil: [
+				value := [ aCall block cull: args ]
+					on: Exception
+					do: [ :exception |
+						"a call forgotten (in the startUp: of the next session, for the process of a call
+						 that saved the image, in which the command line and the REPL may then run)
+						 catches nothing"
+						((self passes: exception) or: [ aCall state == #forgotten ])
+							ifTrue: [ exception pass ]
+							ifFalse: [
+								status := 1.
+								exception return: (self describe: exception) ] ].
+				status ifNil: [ status := 0 ] ]
+			ifNotNil: [ value := args ].
+		aCall answer: (self encode: value status: status) ]
+		ensure: [ self finish: aCall ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
-finish: aCall status: status value: anObject
-	"At the priority of the dispatcher (#exclusively:); the process (the UI process of a #ui call)
-	 then goes on at its own priority"
+finish: aCall
+	"Hand aCall to the dispatcher: a #now call is in it; a #fork or #ui call goes into Finished,
+	 and the dispatcher is woken.  Never fails"
 
-	self exclusively: [
-		[ self end: aCall status: status value: anObject ]
-			on: Exception
-			do: [ :exception |
-				(self passes: exception)
-					ifTrue: [ exception pass ]
-					ifFalse: [
-						self report: exception.
-						exception return: nil ] ] ]! !
+	aCall answer ifNil: [
+		aCall answer: 1 -> (self problemBytes: 'ProcessTerminated' text: 'the process of the call was terminated') ].
+	aCall mode == #now ifTrue: [ ^ self safely: [ self end: aCall ] ].
+	Finished ifNotNil: [ :queue | queue nextPut: aCall ].
+	self wake! !
 
 !WebChannel class methodsFor: 'dispatching'!
-end: aCall status: status value: anObject
-	"status nil: the process of the call ended without a value or an error"
+end: aCall
+	"In the dispatcher: answer aCall, unless it was cancelled or forgotten, or is of another
+	 epoch"
 
+	| answer |
+	aCall epoch = Epoch ifFalse: [ ^ self ].
 	aCall state == #running ifFalse: [ ^ self ].
 	aCall state: #done.
 	aCall mode == #now ifFalse: [
 		(Calls at: aCall id ifAbsent: [ nil ]) == aCall ifTrue: [ Calls removeKey: aCall id ].
 		RunningCount := RunningCount - 1 ].
-	status
-		ifNil: [ self reply: aCall status: 1 value: (self problem: 'ProcessTerminated' text: 'the process of the call was terminated') ]
-		ifNotNil: [ self reply: aCall status: status value: anObject ].
-	self launchWaiting! !
-
-!WebChannel class methodsFor: 'dispatching'!
-reply: aCall status: status value: anObject
-	"A value that is not JSON is refused, never replaced by its printString"
-
-	| bytes |
-	bytes := [ (STONJSON toString: anObject) utf8Encoded ]
-		on: Error
-		do: [ :error |
-			^ self primReply: aCall id epoch: aCall epoch status: 4 bytes: (STONJSON toString: (self
-				problem: 'SerializationError'
-				text: 'the answer, ' , (self printStringOf: anObject limitedTo: 100) , ', is not JSON: ' , ((self describe: error) at: 'message'))) utf8Encoded ].
-	^ self primReply: aCall id epoch: aCall epoch status: status bytes: bytes! !
+	answer := aCall answer.
+	self primReply: aCall id epoch: aCall epoch status: answer key bytes: answer value! !
 
 !WebChannel class methodsFor: 'dispatching'!
 refuse: id status: status value: aDictionary
 	"Answer the call id at once, of this epoch"
 
-	^ self primReply: id epoch: Epoch status: status bytes: (STONJSON toString: aDictionary) utf8Encoded! !
+	^ self primReply: id epoch: Epoch status: status bytes: (self problemBytes: (aDictionary at: 'error') text: (aDictionary at: 'message'))! !
 
 !WebChannel class methodsFor: 'dispatching'!
 problem: aName text: aString
@@ -587,9 +1106,9 @@ describe: anException
 	"{error: its class name, message: its text, never empty}"
 
 	| text |
-	text := [ anException messageText ] on: Error do: [ :error | error return: nil ].
+	text := [ anException messageText ] on: Exception do: [ :error | error return: nil ].
 	(text notNil and: [ text asString notEmpty ]) ifFalse: [
-		text := [ anException description ] on: Error do: [ :error | error return: nil ] ].
+		text := [ anException description ] on: Exception do: [ :error | error return: nil ] ].
 	(text notNil and: [ text asString notEmpty ]) ifFalse: [ text := anException class name ].
 	^ self problem: anException class name asString text: text asString! !
 
@@ -609,31 +1128,120 @@ report: anException
 
 	[ Stdio stderr
 		nextPutAll: 'WebChannel: ';
-		nextPutAll: anException description asString;
+		nextPutAll: (self sanitized: anException description asString);
 		lf;
 		flush ] on: Error do: [ :error | error return: nil ]! !
 
 !WebChannel class methodsFor: 'serializing'!
-jsonOrPrintString: anObject
-	"anObject when it is JSON, else its printString"
+encode: anObject status: status
+	"status -> the UTF-8 bytes of the JSON of anObject.  Never fails: a value that is not JSON is
+	 a SerializationError (status 4), an error whose text cannot be encoded is sanitized"
 
-	^ [ STONJSON toString: anObject. anObject ]
-		on: Error
-		do: [ :error | error return: (self printStringOf: anObject) ]! !
+	| reason |
+	(self jsonBytesOf: anObject ifNot: [ :text | reason := text. nil ]) ifNotNil: [ :bytes | ^ status -> bytes ].
+	status = 0 ifTrue: [
+		^ 4 -> (self problemBytes: 'SerializationError' text: 'the answer, ' , (self printStringOf: anObject limitedTo: 100) ,
+			', is not JSON: ' , reason) ].
+	^ status -> (self problemBytes: ([ anObject at: 'error' ] on: Error do: [ :error | error return: 'Error' ])
+		text: ([ anObject at: 'message' ] on: Error do: [ :error | error return: reason ]))! !
+
+!WebChannel class methodsFor: 'serializing'!
+jsonBytesOf: anObject ifNot: aBlock
+	"The UTF-8 bytes of the JSON of anObject, or the value of aBlock with the reason why not"
+
+	| reason bytes |
+	bytes := [ self utf8Of: (STONJSON toString: anObject) ]
+		on: Exception
+		do: [ :exception |
+			(self passes: exception)
+				ifTrue: [ exception pass ]
+				ifFalse: [
+					reason := (self describe: exception) at: 'message'.
+					exception return: nil ] ].
+	^ bytes ifNil: [ aBlock value: reason ]! !
+
+!WebChannel class methodsFor: 'serializing'!
+problemBytes: aName text: aString
+	"The JSON bytes of {error: aName, message: aString}, sanitized: never fails"
+
+	^ [ self utf8Of: (STONJSON toString: (self problem: (self sanitized: aName asString) text: (self sanitized: aString asString))) ]
+		on: Exception
+		do: [ :exception | exception return: '{"error":"SerializationError","message":"the answer cannot be encoded"}' asByteArray ]! !
+
+!WebChannel class methodsFor: 'serializing'!
+sanitized: aString
+	"aString with ? in place of what UTF-8 cannot encode: a surrogate, a code point beyond
+	 16r10FFFF"
+
+	^ [ aString isByteString
+		ifTrue: [ aString ]
+		ifFalse: [
+			aString collect: [ :c |
+				| code |
+				code := c asInteger.
+				((code between: 16rD800 and: 16rDFFF) or: [ code > 16r10FFFF ])
+					ifTrue: [ $? ]
+					ifFalse: [ c ] ] ] ]
+		on: Exception
+		do: [ :exception | exception return: 'a text that cannot be encoded' ]! !
+
+!WebChannel class methodsFor: 'serializing'!
+utf8Of: aString
+	"The UTF-8 bytes of aString: a copy when it is ASCII"
+
+	| bytes |
+	(aString isByteString and: [ (ByteString findFirstInString: aString inSet: self highBytes startingAt: 1) = 0 ]) ifTrue: [
+		bytes := ByteArray new: aString size.
+		bytes replaceFrom: 1 to: aString size with: aString startingAt: 1.
+		^ bytes ].
+	^ aString utf8Encoded! !
+
+!WebChannel class methodsFor: 'serializing'!
+stringOfUtf8: bytes from: start
+	"The text of the UTF-8 bytes from start on: a copy when they are ASCII"
+
+	| size string |
+	size := bytes size - start + 1.
+	string := ByteString new: (size max: 0).
+	size > 0 ifTrue: [ string replaceFrom: 1 to: size with: bytes startingAt: start ].
+	(ByteString findFirstInString: string inSet: self highBytes startingAt: 1) = 0 ifTrue: [ ^ string ].
+	^ (start = 1 ifTrue: [ bytes ] ifFalse: [ bytes copyFrom: start to: bytes size ]) utf8Decoded! !
+
+!WebChannel class methodsFor: 'serializing'!
+highBytes
+	"The bytes that are not ASCII (a map of ByteString class>>#findFirstInString:inSet:startingAt:)"
+
+	| map |
+	map := ByteArray new: 256.
+	129 to: 256 do: [ :i | map at: i put: 1 ].
+	^ map! !
+
+!WebChannel class methodsFor: 'serializing'!
+jsonOrPrintString: anObject
+	"anObject when it is JSON, else its printString (sanitized)"
+
+	(self jsonBytesOf: anObject ifNot: [ :reason | nil ]) ifNotNil: [ ^ anObject ].
+	^ self sanitized: (self printStringOf: anObject)! !
 
 !WebChannel class methodsFor: 'serializing'!
 printStringOf: anObject
 
 	^ [ anObject printString ]
-		on: Error
-		do: [ :error | error return: 'an object that cannot print itself' ]! !
+		on: Exception
+		do: [ :exception |
+			(self passes: exception)
+				ifTrue: [ exception pass ]
+				ifFalse: [ exception return: 'an object that cannot print itself' ] ]! !
 
 !WebChannel class methodsFor: 'serializing'!
 printStringOf: anObject limitedTo: anInteger
 
 	^ [ anObject printStringLimitedTo: anInteger ]
-		on: Error
-		do: [ :error | error return: 'an object that cannot print itself' ]! !
+		on: Exception
+		do: [ :exception |
+			(self passes: exception)
+				ifTrue: [ exception pass ]
+				ifFalse: [ exception return: 'an object that cannot print itself' ] ]! !
 
 !WebChannel class methodsFor: 'primitives'!
 primOpen: semaphoreIndex
@@ -662,6 +1270,7 @@ primReply: id epoch: epoch status: status bytes: aByteArray
 	<primitive: #primitiveChannelReply module: #WebHostPlugin>
 	^ false! !
 
-"The VM files this in at every boot (vm-driver.js, its option channel), as the first file of its
- st command: an error here must not keep the REPL, the kernel or the world from starting"
+"The VM files this in when the image has not got it (the loader of vm-driver.js, its option
+ channel), before the files of its st command: an error here must not keep the REPL, the
+ kernel or the world from starting"
 [ WebChannel boot ] on: Error do: [ :error | WebChannel report: error ]!

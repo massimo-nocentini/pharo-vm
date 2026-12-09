@@ -101,7 +101,7 @@ await check('C1: the epochs of two VMs differ; opening again rejects the calls t
   assert(new TextDecoder().decode((await queued).bytes) === 'Q', 'its answer');
 });
 
-await check('U6: closing rejects every call (ChannelClosedError); calls made after wait for the next opening', async () => {
+await check('U6 + review API-1: closing rejects every call (ChannelClosedError), and the calls made while closed at once; after the next opening they go through; before the first one they wait', async () => {
   const { ch } = fresh();
   ch.open(5);
   const taken = ch.call(bytes('t'));
@@ -112,12 +112,25 @@ await check('U6: closing rejects every call (ChannelClosedError); calls made aft
   await rejects(taken, 'ChannelClosedError');
   await rejects(queued, 'ChannelClosedError');
   assert(ch.pendingCount === 0, 'pending ' + ch.pendingCount);
-  const later = ch.call(bytes('later'));
-  assert(ch.nextSize() === -1, 'nothing taken while closed');
+  assert(ch.isClosed, 'isClosed');
+  await rejects(ch.call(bytes('while closed')), 'ChannelClosedError');
+  assert(ch.nextSize() === -1 && ch.pendingCount === 0, 'nothing queued while closed');
   const e = ch.open(6);
+  assert(!ch.isClosed, 'isClosed once open again');
+  const later = ch.call(bytes('later'));
   const [m] = ch.take();
   ch.reply(m.id, e, 0, bytes('ok'));
   assert((await later).status === 0, 'answered after the opening');
+  // never opened: a call waits for the first opening
+  const { ch: fresh2 } = fresh();
+  const early = fresh2.call(bytes('early'));
+  assert(!fresh2.isClosed && await settled(early) === 'pending', 'a call before the first opening');
+  fresh2.open(0);
+  assert(!fresh2.isClosed && await settled(early) === 'pending', 'a close before any opening closes nothing');
+  const e2 = fresh2.open(7);
+  const [m2] = fresh2.take();
+  fresh2.reply(m2.id, e2, 0, bytes('ok'));
+  assert((await early).status === 0, 'answered after the first opening');
 });
 
 await check('timeouts and aborts: before the take nothing reaches the image, after it a cancel does, first', async () => {

@@ -36,8 +36,10 @@
 // the VM that boots the image again, whose ids start again at 1.  When the
 // image closes the channel, or opens it again, the calls that it took and
 // did not answer are rejected (ChannelClosedError), and when it closes it,
-// the calls it did not take too; until the image opens the channel, the
-// calls wait for it.
+// the calls it did not take too.  Until the image opens the channel the
+// first time, the calls wait for it (whenOpen(ms) says when, timeoutMs
+// bounds a call); once it closed it, new calls reject at once
+// (ChannelClosedError), until it opens it again.
 //
 // A call is rejected, never left pending, when
 //   - its timeout runs out (TimeoutError), or its AbortSignal aborts
@@ -46,7 +48,7 @@
 //     or the call is larger than maxRequestBytes (TooLargeError), or the
 //     image cannot allocate it (NoMemoryError);
 //   - the image closes the channel, or opens it again after it took the
-//     call (ChannelClosedError);
+//     call, or closed it before the call (ChannelClosedError);
 //   - the VM is gone (exit, crash: shutdown() of host-events.js)
 //     (VMExitedError).
 // whenOpen(ms) rejects with NoChannelError when the image does not open the
@@ -103,6 +105,7 @@ var PharoWebChannel = (() => {
     let nextEpoch = randomEpoch();
     let signalled = false;      // signalled, and the image did not find the queue empty since
     let gone = false;
+    let closed = false;         // the image closed the channel it had opened
     let lastId = 0;
     // the calls not taken, in order: a queue with a head index; a call
     // dropped while queued is only marked (dropped), and skipped
@@ -180,6 +183,7 @@ var PharoWebChannel = (() => {
 
     function call(bytes, o = {}) {
       if (gone) return Promise.reject(error('VMExitedError', 'the VM is not running'));
+      if (closed) return Promise.reject(error('ChannelClosedError', 'the image closed the command channel'));
       const data = asBytes(bytes);
       if (!data) return Promise.reject(error('TypeError', 'a call is bytes: a Uint8Array or an ArrayBuffer'));
       if (data.length > maxRequestBytes)
@@ -216,6 +220,8 @@ var PharoWebChannel = (() => {
       cancel: id => drop(id, error('AbortError', 'the call was cancelled')),
       // whether the image opened the channel; whenOpen() resolves once it does
       get isOpen() { return index !== 0; },
+      // whether the image closed the channel it had opened (calls reject)
+      get isClosed() { return closed; },
       get opened() { return opened; },
       get epoch() { return epoch; },
       get pendingCount() { return pending.size; },
@@ -259,10 +265,11 @@ var PharoWebChannel = (() => {
               settle(id, p => p.reject(error('ChannelClosedError', 'the image closed the command channel')));
           }
           epoch = 0;
-          if (was) changed();
+          if (was) { closed = true; changed(); }
           return 1;
         }
         if (was) forgetTaken('ChannelClosedError', 'the image opened the command channel again');
+        closed = false;
         opened++;
         nextEpoch = nextEpoch >= MAX_EPOCH ? 1 : nextEpoch + 1;
         epoch = nextEpoch;
