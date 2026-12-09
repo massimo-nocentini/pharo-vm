@@ -1212,11 +1212,15 @@ jobs:
       # broke them in every run (slices and a shutdown of the unit lanes past
       # their 5 ms).  The stress lane does not run there: the VM's pauses put
       # single shutdowns far past any bound (830 ms against 401 ms, a mean of
-      # 73 ms); it runs on arm64 and on Linux
+      # 73 ms); it runs on arm64 and on Linux.  On macos-15-arm64 (3 CPUs) the
+      # bounds are 3 times wider: one 2 ms slice of the asan lane took more
+      # than its 5.3 ms (run 48255739110), a turn lost to the host, while all
+      # else stayed well inside; a slice that ignored its deadline would still
+      # run the case's 36 ms of steps at once
       - name: Run the C tests of the asynchronous jobs and of the callback kit
         shell: bash
         env:
-          ASYNC_TEST_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '5' || '1' }}
+          ASYNC_TEST_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '5' || '3' }}
           ASYNC_LANES: ${{ matrix.arch == 'x86_64' && 'unit,asan,tsan,fork,forksig' || 'unit,asan,tsan,stress,fork,forksig' }}
         run: |
           set -euo pipefail
