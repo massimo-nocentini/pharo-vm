@@ -8,23 +8,31 @@
    attached by the host: WebJS isAvailable answers false and every operation signals
    WebJSUnavailableError.
  - Command channel calls arriving from origin #vm (another VM) are refused with
-   WebJSSecurityError even on a main-thread embedded VM.
+   WebJSSecurityError on the executing call process (and its cancel unwind terminator).
+   This check is best-effort: it does not propagate across arbitrary processes forked
+   manually by a #vm handler; the real security boundary is which handlers accept #vm.
 
- Handle lifecycle:
+ Handle and listener lifecycle:
  - Each non-primitive JavaScript value reaches Smalltalk as a JSObject holding a unique
    handle id and session epoch.
  - Handles are released automatically when their JSObject is garbage collected via
    FinalizationRegistry default (using WebJSFinalizer), or earlier via JSObject>>#release.
  - A session restart opens a fresh epoch so handles saved in an image can never alias
    objects in a later VM session.
+ - DOM listeners hold their target weakly on the JS side (WeakRef + FinalizationRegistry):
+   a listener stays alive while its target is reachable (for example in the live DOM), and
+   is cleaned up automatically on both JS and Smalltalk sides when a detached target is
+   released/finalized or garbage collected.  Use WebJSListener>>#remove,
+   JSObject>>#removeAllListeners, or WebJS class>>#removeListenersIn: for immediate removal.
 
  DOM events:
  - addEventListener:do: registers a DOM listener in host/web-js.js.  When the event fires,
    optional synchronous flags (preventDefault, stopPropagation) run immediately in JS, the
    event object is wrapped in a handle and queued, and the host signals EventSemaphore.
  - A dispatcher process at userSchedulingPriority + 1 drains the queue at the next slice
-   (never re-entering interpret() unsafely) and runs each Smalltalk block in a forked
-   process with error isolation so Smalltalk exceptions never crash the host page.
+   (never re-entering interpret() unsafely) with bounded backpressure and delivers each
+   listener's callbacks serially in FIFO order in a per-listener worker process with error
+   isolation so Smalltalk exceptions never crash the host page.
 
  Compatible with Pharo 12 and Pharo 15 (every class defined first, one method per
  methodsFor: section, ASCII only, ifNil:/ifNotNil: style)."
@@ -52,6 +60,11 @@ slots := #(#jsName).
 		(WebJSError << #WebJSHandleError
 			package: 'WebJS') install ]!
 
+(Smalltalk hasClassNamed: #WebJSProtocolError)
+	ifFalse: [
+		(WebJSError << #WebJSProtocolError
+			package: 'WebJS') install ]!
+
 | shared |
 shared := { #UniqueInstance }.
 ((Smalltalk hasClassNamed: #WebJSUndefined) and: [ (Smalltalk at: #WebJSUndefined) classVarNames asSet = shared asSet ])
@@ -69,7 +82,7 @@ slots := #(#handle #epoch).
 			package: 'WebJS') install ]!
 
 | slots |
-slots := #(#id #epoch #eventType #block #once #removed).
+slots := #(#id #epoch #eventType #block #once #removed #queue #worker).
 ((Smalltalk hasClassNamed: #WebJSListener) and: [ (Smalltalk at: #WebJSListener) instVarNames asArray = slots ])
 	ifFalse: [
 		(Object << #WebJSListener
@@ -85,7 +98,7 @@ slots := #(#handle #epoch #finalizer).
 			package: 'WebJS') install ]!
 
 | shared |
-shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler }.
+shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #InvokeLock. #PendingEventCount. #MaxPendingEvents. #Backpressured }.
 ((Smalltalk hasClassNamed: #WebJS) and: [ (Smalltalk at: #WebJS) classVarNames asSet = shared asSet ])
 	ifFalse: [
 		(Object << #WebJS
@@ -133,7 +146,7 @@ finalize
 	e := epoch.
 	handle := 0.
 	(h notNil and: [ h > 0 and: [ e notNil and: [ e > 0 ] ] ]) ifTrue: [
-		WebJS primRelease: h epoch: e ]! !
+		WebJS basicPrimRelease: h epoch: e ]! !
 
 !WebJSFinalizer methodsFor: 'finalization'!
 cancel
@@ -148,7 +161,9 @@ id: anInteger epoch: anEpoch eventType: aString block: aBlock once: aBoolean
 	eventType := aString.
 	block := aBlock.
 	once := aBoolean.
-	removed := false! !
+	removed := false.
+	queue := OrderedCollection new.
+	worker := nil! !
 
 !WebJSListener methodsFor: 'accessing'!
 id
@@ -181,10 +196,63 @@ isRemoved
 	^ removed == true! !
 
 !WebJSListener methodsFor: 'lifecycle'!
-markRemoved
+markOnceFired
 
 	removed := true.
 	block := nil! !
+
+!WebJSListener methodsFor: 'lifecycle'!
+markRemoved
+
+	| dropped |
+	removed := true.
+	block := nil.
+	dropped := [
+		| items |
+		queue
+			ifNil: [ #() ]
+			ifNotNil: [
+				items := queue asArray.
+				queue removeAll.
+				items ] ] valueUnpreemptively.
+	dropped isEmpty ifFalse: [
+		WebJS releasePendingCount: dropped size.
+		dropped do: [ :item | item second releaseUnchecked ] ]! !
+
+!WebJSListener methodsFor: 'lifecycle'!
+terminateWorker
+
+	| w |
+	w := [
+		| cur |
+		cur := worker.
+		worker := nil.
+		cur ] valueUnpreemptively.
+	(w notNil and: [ w ~~ Processor activeProcess ]) ifTrue: [ w terminate ]! !
+
+!WebJSListener methodsFor: 'dispatching'!
+enqueueBlock: aBlock event: anEvent
+
+	| startWorker |
+	startWorker := [
+		(queue ifNil: [ queue := OrderedCollection new ]) addLast: { aBlock. anEvent }.
+		worker isNil ifTrue: [
+			worker := [ WebJS runListenerLoop: self ] newProcess.
+			worker
+				priority: Processor userSchedulingPriority;
+				name: 'WebJS event ' , eventType.
+			true ] ifFalse: [ false ] ] valueUnpreemptively.
+	startWorker ifTrue: [ worker resume ]! !
+
+!WebJSListener methodsFor: 'dispatching'!
+dequeueOrClearWorker
+
+	^ [
+		(queue isNil or: [ queue isEmpty ])
+			ifTrue: [
+				worker := nil.
+				nil ]
+			ifFalse: [ queue removeFirst ] ] valueUnpreemptively! !
 
 !WebJSListener methodsFor: 'lifecycle'!
 remove
@@ -271,6 +339,7 @@ release
 	"Release this handle explicitly before garbage collection.  Idempotent; global (0) is a no-op."
 
 	| h e f |
+	WebJS checkOrigin.
 	h := handle.
 	e := epoch.
 	f := finalizer.
@@ -278,7 +347,31 @@ release
 	handle := -1.
 	finalizer := nil.
 	f ifNotNil: [ f cancel ].
-	^ WebJS primRelease: h epoch: e! !
+	^ WebJS basicPrimRelease: h epoch: e! !
+
+!JSObject methodsFor: 'private'!
+releaseUnchecked
+	"Internal handle release used by dispatcher cleanup (never called from untrusted user code)."
+
+	| h e f |
+	h := handle.
+	e := epoch.
+	f := finalizer.
+	(h isNil or: [ h <= 0 ]) ifTrue: [ ^ false ].
+	handle := -1.
+	finalizer := nil.
+	f ifNotNil: [ f cancel ].
+	^ WebJS basicPrimRelease: h epoch: e! !
+
+!JSObject methodsFor: 'private'!
+cancelFinalizer
+	"Detach finalizer without calling the host release primitive (used when primDropReply already freed the handle)."
+
+	| f |
+	f := finalizer.
+	handle := -1.
+	finalizer := nil.
+	f ifNotNil: [ f cancel ]! !
 
 !JSObject methodsFor: 'lifecycle'!
 dispose
@@ -374,14 +467,42 @@ applyThis: aReceiver withArguments: anArray
 		anArray do: [ :arg | WebJS writeValue: arg on: s depth: 0 ] ]! !
 
 !JSObject methodsFor: 'calling'!
-value
+jsCall
+	"Invoke this JS function with no arguments and undefined receiver."
 
 	^ self applyThis: WebJS undefined withArguments: #()! !
 
 !JSObject methodsFor: 'calling'!
-value: anArg
+jsCallWith: anArg
+	"Invoke this JS function with one argument and undefined receiver."
 
 	^ self applyThis: WebJS undefined withArguments: { anArg }! !
+
+!JSObject methodsFor: 'calling'!
+jsCallWith: arg1 with: arg2
+	"Invoke this JS function with two arguments and undefined receiver."
+
+	^ self applyThis: WebJS undefined withArguments: { arg1. arg2 }! !
+
+!JSObject methodsFor: 'calling'!
+jsCallWithArguments: anArray
+	"Invoke this JS function with anArray of arguments and undefined receiver."
+
+	^ self applyThis: WebJS undefined withArguments: anArray! !
+
+!JSObject methodsFor: 'calling'!
+value
+	"If this JSObject is a function, invoke it with no arguments; otherwise get its 'value' property (e.g. input value)."
+
+	^ WebJS invokeOp: 20 targetObject: self with: [ :s | s nextPut: 0 ]! !
+
+!JSObject methodsFor: 'calling'!
+value: anArg
+	"If this JSObject is a function, invoke it with anArg; otherwise call/set its 'value' property (e.g. input value: 'x')."
+
+	^ WebJS invokeOp: 20 targetObject: self with: [ :s |
+		s nextPut: 1.
+		WebJS writeValue: anArg on: s depth: 0 ]! !
 
 !JSObject methodsFor: 'calling'!
 value: arg1 value: arg2
@@ -455,6 +576,12 @@ removeEventListener: aListener
 	aListener ifNil: [ ^ false ].
 	^ aListener remove! !
 
+!JSObject methodsFor: 'events'!
+removeAllListeners
+	"Remove all DOM event listeners registered directly on this target.  Answers the count removed."
+
+	^ WebJS removeListenersOn: self! !
+
 !JSObject methodsFor: 'comparing'!
 = anObject
 
@@ -521,23 +648,31 @@ start
 	 Clears any listeners from an earlier session.  Answers whether the bridge is available."
 
 	| semaphore index epoch old |
+	self checkOrigin.
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
-	Listeners ifNotNil: [ :dict | dict valuesDo: [ :l | l markRemoved ] ].
+	Listeners ifNotNil: [ :dict |
+		dict valuesDo: [ :l |
+			l markRemoved.
+			l terminateWorker ] ].
 	Listeners := Dictionary new.
 	NextListenerId := 0.
+	PendingEventCount := 0.
+	Backpressured := false.
+	MaxPendingEvents ifNil: [ MaxPendingEvents := 32 ].
+	InvokeLock := Semaphore forMutualExclusion.
 	self registerStartUp.
 	self primIsAvailable ifFalse: [ ^ false ].
 	old := EventSemaphore.
 	EventSemaphore := nil.
 	semaphore := Semaphore new.
 	index := Smalltalk registerExternalObject: semaphore.
-	epoch := self primOpen: index.
+	epoch := self basicPrimOpen: index.
 	(epoch isInteger and: [ epoch > 0 ]) ifFalse: [
 		Smalltalk unregisterExternalObject: semaphore.
 		old ifNotNil: [
-			self primOpen: 0.
+			self basicPrimOpen: 0.
 			Smalltalk unregisterExternalObject: old ].
 		^ false ].
 	old ifNotNil: [ Smalltalk unregisterExternalObject: old ].
@@ -550,6 +685,7 @@ start
 !WebJS class methodsFor: 'running'!
 boot
 
+	self checkOrigin.
 	(OpenSession == Smalltalk session and: [ EventSemaphore notNil and: [ Epoch notNil ] ])
 		ifTrue: [
 			self spawnDispatcherOn: EventSemaphore.
@@ -559,25 +695,33 @@ boot
 !WebJS class methodsFor: 'running'!
 stop
 
+	self checkOrigin.
 	self close! !
 
 !WebJS class methodsFor: 'running'!
 close
 
+	self checkOrigin.
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
-	Listeners ifNotNil: [ :dict | dict valuesDo: [ :l | l markRemoved ] ].
+	Listeners ifNotNil: [ :dict |
+		dict valuesDo: [ :l |
+			l markRemoved.
+			l terminateWorker ] ].
 	Listeners := Dictionary new.
+	PendingEventCount := 0.
+	Backpressured := false.
 	EventSemaphore ifNotNil: [ :old |
 		EventSemaphore := nil.
-		self primOpen: 0.
+		self basicPrimOpen: 0.
 		Smalltalk unregisterExternalObject: old ]! !
 
 !WebJS class methodsFor: 'running'!
 retire
 
 	| dispatcher |
+	self checkOrigin.
 	dispatcher := Dispatcher.
 	Dispatcher := nil.
 	(dispatcher notNil and: [ dispatcher ~~ Processor activeProcess ]) ifTrue: [
@@ -587,6 +731,7 @@ retire
 spawnDispatcherOn: aSemaphore
 
 	| old |
+	self checkOrigin.
 	old := Dispatcher.
 	Dispatcher := [ self dispatchOn: aSemaphore ] newProcess.
 	Dispatcher
@@ -659,8 +804,8 @@ currentEpoch
 	^ Epoch! !
 
 !WebJS class methodsFor: 'security'!
-checkAccess
-	"Enforce trust boundary and availability; answer the active epoch."
+checkOrigin
+	"Refuse access from active #vm-origin command channel calls (best-effort on the call process and its cancel terminator)."
 
 	| channel |
 	channel := Smalltalk at: #WebChannel ifAbsent: [ nil ].
@@ -668,7 +813,13 @@ checkAccess
 		ifTrue: [
 			WebJSSecurityError
 				signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
-				name: 'WebJSSecurityError' ].
+				name: 'WebJSSecurityError' ]! !
+
+!WebJS class methodsFor: 'security'!
+checkAccess
+	"Enforce trust boundary and availability; answer the active epoch."
+
+	self checkOrigin.
 	self primIsAvailable ifFalse: [
 		WebJSUnavailableError
 			signal: 'The JavaScript/DOM bridge is only available in main-thread embedded mode'
@@ -722,7 +873,7 @@ new: aConstructorName withArguments: anArray
 
 !WebJS class methodsFor: 'diagnostics'!
 stats
-	"Answer a Dictionary with live JS bridge counters (handles, listeners, queuedEvents, allocated, released, epoch)."
+	"Answer a Dictionary with live JS bridge counters (handles, listeners, queuedEvents, allocated, released, epoch, droppedEvents)."
 
 	| raw |
 	raw := self invokeOp: 18 target: 0 with: [ :s | ].
@@ -733,6 +884,7 @@ stats
 		at: 'allocated' put: (raw at: 4);
 		at: 'released' put: (raw at: 5);
 		at: 'epoch' put: (raw at: 6);
+		at: 'droppedEvents' put: (raw size >= 7 ifTrue: [ raw at: 7 ] ifFalse: [ 0 ]);
 		yourself! !
 
 !WebJS class methodsFor: 'diagnostics'!
@@ -745,10 +897,29 @@ listenerCount
 
 	^ (self invokeOp: 18 target: 0 with: [ :s | ]) at: 2! !
 
+!WebJS class methodsFor: 'diagnostics'!
+droppedEventCount
+
+	| raw |
+	raw := self invokeOp: 18 target: 0 with: [ :s | ].
+	^ raw size >= 7 ifTrue: [ raw at: 7 ] ifFalse: [ 0 ]! !
+
+!WebJS class methodsFor: 'events'!
+maxPendingEvents
+
+	^ MaxPendingEvents ifNil: [ MaxPendingEvents := 32 ]! !
+
+!WebJS class methodsFor: 'events'!
+maxPendingEvents: anInteger
+
+	self checkOrigin.
+	MaxPendingEvents := anInteger max: 1! !
+
 !WebJS class methodsFor: 'events'!
 onCallbackError: aBlockOrNil
 	"Optional hook [ :error :listener | ... ] called when a Smalltalk DOM event callback raises an Error."
 
+	self checkOrigin.
 	CallbackErrorHandler := aBlockOrNil! !
 
 !WebJS class methodsFor: 'events'!
@@ -794,6 +965,7 @@ registerListenerOn: aJSObject type: anEventType block: aBlock options: aDictiona
 unregisterListener: aListener
 
 	| id removed |
+	self checkOrigin.
 	aListener isRemoved ifTrue: [ ^ false ].
 	id := aListener id.
 	aListener markRemoved.
@@ -803,6 +975,42 @@ unregisterListener: aListener
 	removed := [ self invokeOp: 17 target: 0 with: [ :s |
 		self writeUint32: id on: s ] ] on: Error do: [ :e | e return: false ].
 	^ removed == true! !
+
+!WebJS class methodsFor: 'events'!
+removeListenersOn: aJSObject
+	"Remove all DOM event listeners registered directly on aJSObject.  Answers the count removed."
+
+	^ self removeListenersOn: aJSObject includeDescendants: false! !
+
+!WebJS class methodsFor: 'events'!
+removeListenersIn: aContainerJSObject
+	"Remove all DOM event listeners registered on aContainerJSObject or any of its DOM descendants.
+	 Useful before clearing or replacing a DOM subtree.  Answers the count removed."
+
+	^ self removeListenersOn: aContainerJSObject includeDescendants: true! !
+
+!WebJS class methodsFor: 'events'!
+removeListenersOn: aJSObject includeDescendants: aBoolean
+
+	| ids |
+	ids := self invokeOp: 19 targetObject: aJSObject with: [ :s |
+		s nextPut: (aBoolean ifTrue: [ 1 ] ifFalse: [ 0 ]) ].
+	Listeners ifNotNil: [ :dict |
+		ids do: [ :id |
+			(dict removeKey: id ifAbsent: [ nil ]) ifNotNil: [ :l | l markRemoved ] ] ].
+	^ ids size! !
+
+!WebJS class methodsFor: 'events'!
+releasePendingCount: aCount
+
+	| needWake |
+	aCount <= 0 ifTrue: [ ^ self ].
+	needWake := [
+		PendingEventCount := ((PendingEventCount ifNil: [ 0 ]) - aCount) max: 0.
+		(Backpressured == true and: [ PendingEventCount < self maxPendingEvents ])
+			ifTrue: [ Backpressured := false. true ]
+			ifFalse: [ false ] ] valueUnpreemptively.
+	needWake ifTrue: [ EventSemaphore ifNotNil: [ :sem | sem signal ] ]! !
 
 !WebJS class methodsFor: 'events'!
 dispatchOn: aSemaphore
@@ -820,40 +1028,63 @@ dispatchOn: aSemaphore
 !WebJS class methodsFor: 'events'!
 drainEvents: me
 
-	| record |
-	[ Dispatcher == me and: [ (record := self primNextEvent: false) notNil ] ] whileTrue: [
-		record == #retry ifFalse: [
-			[ self deliverEventRecord: record ]
-				on: Error
-				do: [ :error | self reportError: error ] ] ]! !
+	| buf controlOnly len |
+	buf := ByteArray new: 16.
+	[ Dispatcher == me ] whileTrue: [
+		controlOnly := (PendingEventCount ifNil: [ 0 ]) >= self maxPendingEvents.
+		controlOnly ifTrue: [ Backpressured := true ].
+		len := self basicPrimNextEvent: buf controlOnly: controlOnly.
+		len ifNil: [ ^ self ].
+		[ self deliverEventBuffer: buf size: len ]
+			on: Error
+			do: [ :error | self reportError: error ] ]! !
 
 !WebJS class methodsFor: 'events'!
-deliverEventRecord: aByteArray
+deliverEventBuffer: aByteArray size: aSize
 
-	| listenerId eventHandle recEpoch onceFired listener block event |
-	aByteArray size < 13 ifTrue: [ ^ self ].
+	| listenerId eventHandle recEpoch flags listener block event |
+	aSize < 13 ifTrue: [ ^ self ].
 	listenerId := self readUint32From: aByteArray at: 1.
 	eventHandle := self readUint32From: aByteArray at: 5.
 	recEpoch := self readUint32From: aByteArray at: 9.
-	onceFired := (aByteArray at: 13) ~= 0.
+	flags := aByteArray at: 13.
+	(flags bitAnd: 2) ~= 0 ifTrue: [
+		(Epoch notNil and: [ recEpoch = Epoch ]) ifTrue: [
+			Listeners ifNotNil: [ :dict |
+				(dict removeKey: listenerId ifAbsent: [ nil ]) ifNotNil: [ :l | l markRemoved ] ] ].
+		^ self ].
+	(flags bitAnd: 12) ~= 0 ifTrue: [
+		(Epoch notNil and: [ recEpoch = Epoch ]) ifTrue: [
+			(flags bitAnd: 8) ~= 0
+				ifTrue: [ Smalltalk garbageCollect ]
+				ifFalse: [ Smalltalk garbageCollectMost ].
+			Processor yield ].
+		^ self ].
 	(Epoch notNil and: [ recEpoch = Epoch ]) ifFalse: [
-		self primRelease: eventHandle epoch: recEpoch.
+		self basicPrimRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	listener := Listeners ifNil: [ nil ] ifNotNil: [ :dict | dict at: listenerId ifAbsent: [ nil ] ].
 	(listener isNil or: [ listener isRemoved ]) ifTrue: [
-		self primRelease: eventHandle epoch: recEpoch.
+		self basicPrimRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	block := listener block.
-	onceFired ifTrue: [
+	(flags bitAnd: 1) ~= 0 ifTrue: [
 		Listeners removeKey: listenerId ifAbsent: [ nil ].
-		listener markRemoved ].
+		listener markOnceFired ].
 	block ifNil: [
-		self primRelease: eventHandle epoch: recEpoch.
+		self basicPrimRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	event := JSObject fromHandle: eventHandle epoch: recEpoch.
-	[ self runCallback: block with: event listener: listener ]
-		forkAt: Processor userSchedulingPriority
-		named: 'WebJS event ' , listener eventType! !
+	[ PendingEventCount := (PendingEventCount ifNil: [ 0 ]) + 1 ] valueUnpreemptively.
+	listener enqueueBlock: block event: event! !
+
+!WebJS class methodsFor: 'events'!
+runListenerLoop: aListener
+
+	| item |
+	[ (item := aListener dequeueOrClearWorker) notNil ] whileTrue: [
+		[ self runCallback: item first with: item second listener: aListener ]
+			ensure: [ self releasePendingCount: 1 ] ]! !
 
 !WebJS class methodsFor: 'events'!
 runCallback: aBlock with: anEvent listener: aListener
@@ -888,7 +1119,7 @@ reportError: anException
 !WebJS class methodsFor: 'protocol'!
 invokeOp: opCode targetObject: aJSObject with: bodyBlock
 
-	| epoch targetHandle stream req reply |
+	| epoch targetHandle stream |
 	epoch := self checkAccess.
 	targetHandle := aJSObject activeHandleForEpoch: epoch.
 	stream := WriteStream on: (ByteArray new: 64).
@@ -896,23 +1127,44 @@ invokeOp: opCode targetObject: aJSObject with: bodyBlock
 	self writeUint32: epoch on: stream.
 	self writeUint32: targetHandle on: stream.
 	bodyBlock value: stream.
-	req := stream contents.
-	reply := self primInvoke: req.
-	^ self decodeReply: reply! !
+	^ self invokeRequest: stream contents! !
 
 !WebJS class methodsFor: 'protocol'!
 invokeOp: opCode target: targetHandle with: bodyBlock
 
-	| epoch stream req reply |
+	| epoch stream |
 	epoch := self checkAccess.
 	stream := WriteStream on: (ByteArray new: 64).
 	stream nextPut: opCode.
 	self writeUint32: epoch on: stream.
 	self writeUint32: targetHandle on: stream.
 	bodyBlock value: stream.
-	req := stream contents.
-	reply := self primInvoke: req.
-	^ self decodeReply: reply! !
+	^ self invokeRequest: stream contents! !
+
+!WebJS class methodsFor: 'protocol'!
+invokeRequest: aByteArray
+
+	| decoded |
+	decoded := (InvokeLock ifNil: [ InvokeLock := Semaphore forMutualExclusion ]) critical: [
+		| size reply claimed minted result |
+		claimed := false.
+		minted := OrderedCollection new.
+		[
+			size := self basicPrimInvoke: aByteArray.
+			reply := ByteArray new: size.
+			self basicPrimCopyReply: reply.
+			[
+				result := self decodeReplyBytes: reply minted: minted.
+				result first == #protocolError ifFalse: [
+					self basicPrimClaimReply.
+					claimed := true ]
+			] valueUnpreemptively
+		] ensure: [
+			claimed ifFalse: [
+				minted do: [ :each | each cancelFinalizer ].
+				self basicPrimDropReply ] ].
+		result ].
+	^ self handleDecodedReply: decoded! !
 
 !WebJS class methodsFor: 'protocol'!
 writeUint32: anInteger on: aStream
@@ -1005,17 +1257,58 @@ writeValue: anObject on: aStream depth: depth
 !WebJS class methodsFor: 'protocol'!
 decodeReply: aByteArray
 
-	| status cursor name message |
-	(aByteArray isNil or: [ aByteArray isEmpty ]) ifTrue: [
-		WebJSError signal: 'Empty reply from JavaScript bridge' name: 'WebJSError' ].
-	status := aByteArray at: 1.
-	cursor := { 2 }.
-	status = 0 ifTrue: [ ^ self readValueFrom: aByteArray cursor: cursor ].
-	name := self readValueFrom: aByteArray cursor: cursor.
-	message := self readValueFrom: aByteArray cursor: cursor.
+	self checkOrigin.
+	^ self handleDecodedReply: (self decodeReplyBytes: aByteArray minted: OrderedCollection new)! !
+
+!WebJS class methodsFor: 'protocol'!
+decodeReplyBytes: aByteArray minted: minted
+
+	| status cursor val name message |
+	(aByteArray isNil or: [ (aByteArray isKindOf: ByteArray) not or: [ aByteArray isEmpty ] ]) ifTrue: [
+		^ { #protocolError. 'Empty reply from JavaScript bridge' } ].
+	^ [
+		status := aByteArray at: 1.
+		cursor := { 2 }.
+		status = 0
+			ifTrue: [
+				val := self readValueFrom: aByteArray cursor: cursor minted: minted depth: 0.
+				(cursor at: 1) = (aByteArray size + 1)
+					ifFalse: [ { #protocolError. 'Trailing bytes in JavaScript bridge reply' } ]
+					ifTrue: [ { #ok. val } ] ]
+			ifFalse: [
+				(status = 1 or: [ status = 2 ])
+					ifFalse: [ { #protocolError. 'Unknown reply status from JavaScript bridge: ' , status printString } ]
+					ifTrue: [
+						name := self readValueFrom: aByteArray cursor: cursor minted: minted depth: 0.
+						message := self readValueFrom: aByteArray cursor: cursor minted: minted depth: 0.
+						(cursor at: 1) = (aByteArray size + 1)
+							ifFalse: [ { #protocolError. 'Trailing bytes in JavaScript bridge error reply' } ]
+							ifTrue: [ { #error. status. name asString. message asString } ] ] ] ]
+		on: Error
+		do: [ :e |
+			(e isKindOf: OutOfMemory)
+				ifTrue: [ e pass ]
+				ifFalse: [
+					(e isKindOf: WebJSProtocolError)
+						ifTrue: [ e return: { #protocolError. e messageText } ]
+						ifFalse: [ e return: { #protocolError. 'Malformed JavaScript bridge reply: ' , e description asString } ] ] ]! !
+
+!WebJS class methodsFor: 'protocol'!
+handleDecodedReply: aTuple
+
+	| kind status name message |
+	kind := aTuple first.
+	kind == #ok ifTrue: [ ^ aTuple second ].
+	kind == #protocolError ifTrue: [
+		WebJSProtocolError signal: aTuple second name: 'WebJSProtocolError' ].
+	status := aTuple second.
+	name := aTuple third.
+	message := aTuple fourth.
 	status = 2 ifTrue: [
 		name = 'WebJSHandleError' ifTrue: [ WebJSHandleError signal: message name: name ].
-		name = 'WebJSUnavailableError' ifTrue: [ WebJSUnavailableError signal: message name: name ] ].
+		name = 'WebJSUnavailableError' ifTrue: [ WebJSUnavailableError signal: message name: name ].
+		name = 'WebJSSecurityError' ifTrue: [ WebJSSecurityError signal: message name: name ].
+		name = 'WebJSProtocolError' ifTrue: [ WebJSProtocolError signal: message name: name ] ].
 	WebJSError signal: name , ': ' , message name: name! !
 
 !WebJS class methodsFor: 'protocol'!
@@ -1045,8 +1338,18 @@ readInt64From: bytes at: idx
 !WebJS class methodsFor: 'protocol'!
 readValueFrom: bytes cursor: cursor
 
-	| pos tag len out h e |
+	^ self readValueFrom: bytes cursor: cursor minted: nil depth: 0! !
+
+!WebJS class methodsFor: 'protocol'!
+readValueFrom: bytes cursor: cursor minted: minted depth: depth
+
+	| size pos tag len out h e obj |
+	depth > 64 ifTrue: [
+		WebJSProtocolError signal: 'Reply nesting too deep from JavaScript bridge' name: 'WebJSProtocolError' ].
+	size := bytes size.
 	pos := cursor at: 1.
+	pos > size ifTrue: [
+		WebJSProtocolError signal: 'Truncated reply from JavaScript bridge' name: 'WebJSProtocolError' ].
 	tag := bytes at: pos.
 	pos := pos + 1.
 	tag = 0 ifTrue: [ cursor at: 1 put: pos. ^ nil ].
@@ -1054,39 +1357,62 @@ readValueFrom: bytes cursor: cursor
 	tag = 2 ifTrue: [ cursor at: 1 put: pos. ^ false ].
 	tag = 3 ifTrue: [ cursor at: 1 put: pos. ^ true ].
 	tag = 4 ifTrue: [
+		pos + 3 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated int32 in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		cursor at: 1 put: pos + 4.
 		^ self readInt32From: bytes at: pos ].
 	tag = 5 ifTrue: [
+		pos + 7 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated float64 in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		cursor at: 1 put: pos + 8.
 		^ bytes doubleAt: pos bigEndian: false ].
 	tag = 6 ifTrue: [
+		pos + 3 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated string header in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		len := self readUint32From: bytes at: pos.
 		pos := pos + 4.
+		(len > (size - pos + 1)) ifTrue: [
+			WebJSProtocolError signal: 'Truncated string payload in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		cursor at: 1 put: pos + len.
 		len = 0 ifTrue: [ ^ '' ].
 		^ (bytes copyFrom: pos to: pos + len - 1) utf8Decoded ].
 	tag = 7 ifTrue: [
+		pos + 7 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated handle in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		h := self readUint32From: bytes at: pos.
 		e := self readUint32From: bytes at: pos + 4.
 		cursor at: 1 put: pos + 8.
-		^ JSObject fromHandle: h epoch: e ].
+		obj := JSObject fromHandle: h epoch: e.
+		(minted notNil and: [ h > 0 ]) ifTrue: [ minted add: obj ].
+		^ obj ].
 	tag = 8 ifTrue: [
-		len := self readUint32From: bytes at: pos.
-		cursor at: 1 put: pos + 4.
-		out := Array new: len.
-		1 to: len do: [ :i |
-			out at: i put: (self readValueFrom: bytes cursor: cursor) ].
-		^ out ].
-	tag = 9 ifTrue: [
+		pos + 3 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated array header in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		len := self readUint32From: bytes at: pos.
 		pos := pos + 4.
+		(len > (size - pos + 1)) ifTrue: [
+			WebJSProtocolError signal: 'Array length exceeds remaining reply bytes' name: 'WebJSProtocolError' ].
+		cursor at: 1 put: pos.
+		out := Array new: len.
+		1 to: len do: [ :i |
+			out at: i put: (self readValueFrom: bytes cursor: cursor minted: minted depth: depth + 1) ].
+		^ out ].
+	tag = 9 ifTrue: [
+		pos + 3 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated bytes header in JavaScript bridge reply' name: 'WebJSProtocolError' ].
+		len := self readUint32From: bytes at: pos.
+		pos := pos + 4.
+		(len > (size - pos + 1)) ifTrue: [
+			WebJSProtocolError signal: 'Truncated bytes payload in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		cursor at: 1 put: pos + len.
 		len = 0 ifTrue: [ ^ ByteArray new ].
 		^ bytes copyFrom: pos to: pos + len - 1 ].
 	tag = 10 ifTrue: [
+		pos + 7 > size ifTrue: [
+			WebJSProtocolError signal: 'Truncated int64 in JavaScript bridge reply' name: 'WebJSProtocolError' ].
 		cursor at: 1 put: pos + 8.
 		^ self readInt64From: bytes at: pos ].
-	WebJSError signal: 'Unknown value tag from JavaScript bridge: ' , tag printString name: 'WebJSProtocolError'! !
+	WebJSProtocolError signal: 'Unknown value tag from JavaScript bridge: ' , tag printString name: 'WebJSProtocolError'! !
 
 !WebJS class methodsFor: 'primitives'!
 primIsAvailable
@@ -1097,38 +1423,89 @@ primIsAvailable
 !WebJS class methodsFor: 'primitives'!
 primOpen: semaphoreIndex
 
-	<primitive: #primitiveJSOpen module: #WebJSPlugin>
-	^ false! !
+	self checkOrigin.
+	^ self basicPrimOpen: semaphoreIndex! !
 
 !WebJS class methodsFor: 'primitives'!
 primInvoke: aByteArray
+
+	self checkOrigin.
+	^ self basicPrimInvoke: aByteArray! !
+
+!WebJS class methodsFor: 'primitives'!
+primCopyReply: aByteArray
+
+	self checkOrigin.
+	^ self basicPrimCopyReply: aByteArray! !
+
+!WebJS class methodsFor: 'primitives'!
+primClaimReply
+
+	self checkOrigin.
+	^ self basicPrimClaimReply! !
+
+!WebJS class methodsFor: 'primitives'!
+primDropReply
+
+	self checkOrigin.
+	^ self basicPrimDropReply! !
+
+!WebJS class methodsFor: 'primitives'!
+primRelease: aHandle epoch: anEpoch
+
+	self checkOrigin.
+	^ self basicPrimRelease: aHandle epoch: anEpoch! !
+
+!WebJS class methodsFor: 'primitives'!
+primNextEvent: aByteArray controlOnly: aBoolean
+
+	self checkOrigin.
+	^ self basicPrimNextEvent: aByteArray controlOnly: aBoolean! !
+
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimOpen: semaphoreIndex
+
+	<primitive: #primitiveJSOpen module: #WebJSPlugin>
+	^ false! !
+
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimInvoke: aByteArray
 
 	<primitive: #primitiveJSInvoke module: #WebJSPlugin error: ec>
 	ec == #'unsupported operation' ifTrue: [
 		WebJSUnavailableError
 			signal: 'The JavaScript/DOM bridge is only available in main-thread embedded mode'
 			name: 'WebJSUnavailableError' ].
-	ec == #'insufficient object memory' ifTrue: [
-		WebJSError
-			signal: 'Insufficient object memory for JavaScript bridge reply'
-			name: 'RangeError' ].
 	WebJSError signal: 'WebJS primitive failed: ' , ec printString name: 'WebJSError'! !
 
-!WebJS class methodsFor: 'primitives'!
-primRelease: aHandle epoch: anEpoch
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimCopyReply: aByteArray
+
+	<primitive: #primitiveJSCopyReply module: #WebJSPlugin error: ec>
+	WebJSError signal: 'WebJS copyReply primitive failed: ' , ec printString name: 'WebJSError'! !
+
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimClaimReply
+
+	<primitive: #primitiveJSClaimReply module: #WebJSPlugin>
+	^ false! !
+
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimDropReply
+
+	<primitive: #primitiveJSDropReply module: #WebJSPlugin>
+	^ false! !
+
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimRelease: aHandle epoch: anEpoch
 
 	<primitive: #primitiveJSRelease module: #WebJSPlugin>
 	^ false! !
 
-!WebJS class methodsFor: 'primitives'!
-primNextEvent: dropIfNoMemory
+!WebJS class methodsFor: 'private-primitives'!
+basicPrimNextEvent: aByteArray controlOnly: aBoolean
 
 	<primitive: #primitiveJSNextEvent module: #WebJSPlugin error: ec>
-	ec == #'insufficient object memory' ifTrue: [
-		dropIfNoMemory ifTrue: [ ^ #retry ].
-		Smalltalk garbageCollect.
-		^ self primNextEvent: true ].
-	ec == #'inappropriate operation' ifTrue: [ ^ #retry ].
 	^ nil! !
 
 [ WebJS boot ] on: Error do: [ :error | WebJS reportError: error ]!

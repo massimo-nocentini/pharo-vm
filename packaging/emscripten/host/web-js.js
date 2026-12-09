@@ -27,8 +27,17 @@
 //   status 1: JS error     -> encoded name string + encoded message string
 //   status 2: bridge error -> encoded name string + encoded message string
 //
-// Queued event record (13 bytes):
-//   [u32 listenerId][u32 eventHandle][u32 epoch][u8 onceFired]
+// Queued event / control record (13 bytes):
+//   [u32 listenerId][u32 eventHandle][u32 epoch][u8 flags]
+//   flags bit 0 (1): onceFired (normal DOM event from a {once: true} listener)
+//   flags bit 1 (2): listenerGone (target collected or detached & released; eventHandle=0)
+//   flags bit 2 (4): gcRequest (handle table >=75% full; run garbageCollectMost)
+//   flags bit 3 (8): fullGcRequest (handle table >=90% or full; run garbageCollect)
+//
+// Custom global option ({ global: obj }): intended only for tests / custom root
+// objects and is NOT a confinement sandbox (JS functions on it still reach the
+// realm's Function constructor).  When a custom global is provided without its
+// own eval function, OP_EVAL refuses to fall back to the host global eval.
 //
 // All methods called by WebJSPlugin.c are synchronous, never throw, and never
 // re-enter the VM.
@@ -67,18 +76,29 @@ var PharoWebJS = (() => {
   const OP_ADD_LISTENER = 16;
   const OP_REMOVE_LISTENER = 17;
   const OP_STATS = 18;
+  const OP_REMOVE_TARGET_LISTENERS = 19;
+  const OP_VALUE = 20;
 
   const STATUS_OK = 0;
   const STATUS_JS_ERROR = 1;
   const STATUS_BRIDGE_ERROR = 2;
 
   const EVENT_RECORD_SIZE = 13;
+  const EVENT_FLAG_ONCE = 1;
+  const EVENT_FLAG_GONE = 2;
+  const EVENT_FLAG_GC = 4;
+  const EVENT_FLAG_FULL_GC = 8;
+
   const MAX_EPOCH = 0x3fffffff;
   const MAX_HANDLE_ID = 0x3fffffff;
   const DEFAULT_MAX_HANDLES = 100000;
   const DEFAULT_MAX_EVENTS = 4096;
+  const DEFAULT_MAX_REPLY_VALUES = 16384;
+  const DEFAULT_MAX_REPLY_HANDLES = 1024;
+  const DEFAULT_MAX_REPLY_BYTES = 4 * 1024 * 1024;
   const MAX_ARRAY_DEPTH = 32;
   const MAX_ARRAY_LENGTH = 100000;
+  const BUDGET_EXCEEDED = {};
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -170,9 +190,19 @@ var PharoWebJS = (() => {
 
   function create(o = {}) {
     const signal = o.signal || (() => false);
-    const rootGlobal = o.global || (typeof globalThis !== 'undefined' ? globalThis : self);
+    const realGlobal = typeof globalThis !== 'undefined' ? globalThis : (typeof self !== 'undefined' ? self : null);
+    const rootGlobal = o.global || realGlobal;
     const maxHandles = o.maxHandles > 0 ? o.maxHandles : DEFAULT_MAX_HANDLES;
     const maxEvents = o.maxEvents > 0 ? o.maxEvents : DEFAULT_MAX_EVENTS;
+    const maxReplyValues = o.maxReplyValues > 0 ? o.maxReplyValues : DEFAULT_MAX_REPLY_VALUES;
+    const maxReplyHandles = o.maxReplyHandles > 0 ? o.maxReplyHandles : DEFAULT_MAX_REPLY_HANDLES;
+    const maxReplyBytes = o.maxReplyBytes > 0 ? o.maxReplyBytes : DEFAULT_MAX_REPLY_BYTES;
+    const gcThreshold = Math.max(1, Math.floor(maxHandles * 0.75));
+    const gcFullThreshold = Math.max(gcThreshold, Math.floor(maxHandles * 0.9));
+    const gcCooldownAllocs = Math.max(16, Math.floor(maxHandles * 0.1));
+    const hasWeakRef = typeof WeakRef === 'function';
+    const hasFinalizationRegistry = typeof FinalizationRegistry === 'function';
+    const targetListeners = typeof WeakMap === 'function' ? new WeakMap() : null;
 
     let semaphoreIndex = 0;
     let epoch = 0;
@@ -194,24 +224,83 @@ var PharoWebJS = (() => {
     let nextHandleId = 1;
     let totalAllocated = 0;
     let totalReleased = 0;
+    let droppedEvents = 0;
+    let gcRequested = 0;
+    let lastGcReqAlloc = -gcCooldownAllocs;
 
-    // listenerId -> { target, type, fn, capture }
+    // listenerId -> { targetRef (or target), type, fn, capture, token }
     const listeners = new Map();
     // queued events: { listenerId, eventHandle, epoch, onceFired }
     let events = [], eventHead = 0;
+    // queued listener-gone control records: { listenerId, epoch }
+    let goneListeners = [];
 
-    // Last reply buffer waiting for WebJSPlugin.c to allocate and copy
+    // Last reply buffer waiting for WebJSPlugin.c to allocate, copy, and claim
     let replyBytes = null;
     let replyHandles = null;
 
+    const listenerRegistry = hasFinalizationRegistry
+      ? new FinalizationRegistry(held => {
+          if (gone || !held || held.epoch !== epoch) return;
+          if (!listeners.has(held.id)) return;
+          listeners.delete(held.id);
+          goneListeners.push({ listenerId: held.id, epoch: held.epoch });
+          wakeEvents();
+        })
+      : null;
+
+    function getEntryTarget(entry) {
+      return entry.targetRef ? entry.targetRef.deref() : entry.target;
+    }
+
+    function isDetachedNode(val) {
+      if (!val || typeof val !== 'object') return false;
+      const connected = safeProp(val, 'isConnected');
+      if (typeof connected === 'boolean') return !connected;
+      if ('parentNode' in val && safeProp(val, 'parentNode') === null) {
+        if (val === rootGlobal) return false;
+        const doc = rootGlobal ? safeProp(rootGlobal, 'document') : null;
+        if (val === doc || (doc && val === safeProp(doc, 'body'))) return false;
+        return true;
+      }
+      return false;
+    }
+
+    function isDescendantOf(node, ancestor) {
+      if (!node || !ancestor || node === ancestor) return false;
+      if (typeof ancestor.contains === 'function') {
+        try { return !!ancestor.contains(node); } catch (_) {}
+      }
+      let cur = safeProp(node, 'parentNode');
+      let hops = 0;
+      while (cur && hops++ < 4096) {
+        if (cur === ancestor) return true;
+        cur = safeProp(cur, 'parentNode');
+      }
+      return false;
+    }
+
+    function maybeRequestGC(urgent = false) {
+      if (gone || !epoch || !semaphoreIndex) return;
+      if (!urgent && handles.size < gcThreshold) return;
+      const want = (urgent || handles.size >= gcFullThreshold) ? EVENT_FLAG_FULL_GC : EVENT_FLAG_GC;
+      if (urgent || want > gcRequested || (totalAllocated - lastGcReqAlloc) >= gcCooldownAllocs) {
+        gcRequested = Math.max(gcRequested, want);
+        lastGcReqAlloc = totalAllocated;
+        wakeEvents();
+      }
+    }
+
     function allocHandle(val, trackList) {
       if (handles.size >= maxHandles) {
+        maybeRequestGC(true);
         throw new BridgeError('WebJSHandleError', 'JS handle limit (' + maxHandles + ') exceeded');
       }
       let tries = 0;
       while (handles.has(nextHandleId)) {
         nextHandleId = nextHandleId >= MAX_HANDLE_ID ? 1 : nextHandleId + 1;
         if (++tries > maxHandles + 2) {
+          maybeRequestGC(true);
           throw new BridgeError('WebJSHandleError', 'no free JS handle ids');
         }
       }
@@ -220,6 +309,7 @@ var PharoWebJS = (() => {
       handles.set(id, val);
       totalAllocated++;
       if (trackList) trackList.push(id);
+      if (handles.size >= gcThreshold) maybeRequestGC(false);
       return id;
     }
 
@@ -286,12 +376,24 @@ var PharoWebJS = (() => {
       }
     }
 
-    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null) {
-      if (forceHandle && val !== null && val !== undefined && (typeof val === 'object' || typeof val === 'function')) {
-        const id = allocHandle(val, trackList);
+    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null, budget = null) {
+      if (!budget) {
+        budget = { values: 0, handles: 0, maxValues: maxReplyValues, maxHandles: maxReplyHandles, maxBytes: maxReplyBytes };
+      }
+      budget.values++;
+      if (depth > 0 && budget.values > budget.maxValues) throw BUDGET_EXCEEDED;
+
+      function writeHandle(v) {
+        if (depth > 0 && budget.handles >= budget.maxHandles) throw BUDGET_EXCEEDED;
+        const id = allocHandle(v, trackList);
+        budget.handles++;
         w.u8(TAG_HANDLE);
         w.u32(id);
         w.u32(epoch);
+      }
+
+      if (forceHandle && val !== null && val !== undefined && (typeof val === 'object' || typeof val === 'function')) {
+        writeHandle(val);
         return;
       }
       if (val === null) { w.u8(TAG_NULL); return; }
@@ -316,27 +418,54 @@ var PharoWebJS = (() => {
         return;
       }
       if (t === 'string') {
-        w.str(val);
+        const b = encoder.encode(val);
+        if (depth > 0 && w.pos + 5 + b.length > budget.maxBytes) throw BUDGET_EXCEEDED;
+        w.u8(TAG_STRING);
+        w.u32(b.length);
+        w.bytes(b);
         return;
       }
-      if (Array.isArray(val) && depth < MAX_ARRAY_DEPTH && val.length <= MAX_ARRAY_LENGTH) {
-        if (!seen) seen = new Set();
-        if (!seen.has(val)) {
-          seen.add(val);
-          w.u8(TAG_ARRAY);
-          w.u32(val.length);
-          for (let i = 0; i < val.length; i++) {
-            encodeValue(w, val[i], trackList, false, depth + 1, seen);
+      let isArr = false;
+      try { isArr = Array.isArray(val); } catch (_) { isArr = false; }
+      if (isArr && depth < MAX_ARRAY_DEPTH) {
+        let len = -1;
+        try { len = val.length; } catch (_) { len = -1; }
+        if (typeof len === 'number' && Number.isInteger(len) && len >= 0 && len <= MAX_ARRAY_LENGTH &&
+            budget.values + len <= budget.maxValues && w.pos + 5 + len <= budget.maxBytes) {
+          if (!seen) seen = new Set();
+          if (!seen.has(val)) {
+            seen.add(val);
+            const startPos = w.pos;
+            const startMinted = trackList ? trackList.length : 0;
+            const startHandles = budget.handles;
+            try {
+              w.u8(TAG_ARRAY);
+              w.u32(len);
+              for (let i = 0; i < len; i++) {
+                encodeValue(w, val[i], trackList, false, depth + 1, seen, budget);
+                if (w.pos > budget.maxBytes) throw BUDGET_EXCEEDED;
+              }
+              return;
+            } catch (e) {
+              if (e === BUDGET_EXCEEDED) {
+                w.pos = startPos;
+                if (trackList) {
+                  while (trackList.length > startMinted) {
+                    const rid = trackList.pop();
+                    if (handles.delete(rid)) totalReleased++;
+                  }
+                }
+                budget.handles = startHandles;
+                // Fall through to return this array as a single handle
+              } else {
+                throw e;
+              }
+            }
           }
-          seen.delete(val);
-          return;
         }
       }
-      // Objects, functions, symbols, bigints, cyclic/deep arrays -> handle
-      const id = allocHandle(val, trackList);
-      w.u8(TAG_HANDLE);
-      w.u32(id);
-      w.u32(epoch);
+      // Objects, functions, symbols, bigints, cyclic/shared/deep/over-budget arrays -> handle
+      writeHandle(val);
     }
 
     function encodeError(status, name, message) {
@@ -347,15 +476,39 @@ var PharoWebJS = (() => {
       return w.finish();
     }
 
-    function removeAllListeners() {
-      for (const entry of listeners.values()) {
-        try {
-          if (entry.target && typeof entry.target.removeEventListener === 'function') {
-            entry.target.removeEventListener(entry.type, entry.fn, entry.capture);
+    function detachListenerEntry(listenerId, callRemoveEventListener, notifyImage) {
+      const entry = listeners.get(listenerId);
+      if (!entry) return false;
+      listeners.delete(listenerId);
+      if (listenerRegistry && entry.token) {
+        try { listenerRegistry.unregister(entry.token); } catch (_) {}
+      }
+      const t = getEntryTarget(entry);
+      if (t) {
+        if (targetListeners) {
+          const set = targetListeners.get(t);
+          if (set) {
+            set.delete(listenerId);
+            if (set.size === 0) targetListeners.delete(t);
           }
-        } catch (e) { /* target may already be detached */ }
+        }
+        if (callRemoveEventListener && typeof t.removeEventListener === 'function') {
+          try { t.removeEventListener(entry.type, entry.fn, entry.capture); } catch (_) {}
+        }
+      }
+      if (notifyImage && !gone && epoch) {
+        goneListeners.push({ listenerId, epoch });
+        wakeEvents();
+      }
+      return true;
+    }
+
+    function removeAllListeners() {
+      for (const lid of Array.from(listeners.keys())) {
+        detachListenerEntry(lid, true, false);
       }
       listeners.clear();
+      goneListeners = [];
     }
 
     function clearEventQueue() {
@@ -365,10 +518,13 @@ var PharoWebJS = (() => {
       }
       events = [];
       eventHead = 0;
+      goneListeners = [];
+      gcRequested = 0;
     }
 
     function wakeEvents() {
-      if (!semaphoreIndex || signalled || eventHead >= events.length) return;
+      if (!semaphoreIndex || signalled) return;
+      if (goneListeners.length === 0 && !gcRequested && eventHead >= events.length) return;
       signalled = true;
       if (!signal(semaphoreIndex)) signalled = false;
     }
@@ -380,11 +536,14 @@ var PharoWebJS = (() => {
         // Drop oldest event and release its handle to bound memory under floods
         const dropped = events[eventHead++];
         if (dropped && dropped.eventHandle && handles.delete(dropped.eventHandle)) totalReleased++;
+        droppedEvents++;
       }
       let evHandle;
       try {
         evHandle = allocHandle(ev, null);
       } catch (e) {
+        droppedEvents++;
+        maybeRequestGC(true);
         return; // handle limit hit: drop event cleanly without crashing page
       }
       events.push({ listenerId, eventHandle: evHandle, epoch, onceFired: onceFired ? 1 : 0 });
@@ -405,6 +564,7 @@ var PharoWebJS = (() => {
       const stopPropagation = !!(flags & 4);
       const once = !!(flags & 8);
       const myEpoch = epoch;
+      // Note: fn must NOT close over target so target can be GC'd when detached.
       const fn = ev => {
         if (gone || epoch !== myEpoch || !listeners.has(listenerId)) return;
         if (preventDefault && ev && typeof ev.preventDefault === 'function') {
@@ -414,25 +574,34 @@ var PharoWebJS = (() => {
           try { ev.stopPropagation(); } catch (e) {}
         }
         if (once) {
-          listeners.delete(listenerId);
+          detachListenerEntry(listenerId, false, false);
         }
         pushEvent(listenerId, ev, once);
       };
-      listeners.set(listenerId, { target, type: eventType, fn, capture });
-      target.addEventListener(eventType, fn, once ? { capture, once: true } : capture);
+      const token = listenerRegistry ? {} : null;
+      const entry = hasWeakRef
+        ? { targetRef: new WeakRef(target), type: eventType, fn, capture, token }
+        : { target, type: eventType, fn, capture, token };
+      listeners.set(listenerId, entry);
+      if (targetListeners) {
+        let set = targetListeners.get(target);
+        if (!set) { set = new Set(); targetListeners.set(target, set); }
+        set.add(listenerId);
+      }
+      if (listenerRegistry) {
+        try { listenerRegistry.register(target, { id: listenerId, epoch: myEpoch }, token); } catch (_) {}
+      }
+      try {
+        target.addEventListener(eventType, fn, once ? { capture, once: true } : capture);
+      } catch (e) {
+        detachListenerEntry(listenerId, false, false);
+        throw e;
+      }
       return true;
     }
 
     function unregisterListener(listenerId) {
-      const entry = listeners.get(listenerId);
-      if (!entry) return false;
-      listeners.delete(listenerId);
-      try {
-        if (entry.target && typeof entry.target.removeEventListener === 'function') {
-          entry.target.removeEventListener(entry.type, entry.fn, entry.capture);
-        }
-      } catch (e) {}
-      return true;
+      return detachListenerEntry(listenerId, true, false);
     }
 
     function execute(bytes) {
@@ -446,7 +615,7 @@ var PharoWebJS = (() => {
       }
 
       if (op === OP_STATS) {
-        return { value: [handles.size, listeners.size, events.length - eventHead, totalAllocated, totalReleased, epoch], forceHandle: false };
+        return { value: [handles.size, listeners.size, events.length - eventHead, totalAllocated, totalReleased, epoch, droppedEvents], forceHandle: false };
       }
       if (op === OP_REMOVE_LISTENER) {
         const listenerId = r.u32();
@@ -454,9 +623,13 @@ var PharoWebJS = (() => {
       }
       if (op === OP_EVAL) {
         const code = decodeValue(r);
-        // Indirect eval runs in global scope (preferring rootGlobal.eval when provided)
-        const fn = rootGlobal && typeof rootGlobal.eval === 'function' ? rootGlobal.eval : null;
-        return { value: fn ? fn.call(rootGlobal, String(code)) : (0, eval)(String(code)), forceHandle: false };
+        if (rootGlobal !== realGlobal) {
+          if (rootGlobal && typeof rootGlobal.eval === 'function') {
+            return { value: rootGlobal.eval.call(rootGlobal, String(code)), forceHandle: false };
+          }
+          throw new BridgeError('WebJSSecurityError', 'eval is not available on a custom bridge global without its own eval');
+        }
+        return { value: (0, eval)(String(code)), forceHandle: false };
       }
 
       const target = resolveHandle(targetId, reqEpoch);
@@ -552,6 +725,46 @@ var PharoWebJS = (() => {
         const eventType = String(decodeValue(r));
         return { value: registerListener(target, listenerId, flags, eventType), forceHandle: false };
       }
+      case OP_REMOVE_TARGET_LISTENERS: {
+        const includeDescendants = r.u8() !== 0;
+        const removedIds = [];
+        if (!includeDescendants && targetListeners) {
+          const set = targetListeners.get(target);
+          if (set) {
+            for (const lid of Array.from(set)) {
+              if (detachListenerEntry(lid, true, false)) removedIds.push(lid);
+            }
+          }
+        } else {
+          for (const [lid, entry] of Array.from(listeners.entries())) {
+            const t = getEntryTarget(entry);
+            if (!t) {
+              detachListenerEntry(lid, false, false);
+              removedIds.push(lid);
+            } else if (t === target || (includeDescendants && isDescendantOf(t, target))) {
+              detachListenerEntry(lid, true, false);
+              removedIds.push(lid);
+            }
+          }
+        }
+        return { value: removedIds, forceHandle: false };
+      }
+      case OP_VALUE: {
+        const hasArg = r.u8() !== 0;
+        const arg = hasArg ? decodeValue(r) : undefined;
+        if (typeof target === 'function') {
+          return { value: Reflect.apply(target, undefined, hasArg ? [arg] : []), forceHandle: false };
+        }
+        if (!hasArg) {
+          return { value: target.value, forceHandle: false };
+        }
+        const prop = target.value;
+        if (typeof prop === 'function') {
+          return { value: Reflect.apply(prop, target, [arg]), forceHandle: false };
+        }
+        target.value = arg;
+        return { value: arg, forceHandle: false };
+      }
       default:
         throw new BridgeError('WebJSProtocolError', 'unknown op ' + op);
       }
@@ -567,12 +780,17 @@ var PharoWebJS = (() => {
       replyHandles = null;
     }
 
+    function claimReply() {
+      replyHandles = null;
+    }
+
     const service = {
       get isAvailable() { return !gone; },
       get epoch() { return epoch; },
       get handleCount() { return handles.size; },
       get listenerCount() { return listeners.size; },
       get queuedEventCount() { return events.length - eventHead; },
+      get droppedEventCount() { return droppedEvents; },
       get totalAllocated() { return totalAllocated; },
       get totalReleased() { return totalReleased; },
       get gone() { return gone; },
@@ -651,7 +869,7 @@ var PharoWebJS = (() => {
         }
       },
 
-      copyReply(destView) {
+      copyReply(destView, deferClaim = false) {
         if (!replyBytes || !destView || destView.length < replyBytes.length) {
           dropReply();
           return -1;
@@ -659,44 +877,79 @@ var PharoWebJS = (() => {
         const len = replyBytes.length;
         destView.set(replyBytes, 0);
         replyBytes = null;
-        replyHandles = null;
+        if (!deferClaim) replyHandles = null;
         return len;
       },
 
+      claimReply,
       dropReply,
 
       release(handleId, reqEpoch) {
         if (gone || !epoch || reqEpoch !== epoch || handleId <= 0) return 0;
-        if (!handles.delete(handleId)) return 0;
+        if (!handles.has(handleId)) return 0;
+        const val = handles.get(handleId);
+        handles.delete(handleId);
         totalReleased++;
+        if (targetListeners && val && (typeof val === 'object' || typeof val === 'function')) {
+          const set = targetListeners.get(val);
+          if (set && set.size > 0 && isDetachedNode(val)) {
+            let stillHeld = false;
+            for (const other of handles.values()) {
+              if (other === val) { stillHeld = true; break; }
+            }
+            if (!stillHeld) {
+              for (const lid of Array.from(set)) {
+                detachListenerEntry(lid, true, true);
+              }
+            }
+          }
+        }
         return 1;
       },
 
-      nextEventSize() {
-        if (gone || !semaphoreIndex || eventHead >= events.length) {
+      nextEventSize(controlOnly = false) {
+        if (gone || !semaphoreIndex) {
           signalled = false;
           return -1;
         }
-        return EVENT_RECORD_SIZE;
+        if (goneListeners.length > 0 || gcRequested) return EVENT_RECORD_SIZE;
+        if (!controlOnly && eventHead < events.length) return EVENT_RECORD_SIZE;
+        signalled = false;
+        return -1;
       },
 
-      nextEvent(destView) {
-        if (gone || !semaphoreIndex || eventHead >= events.length) return -1;
+      nextEvent(destView, controlOnly = false) {
+        if (gone || !semaphoreIndex) return -1;
+        if (!destView || destView.length < EVENT_RECORD_SIZE) return -1;
+        const v = new DataView(destView.buffer, destView.byteOffset, destView.byteLength);
+        if (goneListeners.length > 0) {
+          const g = goneListeners.shift();
+          v.setUint32(0, g.listenerId >>> 0, true);
+          v.setUint32(4, 0, true);
+          v.setUint32(8, g.epoch >>> 0, true);
+          destView[12] = EVENT_FLAG_GONE;
+          return EVENT_RECORD_SIZE;
+        }
+        if (gcRequested) {
+          const flag = gcRequested;
+          gcRequested = 0;
+          v.setUint32(0, 0, true);
+          v.setUint32(4, 0, true);
+          v.setUint32(8, epoch >>> 0, true);
+          destView[12] = flag & 0xff;
+          return EVENT_RECORD_SIZE;
+        }
+        if (controlOnly || eventHead >= events.length) return -1;
         const ev = events[eventHead++];
         if (eventHead === events.length) { events = []; eventHead = 0; }
         else if (eventHead > 256 && eventHead * 2 > events.length) {
           events = events.slice(eventHead);
           eventHead = 0;
         }
-        if (!destView || destView.length < EVENT_RECORD_SIZE) {
-          if (ev.eventHandle && handles.delete(ev.eventHandle)) totalReleased++;
-          return -1;
-        }
-        const v = new DataView(destView.buffer, destView.byteOffset, destView.byteLength);
         v.setUint32(0, ev.listenerId >>> 0, true);
         v.setUint32(4, ev.eventHandle >>> 0, true);
         v.setUint32(8, ev.epoch >>> 0, true);
-        destView[12] = ev.onceFired & 1;
+        destView[12] = ev.onceFired ? EVENT_FLAG_ONCE : 0;
         return EVENT_RECORD_SIZE;
       },
 
@@ -734,7 +987,9 @@ var PharoWebJS = (() => {
     OP_GET, OP_SET, OP_DELETE, OP_HAS, OP_CALL_METHOD, OP_APPLY, OP_NEW,
     OP_EVAL, OP_SAME, OP_TYPEOF, OP_INSTANCEOF, OP_KEYS, OP_DNU1,
     OP_TO_STRING, OP_AS_BYTES, OP_ADD_LISTENER, OP_REMOVE_LISTENER, OP_STATS,
-    STATUS_OK, STATUS_JS_ERROR, STATUS_BRIDGE_ERROR, EVENT_RECORD_SIZE,
+    OP_REMOVE_TARGET_LISTENERS, OP_VALUE,
+    STATUS_OK, STATUS_JS_ERROR, STATUS_BRIDGE_ERROR,
+    EVENT_RECORD_SIZE, EVENT_FLAG_ONCE, EVENT_FLAG_GONE, EVENT_FLAG_GC, EVENT_FLAG_FULL_GC,
   };
 })();
 

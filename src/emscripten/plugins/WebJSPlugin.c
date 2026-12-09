@@ -11,11 +11,15 @@
  * embedding (PharoEmbed, opt-in) or an explicit host attaches Module.webJS.
  *
  * Memory & GC safety: primitiveJSInvoke passes request bytes straight from
- * HEAPU8 to JS, which executes synchronously and buffers the binary TLV reply
- * on the JS side, returning its byte length.  C performs exactly one Spur
- * allocation (classByteArray), re-reads HEAPU8 after allocation (safe across
- * memory growth), and copies the reply bytes in.  If allocation fails,
- * js_bridge_drop_reply() releases any handles minted for that reply.
+ * HEAPU8 to JS, which executes synchronously, buffers the binary TLV reply on
+ * the JS side, and returns its byte length as a SmallInteger.  No Spur
+ * allocation occurs in primitiveJSInvoke, so the VM's retryPrimitiveOnFailure
+ * can never re-execute the JavaScript side effect on PrimErrNoMemory.
+ * Smalltalk allocates the reply ByteArray normally (with standard GC), copies
+ * the bytes via primitiveJSCopyReply, decodes uninterruptibly, and claims or
+ * drops any minted handles via primitiveJSClaimReply / primitiveJSDropReply.
+ * Likewise, primitiveJSNextEvent writes into a caller-supplied ByteArray with
+ * zero Spur allocation.
  */
 
 #include "sqConfig.h"			/* Configuration options */
@@ -71,9 +75,15 @@ EM_JS(int, js_bridge_copy_reply, (char *to, int size), {
 	try {
 		if (!Module['webJS']) return -1;
 		var start = Number(to);
-		return Module['webJS'].copyReply(HEAPU8.subarray(start, start + size));
+		return Module['webJS'].copyReply(HEAPU8.subarray(start, start + size), true);
 	} catch (e) { err('webJS.copyReply: ' + e); }
 	return -1;
+});
+
+EM_JS(void, js_bridge_claim_reply, (void), {
+	try {
+		if (Module['webJS'] && Module['webJS'].claimReply) Module['webJS'].claimReply();
+	} catch (e) { err('webJS.claimReply: ' + e); }
 });
 
 EM_JS(void, js_bridge_drop_reply, (void), {
@@ -89,32 +99,28 @@ EM_JS(int, js_bridge_release, (int handle, int epoch), {
 	return 0;
 });
 
-EM_JS(int, js_bridge_next_event_size, (void), {
+EM_JS(int, js_bridge_next_event_size, (int controlOnly), {
 	try {
-		return Module['webJS'] ? Module['webJS'].nextEventSize() : -1;
+		return Module['webJS'] ? Module['webJS'].nextEventSize(!!controlOnly) : -1;
 	} catch (e) { err('webJS.nextEventSize: ' + e); }
 	return -1;
 });
 
-EM_JS(int, js_bridge_next_event, (char *to, int size), {
+EM_JS(int, js_bridge_next_event, (char *to, int size, int controlOnly), {
 	try {
 		if (!Module['webJS']) return -1;
 		var start = Number(to);
-		return Module['webJS'].nextEvent(HEAPU8.subarray(start, start + size));
+		return Module['webJS'].nextEvent(HEAPU8.subarray(start, start + size), !!controlOnly);
 	} catch (e) { err('webJS.nextEvent: ' + e); }
 	return -1;
-});
-
-EM_JS(int, js_bridge_drop_next_event, (void), {
-	try {
-		return Module['webJS'] ? Module['webJS'].dropNextEvent() : 0;
-	} catch (e) { err('webJS.dropNextEvent: ' + e); }
-	return 0;
 });
 
 
 /*** Function Prototypes ***/
 static const char *getModuleName(void);
+static void primitiveJSClaimReply(void);
+static void primitiveJSCopyReply(void);
+static void primitiveJSDropReply(void);
 static void primitiveJSInvoke(void);
 static void primitiveJSIsAvailable(void);
 static void primitiveJSNextEvent(void);
@@ -179,15 +185,16 @@ primitiveJSOpen(void)
 
 /*	primitiveJSInvoke: requestByteArray
 
-	Execute a synchronous JS bridge request encoded as a binary TLV ByteArray
-	and answer the binary TLV reply ByteArray.  Fails with PrimErrUnsupported
-	when the bridge is unavailable, PrimErrBadArgument on bad input, or
-	PrimErrNoMemory if the reply ByteArray cannot be allocated. */
+	Phase 1 of a synchronous JS bridge call: execute requestByteArray and
+	buffer the binary TLV reply on the host, answering its byte length as a
+	SmallInteger.  Performs zero Spur allocations so the VM can never retry
+	the JS side effect on PrimErrNoMemory.  Fails with PrimErrUnsupported
+	when the bridge is unavailable or PrimErrBadArgument on bad input. */
 
 static void
 primitiveJSInvoke(void)
 {
-	sqInt req, reply;
+	sqInt req;
 	sqInt reqSize;
 	int replySize;
 
@@ -212,17 +219,70 @@ primitiveJSInvoke(void)
 		interpreterProxy->primitiveFailFor(PrimErrInappropriate);
 		return;
 	}
-	reply = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classByteArray(), replySize);
-	if (!reply) {
-		js_bridge_drop_reply();
-		interpreterProxy->primitiveFailFor(PrimErrNoMemory);
+	interpreterProxy->popthenPush(2, interpreterProxy->integerObjectOf(replySize));
+}
+
+
+/*	primitiveJSCopyReply: destByteArray
+
+	Phase 2 of a synchronous JS bridge call: copy the buffered reply into the
+	caller-allocated mutable ByteArray, keeping any minted reply handles
+	pending until primitiveJSClaimReply or primitiveJSDropReply. */
+
+static void
+primitiveJSCopyReply(void)
+{
+	sqInt dest;
+	sqInt destSize;
+	int copied;
+
+	dest = interpreterProxy->stackValue(0);
+	if (!interpreterProxy->isKindOfClass(dest, interpreterProxy->classByteArray())
+	 || isCompiledMethod(dest)) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
 		return;
 	}
-	if (js_bridge_copy_reply(interpreterProxy->firstIndexableField(reply), replySize) != replySize) {
+	if (interpreterProxy->isOopImmutable(dest)) {
+		interpreterProxy->primitiveFailFor(PrimErrNoModification);
+		return;
+	}
+	destSize = interpreterProxy->byteSizeOf(dest);
+	if (destSize < 0 || destSize > INT_MAX) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
+		return;
+	}
+	copied = js_bridge_copy_reply(interpreterProxy->firstIndexableField(dest), (int)destSize);
+	if (copied < 0) {
 		interpreterProxy->primitiveFailFor(PrimErrInappropriate);
 		return;
 	}
-	interpreterProxy->popthenPush(2, reply);
+	interpreterProxy->popthenPush(2, interpreterProxy->integerObjectOf(copied));
+}
+
+
+/*	primitiveJSClaimReply
+
+	Transfer ownership of any handles minted for the last reply to the
+	Smalltalk JSObjects just decoded from it. */
+
+static void
+primitiveJSClaimReply(void)
+{
+	js_bridge_claim_reply();
+	interpreterProxy->popthenPush(1, interpreterProxy->trueObject());
+}
+
+
+/*	primitiveJSDropReply
+
+	Discard any buffered reply and release any unclaimed handles minted for it
+	(called when Smalltalk allocation, decode, or process unwind fails). */
+
+static void
+primitiveJSDropReply(void)
+{
+	js_bridge_drop_reply();
+	interpreterProxy->popthenPush(1, interpreterProxy->trueObject());
 }
 
 
@@ -249,36 +309,52 @@ primitiveJSRelease(void)
 }
 
 
-/*	primitiveJSNextEvent: dropIfNoMemory
+/*	primitiveJSNextEvent: destByteArray controlOnly: controlOnlyBoolean
 
-	Pop the next queued DOM event record as a ByteArray, or nil when empty.
-	When allocation fails and dropIfNoMemory is true, the host drops that
-	event and releases its handle so the dispatcher can continue. */
+	Pop the next queued event or control record into the caller-supplied
+	mutable ByteArray, answering the byte count written or nil when none is
+	available.  When controlOnlyBoolean is true, only control records
+	(listener-gone and GC pressure) are popped so normal DOM events stay
+	backpressured in the host queue.  Performs zero Spur allocations. */
 
 static void
 primitiveJSNextEvent(void)
 {
-	int size, dropIfNoMemory;
-	sqInt record;
+	sqInt dest;
+	sqInt destSize;
+	int size, controlOnly, copied;
 
-	dropIfNoMemory = interpreterProxy->stackValue(0) == interpreterProxy->trueObject();
-	size = js_bridge_next_event_size();
+	dest = interpreterProxy->stackValue(1);
+	controlOnly = interpreterProxy->stackValue(0) == interpreterProxy->trueObject();
+	if (!interpreterProxy->isKindOfClass(dest, interpreterProxy->classByteArray())
+	 || isCompiledMethod(dest)) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
+		return;
+	}
+	if (interpreterProxy->isOopImmutable(dest)) {
+		interpreterProxy->primitiveFailFor(PrimErrNoModification);
+		return;
+	}
+	destSize = interpreterProxy->byteSizeOf(dest);
+	if (destSize < 0 || destSize > INT_MAX) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
+		return;
+	}
+	size = js_bridge_next_event_size(controlOnly);
 	if (size < 0) {
-		interpreterProxy->popthenPush(2, interpreterProxy->nilObject());
+		interpreterProxy->popthenPush(3, interpreterProxy->nilObject());
 		return;
 	}
-	record = interpreterProxy->instantiateClassindexableSize(interpreterProxy->classByteArray(), size);
-	if (!record) {
-		if (dropIfNoMemory)
-			js_bridge_drop_next_event();
-		interpreterProxy->primitiveFailFor(PrimErrNoMemory);
+	if (destSize < size) {
+		interpreterProxy->primitiveFailFor(PrimErrBadArgument);
 		return;
 	}
-	if (js_bridge_next_event(interpreterProxy->firstIndexableField(record), size) != size) {
+	copied = js_bridge_next_event(interpreterProxy->firstIndexableField(dest), size, controlOnly);
+	if (copied != size) {
 		interpreterProxy->primitiveFailFor(PrimErrInappropriate);
 		return;
 	}
-	interpreterProxy->popthenPush(2, record);
+	interpreterProxy->popthenPush(3, interpreterProxy->integerObjectOf(copied));
 }
 
 
@@ -294,9 +370,12 @@ setInterpreter(struct VirtualMachine *anInterpreter)
 static char _m[] = "WebJSPlugin";
 void* WebJSPlugin_exports[][3] = {
 	{(void*)_m, "getModuleName", (void*)getModuleName},
+	{(void*)_m, "primitiveJSClaimReply\000\377", (void*)primitiveJSClaimReply},
+	{(void*)_m, "primitiveJSCopyReply\000\000", (void*)primitiveJSCopyReply},
+	{(void*)_m, "primitiveJSDropReply\000\377", (void*)primitiveJSDropReply},
 	{(void*)_m, "primitiveJSInvoke\000\000", (void*)primitiveJSInvoke},
 	{(void*)_m, "primitiveJSIsAvailable\000\377", (void*)primitiveJSIsAvailable},
-	{(void*)_m, "primitiveJSNextEvent\000\377", (void*)primitiveJSNextEvent},
+	{(void*)_m, "primitiveJSNextEvent\000\000", (void*)primitiveJSNextEvent},
 	{(void*)_m, "primitiveJSOpen\000\377", (void*)primitiveJSOpen},
 	{(void*)_m, "primitiveJSRelease\000\377", (void*)primitiveJSRelease},
 	{(void*)_m, "setInterpreter", (void*)setInterpreter},
