@@ -60,7 +60,7 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #ActiveNowOrigin. #ActiveUIOrigin. #VMOriginProcesses }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #ActiveNowOrigin. #ActiveNowProcess. #ActiveUIOrigin. #ActiveUIProcess. #VMOriginProcesses }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ (Smalltalk at: #WebChannel) classVarNames asSet = shared asSet ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -637,9 +637,7 @@ forgetCalls
 	Waiting := OrderedCollection new.
 	RunningCount := 0.
 	Finished := WaitfreeQueue new.
-	VMOriginProcesses := #().
-	ActiveNowOrigin := nil.
-	ActiveUIOrigin := nil.
+	[ VMOriginProcesses := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ] ] valueUnpreemptively.
 	"(Owned stays: the processes of before post their ends to the new Finished)"
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
@@ -656,13 +654,19 @@ terminateLater: aProcess ownedAt: anIndex
 	 startUp: of a session), and one that waits keeps only that process waiting.  Stop leaves
 	 both alone until then (own:)"
 
-	| terminator index |
+	| terminator index isVM |
+	isVM := self isVMOriginProcess: aProcess.
 	terminator := [
 		[ aProcess isTerminated ifFalse: [ aProcess terminate ] ]
-			ensure: [ self disownLater: { Processor activeProcess. index. aProcess. anIndex } ] ] newProcess.
+			ensure: [
+				isVM ifTrue: [
+					self untrackVMOriginProcess: aProcess.
+					self untrackVMOriginProcess: Processor activeProcess ].
+				self disownLater: { Processor activeProcess. index. aProcess. anIndex } ] ] newProcess.
 	terminator
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel cancel'.
+	isVM ifTrue: [ self trackVMOriginProcess: terminator ].
 	index := self own: terminator.
 	terminator resume! !
 
@@ -781,25 +785,40 @@ isVMOriginCall
 
 	| me |
 	me := Processor activeProcess.
-	(me == Dispatcher and: [ ActiveNowOrigin == #vm ]) ifTrue: [ ^ true ].
-	(ActiveUIOrigin == #vm and: [ me == UIManager default uiProcess ]) ifTrue: [ ^ true ].
+	(ActiveNowOrigin == #vm and: [ me == ActiveNowProcess ]) ifTrue: [ ^ true ].
+	(ActiveUIOrigin == #vm and: [ me == ActiveUIProcess ]) ifTrue: [ ^ true ].
 	^ VMOriginProcesses
 		ifNil: [ false ]
 		ifNotNil: [ :procs | procs identityIncludes: me ]! !
 
 !WebChannel class methodsFor: 'running'!
+isVMOriginProcess: aProcess
+
+	aProcess ifNil: [ ^ false ].
+	^ VMOriginProcesses
+		ifNil: [ false ]
+		ifNotNil: [ :procs | procs identityIncludes: aProcess ]! !
+
+!WebChannel class methodsFor: 'running'!
 trackVMOriginProcess: aProcess
 
 	aProcess ifNil: [ ^ self ].
-	VMOriginProcesses := (VMOriginProcesses ifNil: [ #() ]) copyWith: aProcess! !
+	[
+		| current |
+		current := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ].
+		(current identityIncludes: aProcess) ifFalse: [
+			current := current copyWith: aProcess ].
+		VMOriginProcesses := current ] valueUnpreemptively! !
 
 !WebChannel class methodsFor: 'running'!
 untrackVMOriginProcess: aProcess
 
 	aProcess ifNil: [ ^ self ].
-	VMOriginProcesses ifNil: [ ^ self ].
-	(VMOriginProcesses identityIncludes: aProcess) ifFalse: [ ^ self ].
-	VMOriginProcesses := VMOriginProcesses reject: [ :each | each == aProcess ]! !
+	[
+		VMOriginProcesses ifNotNil: [ :procs |
+			(procs identityIncludes: aProcess) ifTrue: [
+				VMOriginProcesses := procs reject: [ :each |
+					each == aProcess or: [ each isNil or: [ each isTerminated ] ] ] ] ] ] valueUnpreemptively! !
 
 !WebChannel class methodsFor: 'running'!
 wake
@@ -1240,7 +1259,6 @@ cancel: id
 	call state: #cancelled.
 	call discard.
 	call process ifNotNil: [ :process |
-		call origin == #vm ifTrue: [ self untrackVMOriginProcess: process ].
 		self terminateLater: process ownedAt: call ownedAt ].
 	waited ifTrue: [ self compactWaiting ].
 	self launchWaiting! !
@@ -1260,14 +1278,21 @@ run: aCall
 	 raised); then finish: hands it to the dispatcher, whatever happens (a process terminated
 	 answers ProcessTerminated)"
 
-	| block args value status prevNow prevUI |
-	aCall state == #running ifFalse: [ ^ self ].
-	"(nil: the call was cancelled meanwhile, and dropped, see WebChannelCall>>#discard)"
-	block := aCall block ifNil: [ ^ self ].
+	| block args value status prevNow prevNowProc prevUI prevUIProc |
+	(aCall state == #running and: [ (block := aCall block) notNil ]) ifFalse: [
+		(aCall mode == #fork and: [ aCall origin == #vm ]) ifTrue: [
+			self untrackVMOriginProcess: aCall process ].
+		^ self ].
 	prevNow := ActiveNowOrigin.
+	prevNowProc := ActiveNowProcess.
 	prevUI := ActiveUIOrigin.
-	aCall mode == #now ifTrue: [ ActiveNowOrigin := aCall origin ].
-	aCall mode == #ui ifTrue: [ ActiveUIOrigin := aCall origin ].
+	prevUIProc := ActiveUIProcess.
+	aCall mode == #now ifTrue: [
+		ActiveNowOrigin := aCall origin.
+		ActiveNowProcess := Processor activeProcess ].
+	aCall mode == #ui ifTrue: [
+		ActiveUIOrigin := aCall origin.
+		ActiveUIProcess := Processor activeProcess ].
 	[	args := [ aCall readArgs ]
 			on: Error
 			do: [ :error |
@@ -1290,8 +1315,14 @@ run: aCall
 			ifNotNil: [ value := args ].
 		aCall answer: (self encode: value status: status) ]
 		ensure: [
-			aCall mode == #now ifTrue: [ ActiveNowOrigin := prevNow ].
-			aCall mode == #ui ifTrue: [ ActiveUIOrigin := prevUI ].
+			aCall mode == #now ifTrue: [
+				ActiveNowOrigin := prevNow.
+				ActiveNowProcess := prevNowProc ].
+			aCall mode == #ui ifTrue: [
+				ActiveUIOrigin := prevUI.
+				ActiveUIProcess := prevUIProc ].
+			(aCall mode == #fork and: [ aCall origin == #vm ]) ifTrue: [
+				self untrackVMOriginProcess: aCall process ].
 			self finish: aCall ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
@@ -1316,7 +1347,6 @@ end: aCall
 	aCall state: #done.
 	aCall mode == #now ifFalse: [
 		(Calls at: aCall id ifAbsent: [ nil ]) == aCall ifTrue: [ Calls removeKey: aCall id ].
-		aCall origin == #vm ifTrue: [ self untrackVMOriginProcess: aCall process ].
 		RunningCount := RunningCount - 1 ].
 	answer := aCall answer.
 	self primReply: aCall id epoch: aCall epoch status: answer key bytes: answer value! !
