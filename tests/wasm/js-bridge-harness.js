@@ -1125,7 +1125,7 @@ async function main() {
         }
         const bpInfo = await vmBP.call('eval', `
           | procs dropped |
-          procs := (Process allInstances select: [ :p | p isTerminated not and: [ (p name ifNil: [ '' ]) beginsWith: 'WebJS event' ] ]) size.
+          procs := (Process allInstances select: [ :p | p isTerminated not and: [ (p name ifNil: [ '' ]) beginsWith: 'WebJS event ' ] ]) size.
           dropped := WebJS droppedEventCount.
           (Smalltalk at: #SlowBPL) remove.
           (JSObject document getElementById: 'slow-bp') call: 'remove'.

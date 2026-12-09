@@ -85,6 +85,32 @@ await check('scheduler: schedule, later, cancel, and close stop pending work', a
     if (origCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
     else globalThis.cancelAnimationFrame = origCancelRaf;
   }
+
+  // Without rAF (yieldToFrame: false / Node), continuous busy slices must NOT starve setTimeout
+  const s3 = PharoEmbed.createMainThreadScheduler({ sliceMs: 4, frameBudgetMs: 8, yieldToFrame: false });
+  let slices3 = 0, timerFiredAtSlice = -1;
+  await new Promise((resolve, reject) => {
+    const t0 = performance.now();
+    const timer = setTimeout(() => {
+      timerFiredAtSlice = slices3;
+      s3.close();
+      resolve();
+    }, 25);
+    const step = () => {
+      slices3++;
+      const st = performance.now();
+      while (performance.now() - st < 4) {}
+      if (performance.now() - t0 > 500) {
+        clearTimeout(timer);
+        s3.close();
+        reject(new Error('setTimeout was starved by MessageChannel slices (' + slices3 + ' slices)'));
+        return;
+      }
+      s3.schedule(step);
+    };
+    s3.schedule(step);
+  });
+  assert(timerFiredAtSlice > 0 && timerFiredAtSlice < 50, 'setTimeout ran promptly during busy slices: ' + timerFiredAtSlice);
 });
 
 await check('validation: invalid sliceMs and missing image reject cleanly', async () => {

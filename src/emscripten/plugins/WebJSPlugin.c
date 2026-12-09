@@ -267,6 +267,10 @@ primitiveJSOpen(void)
 		interpreterProxy->primitiveFailFor(PrimErrNoModification);
 		return;
 	}
+	if (interpreterProxy->methodArgumentCount() != 1) {
+		interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
+		return;
+	}
 	semaphoreIndex = interpreterProxy->stackIntegerValue(0);
 	if (interpreterProxy->failed()
 	 || semaphoreIndex < 0 || semaphoreIndex > ioGetMaxExtSemTableSize()) {
@@ -287,7 +291,7 @@ primitiveJSOpen(void)
 
 	Phase 1 of a synchronous JS bridge call: execute requestByteArray and
 	buffer the binary TLV reply on the host keyed by a unique reply token,
-	writing (token, replySize) into the caller-supplied mutable 2-element
+	writing (token, hasHandles) into the caller-supplied mutable 2-element
 	Array and answering replySize as a SmallInteger.  Performs zero Spur
 	allocations so the VM can never retry the JS side effect on
 	PrimErrNoMemory.  Fails with PrimErrUnsupported when the bridge is
@@ -473,6 +477,10 @@ primitiveJSRelease(void)
 		interpreterProxy->primitiveFailFor(PrimErrNoModification);
 		return;
 	}
+	if (interpreterProxy->methodArgumentCount() != 2) {
+		interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
+		return;
+	}
 	handle = interpreterProxy->stackIntegerValue(1);
 	epoch = interpreterProxy->stackIntegerValue(0);
 	if (interpreterProxy->failed()
@@ -502,6 +510,10 @@ primitiveJSNextEvent(void)
 
 	if (isVMOriginProcess()) {
 		interpreterProxy->primitiveFailFor(PrimErrNoModification);
+		return;
+	}
+	if (interpreterProxy->methodArgumentCount() != 2) {
+		interpreterProxy->primitiveFailFor(PrimErrBadNumArgs);
 		return;
 	}
 	dest = interpreterProxy->stackValue(1);

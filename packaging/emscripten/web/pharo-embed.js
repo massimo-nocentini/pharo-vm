@@ -292,8 +292,8 @@
         return;
       }
       cancelFrameYield();
-      const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
-      if (yieldToFrame && visible && typeof requestAnimationFrame === 'function' && burstMs >= frameBudgetMs) {
+      if (burstMs >= frameBudgetMs) {
+        const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
         pendingJob = fn;
         const fire = () => {
           cancelFrameYield();
@@ -303,9 +303,15 @@
           pendingJob = null;
           if (j) runMeasured(j);
         };
-        rafId = requestAnimationFrame(fire);
-        // Fallback in case rAF is paused (occluded window / headless throttling)
-        rafFallbackTimer = setTimeout(fire, 32);
+        if (yieldToFrame && visible && typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(fire);
+          // Fallback in case rAF is paused (occluded window / headless throttling)
+          rafFallbackTimer = setTimeout(fire, 32);
+        } else {
+          // Without rAF (Node, yieldToFrame: false, or hidden tab), yield once via
+          // setTimeout(0) so timers/intervals are never starved by MessageChannel batches.
+          rafFallbackTimer = setTimeout(fire, 0);
+        }
         return;
       }
       if (ch) {

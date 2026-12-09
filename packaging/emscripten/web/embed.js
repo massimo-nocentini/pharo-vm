@@ -12,6 +12,7 @@
   let startAbort = null;
   let longTasks = [];
   let activeRuns = 0;
+  let runQueue = Promise.resolve();
 
   // Observe main-thread long tasks (>50 ms) after the VM becomes ready
   let observeLongTasks = false;
@@ -61,31 +62,37 @@
     updateRunButtons();
   }
 
-  async function runCode(source) {
+  function runCode(source) {
     if (!vm || !vm.isRunning) {
       $('result').textContent = 'VM is not running. Click Reopen to start a new VM.';
-      return null;
+      return Promise.resolve(null);
     }
     const targetVm = vm;
     activeRuns++;
     updateRunButtons();
-    $('result').textContent = 'Running…';
-    try {
-      const val = await targetVm.call('eval', source);
-      if (vm === targetVm) {
-        $('result').textContent = '=> ' + JSON.stringify(val);
-        if (vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+    const task = async () => {
+      try {
+        if (vm !== targetVm || !targetVm.isRunning) return null;
+        $('result').textContent = 'Running…';
+        const val = await targetVm.call('eval', source);
+        if (vm === targetVm) {
+          $('result').textContent = '=> ' + JSON.stringify(val);
+          if (vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+        }
+        return val;
+      } catch (e) {
+        if (vm === targetVm) {
+          $('result').textContent = 'Error (' + (e.name || 'Error') + '): ' + (e.message || e);
+        }
+        return null;
+      } finally {
+        activeRuns = Math.max(0, activeRuns - 1);
+        updateRunButtons();
       }
-      return val;
-    } catch (e) {
-      if (vm === targetVm) {
-        $('result').textContent = 'Error (' + (e.name || 'Error') + '): ' + (e.message || e);
-      }
-      return null;
-    } finally {
-      activeRuns = Math.max(0, activeRuns - 1);
-      updateRunButtons();
-    }
+    };
+    const p = runQueue.then(task, task);
+    runQueue = p.catch(() => {});
+    return p;
   }
 
   async function startVM(opts) {

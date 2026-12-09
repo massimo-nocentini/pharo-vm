@@ -469,6 +469,26 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
   const extra4 = decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle;
   gcSvc.release(extra4, gcSvc.epoch);
   assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE);
+  // Release all held handles -> backoff must reset to gcMinFullIntervalMs (1000 ms), not stay stuck at 4000 ms
+  while (held.length) gcSvc.release(held.pop(), gcSvc.epoch);
+  fakeNow += 1200;
+  for (let i = 0; i < 92; i++) held.push(decodeReply(call(gcSvc, req(W.OP_CALL_METHOD, gcSvc.epoch, 0, strTlv('makeObj'), u32le(0)))).value.$handle);
+  assert.equal(gcSvc.nextEvent(gcBuf, true), W.EVENT_RECORD_SIZE, 'GC backoff resets once handles drop below threshold');
+  assert.equal(gcBuf[12], W.EVENT_FLAG_FULL_GC);
+  // Clock starting at t=0 must still enforce cooldown on subsequent allocations
+  let zeroClock = 0;
+  const gcZero = W.create({ global: g, maxHandles: 100, now: () => zeroClock, signal: () => true });
+  const zEp = gcZero.open(10);
+  let zFull = 0;
+  for (let i = 0; i < 95; i++) {
+    decodeReply(call(gcZero, req(W.OP_CALL_METHOD, zEp, 0, strTlv('makeObj'), u32le(0))));
+    if (gcZero.nextEventSize(true) > 0) {
+      gcZero.nextEvent(gcBuf, true);
+      if (gcBuf[12] === W.EVENT_FLAG_FULL_GC) zFull++;
+    }
+  }
+  assert.equal(zFull, 1, 'clock=0 must throttle after the first FULL_GC');
+  gcZero.shutdown();
   gcSvc.shutdown();
 
   // 7. Cumulative encoder work budget bounds repeated rollback work (Item 7)

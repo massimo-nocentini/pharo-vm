@@ -234,15 +234,15 @@ markOnceFired
 !WebJSListener methodsFor: 'lifecycle'!
 markRemoved
 
-	| dropped wasPaused |
+	| dropped |
 	WebJS checkOrigin.
-	wasPaused := false.
 	dropped := self lock critical: [
 		| items |
 		removed := true.
 		block := nil.
-		wasPaused := paused == true.
-		paused := false.
+		paused == true ifTrue: [
+			paused := false.
+			WebJS setListenerPaused: id paused: false ].
 		queue
 			ifNil: [ #() ]
 			ifNotNil: [
@@ -250,7 +250,6 @@ markRemoved
 				queue removeAll.
 				pendingCount := ((pendingCount ifNil: [ 0 ]) - items size) max: 0.
 				items ] ].
-	wasPaused ifTrue: [ WebJS setListenerPaused: id paused: false ].
 	dropped isEmpty ifFalse: [
 		WebJS releasePendingCount: dropped size.
 		dropped do: [ :item | item second release ] ]! !
@@ -270,37 +269,38 @@ terminateWorker
 !WebJSListener methodsFor: 'dispatching'!
 enqueueBlock: aBlock event: anEvent
 
-	| proc needPause limit |
+	^ self enqueueBlock: aBlock event: anEvent onEnqueued: [ ]! !
+
+!WebJSListener methodsFor: 'dispatching'!
+enqueueBlock: aBlock event: anEvent onEnqueued: aZeroArgBlock
+
+	| proc limit |
 	limit := WebJS maxPendingPerListener.
-	needPause := false.
 	proc := self lock critical: [
 		(queue ifNil: [ queue := OrderedCollection new ]) addLast: { aBlock. anEvent }.
+		aZeroArgBlock value.
 		pendingCount := (pendingCount ifNil: [ 0 ]) + 1.
 		(paused ~= true and: [ pendingCount >= limit ]) ifTrue: [
 			paused := true.
-			needPause := true ].
+			WebJS setListenerPaused: id paused: true ].
 		(worker isNil or: [ worker isTerminated ]) ifTrue: [
 			worker := [ WebJS runListenerLoop: self ] newProcess.
 			worker
 				priority: Processor userSchedulingPriority;
 				name: 'WebJS event ' , eventType.
 			worker ] ifFalse: [ nil ] ].
-	needPause ifTrue: [ WebJS setListenerPaused: id paused: true ].
 	proc ifNotNil: [ proc resume ]! !
 
 !WebJSListener methodsFor: 'dispatching'!
 finishOne
 
-	| needUnpause lowWater |
+	| lowWater |
 	lowWater := (WebJS maxPendingPerListener // 2) max: 0.
-	needUnpause := self lock critical: [
+	self lock critical: [
 		pendingCount := ((pendingCount ifNil: [ 0 ]) - 1) max: 0.
-		(paused == true and: [ pendingCount <= lowWater ])
-			ifTrue: [
-				paused := false.
-				true ]
-			ifFalse: [ false ] ].
-	needUnpause ifTrue: [ WebJS setListenerPaused: id paused: false ]! !
+		(paused == true and: [ pendingCount <= lowWater ]) ifTrue: [
+			paused := false.
+			WebJS setListenerPaused: id paused: false ] ]! !
 
 !WebJSListener methodsFor: 'dispatching'!
 workerExited: aProcess
@@ -1144,7 +1144,11 @@ drainEvents: me
 	buf := ByteArray new: 16.
 	[ Dispatcher == me ] whileTrue: [
 		controlOnly := (PendingEventCount ifNil: [ 0 ]) >= self maxPendingEvents.
-		controlOnly ifTrue: [ Backpressured := true ].
+		controlOnly ifTrue: [
+			controlOnly := self pendingLock critical: [
+				(PendingEventCount ifNil: [ 0 ]) >= self maxPendingEvents
+					ifTrue: [ Backpressured := true. true ]
+					ifFalse: [ false ] ] ].
 		len := self primitiveNextEvent: buf controlOnly: controlOnly.
 		len ifNil: [ ^ self ].
 		[ self deliverEventBuffer: buf size: len ]
@@ -1187,18 +1191,20 @@ deliverEventBuffer: aByteArray size: aSize
 		self primitiveRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	[
-		| counted |
+		| counted enqueued |
 		counted := false.
+		enqueued := false.
 		[
 			event := JSObject fromHandle: eventHandle epoch: recEpoch.
 			self incrementPendingCount.
 			counted := true.
-			listener enqueueBlock: block event: event ]
+			listener enqueueBlock: block event: event onEnqueued: [ enqueued := true ] ]
 			ifCurtailed: [
-				counted ifTrue: [ self releasePendingCount: 1 ].
-				event
-					ifNil: [ self primitiveRelease: eventHandle epoch: recEpoch ]
-					ifNotNil: [ event release ] ] ] value! !
+				enqueued ifFalse: [
+					counted ifTrue: [ self releasePendingCount: 1 ].
+					event
+						ifNil: [ self primitiveRelease: eventHandle epoch: recEpoch ]
+						ifNotNil: [ event release ] ] ] ] value! !
 
 !WebJS class methodsFor: 'events'!
 runListenerLoop: aListener

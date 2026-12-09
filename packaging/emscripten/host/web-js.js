@@ -251,9 +251,9 @@ var PharoWebJS = (() => {
 
     // GC pressure state (time-limited + exponential backoff + queued-event-aware)
     let gcRequested = 0;
-    let lastScavengeAt = 0;
+    let lastScavengeAt = -1;
     let lastScavengeAlloc = -gcCooldownAllocs;
-    let lastFullGcAt = 0;
+    let lastFullGcAt = -1;
     let fullGcBackoffMs = gcMinFullIntervalMs;
     let handlesAtLastFullGc = 0;
 
@@ -306,9 +306,9 @@ var PharoWebJS = (() => {
 
     function resetGcState() {
       gcRequested = 0;
-      lastScavengeAt = 0;
+      lastScavengeAt = -1;
       lastScavengeAlloc = totalAllocated - gcCooldownAllocs;
-      lastFullGcAt = 0;
+      lastFullGcAt = -1;
       fullGcBackoffMs = gcMinFullIntervalMs;
       handlesAtLastFullGc = 0;
     }
@@ -317,13 +317,17 @@ var PharoWebJS = (() => {
       if (gone || !epoch || !semaphoreIndex) return;
       // Handles sitting in the host event queue cannot be freed by Spur GC.
       const imageHandles = Math.max(0, handles.size - totalQueued);
-      if (imageHandles < gcThreshold) return;
+      if (imageHandles < gcThreshold) {
+        fullGcBackoffMs = gcMinFullIntervalMs;
+        handlesAtLastFullGc = 0;
+        return;
+      }
       const want = (urgent || imageHandles >= gcFullThreshold) ? EVENT_FLAG_FULL_GC : EVENT_FLAG_GC;
       if (gcRequested >= want) return;
       const now = clock();
 
       if (want === EVENT_FLAG_FULL_GC) {
-        if (lastFullGcAt > 0) {
+        if (lastFullGcAt >= 0) {
           const elapsed = now >= lastFullGcAt ? (now - lastFullGcAt) : fullGcBackoffMs;
           if (elapsed < fullGcBackoffMs) return;
           const minDrop = Math.max(8, Math.floor(maxHandles * 0.05));
@@ -343,7 +347,7 @@ var PharoWebJS = (() => {
       }
 
       if ((totalAllocated - lastScavengeAlloc) < gcCooldownAllocs) return;
-      if (lastScavengeAt > 0) {
+      if (lastScavengeAt >= 0) {
         const elapsed = now >= lastScavengeAt ? (now - lastScavengeAt) : gcMinScavengeIntervalMs;
         if (elapsed < gcMinScavengeIntervalMs) return;
       }
@@ -1142,6 +1146,10 @@ var PharoWebJS = (() => {
         if (!handles.has(handleId)) return 0;
         handles.delete(handleId);
         totalReleased++;
+        if (handles.size - totalQueued < gcThreshold) {
+          fullGcBackoffMs = gcMinFullIntervalMs;
+          handlesAtLastFullGc = 0;
+        }
         return 1;
       },
 
