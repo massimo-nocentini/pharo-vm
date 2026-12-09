@@ -362,7 +362,8 @@ set(PHARO_WASM_STAGE_ARGUMENTS
     --st "${PHARO_WASM_ST_SOURCE_DIR}/web-notebook.st"
     --st "${PHARO_WASM_ST_SOURCE_DIR}/web-libgit.st"
     --st "${PHARO_WASM_ST_SOURCE_DIR}/web-channel.st"
-    --embed-st "${PHARO_WASM_ST_SOURCE_DIR}/web-js.st")
+    --embed-st "${PHARO_WASM_ST_SOURCE_DIR}/web-js.st"
+    --embed-js "${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/host/web-js.js")
 if(TARGET wasm-web-image)
     list(APPEND PHARO_WASM_STAGE_ARGUMENTS
         --world-image "${WASM_WEB_IMAGE_DIR}"

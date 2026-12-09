@@ -272,6 +272,15 @@ vm_interrupt(void)
 	return interpreterProxy->signalSemaphoreWithIndex(interruptSemaphoreIndex) != 0;
 }
 
+/*	Answer whether an interrupt semaphore is currently registered (safe to
+	call inside a slice without touching the interpreter). */
+
+EMSCRIPTEN_KEEPALIVE int
+vm_has_interrupt(void)
+{
+	return (interpreterProxy && interruptSemaphoreIndex > 0) ? 1 : 0;
+}
+
 
 static char _m[] = "WebHostPlugin";
 void* WebHostPlugin_exports[][3] = {

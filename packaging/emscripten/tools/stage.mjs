@@ -6,7 +6,7 @@
 //        [--interpreter fast|stock] [--stock-module <pharo-web-stock.js>]
 //        [--fonts freetype|bitmap] [--libgit2 0|1] [--libgit2-http 0|1]
 //        [--notices <file>] [--st <file>]... [--embed-st <file>]...
-//        [--library-file <name>]...
+//        [--embed-js <file>]... [--library-file <name>]...
 //        [--world-image <dir> [--world-st <file>]...]
 //        [--image-id <id>] [--extra-image <id>=<dir>]...
 //        [--extra-world-image <id>=<dir>]... [--extra-sources <file>]...
@@ -198,7 +198,7 @@ const idAndDir = (name, value) => {
 };
 
 const parseArguments = (argv) => {
-  const options = { st: [], embedSt: [], worldSt: [], libraries: [], memory64: '2', git: '', ffi: '0', fonts: 'bitmap',
+  const options = { st: [], embedSt: [], embedJs: [], worldSt: [], libraries: [], memory64: '2', git: '', ffi: '0', fonts: 'bitmap',
                     interpreter: 'fast', stockModule: '',
                     libgit2: '0', libgit2Http: '0', imageId: '', worldDefault: '', gitProxyDefault: '',
                     extraImages: [], extraWorldImages: [], extraSources: [] };
@@ -208,7 +208,7 @@ const parseArguments = (argv) => {
                    '--libgit2': 'libgit2', '--libgit2-http': 'libgit2Http',
                    '--stock-image': 'stockImage', '--web-package': 'webPackage', '--world-image': 'worldImage',
                    '--image-id': 'imageId', '--world-default': 'worldDefault', '--git-proxy-default': 'gitProxyDefault' };
-  const many = { '--st': 'st', '--embed-st': 'embedSt', '--world-st': 'worldSt', '--library-file': 'libraries',
+  const many = { '--st': 'st', '--embed-st': 'embedSt', '--embed-js': 'embedJs', '--world-st': 'worldSt', '--library-file': 'libraries',
                  '--extra-image': 'extraImages', '--extra-world-image': 'extraWorldImages',
                  '--extra-sources': 'extraSources' };
   for (let i = 0; i < argv.length; i++) {
@@ -492,6 +492,11 @@ const main = async () => {
     } else process.stderr.write(`stage.mjs: warning: ${file} does not exist, web/ goes without it\n`);
   }
   embedStList.sort();
+  for (const file of options.embedJs) {
+    if (existsSync(file)) {
+      entries.push([basename(file), file, 'copy']);
+    } else process.stderr.write(`stage.mjs: warning: ${file} does not exist, web/ goes without it\n`);
+  }
 
   const inputs = new Map();
   for (const [rel, source] of entries) {
