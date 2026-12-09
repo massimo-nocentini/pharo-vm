@@ -589,13 +589,14 @@ wasm-check-browser: wasm
 	    $(NODE) -e 'require.resolve("playwright")') >/dev/null 2>&1; then \
 	  echo "make wasm-check-browser: the browser specs need Playwright: set PLAYWRIGHT_MODULE (and BROWSERS), e.g." >&2; \
 	  echo "  PLAYWRIGHT_MODULE=/path/to/node_modules/playwright BROWSERS=chromium,firefox make wasm-check-browser" >&2; \
-	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, world.spec.mjs, channel.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
+	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, main-thread.spec.mjs, world.spec.mjs, channel.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
 	  exit 1; \
 	fi
 	$(NODE) $(SRCDIR)/tests/wasm/page.spec.mjs $(W)/web
 	$(NODE) $(SRCDIR)/tests/wasm/notebook.spec.mjs $(W)/web
 	$(NODE) $(SRCDIR)/tests/wasm/webfetch.spec.mjs $(W)/web
 	$(NODE) $(SRCDIR)/tests/wasm/websocket.spec.mjs $(W)/web
+	$(NODE) $(SRCDIR)/tests/wasm/main-thread.spec.mjs $(W)/web
 	@if grep -q '"world": *true' $(W)/web/manifest.json; then \
 	  echo "$(NODE) $(SRCDIR)/tests/wasm/world.spec.mjs $(W)/web"; \
 	  $(NODE) $(SRCDIR)/tests/wasm/world.spec.mjs $(W)/web; \

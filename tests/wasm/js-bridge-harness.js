@@ -410,6 +410,24 @@ async function main() {
         console.log(`#   ${tag}event handle finalization: base=${baseHandles} after50=${afterHandles}`);
       });
 
+      await check(tag + 'trust boundary: #vm-origin channel calls cannot reach eval or WebJS (#fork and #now)', async () => {
+        await vm.call('eval', `
+          WebChannel at: 'read-title-fork' mode: #fork origins: #(#page #vm) put: [ :a | JSObject document title ].
+          WebChannel at: 'read-title-now' mode: #now origins: #(#page #vm) put: [ :a | JSObject document title ].
+          true
+        `);
+        // #page origin succeeds
+        assert.equal(await vm.call('read-title-fork', null, { origin: 'page' }), 'Mock Page');
+        assert.equal(await vm.call('read-title-now', null, { origin: 'page' }), 'Mock Page');
+        // #vm origin: eval refused with NoHandler, custom handlers refused with WebJSSecurityError
+        const evalVm = await vm.call('eval', 'JSObject document title', { origin: 'vm' }).then(() => 'resolved', e => e.name);
+        const forkVm = await vm.call('read-title-fork', null, { origin: 'vm' }).then(() => 'resolved', e => e.name);
+        const nowVm = await vm.call('read-title-now', null, { origin: 'vm' }).then(() => 'resolved', e => e.name);
+        assert.equal(evalVm, 'NoHandler');
+        assert.equal(forkVm, 'WebJSSecurityError');
+        assert.equal(nowVm, 'WebJSSecurityError');
+      });
+
       await check(tag + 'shutdown/dispose removes all remaining DOM listeners', async () => {
         await vm.call('eval', `
           | btn |

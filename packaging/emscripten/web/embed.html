@@ -1,0 +1,289 @@
+<!doctype html>
+<!-- embed.html - experimental demo of main-thread Pharo embedding and the JS/DOM bridge -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Pharo WebAssembly VM embedded on the browser main thread with synchronous JavaScript and DOM access (experimental).">
+<meta name="pharo-build" content="@BUILD@">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<title>Pharo Main-Thread Embed (Experimental)</title>
+<link rel="icon" type="image/png" sizes="60x60" href="favicon.png?v=@BUILD@">
+<style>
+:root {
+  --bg: #f4f6f8;
+  --surface: #ffffff;
+  --surface-2: #eaeef2;
+  --border: #d7dde4;
+  --text: #1b1f24;
+  --muted: #5b6471;
+  --accent: #1d6fb8;
+  --accent-strong: #155a96;
+  --on-accent: #ffffff;
+  --ok: #15803d;
+  --busy: #b45309;
+  --bad: #b42318;
+  --radius: 10px;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1216;
+    --surface: #171b21;
+    --surface-2: #212730;
+    --border: #2f3641;
+    --text: #e6eaef;
+    --muted: #9aa4b1;
+    --accent: #5aa9f0;
+    --accent-strong: #80bdf5;
+    --on-accent: #07111b;
+    --ok: #4ade80;
+    --busy: #fbbf24;
+    --bad: #ff8a80;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: var(--sans);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+header h1 {
+  font-size: 1rem;
+  margin: 0;
+  font-weight: 600;
+}
+.badge {
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.pill {
+  font-size: 0.8rem;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-weight: 500;
+}
+.pill[data-state="ready"] { color: var(--ok); }
+.pill[data-state="loading"] { color: var(--busy); }
+.pill[data-state="stopped"], .pill[data-state="error"] { color: var(--bad); }
+.spacer { flex: 1; }
+button, select {
+  font: inherit;
+  font-size: 0.85rem;
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+button.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}
+button.primary:hover:not(:disabled) { background: var(--accent-strong); }
+button:disabled { opacity: 0.5; cursor: default; }
+main {
+  max-width: 1040px;
+  margin: 20px auto;
+  padding: 0 20px 40px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+}
+@media (max-width: 780px) {
+  main { grid-template-columns: 1fr; }
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.card h2 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+.muted {
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin: 0;
+}
+textarea {
+  width: 100%;
+  min-height: 220px;
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  resize: vertical;
+}
+pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  overflow: auto;
+  max-height: 150px;
+  white-space: pre-wrap;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+#dom-stage {
+  min-height: 140px;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--surface-2);
+}
+.metrics {
+  display: flex;
+  gap: 14px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+.pulse {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+nav a {
+  font-size: 0.85rem;
+  color: var(--accent);
+  text-decoration: none;
+}
+nav a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pharo Main-Thread Embed</h1>
+  <span class="badge">Experimental</span>
+  <span id="status" class="pill" data-state="loading">Loading…</span>
+  <div class="spacer"></div>
+  <label for="slice-select" class="muted">Slice:</label>
+  <select id="slice-select" aria-label="Time slice in milliseconds">
+    <option value="4">4 ms</option>
+    <option value="6" selected>6 ms</option>
+    <option value="8">8 ms</option>
+  </select>
+  <button id="btn-stop" disabled>Stop VM</button>
+  <button id="btn-reopen">Reopen</button>
+  <nav>
+    <a href="index.html">Console</a> · <a href="world.html">World</a>
+  </nav>
+</header>
+
+<main>
+  <section class="card">
+    <h2>Smalltalk → DOM Expression</h2>
+    <p class="muted">
+      Evaluated on the browser's main thread via <code>PharoEmbed</code> and <code>JSObject</code>.
+      The Smalltalk block below creates DOM elements inside the stage and wires a click listener back into Pharo.
+    </p>
+    <textarea id="st-code" spellcheck="false" aria-label="Smalltalk code">| doc stage box count label btn reset |
+doc := JSObject document.
+stage := doc getElementById: 'dom-stage'.
+stage textContent: ''.
+
+count := 0.
+box := doc createElement: 'div'.
+box id: 'pharo-widget'.
+
+label := doc createElement: 'p'.
+label id: 'pharo-count'.
+label textContent: 'Clicks from Pharo: 0'.
+box appendChild: label.
+
+btn := doc createElement: 'button'.
+btn id: 'pharo-inc'.
+btn textContent: 'Increment in Pharo'.
+btn on: 'click' do: [ :ev |
+    count := count + 1.
+    label textContent: 'Clicks from Pharo: ' , count printString , ' (event: ' , (ev at: 'type') , ')' ].
+box appendChild: btn.
+
+reset := doc createElement: 'button'.
+reset id: 'pharo-reset'.
+reset textContent: 'Reset'.
+reset style at: 'marginLeft' put: '8px'.
+reset on: 'click' do: [ :ev |
+    count := 0.
+    label textContent: 'Clicks from Pharo: 0' ].
+box appendChild: reset.
+
+stage appendChild: box.
+'Widget mounted'</textarea>
+    <div class="row">
+      <button id="btn-run" class="primary" disabled>Run in Pharo</button>
+      <button id="btn-gc" disabled>GC &amp; Check Handles</button>
+    </div>
+    <pre id="result" aria-live="polite">Starting Pharo on the main thread…</pre>
+  </section>
+
+  <section class="card">
+    <h2>Live DOM Stage (owned by Smalltalk)</h2>
+    <p class="muted">
+      Elements below are created and updated directly by Pharo using the synchronous DOM bridge.
+    </p>
+    <div id="dom-stage">Waiting for Pharo…</div>
+
+    <h2>Main-Thread Health</h2>
+    <div class="metrics">
+      <span><span id="pulse" class="pulse"></span> rAF: <strong id="raf-fps">0</strong> fps</span>
+      <span>Long tasks (&gt;50 ms): <strong id="long-tasks">0</strong></span>
+      <span>Handles: <strong id="handle-count">0</strong></span>
+    </div>
+    <p class="muted">
+      Notice: Main-thread mode trusts the Smalltalk image with full same-origin DOM access.
+      Full GCs, image loads/saves, and non-yielding primitives block the tab while they run.
+      For untrusted code or background isolation, use the default Web Worker pages (Console / Notebook / World).
+    </p>
+  </section>
+</main>
+
+<script src="catalog.js?v=@BUILD@"></script>
+<script src="vm-driver.js?v=@BUILD@"></script>
+<script src="channel-client.js?v=@BUILD@"></script>
+<script src="display-worker.js?v=@BUILD@"></script>
+<script src="keymap.js?v=@BUILD@"></script>
+<script src="pharo-embed.js?v=@BUILD@"></script>
+<script src="embed.js?v=@BUILD@"></script>
+</body>
+</html>

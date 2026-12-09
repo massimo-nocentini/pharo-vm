@@ -60,7 +60,7 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #ActiveNowOrigin. #ActiveUIOrigin. #VMOriginProcesses }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ (Smalltalk at: #WebChannel) classVarNames asSet = shared asSet ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -68,7 +68,7 @@ shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Bu
 			package: 'WebChannel') install ]!
 
 | slots |
-slots := #(#id #epoch #mode #block #args #record #argsAt #process #state #answer #ownedAt).
+slots := #(#id #epoch #mode #origin #block #args #record #argsAt #process #state #answer #ownedAt).
 ((Smalltalk hasClassNamed: #WebChannelCall) and: [ (Smalltalk at: #WebChannelCall) instVarNames asArray = slots ])
 	ifFalse: [
 		(Object << #WebChannelCall
@@ -86,12 +86,23 @@ slots := #(#string #position #depth).
 !WebChannelCall methodsFor: 'initialization'!
 id: anInteger epoch: anEpoch mode: aSymbol block: aBlock
 
+	^ self id: anInteger epoch: anEpoch mode: aSymbol origin: #page block: aBlock! !
+
+!WebChannelCall methodsFor: 'initialization'!
+id: anInteger epoch: anEpoch mode: aSymbol origin: anOrigin block: aBlock
+
 	id := anInteger.
 	epoch := anEpoch.
 	mode := aSymbol.
+	origin := anOrigin.
 	block := aBlock.
 	argsAt := 0.
 	state := #new! !
+
+!WebChannelCall methodsFor: 'accessing'!
+origin
+
+	^ origin! !
 
 !WebChannelCall methodsFor: 'accessing'!
 id
@@ -626,6 +637,9 @@ forgetCalls
 	Waiting := OrderedCollection new.
 	RunningCount := 0.
 	Finished := WaitfreeQueue new.
+	VMOriginProcesses := #().
+	ActiveNowOrigin := nil.
+	ActiveUIOrigin := nil.
 	"(Owned stays: the processes of before post their ends to the new Finished)"
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
@@ -759,6 +773,33 @@ ownsProcess: aProcess
 	^ Owned
 		ifNil: [ false ]
 		ifNotNil: [ :slots | slots identityIncludes: aProcess ]! !
+
+!WebChannel class methodsFor: 'running'!
+isVMOriginCall
+	"Whether the active process is running a #vm-origin command channel call (used by WebJS to
+	 refuse DOM/JS bridge access from untrusted VM-origin calls)."
+
+	| me |
+	me := Processor activeProcess.
+	(me == Dispatcher and: [ ActiveNowOrigin == #vm ]) ifTrue: [ ^ true ].
+	(ActiveUIOrigin == #vm and: [ me == UIManager default uiProcess ]) ifTrue: [ ^ true ].
+	^ VMOriginProcesses
+		ifNil: [ false ]
+		ifNotNil: [ :procs | procs identityIncludes: me ]! !
+
+!WebChannel class methodsFor: 'running'!
+trackVMOriginProcess: aProcess
+
+	aProcess ifNil: [ ^ self ].
+	VMOriginProcesses := (VMOriginProcesses ifNil: [ #() ]) copyWith: aProcess! !
+
+!WebChannel class methodsFor: 'running'!
+untrackVMOriginProcess: aProcess
+
+	aProcess ifNil: [ ^ self ].
+	VMOriginProcesses ifNil: [ ^ self ].
+	(VMOriginProcesses identityIncludes: aProcess) ifFalse: [ ^ self ].
+	VMOriginProcesses := VMOriginProcesses reject: [ :each | each == aProcess ]! !
 
 !WebChannel class methodsFor: 'running'!
 wake
@@ -1075,7 +1116,7 @@ call: id format: format origin: originByte record: record
 		^ self refuse: id status: 4 value: (self problem: 'TooLargeError' text: 'a #now call of ' , (record size - 8) printString ,
 			' bytes: more than ' , self maxNowBytes printString) ].
 	Counts at: mode asString put: (Counts at: mode asString ifAbsent: [ 0 ]) + 1.
-	call := WebChannelCall new id: id epoch: Epoch mode: mode block: (handler at: 3).
+	call := WebChannelCall new id: id epoch: Epoch mode: mode origin: origin block: (handler at: 3).
 	header
 		ifNil: [ call args: (request at: 'args' ifAbsent: [ nil ]) ]
 		ifNotNil: [ header second = 0 ifFalse: [ call record: record argsAt: header second ] ].
@@ -1173,6 +1214,7 @@ launch: aCall
 		name: 'WebChannel call ' , aCall id printString.
 	aCall process: process.
 	aCall ownedAt: (self own: process).
+	aCall origin == #vm ifTrue: [ self trackVMOriginProcess: process ].
 	process resume! !
 
 !WebChannel class methodsFor: 'dispatching'!
@@ -1197,7 +1239,9 @@ cancel: id
 	call state == #running ifTrue: [ RunningCount := RunningCount - 1 ].
 	call state: #cancelled.
 	call discard.
-	call process ifNotNil: [ :process | self terminateLater: process ownedAt: call ownedAt ].
+	call process ifNotNil: [ :process |
+		call origin == #vm ifTrue: [ self untrackVMOriginProcess: process ].
+		self terminateLater: process ownedAt: call ownedAt ].
 	waited ifTrue: [ self compactWaiting ].
 	self launchWaiting! !
 
@@ -1220,6 +1264,8 @@ run: aCall
 	aCall state == #running ifFalse: [ ^ self ].
 	"(nil: the call was cancelled meanwhile, and dropped, see WebChannelCall>>#discard)"
 	block := aCall block ifNil: [ ^ self ].
+	aCall mode == #now ifTrue: [ ActiveNowOrigin := aCall origin ].
+	aCall mode == #ui ifTrue: [ ActiveUIOrigin := aCall origin ].
 	[	args := [ aCall readArgs ]
 			on: Error
 			do: [ :error |
@@ -1241,7 +1287,10 @@ run: aCall
 				status ifNil: [ status := 0 ] ]
 			ifNotNil: [ value := args ].
 		aCall answer: (self encode: value status: status) ]
-		ensure: [ self finish: aCall ]! !
+		ensure: [
+			aCall mode == #now ifTrue: [ ActiveNowOrigin := nil ].
+			aCall mode == #ui ifTrue: [ ActiveUIOrigin := nil ].
+			self finish: aCall ]! !
 
 !WebChannel class methodsFor: 'dispatching'!
 finish: aCall
@@ -1265,6 +1314,7 @@ end: aCall
 	aCall state: #done.
 	aCall mode == #now ifFalse: [
 		(Calls at: aCall id ifAbsent: [ nil ]) == aCall ifTrue: [ Calls removeKey: aCall id ].
+		aCall origin == #vm ifTrue: [ self untrackVMOriginProcess: aCall process ].
 		RunningCount := RunningCount - 1 ].
 	answer := aCall answer.
 	self primReply: aCall id epoch: aCall epoch status: answer key bytes: answer value! !

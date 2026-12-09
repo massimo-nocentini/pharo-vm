@@ -235,6 +235,7 @@ echo 'console.log("page.spec.mjs " + process.argv[2])' >"$src/tests/wasm/page.sp
 echo 'console.log("notebook.spec.mjs " + process.argv[2])' >"$src/tests/wasm/notebook.spec.mjs"
 echo 'console.log("webfetch.spec.mjs " + process.argv[2])' >"$src/tests/wasm/webfetch.spec.mjs"
 echo 'console.log("websocket.spec.mjs " + process.argv[2])' >"$src/tests/wasm/websocket.spec.mjs"
+echo 'console.log("main-thread.spec.mjs " + process.argv[2])' >"$src/tests/wasm/main-thread.spec.mjs"
 echo 'console.log("world.spec.mjs " + process.argv[2])' >"$src/tests/wasm/world.spec.mjs"
 echo 'console.log("channel.spec.mjs " + process.argv[2])' >"$src/tests/wasm/channel.spec.mjs"
 echo 'console.log("ffi.spec.mjs " + process.argv[2])' >"$src/tests/wasm/ffi.spec.mjs"
@@ -565,7 +566,8 @@ grep -q "^page.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$s
 grep -q "^notebook.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: notebook.spec.mjs did not run"; }
 grep -q "^webfetch.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: webfetch.spec.mjs did not run"; }
 grep -q "^websocket.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: websocket.spec.mjs did not run"; }
-test "$(grep -E -o '^(page|notebook|webfetch|websocket)\.spec\.mjs' "$T/make.out" | tr '\n' ' ')" = "page.spec.mjs notebook.spec.mjs webfetch.spec.mjs websocket.spec.mjs " ||
+grep -q "^main-thread.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: main-thread.spec.mjs did not run"; }
+test "$(grep -E -o '^(page|notebook|webfetch|websocket|main-thread)\.spec\.mjs' "$T/make.out" | tr '\n' ' ')" = "page.spec.mjs notebook.spec.mjs webfetch.spec.mjs websocket.spec.mjs main-thread.spec.mjs " ||
     { cat "$T/make.out"; fail "$step: the specs did not run in their order"; }
 if grep -q "^world.spec.mjs" "$T/make.out" || ! grep -q "^skip world.spec.mjs" "$T/make.out"; then
     cat "$T/make.out"
@@ -607,7 +609,7 @@ fi
 step="wasm-check-browser, with the image of the world, the FFI, libgit2, Pango and the upstream interpreter"
 printf '{\n  "world": true,\n  "ffi": true,\n  "git": true,\n  "libraries": [\n    "libcairo.so.2",\n    "libpango-1.0.so.0"\n  ],\n  "stockModule": "pharo-web-stock.js"\n}\n' >"$W/web/manifest.json"
 PLAYWRIGHT_MODULE=$T/playwright wmake -o wasm wasm-check-browser
-for spec in page notebook webfetch websocket world channel ffi git interpreter pango; do
+for spec in page notebook webfetch websocket main-thread world channel ffi git interpreter pango; do
     grep -q "^$spec.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: $spec.spec.mjs did not run"; }
 done
 if grep -q "^skip " "$T/make.out"; then cat "$T/make.out"; fail "$step: a spec was skipped"; fi

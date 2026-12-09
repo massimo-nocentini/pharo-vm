@@ -1,0 +1,151 @@
+// embed.js - controller for the experimental main-thread embedding demo (embed.html)
+
+(function () {
+  'use strict';
+
+  const BUILD = (document.querySelector('meta[name="pharo-build"]') || {}).content || '';
+  const Q = BUILD && BUILD.indexOf('@') < 0 ? '?v=' + encodeURIComponent(BUILD) : '';
+  const $ = id => document.getElementById(id);
+
+  let vm = null;
+  let longTasks = [];
+
+  // Observe main-thread long tasks (>50 ms) after the VM becomes ready
+  let observeLongTasks = false;
+  if (typeof PerformanceObserver !== 'undefined') {
+    try {
+      const obs = new PerformanceObserver(list => {
+        if (!observeLongTasks) return;
+        for (const entry of list.getEntries()) {
+          longTasks.push({ startTime: entry.startTime, duration: entry.duration });
+        }
+        $('long-tasks').textContent = String(longTasks.length);
+      });
+      obs.observe({ entryTypes: ['longtask'] });
+    } catch (e) { /* browser may not support longtask observer */ }
+  }
+
+  // rAF heartbeat to show main-thread responsiveness visually
+  let rafFrames = 0, rafWindowStart = performance.now(), angle = 0;
+  function tick(t) {
+    rafFrames++;
+    angle = (angle + 6) % 360;
+    const p = $('pulse');
+    if (p) p.style.opacity = String(0.35 + 0.65 * (0.5 + 0.5 * Math.sin(angle * Math.PI / 180)));
+    if (t - rafWindowStart >= 500) {
+      const fps = Math.round(rafFrames * 1000 / (t - rafWindowStart));
+      $('raf-fps').textContent = String(fps);
+      rafFrames = 0;
+      rafWindowStart = t;
+      if (vm && vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  function setStatus(state, text) {
+    const el = $('status');
+    el.dataset.state = state;
+    el.textContent = text;
+    const running = state === 'ready';
+    $('btn-run').disabled = !running;
+    $('btn-gc').disabled = !running;
+    $('btn-stop').disabled = !running;
+  }
+
+  async function runCode(source) {
+    if (!vm || !vm.isRunning) {
+      $('result').textContent = 'VM is not running. Click Reopen to start a new VM.';
+      return null;
+    }
+    try {
+      const val = await vm.call('eval', source);
+      $('result').textContent = '=> ' + JSON.stringify(val);
+      if (vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+      return val;
+    } catch (e) {
+      $('result').textContent = 'Error (' + (e.name || 'Error') + '): ' + (e.message || e);
+      return null;
+    }
+  }
+
+  async function startVM(opts) {
+    if (vm) { vm.dispose(); vm = null; }
+    observeLongTasks = false;
+    longTasks = [];
+    $('long-tasks').textContent = '0';
+    setStatus('loading', 'Loading…');
+    $('result').textContent = 'Starting Pharo on the main thread…';
+    $('dom-stage').textContent = 'Waiting for Pharo…';
+    const sliceMs = Number($('slice-select').value) || 6;
+    try {
+      vm = await PharoEmbed.start(Object.assign({
+        manifestUrl: 'manifest.json' + Q,
+        sliceMs,
+        onProgress({ phase, loaded, total }) {
+          if (phase === 'fetch' && total) {
+            setStatus('loading', 'Loading ' + Math.floor(100 * loaded / total) + '%');
+          } else if (phase === 'boot') {
+            setStatus('loading', 'Booting…');
+          }
+        },
+        onExit(code) {
+          setStatus('stopped', 'Stopped (' + code + ')');
+        },
+        onStop() {
+          setStatus('stopped', 'Stopped');
+        },
+        onCrash(msg) {
+          setStatus('error', 'Crashed');
+          $('result').textContent = 'VM crashed: ' + msg;
+        },
+      }, opts || {}));
+      await vm.whenOpen(120000);
+      if (!opts || opts.autoRun !== false) {
+        await runCode($('st-code').value);
+      }
+      setStatus('ready', 'Running (main thread)');
+      observeLongTasks = true;
+      return vm;
+    } catch (e) {
+      setStatus('error', 'Failed');
+      $('result').textContent = 'Start failed: ' + ((e && e.message) || e);
+      throw e;
+    }
+  }
+
+  $('btn-run').addEventListener('click', () => runCode($('st-code').value));
+  $('btn-gc').addEventListener('click', async () => {
+    const res = await runCode('3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ]. WebJS stats');
+    if (res && vm && vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+  });
+  $('btn-stop').addEventListener('click', () => {
+    if (vm) {
+      vm.stop();
+      setStatus('stopped', 'Stopped');
+      $('result').textContent = 'VM stopped cooperatively. DOM event listeners cleaned up.';
+      $('handle-count').textContent = '0';
+    }
+  });
+  $('btn-reopen').addEventListener('click', () => startVM());
+  $('slice-select').addEventListener('change', () => {
+    if (vm && vm.isRunning) vm.setSliceMs(Number($('slice-select').value) || 6);
+  });
+
+  window.PharoEmbedDemo = {
+    get vm() { return vm; },
+    get longTasks() { return longTasks.slice(); },
+    resetLongTasks() { longTasks = []; $('long-tasks').textContent = '0'; },
+    start: startVM,
+    run: runCode,
+    stop() { if (vm) vm.stop(); },
+    dispose() { if (vm) { vm.dispose(); vm = null; } },
+  };
+
+  // Skip auto-boot when ?manual=1 is passed (for Playwright specs that construct custom PharoEmbed instances)
+  if (!new URLSearchParams(location.search).has('manual')) {
+    startVM().catch(() => {});
+  } else {
+    setStatus('stopped', 'Manual mode');
+  }
+})();
