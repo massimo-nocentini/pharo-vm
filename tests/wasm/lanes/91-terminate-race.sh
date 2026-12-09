@@ -59,7 +59,6 @@ for module in pharo-web pharo-web-stock; do
     run "web: $module" web_race $module || continue
     if test "$status" -ne 0; then
 	fail "web: $module" "$(grep -c '^not ok' smoke.out) of $(grep -c 'ok - ' smoke.out) cases failed"
-	grep '^not ok' smoke.out | head -10 | sed 's/^/  | /'
     else
 	ok "web: $module" "$(grep -c '^ok - ' smoke.out) cases"
     fi
