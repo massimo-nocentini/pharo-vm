@@ -33,7 +33,8 @@
 #   - wasm-check-browser fails without Playwright, runs page.spec.mjs and
 #     then notebook.spec.mjs, webfetch.spec.mjs and websocket.spec.mjs on
 #     every build,
-#     world.spec.mjs only for a build with the image of the world,
+#     world.spec.mjs and channel.spec.mjs only for a build with the image
+#     of the world,
 #     ffi.spec.mjs only for one with the FFI,
 #     git.spec.mjs only for one with libgit2, interpreter.spec.mjs only for
 #     one with the module of the upstream interpreter (stockModule), and
@@ -235,6 +236,7 @@ echo 'console.log("notebook.spec.mjs " + process.argv[2])' >"$src/tests/wasm/not
 echo 'console.log("webfetch.spec.mjs " + process.argv[2])' >"$src/tests/wasm/webfetch.spec.mjs"
 echo 'console.log("websocket.spec.mjs " + process.argv[2])' >"$src/tests/wasm/websocket.spec.mjs"
 echo 'console.log("world.spec.mjs " + process.argv[2])' >"$src/tests/wasm/world.spec.mjs"
+echo 'console.log("channel.spec.mjs " + process.argv[2])' >"$src/tests/wasm/channel.spec.mjs"
 echo 'console.log("ffi.spec.mjs " + process.argv[2])' >"$src/tests/wasm/ffi.spec.mjs"
 echo 'console.log("git.spec.mjs " + process.argv[2])' >"$src/tests/wasm/git.spec.mjs"
 echo 'console.log("pango.spec.mjs " + process.argv[2])' >"$src/tests/wasm/pango.spec.mjs"
@@ -569,6 +571,10 @@ if grep -q "^world.spec.mjs" "$T/make.out" || ! grep -q "^skip world.spec.mjs" "
     cat "$T/make.out"
     fail "$step: world.spec.mjs ran, or no skip was reported"
 fi
+if grep -q "^channel.spec.mjs" "$T/make.out" || ! grep -q "^skip channel.spec.mjs" "$T/make.out"; then
+    cat "$T/make.out"
+    fail "$step: channel.spec.mjs ran, or no skip was reported"
+fi
 if grep -q "^ffi.spec.mjs" "$T/make.out" || ! grep -q "^skip ffi.spec.mjs" "$T/make.out"; then
     cat "$T/make.out"
     fail "$step: ffi.spec.mjs ran, or no skip was reported"
@@ -585,6 +591,7 @@ step="wasm-check-browser, with the image of the world and the FFI, no libgit2"
 printf '{\n  "world": true,\n  "ffi": true,\n  "git": false\n}\n' >"$W/web/manifest.json"
 PLAYWRIGHT_MODULE=$T/playwright wmake -o wasm wasm-check-browser
 grep -q "^world.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: world.spec.mjs did not run"; }
+grep -q "^channel.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: channel.spec.mjs did not run"; }
 grep -q "^ffi.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: ffi.spec.mjs did not run"; }
 if grep -q "^git.spec.mjs" "$T/make.out" || ! grep -q "^skip git.spec.mjs" "$T/make.out"; then
     cat "$T/make.out"
@@ -600,7 +607,7 @@ fi
 step="wasm-check-browser, with the image of the world, the FFI, libgit2, Pango and the upstream interpreter"
 printf '{\n  "world": true,\n  "ffi": true,\n  "git": true,\n  "libraries": [\n    "libcairo.so.2",\n    "libpango-1.0.so.0"\n  ],\n  "stockModule": "pharo-web-stock.js"\n}\n' >"$W/web/manifest.json"
 PLAYWRIGHT_MODULE=$T/playwright wmake -o wasm wasm-check-browser
-for spec in page notebook webfetch websocket world ffi git interpreter pango; do
+for spec in page notebook webfetch websocket world channel ffi git interpreter pango; do
     grep -q "^$spec.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: $spec.spec.mjs did not run"; }
 done
 if grep -q "^skip " "$T/make.out"; then cat "$T/make.out"; fail "$step: a spec was skipped"; fi

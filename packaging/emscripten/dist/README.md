@@ -22,6 +22,8 @@ works.
                     and the empty files the image looks for as its libraries)
     serve.mjs       a static HTTP server for web/ (node, no dependencies)
     node-try.sh     runs the node VM on the default image of web/
+    channel-example.mjs  calls into a running image from node (the
+                    command channel, experimental)
 
 GitHub Pages serves the site of the latest build of `pharo-12`;
 where this folder is served, the pages are
@@ -154,6 +156,19 @@ node 24.15 or later.  `node-try.sh` unpacks the image of `web/` into
 image:
 
     node/pharo --headless path/to/Pharo.image --no-default-preferences eval '3 + 4'
+
+JavaScript can also call into a running image and get a Promise of the
+answer: the command channel, experimental (`docs/WebAssembly.md` of the
+repository).  `channel-example.mjs` boots the default image of `web/` in
+the VM of the pages, driven from node, and calls it:
+
+    node channel-example.mjs
+
+The image serves handlers registered by name (`WebChannel at: 'sum' put:
+[ :xs | ... ]`), with JSON arguments and answers; on the pages,
+`PharoWorld.call(op, args)` (the world page), `PharoConsole.call` and
+`PharoNotebook.call` (the Console and its Notebook) do the same, for
+example from the browser's console: `await PharoWorld.call('eval', '3 + 4')`.
 
 ## Limits
 

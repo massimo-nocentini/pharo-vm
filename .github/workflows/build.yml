@@ -26,9 +26,11 @@
 # image (Pharo 15 with Bloc and Toplo), each prepared for the world,
 # and the .sources of the Pharo 15 build that the site had before (for the
 # images saved in a browser from it), with serve.mjs and
-# packaging/emscripten/dist (README.md, which names the commit, and
-# node-try.sh).  On a push to pharo-12, its web/ is also deployed to
-# GitHub Pages once every file of its manifest is checked.
+# packaging/emscripten/dist (README.md, which names the commit,
+# node-try.sh, and channel-example.mjs, which calls into an image from node
+# through the command channel; lane 63 of make wasm-check runs it).  On a
+# push to pharo-12, its web/ is also deployed to GitHub Pages once every
+# file of its manifest is checked.
 #
 # The generate job runs VMMaker once, on ubuntu-24.04, and hands its C
 # sources and its VMMaker image to the six native jobs, which configure with
@@ -2555,7 +2557,7 @@ jobs:
           name=PharoVM-$version-WebAssembly
           mkdir -p "dist/$name"
           cp -R build-wasm/web build-wasm/node packaging/emscripten/tools/serve.mjs \
-            packaging/emscripten/dist/node-try.sh "dist/$name/"
+            packaging/emscripten/dist/node-try.sh packaging/emscripten/dist/channel-example.mjs "dist/$name/"
           sed "s/@PHAROVM_COMMIT@/$sha/" packaging/emscripten/dist/README.md > "dist/$name/README.md"
           du -sh build-wasm/web/image/*
           cd dist && zip -qr "$name-bin.zip" "$name"

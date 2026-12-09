@@ -574,7 +574,9 @@ wasm-check: wasm
 # checkout of it), and websocket.spec.mjs, its WebSockets (with the suite of
 # WebFetch-WebSocket), run on every build.  world.spec.mjs needs the image of
 # the world, which a build without one (WASM_WORLD=OFF, or no host Pharo)
-# skips, as lane 80 does, ffi.spec.mjs the FFI, which a build without it
+# skips, as lane 80 does, and so does channel.spec.mjs, the command channel
+# (in the world, the Console and its Notebook), ffi.spec.mjs the FFI, which a
+# build without it
 # (WASM_FFI=OFF) skips, git.spec.mjs libgit2, which only a build with
 # WASM_LIBGIT2=ON has, and pango.spec.mjs Pango (WASM_PANGO), with Poppler
 # and an image of the site with their bindings, the batteries image (it
@@ -587,7 +589,7 @@ wasm-check-browser: wasm
 	    $(NODE) -e 'require.resolve("playwright")') >/dev/null 2>&1; then \
 	  echo "make wasm-check-browser: the browser specs need Playwright: set PLAYWRIGHT_MODULE (and BROWSERS), e.g." >&2; \
 	  echo "  PLAYWRIGHT_MODULE=/path/to/node_modules/playwright BROWSERS=chromium,firefox make wasm-check-browser" >&2; \
-	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, world.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
+	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, world.spec.mjs, channel.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
 	  exit 1; \
 	fi
 	$(NODE) $(SRCDIR)/tests/wasm/page.spec.mjs $(W)/web
@@ -599,6 +601,12 @@ wasm-check-browser: wasm
 	  $(NODE) $(SRCDIR)/tests/wasm/world.spec.mjs $(W)/web; \
 	else \
 	  echo "skip world.spec.mjs: $(W)/web/manifest.json has no world image (WASM_WORLD=OFF, or no host Pharo to prepare it)"; \
+	fi
+	@if grep -q '"world": *true' $(W)/web/manifest.json; then \
+	  echo "$(NODE) $(SRCDIR)/tests/wasm/channel.spec.mjs $(W)/web"; \
+	  $(NODE) $(SRCDIR)/tests/wasm/channel.spec.mjs $(W)/web; \
+	else \
+	  echo "skip channel.spec.mjs: $(W)/web/manifest.json has no world image (WASM_WORLD=OFF, or no host Pharo to prepare it)"; \
 	fi
 	@if grep -q '"ffi": *true' $(W)/web/manifest.json; then \
 	  echo "$(NODE) $(SRCDIR)/tests/wasm/ffi.spec.mjs $(W)/web"; \
