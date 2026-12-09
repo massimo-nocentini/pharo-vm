@@ -254,9 +254,9 @@
         customSchedule(() => runMeasured(fn));
         return;
       }
+      cancelFrameYield();
       const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
       if (yieldToFrame && visible && typeof requestAnimationFrame === 'function' && burstMs >= frameBudgetMs) {
-        cancelFrameYield();
         pendingJob = fn;
         const fire = () => {
           cancelFrameYield();
@@ -285,6 +285,7 @@
 
     function later(fn, ms) {
       if (closed) return 0;
+      cancelFrameYield();
       burstMs = 0;
       if (customLater) return customLater(() => runMeasured(fn), ms);
       const id = setTimeout(() => {
@@ -341,6 +342,8 @@
     const container = o.container || null;
     let canvas = o.canvas || null;
     let createdCanvas = false;
+    let savedCursor = null, savedTabIndex = undefined;
+    let lockedStyleSize = false, savedStyleWidth = '', savedStyleHeight = '';
     let sink = null;
     let drv = null;
     let disposed = false;
@@ -372,6 +375,13 @@
     }
 
     if (canvas && typeof document !== 'undefined') {
+      if (!createdCanvas) {
+        savedCursor = canvas.style.cursor;
+        if (canvas.tabIndex >= 0) {
+          savedTabIndex = canvas.hasAttribute('tabindex') ? canvas.getAttribute('tabindex') : null;
+          canvas.tabIndex = -1;
+        }
+      }
       sink = document.createElement('textarea');
       sink.setAttribute('aria-label', o.ariaLabel || 'Pharo keyboard input');
       sink.setAttribute('autocomplete', 'off');
@@ -385,13 +395,23 @@
         left: '-9999px',
         width: '1px',
         height: '1px',
+        minWidth: '0',
+        minHeight: '0',
+        maxWidth: '1px',
+        maxHeight: '1px',
         opacity: '0',
+        margin: '0',
         padding: '0',
         border: '0',
+        outline: 'none',
         overflow: 'hidden',
         resize: 'none',
+        pointerEvents: 'none',
+        boxSizing: 'border-box',
       });
-      (container || canvas.parentNode || document.body).appendChild(sink);
+      if (canvas.parentNode) canvas.parentNode.insertBefore(sink, canvas.nextSibling);
+      else if (container) container.appendChild(sink);
+      else if (document.body) document.body.appendChild(sink);
     }
 
     const ratio = () => (typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1);
@@ -606,7 +626,10 @@
       add(canvas, 'pointercancel', () => releaseButtons());
       add(canvas, 'mousedown', e => e.preventDefault());
       add(canvas, 'contextmenu', e => e.preventDefault());
-      add(canvas, 'focus', focusSink);
+      add(canvas, 'focus', e => {
+        if (e.relatedTarget === sink) return;
+        focusSink();
+      });
       add(canvas, 'blur', e => {
         if (e.relatedTarget === sink || e.relatedTarget === canvas) return;
         releaseAll(focused);
@@ -688,7 +711,18 @@
         });
       }
 
-      add(window, 'blur', () => { staleClipboard = false; });
+      if (typeof document !== 'undefined') {
+        for (const type of ['copy', 'cut']) {
+          add(document, type, e => { if (e.target !== sink) staleClipboard = false; });
+        }
+      }
+      add(window, 'blur', () => {
+        staleClipboard = false;
+        if (focused || held.size || pointer.buttons) {
+          releaseAll(focused);
+          focused = false;
+        }
+      });
 
       if (typeof ResizeObserver === 'function' && (container || canvas)) {
         let observed = false;
@@ -717,6 +751,26 @@
       const { width, height } = measureSize();
       const r = ratio();
       if (canvas) {
+        // On a caller-supplied <canvas> whose CSS width and height are both
+        // intrinsic ('auto'), scaling canvas.width/height by devicePixelRatio
+        // expands its CSS layout box and triggers an exponential ResizeObserver
+        // feedback loop on HiDPI displays.  Detect intrinsic sizing once (a 2x
+        // backing-store probe changes clientWidth/clientHeight only when both
+        // CSS axes are auto) and pin the CSS box to the measured CSS size.
+        if (!createdCanvas && canvas.clientWidth > 0 && canvas.clientHeight > 0 &&
+            !canvas.style.width && !canvas.style.height) {
+          const cw0 = canvas.clientWidth, ch0 = canvas.clientHeight;
+          const bw0 = canvas.width || cw0, bh0 = canvas.height || ch0;
+          canvas.width = bw0 * 2;
+          canvas.height = bh0 * 2;
+          if (canvas.clientWidth !== cw0 || canvas.clientHeight !== ch0) {
+            savedStyleWidth = canvas.style.width;
+            savedStyleHeight = canvas.style.height;
+            canvas.style.width = width + 'px';
+            canvas.style.height = height + 'px';
+            lockedStyleSize = true;
+          }
+        }
         canvas.width = Math.max(1, Math.round(width * r));
         canvas.height = Math.max(1, Math.round(height * r));
       }
@@ -737,7 +791,17 @@
       if (sink && sink.parentNode) sink.parentNode.removeChild(sink);
       sink = null;
       if (createdCanvas && canvas && canvas.parentNode) canvas.parentNode.removeChild(canvas);
-      else if (canvas) canvas.style.cursor = '';
+      else if (canvas) {
+        if (savedCursor !== null) canvas.style.cursor = savedCursor;
+        if (lockedStyleSize) {
+          canvas.style.width = savedStyleWidth;
+          canvas.style.height = savedStyleHeight;
+        }
+        if (savedTabIndex !== undefined) {
+          if (savedTabIndex === null) canvas.removeAttribute('tabindex');
+          else canvas.setAttribute('tabindex', savedTabIndex);
+        }
+      }
     }
 
     return { display, canvas, attach, sendEvent, sendSize, focus: focusSink, dispose };

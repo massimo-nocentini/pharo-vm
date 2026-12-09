@@ -287,6 +287,7 @@ await run(async t => {
         canvas.height = 120;
         canvas.style.width = '200px';
         canvas.style.height = '120px';
+        canvas.tabIndex = 0;
         host.appendChild(canvas);
 
         const hostInput = document.createElement('input');
@@ -313,6 +314,8 @@ await run(async t => {
           cls class compile: 'blit: bits w: w h: h d: d l: l t: t r: r b: b <primitive: #primitiveWebBlit module: #WebDisplayPlugin> ^ nil'.
           cls class compile: 'present <primitive: #primitiveWebPresent module: #WebDisplayPlugin> ^ nil'.
           cls class compile: 'nextEvent: buf <primitive: #primitiveWebNextEvent module: #WebDisplayPlugin> ^ false'.
+          cls class compile: 'setClipboard: bytes <primitive: #primitiveWebSetClipboardText module: #WebDisplayPlugin> ^ nil'.
+          cls class compile: 'clipboard <primitive: #primitiveWebClipboardText module: #WebDisplayPlugin> ^ nil'.
           true
         `);
         await vm.call('eval', `
@@ -323,11 +326,22 @@ await run(async t => {
           true
         `);
         const px = Array.from(canvas.getContext('2d').getImageData(10, 10, 1, 1).data);
-        return { px, frames: vm.stats.frames };
+        const sink = canvas.nextSibling;
+        const sinkInfo = sink && sink.tagName === 'TEXTAREA' ? {
+          nextToCanvas: true,
+          canvasTabIndex: canvas.tabIndex,
+          height: getComputedStyle(sink).height,
+          minHeight: getComputedStyle(sink).minHeight,
+          pointerEvents: getComputedStyle(sink).pointerEvents,
+        } : null;
+        return { px, frames: vm.stats.frames, sinkInfo };
       });
       // 0xFF1188CC -> R=0x11(17), G=0x88(136), B=0xCC(204), A=255
       assert(JSON.stringify(init.px) === '[17,136,204,255]', 'canvas pixel: ' + JSON.stringify(init.px));
       assert(init.frames >= 1, 'frame counted: ' + init.frames);
+      assert(init.sinkInfo && init.sinkInfo.nextToCanvas && init.sinkInfo.canvasTabIndex === -1 &&
+        init.sinkInfo.height === '1px' && init.sinkInfo.minHeight === '0px' && init.sinkInfo.pointerEvents === 'none',
+        'sink placement, tabIndex, and CSS isolation: ' + JSON.stringify(init.sinkInfo));
 
       const drainEvents = () => page.evaluate(() => window.__specDisplay.vm.call('eval', `
         | buf out |
@@ -404,6 +418,63 @@ await run(async t => {
       const shiftADown = refocusEvents.filter(e => e[0] === 5 && e[4] === 97 && (e[5] & 1) === 1 && e[6] === 4);
       const shiftAText = refocusEvents.filter(e => e[0] === 7 && e[6] === 65);
       assert(shiftADown.length === 1 && shiftAText.length === 1, 'Shift+KeyA after refocus: ' + JSON.stringify(refocusEvents));
+
+      // 5. IME composition, wheel notches, staleClipboard reset on host copy, and dispose() attribute restoration
+      const extra = await page.evaluate(async () => {
+        const { vm, canvas, hostInput } = window.__specDisplay;
+        const sink = canvas.nextSibling;
+        // IME composition: compositionend + input must emit one TEXT record for 'é' (233)
+        sink.focus();
+        sink.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+        sink.value = 'é';
+        sink.dispatchEvent(new CompositionEvent('compositionend', { data: 'é' }));
+        sink.dispatchEvent(new InputEvent('input', { data: 'é', isComposing: false }));
+        // Wheel: -80px -> +2 notches
+        const r = canvas.getBoundingClientRect();
+        canvas.dispatchEvent(new WheelEvent('wheel', {
+          clientX: r.left + 15, clientY: r.top + 15, deltaY: -80, deltaMode: 0, bubbles: true, cancelable: true,
+        }));
+        await new Promise(res => setTimeout(res, 40));
+        const evs = await vm.call('eval', `
+          | buf out |
+          buf := IntegerArray new: 8.
+          out := OrderedCollection new.
+          [ CanvasProbe nextEvent: buf ] whileTrue: [ out add: buf asArray ].
+          out asArray
+        `);
+        // Denied clipboard write sets staleClipboard=true; host-page copy clears it so subsequent paste reaches Pharo
+        const origClip = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new Error('denied')) },
+        });
+        let clipAfterPaste = null;
+        try {
+          await vm.call('eval', `CanvasProbe setClipboard: 'from-pharo' utf8Encoded. true`);
+          await new Promise(res => setTimeout(res, 30));
+          hostInput.dispatchEvent(new Event('copy', { bubbles: true }));
+          const dt = new DataTransfer();
+          dt.setData('text/plain', 'copied-from-host');
+          const pasteEv = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+          Object.defineProperty(pasteEv, 'clipboardData', { value: dt });
+          sink.dispatchEvent(pasteEv);
+          await new Promise(res => setTimeout(res, 30));
+          clipAfterPaste = await vm.call('eval', `CanvasProbe clipboard utf8Decoded`);
+        } finally {
+          if (origClip) Object.defineProperty(navigator, 'clipboard', origClip);
+          else delete navigator.clipboard;
+        }
+        // dispose() must restore caller's tabindex="0"
+        vm.dispose();
+        const restoredTabIndex = canvas.getAttribute('tabindex');
+        return { evs, clipAfterPaste, restoredTabIndex };
+      });
+      const imeText = extra.evs.filter(e => e[0] === 7 && e[6] === 233);
+      const wheelEvs = extra.evs.filter(e => e[0] === 4 && e[7] === 2);
+      assert(imeText.length === 1, 'IME single TEXT record: ' + JSON.stringify(extra.evs));
+      assert(wheelEvs.length === 1, 'Wheel +2 notches: ' + JSON.stringify(extra.evs));
+      assert(extra.clipAfterPaste === 'copied-from-host', 'host copy cleared staleClipboard: ' + JSON.stringify(extra.clipAfterPaste));
+      assert(extra.restoredTabIndex === '0', 'dispose restored canvas tabindex: ' + JSON.stringify(extra.restoredTabIndex));
     } finally {
       await page.evaluate(() => {
         const d = window.__specDisplay;
@@ -412,6 +483,68 @@ await run(async t => {
         try { d.vm.dispose(); } catch (e) {}
         try { d.host.remove(); } catch (e) {}
       });
+    }
+  });
+
+  await check('main-thread display HiDPI (deviceScaleFactor=2): bare intrinsic canvas avoids ResizeObserver growth loop', async () => {
+    const hiCtx = await t.browser.newContext({ deviceScaleFactor: 2 });
+    const hiPage = await hiCtx.newPage();
+    t.watch(hiPage);
+    try {
+      await hiPage.goto(base + 'embed.html?manual=1');
+      const r = await hiPage.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.id = 'hidpi-bare-canvas';
+        canvas.width = 200;
+        canvas.height = 120;
+        // Intentionally omit CSS width/height so the canvas starts with intrinsic sizing
+        document.body.appendChild(canvas);
+        const vm = await PharoEmbed.start({
+          manifestUrl: 'manifest.json',
+          mode: 'headless',
+          canvas,
+          sliceMs: 6,
+        });
+        try {
+          await vm.whenOpen(120000);
+          await new Promise(res => setTimeout(res, 200));
+          const beforeBlit = await vm.call('eval', `
+            | cls |
+            cls := (Object << #HiDPIProbe package: 'HiDPIProbe') install.
+            cls class compile: 'canvasExtent <primitive: #primitiveWebCanvasExtent module: #WebDisplayPlugin> ^ nil'.
+            cls class compile: 'pixelExtent <primitive: #primitiveWebCanvasPixelExtent module: #WebDisplayPlugin> ^ nil'.
+            cls class compile: 'blit: bits w: w h: h d: d l: l t: t r: r b: b <primitive: #primitiveWebBlit module: #WebDisplayPlugin> ^ nil'.
+            cls class compile: 'present <primitive: #primitiveWebPresent module: #WebDisplayPlugin> ^ nil'.
+            { cls canvasExtent x. cls canvasExtent y. cls pixelExtent x. cls pixelExtent y }
+          `);
+          await vm.call('eval', `
+            | pw ph bits |
+            pw := HiDPIProbe pixelExtent x.
+            ph := HiDPIProbe pixelExtent y.
+            bits := Bitmap new: pw * ph withAll: 16rFF224466.
+            HiDPIProbe blit: bits w: pw h: ph d: 32 l: 0 t: 0 r: pw b: ph.
+            HiDPIProbe present.
+            true
+          `);
+          await new Promise(res => setTimeout(res, 250));
+          const afterBlit = await vm.call('eval', `{ HiDPIProbe canvasExtent x. HiDPIProbe canvasExtent y. HiDPIProbe pixelExtent x. HiDPIProbe pixelExtent y }`);
+          const layout = { cw: canvas.clientWidth, ch: canvas.clientHeight, w: canvas.width, h: canvas.height };
+          vm.dispose();
+          const restoredStyle = { w: canvas.style.width, h: canvas.style.height };
+          return { dpr: window.devicePixelRatio, beforeBlit, afterBlit, layout, restoredStyle };
+        } finally {
+          vm.dispose();
+          canvas.remove();
+        }
+      });
+      assert(r.dpr === 2, 'DPR=2: ' + r.dpr);
+      assert(JSON.stringify(r.beforeBlit) === '[200,120,400,240]', 'extent before blit: ' + JSON.stringify(r.beforeBlit));
+      assert(JSON.stringify(r.afterBlit) === '[200,120,400,240]', 'extent after blit (no growth loop): ' + JSON.stringify(r.afterBlit));
+      assert(r.layout.cw === 200 && r.layout.ch === 120 && r.layout.w === 400 && r.layout.h === 240,
+        'CSS vs backing-store layout: ' + JSON.stringify(r.layout));
+      assert(r.restoredStyle.w === '' && r.restoredStyle.h === '', 'dispose restored inline styles: ' + JSON.stringify(r.restoredStyle));
+    } finally {
+      await hiCtx.close();
     }
   });
 

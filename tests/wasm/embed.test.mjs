@@ -49,6 +49,42 @@ await check('scheduler: schedule, later, cancel, and close stop pending work', a
   s.schedule(() => { ran.push('after-close'); });
   await new Promise(r => setTimeout(r, 40));
   assert.deepEqual(ran, ['a', 'b']);
+
+  // Pending rAF yield must be cancelled when resetBurst()+schedule() or later() supersedes it
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  let rafCalls = 0, rafCancelled = 0, rafCb = null;
+  globalThis.requestAnimationFrame = cb => { rafCb = cb; return ++rafCalls; };
+  globalThis.cancelAnimationFrame = () => { rafCancelled++; rafCb = null; };
+  try {
+    const order = [];
+    const s2 = PharoEmbed.createMainThreadScheduler({ sliceMs: 1, frameBudgetMs: 0.001, yieldToFrame: true });
+    // First schedule runs via MessageChannel and accumulates burstMs >= frameBudgetMs
+    await new Promise(resolve => {
+      s2.schedule(() => {
+        const t0 = performance.now();
+        while (performance.now() - t0 < 2) {}
+        order.push('slice1');
+        resolve();
+      });
+    });
+    // Second schedule yields to rAF
+    s2.schedule(() => { order.push('stale-raf'); });
+    assert.equal(rafCalls, 1, 'entered rAF yield branch');
+    // Reset burst and supersede with later(): must cancel the pending rAF yield
+    await new Promise(resolve => {
+      s2.later(() => { order.push('later'); resolve(); }, 5);
+    });
+    assert.equal(rafCancelled, 1, 'later() cancelled pending rAF yield');
+    assert.equal(rafCb, null);
+    s2.close();
+    assert.deepEqual(order, ['slice1', 'later']);
+  } finally {
+    if (origRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = origRaf;
+    if (origCancelRaf === undefined) delete globalThis.cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = origCancelRaf;
+  }
 });
 
 await check('validation: invalid sliceMs and missing image reject cleanly', async () => {
