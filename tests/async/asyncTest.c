@@ -130,6 +130,37 @@ nowNs(void)
 	return async_now_ns();
 }
 
+/* Waits up to timeoutMs for a signal of SEMAPHORE after the count before and
+ * answers the count.  A worker signals after it unlocks the pool, so a
+ * collect() can drain its record and return before that signal: the signal
+ * is due, not done. */
+static long
+signalsAbove(long before, int timeoutMs)
+{
+#if ASYNC_THREADS
+	struct timespec ts;
+	long n;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += timeoutMs / 1000;
+	ts.tv_nsec += (long)(timeoutMs % 1000) * 1000000;
+	if (ts.tv_nsec >= 1000000000) {
+		ts.tv_sec += 1;
+		ts.tv_nsec -= 1000000000;
+	}
+	pthread_mutex_lock(&signalLock);
+	while (signalCount <= before)
+		if (pthread_cond_timedwait(&signalled, &signalLock, &ts) != 0)
+			break;
+	n = signalCount;
+	pthread_mutex_unlock(&signalLock);
+	return n;
+#else
+	(void)timeoutMs;
+	return signals() > before ? signals() : before;
+#endif
+}
+
 static void
 sleepUs(long us)
 {
@@ -530,7 +561,7 @@ caseRoundTrip(void)
 	CHECK_EQ(rec.key, key);
 	CHECK_EQ(rec.state, ASYNC_DONE);
 	CHECK_EQ(rec.value, 0);
-	CHECK(signals() > before);
+	CHECK(signalsAbove(before, 5000) > before);	/* (its signal may follow the drain) */
 	CHECK_EQ(async_state(id, &value, &progress), ASYNC_DONE);
 	CHECK_EQ(value, 0);
 	CHECK_EQ(progress, 0);
