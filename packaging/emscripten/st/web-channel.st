@@ -60,7 +60,7 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses. #VMOriginLock. #VMOriginBox }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebChannel) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -576,6 +576,7 @@ start
 	ChannelSemaphore := semaphore.
 	Epoch := epoch.
 	OpenSession := Smalltalk session.
+	self syncWebJSOriginBox.
 	self spawnOn: semaphore.
 	^ true! !
 
@@ -587,6 +588,7 @@ boot
 
 	(OpenSession == Smalltalk session and: [ ChannelSemaphore notNil ]) ifFalse: [ ^ self start ].
 	self registerDefaults.
+	self syncWebJSOriginBox.
 	self spawnOn: ChannelSemaphore.
 	^ true! !
 
@@ -639,7 +641,11 @@ forgetCalls
 	Waiting := OrderedCollection new.
 	RunningCount := 0.
 	Finished := WaitfreeQueue new.
-	[ VMOriginProcesses := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ] ] valueUnpreemptively.
+	self vmOriginLock critical: [
+		| current |
+		current := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ].
+		VMOriginProcesses := current.
+		self vmOriginBox at: 1 put: current ].
 	"(Owned stays: the processes of before post their ends to the new Finished)"
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
@@ -798,25 +804,48 @@ isVMOriginProcess: aProcess
 		ifNotNil: [ :procs | procs identityIncludes: aProcess ]! !
 
 !WebChannel class methodsFor: 'running'!
+vmOriginLock
+
+	^ VMOriginLock ifNil: [ VMOriginLock := Semaphore forMutualExclusion ]! !
+
+!WebChannel class methodsFor: 'running'!
+vmOriginBox
+
+	^ VMOriginBox ifNil: [ VMOriginBox := { VMOriginProcesses ifNil: [ #() ] } ]! !
+
+!WebChannel class methodsFor: 'running'!
+syncWebJSOriginBox
+
+	| webJS |
+	self vmOriginBox.
+	webJS := Smalltalk at: #WebJS ifAbsent: [ nil ].
+	(webJS notNil and: [ webJS respondsTo: #syncVMOriginBox ]) ifTrue: [
+		webJS syncVMOriginBox ]! !
+
+!WebChannel class methodsFor: 'running'!
 trackVMOriginProcess: aProcess
 
 	aProcess ifNil: [ ^ self ].
-	[
+	self vmOriginLock critical: [
 		| current |
 		current := (VMOriginProcesses ifNil: [ #() ]) reject: [ :each | each isNil or: [ each isTerminated ] ].
 		(current identityIncludes: aProcess) ifFalse: [
 			current := current copyWith: aProcess ].
-		VMOriginProcesses := current ] valueUnpreemptively! !
+		VMOriginProcesses := current.
+		self vmOriginBox at: 1 put: current ]! !
 
 !WebChannel class methodsFor: 'running'!
 untrackVMOriginProcess: aProcess
 
 	aProcess ifNil: [ ^ self ].
-	[
+	self vmOriginLock critical: [
 		VMOriginProcesses ifNotNil: [ :procs |
 			(procs identityIncludes: aProcess) ifTrue: [
-				VMOriginProcesses := procs reject: [ :each |
-					each == aProcess or: [ each isNil or: [ each isTerminated ] ] ] ] ] ] valueUnpreemptively! !
+				| current |
+				current := procs reject: [ :each |
+					each == aProcess or: [ each isNil or: [ each isTerminated ] ] ].
+				VMOriginProcesses := current.
+				self vmOriginBox at: 1 put: current ] ] ]! !
 
 !WebChannel class methodsFor: 'running'!
 wake
@@ -967,7 +996,7 @@ defaults
 	^ Dictionary new
 		at: 'ping' put: { #now. #(#page #vm). [ :args | args ] };
 		at: 'ping-fork' put: { #fork. #(#page #vm). [ :args | args ] };
-		at: 'ping-ui' put: { #ui. #(#page #vm). [ :args | args ] };
+		at: 'ping-ui' put: { #ui. #(#page). [ :args | args ] };
 		at: 'eval' put: { #fork. #(#page). [ :source | self evaluate: source ] };
 		at: 'sleep' put: { #fork. #(#page). [ :ms | (Delay forMilliseconds: ms) wait. ms ] };
 		at: 'stats' put: { #now. #(#page). [ :args | self stats ] };
@@ -1128,6 +1157,8 @@ call: id format: format origin: originByte record: record
 		^ self refuse: id status: 3 value: (self problem: 'NoHandler' text: 'no handler named ' , (self printStringOf: op limitedTo: 100) ,
 			(handler ifNil: [ '' ] ifNotNil: [ ' for this origin' ])) ].
 	mode := handler first.
+	(mode == #ui and: [ origin == #vm ]) ifTrue: [
+		^ self refuse: id status: 3 value: (self problem: 'NoHandler' text: 'mode #ui is not available for origin #vm') ].
 	(mode == #ui and: [ self isHeadless ]) ifTrue: [ mode := #fork ].
 	(mode == #now and: [ record size - 8 > self maxNowBytes ]) ifTrue: [
 		^ self refuse: id status: 4 value: (self problem: 'TooLargeError' text: 'a #now call of ' , (record size - 8) printString ,

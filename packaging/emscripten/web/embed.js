@@ -11,6 +11,7 @@
   let startGen = 0;
   let startAbort = null;
   let longTasks = [];
+  let activeRuns = 0;
 
   // Observe main-thread long tasks (>50 ms) after the VM becomes ready
   let observeLongTasks = false;
@@ -45,14 +46,19 @@
   }
   requestAnimationFrame(tick);
 
+  function updateRunButtons() {
+    const ready = $('status').dataset.state === 'ready';
+    const busy = activeRuns > 0;
+    $('btn-run').disabled = !ready || busy;
+    $('btn-gc').disabled = !ready || busy;
+    $('btn-stop').disabled = !ready;
+  }
+
   function setStatus(state, text) {
     const el = $('status');
     el.dataset.state = state;
     el.textContent = text;
-    const running = state === 'ready';
-    $('btn-run').disabled = !running;
-    $('btn-gc').disabled = !running;
-    $('btn-stop').disabled = !running;
+    updateRunButtons();
   }
 
   async function runCode(source) {
@@ -60,14 +66,25 @@
       $('result').textContent = 'VM is not running. Click Reopen to start a new VM.';
       return null;
     }
+    const targetVm = vm;
+    activeRuns++;
+    updateRunButtons();
+    $('result').textContent = 'Running…';
     try {
-      const val = await vm.call('eval', source);
-      $('result').textContent = '=> ' + JSON.stringify(val);
-      if (vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+      const val = await targetVm.call('eval', source);
+      if (vm === targetVm) {
+        $('result').textContent = '=> ' + JSON.stringify(val);
+        if (vm.bridge) $('handle-count').textContent = String(vm.bridge.handleCount);
+      }
       return val;
     } catch (e) {
-      $('result').textContent = 'Error (' + (e.name || 'Error') + '): ' + (e.message || e);
+      if (vm === targetVm) {
+        $('result').textContent = 'Error (' + (e.name || 'Error') + '): ' + (e.message || e);
+      }
       return null;
+    } finally {
+      activeRuns = Math.max(0, activeRuns - 1);
+      updateRunButtons();
     }
   }
 

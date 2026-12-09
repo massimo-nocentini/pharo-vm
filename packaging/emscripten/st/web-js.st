@@ -5,12 +5,16 @@
 
  Security boundary:
  - In Web Worker modes (Console, World, Notebook) and the node CLI, Module.webJS is not
-   attached by the host: WebJS isAvailable answers false and every operation signals
-   WebJSUnavailableError.
- - Command channel calls arriving from origin #vm (another VM) are refused with
-   WebJSSecurityError on the executing call process (and its cancel unwind terminator).
-   This check is best-effort: it does not propagate across arbitrary processes forked
-   manually by a #vm handler; the real security boundary is which handlers accept #vm.
+   attached by the host (and host/web-js.js is not loaded): WebJS isAvailable answers false
+   and every operation signals WebJSUnavailableError.
+ - Command channel calls arriving from origin #vm (another VM) are refused #ui mode by
+   WebChannel, and refused bridge access with WebJSSecurityError on the executing #fork/#now
+   call process (and its cancel unwind terminator) at both the Smalltalk layer and inside
+   WebJSPlugin.c.
+ - Honest limit: because Pharo runs a single shared image without per-process capabilities,
+   #vm-origin tracking does not propagate to blocks handed to another process (fork,
+   UIManager default defer:, WorldState addDeferredUIMessage:, timers, or DOM listener
+   blocks).  The real security boundary is which handlers accept origin #vm.
 
  Handle and listener lifecycle:
  - Each non-primitive JavaScript value reaches Smalltalk as a JSObject holding a unique
@@ -20,19 +24,24 @@
  - A session restart opens a fresh epoch so handles saved in an image can never alias
    objects in a later VM session.
  - DOM listeners hold their target weakly on the JS side (WeakRef + FinalizationRegistry):
-   a listener stays alive while its target is reachable (for example in the live DOM), and
-   is cleaned up automatically on both JS and Smalltalk sides when a detached target is
-   released/finalized or garbage collected.  Use WebJSListener>>#remove,
-   JSObject>>#removeAllListeners, or WebJS class>>#removeListenersIn: for immediate removal.
+   a listener stays alive as long as its target is reachable in JS (whether attached to the
+   live DOM or held offscreen / temporarily detached by page code), and is cleaned up on
+   both JS and Smalltalk sides once JS garbage-collects an unreachable target.  Use
+   WebJSListener>>#remove, JSObject>>#removeAllListeners, or WebJS class>>#removeListenersIn:
+   for immediate deterministic removal.
 
  DOM events:
  - addEventListener:do: registers a DOM listener in host/web-js.js.  When the event fires,
    optional synchronous flags (preventDefault, stopPropagation) run immediately in JS, the
    event object is wrapped in a handle and queued, and the host signals EventSemaphore.
  - A dispatcher process at userSchedulingPriority + 1 drains the queue at the next slice
-   (never re-entering interpret() unsafely) with bounded backpressure and delivers each
-   listener's callbacks serially in FIFO order in a per-listener worker process with error
-   isolation so Smalltalk exceptions never crash the host page.
+   (never re-entering interpret() unsafely) with per-listener backpressure (plus a generous
+   global safety cap) so one blocked listener cannot starve other listeners.
+ - Each listener's callbacks run serially in FIFO order in a per-listener worker process
+   with error isolation so Smalltalk exceptions never crash the host page.  Only
+   per-listener FIFO order is guaranteed (callbacks of different listeners may interleave if
+   a callback yields or blocks); a callback must not wait for a later event of its own
+   listener.
 
  Compatible with Pharo 12 and Pharo 15 (every class defined first, one method per
  methodsFor: section, ASCII only, ifNil:/ifNotNil: style)."
@@ -82,7 +91,7 @@ slots := #(#handle #epoch).
 			package: 'WebJS') install ]!
 
 | slots |
-slots := #(#id #epoch #eventType #block #once #removed #queue #worker).
+slots := #(#id #epoch #eventType #block #once #removed #queue #worker #lock #pendingCount #paused).
 ((Smalltalk hasClassNamed: #WebJSListener) and: [ (Smalltalk at: #WebJSListener) instVarNames asArray = slots ])
 	ifFalse: [
 		(Object << #WebJSListener
@@ -98,11 +107,13 @@ slots := #(#handle #epoch #finalizer).
 			package: 'WebJS') install ]!
 
 | shared |
-shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #InvokeLock. #PendingEventCount. #MaxPendingEvents. #Backpressured }.
-((Smalltalk hasClassNamed: #WebJS) and: [ (Smalltalk at: #WebJS) classVarNames asSet = shared asSet ])
+shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #PendingLock. #PendingEventCount. #MaxPendingEvents. #MaxPendingPerListener. #Backpressured. #VMOriginSynced. #ChannelClass }.
+((Smalltalk hasClassNamed: #WebJS) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebJS) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebJS
-			sharedVariables: shared;
+			sharedVariables: ((Smalltalk hasClassNamed: #WebJS)
+				ifTrue: [ ((Smalltalk at: #WebJS) classVarNames asSet addAll: shared; yourself) asArray ]
+				ifFalse: [ shared ]);
 			package: 'WebJS') install ]!
 
 !WebJSError class methodsFor: 'signaling'!
@@ -146,7 +157,7 @@ finalize
 	e := epoch.
 	handle := 0.
 	(h notNil and: [ h > 0 and: [ e notNil and: [ e > 0 ] ] ]) ifTrue: [
-		WebJS basicPrimRelease: h epoch: e ]! !
+		WebJS primitiveRelease: h epoch: e ]! !
 
 !WebJSFinalizer methodsFor: 'finalization'!
 cancel
@@ -163,7 +174,15 @@ id: anInteger epoch: anEpoch eventType: aString block: aBlock once: aBoolean
 	once := aBoolean.
 	removed := false.
 	queue := OrderedCollection new.
-	worker := nil! !
+	worker := nil.
+	lock := Semaphore forMutualExclusion.
+	pendingCount := 0.
+	paused := false! !
+
+!WebJSListener methodsFor: 'private'!
+lock
+
+	^ lock ifNil: [ lock := Semaphore forMutualExclusion ]! !
 
 !WebJSListener methodsFor: 'accessing'!
 id
@@ -185,6 +204,11 @@ block
 
 	^ block! !
 
+!WebJSListener methodsFor: 'accessing'!
+pendingCount
+
+	^ pendingCount ifNil: [ 0 ]! !
+
 !WebJSListener methodsFor: 'testing'!
 isOnce
 
@@ -195,27 +219,38 @@ isRemoved
 
 	^ removed == true! !
 
+!WebJSListener methodsFor: 'testing'!
+isPaused
+
+	^ paused == true! !
+
 !WebJSListener methodsFor: 'lifecycle'!
 markOnceFired
 
-	removed := true.
-	block := nil! !
+	self lock critical: [
+		removed := true.
+		block := nil ]! !
 
 !WebJSListener methodsFor: 'lifecycle'!
 markRemoved
 
-	| dropped |
+	| dropped wasPaused |
 	WebJS checkOrigin.
-	removed := true.
-	block := nil.
-	dropped := [
+	wasPaused := false.
+	dropped := self lock critical: [
 		| items |
+		removed := true.
+		block := nil.
+		wasPaused := paused == true.
+		paused := false.
 		queue
 			ifNil: [ #() ]
 			ifNotNil: [
 				items := queue asArray.
 				queue removeAll.
-				items ] ] valueUnpreemptively.
+				pendingCount := ((pendingCount ifNil: [ 0 ]) - items size) max: 0.
+				items ] ].
+	wasPaused ifTrue: [ WebJS setListenerPaused: id paused: false ].
 	dropped isEmpty ifFalse: [
 		WebJS releasePendingCount: dropped size.
 		dropped do: [ :item | item second release ] ]! !
@@ -225,32 +260,53 @@ terminateWorker
 
 	| w |
 	WebJS checkOrigin.
-	w := [
+	w := self lock critical: [
 		| cur |
 		cur := worker.
 		worker := nil.
-		cur ] valueUnpreemptively.
+		cur ].
 	(w notNil and: [ w ~~ Processor activeProcess ]) ifTrue: [ w terminate ]! !
 
 !WebJSListener methodsFor: 'dispatching'!
 enqueueBlock: aBlock event: anEvent
 
-	| proc |
-	proc := [
+	| proc needPause limit |
+	limit := WebJS maxPendingPerListener.
+	needPause := false.
+	proc := self lock critical: [
 		(queue ifNil: [ queue := OrderedCollection new ]) addLast: { aBlock. anEvent }.
+		pendingCount := (pendingCount ifNil: [ 0 ]) + 1.
+		(paused ~= true and: [ pendingCount >= limit ]) ifTrue: [
+			paused := true.
+			needPause := true ].
 		(worker isNil or: [ worker isTerminated ]) ifTrue: [
 			worker := [ WebJS runListenerLoop: self ] newProcess.
 			worker
 				priority: Processor userSchedulingPriority;
 				name: 'WebJS event ' , eventType.
-			worker ] ifFalse: [ nil ] ] valueUnpreemptively.
+			worker ] ifFalse: [ nil ] ].
+	needPause ifTrue: [ WebJS setListenerPaused: id paused: true ].
 	proc ifNotNil: [ proc resume ]! !
+
+!WebJSListener methodsFor: 'dispatching'!
+finishOne
+
+	| needUnpause lowWater |
+	lowWater := (WebJS maxPendingPerListener // 2) max: 0.
+	needUnpause := self lock critical: [
+		pendingCount := ((pendingCount ifNil: [ 0 ]) - 1) max: 0.
+		(paused == true and: [ pendingCount <= lowWater ])
+			ifTrue: [
+				paused := false.
+				true ]
+			ifFalse: [ false ] ].
+	needUnpause ifTrue: [ WebJS setListenerPaused: id paused: false ]! !
 
 !WebJSListener methodsFor: 'dispatching'!
 workerExited: aProcess
 
 	| proc |
-	proc := [
+	proc := self lock critical: [
 		(worker == aProcess or: [ worker notNil and: [ worker isTerminated ] ]) ifTrue: [
 			worker := nil.
 			(removed ~= true and: [ queue notNil and: [ queue isEmpty not ] ]) ifTrue: [
@@ -258,18 +314,18 @@ workerExited: aProcess
 				worker
 					priority: Processor userSchedulingPriority;
 					name: 'WebJS event ' , eventType.
-				worker ] ifFalse: [ nil ] ] ifFalse: [ nil ] ] valueUnpreemptively.
+				worker ] ifFalse: [ nil ] ] ifFalse: [ nil ] ].
 	proc ifNotNil: [ proc resume ]! !
 
 !WebJSListener methodsFor: 'dispatching'!
 dequeueOrClearWorker
 
-	^ [
+	^ self lock critical: [
 		(queue isNil or: [ queue isEmpty ])
 			ifTrue: [
 				worker := nil.
 				nil ]
-			ifFalse: [ queue removeFirst ] ] valueUnpreemptively! !
+			ifFalse: [ queue removeFirst ] ]! !
 
 !WebJSListener methodsFor: 'lifecycle'!
 remove
@@ -364,11 +420,11 @@ release
 	handle := -1.
 	finalizer := nil.
 	f ifNotNil: [ f cancel ].
-	^ WebJS basicPrimRelease: h epoch: e! !
+	^ WebJS primitiveRelease: h epoch: e! !
 
 !JSObject methodsFor: 'private'!
 cancelFinalizer
-	"Detach finalizer without calling the host release primitive (used when primDropReply already freed the handle)."
+	"Detach finalizer without calling the host release primitive (used when primitiveDropReply: already freed the handle)."
 
 	| f |
 	f := finalizer.
@@ -655,27 +711,31 @@ start
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
+	VMOriginSynced := false.
+	ChannelClass := nil.
 	Listeners ifNotNil: [ :dict |
 		dict valuesDo: [ :l |
 			l markRemoved.
 			l terminateWorker ] ].
 	Listeners := Dictionary new.
 	NextListenerId := 0.
+	PendingLock ifNil: [ PendingLock := Semaphore forMutualExclusion ].
 	PendingEventCount := 0.
 	Backpressured := false.
-	MaxPendingEvents ifNil: [ MaxPendingEvents := 32 ].
-	InvokeLock := Semaphore forMutualExclusion.
+	MaxPendingEvents ifNil: [ MaxPendingEvents := 1024 ].
+	MaxPendingPerListener ifNil: [ MaxPendingPerListener := 32 ].
 	self registerStartUp.
+	self syncVMOriginBox.
 	self primIsAvailable ifFalse: [ ^ false ].
 	old := EventSemaphore.
 	EventSemaphore := nil.
 	semaphore := Semaphore new.
 	index := Smalltalk registerExternalObject: semaphore.
-	epoch := self basicPrimOpen: index.
+	epoch := self primitiveOpen: index.
 	(epoch isInteger and: [ epoch > 0 ]) ifFalse: [
 		Smalltalk unregisterExternalObject: semaphore.
 		old ifNotNil: [
-			self basicPrimOpen: 0.
+			self primitiveOpen: 0.
 			Smalltalk unregisterExternalObject: old ].
 		^ false ].
 	old ifNotNil: [ Smalltalk unregisterExternalObject: old ].
@@ -689,6 +749,7 @@ start
 boot
 
 	self checkOrigin.
+	self syncVMOriginBox.
 	(OpenSession == Smalltalk session and: [ EventSemaphore notNil and: [ Epoch notNil ] ])
 		ifTrue: [
 			self spawnDispatcherOn: EventSemaphore.
@@ -717,7 +778,7 @@ close
 	Backpressured := false.
 	EventSemaphore ifNotNil: [ :old |
 		EventSemaphore := nil.
-		self basicPrimOpen: 0.
+		self primitiveOpen: 0.
 		Smalltalk unregisterExternalObject: old ]! !
 
 !WebJS class methodsFor: 'running'!
@@ -807,16 +868,34 @@ currentEpoch
 	^ Epoch! !
 
 !WebJS class methodsFor: 'security'!
-checkOrigin
-	"Refuse access from active #vm-origin command channel calls (best-effort on the call process and its cancel terminator)."
+syncVMOriginBox
+	"Register WebChannel's VMOriginBox GC-rooted array with WebJSPlugin.c so even direct
+	 primitive sends from a #vm-origin process fail in C before reaching JavaScript."
 
 	| channel |
 	channel := Smalltalk at: #WebChannel ifAbsent: [ nil ].
-	(channel notNil and: [ (channel respondsTo: #isVMOriginCall) and: [ channel isVMOriginCall ] ])
+	(channel notNil and: [ channel respondsTo: #vmOriginBox ]) ifTrue: [
+		(self primitiveSetVMOriginBox: channel vmOriginBox) ifTrue: [
+			VMOriginSynced := true ] ]! !
+
+!WebJS class methodsFor: 'security'!
+checkOrigin
+	"Refuse access from active #vm-origin command channel calls (best-effort on the call
+	 process and its cancel terminator; enforced in WebJSPlugin.c as well)."
+
+	| channel |
+	channel := ChannelClass ifNil: [
+		| c |
+		c := Smalltalk at: #WebChannel ifAbsent: [ nil ].
+		(c notNil and: [ c respondsTo: #isVMOriginCall ]) ifTrue: [ ChannelClass := c ].
+		c ].
+	(channel notNil and: [ channel isVMOriginCall ])
 		ifTrue: [
 			WebJSSecurityError
 				signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
-				name: 'WebJSSecurityError' ]! !
+				name: 'WebJSSecurityError' ].
+	(VMOriginSynced ~= true and: [ channel notNil and: [ channel respondsTo: #vmOriginBox ] ]) ifTrue: [
+		self syncVMOriginBox ]! !
 
 !WebJS class methodsFor: 'security'!
 checkAccess
@@ -908,15 +987,39 @@ droppedEventCount
 	^ raw size >= 7 ifTrue: [ raw at: 7 ] ifFalse: [ 0 ]! !
 
 !WebJS class methodsFor: 'events'!
-maxPendingEvents
+pendingLock
 
-	^ MaxPendingEvents ifNil: [ MaxPendingEvents := 32 ]! !
+	^ PendingLock ifNil: [ PendingLock := Semaphore forMutualExclusion ]! !
+
+!WebJS class methodsFor: 'events'!
+maxPendingEvents
+	"Generous global safety cap on in-flight Smalltalk DOM events across all listeners."
+
+	^ MaxPendingEvents ifNil: [ MaxPendingEvents := 1024 ]! !
 
 !WebJS class methodsFor: 'events'!
 maxPendingEvents: anInteger
 
 	self checkOrigin.
 	MaxPendingEvents := anInteger max: 1! !
+
+!WebJS class methodsFor: 'events'!
+maxPendingPerListener
+	"Per-listener backpressure cap so one slow or blocked listener cannot starve other listeners."
+
+	^ MaxPendingPerListener ifNil: [ MaxPendingPerListener := 32 ]! !
+
+!WebJS class methodsFor: 'events'!
+maxPendingPerListener: anInteger
+
+	self checkOrigin.
+	MaxPendingPerListener := anInteger max: 1! !
+
+!WebJS class methodsFor: 'events'!
+setListenerPaused: listenerId paused: aBoolean
+
+	(OpenSession == Smalltalk session and: [ Epoch notNil and: [ self primIsAvailable ] ])
+		ifTrue: [ self primitiveSetListenerPaused: listenerId paused: aBoolean ]! !
 
 !WebJS class methodsFor: 'events'!
 onCallbackError: aBlockOrNil
@@ -1004,15 +1107,21 @@ removeListenersOn: aJSObject includeDescendants: aBoolean
 	^ ids size! !
 
 !WebJS class methodsFor: 'events'!
+incrementPendingCount
+
+	self pendingLock critical: [
+		PendingEventCount := (PendingEventCount ifNil: [ 0 ]) + 1 ]! !
+
+!WebJS class methodsFor: 'events'!
 releasePendingCount: aCount
 
 	| needWake |
 	aCount <= 0 ifTrue: [ ^ self ].
-	needWake := [
+	needWake := self pendingLock critical: [
 		PendingEventCount := ((PendingEventCount ifNil: [ 0 ]) - aCount) max: 0.
 		(Backpressured == true and: [ PendingEventCount < self maxPendingEvents ])
 			ifTrue: [ Backpressured := false. true ]
-			ifFalse: [ false ] ] valueUnpreemptively.
+			ifFalse: [ false ] ].
 	needWake ifTrue: [ EventSemaphore ifNotNil: [ :sem | sem signal ] ]! !
 
 !WebJS class methodsFor: 'events'!
@@ -1036,7 +1145,7 @@ drainEvents: me
 	[ Dispatcher == me ] whileTrue: [
 		controlOnly := (PendingEventCount ifNil: [ 0 ]) >= self maxPendingEvents.
 		controlOnly ifTrue: [ Backpressured := true ].
-		len := self basicPrimNextEvent: buf controlOnly: controlOnly.
+		len := self primitiveNextEvent: buf controlOnly: controlOnly.
 		len ifNil: [ ^ self ].
 		[ self deliverEventBuffer: buf size: len ]
 			on: Error
@@ -1064,31 +1173,31 @@ deliverEventBuffer: aByteArray size: aSize
 			Processor yield ].
 		^ self ].
 	(Epoch notNil and: [ recEpoch = Epoch ]) ifFalse: [
-		self basicPrimRelease: eventHandle epoch: recEpoch.
+		self primitiveRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	listener := Listeners ifNil: [ nil ] ifNotNil: [ :dict | dict at: listenerId ifAbsent: [ nil ] ].
 	(listener isNil or: [ listener isRemoved ]) ifTrue: [
-		self basicPrimRelease: eventHandle epoch: recEpoch.
+		self primitiveRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	block := listener block.
 	(flags bitAnd: 1) ~= 0 ifTrue: [
 		Listeners removeKey: listenerId ifAbsent: [ nil ].
 		listener markOnceFired ].
 	block ifNil: [
-		self basicPrimRelease: eventHandle epoch: recEpoch.
+		self primitiveRelease: eventHandle epoch: recEpoch.
 		^ self ].
 	[
 		| counted |
 		counted := false.
 		[
 			event := JSObject fromHandle: eventHandle epoch: recEpoch.
-			[ PendingEventCount := (PendingEventCount ifNil: [ 0 ]) + 1 ] valueUnpreemptively.
+			self incrementPendingCount.
 			counted := true.
 			listener enqueueBlock: block event: event ]
 			ifCurtailed: [
 				counted ifTrue: [ self releasePendingCount: 1 ].
 				event
-					ifNil: [ self basicPrimRelease: eventHandle epoch: recEpoch ]
+					ifNil: [ self primitiveRelease: eventHandle epoch: recEpoch ]
 					ifNotNil: [ event release ] ] ] value! !
 
 !WebJS class methodsFor: 'events'!
@@ -1099,7 +1208,9 @@ runListenerLoop: aListener
 	[
 		[ (item := aListener dequeueOrClearWorker) notNil ] whileTrue: [
 			[ self runCallback: item first with: item second listener: aListener ]
-				ensure: [ self releasePendingCount: 1 ] ] ]
+				ensure: [
+					aListener finishOne.
+					self releasePendingCount: 1 ] ] ]
 		ensure: [ aListener workerExited: me ]! !
 
 !WebJS class methodsFor: 'events'!
@@ -1143,7 +1254,7 @@ invokeOp: opCode targetObject: aJSObject with: bodyBlock
 	self writeUint32: epoch on: stream.
 	self writeUint32: targetHandle on: stream.
 	bodyBlock value: stream.
-	^ self invokeRequest: stream contents! !
+	^ self invokeRequestChecked: stream contents! !
 
 !WebJS class methodsFor: 'protocol'!
 invokeOp: opCode target: targetHandle with: bodyBlock
@@ -1155,33 +1266,46 @@ invokeOp: opCode target: targetHandle with: bodyBlock
 	self writeUint32: epoch on: stream.
 	self writeUint32: targetHandle on: stream.
 	bodyBlock value: stream.
-	^ self invokeRequest: stream contents! !
+	^ self invokeRequestChecked: stream contents! !
 
 !WebJS class methodsFor: 'protocol'!
 invokeRequest: aByteArray
 
-	| decoded |
 	self checkOrigin.
-	decoded := (InvokeLock ifNil: [ InvokeLock := Semaphore forMutualExclusion ]) critical: [
-		| size reply claimed minted result |
-		claimed := false.
-		minted := OrderedCollection new.
-		[
-			size := self basicPrimInvoke: aByteArray.
-			reply := ByteArray new: size.
-			self basicPrimCopyReply: reply.
-			[
-				result := self decodeReplyBytes: reply minted: minted.
+	^ self invokeRequestChecked: aByteArray! !
+
+!WebJS class methodsFor: 'protocol'!
+invokeRequestChecked: aByteArray
+	"Execute a binary TLV request lock-free using host-side token-keyed pending replies.
+	 Zero Spur allocations occur inside primitiveInvoke:meta:, so OutOfMemory cannot
+	 re-execute JS side effects, and concurrent callers / OOM handlers / debuggers never
+	 deadlock or clobber one another's pending replies."
+
+	| meta size token hasHandles reply claimed minted result |
+	meta := Array new: 2.
+	claimed := false.
+	[
+		size := self primitiveInvoke: aByteArray meta: meta.
+		token := meta at: 1.
+		hasHandles := meta at: 2.
+		reply := ByteArray new: size.
+		self primitiveCopyReply: reply token: token.
+		hasHandles
+			ifTrue: [
+				minted := OrderedCollection new.
+				result := self decodeReplyBytesChecked: reply minted: minted.
 				result first == #protocolError ifFalse: [
-					self basicPrimClaimReply.
-					claimed := true ]
-			] valueUnpreemptively
-		] ensure: [
-			claimed ifFalse: [
-				minted do: [ :each | each cancelFinalizer ].
-				self basicPrimDropReply ] ].
-		result ].
-	^ self handleDecodedReply: decoded! !
+					self primitiveClaimReply: token.
+					claimed := true ] ]
+			ifFalse: [
+				claimed := true.
+				result := self decodeReplyBytesChecked: reply minted: nil ]
+	] ensure: [
+		claimed ifFalse: [
+			(meta at: 1) ifNotNil: [ :tok |
+				(self primitiveDropReply: tok) ifTrue: [
+					minted ifNotNil: [ :m | m do: [ :each | each cancelFinalizer ] ] ] ] ] ].
+	^ self handleDecodedReply: result! !
 
 !WebJS class methodsFor: 'protocol'!
 writeUint32: anInteger on: aStream
@@ -1275,10 +1399,16 @@ writeValue: anObject on: aStream depth: depth
 decodeReply: aByteArray
 
 	self checkOrigin.
-	^ self handleDecodedReply: (self decodeReplyBytes: aByteArray minted: OrderedCollection new)! !
+	^ self handleDecodedReply: (self decodeReplyBytesChecked: aByteArray minted: OrderedCollection new)! !
 
 !WebJS class methodsFor: 'protocol'!
 decodeReplyBytes: aByteArray minted: minted
+
+	self checkOrigin.
+	^ self decodeReplyBytesChecked: aByteArray minted: minted! !
+
+!WebJS class methodsFor: 'protocol'!
+decodeReplyBytesChecked: aByteArray minted: minted
 
 	| status cursor val name message |
 	(aByteArray isNil or: [ (aByteArray isKindOf: ByteArray) not or: [ aByteArray isEmpty ] ]) ifTrue: [
@@ -1399,8 +1529,9 @@ readValueFrom: bytes cursor: cursor minted: minted depth: depth
 		h := self readUint32From: bytes at: pos.
 		e := self readUint32From: bytes at: pos + 4.
 		cursor at: 1 put: pos + 8.
-		obj := JSObject fromHandle: h epoch: e.
+		obj := JSObject basicNew.
 		(minted notNil and: [ h > 0 ]) ifTrue: [ minted add: obj ].
+		obj initializeHandle: h epoch: e register: h > 0.
 		^ obj ].
 	tag = 8 ifTrue: [
 		pos + 3 > size ifTrue: [
@@ -1437,92 +1568,102 @@ primIsAvailable
 	<primitive: #primitiveJSIsAvailable module: #WebJSPlugin>
 	^ false! !
 
-!WebJS class methodsFor: 'primitives'!
-primOpen: semaphoreIndex
-
-	self checkOrigin.
-	^ self basicPrimOpen: semaphoreIndex! !
-
-!WebJS class methodsFor: 'primitives'!
-primInvoke: aByteArray
-
-	self checkOrigin.
-	^ self basicPrimInvoke: aByteArray! !
-
-!WebJS class methodsFor: 'primitives'!
-primCopyReply: aByteArray
-
-	self checkOrigin.
-	^ self basicPrimCopyReply: aByteArray! !
-
-!WebJS class methodsFor: 'primitives'!
-primClaimReply
-
-	self checkOrigin.
-	^ self basicPrimClaimReply! !
-
-!WebJS class methodsFor: 'primitives'!
-primDropReply
-
-	self checkOrigin.
-	^ self basicPrimDropReply! !
-
-!WebJS class methodsFor: 'primitives'!
-primRelease: aHandle epoch: anEpoch
-
-	self checkOrigin.
-	^ self basicPrimRelease: aHandle epoch: anEpoch! !
-
-!WebJS class methodsFor: 'primitives'!
-primNextEvent: aByteArray controlOnly: aBoolean
-
-	self checkOrigin.
-	^ self basicPrimNextEvent: aByteArray controlOnly: aBoolean! !
-
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimOpen: semaphoreIndex
+primitiveSetVMOriginBox: anArray
 
-	<primitive: #primitiveJSOpen module: #WebJSPlugin>
+	<primitive: #primitiveJSSetVMOriginBox module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	^ false! !
 
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimInvoke: aByteArray
+primitiveOpen: semaphoreIndex
+
+	<primitive: #primitiveJSOpen module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
+	^ false! !
+
+!WebJS class methodsFor: 'private-primitives'!
+primitiveInvoke: aByteArray meta: metaArray
 
 	<primitive: #primitiveJSInvoke module: #WebJSPlugin error: ec>
 	ec == #'unsupported operation' ifTrue: [
 		WebJSUnavailableError
 			signal: 'The JavaScript/DOM bridge is only available in main-thread embedded mode'
 			name: 'WebJSUnavailableError' ].
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	WebJSError signal: 'WebJS primitive failed: ' , ec printString name: 'WebJSError'! !
 
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimCopyReply: aByteArray
+primitiveCopyReply: aByteArray token: aToken
 
 	<primitive: #primitiveJSCopyReply module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	WebJSError signal: 'WebJS copyReply primitive failed: ' , ec printString name: 'WebJSError'! !
 
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimClaimReply
+primitiveClaimReply: aToken
 
-	<primitive: #primitiveJSClaimReply module: #WebJSPlugin>
+	<primitive: #primitiveJSClaimReply module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	^ false! !
 
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimDropReply
+primitiveDropReply: aToken
 
-	<primitive: #primitiveJSDropReply module: #WebJSPlugin>
+	<primitive: #primitiveJSDropReply module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	^ false! !
 
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimRelease: aHandle epoch: anEpoch
+primitiveRelease: aHandle epoch: anEpoch
 
-	<primitive: #primitiveJSRelease module: #WebJSPlugin>
+	<primitive: #primitiveJSRelease module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	^ false! !
 
 !WebJS class methodsFor: 'private-primitives'!
-basicPrimNextEvent: aByteArray controlOnly: aBoolean
+primitiveNextEvent: aByteArray controlOnly: aBoolean
 
 	<primitive: #primitiveJSNextEvent module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
 	^ nil! !
+
+!WebJS class methodsFor: 'private-primitives'!
+primitiveSetListenerPaused: listenerId paused: aBoolean
+
+	<primitive: #primitiveJSSetListenerPaused module: #WebJSPlugin error: ec>
+	ec == #'no modification' ifTrue: [
+		WebJSSecurityError
+			signal: 'JavaScript bridge is not accessible from VM-origin channel calls'
+			name: 'WebJSSecurityError' ].
+	^ false! !
+
+#(primOpen: primInvoke: primCopyReply: primClaimReply primDropReply primRelease:epoch: primNextEvent:controlOnly:
+  basicPrimOpen: basicPrimInvoke: basicPrimCopyReply: basicPrimClaimReply basicPrimDropReply basicPrimRelease:epoch: basicPrimNextEvent:controlOnly:)
+	do: [ :sel | (WebJS class includesSelector: sel) ifTrue: [ WebJS class removeSelector: sel ] ]!
 
 [ WebJS boot ] on: Error do: [ :error | WebJS reportError: error ]!

@@ -985,6 +985,24 @@
       wasmModule = await raceAbort(compileWasm(withQuery(wasmFile, buildQuery)), signal);
       checkAborted(signal);
     }
+    let webJSLib = null;
+    if (enableBridge) {
+      webJSLib = o.PharoWebJS || (root && root.PharoWebJS) || null;
+      if (!webJSLib && typeof require === 'function') {
+        for (const rel of ['./web-js.js', '../host/web-js.js']) {
+          try { webJSLib = require(rel); if (webJSLib) break; } catch (_) {}
+        }
+      }
+      if (!webJSLib && typeof document !== 'undefined') {
+        const hostBridgeFile = o.bridgeHostUrl || resolveUrl('web-js.js', dirOf(moduleFile) || baseUrl);
+        await raceAbort(loadScript(withQuery(hostBridgeFile, buildQuery)), signal);
+        checkAborted(signal);
+        webJSLib = (root && root.PharoWebJS) || null;
+      }
+      if (!webJSLib || typeof webJSLib.attach !== 'function') {
+        throw new Error('PharoEmbed: PharoWebJS host service could not be loaded for bridge: true');
+      }
+    }
 
     // 4. Determine mode & arguments
     const hasDisplay = !!(o.canvas || o.container || o.display);
@@ -1044,7 +1062,17 @@
       if (o.network === false) moduleConfig.hostNetwork = false;
       if (displayCtl) moduleConfig.webDisplay = displayCtl.display;
       if (enableBridge) {
-        moduleConfig.enableWebJS = typeof o.bridge === 'object' ? o.bridge : true;
+        const bridgeOpts = typeof o.bridge === 'object' ? o.bridge : true;
+        moduleConfig.enableWebJS = bridgeOpts;
+        const prevPreRun = moduleConfig.preRun
+          ? (Array.isArray(moduleConfig.preRun) ? moduleConfig.preRun.slice() : [moduleConfig.preRun])
+          : [];
+        prevPreRun.push(mod => {
+          if (!mod.webJS) webJSLib.attach(mod, bridgeOpts);
+        });
+        moduleConfig.preRun = prevPreRun;
+      } else {
+        delete moduleConfig.enableWebJS;
       }
 
       drv = await Driver.start(createModule, {

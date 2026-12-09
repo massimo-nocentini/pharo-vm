@@ -348,6 +348,9 @@
         args = withChannel(args, loader);
       }
     }
+    const extraPreRun = o.config && o.config.preRun
+      ? (Array.isArray(o.config.preRun) ? o.config.preRun.slice() : [o.config.preRun])
+      : [];
     const opts = Object.assign({}, o.config, {
       arguments: args.slice(),          // (main() puts thisProgram in front)
       thisProgram: o.thisProgram || '/pharo/pharo',
@@ -361,7 +364,7 @@
         if (last === BUSY && !host('canRun', [], true)) return;
         runSoon();
       },
-      preRun: [mod => {
+      preRun: extraPreRun.concat([mod => {
         FS = mod.FS;
         const cwd = o.cwd || '/pharo';
         FS.mkdirTree(cwd);
@@ -414,7 +417,7 @@
           FS.mkdev(EVENTS, dev);
           mod.ENV.NOTEBOOK_EVENTS = EVENTS;
         }
-      }],
+      }]),
     });
     if (o.locateFile) opts.locateFile = o.locateFile;
     let loadFailed;
@@ -450,13 +453,16 @@
         inputArrived();
       },
       // Stop: signal the semaphore the image registered with the WebHostPlugin
-      // (WebRepl, OSWebDriver).  Answers whether there was one (or true when
-      // deferred from inside a slice, e.g. from a synchronous DOM bridge call,
-      // in which case the slice yields early and _vm_interrupt() runs right
-      // after _vm_resume() returns).
+      // (WebRepl, OSWebDriver).  Answers whether there was one; when called
+      // inside a slice (e.g. from a synchronous DOM bridge call), checks
+      // _vm_has_interrupt(), requests an early yield, and runs _vm_interrupt()
+      // right after _vm_resume() returns.
       interrupt() {
         if (dead) return false;
         if (inSlice) {
+          if (M._vm_has_interrupt) {
+            try { if (M._vm_has_interrupt() !== 1) return false; } catch (e) { return false; }
+          }
           interruptRequested = true;
           if (M._vm_request_yield) {
             try { M._vm_request_yield(); } catch (e) { /* shutting down */ }
