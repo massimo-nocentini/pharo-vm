@@ -140,7 +140,7 @@
     return [
       '"The loader of ' + file.replace(/"/g, '') + ', written by vm-driver.js (bridgeLoader)"',
       '[ ((Smalltalk at: #WebJS ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
-      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebJS) stampFile: ' + path + ' ] ]',
+      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebJS) stampFile: ' + path + '; boot ] ]',
       '\ton: Error',
       "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebJS: the JS bridge was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. error return: nil ]",
     ].join('\n').replace(/!/g, '!!') + '!\n';
@@ -338,6 +338,7 @@
         args = withChannel(args, loader);
       }
     }
+    let bridgeBootFile = null;
     // Bridge loader goes before the channel loader so WebJS / JSObject are
     // ready as soon as whenOpen() resolves on the command channel.
     if (o.bridge) {
@@ -346,6 +347,7 @@
         const loader = channelLoaderPath(file);
         files = files.filter(f => f.path !== loader).concat([{ path: loader, data: bridgeLoader(file) }]);
         args = withChannel(args, loader);
+        if (args.includes(loader)) bridgeBootFile = file;
       }
     }
     const extraPreRun = o.config && o.config.preRun
@@ -387,6 +389,7 @@
           if (f.mtime) FS.utime(f.path, f.mtime, f.mtime);
         }
         for (const name in o.env || {}) mod.ENV[name] = String(o.env[name]);
+        if (bridgeBootFile) mod.ENV.PHARO_WEB_JS_BOOT = bridgeBootFile;
         // stdin stays the terminal (/dev/tty), as for a user at a console:
         // the FilePlugin reads a terminal with a non-blocking read(), and
         // anything else through fread(), whose buffer aio cannot see.  Its

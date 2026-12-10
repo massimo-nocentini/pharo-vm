@@ -796,10 +796,11 @@ await run(async t => {
       await vm.whenOpen(120000);
       try {
         const res = await vm.call('eval', `
-          | doc inp dt u arr popped hasKids |
+          | doc inp dt u arr popped hasKids pr |
           doc := JSObject document.
           inp := doc createElement: 'input'.
           inp id: 'a2-inp'.
+          inp at: 'className' put: 'a2-cls'.
           doc body appendChild: inp.
           Smalltalk at: #A2Clicks put: 0.
           inp on: 'click' do: [ :e | Smalltalk at: #A2Clicks put: (Smalltalk at: #A2Clicks) + 1 ].
@@ -810,7 +811,8 @@ await run(async t => {
           u := (JSObject global at: 'URL') newWithArguments: #('https://pharo.org/wasm').
           arr := (JSObject global at: 'Array') newWithArguments: #(10 20 30).
           popped := arr pop.
-          { doc title. hasKids. dt getTime. u hostname. popped }
+          pr := ((JSObject global at: 'Promise') resolve: 99) then.
+          { doc title. hasKids. dt getTime. u hostname. popped. (pr isInstanceOf: (JSObject global at: 'Promise')). inp at: 'className' }
         `);
         const wasFocused = document.activeElement === document.getElementById('a2-inp');
         await new Promise(r => setTimeout(r, 150));
@@ -824,7 +826,7 @@ await run(async t => {
         if (leftover) leftover.remove();
       }
     });
-    assert(a2.res[1] === false && a2.res[2] === 1700000000000 && a2.res[3] === 'pharo.org' && a2.res[4] === 30,
+    assert(a2.res[1] === false && a2.res[2] === 1700000000000 && a2.res[3] === 'pharo.org' && a2.res[4] === 30 && a2.res[5] === true && a2.res[6] === 'a2-cls',
       'A2 browser unary DNU: ' + JSON.stringify(a2));
     assert(a2.wasFocused && a2.clicks === 1 && a2.removed, 'A2 DOM focus/click/remove: ' + JSON.stringify(a2));
   });

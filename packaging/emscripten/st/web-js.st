@@ -1133,14 +1133,48 @@ startUp: isImageStarting
 		Epoch := nil.
 		OpenSession := nil.
 		Dispatcher ifNotNil: [ self retire ].
-		FinalizerRegistrar ifNotNil: [ self retireFinalizerRegistrar ].
+		(FinalizerRegistrar notNil or: [ FinalizerFlusher notNil ]) ifTrue: [
+			self retireFinalizerRegistrar ].
+		EventSemaphore ifNotNil: [ :old |
+			EventSemaphore := nil.
+			Smalltalk unregisterExternalObject: old ].
 		Listeners ifNotNil: [ :dict |
 			dict isEmpty ifFalse: [
 				dict valuesDo: [ :l |
 					l markRemoved.
-					l terminateWorker ].
-				Listeners := nil ] ].
+					l terminateWorker ] ].
+			Listeners := nil ].
+		PendingEventCount := 0.
+		Backpressured := false.
+		SyncFullGCLastAt := nil.
+		SyncFullGCBackoffMs := 250.
+		SyncFullGCBackedOff := false.
 		^ self ].
+	self checkOrigin.
+	([ OSEnvironment current at: 'PHARO_WEB_JS_BOOT' ifAbsent: [ nil ] ]
+		on: Error
+		do: [ :e | e return: nil ])
+		ifNotNil: [
+			Epoch := nil.
+			OpenSession := nil.
+			Dispatcher ifNotNil: [ self retire ].
+			(FinalizerRegistrar notNil or: [ FinalizerFlusher notNil ]) ifTrue: [
+				self retireFinalizerRegistrar ].
+			EventSemaphore ifNotNil: [ :old |
+				EventSemaphore := nil.
+				Smalltalk unregisterExternalObject: old ].
+			Listeners ifNotNil: [ :dict |
+				dict isEmpty ifFalse: [
+					dict valuesDo: [ :l |
+						l markRemoved.
+						l terminateWorker ] ].
+				Listeners := nil ].
+			PendingEventCount := 0.
+			Backpressured := false.
+			SyncFullGCLastAt := nil.
+			SyncFullGCBackoffMs := 250.
+			SyncFullGCBackedOff := false.
+			^ self ].
 	self start! !
 
 !WebJS class methodsFor: 'system startup'!
@@ -1496,10 +1530,16 @@ deliverEventBuffer: aByteArray size: aSize
 		^ self ].
 	(flags bitAnd: 12) ~= 0 ifTrue: [
 		(Epoch notNil and: [ recEpoch = Epoch ]) ifTrue: [
-			self drainFinalizerQueue.
 			(flags bitAnd: 8) ~= 0
-				ifTrue: [ Smalltalk garbageCollect ]
-				ifFalse: [ Smalltalk garbageCollectMost ].
+				ifTrue: [
+					self shouldRunSyncFullGC
+						ifTrue: [ self runThrottledSyncFullGC ]
+						ifFalse: [
+							self drainFinalizerQueue.
+							Smalltalk garbageCollectMost ] ]
+				ifFalse: [
+					self drainFinalizerQueue.
+					Smalltalk garbageCollectMost ].
 			Processor yield ].
 		^ self ].
 	(Epoch notNil and: [ recEpoch = Epoch ]) ifFalse: [
@@ -1709,22 +1749,23 @@ runThrottledSyncFullGC
 	 freeze the main thread while recovering promptly once handles become garbage.
 	 Answers the number of handles freed."
 
-	| beforeHandles afterHandles freed minDrop t0 gcMs |
+	| beforeHandles afterHandles freed minDrop t0 t1 gcMs |
 	beforeHandles := self handleCount.
 	t0 := Time millisecondClockValue.
 	self drainFinalizerQueue.
 	Smalltalk garbageCollect.
 	Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
 		Processor yield ].
-	gcMs := Time millisecondClockValue >= t0
-		ifTrue: [ Time millisecondClockValue - t0 ]
+	t1 := Time millisecondClockValue.
+	gcMs := t1 >= t0
+		ifTrue: [ t1 - t0 ]
 		ifFalse: [ 50 ].
 	afterHandles := self handleCount.
 	freed := beforeHandles - afterHandles.
 	minDrop := ((beforeHandles // 20) max: 4) min: ((beforeHandles // 2) max: 1).
 	freed < minDrop
 		ifTrue: [
-			SyncFullGCLastAt := Time millisecondClockValue.
+			SyncFullGCLastAt := t1.
 			SyncFullGCBackoffMs := ((gcMs * 10) max: 250) min: 1000.
 			SyncFullGCBackedOff := true ]
 		ifFalse: [
@@ -2205,4 +2246,5 @@ primitiveSetListenerPaused: listenerId paused: aBoolean
   primitiveSetVMOriginBox: syncVMOriginBox)
 	do: [ :sel | (WebJS class includesSelector: sel) ifTrue: [ WebJS class removeSelector: sel ] ]!
 
-[ WebJS boot ] on: Error do: [ :error | WebJS reportError: error ]!
+([ OSEnvironment current at: 'PHARO_WEB_JS_BOOT' ifAbsent: [ nil ] ] on: Error do: [ :e | e return: nil ])
+	ifNil: [ [ WebJS boot ] on: Error do: [ :error | WebJS reportError: error ] ]!

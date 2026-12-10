@@ -127,6 +127,7 @@ function makeMockDOM() {
     Counter,
     Date,
     Math,
+    Promise,
     Uint8Array,
     Array,
     Object,
@@ -2117,10 +2118,11 @@ async function main() {
       try {
         await vmA2.whenOpen(60000);
         const a2Res = await vmA2.call('eval', `
-          | doc el obj arrH dt dateMs nowMs rnd fn cbRes ctr clsErr boomErr valFn incUnary callStill |
+          | doc el obj arrH dt dateMs nowMs rnd fn cbRes ctr clsErr boomErr valFn incUnary callStill pr prThen |
           doc := JSObject document.
           el := doc createElement: 'button'.
           el id: 'u-btn'.
+          el at: 'className' put: 'btn-primary'.
           el textContent: 'Tap'.
           doc body appendChild: el.
           el on: 'click' do: [ :ev | Smalltalk at: #UClicks put: ((Smalltalk at: #UClicks ifAbsent: [ 0 ]) + 1) ].
@@ -2132,6 +2134,8 @@ async function main() {
           dateMs := dt getTime.
           nowMs := (JSObject global at: 'Date') now.
           rnd := (JSObject global at: 'Math') random.
+          pr := (JSObject global at: 'Promise') resolve: 42.
+          prThen := pr then.
           fn := obj at: 'handler'.
           cbRes := obj invokeCb: fn.
           ctr := (JSObject global at: 'Counter') newWithArguments: #(7).
@@ -2161,7 +2165,9 @@ async function main() {
             boomErr first.
             (boomErr second includesSubstring: 'unary-explode-msg').
             valFn.
-            callStill
+            callStill.
+            (prThen isInstanceOf: (JSObject global at: 'Promise')).
+            el at: 'className'
           }
         `);
         assert.deepEqual(a2Res, [
@@ -2170,6 +2176,7 @@ async function main() {
           30, 1700000000000, true, true,
           'function', 'from-handler', 'cb:from-handler',
           10, 'TypeError', 'RangeError', true, 'fn-prop-val', 12,
+          true, 'btn-primary',
         ], 'A2 unary DNU results: ' + JSON.stringify(a2Res));
         assert.equal(getterCalls, 1, 'getter returning function was invoked once by unary DNU');
         // DOM el remove via unary DNU (remove is not on Object in Pharo 12/15)
@@ -2224,11 +2231,14 @@ async function main() {
         vmC.dispose();
       }
 
-      // 3. Item A1 (stale stamp reloads; pre-compiled world image skips file-in & refuses without bridge)
+      // 3. Item A1 (stale stamp reloads BEFORE whenOpen() resolves, with zero polling;
+      //    pre-compiled world image skips file-in & refuses without bridge)
       const webJsFile = stFiles.find(f => f.path === '/pharo/st/web-js.st');
       const staleFiles = stFiles.map(f => {
         if (f.path !== '/pharo/st/web-js.st') return f;
-        const marker = new TextEncoder().encode('\nSmalltalk at: #WebJSStaleReloadMarker put: true!\n');
+        const marker = new TextEncoder().encode(
+          "\n!JSObject methodsFor: 'testing'!\nround6StaleMethod\n\t^ 'reloaded-ok'! !\nSmalltalk at: #WebJSStaleReloadMarker put: true!\n"
+        );
         const combined = new Uint8Array(f.data.length + marker.length);
         combined.set(f.data, 0);
         combined.set(marker, f.data.length);
@@ -2249,15 +2259,16 @@ async function main() {
       });
       try {
         await vmStale.whenOpen(60000);
-        // Wait briefly for st/web-js-boot.st if the image pre-opened on startUp:
-        let reloaded = false;
-        const tWait = Date.now();
-        while (Date.now() - tWait < 10000) {
-          reloaded = await vmStale.call('eval', 'Smalltalk at: #WebJSStaleReloadMarker ifAbsent: [ false ]');
-          if (reloaded) break;
-          await new Promise(r => setTimeout(r, 30));
-        }
-        assert.equal(reloaded, true, 'Item A1: stale stamp triggered web-js.st reload');
+        // Must be completely reloaded and stamped immediately when whenOpen() resolves (no race / no polling)
+        const staleImmediate = await vmStale.call('eval', `
+          {
+            Smalltalk at: #WebJSStaleReloadMarker ifAbsent: [ false ].
+            JSObject global round6StaleMethod.
+            WebJS isStamped: (WebJS bytesOfFile: '/pharo/st/web-js.st')
+          }
+        `);
+        assert.deepEqual(staleImmediate, [true, 'reloaded-ok', true],
+          'Item A1: stale stamp finished reloading and stamping BEFORE whenOpen() resolved: ' + JSON.stringify(staleImmediate));
       } finally {
         vmStale.dispose();
       }
