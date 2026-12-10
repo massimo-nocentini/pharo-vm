@@ -934,38 +934,66 @@ await run(async t => {
 
   await check('Console header items never overlap and stay inside the viewport at desktop and mobile widths', async () => {
     try {
-      for (const width of [1440, 1280, 1100, 1024, 900, 360]) {
+      for (const width of [1440, 1280, 1100, 1024, 900, 760, 360, 320]) {
         await page.setViewportSize({ width, height: 740 });
         const o = await page.evaluate(() => {
           const d = document.documentElement;
           const cw = d.clientWidth;
           const hdr = document.querySelector('header.top');
-          const items = [...hdr.querySelectorAll('a.brand, button, a.btn, .pill, select')]
-            .filter(e => e.offsetParent !== null)
-            .map(e => {
-              const r = e.getBoundingClientRect();
-              return { id: e.id || e.className.split(/\s+/)[0] || e.tagName, left: r.left, right: r.right, top: r.top, bottom: r.bottom };
-            })
-            .filter(i => i.right > i.left && i.bottom > i.top);
-          const overlaps = [];
-          for (let i = 0; i < items.length; i++) {
-            for (let j = i + 1; j < items.length; j++) {
-              const a = items[i], b = items[j];
-              if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
-                overlaps.push(a.id + '/' + b.id);
+          const statusEl = document.getElementById('status-text');
+          const origStatus = statusEl ? statusEl.textContent : null;
+          const measure = () => {
+            const items = [...hdr.querySelectorAll('a.brand, button, a.btn, .pill, select')]
+              .filter(e => e.offsetParent !== null)
+              .map(e => {
+                const r = e.getBoundingClientRect();
+                let left = r.left, right = r.right, top = r.top, bottom = r.bottom;
+                if (e.classList.contains('brand')) {
+                  const img = e.querySelector('img');
+                  if (img) {
+                    const ir = img.getBoundingClientRect();
+                    left = Math.min(left, ir.left);
+                    right = Math.max(right, ir.right);
+                    top = Math.min(top, ir.top);
+                    bottom = Math.max(bottom, ir.bottom);
+                  }
+                }
+                return { id: e.id || e.className.split(/\s+/)[0] || e.tagName, left, right, top, bottom };
+              })
+              .filter(i => i.right > i.left && i.bottom > i.top);
+            const overlaps = [];
+            for (let i = 0; i < items.length; i++) {
+              for (let j = i + 1; j < items.length; j++) {
+                const a = items[i], b = items[j];
+                if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+                  overlaps.push(a.id + '/' + b.id);
+                }
               }
             }
+            const oob = items
+              .filter(i => i.left < -0.5 || i.right > cw + 0.5 || i.top < -0.5)
+              .map(i => `${i.id}(${Math.round(i.left)}..${Math.round(i.right)}/${cw})`);
+            const clipped = [...hdr.querySelectorAll('.label')]
+              .filter(e => e.offsetParent !== null && e.scrollWidth > e.clientWidth + 1)
+              .map(e => e.textContent.trim());
+            return { cw, sw: d.scrollWidth, count: items.length, overlaps, oob, clipped };
+          };
+          const live = measure();
+          let longStatus = null;
+          if (statusEl) {
+            try {
+              statusEl.textContent = 'Exited (127)';
+              longStatus = measure();
+            } finally {
+              statusEl.textContent = origStatus;
+            }
           }
-          const oob = items
-            .filter(i => i.left < -0.5 || i.right > cw + 0.5 || i.top < -0.5)
-            .map(i => `${i.id}(${Math.round(i.left)}..${Math.round(i.right)}/${cw})`);
-          const clipped = [...hdr.querySelectorAll('.label')]
-            .filter(e => e.offsetParent !== null && e.scrollWidth > e.clientWidth + 1)
-            .map(e => e.textContent.trim());
-          return { cw, sw: d.scrollWidth, count: items.length, overlaps, oob, clipped };
+          return { live, longStatus };
         });
-        assert(o.count >= 3 && o.sw <= o.cw && !o.overlaps.length && !o.oob.length && !o.clipped.length,
-          `width ${width}: ${JSON.stringify(o)}`);
+        for (const m of [o.live, o.longStatus].filter(Boolean)) {
+          assert(m.count >= 3 && m.sw <= m.cw && !m.overlaps.length && !m.oob.length && !m.clipped.length,
+            `width ${width}: ${JSON.stringify(m)}`);
+        }
       }
     } finally {
       await page.setViewportSize({ width: 1280, height: 800 });

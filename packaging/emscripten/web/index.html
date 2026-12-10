@@ -189,7 +189,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  min-width: 97px;
   color: inherit;
   text-decoration: none;
 }
@@ -267,6 +267,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   gap: 6px;
   min-height: 34px;
   padding: 0 11px;
@@ -495,6 +496,8 @@ details > summary { cursor: pointer; font-weight: 600; font-size: 13.5px; margin
 .dialog .actions .grow { flex: 1; }
 
 @media (max-width: 760px) {
+  .brand { flex: none; min-width: 0; }
+  .brand h1 img { height: 22px; }
   .brand p { display: none; }
   .toolbar .label, .top .label { display: none; }
   .toolbar .btn, .top .btn { padding: 0 9px; }
@@ -505,6 +508,9 @@ details > summary { cursor: pointer; font-weight: 600; font-size: 13.5px; margin
   [role="tab"] { padding: 8px 8px 9px; }
 }
 @media (max-width: 380px) {
+  .top { gap: 4px 6px; }
+  .brand h1 img { height: 18px; }
+  .top .btn { padding: 0 7px; min-height: 32px; }
   .toolbar { gap: 2px; }
   .toolbar .sep { margin: 6px 1px; }
   .toolbar .btn { padding: 0 7px; min-height: 32px; }

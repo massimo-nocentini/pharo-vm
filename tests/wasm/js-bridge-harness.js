@@ -2326,6 +2326,44 @@ async function main() {
           vmBroken.dispose();
         }
 
+        // Round 7 item 2 (chunk-1 failure): a served web-js.st that fails on its very first chunk
+        // (zero redefinitions executed) must also report on onDiag and boot the untouched pre-compiled WebJS.
+        const chunk1Files = stFiles.map(f =>
+          f.path === '/pharo/st/web-js.st'
+            ? { path: f.path, data: new TextEncoder().encode("1 + !\n") }
+            : f
+        );
+        const chunk1Diags = [];
+        const vmChunk1 = await PharoEmbed.start({
+          image: img,
+          files: [...libFiles, ...chunk1Files],
+          createPharoVM,
+          wasmModule,
+          sliceMs: 6,
+          yieldToFrame: false,
+          bridge: { global: makeMockDOM().win },
+          onDiag(line) { chunk1Diags.push(String(line)); },
+          PharoVMDriver,
+          PharoChannel,
+          PharoCatalog,
+        });
+        try {
+          await vmChunk1.whenOpen(15000);
+          const chunk1Res = await vmChunk1.call('eval', `
+            {
+              WebJS isAvailable.
+              JSObject document title.
+              (WebJS isStamped: (WebJS bytesOfFile: '/pharo/st/web-js.st'))
+            }
+          `);
+          assert.deepEqual(chunk1Res, [true, 'Mock Page', false],
+            'Round 7: chunk-1 broken reload still boots untouched pre-compiled bridge: ' + JSON.stringify(chunk1Res));
+          assert.ok(chunk1Diags.some(l => l.includes('WebJS: the JS bridge was not loaded:')),
+            'Round 7: chunk-1 broken reload reported on onDiag: ' + JSON.stringify(chunk1Diags));
+        } finally {
+          vmChunk1.dispose();
+        }
+
         // Round 7 item 2: unreadable web-js.st (broken symlink) on pre-compiled image
         // must report the read error on onDiag AND still boot the pre-compiled WebJS promptly.
         const unreadableFiles = stFiles.map(f =>
