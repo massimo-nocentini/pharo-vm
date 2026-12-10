@@ -419,6 +419,38 @@ vm.dispose();                                    // stop() + remove DOM listener
 - **Diagnostics**: when `onOutput` is omitted, writes to `stderr` (fd 2, including Smalltalk DOM callback errors) default to `onDiag` (`console.warn`) so callback errors are visible without extra wiring.
 - **Cooperative stop**: because there is no worker to terminate forcefully, `vm.stop()` cooperatively halts slice scheduling immediately between slices (or cuts the current slice short via `vm_request_yield()` if called synchronously inside a slice), shuts down all `pharoHost` services (rejecting pending channel calls with `VMExitedError` and removing all bridge DOM listeners), and marks the VM dead. `vm.interrupt()` signals the image's interrupt semaphore without stopping the VM (when called synchronously from page code inside a bridge call, it yields the slice early and applies the interrupt right after `_vm_resume()` returns). After `vm.dispose()`, a fresh `PharoEmbed.start(...)` can reopen cleanly on the same page or container.
 
+### Worker-thread library embedding with detached drawing (`worker: true`)
+
+To use the Pharo VM as a library in a **Web Worker thread detached from the drawing thread** (so heavy Smalltalk computations, full GCs, image loads/saves, and non-yielding primitives never block the main/drawing thread, and `vm.stop()` can forcefully terminate the worker), pass `worker: true` to `PharoEmbed.start(...)` or call `PharoEmbed.startWorker(...)`:
+
+```js
+const vm = await PharoEmbed.startWorker({
+  manifestUrl: 'manifest.json',   // or manifest, or image: { image, changes?, sources? }
+  canvas,                         // or container: stays owned by the drawing thread
+  displayMode: 'main',            // 'main' (default) | 'worker' | 'detached' | 'offscreen'
+  displayPort,                    // optional MessagePort for a custom drawing thread
+  sliceMs: 20,                    // worker slice length in ms (default 20)
+  persist: false,                 // IndexedDB persistence is opt-in in library mode
+  files: [],                      // extra MEMFS files { path, data, mode?, mtime? }
+  env: {},                        // extra environment variables
+  signal,                         // optional AbortSignal to cancel startup cleanly
+});
+await vm.whenOpen(30000);
+const answer = await vm.call('eval', '3 + 4');   // same PharoChannel surface
+await vm.writeFile('/pharo/hello.txt', 'hi');    // async MEMFS helpers (also on main-thread handle)
+vm.interrupt();                                  // cooperative Smalltalk interrupt
+vm.stop();                                       // forcefully terminates the VM worker (and drawing worker)
+vm.dispose();                                    // stop() + remove DOM listeners, observers, created nodes
+```
+
+- **Detached drawing topologies (`displayMode`)**:
+  - `'main'` *(default when `canvas` or `container` is provided)*: the VM runs in `vm-worker.js` while the host's `<canvas>` remains owned by the main thread (never locked by `transferControlToOffscreen()`). On each `WebDisplayPlugin` `present()`, `display-worker.js` packs only the dirty rectangles' RGBA bytes (or the full frame on first paint/resize) into a single transferable `ArrayBuffer` and transfers it zero-copy to the main thread, where `PharoDisplay.createRenderer(canvas)` (`PharoEmbed.createCanvasRenderer(canvas)`) paints it with 2D `putImageData`.
+  - `'worker'`: three-thread pipeline — the page transfers `<canvas>.transferControlToOffscreen()` to a dedicated drawing worker (`display-renderer-worker.js`), and a `MessageChannel` streams transferable RGBA dirty-rect patches directly from `vm-worker.js` to `display-renderer-worker.js` with zero main-thread pixel traffic.
+  - `'detached'` *(or `displayPort` without `canvas`)*: headless detached pixel stream. When `displayPort` (`MessagePort`) is given, frame patches flow directly from `vm-worker.js` to that port (which may live in any caller-owned drawing worker or thread, painted with `PharoDisplay.createRenderer(canvas)`); otherwise frames are delivered to `onFrame(msg)` and painted into a memory framebuffer (`vm.display.frame`).
+  - `'offscreen'`: transfers `<canvas>.transferControlToOffscreen()` directly into `vm-worker.js` (same path as `world.html`).
+- **Isolation and synchronous bridge**: `bridge: true` is refused in worker mode because a Web Worker has no synchronous access to the host DOM; JavaScript ↔ Smalltalk interaction uses the asynchronous `PharoChannel` (`vm.call(...)`) and async MEMFS helpers (`vm.readFile`, `vm.writeFile`, `vm.listDir`, `vm.stat`, `vm.mkdir`, `vm.remove`).
+- **Demo page**: `embed-worker.html` (linked from `embed.html`) demonstrates `PharoEmbed.startWorker(...)` with a live drawing-thread selector (`main` / `worker` / `offscreen`), a 2 s worker busy-loop test, and main-thread rAF / long-task health metrics.
+
 ### Synchronous JavaScript / DOM bridge (`WebJS` / `JSObject`)
 
 The bridge spans `src/emscripten/plugins/WebJSPlugin.c` (builtin plugin), `packaging/emscripten/host/web-js.js` (staged standalone as `web-js.js` and loaded lazily by `PharoEmbed` only when `bridge: true`, so worker pages never download or parse it) and `packaging/emscripten/st/web-js.st` (Smalltalk package staged under `manifest.embedSt` so worker pages do not fetch it, pre-compiled with a stamp into the site's world images by `prepare-web-image.st` like `web-channel.st`, and filed in quietly on demand for stock/user-supplied images or stale stamps on Pharo 12 and 15):

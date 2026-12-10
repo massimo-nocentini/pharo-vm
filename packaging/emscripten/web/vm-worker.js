@@ -908,8 +908,9 @@ async function fetchManifest(url) {
 }
 
 // The file f of the manifest, inflated into a buffer of its size
-async function fetchFile(f, v, onBytes) {
-  const r = await fetch(f.url + v);
+async function fetchFile(f, v, onBytes, base) {
+  const url = base ? new URL(f.url + v, base).href : f.url + v;
+  const r = await fetch(url);
   if (!r.ok) throw new Error(f.url + ': HTTP ' + r.status);
   const reader = r.body.getReader();
   // the first two bytes say whether it is still gzipped
@@ -976,8 +977,9 @@ function progress(phase, total) {
 async function load(m) {
   // the notebook kernel takes no upload, and only reads the slot
   const notebook = mode === 'notebook', up = notebook ? null : m.upload;
-  const v = '?v=' + encodeURIComponent(manifest.build);
-  const imageName = manifest.image, changesName = changesOf(imageName);
+  const v = manifest.build ? '?v=' + encodeURIComponent(manifest.build) : '';
+  const assetBase = typeof m.baseUrl === 'string' && m.baseUrl ? new URL(m.baseUrl, self.location.href).href : '';
+  const imageName = manifest.image || 'Pharo.image', changesName = changesOf(imageName);
   const said = { slot: null, slotMissing: undefined, freshMissing: undefined, sourcesMissing: undefined };
   let entry = null;                     // the catalog entry whose image boots
   let image = null, changes = null, source = 'download', savedAt = null, saved = null;
@@ -985,7 +987,7 @@ async function load(m) {
   let sources = null;                   // {name, data}: the .sources that came with the image
   if (up) {
     image = await read(up.image);
-    changes = await read(up.changes);
+    changes = up.changes ? await read(up.changes) : new TextEncoder().encode('"VERSION:1.0"!\n');
     if (up.sources) {
       const name = String(up.sources.name || '');
       if (!/^[^/]+\.sources$/.test(name)) throw new Error('the .sources of the upload is named ' + JSON.stringify(name));
@@ -1086,8 +1088,8 @@ async function load(m) {
   const report = progress('fetch', wanted.reduce((n, f) => n + f.size, 0));
   let loaded = 0;
   const [fetched, st] = await Promise.all([
-    Promise.all(wanted.map(f => fetchFile(f, v, n => report(loaded += n)))),
-    Promise.all((manifest.st || []).map(p => fetchText(p + v))),
+    Promise.all(wanted.map(f => fetchFile(f, v, n => report(loaded += n), assetBase))),
+    Promise.all((manifest.st || []).map(p => fetchText(assetBase ? new URL(p + v, assetBase).href : p + v))),
   ]);
   // the files of the slot first, then the placeholders: a file of the
   // manifest of the same name wins
@@ -1106,6 +1108,14 @@ async function load(m) {
     files.push({ path: DIR + '/' + changesName, data: changes });
   }
   if (sourcesData) files.push({ path: DIR + '/' + sources.name, data: sourcesData });
+  if (Array.isArray(m.files)) {
+    for (const f of m.files) {
+      if (!f || typeof f.path !== 'string') continue;
+      if (f.dir) files.push({ path: f.path, dir: true, mode: f.mode });
+      else if (f.link !== undefined) files.push({ path: f.path, link: f.link });
+      else files.push({ path: f.path, data: typeof f.data === 'string' ? f.data : await read(f.data), mode: f.mode, mtime: f.mtime });
+    }
+  }
   // An upload becomes a slot once it has booted (keepUpload): a broken one
   // is not kept
   if (up && store) upload = { image, changes };
@@ -1129,8 +1139,10 @@ async function boot(m) {
     if (m.slot !== undefined && m.slot !== null) intended = typeof m.slot === 'string' && SLOT_ID.test(m.slot) ? m.slot : null;
     else try { intended = await store.last(); } catch (e) { /* none known */ }
   }
-  manifest = await fetchManifest(m.manifestUrl || 'manifest.json' + q);
-  if (m.build && m.build !== manifest.build)
+  manifest = m.manifest || (m.manifestUrl === null
+    ? { build: '', image: 'Pharo.image', files: [], st: [], libraries: [] }
+    : await fetchManifest(m.manifestUrl || 'manifest.json' + q));
+  if (m.build && manifest.build && m.build !== manifest.build)
     console.warn('vm-worker: the page is of build ' + m.build + ', the files of build ' + manifest.build);
   initName = typeof m.name === 'string' ? m.name.trim().slice(0, 200) : '';
   const loaded = await load(m);
@@ -1155,18 +1167,19 @@ async function boot(m) {
   config.hostNetwork = network;
   config.siteHostname = self.location.hostname;
   guardWebSocket();
-  const image = DIR + '/' + manifest.image;
+  const image = DIR + '/' + (manifest.image || 'Pharo.image');
   const env = mode === 'console' ? { PHARO_WEB_WORLD_FILE: WORLD_FILE } : {};
   if (loaded.home) env.HOME = loaded.home;
   if (m.sliceMs > 0) env.PHARO_WASM_SLICE_MS = String(m.sliceMs);
+  if (m.env && typeof m.env === 'object') Object.assign(env, m.env);
   const options = {
-    args: PharoVMDriver.vmArgs(mode, image),
+    args: Array.isArray(m.args) ? m.args.slice() : PharoVMDriver.vmArgs(mode, image),
     // the command channel, in every mode: st/web-channel.st is filed in at
     // every boot when the site stages it (manifest.st)
-    channel: true,
+    channel: m.channel !== undefined ? m.channel : true,
     events: mode === 'notebook',
     files,
-    cwd: DIR,
+    cwd: typeof m.cwd === 'string' && m.cwd ? m.cwd : DIR,
     thisProgram: DIR + '/pharo',
     env,
     config,
@@ -1178,11 +1191,13 @@ async function boot(m) {
     onState,
     onHost: (kind, text) => { if (kind === HOST_IMAGE_SAVED && mode !== 'notebook') imageSaved(text); },
     onExit: code => {
+      if (display && display.close) display.close();
       flushOut();
       stopSync();
       syncChanges(true).then(() => post({ type: 'exit', code }));
     },
     onCrash: (message, stack, stacks) => {
+      if (display && display.close) display.close();
       flushOut();
       stopSync();
       storing.then(() => post({ type: 'crash', message, stack, stacks }));
@@ -1451,6 +1466,9 @@ function handle(m) {
     break;
   case 'network':
     setNetwork(m.network !== false);
+    break;
+  case 'setSliceMs':
+    if (live && m.sliceMs > 0 && Number.isFinite(Number(m.sliceMs))) drv.setSliceMs(Number(m.sliceMs));
     break;
   }
 }

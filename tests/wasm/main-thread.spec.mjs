@@ -1234,4 +1234,259 @@ await run(async t => {
       assert(r.intOk === true && typeof r.probe === 'number' && r.probe > 0, 'batteries bridge alive after #ui interrupt: ' + JSON.stringify({ intOk: r.intOk, probe: r.probe }));
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Worker-thread library embedding with detached drawing (embed-worker.html)
+  // ---------------------------------------------------------------------------
+  await check('worker embed (embed-worker.html): detached main/worker/offscreen modes, 0 long tasks during worker busy loop, multi-rect paint, pointer input, stop/reopen & headless fallback', async () => {
+    const worldSupported = !!(t.manifest && t.manifest.world);
+    const ctx = await t.browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 2 });
+    const wpage = await ctx.newPage();
+    t.watch(wpage);
+    try {
+      await wpage.goto(t.base + 'embed-worker.html', { waitUntil: 'domcontentloaded' });
+      await wpage.waitForFunction(
+        () => document.getElementById('status')?.dataset?.state === 'ready'
+          && document.getElementById('result')?.textContent?.startsWith('=>'),
+        null,
+        { timeout: 120000 }
+      );
+
+      // Worker busy loop + GC must produce 0 main-thread long tasks while rAF keeps ticking
+      const busy = await wpage.evaluate(async () => {
+        const beforeLT = window.PharoWorkerEmbedDemo.longTasks.length;
+        let rafs = 0, alive = true;
+        const step = () => { if (!alive) return; rafs++; requestAnimationFrame(step); };
+        requestAnimationFrame(step);
+        const val = await window.PharoWorkerEmbedDemo.run(
+          '| t0 n | t0 := Time millisecondClockValue. n := 0. [ Time millisecondClockValue - t0 < 1500 ] whileTrue: [ n := n + 1 ]. Smalltalk garbageCollect. n'
+        );
+        alive = false;
+        return {
+          val,
+          rafs,
+          longTasksAdded: window.PharoWorkerEmbedDemo.longTasks.length - beforeLT,
+          mode: window.PharoWorkerEmbedDemo.vm.mode,
+          displayMode: window.PharoWorkerEmbedDemo.vm.displayMode,
+        };
+      });
+      assert(typeof busy.val === 'number' && busy.val > 0, 'worker busy loop returned count: ' + JSON.stringify(busy));
+      assert(busy.longTasksAdded === 0, 'expected 0 main-thread long tasks during worker busy loop + GC: ' + JSON.stringify(busy));
+      assert(busy.rafs >= 20, 'expected smooth main-thread rAF during worker busy loop: ' + JSON.stringify(busy));
+
+      if (worldSupported) {
+        // 1. Detached main-thread 2D canvas: real HiDPI pixels, disjoint multi-rect paint, pointer input, resize
+        const mainCheck = await wpage.evaluate(async () => {
+          const vm = window.PharoWorkerEmbedDemo.vm;
+          await vm.call('eval', `
+            UIManager default defer: [
+              (Morph new color: Color red; bounds: (20@20 extent: 40@40)) openInWorld.
+              (Morph new color: Color blue; bounds: (200@120 extent: 40@40)) openInWorld.
+              World doOneCycle.
+            ].
+            true
+          `);
+          await new Promise(r => setTimeout(r, 400));
+          const c = document.querySelector('#world-stage canvas');
+          const c2d = c.getContext('2d');
+          const dpr = window.devicePixelRatio || 1;
+          const redPx = [...c2d.getImageData(Math.round(40 * dpr), Math.round(40 * dpr), 1, 1).data];
+          const bluePx = [...c2d.getImageData(Math.round(220 * dpr), Math.round(140 * dpr), 1, 1).data];
+          return { w: c.width, h: c.height, cssW: c.clientWidth, cssH: c.clientHeight, dpr, redPx, bluePx, frames: vm.stats.frames };
+        });
+        assert(mainCheck.w === mainCheck.cssW * 2 && mainCheck.h === mainCheck.cssH * 2,
+          'HiDPI 2x canvas sizing: ' + JSON.stringify(mainCheck));
+        assert(mainCheck.redPx[0] === 255 && mainCheck.redPx[1] === 0 && mainCheck.redPx[2] === 0,
+          'disjoint red morph pixel painted on detached main canvas: ' + JSON.stringify(mainCheck));
+        assert(mainCheck.bluePx[0] === 0 && mainCheck.bluePx[1] === 0 && mainCheck.bluePx[2] === 255,
+          'disjoint blue morph pixel painted on detached main canvas: ' + JSON.stringify(mainCheck));
+
+        // Pointer input on detached main canvas reaches World activeHand
+        const box = await wpage.locator('#world-stage canvas').boundingBox();
+        await wpage.mouse.move(box.x + 115, box.y + 85);
+        await wpage.mouse.down();
+        await wpage.mouse.up();
+        await wpage.waitForTimeout(300);
+        const handPos = await wpage.evaluate(() => window.PharoWorkerEmbedDemo.vm.call('eval', 'World activeHand position asString'));
+        assert(handPos === '(115@85)', 'pointer input reached detached World: ' + handPos);
+
+        // Resize in main mode
+        await wpage.setViewportSize({ width: 1000, height: 800 });
+        await wpage.waitForTimeout(700);
+        const resizedMain = await wpage.evaluate(async () => {
+          const c = document.querySelector('#world-stage canvas');
+          const ext = await window.PharoWorkerEmbedDemo.vm.call('eval', 'World extent asString');
+          return { cssW: c.clientWidth, cssH: c.clientHeight, w: c.width, h: c.height, ext };
+        });
+        assert(resizedMain.ext === '(' + resizedMain.cssW + '@' + resizedMain.cssH + ')',
+          'main mode resize updated World extent: ' + JSON.stringify(resizedMain));
+
+        // 2. Switch to 3-thread displayMode: 'worker' (OffscreenCanvas + MessagePort via display-renderer-worker.js)
+        await wpage.selectOption('#display-mode', 'worker');
+        await wpage.waitForFunction(
+          () => document.getElementById('status')?.dataset?.state === 'ready'
+            && document.getElementById('active-mode')?.textContent === 'worker'
+            && document.getElementById('world-placeholder')?.hidden === true
+            && document.getElementById('result')?.textContent?.startsWith('=>'),
+          null,
+          { timeout: 120000 }
+        );
+        await wpage.setViewportSize({ width: 1200, height: 850 });
+        await wpage.waitForTimeout(700);
+        const workerResize = await wpage.evaluate(async () => {
+          const c = document.querySelector('#world-stage canvas');
+          const ext = await window.PharoWorkerEmbedDemo.vm.call('eval', 'World extent asString');
+          return {
+            cssW: c.clientWidth, cssH: c.clientHeight, ext,
+            frames: window.PharoWorkerEmbedDemo.vm.stats.frames,
+            hasRenderWorker: !!window.PharoWorkerEmbedDemo.vm.renderWorker,
+          };
+        });
+        assert(workerResize.hasRenderWorker && workerResize.frames >= 2, '3-thread worker rendered frames: ' + JSON.stringify(workerResize));
+        assert(workerResize.ext === '(' + workerResize.cssW + '@' + workerResize.cssH + ')',
+          '3-thread worker resize updated World extent: ' + JSON.stringify(workerResize));
+
+        // 3. Switch to displayMode: 'offscreen', then test Stop during busy loop + rapid mode switching
+        await wpage.selectOption('#display-mode', 'offscreen');
+        await wpage.waitForFunction(
+          () => document.getElementById('status')?.dataset?.state === 'ready'
+            && document.getElementById('active-mode')?.textContent === 'offscreen'
+            && document.getElementById('result')?.textContent?.startsWith('=>'),
+          null,
+          { timeout: 120000 }
+        );
+      }
+
+      // Stop during busy loop must terminate worker and preserve termination status text
+      await wpage.click('#btn-busy');
+      await wpage.waitForTimeout(150);
+      await wpage.click('#btn-stop');
+      await wpage.waitForTimeout(250);
+      const afterStop = await wpage.evaluate(() => ({
+        state: document.getElementById('status').dataset.state,
+        result: document.getElementById('result').textContent,
+        stopped: window.PharoWorkerEmbedDemo.vm.stopped,
+        vmState: window.PharoWorkerEmbedDemo.vm.state(),
+        exitedConst: window.PharoVMDriver.EXITED,
+      }));
+      assert(afterStop.state === 'stopped' && afterStop.stopped === true && afterStop.vmState === 3 && afterStop.vmState === afterStop.exitedConst,
+        'stop during busy loop terminated cleanly: ' + JSON.stringify(afterStop));
+      assert(!afterStop.result.includes('VMExitedError'),
+        'stop message was not overwritten by VMExitedError: ' + JSON.stringify(afterStop));
+
+      // Rapid mode switching mid-boot leaves exactly 1 canvas/sink and converges cleanly
+      if (worldSupported) {
+        await wpage.selectOption('#display-mode', 'worker');
+        await wpage.waitForTimeout(50);
+        await wpage.selectOption('#display-mode', 'main');
+        await wpage.waitForFunction(
+          () => document.getElementById('status')?.dataset?.state === 'ready'
+            && document.getElementById('active-mode')?.textContent === 'main'
+            && document.getElementById('result')?.textContent?.startsWith('=>'),
+          null,
+          { timeout: 120000 }
+        );
+        const domCounts = await wpage.evaluate(() => ({
+          canvases: document.querySelectorAll('#world-stage canvas').length,
+          sinks: document.querySelectorAll('textarea[aria-label="Pharo keyboard input"]').length,
+        }));
+        assert(domCounts.canvases === 1 && domCounts.sinks === 1,
+          'rapid mode switching left no leaked canvas/sink: ' + JSON.stringify(domCounts));
+      }
+
+      // Multi-image manifest: end-to-end real worker boots verifying manifest.worldImageId,
+      // ?image=<id>, unknown ?image=<id> fallback, and { image: undefined } non-clobbering
+      const prevMultiOverride = Object.assign({}, t.manifestOverride);
+      try {
+        const baseEntry = (Array.isArray(t.manifest.images) && (t.manifest.images.find(e => e.default) || t.manifest.images[0]))
+          || { id: t.manifest.imageId || 'p12', files: t.manifest.files, world: !!t.manifest.world, webPackage: t.manifest.webPackage || 0 };
+        const multiImages = [
+          Object.assign({}, baseEntry, { id: 'headless-default', default: true, world: false }),
+          Object.assign({}, baseEntry, { id: 'world-alt', default: false, world: worldSupported }),
+        ];
+        t.manifestOverride = Object.assign({}, prevMultiOverride, {
+          world: worldSupported,
+          worldImageId: 'world-alt',
+          images: multiImages,
+        });
+
+        // 1. Default embed-worker.html (no ?image=) must boot worldImageId ('world-alt') in real worker
+        await wpage.goto(t.base + 'embed-worker.html?manual=1', { waitUntil: 'domcontentloaded' });
+        const worldBoot = await wpage.evaluate(async () => {
+          const vm = await window.PharoWorkerEmbedDemo.start({ image: undefined, autoRun: false });
+          const val = await vm.call('eval', '20 + 22');
+          return {
+            imageId: vm.readyInfo && vm.readyInfo.imageId,
+            freshMissing: vm.readyInfo && vm.readyInfo.freshMissing,
+            mode: vm.mode,
+            val,
+          };
+        });
+        assert(worldBoot.imageId === 'world-alt' && !worldBoot.freshMissing
+          && worldBoot.mode === (worldSupported ? 'world' : 'headless') && worldBoot.val === 42,
+          'embed-worker.js boots manifest.worldImageId end-to-end: ' + JSON.stringify(worldBoot));
+
+        // 2. ?image=headless-default must boot headless-default in headless mode
+        await wpage.goto(t.base + 'embed-worker.html?manual=1&image=headless-default', { waitUntil: 'domcontentloaded' });
+        const urlBoot = await wpage.evaluate(async () => {
+          const vm = await window.PharoWorkerEmbedDemo.start({ autoRun: false });
+          const val = await vm.call('eval', '10 + 5');
+          return {
+            imageId: vm.readyInfo && vm.readyInfo.imageId,
+            freshMissing: vm.readyInfo && vm.readyInfo.freshMissing,
+            mode: vm.mode,
+            val,
+          };
+        });
+        assert(urlBoot.imageId === 'headless-default' && !urlBoot.freshMissing
+          && urlBoot.mode === 'headless' && urlBoot.val === 15,
+          'embed-worker.js honors ?image=<id> end-to-end: ' + JSON.stringify(urlBoot));
+
+        // 3. Unknown ?image=unknown-id must fall back cleanly to worldImageId ('world-alt')
+        await wpage.goto(t.base + 'embed-worker.html?manual=1&image=unknown-id', { waitUntil: 'domcontentloaded' });
+        const fallbackBoot = await wpage.evaluate(async () => {
+          const vm = await window.PharoWorkerEmbedDemo.start({ autoRun: false });
+          return {
+            imageId: vm.readyInfo && vm.readyInfo.imageId,
+            freshMissing: vm.readyInfo && vm.readyInfo.freshMissing,
+            mode: vm.mode,
+          };
+        });
+        assert(fallbackBoot.imageId === 'world-alt' && !fallbackBoot.freshMissing
+          && fallbackBoot.mode === (worldSupported ? 'world' : 'headless'),
+          'embed-worker.js falls back to worldEntry on unknown ?image=<id> end-to-end: ' + JSON.stringify(fallbackBoot));
+      } finally {
+        t.manifestOverride = prevMultiOverride;
+      }
+
+      // Headless-only manifest fallback (WASM_WORLD=OFF)
+      const prevOverride = Object.assign({}, t.manifestOverride);
+      try {
+        const headlessImages = Array.isArray(t.manifest.images)
+          ? t.manifest.images.map(e => Object.assign({}, e, { world: false }))
+          : undefined;
+        t.manifestOverride = Object.assign({}, prevOverride, { world: false }, headlessImages ? { images: headlessImages } : {});
+        await wpage.goto(t.base + 'embed-worker.html', { waitUntil: 'domcontentloaded' });
+        await wpage.waitForFunction(
+          () => document.getElementById('status')?.dataset?.state === 'ready'
+            && document.getElementById('result')?.textContent?.startsWith('=>'),
+          null,
+          { timeout: 120000 }
+        );
+        const hl = await wpage.evaluate(() => ({
+          mode: window.PharoWorkerEmbedDemo.vm.mode,
+          activeMode: document.getElementById('active-mode').textContent,
+          statusText: document.getElementById('status').textContent,
+          placeholder: document.getElementById('world-placeholder').textContent,
+          placeholderHidden: document.getElementById('world-placeholder').hidden,
+        }));
+        assert(hl.mode === 'headless' && hl.activeMode === 'headless' && !hl.placeholderHidden && hl.placeholder.includes('headless'),
+          'headless-only manifest fell back cleanly to headless worker: ' + JSON.stringify(hl));
+      } finally {
+        t.manifestOverride = prevOverride;
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
 });

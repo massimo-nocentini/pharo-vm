@@ -1,21 +1,32 @@
-// pharo-embed.js - embed the WebAssembly Pharo VM on the page's own thread
-// (experimental)
+// pharo-embed.js - embed the WebAssembly Pharo VM as a library (main thread or
+// Web Worker detached from the drawing thread)
 //
 // UMD: a CommonJS module in node (unit tests), the global PharoEmbed on a page.
 //
+//   // 1) Worker thread detached from the drawing thread (non-blocking):
 //   const vm = await PharoEmbed.start({
+//     worker: true,                   // run VM in a Web Worker (or PharoEmbed.startWorker)
 //     manifestUrl: 'manifest.json',   // or manifest, or image: {image, changes, sources}
 //     image: 'p12',                   // optional catalog id, or {image, changes, sources}
-//     canvas,                         // or container (renders world directly in page)
-//     sliceMs: 6,                     // short slices to keep the page responsive (default 6)
-//     bridge: true,                   // opt-in (default false): synchronous JS/DOM bridge
+//     canvas,                         // or container: drawing stays detached on main thread!
+//     displayMode: 'main',            // 'main' (default) | 'worker' | 'offscreen' | 'detached'
+//     displayPort,                    // optional MessagePort for a custom drawing thread
+//     sliceMs: 20,                    // worker slice length in ms (default 20)
 //     signal,                         // optional AbortSignal to cancel startup
 //     files: [],                      // extra MEMFS files {path, data, mode?, mtime?}
 //   });
 //   await vm.whenOpen(30000);
 //   const answer = await vm.call('eval', '3 + 4');
-//   vm.stop();                        // cooperative stop at the next slice
+//   vm.stop();                        // terminates the VM worker (and drawing worker)
 //   vm.dispose();                     // tear down listeners and DOM resources
+//
+//   // 2) Main-thread embedding (experimental, enables synchronous JS/DOM bridge):
+//   const vmMain = await PharoEmbed.start({
+//     manifestUrl: 'manifest.json',
+//     canvas,                         // or container (renders world directly in page)
+//     sliceMs: 6,                     // short slices to keep the page responsive (default 6)
+//     bridge: true,                   // opt-in (default false): synchronous JS/DOM bridge
+//   });
 //
 // Unlike vm-worker.js (the default for Console, World and Notebook), PharoEmbed
 // runs pharo-web.wasm on the browser's main thread through PharoVMDriver
@@ -41,7 +52,9 @@
   'use strict';
 
   const DEFAULT_SLICE_MS = 6;
+  const DEFAULT_WORKER_SLICE_MS = 20;
   const DEFAULT_FRAME_BUDGET_MS = 10;
+  const VALID_DISPLAY_MODES = new Set(['main', 'worker', 'offscreen', 'detached']);
   const DIR = '/pharo';
   const HOME = DIR + '/home';
   const EMPTY_CHANGES = new TextEncoder().encode('"VERSION:1.0"!\n');
@@ -395,13 +408,19 @@
     return { schedule, later, cancel, resetBurst, close };
   }
 
-  // Main-thread display & input controller:
-  // Renders WebDisplayPlugin frames directly onto an HTMLCanvasElement via 2D
-  // putImageData (no OffscreenCanvas transfer needed) and forwards scoped
-  // pointer, wheel, keyboard, IME, paste, focus and resize events.
-  function createMainThreadDisplay(o, stats) {
-    const Display = getDisplayLib(o);
-    if (!Display) throw new Error('PharoEmbed: PharoDisplay (display-worker.js) is not loaded');
+  // Page display & input controller (shared between main-thread VM mode and
+  // worker VM mode with detached drawing):
+  //   - In main-thread mode (transport == null): instantiates PharoDisplay
+  //     directly over the page's <canvas> 2D context.
+  //   - In worker mode (transport != null): forwards input/resize/clipboard over
+  //     transport.send(msg) to the VM worker; when transport.paintOnMain is true,
+  //     uses PharoDisplay.createRenderer(canvas) to paint incoming detached RGBA
+  //     dirty-rect patches on the main thread (or memory framebuffer if canvas is null).
+  function createPageDisplayController(o, stats, transport) {
+    const isTransport = !!transport;
+    const needDisplayLib = !isTransport || !!transport.paintOnMain;
+    const Display = needDisplayLib ? getDisplayLib(o) : null;
+    if (needDisplayLib && !Display) throw new Error('PharoEmbed: PharoDisplay (display-worker.js) is not loaded');
     const Keymap = getKeymapLib(o);
 
     // Event record types matching OSWebDriver (packaging/emscripten/st/OSWindow-Web)
@@ -542,9 +561,16 @@
       }
     }
 
-    // Safely forward a display message to PharoDisplay.handle() between slices
+    const isAlive = () => !disposed && (isTransport ? transport.isAlive() : (!!drv && !drv.dead));
+
+    // Safely forward a display message to the VM (between slices on main thread,
+    // or over postMessage in worker mode)
     function deliver(msg) {
-      if (disposed || !drv || drv.dead) return;
+      if (!isAlive()) return;
+      if (isTransport) {
+        transport.send(msg);
+        return;
+      }
       if (drv.inSlice) {
         Promise.resolve().then(() => { if (!disposed && drv && !drv.dead) display.handle(msg, drv); });
       } else {
@@ -553,10 +579,10 @@
     }
 
     const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    const live = () => !disposed && !!drv && !drv.dead && framed;
+    const live = () => isAlive() && framed;
 
     function sendEvent(rec) {
-      if (!drv || drv.dead || disposed) return;
+      if (!isAlive()) return;
       deliver({ kind: 'event', event: rec });
     }
 
@@ -637,7 +663,7 @@
     }
 
     function sendSize(w, h, dpr) {
-      if (disposed || !drv || drv.dead) return;
+      if (!isAlive()) return;
       const measured = (w && h) ? { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) } : measureSize();
       const r = dpr > 0 ? dpr : ratio();
       const pixelWidth = Math.max(1, Math.round(measured.width * r));
@@ -648,10 +674,13 @@
       deliver({ kind: 'resize', width: measured.width, height: measured.height, pixelWidth, pixelHeight });
     }
 
-    const display = Display.create({ canvas }, m => {
+    const renderer = (isTransport && transport.paintOnMain) ? Display.createRenderer(canvas) : null;
+
+    function onDisplayMessage(m) {
       if (disposed || !m || m.type !== 'display') return;
       switch (m.kind) {
       case 'frame': {
+        if (renderer && m.pixels) renderer.apply(m);
         const t = now();
         stats.frames++;
         stats.lastFrameAt = t;
@@ -678,7 +707,9 @@
         if (o.autoFocus) focusSink();
         break;
       }
-    });
+    }
+
+    const display = !isTransport ? Display.create({ canvas }, onDisplayMessage) : renderer;
 
     // Wire scoped DOM input listeners when running in a browser with a canvas
     if (canvas && Keymap && typeof window !== 'undefined') {
@@ -816,11 +847,11 @@
       }
     }
 
-    function attach(driver) {
-      drv = driver;
-      display.handle({ kind: 'attach' }, drv);
+    function prepareCanvas() {
       const { width, height } = measureSize();
       const r = ratio();
+      const pixelWidth = Math.max(1, Math.round(width * r));
+      const pixelHeight = Math.max(1, Math.round(height * r));
       if (canvas) {
         // On a caller-supplied <canvas> whose CSS width and height are both
         // intrinsic ('auto'), scaling canvas.width/height by devicePixelRatio
@@ -828,6 +859,7 @@
         // feedback loop on HiDPI displays.  Detect intrinsic sizing once (a 2x
         // backing-store probe changes clientWidth/clientHeight only when both
         // CSS axes are auto) and pin the CSS box to the measured CSS size.
+        // Must run BEFORE any transferControlToOffscreen().
         if (!createdCanvas && canvas.clientWidth > 0 && canvas.clientHeight > 0 &&
             !canvas.style.width && !canvas.style.height) {
           const cw0 = canvas.clientWidth, ch0 = canvas.clientHeight;
@@ -842,10 +874,22 @@
             lockedStyleSize = true;
           }
         }
-        canvas.width = Math.max(1, Math.round(width * r));
-        canvas.height = Math.max(1, Math.round(height * r));
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
       }
-      sendSize(width, height, r);
+      return { width, height, r, pixelWidth, pixelHeight };
+    }
+
+    function attach(driver) {
+      drv = driver;
+      display.handle({ kind: 'attach' }, drv);
+      const s = prepareCanvas();
+      sendSize(s.width, s.height, s.r);
+    }
+
+    function recordSentSize(s) {
+      if (!s) return;
+      sentSize = { width: s.width, height: s.height, pixelWidth: s.pixelWidth, pixelHeight: s.pixelHeight };
     }
 
     function dispose() {
@@ -875,7 +919,19 @@
       }
     }
 
-    return { display, canvas, attach, sendEvent, sendSize, focus: focusSink, dispose };
+    return {
+      display,
+      renderer,
+      canvas,
+      prepareCanvas,
+      attach,
+      recordSentSize,
+      handleMessage: onDisplayMessage,
+      sendEvent,
+      sendSize,
+      focus: focusSink,
+      dispose,
+    };
   }
   // Pick a catalog entry from manifest by id or default
   function selectCatalogEntry(manifest, imageId, catalogLib) {
@@ -900,13 +956,562 @@
   }
 
   /**
-   * Start a Pharo VM on the main thread.
+   * Start a Pharo VM in a Web Worker thread detached from the drawing thread
+   * (either the main thread, a dedicated drawing worker with OffscreenCanvas,
+   * a caller-supplied MessagePort, or optional worker-owned OffscreenCanvas).
+   *
+   * @param {object} [options]
+   * @returns {Promise<object>} handle with call(), whenOpen(), interrupt(), stop(), dispose(), ...
+   */
+  async function startWorker(options) {
+    const o = Object.assign({}, options);
+    const signal = o.signal || null;
+    checkAborted(signal);
+    if (o.bridge) {
+      throw new Error('PharoEmbed: bridge: true (synchronous DOM bridge) is only available on the main thread, not in worker mode');
+    }
+    const Channel = getChannelLib(o);
+    const sliceMs = o.sliceMs !== undefined ? Number(o.sliceMs) : DEFAULT_WORKER_SLICE_MS;
+    if (!(sliceMs > 0) || !Number.isFinite(sliceMs)) {
+      throw new Error('PharoEmbed: sliceMs must be a positive number, got ' + o.sliceMs);
+    }
+
+    const hasCanvasOrContainer = !!(o.canvas || o.container);
+    const hasDisplayPort = !!o.displayPort;
+    let displayMode = null;
+    if (o.displayMode !== undefined && o.displayMode !== null && o.displayMode !== 'none') {
+      if (!VALID_DISPLAY_MODES.has(o.displayMode)) {
+        throw new Error("PharoEmbed: displayMode must be 'main', 'worker', 'offscreen', or 'detached', got " + o.displayMode);
+      }
+      displayMode = o.displayMode;
+    } else if (hasDisplayPort) {
+      displayMode = 'detached';
+    } else if (hasCanvasOrContainer) {
+      displayMode = 'main';
+    } else if (o.display || o.mode === 'world') {
+      displayMode = 'detached';
+    }
+    if (hasDisplayPort && displayMode !== 'detached') {
+      throw new Error("PharoEmbed: displayPort can only be used with displayMode 'detached', got " + displayMode);
+    }
+    if ((displayMode === 'worker' || displayMode === 'offscreen') && !hasCanvasOrContainer) {
+      throw new Error("PharoEmbed: displayMode '" + displayMode + "' requires canvas or container");
+    }
+
+    const customImage = o.image && typeof o.image === 'object' ? o.image : null;
+    if (customImage && !customImage.image) {
+      throw new Error('PharoEmbed: image.image is required');
+    }
+    const imageId = typeof o.image === 'string' ? o.image : undefined;
+    const manifestUrl = o.manifestUrl !== undefined ? o.manifestUrl : (customImage ? null : 'manifest.json');
+    let baseUrl = o.baseUrl || (manifestUrl ? dirOf(resolveUrl(manifestUrl)) : '');
+
+    const mode = o.mode || (displayMode ? 'world' : 'headless');
+    const vmMode = mode === 'world' ? 'world' : mode === 'notebook' ? 'notebook' : 'console';
+
+    const reportProgress = (phase, loaded, total) => {
+      if (o.onProgress) {
+        try { o.onProgress({ phase, loaded, total }); } catch (e) { /* user callback */ }
+      }
+    };
+
+    // 1. Load manifest (so we have build id for cache-busting and avoid fetching twice)
+    let manifest = o.manifest || null;
+    if (!manifest && manifestUrl) {
+      const mUrl = resolveUrl(manifestUrl, baseUrl);
+      baseUrl = o.baseUrl || dirOf(mUrl);
+      const res = await raceAbort(fetch(mUrl), signal);
+      if (!res.ok) throw new Error('PharoEmbed: failed to fetch manifest ' + mUrl + ' (HTTP ' + res.status + ')');
+      manifest = await raceAbort(res.json(), signal);
+      checkAborted(signal);
+    }
+    const buildId = manifest && manifest.build ? String(manifest.build) : '';
+    const buildQuery = buildId ? 'v=' + encodeURIComponent(buildId) : '';
+
+    // 2. Precompile wasm module once (reused across reopens via wasmCache)
+    let wasmModule = o.wasmModule || null;
+    if (!wasmModule && typeof fetch === 'function' && typeof WebAssembly !== 'undefined') {
+      const defaultWasmName = o.interpreter === 'stock' ? 'pharo-web-stock.wasm' : 'pharo-web.wasm';
+      const wasmFile = o.wasmUrl
+        || (o.moduleUrl ? o.moduleUrl.replace(/\.js(\?.*)?$/, '.wasm$1') : resolveUrl(defaultWasmName, baseUrl));
+      const wasmUrlFinal = (buildQuery && !/[?&]v=/.test(wasmFile)) ? withQuery(wasmFile, buildQuery) : wasmFile;
+      wasmModule = await raceAbort(compileWasm(wasmUrlFinal), signal);
+      checkAborted(signal);
+    }
+
+    // 3. Prepare custom upload & extra files
+    let uploadPayload = null;
+    if (customImage) {
+      const imgBytes = await toBytes(customImage.image);
+      const chgBytes = customImage.changes ? await toBytes(customImage.changes) : EMPTY_CHANGES;
+      uploadPayload = { name: customImage.name || 'image', image: imgBytes, changes: chgBytes };
+      if (customImage.sources && customImage.sources.name && customImage.sources.data) {
+        uploadPayload.sources = { name: customImage.sources.name, data: await toBytes(customImage.sources.data) };
+      }
+      checkAborted(signal);
+    }
+
+    let extraFiles = null;
+    if (Array.isArray(o.files) && o.files.length) {
+      extraFiles = [];
+      for (const f of o.files) {
+        if (!f || typeof f.path !== 'string') continue;
+        if (f.dir) extraFiles.push({ path: f.path, dir: true, mode: f.mode });
+        else if (f.link !== undefined) extraFiles.push({ path: f.path, link: f.link });
+        else extraFiles.push({ path: f.path, data: await toBytes(f.data), mode: f.mode, mtime: f.mtime });
+      }
+      checkAborted(signal);
+    }
+
+    const stats = {
+      slices: 0,
+      maxSliceMs: 0,
+      lastSliceMs: 0,
+      frames: 0,
+      firstFrameAt: 0,
+      lastFrameAt: 0,
+      firstFrameSize: null,
+      startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    };
+    const diag = o.onDiag || (t => console.warn('[pharo-embed] ' + t));
+    let stderrBuf = '';
+    const flushStderr = () => {
+      if (!stderrBuf) return;
+      const out = stderrBuf;
+      stderrBuf = '';
+      diag(out);
+    };
+
+    let worker = null;
+    let renderWorker = null;
+    let displayCtl = null;
+    let displayChannel = null;
+    let port1Transferred = false;
+    let port2Transferred = false;
+    let channel = null;
+    let running = false;
+    let terminated = false;
+    let disposed = false;
+    let stoppedByUser = false;
+    let exitedCode = null;
+    let crashedError = null;
+    let readyInfo = null;
+    let currentState = 0;
+    let currentSliceMs = sliceMs;
+    let fsSeq = 0;
+    const fsReqs = new Map();
+
+    const failFsReqs = reason => {
+      for (const req of fsReqs.values()) req.reject(new Error(reason));
+      fsReqs.clear();
+    };
+
+    const drvLib = (o && o.PharoVMDriver) || (root && root.PharoVMDriver) || null;
+    const STATE_EXITED = (drvLib && typeof drvLib.EXITED === 'number') ? drvLib.EXITED : 3; // matches PharoVMDriver.EXITED / VM_EXITED
+    const cleanupWorkers = reason => {
+      running = false;
+      terminated = true;
+      currentState = STATE_EXITED;
+      flushStderr();
+      if (channel) channel.fail(reason);
+      failFsReqs(reason);
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        try { worker.terminate(); } catch (_) {}
+      }
+      if (renderWorker) {
+        renderWorker.onmessage = null;
+        renderWorker.onerror = null;
+        try { renderWorker.terminate(); } catch (_) {}
+      }
+      if (displayChannel) {
+        if (!port1Transferred) { try { displayChannel.port1.close(); } catch (_) {} }
+        if (!port2Transferred) { try { displayChannel.port2.close(); } catch (_) {} }
+        displayChannel = null;
+      }
+    };
+
+    try {
+      const sendToWorker = (msg, xfer) => {
+        if (worker && !terminated) worker.postMessage(msg, xfer || []);
+      };
+
+      // 4. Create page display & input controller (if display requested)
+      let initDisplay = null;
+      const initTransfer = [];
+      let initialSize = null;
+      if (displayMode) {
+        const paintOnMain = displayMode === 'main' || (displayMode === 'detached' && !hasDisplayPort);
+        displayCtl = createPageDisplayController(o, stats, {
+          isAlive: () => running && !terminated,
+          send: msg => sendToWorker(Object.assign({ type: 'display' }, msg)),
+          paintOnMain,
+        });
+        initialSize = displayCtl.prepareCanvas();
+
+        if (displayMode === 'main') {
+          initDisplay = { mode: 'detached' };
+        } else if (displayMode === 'detached') {
+          if (hasDisplayPort) {
+            initDisplay = { mode: 'detached', port: o.displayPort };
+            initTransfer.push(o.displayPort);
+          } else {
+            initDisplay = { mode: 'detached' };
+          }
+        } else if (displayMode === 'worker') {
+          if (!displayCtl.canvas || typeof displayCtl.canvas.transferControlToOffscreen !== 'function') {
+            throw new Error("PharoEmbed: displayMode 'worker' requires canvas.transferControlToOffscreen() (use displayMode: 'main' instead)");
+          }
+          if (typeof MessageChannel !== 'function') {
+            throw new Error("PharoEmbed: displayMode 'worker' requires MessageChannel");
+          }
+          if (!o.createRenderWorker && typeof Worker !== 'function') {
+            throw new Error("PharoEmbed: displayMode 'worker' requires Web Worker support");
+          }
+          const offscreen = displayCtl.canvas.transferControlToOffscreen();
+          displayChannel = new MessageChannel();
+          const rwBase = o.renderWorkerUrl || resolveUrl('display-renderer-worker.js', baseUrl);
+          const rwUrl = (buildQuery && !/[?&]v=/.test(rwBase)) ? withQuery(rwBase, buildQuery) : rwBase;
+          renderWorker = o.createRenderWorker ? o.createRenderWorker(rwUrl) : new Worker(rwUrl);
+          await raceAbort(new Promise((resolve, reject) => {
+            renderWorker.onmessage = ({ data: m }) => {
+              if (!m) return;
+              if (m.type === 'ready') resolve();
+              else if (m.type === 'error') reject(new Error('PharoEmbed: drawing worker error: ' + m.message));
+            };
+            renderWorker.onerror = e => {
+              reject(new Error('PharoEmbed: drawing worker failed: ' + ((e && e.message) || e)));
+            };
+            renderWorker.postMessage({ type: 'init', canvas: offscreen, port: displayChannel.port2 },
+                                     [offscreen, displayChannel.port2]);
+            port2Transferred = true;
+          }), signal);
+          checkAborted(signal);
+          renderWorker.onmessage = ({ data: m }) => {
+            if (m && m.type === 'error') diag('drawing worker: ' + m.message);
+          };
+          renderWorker.onerror = e => {
+            diag('drawing worker error: ' + ((e && e.message) || e));
+          };
+          initDisplay = { mode: 'detached', port: displayChannel.port1 };
+          initTransfer.push(displayChannel.port1);
+        } else if (displayMode === 'offscreen') {
+          if (!displayCtl.canvas || typeof displayCtl.canvas.transferControlToOffscreen !== 'function') {
+            throw new Error("PharoEmbed: displayMode 'offscreen' requires canvas.transferControlToOffscreen() (use displayMode: 'main' instead)");
+          }
+          const offscreen = displayCtl.canvas.transferControlToOffscreen();
+          initDisplay = { canvas: offscreen };
+          initTransfer.push(offscreen);
+        }
+      }
+
+      // 5. Spawn VM worker
+      if (!o.createWorker && typeof Worker !== 'function') {
+        throw new Error('PharoEmbed: Web Worker is unavailable in this environment');
+      }
+      const wBase = o.workerUrl || resolveUrl('vm-worker.js', baseUrl);
+      const queryParts = [];
+      if (buildQuery && !/[?&]v=/.test(wBase)) queryParts.push(buildQuery);
+      if (o.interpreter === 'stock' && !/[?&]vm=/.test(wBase)) queryParts.push('vm=stock');
+      const wUrl = withQuery(wBase, queryParts.join('&'));
+      worker = o.createWorker ? o.createWorker(wUrl) : new Worker(wUrl);
+      running = true;
+
+      channel = Channel.overWorker((m, xfer) => sendToWorker(m, xfer));
+
+      let resolveReady = null, rejectReady = null;
+      let bootSettled = false;
+      const readyPromise = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
+
+      worker.onmessage = ({ data: m }) => {
+        if (!m || terminated) return;
+        if (channel && channel.handle(m)) return;
+        switch (m.type) {
+        case 'progress':
+          reportProgress(m.phase, m.loaded, m.total);
+          break;
+        case 'ready':
+          readyInfo = m;
+          if (!bootSettled) {
+            bootSettled = true;
+            resolveReady(m);
+          }
+          if (o.channel !== false) sendToWorker({ type: 'channel' });
+          if (o.onReady) {
+            try { o.onReady(m); } catch (e) { diag('onReady: ' + e); }
+          }
+          break;
+        case 'output': {
+          const isBin = m.fd === 3;
+          const len = isBin ? (m.bytes ? m.bytes.length : 0) : (m.text ? m.text.length : 0);
+          if (len > 0) sendToWorker({ type: 'ack', chars: len });
+          if (o.onOutput) {
+            o.onOutput(m.fd, isBin ? '' : (m.text || ''), isBin ? m.bytes : undefined);
+          } else if (m.fd === 2 && m.text) {
+            stderrBuf += m.text;
+            let nl;
+            while ((nl = stderrBuf.indexOf('\n')) >= 0) {
+              const line = stderrBuf.slice(0, nl);
+              stderrBuf = stderrBuf.slice(nl + 1);
+              if (line) diag(line);
+            }
+          }
+          break;
+        }
+        case 'state':
+          currentState = m.state;
+          if (o.onState) o.onState(m.state);
+          break;
+        case 'display':
+          if (displayCtl) displayCtl.handleMessage(m);
+          break;
+        case 'fs-result': {
+          const req = fsReqs.get(m.id);
+          if (req) {
+            fsReqs.delete(m.id);
+            req.resolve(m);
+          }
+          break;
+        }
+        case 'error': {
+          const req = m.id !== undefined ? fsReqs.get(m.id) : null;
+          if (req) {
+            fsReqs.delete(m.id);
+            req.reject(new Error(m.message || 'worker error'));
+          } else {
+            diag(m.message || 'worker error');
+          }
+          break;
+        }
+        case 'saved':
+          if (o.onSaved) o.onSaved(m);
+          break;
+        case 'git':
+          if (o.onGit) o.onGit(m);
+          break;
+        case 'exit':
+          running = false;
+          currentState = STATE_EXITED;
+          exitedCode = m.code;
+          flushStderr();
+          if (channel) channel.fail('the VM exited (' + m.code + ')');
+          if (!bootSettled) {
+            bootSettled = true;
+            rejectReady(new Error('PharoEmbed: VM exited during startup (' + m.code + ')'));
+          }
+          if (o.onExit) o.onExit(m.code);
+          break;
+        case 'crash':
+          running = false;
+          currentState = STATE_EXITED;
+          crashedError = { message: m.message, stack: m.stack, stacks: m.stacks };
+          flushStderr();
+          if (channel) channel.fail('the VM crashed: ' + m.message);
+          if (!bootSettled) {
+            bootSettled = true;
+            rejectReady(new Error('PharoEmbed: VM crashed: ' + m.message));
+          }
+          if (o.onCrash) o.onCrash(m.message, m.stack, m.stacks);
+          break;
+        }
+      };
+
+      worker.onerror = e => {
+        if (terminated) return;
+        const msg = String((e && e.message) || e || 'worker error');
+        running = false;
+        currentState = STATE_EXITED;
+        crashedError = { message: msg, stack: '', stacks: '' };
+        flushStderr();
+        if (channel) channel.fail('worker error: ' + msg);
+        failFsReqs('worker error: ' + msg);
+        if (!bootSettled) {
+          bootSettled = true;
+          rejectReady(new Error('PharoEmbed: worker error: ' + msg));
+        }
+        if (o.onCrash) o.onCrash(msg, '', '');
+      };
+
+      const initMsg = {
+        type: 'init',
+        wasmModule: wasmModule || undefined,
+        manifest: manifest || undefined,
+        manifestUrl: manifestUrl === null ? null : (manifestUrl ? resolveUrl(manifestUrl, baseUrl) : undefined),
+        baseUrl: baseUrl || undefined,
+        build: buildId || undefined,
+        mode: vmMode,
+        sliceMs,
+        persist: !!o.persist,
+        slot: o.slot !== undefined ? o.slot : undefined,
+        fresh: imageId,
+        upload: uploadPayload || undefined,
+        name: o.name,
+        prepare: !!o.prepare,
+        display: initDisplay || undefined,
+        gitProxy: o.gitProxy,
+        network: o.network !== false,
+        files: extraFiles || undefined,
+        env: o.env || undefined,
+        args: o.args ? o.args.slice() : undefined,
+        cwd: o.cwd || undefined,
+        channel: o.channel !== undefined ? o.channel : true,
+      };
+      worker.postMessage(initMsg, initTransfer);
+      if (displayChannel && initTransfer.includes(displayChannel.port1)) port1Transferred = true;
+
+      // Deliver initial canvas dimensions before the first VM slice runs
+      if (displayCtl && initialSize) {
+        displayCtl.recordSentSize(initialSize);
+        sendToWorker({
+          type: 'display',
+          kind: 'resize',
+          width: initialSize.width,
+          height: initialSize.height,
+          pixelWidth: initialSize.pixelWidth,
+          pixelHeight: initialSize.pixelHeight,
+        });
+      }
+
+      await raceAbort(readyPromise, signal);
+      checkAborted(signal);
+    } catch (e) {
+      cleanupWorkers((e && e.message) || 'PharoEmbed: startup failed');
+      if (displayCtl) displayCtl.dispose();
+      throw e;
+    }
+
+    function fsCall(op, path, fields) {
+      if (!worker || terminated) {
+        return Promise.reject(new Error('PharoEmbed: worker is terminated'));
+      }
+      return new Promise((resolve, reject) => {
+        const id = ++fsSeq;
+        fsReqs.set(id, { resolve, reject });
+        const msg = Object.assign({ type: 'fs', id, op, path }, fields || {});
+        worker.postMessage(msg);
+      });
+    }
+
+    const handle = {
+      call(op, callArgs, callOpts) {
+        return channel.call(op, callArgs, callOpts);
+      },
+      async whenOpen(timeoutMs) {
+        if (o.channel === false) return;
+        await channel.whenOpen(timeoutMs);
+      },
+      interrupt() {
+        if (!running || terminated) return false;
+        worker.postMessage({ type: 'interrupt' });
+        return true;
+      },
+      stop() {
+        if (terminated) return;
+        const wasRunning = running;
+        if (wasRunning) stoppedByUser = true;
+        cleanupWorkers('the VM was stopped');
+        if (wasRunning && o.onStop) o.onStop();
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        handle.stop();
+        if (displayCtl) displayCtl.dispose();
+      },
+      feed(data) {
+        if (!running || terminated) return;
+        const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
+        worker.postMessage({ type: 'input', text });
+      },
+      eof() {
+        if (!running || terminated) return;
+        worker.postMessage({ type: 'eof' });
+      },
+      sendEvent(rec) {
+        if (displayCtl) displayCtl.sendEvent(rec);
+      },
+      resize(width, height, dpr) {
+        if (displayCtl) displayCtl.sendSize(width, height, dpr);
+      },
+      focus() {
+        if (displayCtl) displayCtl.focus();
+      },
+      setSliceMs(ms) {
+        const n = Number(ms);
+        if (!(n > 0) || !Number.isFinite(n)) throw new Error('PharoEmbed: sliceMs must be a positive number');
+        currentSliceMs = n;
+        if (running && !terminated) worker.postMessage({ type: 'setSliceMs', sliceMs: n });
+      },
+      setNetwork(on) {
+        if (!terminated && worker) worker.postMessage({ type: 'network', network: on !== false });
+      },
+      setGitProxy(proxy) {
+        if (!terminated && worker) worker.postMessage({ type: 'gitProxy', gitProxy: proxy });
+      },
+      state() {
+        return currentState;
+      },
+      fs: fsCall,
+      async readFile(path) {
+        const r = await fsCall('readFile', path);
+        return r.data instanceof Uint8Array ? r.data : new Uint8Array(r.data || 0);
+      },
+      async writeFile(path, data, opts) {
+        const payload = typeof data === 'string' ? data : await toBytes(data);
+        const fields = Object.assign({ data: payload }, opts || {});
+        await fsCall('writeFile', path, fields);
+      },
+      async listDir(path) {
+        const r = await fsCall('listDir', path);
+        return r.entries || [];
+      },
+      async stat(path) {
+        const r = await fsCall('stat', path);
+        return { mode: r.mode, size: r.size, mtime: r.mtime, link: r.link };
+      },
+      async mkdir(path, opts) {
+        await fsCall('mkdir', path, opts);
+      },
+      async remove(path) {
+        await fsCall('remove', path);
+      },
+      get isWorker() { return true; },
+      get worker() { return worker; },
+      get renderWorker() { return renderWorker; },
+      get displayMode() { return displayMode; },
+      get readyInfo() { return readyInfo; },
+      get sliceMs() { return currentSliceMs; },
+      get isRunning() { return running && !terminated; },
+      get isOpen() { return o.channel === false ? (running && !terminated) : channel.isOpen; },
+      get disposed() { return disposed; },
+      get exitedCode() { return exitedCode; },
+      get crashed() { return crashedError; },
+      get stopped() { return stoppedByUser; },
+      get channel() { return channel; },
+      get bridge() { return null; },
+      get display() { return displayCtl ? displayCtl.display : null; },
+      get canvas() { return displayCtl ? displayCtl.canvas : null; },
+      get driver() { return null; },
+      get module() { return null; },
+      get FS() { return null; },
+      get stats() { return stats; },
+      get mode() { return mode; },
+    };
+
+    return handle;
+  }
+
+  /**
+   * Start a Pharo VM (on the main thread by default, or in a Web Worker thread
+   * detached from the drawing thread when options.worker is true).
    *
    * @param {object} [options]
    * @returns {Promise<object>} handle with call(), whenOpen(), interrupt(), stop(), dispose(), ...
    */
   async function start(options) {
     const o = Object.assign({}, options);
+    if (o.worker) return startWorker(o);
     const signal = o.signal || null;
     checkAborted(signal);
     const Driver = getDriverLib(o);
@@ -1126,7 +1731,7 @@
     let currentSliceMs = sliceMs;
 
     try {
-      displayCtl = hasDisplay ? createMainThreadDisplay(o, stats) : null;
+      displayCtl = hasDisplay ? createPageDisplayController(o, stats, null) : null;
       scheduler = createMainThreadScheduler({
         schedule: o.schedule,
         later: o.later,
@@ -1292,6 +1897,35 @@
       state() {
         return drv.state();
       },
+      async readFile(path) {
+        return drv.FS.readFile(path);
+      },
+      async writeFile(path, data, opts) {
+        const dir = path.slice(0, path.lastIndexOf('/'));
+        if (dir) drv.FS.mkdirTree(dir);
+        drv.FS.writeFile(path, typeof data === 'string' ? data : await toBytes(data));
+        if (opts && opts.mode) drv.FS.chmod(path, opts.mode & 0o7777);
+        if (opts && opts.mtime) drv.FS.utime(path, opts.mtime, opts.mtime);
+      },
+      async listDir(path) {
+        return drv.FS.readdir(path).filter(e => e !== '.' && e !== '..');
+      },
+      async stat(path) {
+        const st = drv.FS.lstat(path);
+        return { mode: st.mode, size: st.size, mtime: Number(st.mtime), link: drv.FS.isLink(st.mode) ? drv.FS.readlink(path) : null };
+      },
+      async mkdir(path, opts) {
+        drv.FS.mkdirTree(path);
+        if (opts && opts.mode) drv.FS.chmod(path, opts.mode & 0o7777);
+      },
+      async remove(path) {
+        if (drv.FS.isDir(drv.FS.stat(path).mode)) drv.FS.rmdir(path);
+        else drv.FS.unlink(path);
+      },
+      get isWorker() { return false; },
+      get worker() { return null; },
+      get renderWorker() { return null; },
+      get displayMode() { return hasDisplay ? 'main' : null; },
       get sliceMs() { return currentSliceMs; },
       get isRunning() { return !drv.dead; },
       get isOpen() {
@@ -1316,10 +1950,26 @@
     return handle;
   }
 
+  function createCanvasRenderer(canvas, opts) {
+    const Display = getDisplayLib(opts);
+    if (!Display || typeof Display.createRenderer !== 'function') {
+      throw new Error('PharoEmbed: PharoDisplay (display-worker.js) is not loaded');
+    }
+    return Display.createRenderer(canvas);
+  }
+
   function clearCaches() {
     wasmCache.clear();
     scriptCache.clear();
   }
 
-  return { start, createMainThreadScheduler, clearCaches, DEFAULT_SLICE_MS };
+  return {
+    start,
+    startWorker,
+    createMainThreadScheduler,
+    createCanvasRenderer,
+    clearCaches,
+    DEFAULT_SLICE_MS,
+    DEFAULT_WORKER_SLICE_MS,
+  };
 });
