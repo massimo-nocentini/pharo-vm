@@ -14,10 +14,10 @@
  provides a display.  <out dir> receives
  Pharo-web.image, Pharo-web.changes and OSWindow-Web.st, the package filed out for
  web-bootstrap.st.  The --save of st saves the image once more after this script, so
- the image starts in the browser with nothing of the preparation left to run.  The image
- gets the command channel too (web-channel.st of <st dir>), with the stamp of its bytes."
+ the image starts in the browser with nothing of the preparation left to run.  The image gets the command channel too (web-channel.st of <st dir>) and the main-thread
+ JS/DOM bridge (web-js.st of <st dir>), each with the stamp of its bytes."
 
-| environment stDir outDir undeclared package snapshot channel |
+| environment stDir outDir undeclared package snapshot channel js |
 environment := OSEnvironment current.
 stDir := (environment
 	at: 'PHARO_WEB_ST_DIR'
@@ -130,6 +130,14 @@ OSWindowDriver classPool
 channel := (stDir / 'web-channel.st') binaryReadStreamDo: [ :stream | stream upToEnd ].
 (CodeImporter fileStream: channel utf8Decoded readStream) parseChunks; evaluate.
 (Smalltalk at: #WebChannel) stamp: channel.
+
+"The main-thread JS/DOM bridge (web-js.st of <st dir>), compiled into the image with the
+ stamp of its text (like web-channel.st): main-thread PharoEmbed boots then skip filing it
+ in when the stamp matches.  In worker pages and the CLI, host/web-js.js is not attached so
+ WebJS startUp: is a fast no-op and every primitive still fails with PrimErrUnsupported"
+js := (stDir / 'web-js.st') binaryReadStreamDo: [ :stream | stream upToEnd ].
+(CodeImporter fileStream: js utf8Decoded readStream) parseChunks; evaluate.
+(Smalltalk at: #WebJS) stamp: js.
 
 Smalltalk saveAs: (outDir / 'Pharo-web') fullName.
 Stdio stdout

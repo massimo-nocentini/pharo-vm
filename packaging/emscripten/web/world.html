@@ -192,6 +192,8 @@ button { font: inherit; color: inherit; }
 .btn.primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
 .btn.danger svg { color: var(--bad); }
 .btn.console { border-color: var(--accent); color: var(--accent); }
+.btn.embed { border-color: var(--border); color: var(--muted); }
+.btn.embed .exp { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; padding: 1px 5px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
 
 .pill {
   display: inline-flex;
@@ -452,6 +454,9 @@ button { font: inherit; color: inherit; }
     <span class="grow"></span>
     <a class="btn console" id="console" href="index.html" title="The Console: a Smalltalk REPL on this image">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg><span class="label">Console</span>
+    </a>
+    <a class="btn embed" id="embed" href="embed.html" aria-label="Embed (experimental)" title="Main-thread embedding and synchronous JS/DOM bridge demo (experimental)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg><span class="label">Embed <span class="exp">experimental</span></span>
     </a>
     <span id="status" class="pill" data-state="loading">
       <span class="dot" aria-hidden="true"></span><span id="status-text">Loading</span>

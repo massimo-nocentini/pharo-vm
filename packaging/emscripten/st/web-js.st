@@ -664,7 +664,7 @@ jsCallWithArguments: anArray
 
 !JSObject methodsFor: 'calling'!
 value
-	"If this JSObject is a function, invoke it with no arguments; otherwise get its 'value' property (e.g. input value)."
+	"If this JSObject is a function, invoke it with no arguments; otherwise invoke its 'value' property if it is a function, else get its 'value' property (e.g. input value)."
 
 	^ WebJS invokeOp: 20 targetObject: self with: [ :s | s nextPut: 0 ]! !
 
@@ -700,7 +700,10 @@ newWithArguments: anArray
 
 !JSObject methodsFor: 'reflective operations'!
 doesNotUnderstand: aMessage
-	"Unary selector -> property get (document body, el textContent).
+	"Unary selector -> if the JS property is a function, call it with no arguments
+	   (el remove, el click, el focus, arr pop, date getTime); otherwise property get
+	   (document body, el textContent).  Use at: to fetch a function or constructor
+	   reference without calling it (e.g. (JSObject global at: 'Date') new).
 	 Single-keyword selector -> call method if JS property is a function, else property set
 	   (document getElementById: 'x' calls; el textContent: 'hi' sets).
 	 Multi-keyword selector -> method call named by the first keyword
@@ -710,7 +713,9 @@ doesNotUnderstand: aMessage
 	selector := aMessage selector asString.
 	args := aMessage arguments.
 	count := args size.
-	count = 0 ifTrue: [ ^ self at: selector ].
+	count = 0 ifTrue: [
+		^ WebJS invokeOp: 23 targetObject: self with: [ :s |
+			WebJS writeString: selector on: s ] ].
 	count = 1 ifTrue: [
 		name := (selector endsWith: ':')
 			ifTrue: [ selector copyFrom: 1 to: selector size - 1 ]
@@ -830,20 +835,23 @@ start
 		dict valuesDo: [ :l |
 			l markRemoved.
 			l terminateWorker ] ].
-	Listeners := Dictionary new.
+	Listeners := nil.
 	NextListenerId := 0.
-	PendingLock ifNil: [ PendingLock := Semaphore forMutualExclusion ].
 	PendingEventCount := 0.
 	Backpressured := false.
 	FinalizerFlushSignalled := false.
 	FinalizerPending := 0.
 	SyncFullGCLastAt := nil.
-	SyncFullGCBackoffMs := 1000.
+	SyncFullGCBackoffMs := 250.
 	SyncFullGCBackedOff := false.
 	MaxPendingEvents ifNil: [ MaxPendingEvents := 1024 ].
 	MaxPendingPerListener ifNil: [ MaxPendingPerListener := 32 ].
 	self registerStartUp.
-	self primIsAvailable ifFalse: [ ^ false ].
+	self primIsAvailable ifFalse: [
+		self retireFinalizerRegistrar.
+		^ false ].
+	Listeners := Dictionary new.
+	PendingLock ifNil: [ PendingLock := Semaphore forMutualExclusion ].
 	old := EventSemaphore.
 	EventSemaphore := nil.
 	semaphore := Semaphore new.
@@ -895,7 +903,7 @@ close
 	PendingEventCount := 0.
 	Backpressured := false.
 	SyncFullGCLastAt := nil.
-	SyncFullGCBackoffMs := 1000.
+	SyncFullGCBackoffMs := 250.
 	SyncFullGCBackedOff := false.
 	EventSemaphore ifNotNil: [ :old |
 		EventSemaphore := nil.
@@ -1120,7 +1128,20 @@ registerStartUp
 !WebJS class methodsFor: 'system startup'!
 startUp: isImageStarting
 
-	isImageStarting ifTrue: [ self start ]! !
+	isImageStarting ifFalse: [ ^ self ].
+	self primIsAvailable ifFalse: [
+		Epoch := nil.
+		OpenSession := nil.
+		Dispatcher ifNotNil: [ self retire ].
+		FinalizerRegistrar ifNotNil: [ self retireFinalizerRegistrar ].
+		Listeners ifNotNil: [ :dict |
+			dict isEmpty ifFalse: [
+				dict valuesDo: [ :l |
+					l markRemoved.
+					l terminateWorker ].
+				Listeners := nil ] ].
+		^ self ].
+	self start! !
 
 !WebJS class methodsFor: 'system startup'!
 shutDown: quitting! !
@@ -1621,13 +1642,13 @@ isHandleFullResult: aTuple
 
 !WebJS class methodsFor: 'protocol'!
 shouldRunSyncFullGC
-	"Throttle synchronous full GC when the previous one freed fewer than minDrop handles
-	 within the exponential backoff window (1000..16000 ms)."
+	"Throttle synchronous full GC by duty cycle (GC time <= 10% of wall time, clamped
+	 to 250..1000 ms) whenever the previous full GC freed fewer than minDrop handles."
 
 	| now elapsed backoff |
 	SyncFullGCBackedOff == true ifFalse: [ ^ true ].
 	SyncFullGCLastAt ifNil: [ ^ true ].
-	backoff := SyncFullGCBackoffMs ifNil: [ 1000 ].
+	backoff := SyncFullGCBackoffMs ifNil: [ 250 ].
 	now := Time millisecondClockValue.
 	elapsed := now >= SyncFullGCLastAt
 		ifTrue: [ now - SyncFullGCLastAt ]
@@ -1683,28 +1704,32 @@ dropOverflowToken: aToken
 
 !WebJS class methodsFor: 'protocol'!
 runThrottledSyncFullGC
-	"Run a synchronous full GC, update exponential backoff when fewer than minDrop handles were
-	 reclaimed, and answer the number of handles freed."
+	"Run a synchronous full GC, throttle subsequent ineffective full GCs by duty cycle
+	 (GC time <= 10% of wall time, clamped to 250..1000 ms) so tight error loops cannot
+	 freeze the main thread while recovering promptly once handles become garbage.
+	 Answers the number of handles freed."
 
-	| beforeHandles afterHandles freed minDrop |
+	| beforeHandles afterHandles freed minDrop t0 gcMs |
 	beforeHandles := self handleCount.
+	t0 := Time millisecondClockValue.
 	self drainFinalizerQueue.
 	Smalltalk garbageCollect.
 	Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
 		Processor yield ].
+	gcMs := Time millisecondClockValue >= t0
+		ifTrue: [ Time millisecondClockValue - t0 ]
+		ifFalse: [ 50 ].
 	afterHandles := self handleCount.
 	freed := beforeHandles - afterHandles.
 	minDrop := ((beforeHandles // 20) max: 4) min: ((beforeHandles // 2) max: 1).
 	freed < minDrop
 		ifTrue: [
 			SyncFullGCLastAt := Time millisecondClockValue.
-			SyncFullGCBackoffMs := SyncFullGCBackedOff == true
-				ifTrue: [ ((SyncFullGCBackoffMs ifNil: [ 1000 ]) * 2) min: 16000 ]
-				ifFalse: [ 1000 ].
+			SyncFullGCBackoffMs := ((gcMs * 10) max: 250) min: 1000.
 			SyncFullGCBackedOff := true ]
 		ifFalse: [
 			SyncFullGCBackedOff := false.
-			SyncFullGCBackoffMs := 1000.
+			SyncFullGCBackoffMs := 250.
 			SyncFullGCLastAt := nil ].
 	^ freed! !
 
