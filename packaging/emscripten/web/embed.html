@@ -1,11 +1,11 @@
 <!doctype html>
-<!-- embed.html - experimental demo of main-thread Pharo embedding and the JS/DOM bridge -->
+<!-- embed.html - experimental demo of main-thread Pharo World embedding and the JS/DOM bridge -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Pharo WebAssembly VM embedded on the browser main thread with synchronous JavaScript and DOM access (experimental).">
+<meta name="description" content="Pharo WebAssembly World embedded on the browser main thread with synchronous JavaScript and DOM access (experimental).">
 <meta name="pharo-build" content="@BUILD@">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
 <title>Pharo Main-Thread Embed (Experimental)</title>
@@ -104,14 +104,15 @@ button.primary {
 button.primary:hover:not(:disabled) { background: var(--accent-strong); }
 button:disabled { opacity: 0.5; cursor: default; }
 main {
-  max-width: 1040px;
+  max-width: 1280px;
   margin: 20px auto;
   padding: 0 20px 40px;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
   gap: 18px;
+  align-items: start;
 }
-@media (max-width: 780px) {
+@media (max-width: 900px) {
   main { grid-template-columns: 1fr; }
 }
 .card {
@@ -122,10 +123,58 @@ main {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 .card h2 {
   margin: 0;
   font-size: 0.95rem;
+}
+.card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#controls {
+  grid-column: 1 / -1;
+}
+.world-stage {
+  position: relative;
+  width: 100%;
+  height: 480px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  .world-stage { height: 360px; }
+}
+.world-placeholder {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+  background: var(--surface-2);
+}
+.world-placeholder[hidden] {
+  display: none;
+}
+kbd {
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
 }
 .muted {
   color: var(--muted);
@@ -215,13 +264,49 @@ nav a:hover { text-decoration: underline; }
 </header>
 
 <main id="app">
+  <section id="world-card" class="card">
+    <div class="card-header">
+      <h2>Embedded Pharo World</h2>
+      <button id="btn-playground" disabled>Reset Playground</button>
+    </div>
+    <p id="world-hint" class="muted">
+      Morphic World rendered directly on a main-thread <code>&lt;canvas&gt;</code>.
+      Edit the Playground inside Pharo and press <kbd>Ctrl+D</kbd> (<kbd>Cmd+D</kbd> on macOS) to manipulate the Live DOM Stage on the right.
+    </p>
+    <div id="world-stage" class="world-stage" aria-label="Embedded Pharo World">
+      <div id="world-placeholder" class="world-placeholder">Starting Pharo World on the main thread…</div>
+    </div>
+  </section>
+
+  <section id="stage-card" class="card">
+    <h2>Live DOM Stage (owned by Smalltalk)</h2>
+    <p class="muted">
+      Elements below are created and updated directly by Pharo using the synchronous DOM bridge (<code>JSObject</code> / <code>WebJS</code>).
+    </p>
+    <div id="dom-stage">Waiting for Pharo…</div>
+
+    <h2>Main-Thread Health</h2>
+    <div class="metrics">
+      <span><span id="pulse" class="pulse"></span> rAF: <strong id="raf-fps">0</strong> fps</span>
+      <span>Long tasks (&gt;50 ms): <strong id="long-tasks">0</strong></span>
+      <span>Handles: <strong id="handle-count">0</strong></span>
+      <span>Frames: <strong id="world-frames">0</strong></span>
+    </div>
+    <p class="muted">
+      Notice: Main-thread mode trusts the Smalltalk image with full same-origin DOM access.
+      Full GCs, image loads/saves, and non-yielding primitives block the tab while they run.
+      For untrusted code or background isolation, use the default Web Worker pages (Console / Notebook / World).
+    </p>
+  </section>
+
   <section id="controls" class="card">
     <h2>Smalltalk → DOM Expression</h2>
     <p class="muted">
-      Evaluated on the browser's main thread via <code>PharoEmbed</code> and <code>JSObject</code>.
-      The Smalltalk block below creates DOM elements inside the stage and wires a click listener back into Pharo.
+      Pre-loaded into the Pharo Playground above and evaluated at startup via <code>PharoEmbed</code> and <code>JSObject</code>.
+      Run it from here or directly inside Pharo to update the Live DOM Stage.
     </p>
-    <textarea id="st-code" spellcheck="false" aria-label="Smalltalk code">| doc stage box count label btn reset |
+    <textarea id="st-code" spellcheck="false" aria-label="Smalltalk code">"Select all (Ctrl+A / Cmd+A) and Do it (Ctrl+D / Cmd+D) to mount the live DOM widget."
+| doc stage box count label btn reset |
 doc := JSObject document.
 stage := doc getElementById: 'dom-stage'.
 WebJS removeListenersIn: stage.
@@ -254,32 +339,17 @@ reset on: 'click' do: [ :ev |
 box appendChild: reset.
 
 stage appendChild: box.
-'Widget mounted'</textarea>
+'Widget mounted'
+
+"Try Do-it on individual host DOM expressions too:
+  (JSObject document querySelector: 'header h1') textContent: 'Edited from Pharo World!'.
+  (JSObject document getElementById: 'dom-stage') style at: 'borderColor' put: '#1d6fb8'.
+"</textarea>
     <div class="row">
       <button id="btn-run" class="primary" disabled>Run in Pharo</button>
       <button id="btn-gc" disabled>GC &amp; Check Handles</button>
     </div>
     <pre id="result" aria-live="polite">Starting Pharo on the main thread…</pre>
-  </section>
-
-  <section class="card">
-    <h2>Live DOM Stage (owned by Smalltalk)</h2>
-    <p class="muted">
-      Elements below are created and updated directly by Pharo using the synchronous DOM bridge.
-    </p>
-    <div id="dom-stage">Waiting for Pharo…</div>
-
-    <h2>Main-Thread Health</h2>
-    <div class="metrics">
-      <span><span id="pulse" class="pulse"></span> rAF: <strong id="raf-fps">0</strong> fps</span>
-      <span>Long tasks (&gt;50 ms): <strong id="long-tasks">0</strong></span>
-      <span>Handles: <strong id="handle-count">0</strong></span>
-    </div>
-    <p class="muted">
-      Notice: Main-thread mode trusts the Smalltalk image with full same-origin DOM access.
-      Full GCs, image loads/saves, and non-yielding primitives block the tab while they run.
-      For untrusted code or background isolation, use the default Web Worker pages (Console / Notebook / World).
-    </p>
   </section>
 </main>
 

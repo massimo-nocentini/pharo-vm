@@ -393,7 +393,7 @@ The dispatcher waits on a semaphore and never polls: an idle image sleeps as wit
 
 By default the Console, Notebook and World pages run `pharo-web.wasm` in a Web Worker (`vm-worker.js`).
 When a page wants direct, synchronous access to the DOM or wants to embed Pharo directly in an ordinary HTML page without a worker boundary, `packaging/emscripten/web/pharo-embed.js` (`PharoEmbed`) runs the same `pharo-web` module on the browser's main thread through `vm-driver.js`.
-`embed.html` is a standalone demo page (linked from the header of `index.html` and `world.html` as experimental) showing a Smalltalk expression creating DOM elements and reacting to button clicks live.
+`embed.html` is a standalone demo page (linked from the header of `index.html` and `world.html` as experimental) that embeds the Morphic World on a main-thread `<canvas>` (with a pre-loaded Playground whose Smalltalk code manipulates the host's Live DOM Stage and reacts to button clicks live, falling back to headless mode when the build has no world image).
 
 ### Embedding API (`PharoEmbed`)
 

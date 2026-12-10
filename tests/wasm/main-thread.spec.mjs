@@ -19,6 +19,48 @@ await run(async t => {
     }, null, { timeout: 120000 });
 
     assert(await page.textContent('#pharo-count') === 'Clicks from Pharo: 0', 'initial count');
+    if (t.manifest.world) {
+      const worldCheck = await page.evaluate(async () => {
+        const canvases = document.querySelectorAll('#world-stage canvas');
+        const c = canvases[0];
+        let distinctColors = 0;
+        if (c && c.width > 0 && c.height > 0) {
+          const data = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+          const colors = new Set();
+          for (let i = 0; i < data.length; i += 400) {
+            colors.add((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]);
+          }
+          distinctColors = colors.size;
+        }
+        const labels = await PharoEmbedDemo.vm.call('eval',
+          '((World submorphs select: [ :m | m isKindOf: SystemWindow ]) collect: [ :w | w label asString ]) asArray');
+        const ph = document.getElementById('world-placeholder');
+        return {
+          mode: PharoEmbedDemo.vm.mode,
+          frames: PharoEmbedDemo.vm.stats.frames,
+          canvasCount: canvases.length,
+          distinctColors,
+          placeholderHidden: !!(ph && ph.hidden),
+          playgroundBtnEnabled: !document.getElementById('btn-playground').disabled,
+          labels,
+        };
+      });
+      assert(worldCheck.mode === 'world' && worldCheck.frames >= 1 && worldCheck.canvasCount === 1 &&
+        worldCheck.distinctColors >= 2 && worldCheck.placeholderHidden && worldCheck.playgroundBtnEnabled &&
+        Array.isArray(worldCheck.labels) && worldCheck.labels.some(l => l.includes('Playground')),
+        'embedded Pharo World + Playground: ' + JSON.stringify(worldCheck));
+    } else {
+      const headlessCheck = await page.evaluate(() => {
+        const ph = document.getElementById('world-placeholder');
+        return {
+          mode: PharoEmbedDemo.vm.mode,
+          placeholderHidden: !!(ph && ph.hidden),
+          playgroundBtnDisabled: document.getElementById('btn-playground').disabled,
+        };
+      });
+      assert(headlessCheck.mode === 'headless' && !headlessCheck.placeholderHidden && headlessCheck.playgroundBtnDisabled,
+        'headless fallback without world image: ' + JSON.stringify(headlessCheck));
+    }
     // Finding 16b: .metrics wraps cleanly between items, not word-by-word
     const metricsCss = await page.evaluate(() => {
       const m = document.querySelector('.metrics');
@@ -106,9 +148,11 @@ await run(async t => {
       return {
         runningCount: window.__specVms.filter(v => v.isRunning).length,
         currentRunning: !!(PharoEmbedDemo.vm && PharoEmbedDemo.vm.isRunning),
+        canvasCount: document.querySelectorAll('#world-stage canvas').length,
       };
     });
-    assert(reopenState.runningCount === 1 && reopenState.currentRunning, 'double Reopen orphan check: ' + JSON.stringify(reopenState));
+    assert(reopenState.runningCount === 1 && reopenState.currentRunning &&
+      reopenState.canvasCount === (t.manifest.world ? 1 : 0), 'double Reopen orphan check: ' + JSON.stringify(reopenState));
     await page.click('#pharo-inc');
     await page.waitForFunction(() => /Clicks from Pharo: 1/.test(document.getElementById('pharo-count').textContent), null, { timeout: 10000 });
     await page.evaluate(() => PharoEmbedDemo.dispose());
