@@ -1,0 +1,1 @@
+Package { #name : 'PharoGToolkit-Welcome' }

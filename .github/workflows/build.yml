@@ -10,20 +10,23 @@
 #   PharoVM-<version>-Windows-arm64-bin.zip    windows-11-arm, MSYS2 CLANGARM64
 #   PharoVM-<version>-WebAssembly-bin.zip      ubuntu-24.04, Emscripten
 #
-# and the batteries image, PharoBatteries-<version>-Pharo15.zip, and the
-# Bloc image, PharoBloc-<version>-Pharo15.zip (below),
+# and the batteries image, PharoBatteries-<version>-Pharo15.zip, the Bloc
+# image, PharoBloc-<version>-Pharo15.zip, and the Glamorous Toolkit image,
+# PharoGToolkit-<version>-Pharo13.1.zip (below),
 # where <version> is the version of the VM without the count of commits
 # since its tag (v12.0.5-beta-4266c4ec4 for v12.0.5-beta+28.4266c4ec4).
-# On a push to pharo-12, when the seven jobs, the batteries and Bloc jobs
-# and the cairo-stack job succeed, the zips are also published as the GitHub
-# release PharoVM-<version>, tagged at the commit built, with the batteries
-# and Bloc images; other branches keep them as artifacts of their run.
+# On a push to pharo-12, when the seven jobs, the batteries, Bloc and
+# Glamorous Toolkit jobs and the cairo-stack job succeed, the zips are also
+# published as the GitHub release PharoVM-<version>, tagged at the commit
+# built, with the batteries, Bloc and Glamorous Toolkit images; other
+# branches keep them as artifacts of their run.
 #
 # The WebAssembly zip is what `make wasm` stages (docs/WebAssembly.md): the
 # site web/ and the node VM node/, built with libgit2 and the images of the
 # site, Pharo 15 (the default), 14, 13.1, the batteries image (Pharo 15
-# with the projects below, the default of the world page) and the Bloc
-# image (Pharo 15 with Bloc and Toplo), each prepared for the world,
+# with the projects below, the default of the world page), the Bloc image
+# (Pharo 15 with Bloc and Toplo), and the Glamorous Toolkit image (Pharo 13.1
+# with Glamorous Toolkit and Sparta-Cairo), each prepared for the world,
 # and the .sources of the Pharo 15 build that the site had before (for the
 # images saved in a browser from it), with serve.mjs and
 # packaging/emscripten/dist (README.md, which names the commit,
@@ -115,6 +118,11 @@
 # Toplo v0.12.0, Bloc v3.1.0 and Alexandrie, and the two packages of
 # packaging/bloc/src, loaded by packaging/bloc/build.sh, in a job of its own
 # made as the batteries job.
+#
+# The Glamorous Toolkit image (docs/GToolkit.md) starts from the official
+# GlamorousToolkit-image-without-world.zip (Pharo 13.1) and loads
+# Sparta-Cairo and the two packages of packaging/gtoolkit/src via
+# packaging/gtoolkit/build.sh, in a job of its own made as the Bloc job.
 #
 # The https-clone job runs tests/libgit2/https-clone.sh on the batteries and
 # Bloc images with the VM of each Linux zip: Iceberg's https clone against a
@@ -2203,6 +2211,58 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  # The Glamorous Toolkit image (docs/GToolkit.md): official Glamorous Toolkit
+  # release image (Pharo 13.1, without pre-opened world) with Sparta-Cairo and
+  # packaging/gtoolkit/src (PharoGToolkit-Web, PharoGToolkit-Welcome), saved,
+  # checked by packaging/gtoolkit/smoke.st and zipped.
+  gtoolkit:
+    name: Glamorous Toolkit image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VM_URL: https://files.pharo.org/vm/pharo-spur64-headless/Linux-x86_64/PharoVM-v12.0.6-beta%2B0.bebdbac-Linux-x86_64-bin.zip
+      VM_SHA256: 69c93bb7db7d955f3f96a867d0bd7b8edea69f55451856eb897c3823b7b854ac
+      GT_IMAGE_URL: https://github.com/feenkcom/gtoolkit/releases/download/v1.1.737/GlamorousToolkit-image-without-world.zip
+      GT_IMAGE_SHA256: cbf3b0a96d3f0e9d4630160d0377b2b20e68e4e734494196e2f8a61a0ebd26da
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the release tags
+        run: |
+          git fetch --no-tags --force https://github.com/pharo-project/pharo-vm.git '+refs/tags/v*:refs/tags/v*'
+          git describe --tags --match 'v[0-9]*'
+
+      - name: Download the VM and the Glamorous Toolkit release image
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/vm.zip" "$VM_URL"
+          echo "$VM_SHA256  $RUNNER_TEMP/vm.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/vm.zip" -d "$RUNNER_TEMP/vm"
+          "$RUNNER_TEMP/vm/pharo" --version
+          curl -fsSL -o "$RUNNER_TEMP/GlamorousToolkit-image-without-world.zip" "$GT_IMAGE_URL"
+          echo "$GT_IMAGE_SHA256  $RUNNER_TEMP/GlamorousToolkit-image-without-world.zip" | sha256sum -c -
+
+      - name: Check out vm-plugins-primitives.st
+        run: |
+          git submodule update --init -- plugins/UtilsPlugin/vm-plugins-primitives.st
+          git -C plugins/UtilsPlugin/vm-plugins-primitives.st log -1 --format='vm-plugins-primitives.st %h %s'
+
+      - name: Build the Glamorous Toolkit image
+        run: |
+          version="$(git describe --abbrev=0 --tags --always --match 'v[0-9]*')-$(git rev-parse --short HEAD)"
+          echo "version $version"
+          sh packaging/gtoolkit/build.sh "$RUNNER_TEMP/vm" "$RUNNER_TEMP/GlamorousToolkit-image-without-world.zip" \
+            "dist/PharoGToolkit-$version-Pharo13.1.zip"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/PharoGToolkit-*-Pharo13.1.zip
+          archive: false
+          if-no-files-found: error
+
   # The https clone of tests/libgit2/https-clone.sh, through Iceberg, on the
   # batteries and Bloc images of the jobs above with the VM of each Linux zip
   # (libgit2 1.9), without the network: a closed port (a libgit2 error, not
@@ -2381,8 +2441,8 @@ jobs:
 
   wasm:
     name: WebAssembly
-    # (the batteries and Bloc images, extra images of the site)
-    needs: [batteries, bloc]
+    # (the batteries, Bloc and Glamorous Toolkit images, extra images of the site)
+    needs: [batteries, bloc, gtoolkit]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -2490,6 +2550,22 @@ jobs:
           unzip -l "$RUNNER_TEMP/images/PharoBloc-Pharo15.zip"
           echo "PHARO_BLOC_ZIP=$RUNNER_TEMP/images/PharoBloc-Pharo15.zip" >> "$GITHUB_ENV"
 
+      # The Glamorous Toolkit image of the gtoolkit job, the same way
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoGToolkit-*-Pharo13.1.zip
+          path: ${{ runner.temp }}/gtoolkit
+          skip-decompress: true
+
+      - name: Find the Glamorous Toolkit image
+        run: |
+          zip=$(find "$RUNNER_TEMP/gtoolkit" -type f)
+          test -n "$zip"
+          test "$(echo "$zip" | wc -l)" -eq 1
+          mv "$zip" "$RUNNER_TEMP/images/PharoGToolkit-Pharo13.1.zip"
+          unzip -l "$RUNNER_TEMP/images/PharoGToolkit-Pharo13.1.zip"
+          echo "PHARO_GTOOLKIT_ZIP=$RUNNER_TEMP/images/PharoGToolkit-Pharo13.1.zip" >> "$GITHUB_ENV"
+
       # The bindings of Pango and Poppler (master), whose ci/run.sh lane 76
       # of wasm-check runs on the node VM (LIBPANGOCAIRO_DIR, LIBPOPPLER_DIR)
       - name: Clone libpangocairo.st and libpoppler.st
@@ -2523,7 +2599,7 @@ jobs:
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
           node --version
           make wasm WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_IMAGE_ID=p15 \
-            WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP" WASM_WORLD_DEFAULT=batteries \
+            WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP gtoolkit=$PHARO_GTOOLKIT_ZIP" WASM_WORLD_DEFAULT=batteries \
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
             WASM_PANGO=ON WASM_POPPLER=ON
 
@@ -2535,7 +2611,7 @@ jobs:
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
           make wasm-check WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_IMAGE_ID=p15 \
-            WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP" WASM_WORLD_DEFAULT=batteries \
+            WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP gtoolkit=$PHARO_GTOOLKIT_ZIP" WASM_WORLD_DEFAULT=batteries \
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
             WASM_PANGO=ON WASM_POPPLER=ON
 
@@ -2626,13 +2702,16 @@ jobs:
           node -e 'const fs=require("fs"),m=JSON.parse(fs.readFileSync("site/manifest.json"));
             const all=[...m.files,...(m.images||[]).flatMap(i=>i.files),...(m.extraSources||[])];
             for(const f of all){const s=fs.statSync("site/"+f.url).size; if(s!==f.gzSize) throw new Error("bad "+f.url);}
-            if(!m.images||m.images.length!==5) throw new Error("expected 5 images");
+            if(!m.images||m.images.length!==6) throw new Error("expected 6 images");
             const b=m.images.find(i=>i.id==="batteries");
             if(!b||b.default||!b.world||b.label!=="Pharo 15 (batteries)"||m.worldImageId!=="batteries")
               throw new Error("no batteries image, or not as expected");
             const c=m.images.find(i=>i.id==="bloc");
             if(!c||c.default||!c.world||c.label!=="Pharo 15 (bloc)")
-              throw new Error("no Bloc image, or not as expected");'
+              throw new Error("no Bloc image, or not as expected");
+            const g=m.images.find(i=>i.id==="gtoolkit");
+            if(!g||g.default||!g.world||g.label!=="Pharo 13.1 (gtoolkit)")
+              throw new Error("no Glamorous Toolkit image, or not as expected");'
           du -sh site
 
       - uses: actions/upload-pages-artifact@v5
@@ -2646,7 +2725,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/pharo-12'
-    needs: [linux, macos, windows, wasm, batteries, bloc, https-clone, https-clone-layout, cairo-stack]
+    needs: [linux, macos, windows, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -2674,6 +2753,13 @@ jobs:
           path: bloc
           skip-decompress: true
 
+      # The Glamorous Toolkit image (the gtoolkit job), the same way
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PharoGToolkit-*-Pharo13.1.zip
+          path: gtoolkit
+          skip-decompress: true
+
       - name: Publish the zips as a release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2699,6 +2785,10 @@ jobs:
           test -n "$image"
           test "$(echo "$image" | wc -l)" -eq 1
           mv "$image" "extra/PharoBloc-${tag#PharoVM-}-Pharo15.zip"
+          image=$(find gtoolkit -type f)
+          test -n "$image"
+          test "$(echo "$image" | wc -l)" -eq 1
+          mv "$image" "extra/PharoGToolkit-${tag#PharoVM-}-Pharo13.1.zip"
           ls -l extra
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" zips/* extra/* --clobber

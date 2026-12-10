@@ -235,6 +235,18 @@ cairo_toy_font_face_get_family
 cairo_toy_font_face_get_slant
 cairo_toy_font_face_get_weight
 cairo_transform
+#
+# What Sparta-Cairo (feenkcom/sparta, the Cairo canvas of Glamorous Toolkit
+# in the gtoolkit image of the site, packaging/gtoolkit) binds beyond all the
+# above
+cairo_font_face_get_reference_count
+cairo_font_face_reference
+cairo_get_reference_count
+cairo_pattern_get_reference_count
+cairo_pattern_reference
+cairo_reference
+cairo_surface_get_reference_count
+cairo_surface_reference
 # unavailable unless PHARO_WASM_HAS_CAIRO_PDF: the PDF surface (AthensCairoPDFSurface, and LibPoppler's tests) needs cairo's zlib configuration (WASM_CAIRO_PDF, or WASM_POPPLER)
 cairo_pdf_surface_create
 cairo_pdf_surface_set_size

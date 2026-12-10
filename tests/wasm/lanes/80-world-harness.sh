@@ -73,10 +73,12 @@ echo "80-world-harness: world-harness.mjs"
 status=0
 harness "$TEST_DIR/80-world-harness.err"
 
-# The other world images of the catalog
+# The other world images of the catalog (gtoolkit is checked by lane 93's
+# gtoolkit-world-harness.mjs: Glamorous Toolkit replaces Rubric StPlayground,
+# StDebugger and Pharo's wallpaper with its Bloc/Brick UI)
 ids=$("$NODE" -e '
 const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-for (const i of m.images || []) if (!i.default && i.world) console.log(i.id);' "$manifest")
+for (const i of m.images || []) if (!i.default && i.world && i.id !== "gtoolkit") console.log(i.id);' "$manifest")
 for id in $ids; do
     echo "80-world-harness: world-harness.mjs, image $id"
     harness "$TEST_DIR/80-world-harness-$id.err" "$id"

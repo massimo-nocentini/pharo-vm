@@ -9,7 +9,7 @@
 #
 #   WASM_SRC=<worktree> WASM_BUILDDIR=<dir> \
 #   WASM_IMAGE_ZIP=<Pharo15...zip> WASM_IMAGE_ID=p15 \
-#   WASM_EXTRA_IMAGES='batteries=<batteries.zip> bloc=<PharoBloc-Pharo15.zip>' \
+#   WASM_EXTRA_IMAGES='batteries=<batteries.zip> bloc=<PharoBloc-Pharo15.zip> gtoolkit=<PharoGToolkit-Pharo13.1.zip>' \
 #   WASM_WORLD_DEFAULT=batteries WASM_LIBGIT2=ON WASM_PANGO=ON WASM_POPPLER=ON \
 #   WASM_HOST_PHARO=<native pharo> WASM_GENERATED=<dir with generated/64> \
 #   WASM_DEPS_DIR=<shared downloads dir> WASM_JOBS=40 \

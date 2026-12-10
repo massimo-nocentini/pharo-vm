@@ -1365,6 +1365,81 @@ await run(async t => {
     console.log(`  # the welcome window: ${light} light pixels of ${total}, ${colours.size} colours; Mini browser opened`);
   });
 
+  // The Glamorous Toolkit image (packaging/gtoolkit, docs/GToolkit.md), when
+  // the site has it as the image of id gtoolkit: its world opens GtWorld in a
+  // Morphic host space whose buffers are PharoGToolkitMorphicForms drawn by
+  // Sparta-Cairo (the VM has no SurfacePlugin and no libSkia).
+  const gtoolkit = catalog.find(e => e.id === 'gtoolkit');
+  if (!gtoolkit) console.log('# skip the Glamorous Toolkit image: the site has no image of id gtoolkit');
+  else await check('the Glamorous Toolkit image: GtWorld opens and draws via Sparta-Cairo', async () => {
+    await accepting(() => gotoWorld(page, { fresh: 'gtoolkit' }));
+    await waitState('running', 180000);
+    const gtWin = p => p.windows.find(w => w.label === 'Glamorous Toolkit');
+    const p = await probe('the Glamorous Toolkit window', gtWin, 120000);
+    const b = gtWin(p).bounds;
+    const inner = [b[0] + 10, b[1] + 40, b[2] - 10, b[3] - 10];
+    let light = 0, total = 0, colours = new Set();
+    for (const t0 = Date.now(); Date.now() - t0 < 45000; await page.waitForTimeout(500)) {
+      const shot = await shoot();
+      light = 0; total = 0; colours = new Set();
+      for (let y = inner[1]; y < inner[3]; y += 2) for (let x = inner[0]; x < inner[2]; x += 2) {
+        const i = (y * shot.width + x) * 4, [r, g, bl] = [shot.data[i], shot.data[i + 1], shot.data[i + 2]];
+        total++;
+        if (r > 220 && g > 220 && bl > 220) light++;
+        colours.add((r << 16) | (g << 8) | bl);
+      }
+      if (light > total / 2 && colours.size > 20) break;
+    }
+    assert(light > total / 2 && colours.size > 20,
+           `the Glamorous Toolkit window: ${light} light pixels of ${total}, ${colours.size} colours`);
+    console.log(`  # Glamorous Toolkit window: ${light} light pixels of ${total}, ${colours.size} colours`);
+
+    // Open Browse > Playground, edit with Backspace, select with Shift+ArrowLeft,
+    // and InspectIt with Ctrl+G: verifies PharoGToolkit-Web keyboard handling and
+    // PharoGToolkitParagraph editing/selection/evaluation in Chromium.
+    await click(center(p.menubar.find(i => i.label === 'Browse').bounds));
+    const menuP = await probe('the Browse menu (gtoolkit)', q => menuItem(q, 'Playground'), 30000);
+    await click(center(menuItem(menuP, 'Playground').bounds));
+    const pgWin = q => q.windows.find(w => w.label === 'Playground');
+    const pgP = await probe('the Glamorous Toolkit Playground window', q => pgWin(q) && q.menus.length === 0, 45000);
+    const pb = pgWin(pgP).bounds;
+    // Focus the snippet editor in the left pane of GT Playground
+    await click([pb[0] + 100, pb[1] + 180]);
+    await page.waitForTimeout(400);
+    await page.keyboard.type('10 + 3299', { delay: 25 });
+    await page.waitForTimeout(300);
+    await page.keyboard.press('Backspace');
+    await page.waitForTimeout(150);
+    await page.keyboard.press('Backspace');
+    await page.waitForTimeout(200);
+    await page.keyboard.down('Shift');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.up('Shift');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.down('Control');
+    await page.keyboard.press('g');
+    await page.keyboard.up('Control');
+    // The right half of GT Playground opens the live Inspector pane (white card with dark text)
+    const rightPane = [Math.round((pb[0] + pb[2]) / 2) + 30, pb[1] + 120, pb[2] - 30, pb[3] - 40];
+    let rLight = 0, rTotal = 0, rColours = new Set();
+    for (const t0 = Date.now(); Date.now() - t0 < 20000; await page.waitForTimeout(400)) {
+      const shot = await shoot();
+      rLight = 0; rTotal = 0; rColours = new Set();
+      for (let y = rightPane[1]; y < rightPane[3]; y += 2) for (let x = rightPane[0]; x < rightPane[2]; x += 2) {
+        const i = (y * shot.width + x) * 4, [r, g, bl] = [shot.data[i], shot.data[i + 1], shot.data[i + 2]];
+        rTotal++;
+        if (r > 245 && g > 245 && bl > 245) rLight++;
+        rColours.add((r << 16) | (g << 8) | bl);
+      }
+      if (rLight > rTotal / 3 && rColours.size > 10) break;
+    }
+    const afterP = await probe('after Ctrl+G InspectIt', () => true, 15000);
+    assert(!afterP.debugger, 'unexpected debugger after GT Playground InspectIt: ' + JSON.stringify(afterP.debugger));
+    assert(rLight > rTotal / 3 && rColours.size > 10,
+           `GT Playground Inspector pane did not paint: ${rLight}/${rTotal} white, ${rColours.size} colours`);
+    console.log(`  # GT Playground InspectIt pane: ${rLight}/${rTotal} white, ${rColours.size} colours`);
+  });
+
   await check('no worker warned of an engine error or an exception of the display', async () => {
     assert(!diag.length, diag.slice(0, 5).join(' | '));
   });
