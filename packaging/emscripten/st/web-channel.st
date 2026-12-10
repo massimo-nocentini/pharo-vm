@@ -657,6 +657,44 @@ maxTerminators
 	^ 32! !
 
 !WebChannel class methodsFor: 'running'!
+liveTerminatorCount
+
+	| count |
+	Terminators ifNil: [ ^ 0 ].
+	count := 0.
+	1 to: Terminators size do: [ :i |
+		| p |
+		p := Terminators at: i.
+		(p isNil or: [ p isTerminated ])
+			ifTrue: [ p ifNotNil: [ Terminators at: i put: nil ] ]
+			ifFalse: [ count := count + 1 ] ].
+	^ count! !
+
+!WebChannel class methodsFor: 'running'!
+recordTerminator: aProcess
+	"Track aProcess weakly in Terminators so hanging cleanups on unreachable semaphores stay
+	 collectable (matching Owned's weak ownership) while live stuck terminators are bounded."
+
+	| slot |
+	(Terminators isNil or: [ Terminators size < self maxTerminators ]) ifTrue: [
+		Terminators := WeakArray new: self maxTerminators ].
+	slot := 0.
+	1 to: Terminators size do: [ :i |
+		| p |
+		p := Terminators at: i.
+		(p isNil or: [ p isTerminated ]) ifTrue: [
+			p ifNotNil: [ Terminators at: i put: nil ].
+			slot = 0 ifTrue: [ slot := i ] ] ].
+	slot > 0 ifTrue: [ Terminators at: slot put: aProcess ]! !
+
+!WebChannel class methodsFor: 'running'!
+forgetTerminator: aProcess
+
+	Terminators ifNil: [ ^ self ].
+	1 to: Terminators size do: [ :i |
+		(Terminators at: i) == aProcess ifTrue: [ Terminators at: i put: nil ] ]! !
+
+!WebChannel class methodsFor: 'running'!
 terminateLater: aProcess ownedAt: anIndex
 
 	^ self terminateLater: aProcess ownedAt: anIndex isVM: (self isVMOriginProcess: aProcess)! !
@@ -671,9 +709,7 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 
 	| terminator index isVM |
 	isVM := aBoolean or: [ self isVMOriginProcess: aProcess ].
-	Terminators := (Terminators ifNil: [ OrderedCollection new ])
-		reject: [ :p | p isNil or: [ p isTerminated ] ].
-	Terminators size >= self maxTerminators ifTrue: [
+	self liveTerminatorCount >= self maxTerminators ifTrue: [
 		(aProcess isTerminated not and: [ aProcess ~~ Processor activeProcess ]) ifTrue: [
 			aProcess suspend ].
 		PendingTerminations ifNil: [ PendingTerminations := OrderedCollection new ].
@@ -695,16 +731,14 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 				aProcess suspend ].
 			^ self ] ].
 	index := self own: terminator.
-	Terminators addLast: terminator.
+	self recordTerminator: terminator.
 	terminator resume! !
 
 !WebChannel class methodsFor: 'running'!
 drainPendingTerminations
 
 	PendingTerminations ifNil: [ ^ self ].
-	Terminators := (Terminators ifNil: [ OrderedCollection new ])
-		reject: [ :p | p isNil or: [ p isTerminated ] ].
-	[ Terminators size < self maxTerminators and: [ PendingTerminations notEmpty ] ] whileTrue: [
+	[ self liveTerminatorCount < self maxTerminators and: [ PendingTerminations notEmpty ] ] whileTrue: [
 		| entry proc ownedIdx isVM |
 		entry := PendingTerminations removeFirst.
 		proc := entry at: 1.
@@ -1175,7 +1209,7 @@ takeFinished
 			ifTrue: [
 				self disown: (item at: 1) at: (item at: 2).
 				self disown: (item at: 3) at: (item at: 4).
-				Terminators ifNotNil: [ :ts | ts remove: (item at: 1) ifAbsent: [ nil ] ].
+				self forgetTerminator: (item at: 1).
 				(item size >= 5 and: [ (item at: 5) == true ]) ifTrue: [
 					self untrackVMOriginProcess: (item at: 1).
 					self untrackVMOriginProcess: (item at: 3) ].
