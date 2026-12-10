@@ -984,6 +984,20 @@ isFinalizerRegistrarActive
 	^ state ~~ #terminated and: [ state ~~ #suspended ]! !
 
 !WebJS class methodsFor: 'running'!
+isFinalizerFlusherActive
+
+	| flusher state |
+	FinalizerFlushSemaphore ifNil: [ ^ false ].
+	flusher := FinalizerFlusher.
+	(flusher isNil or: [ (state := flusher state) == #terminated ]) ifTrue: [
+		(OpenSession == Smalltalk session and: [ EventSemaphore notNil ]) ifFalse: [ ^ false ].
+		self ensureFinalizerRegistrar.
+		flusher := FinalizerFlusher.
+		flusher ifNil: [ ^ false ].
+		state := flusher state ].
+	^ state ~~ #terminated and: [ state ~~ #suspended ]! !
+
+!WebJS class methodsFor: 'running'!
 runFinalizerRegistrar
 
 	| me |
@@ -1009,7 +1023,7 @@ runFinalizerFlusher
 	[ [ FinalizerFlusher == me ] whileTrue: [
 		FinalizerFlushSemaphore consumeAllSignals.
 		FinalizerFlushSignalled := false.
-		(FinalizerPending notNil and: [ FinalizerPending > 0 ]) ifTrue: [
+		(FinalizerQueue notNil and: [ FinalizerQueue isEmpty not ]) ifTrue: [
 			self isFinalizerRegistrarActive
 				ifTrue: [ FinalizerSemaphore signal ]
 				ifFalse: [ self drainFinalizerQueue ] ].
@@ -1028,6 +1042,7 @@ drainFinalizerQueue
 	FinalizerQueue ifNil: [ ^ self ].
 	[
 		| batch |
+		FinalizerPending := 0.
 		[ ] ensure: [
 			batch := FinalizerQueue nextOrNil.
 			batch ifNotNil: [
@@ -1037,8 +1052,7 @@ drainFinalizerQueue
 						ifFalse: [ batch registerFinalizerUnchecked ] ]
 					on: Error
 					do: [ :e | self reportError: e ] ] ].
-		batch notNil ] whileTrue.
-	FinalizerPending := 0! !
+		batch notNil ] whileTrue! !
 
 !WebJS class methodsFor: 'running'!
 enqueueFinalizerObject: aJSObject
@@ -1046,12 +1060,11 @@ enqueueFinalizerObject: aJSObject
 	FinalizerFlushSignalled == true ifTrue: [
 		FinalizerQueue nextPut: aJSObject.
 		FinalizerPending := (FinalizerPending ifNil: [ 0 ]) + 1.
-		FinalizerPending >= 64 ifTrue: [
+		(FinalizerPending >= 64 or: [ FinalizerFlusher isNil or: [ FinalizerFlusher isSuspended ] ]) ifTrue: [
+			FinalizerFlushSignalled := false.
 			self isFinalizerRegistrarActive
 				ifTrue: [ FinalizerSemaphore signal ]
-				ifFalse: [
-					FinalizerFlushSignalled := false.
-					self drainFinalizerQueue ] ].
+				ifFalse: [ self drainFinalizerQueue ] ].
 		^ self ].
 	self isFinalizerRegistrarActive
 		ifTrue: [
@@ -1060,7 +1073,7 @@ enqueueFinalizerObject: aJSObject
 			FinalizerPending >= 64
 				ifTrue: [ FinalizerSemaphore signal ]
 				ifFalse: [
-					(FinalizerFlushSemaphore notNil and: [ FinalizerFlusher notNil and: [ FinalizerFlusher isTerminated not ] ])
+					self isFinalizerFlusherActive
 						ifTrue: [
 							FinalizerFlushSignalled := true.
 							FinalizerFlushSemaphore signal ]
@@ -1078,12 +1091,11 @@ enqueueFinalizerBatch: aCollection
 	FinalizerFlushSignalled == true ifTrue: [
 		FinalizerQueue nextPut: arr.
 		FinalizerPending := (FinalizerPending ifNil: [ 0 ]) + n.
-		FinalizerPending >= 64 ifTrue: [
+		(FinalizerPending >= 64 or: [ FinalizerFlusher isNil or: [ FinalizerFlusher isSuspended ] ]) ifTrue: [
+			FinalizerFlushSignalled := false.
 			self isFinalizerRegistrarActive
 				ifTrue: [ FinalizerSemaphore signal ]
-				ifFalse: [
-					FinalizerFlushSignalled := false.
-					self drainFinalizerQueue ] ].
+				ifFalse: [ self drainFinalizerQueue ] ].
 		^ self ].
 	self isFinalizerRegistrarActive
 		ifTrue: [
@@ -1092,7 +1104,7 @@ enqueueFinalizerBatch: aCollection
 			FinalizerPending >= 64
 				ifTrue: [ FinalizerSemaphore signal ]
 				ifFalse: [
-					(FinalizerFlushSemaphore notNil and: [ FinalizerFlusher notNil and: [ FinalizerFlusher isTerminated not ] ])
+					self isFinalizerFlusherActive
 						ifTrue: [
 							FinalizerFlushSignalled := true.
 							FinalizerFlushSemaphore signal ]

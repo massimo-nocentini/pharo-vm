@@ -618,6 +618,7 @@ retire
 	 ends its call, sees another dispatcher, and ends (see dispatchOn:)"
 
 	| dispatcher |
+	self resyncVMOriginProcesses.
 	dispatcher := Dispatcher.
 	Dispatcher := nil.
 	(dispatcher notNil and: [ dispatcher ~~ Processor activeProcess and: [ (self isSaving: dispatcher) not ] ])
@@ -641,13 +642,20 @@ forgetCalls
 	Finished := WaitfreeQueue new.
 	self resyncVMOriginProcesses.
 	"(Owned stays: the processes of before post their ends to the new Finished)"
-	calls ifNil: [ ^ self ].
-	calls do: [ :call |
-		call state: #forgotten.
-		call discard.
-		call process ifNotNil: [ :process |
-			(process == Processor activeProcess or: [ call origin ~= #vm and: [ self isSaving: process ] ])
-				ifFalse: [ self terminateLater: process ownedAt: call ownedAt isVM: call origin == #vm ] ] ]! !
+	calls ifNotNil: [
+		calls do: [ :call |
+			call state: #forgotten.
+			call discard.
+			call process ifNotNil: [ :process |
+				(process == Processor activeProcess or: [ call origin ~= #vm and: [ self isSaving: process ] ])
+					ifFalse: [ self terminateLater: process ownedAt: call ownedAt isVM: call origin == #vm ] ] ] ].
+	self drainPendingTerminations! !
+
+!WebChannel class methodsFor: 'running'!
+maxVMOriginSlots
+	"Capacity of the C-owned WebJSPlugin #vm tracking table (VM_ORIGIN_MAX)."
+
+	^ 512! !
 
 !WebChannel class methodsFor: 'running'!
 maxTerminators
@@ -655,6 +663,23 @@ maxTerminators
 	 processes or exhaust the C #vm tracking table unboundedly."
 
 	^ 32! !
+
+!WebChannel class methodsFor: 'running'!
+maxVMCallSlots
+	"Reserve maxTerminators slots in the C #vm table so cancelling max concurrent #vm calls
+	 can always track its cancel terminators and drain cleanly without deadlocking."
+
+	^ self maxVMOriginSlots - self maxTerminators! !
+
+!WebChannel class methodsFor: 'running'!
+isLiveTerminator: aProcess
+
+	Terminators ifNil: [ ^ false ].
+	1 to: Terminators size do: [ :i |
+		| p |
+		p := Terminators at: i.
+		(p == aProcess and: [ p isTerminated not ]) ifTrue: [ ^ true ] ].
+	^ false! !
 
 !WebChannel class methodsFor: 'running'!
 liveTerminatorCount
@@ -700,6 +725,29 @@ terminateLater: aProcess ownedAt: anIndex
 	^ self terminateLater: aProcess ownedAt: anIndex isVM: (self isVMOriginProcess: aProcess)! !
 
 !WebChannel class methodsFor: 'running'!
+queuePendingTermination: aProcess ownedAt: anIndex isVM: isVM
+
+	(aProcess isTerminated not and: [ aProcess ~~ Processor activeProcess ]) ifTrue: [
+		aProcess suspend ].
+	PendingTerminations ifNil: [ PendingTerminations := OrderedCollection new ].
+	PendingTerminations size < 512 ifTrue: [
+		PendingTerminations addLast: { aProcess. anIndex. isVM }.
+		^ self ].
+	isVM ifTrue: [
+		| evictIdx |
+		evictIdx := 0.
+		1 to: PendingTerminations size do: [ :i |
+			(evictIdx = 0 and: [ ((PendingTerminations at: i) at: 3) ~= true ]) ifTrue: [
+				evictIdx := i ] ].
+		evictIdx > 0 ifTrue: [
+			| old |
+			old := PendingTerminations removeAt: evictIdx.
+			self disown: (old at: 1) at: (old at: 2).
+			PendingTerminations addLast: { aProcess. anIndex. true } ].
+		^ self ].
+	self disown: aProcess at: anIndex! !
+
+!WebChannel class methodsFor: 'running'!
 terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 	"Terminate aProcess, whose slot in Owned is anIndex (or nil), from a process of its own at
 	 userSchedulingPriority: its unwind blocks run there, never in the dispatcher (nor in the
@@ -710,13 +758,7 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 	| terminator index isVM |
 	isVM := aBoolean or: [ self isVMOriginProcess: aProcess ].
 	self liveTerminatorCount >= self maxTerminators ifTrue: [
-		(aProcess isTerminated not and: [ aProcess ~~ Processor activeProcess ]) ifTrue: [
-			aProcess suspend ].
-		PendingTerminations ifNil: [ PendingTerminations := OrderedCollection new ].
-		PendingTerminations size < 512
-			ifTrue: [ PendingTerminations addLast: { aProcess. anIndex. isVM } ]
-			ifFalse: [ isVM ifFalse: [ self disown: aProcess at: anIndex ] ].
-		^ self ].
+		^ self queuePendingTermination: aProcess ownedAt: anIndex isVM: isVM ].
 	terminator := [
 		[ aProcess isTerminated ifFalse: [ aProcess terminate ] ]
 			ensure: [
@@ -725,11 +767,9 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel cancel'.
 	isVM ifTrue: [
-		(self trackVMOriginProcess: terminator) ifFalse: [
+		(self trackVMOriginProcess: terminator forTerminator: true) ifFalse: [
 			terminator terminate.
-			(aProcess isTerminated not and: [ aProcess ~~ Processor activeProcess ]) ifTrue: [
-				aProcess suspend ].
-			^ self ] ].
+			^ self queuePendingTermination: aProcess ownedAt: anIndex isVM: true ] ].
 	index := self own: terminator.
 	self recordTerminator: terminator.
 	terminator resume! !
@@ -737,9 +777,12 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 !WebChannel class methodsFor: 'running'!
 drainPendingTerminations
 
-	PendingTerminations ifNil: [ ^ self ].
-	[ self liveTerminatorCount < self maxTerminators and: [ PendingTerminations notEmpty ] ] whileTrue: [
+	| remaining |
+	(PendingTerminations isNil or: [ PendingTerminations isEmpty ]) ifTrue: [ ^ self ].
+	remaining := PendingTerminations size.
+	[ remaining > 0 and: [ self liveTerminatorCount < self maxTerminators and: [ PendingTerminations notEmpty ] ] ] whileTrue: [
 		| entry proc ownedIdx isVM |
+		remaining := remaining - 1.
 		entry := PendingTerminations removeFirst.
 		proc := entry at: 1.
 		ownedIdx := entry at: 2.
@@ -917,6 +960,14 @@ resyncVMOriginProcesses
 
 !WebChannel class methodsFor: 'running'!
 trackVMOriginProcess: aProcess
+	"Track a #vm call process in both VMOriginProcesses and the C-owned WebJSPlugin slot table.
+	 Reserves maxTerminators slots for cancel terminators so cancelling max concurrent #vm calls
+	 never deadlocks; answers false (fail closed) when at capacity."
+
+	^ self trackVMOriginProcess: aProcess forTerminator: false! !
+
+!WebChannel class methodsFor: 'running'!
+trackVMOriginProcess: aProcess forTerminator: isTerminator
 	"Track aProcess in both VMOriginProcesses and the C-owned WebJSPlugin slot table.
 	 Answers true iff tracking succeeded; fails closed (answers false) when the C table is
 	 full or refuses tracking."
@@ -931,11 +982,18 @@ trackVMOriginProcess: aProcess
 				ifTrue: [ each ifNotNil: [ dead add: each ] ]
 				ifFalse: [ alive add: each ] ].
 		dead do: [ :each | self primUntrackVMOrigin: each ].
-		ok := (self primTrackVMOrigin: aProcess) == true.
-		ok ifTrue: [
-			(alive identityIncludes: aProcess) ifFalse: [ alive add: aProcess ] ].
-		VMOriginProcesses := alive asArray.
-		ok ]! !
+		(isTerminator not
+			and: [ (alive identityIncludes: aProcess) not
+			and: [ (alive count: [ :each | (self isLiveTerminator: each) not ]) >= self maxVMCallSlots ] ])
+			ifTrue: [
+				VMOriginProcesses := alive asArray.
+				false ]
+			ifFalse: [
+				ok := (self primTrackVMOrigin: aProcess) == true.
+				ok ifTrue: [
+					(alive identityIncludes: aProcess) ifFalse: [ alive add: aProcess ] ].
+				VMOriginProcesses := alive asArray.
+				ok ] ]! !
 
 !WebChannel class methodsFor: 'running'!
 untrackVMOriginProcess: aProcess
@@ -1183,6 +1241,7 @@ drain: me
 	[	self safely: [ self takeFinished ].
 		Dispatcher == me and: [ (record := self primNext: false) notNil ] ] whileTrue: [
 			record == #retry ifFalse: [ self safely: [ self take: record ] ] ].
+	self safely: [ self drainPendingTerminations ].
 	self safely: [ self launchWaiting ]! !
 
 !WebChannel class methodsFor: 'dispatching'!

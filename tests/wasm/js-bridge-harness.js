@@ -1828,6 +1828,36 @@ async function main() {
         assert.equal(evAfter[1], 'r4-sb', '1-arg listener still read lazy currentTarget snapshot: ' + JSON.stringify(evAfter));
         assert.ok(vmReg.bridge.droppedEventCount <= 20, 'minimal/zero dropped clicks with suspended FinalizerRegistrar: ' + vmReg.bridge.droppedEventCount);
         assert.ok(evAfter[2] < 50, 'handles freed cleanly while FinalizerRegistrar was suspended: ' + evAfter[2]);
+
+        // Suspended FinalizerFlusher (both pre-suspend and mid-batch suspend) must not strand <64 handles
+        const flusherRes = await vmReg.call('eval', `
+          | q1 h1 q2 h2 |
+          (WebJS classPool at: #FinalizerRegistrar) resume.
+          (WebJS classPool at: #FinalizerSemaphore) signal.
+          (Smalltalk at: #R4SB) removeAllListeners; release.
+          Smalltalk at: #R4SB put: nil.
+          (Delay forMilliseconds: 50) wait.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          (WebJS classPool at: #FinalizerFlusher) suspend.
+          25 timesRepeat: [ JSObject document createElement: 'p' ].
+          (Delay forMilliseconds: 50) wait.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          q1 := (WebJS classPool at: #FinalizerQueue) size.
+          h1 := WebJS handleCount.
+          (WebJS classPool at: #FinalizerFlusher) resume.
+          (WebJS classPool at: #FinalizerFlushSemaphore) signal.
+          (Delay forMilliseconds: 50) wait.
+          JSObject document createElement: 'p'.
+          (WebJS classPool at: #FinalizerFlusher) suspend.
+          20 timesRepeat: [ JSObject document createElement: 'p' ].
+          (Delay forMilliseconds: 50) wait.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ].
+          q2 := (WebJS classPool at: #FinalizerQueue) size.
+          h2 := WebJS handleCount.
+          (WebJS classPool at: #FinalizerFlusher) resume.
+          { q1. h1. q2. h2 }
+        `);
+        assert.deepEqual(flusherRes, [0, 0, 0, 0], 'suspended FinalizerFlusher (pre & mid-batch) stranded 0 handles: ' + JSON.stringify(flusherRes));
       } finally {
         vmReg.dispose();
       }
@@ -1915,7 +1945,7 @@ async function main() {
         for (let i = 0; i < 60; i++) {
           await new Promise(r => setTimeout(r, 100));
           const n = await vmSec.call('eval', '(WebChannel classPool at: #VMOriginProcesses) size');
-          if (n >= 512) break;
+          if (n >= 480) break;
         }
         await vmSec.call('eval', '530 timesRepeat: [ (Smalltalk at: #R4Gate) signal ]. true');
         const slotRes = await Promise.all(slotCalls);
@@ -1923,6 +1953,23 @@ async function main() {
         const secCount = slotRes.filter(x => x === 'WebJSSecurityError').length;
         assert.ok(busyCount >= 18 && secCount + busyCount === 530, `slots fail-closed: sec=${secCount} busy=${busyCount}`);
         assert.equal(secEffects, 0, '530 concurrent #vm raw calls ran 0 JS side effects');
+
+        // 4a-bis. cancelling all maxVMCallSlots (480) concurrent #vm calls must drain cleanly (no terminator slot deadlock)
+        await vmSec.call('eval', 'Smalltalk at: #R4Gate put: Semaphore new. true');
+        const maxCancelCalls = [];
+        for (let i = 0; i < 480; i++) {
+          maxCancelCalls.push(vmSec.call('r4-blk', i, { origin: 'vm', timeoutMs: 800 }).catch(e => e.name));
+        }
+        await Promise.all(maxCancelCalls);
+        await new Promise(r => setTimeout(r, 500));
+        const afterMaxCancel = await vmSec.call('eval', `
+          { (WebChannel classPool at: #VMOriginProcesses) size.
+            ((WebChannel classPool at: #PendingTerminations) ifNil: [ #() ]) size }
+        `);
+        assert.deepEqual(afterMaxCancel, [0, 0], 'cancelling all 480 concurrent #vm calls drained without deadlock: ' + JSON.stringify(afterMaxCancel));
+        const afterCancelRaw = await vmSec.call('r4-raw', 0, { origin: 'vm' }).catch(e => 'REJECT:' + e.name);
+        assert.equal(afterCancelRaw, 'WebJSSecurityError', 'fresh #vm call works (not BusyError deadlock) after cancelling 480 calls');
+        assert.equal(secEffects, 0, 'fresh #vm raw call still blocked with 0 JS side effects');
 
         // 4b. stuck: 270 cancelled stuck #vm calls -> terminators bounded (<=32), fresh #vm calls run 0 JS side effects
         for (let k = 0; k < 270; k += 50) {
@@ -1944,9 +1991,34 @@ async function main() {
         }
         assert.equal(secEffects, 0, 'fresh #vm raw calls after 270 stuck calls ran 0 JS side effects');
 
-        // 4c. snapshot: #vm #fork saves image -> reload -> 0 JS side effects from resumed #vm process
+        // 4b-bis. GC-collected stuck #page terminators must drain PendingTerminations without stranding
         await vmSec.call('eval', '600 timesRepeat: [ (Smalltalk at: #R4Gate2) signal ]. true');
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 250));
+        await vmSec.call('eval', `
+          Smalltalk at: #R4PageCleanRan put: 0.
+          Smalltalk at: #R4PageHangSem put: Semaphore new.
+          WebChannel at: 'r4-page-hang' mode: #fork origins: #(#page) put: [ :a | [ Semaphore new wait ] ensure: [ (Smalltalk at: #R4PageHangSem) wait ] ].
+          WebChannel at: 'r4-page-clean' mode: #fork origins: #(#page) put: [ :a | [ Semaphore new wait ] ensure: [ Smalltalk at: #R4PageCleanRan put: (Smalltalk at: #R4PageCleanRan) + 1 ] ].
+          true
+        `);
+        const pHangs = [];
+        for (let i = 0; i < 32; i++) pHangs.push(vmSec.call('r4-page-hang', i, { timeoutMs: 120 }).catch(e => e.name));
+        await Promise.all(pHangs);
+        await new Promise(r => setTimeout(r, 120));
+        const pCleans = [];
+        for (let i = 0; i < 5; i++) pCleans.push(vmSec.call('r4-page-clean', i, { timeoutMs: 120 }).catch(e => e.name));
+        await Promise.all(pCleans);
+        await new Promise(r => setTimeout(r, 120));
+        await vmSec.call('eval', 'Smalltalk at: #R4PageHangSem put: nil. 4 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 40) wait ]. true');
+        await new Promise(r => setTimeout(r, 250));
+        const afterPageGC = await vmSec.call('eval', `
+          { WebChannel liveTerminatorCount.
+            ((WebChannel classPool at: #PendingTerminations) ifNil: [ #() ]) size.
+            Smalltalk at: #R4PageCleanRan }
+        `);
+        assert.deepEqual(afterPageGC, [0, 0, 5], 'GC-freed terminators drained PendingTerminations cleanly: ' + JSON.stringify(afterPageGC));
+
+        // 4c. snapshot: #vm #fork saves image -> reload -> 0 JS side effects from resumed #vm process
         const imgPath = await vmSec.call('eval', 'Smalltalk imagePath');
         const snapAns = await vmSec.call('r4-snap', null, { origin: 'vm', timeoutMs: 60000 }).catch(e => 'REJECT:' + e.name);
         assert.equal(secEffects, 0, 'snapshot session 1 ran 0 JS side effects (ans=' + snapAns + ')');
