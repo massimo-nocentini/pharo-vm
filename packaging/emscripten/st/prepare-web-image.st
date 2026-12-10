@@ -134,7 +134,8 @@ channel := (stDir / 'web-channel.st') binaryReadStreamDo: [ :stream | stream upT
 "The main-thread JS/DOM bridge (web-js.st of <st dir>), compiled into the image with the
  stamp of its text (like web-channel.st): main-thread PharoEmbed boots then skip filing it
  in when the stamp matches.  In worker pages and the CLI, host/web-js.js is not attached so
- WebJS startUp: is a fast no-op and every primitive still fails with PrimErrUnsupported"
+ WebJS startUp: is a fast no-op, primitiveJSInvoke fails with PrimErrUnsupported
+ (WebJSUnavailableError), and lifecycle/cleanup primitives are false/nil no-ops"
 js := (stDir / 'web-js.st') binaryReadStreamDo: [ :stream | stream upToEnd ].
 (CodeImporter fileStream: js utf8Decoded readStream) parseChunks; evaluate.
 (Smalltalk at: #WebJS) stamp: js.

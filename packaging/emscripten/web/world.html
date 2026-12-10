@@ -144,7 +144,8 @@ button { font: inherit; color: inherit; }
 .top {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
   min-width: 0;
   padding: 10px 0 8px;
 }
@@ -161,13 +162,14 @@ button { font: inherit; color: inherit; }
 .brand h1 img { display: block; height: 24px; width: auto; }
 .top .grow { flex: 1; min-width: 0; }
 
-.toolbar { display: flex; gap: 4px; min-width: 0; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .toolbar .sep { width: 1px; margin: 6px 4px; background: var(--border); }
 .btn {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   gap: 6px;
   min-height: 34px;
   padding: 0 11px;
@@ -398,18 +400,26 @@ button { font: inherit; color: inherit; }
 .dialog .about { margin: 2px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--muted); }
 .dialog .actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 
-@media (max-width: 760px) {
+@media (max-width: 1400px) {
+  .top { gap: 4px 8px; }
+  .toolbar .btn { padding: 0 9px; }
+  .btn.embed .exp { display: none; }
+}
+@media (max-width: 1240px) {
+  .toolbar .label { display: none; }
+  .toolbar .btn { padding: 0 9px; }
+}
+@media (max-width: 840px) {
   .brand h1 img { height: 20px; }
   .toolbar .label, .top .label { display: none; }
   .toolbar .btn, .top .btn { padding: 0 9px; }
 }
 /* too narrow for one row: the toolbar moves down to a row of its own */
-@media (max-width: 560px) {
-  .top { flex-wrap: wrap; row-gap: 4px; }
-  .toolbar { order: 3; flex: 1 1 100%; flex-wrap: wrap; }
+@media (max-width: 700px) {
+  .toolbar { order: 3; flex: 1 1 100%; }
 }
 @media (max-width: 380px) {
-  .top { gap: 6px; }
+  .top { gap: 4px 6px; }
   .toolbar { gap: 2px; }
   .toolbar .sep { margin: 6px 1px; }
   .toolbar .btn, .top .btn { padding: 0 7px; min-height: 32px; }

@@ -147,12 +147,6 @@ jsName: aString
 
 	jsName := aString! !
 
-!WebJSHandleError methodsFor: 'testing'!
-isHandleTableFull
-	"Answer true when this error was raised before executing JS because the handle table was full."
-
-	^ self jsName = 'WebJSHandleFullError'! !
-
 !WebJSUndefined class methodsFor: 'accessing'!
 uniqueInstance
 
@@ -1126,54 +1120,43 @@ registerStartUp
 		SessionManager default registerUserClassNamed: self name ]! !
 
 !WebJS class methodsFor: 'system startup'!
+resetSessionState
+	"Clear transient bridge state without allocating when no bridge session should start yet
+	 (worker/CLI mode, or main-thread startup deferred to PHARO_WEB_JS_BOOT)."
+
+	Epoch := nil.
+	OpenSession := nil.
+	Dispatcher ifNotNil: [ self retire ].
+	(FinalizerRegistrar notNil or: [ FinalizerFlusher notNil ]) ifTrue: [
+		self retireFinalizerRegistrar ].
+	EventSemaphore ifNotNil: [ :old |
+		EventSemaphore := nil.
+		Smalltalk unregisterExternalObject: old ].
+	Listeners ifNotNil: [ :dict |
+		dict isEmpty ifFalse: [
+			dict valuesDo: [ :l |
+				l markRemoved.
+				l terminateWorker ] ].
+		Listeners := nil ].
+	PendingEventCount := 0.
+	Backpressured := false.
+	SyncFullGCLastAt := nil.
+	SyncFullGCBackoffMs := 250.
+	SyncFullGCBackedOff := false! !
+
+!WebJS class methodsFor: 'system startup'!
 startUp: isImageStarting
 
 	isImageStarting ifFalse: [ ^ self ].
 	self primIsAvailable ifFalse: [
-		Epoch := nil.
-		OpenSession := nil.
-		Dispatcher ifNotNil: [ self retire ].
-		(FinalizerRegistrar notNil or: [ FinalizerFlusher notNil ]) ifTrue: [
-			self retireFinalizerRegistrar ].
-		EventSemaphore ifNotNil: [ :old |
-			EventSemaphore := nil.
-			Smalltalk unregisterExternalObject: old ].
-		Listeners ifNotNil: [ :dict |
-			dict isEmpty ifFalse: [
-				dict valuesDo: [ :l |
-					l markRemoved.
-					l terminateWorker ] ].
-			Listeners := nil ].
-		PendingEventCount := 0.
-		Backpressured := false.
-		SyncFullGCLastAt := nil.
-		SyncFullGCBackoffMs := 250.
-		SyncFullGCBackedOff := false.
+		self resetSessionState.
 		^ self ].
 	self checkOrigin.
 	([ OSEnvironment current at: 'PHARO_WEB_JS_BOOT' ifAbsent: [ nil ] ]
 		on: Error
 		do: [ :e | e return: nil ])
 		ifNotNil: [
-			Epoch := nil.
-			OpenSession := nil.
-			Dispatcher ifNotNil: [ self retire ].
-			(FinalizerRegistrar notNil or: [ FinalizerFlusher notNil ]) ifTrue: [
-				self retireFinalizerRegistrar ].
-			EventSemaphore ifNotNil: [ :old |
-				EventSemaphore := nil.
-				Smalltalk unregisterExternalObject: old ].
-			Listeners ifNotNil: [ :dict |
-				dict isEmpty ifFalse: [
-					dict valuesDo: [ :l |
-						l markRemoved.
-						l terminateWorker ] ].
-				Listeners := nil ].
-			PendingEventCount := 0.
-			Backpressured := false.
-			SyncFullGCLastAt := nil.
-			SyncFullGCBackoffMs := 250.
-			SyncFullGCBackedOff := false.
+			self resetSessionState.
 			^ self ].
 	self start! !
 
@@ -1183,12 +1166,17 @@ shutDown: quitting! !
 !WebJS class methodsFor: 'loading'!
 load: aPath
 	"Quiet stamp-check loader (matching WebChannel): returns true when the image already has
-	 this version of web-js.st and only needs WebJS boot; false when it must be filed in."
+	 this version of web-js.st and only needs WebJS boot; false when it must be filed in.
+	 If aPath cannot be read, report the error and still boot the version already in the image."
 
 	| bytes |
-	bytes := [ self bytesOfFile: aPath ] on: Error do: [ :error | error return: nil ].
-	bytes ifNil: [ ^ true ].
-	(self isStamped: bytes) ifFalse: [ ^ false ].
+	bytes := [ self bytesOfFile: aPath ]
+		on: Error
+		do: [ :error |
+			self reportError: error.
+			error return: nil ].
+	bytes ifNotNil: [
+		(self isStamped: bytes) ifFalse: [ ^ false ] ].
 	[ self boot ] on: Error do: [ :error | self reportError: error ].
 	^ true! !
 
@@ -1674,16 +1662,11 @@ invokeRequest: aByteArray
 	^ self invokeRequestChecked: aByteArray! !
 
 !WebJS class methodsFor: 'protocol'!
-isHandleFullResult: aTuple
-
-	^ aTuple first == #error
-		and: [ (aTuple at: 2) = 2
-		and: [ (aTuple at: 3) = 'WebJSHandleFullError' ] ]! !
-
-!WebJS class methodsFor: 'protocol'!
 shouldRunSyncFullGC
-	"Throttle synchronous full GC by duty cycle (GC time <= 10% of wall time, clamped
-	 to 250..1000 ms) whenever the previous full GC freed fewer than minDrop handles."
+	"Throttle ineffective full GCs to wait ((gcMs * 10) max: 250) min: 1000 ms whenever
+	 the previous full GC freed fewer than minDrop handles (<= ~10% of wall time while
+	 a full GC takes <= 100 ms; capped at 1 s so recovery happens within ~1 s even if
+	 a full GC is slower, e.g. ~50% for a 1 s GC)."
 
 	| now elapsed backoff |
 	SyncFullGCBackedOff == true ifFalse: [ ^ true ].
@@ -1744,9 +1727,10 @@ dropOverflowToken: aToken
 
 !WebJS class methodsFor: 'protocol'!
 runThrottledSyncFullGC
-	"Run a synchronous full GC, throttle subsequent ineffective full GCs by duty cycle
-	 (GC time <= 10% of wall time, clamped to 250..1000 ms) so tight error loops cannot
-	 freeze the main thread while recovering promptly once handles become garbage.
+	"Run a synchronous full GC and wait ((gcMs * 10) max: 250) min: 1000 ms before the
+	 next ineffective full GC whenever fewer than minDrop handles were freed: <= ~10% of
+	 wall time while a full GC takes <= 100 ms, capped at 1 s so recovery still happens
+	 within about 1 s once handles become garbage (e.g. ~50% for a 1 s GC).
 	 Answers the number of handles freed."
 
 	| beforeHandles afterHandles freed minDrop t0 t1 gcMs |
@@ -1777,24 +1761,13 @@ runThrottledSyncFullGC
 !WebJS class methodsFor: 'protocol'!
 invokeRequestChecked: aByteArray
 	"Execute a binary TLV request lock-free using host-side token-keyed pending replies.
-	 - If the host refuses before executing because the handle table is full
-	   (WebJSHandleFullError, zero side effects ran), drain finalizer registrations, run a
-	   cheap scavenge and retry, falling back to a throttled full GC when handles were freed.
-	 - If a multi-handle reply overflows maxHandles after JS already executed
-	   (WebJSHandleOverflow), the host stashed the JS return value so we GC and finish
-	   encoding via OP_FINISH_OVERFLOW without re-executing the JS side effect."
+	 If a reply needs a handle slot when maxHandles is full (WebJSHandleOverflow), the
+	 host rolled back partial handles and stashed the post-execution JS return value so
+	 we drain finalizer registrations, run a cheap scavenge (falling back to a throttled
+	 full GC), and finish encoding via OP_FINISH_OVERFLOW without re-executing JS."
 
 	| result |
 	result := self invokeRequestOnce: aByteArray.
-	(self isHandleFullResult: result) ifTrue: [
-		self drainFinalizerQueue.
-		Smalltalk garbageCollectMost.
-		Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
-			Processor yield ].
-		result := self invokeRequestOnce: aByteArray.
-		((self isHandleFullResult: result) and: [ self shouldRunSyncFullGC ]) ifTrue: [
-			self runThrottledSyncFullGC > 0 ifTrue: [
-				result := self invokeRequestOnce: aByteArray ] ] ].
 	(self isHandleOverflowResult: result) ifTrue: [
 		| ovTok finished |
 		ovTok := self overflowTokenFrom: result.
@@ -2014,7 +1987,7 @@ handleDecodedReply: aTuple
 	name := aTuple third.
 	message := aTuple fourth.
 	status = 2 ifTrue: [
-		(name = 'WebJSHandleError' or: [ name = 'WebJSHandleFullError' or: [ name = 'WebJSHandleOverflow' ] ]) ifTrue: [
+		(name = 'WebJSHandleError' or: [ name = 'WebJSHandleOverflow' ]) ifTrue: [
 			| msg |
 			msg := name = 'WebJSHandleOverflow'
 				ifTrue: [
@@ -2022,7 +1995,7 @@ handleDecodedReply: aTuple
 					idx := message indexOf: $:.
 					idx > 0 ifTrue: [ message copyFrom: idx + 1 to: message size ] ifFalse: [ message ] ]
 				ifFalse: [ message ].
-			WebJSHandleError signal: msg name: (name = 'WebJSHandleOverflow' ifTrue: [ 'WebJSHandleError' ] ifFalse: [ name ]) ].
+			WebJSHandleError signal: msg name: 'WebJSHandleError' ].
 		name = 'WebJSUnavailableError' ifTrue: [ WebJSUnavailableError signal: message name: name ].
 		name = 'WebJSSecurityError' ifTrue: [ WebJSSecurityError signal: message name: name ].
 		name = 'WebJSProtocolError' ifTrue: [ WebJSProtocolError signal: message name: name ] ].
@@ -2243,8 +2216,9 @@ primitiveSetListenerPaused: listenerId paused: aBoolean
 
 #(primOpen: primInvoke: primCopyReply: primClaimReply primDropReply primRelease:epoch: primNextEvent:controlOnly:
   basicPrimOpen: basicPrimInvoke: basicPrimCopyReply: basicPrimClaimReply basicPrimDropReply basicPrimRelease:epoch: basicPrimNextEvent:controlOnly:
-  primitiveSetVMOriginBox: syncVMOriginBox)
+  primitiveSetVMOriginBox: syncVMOriginBox isHandleFullResult:)
 	do: [ :sel | (WebJS class includesSelector: sel) ifTrue: [ WebJS class removeSelector: sel ] ]!
+(WebJSHandleError includesSelector: #isHandleTableFull) ifTrue: [ WebJSHandleError removeSelector: #isHandleTableFull ]!
 
 ([ OSEnvironment current at: 'PHARO_WEB_JS_BOOT' ifAbsent: [ nil ] ] on: Error do: [ :e | e return: nil ])
 	ifNil: [ [ WebJS boot ] on: Error do: [ :error | WebJS reportError: error ] ]!

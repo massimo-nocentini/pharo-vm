@@ -6,8 +6,9 @@
 // created ONLY when the host explicitly opts in via PharoWebJS.attach(Module,
 // opts) (used by PharoEmbed when bridge: true) or Module.enableWebJS.  Web
 // Workers (Console, World, Notebook) and the node CLI leave Module.webJS unset,
-// so WebJSPlugin primitives see no bridge and fail cleanly with
-// PrimErrUnsupported.
+// so primitiveJSIsAvailable answers false, primitiveJSInvoke fails cleanly with
+// PrimErrUnsupported (primitiveJSCopyReply with PrimErrInappropriate), and
+// lifecycle/cleanup primitives return false / nil as no-ops.
 //
 // Value tags (little-endian binary TLV, shared with st/web-js.st):
 //   0  null                (0 bytes)
@@ -416,13 +417,10 @@ var PharoWebJS = (() => {
       wakeEvents();
     }
 
-    function allocHandle(val, trackList, fullErrorName = 'WebJSHandleError') {
+    function allocHandle(val, trackList) {
       if (handles.size >= maxHandles) {
         maybeRequestGC(true);
-        const msg = fullErrorName === 'WebJSHandleFullError'
-          ? 'JS handle table full (' + maxHandles + ')'
-          : 'JS handle limit (' + maxHandles + ') exceeded';
-        throw new BridgeError(fullErrorName, msg);
+        throw new BridgeError('WebJSHandleError', 'JS handle limit (' + maxHandles + ') exceeded');
       }
       let tries = 0;
       while (handles.has(nextHandleId)) {
@@ -504,7 +502,7 @@ var PharoWebJS = (() => {
       }
     }
 
-    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null, budget = null, fullErrorName = 'WebJSHandleError') {
+    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null, budget = null) {
       if (!budget) {
         budget = {
           values: 0,
@@ -514,7 +512,6 @@ var PharoWebJS = (() => {
           maxHandles: maxReplyHandles,
           maxBytes: maxReplyBytes,
           maxWorkBytes,
-          fullErrorName,
         };
       }
       budget.values++;
@@ -524,7 +521,7 @@ var PharoWebJS = (() => {
 
       function writeHandle(v) {
         if (depth > 0 && budget.handles >= budget.maxHandles) throw BUDGET_EXCEEDED;
-        const id = allocHandle(v, trackList, budget.fullErrorName);
+        const id = allocHandle(v, trackList);
         budget.handles++;
         if (depth > 0) budget.bytesAttempted += 9;
         w.u8(TAG_HANDLE);
@@ -1181,7 +1178,7 @@ var PharoWebJS = (() => {
           w.bytes(res.value);
         } else {
           try {
-            encodeValue(w, res.value, minted, res.forceHandle, 0, null, null, 'WebJSHandleError');
+            encodeValue(w, res.value, minted, res.forceHandle);
             if (res.overflowToken) pendingOverflows.delete(res.overflowToken);
           } catch (encErr) {
             if (encErr instanceof BridgeError && encErr.name === 'WebJSHandleError') {

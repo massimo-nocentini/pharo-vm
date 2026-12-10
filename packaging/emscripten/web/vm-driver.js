@@ -142,7 +142,7 @@
       '[ ((Smalltalk at: #WebJS ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
       '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebJS) stampFile: ' + path + '; boot ] ]',
       '\ton: Error',
-      "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebJS: the JS bridge was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. error return: nil ]",
+      "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebJS: the JS bridge was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. (Smalltalk at: #WebJS ifAbsent: [ nil ]) ifNotNil: [ :class | (class respondsTo: #boot) ifTrue: [ [ class boot ] on: Error do: [ :e | e return: nil ] ] ]. error return: nil ]",
     ].join('\n').replace(/!/g, '!!') + '!\n';
   }
 

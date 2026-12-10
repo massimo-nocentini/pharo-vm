@@ -8,8 +8,10 @@
  * - Module.webJS (packaging/emscripten/host/web-js.js) is NOT enabled by
  *   default and is loaded lazily by PharoEmbed only when bridge: true.
  *   Web Workers (Console, World, Notebook) and the node CLI leave Module.webJS
- *   unset, so primitiveJSIsAvailable answers false and every operation
- *   primitive fails with PrimErrUnsupported.
+ *   unset, so primitiveJSIsAvailable answers false, primitiveJSInvoke fails
+ *   with PrimErrUnsupported (primitiveJSCopyReply with PrimErrInappropriate),
+ *   and the lifecycle/cleanup primitives (Open/Claim/Drop/Release/
+ *   SetListenerPaused, NextEvent) answer false / nil as no-ops.
  * - WebChannel registers active #vm-origin call processes (and their cancel
  *   terminators) in a C-owned, GC-rooted slot table via
  *   primitiveJSTrackVMOrigin: / primitiveJSUntrackVMOrigin: (both refused from

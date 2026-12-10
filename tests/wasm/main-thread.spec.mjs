@@ -715,7 +715,7 @@ await run(async t => {
     assert(JSON.stringify(nbRes) === '[false,"unsupported operation"]', 'notebook worker: ' + JSON.stringify(nbRes));
 
     // A1: when world images pre-compile web-js.st, verify WebJS/JSObject exist in Notebook & world.html workers
-    // while still refusing all primitives with WebJSUnavailableError / PrimErrUnsupported and zero extra processes
+    // while still refusing invoke with WebJSUnavailableError / PrimErrUnsupported and zero extra processes
     if (t.manifest.world) {
       const preCompiledProbe = `
         | docErr rawErr |

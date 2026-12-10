@@ -1106,6 +1106,54 @@ await run(async t => {
     await page.emulateMedia({ colorScheme: 'light' });
   });
 
+  await check('header items never overlap and stay inside the viewport at desktop and mobile widths', async () => {
+    try {
+      for (const width of [1440, 1280, 1100, 1024, 900, 760, 360, 320]) {
+        await page.setViewportSize({ width, height: 740 });
+        const o = await page.evaluate(() => {
+          const d = document.documentElement;
+          const cw = d.clientWidth;
+          const hdr = document.querySelector('header.top');
+          const items = [...hdr.querySelectorAll('a.brand, button, a.btn, .pill, select')]
+            .filter(e => e.offsetParent !== null)
+            .map(e => {
+              const r = e.getBoundingClientRect();
+              return { id: e.id || e.className.split(/\s+/)[0] || e.tagName, left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+            })
+            .filter(i => i.right > i.left && i.bottom > i.top);
+          const overlaps = [];
+          for (let i = 0; i < items.length; i++) {
+            for (let j = i + 1; j < items.length; j++) {
+              const a = items[i], b = items[j];
+              if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+                overlaps.push(a.id + '/' + b.id);
+              }
+            }
+          }
+          const oob = items
+            .filter(i => i.left < -0.5 || i.right > cw + 0.5 || i.top < -0.5)
+            .map(i => `${i.id}(${Math.round(i.left)}..${Math.round(i.right)}/${cw})`);
+          const clipped = [...hdr.querySelectorAll('.label')]
+            .filter(e => e.offsetParent !== null && e.scrollWidth > e.clientWidth + 1)
+            .map(e => e.textContent.trim());
+          let settingsRightHit = null;
+          if (cw === 1280) {
+            const s = document.getElementById('settings');
+            const sr = s.getBoundingClientRect();
+            const hit = document.elementFromPoint(sr.right - 4, (sr.top + sr.bottom) / 2);
+            settingsRightHit = !!(hit && s.contains(hit));
+          }
+          return { cw, sw: d.scrollWidth, count: items.length, overlaps, oob, clipped, settingsRightHit };
+        });
+        assert(o.count >= 10 && o.sw <= o.cw && !o.overlaps.length && !o.oob.length && !o.clipped.length,
+          `width ${width}: ${JSON.stringify(o)}`);
+        if (width === 1280) assert(o.settingsRightHit === true, '1280 px right half of #settings must hit #settings');
+      }
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 800 });
+    }
+  });
+
   for (const width of [360, 320]) await check(`no horizontal scroll at ${width} px, 16 px gutters, the world follows`, async () => {
     await page.setViewportSize({ width, height: 740 });
     const box = await canvasBox();

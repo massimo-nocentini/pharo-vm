@@ -188,6 +188,7 @@ function loadWebDirImage() {
   const srcMeta = manifest.files.find(f => f.path.endsWith('.sources'));
   return {
     label: manifest.imageId || 'default',
+    isWebDir: true,
     image: readGz(imgMeta.url),
     changes: readGz(chgMeta.url),
     sources: srcMeta ? { name: srcMeta.path, data: readGz(srcMeta.url) } : undefined,
@@ -2269,12 +2270,95 @@ async function main() {
         `);
         assert.deepEqual(staleImmediate, [true, 'reloaded-ok', true],
           'Item A1: stale stamp finished reloading and stamping BEFORE whenOpen() resolved: ' + JSON.stringify(staleImmediate));
+        // Round 7 item 2: WebJS>>#load: on an unreadable path reports the error and still boots the in-image bridge
+        const unreadableLoad = await vmStale.call('eval', `
+          | loaded |
+          WebJS close.
+          loaded := WebJS load: '/pharo/st/does-not-exist-web-js.st'.
+          { loaded. WebJS isAvailable. JSObject document title }
+        `);
+        assert.deepEqual(unreadableLoad, [true, true, 'Mock Page'],
+          'Round 7: unreadable WebJS>>#load: still boots in-image bridge: ' + JSON.stringify(unreadableLoad));
       } finally {
         vmStale.dispose();
       }
 
-      // On the pre-compiled webDir world image, verify boot without bridge: true leaves WebJS unavailable with 0 stderr noise
-      if (img.label === 'webDir' && manifest.world) {
+      // On the pre-compiled webDir world image, verify broken/unreadable reload fallback, worker refusal & stamp skip
+      if (img.isWebDir && manifest.world) {
+        // Round 7 item 2: a failing stale-stamp reload (broken chunk appended to served web-js.st)
+        // must report the failure on onDiag AND still boot the pre-compiled WebJS so whenOpen() resolves promptly.
+        const brokenFiles = stFiles.map(f => {
+          if (f.path !== '/pharo/st/web-js.st') return f;
+          const broken = new TextEncoder().encode("\n!JSObject methodsFor: 'broken'!\nbrokenChunk\n\t^ 1 + !\n");
+          const combined = new Uint8Array(f.data.length + broken.length);
+          combined.set(f.data, 0);
+          combined.set(broken, f.data.length);
+          return { path: f.path, data: combined };
+        });
+        const brokenDiags = [];
+        const vmBroken = await PharoEmbed.start({
+          image: img,
+          files: [...libFiles, ...brokenFiles],
+          createPharoVM,
+          wasmModule,
+          sliceMs: 6,
+          yieldToFrame: false,
+          bridge: { global: makeMockDOM().win },
+          onDiag(line) { brokenDiags.push(String(line)); },
+          PharoVMDriver,
+          PharoChannel,
+          PharoCatalog,
+        });
+        try {
+          await vmBroken.whenOpen(15000);
+          const brokenRes = await vmBroken.call('eval', `
+            {
+              WebJS isAvailable.
+              JSObject document title.
+              (WebJS isStamped: (WebJS bytesOfFile: '/pharo/st/web-js.st'))
+            }
+          `);
+          assert.deepEqual(brokenRes, [true, 'Mock Page', false],
+            'Round 7: broken stale-stamp reload still boots pre-compiled bridge without updating stamp: ' + JSON.stringify(brokenRes));
+          assert.ok(brokenDiags.some(l => l.includes('WebJS: the JS bridge was not loaded:')),
+            'Round 7: broken stale-stamp reload reported on onDiag: ' + JSON.stringify(brokenDiags));
+        } finally {
+          vmBroken.dispose();
+        }
+
+        // Round 7 item 2: unreadable web-js.st (broken symlink) on pre-compiled image
+        // must report the read error on onDiag AND still boot the pre-compiled WebJS promptly.
+        const unreadableFiles = stFiles.map(f =>
+          f.path === '/pharo/st/web-js.st'
+            ? { path: f.path, link: '/pharo/st/missing-target.st' }
+            : f
+        );
+        const unreadableDiags = [];
+        const vmUnreadable = await PharoEmbed.start({
+          image: img,
+          files: [...libFiles, ...unreadableFiles],
+          createPharoVM,
+          wasmModule,
+          sliceMs: 6,
+          yieldToFrame: false,
+          bridge: { global: makeMockDOM().win },
+          onDiag(line) { unreadableDiags.push(String(line)); },
+          PharoVMDriver,
+          PharoChannel,
+          PharoCatalog,
+        });
+        try {
+          await vmUnreadable.whenOpen(15000);
+          const unreadableRes = await vmUnreadable.call('eval', `{ WebJS isAvailable. JSObject document title }`);
+          assert.deepEqual(unreadableRes, [true, 'Mock Page'],
+            'Round 7: unreadable web-js.st still boots pre-compiled bridge: ' + JSON.stringify(unreadableRes));
+          assert.ok(unreadableDiags.some(l => l.includes('WebJS:')),
+            'Round 7: unreadable web-js.st reported on onDiag: ' + JSON.stringify(unreadableDiags));
+        } finally {
+          vmUnreadable.dispose();
+        }
+
+        const stNoBridge = stFiles.filter(f => f.path !== '/pharo/st/web-js.st');
         let stderrText = '';
         const vmNoBr = await PharoEmbed.start({
           image: img,

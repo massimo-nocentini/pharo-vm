@@ -932,6 +932,46 @@ await run(async t => {
     await evalTo('1 + 1', /\n2\nst> $/);
   });
 
+  await check('Console header items never overlap and stay inside the viewport at desktop and mobile widths', async () => {
+    try {
+      for (const width of [1440, 1280, 1100, 1024, 900, 360]) {
+        await page.setViewportSize({ width, height: 740 });
+        const o = await page.evaluate(() => {
+          const d = document.documentElement;
+          const cw = d.clientWidth;
+          const hdr = document.querySelector('header.top');
+          const items = [...hdr.querySelectorAll('a.brand, button, a.btn, .pill, select')]
+            .filter(e => e.offsetParent !== null)
+            .map(e => {
+              const r = e.getBoundingClientRect();
+              return { id: e.id || e.className.split(/\s+/)[0] || e.tagName, left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+            })
+            .filter(i => i.right > i.left && i.bottom > i.top);
+          const overlaps = [];
+          for (let i = 0; i < items.length; i++) {
+            for (let j = i + 1; j < items.length; j++) {
+              const a = items[i], b = items[j];
+              if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+                overlaps.push(a.id + '/' + b.id);
+              }
+            }
+          }
+          const oob = items
+            .filter(i => i.left < -0.5 || i.right > cw + 0.5 || i.top < -0.5)
+            .map(i => `${i.id}(${Math.round(i.left)}..${Math.round(i.right)}/${cw})`);
+          const clipped = [...hdr.querySelectorAll('.label')]
+            .filter(e => e.offsetParent !== null && e.scrollWidth > e.clientWidth + 1)
+            .map(e => e.textContent.trim());
+          return { cw, sw: d.scrollWidth, count: items.length, overlaps, oob, clipped };
+        });
+        assert(o.count >= 3 && o.sw <= o.cw && !o.overlaps.length && !o.oob.length && !o.clipped.length,
+          `width ${width}: ${JSON.stringify(o)}`);
+      }
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 800 });
+    }
+  });
+
   for (const width of [360, 320]) await check(`no horizontal scroll at ${width} px, 16 px gutters`, async () => {
     await page.setViewportSize({ width, height: 740 });
     await evalTo("String new: 300 withAll: $x", /xxxxxxxxxx'\nst> $/);
