@@ -520,13 +520,13 @@ check('token-keyed replies, custom global OP_EVAL refusal, OP_VALUE, weak detach
   svc.shutdown();
 });
 
-await check('Round 3: pre-exec headroom check, imageReleased-delta GC backoff, snapshotted currentTarget/eventPhase, pending reply eviction & buildId', () => {
-  // 1. Pre-exec headroom check: side effect MUST NOT run when handle table is full,
-  // and a JS-thrown object with { isBridgeError: true, name: 'WebJSHandleFullError' } must encode STATUS_JS_ERROR (1), not STATUS_BRIDGE_ERROR (2)
+await check('Round 3: overflow stash on full table, spoofed BridgeError, imageReleased-delta GC backoff, snapshotted currentTarget/eventPhase, pending reply eviction & buildId', () => {
+  // 1. Overflow stash on full table: object-returning call executes ONCE and stashes via WebJSHandleOverflow,
+  // and a JS-thrown object with { isBridgeError: true, name: 'WebJSHandleOverflow' } must encode STATUS_JS_ERROR (1), not STATUS_BRIDGE_ERROR (2)
   let sideEffects = 0;
   const g1 = {
     addRow: () => ({ id: ++sideEffects }),
-    spoofBridgeErr: () => { throw { isBridgeError: true, name: 'WebJSHandleFullError', message: 'spoofed' }; },
+    spoofBridgeErr: () => { throw { isBridgeError: true, name: 'WebJSHandleOverflow', message: '1:spoofed' }; },
   };
   const s1 = W.create({ global: g1, maxHandles: 5, signal: () => true });
   const ep1 = s1.open(1);
@@ -539,8 +539,14 @@ await check('Round 3: pre-exec headroom check, imageReleased-delta GC backoff, s
   assert.equal(sideEffects, 5);
   const fullReply = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
   assert.equal(fullReply.ok, false);
-  assert.equal(fullReply.name, 'WebJSHandleFullError');
-  assert.equal(sideEffects, 5, 'side effect must NOT execute when handle table is full');
+  assert.equal(fullReply.name, 'WebJSHandleOverflow');
+  assert.equal(sideEffects, 6, 'side effect ran once and stashed result for GC finish');
+  const fullTok = Number(fullReply.message.split(':')[0]);
+  const fullFinal = decodeReply(call(s1, req(W.OP_FINISH_OVERFLOW, ep1, 0, u32le(fullTok), new Uint8Array([1]))));
+  assert.equal(fullFinal.ok, false);
+  assert.equal(fullFinal.name, 'WebJSHandleError');
+  assert.equal(sideEffects, 6, 'OP_FINISH_OVERFLOW did NOT re-execute addRow');
+  assert.equal(s1.pendingOverflowCount, 0, 'final overflow attempt deleted stash entry');
   // Non-handle-minting ops (OP_STATS, OP_TYPEOF) still work when full
   const statsFull = decodeReply(call(s1, req(W.OP_STATS, ep1, 0)));
   assert.equal(statsFull.ok, true);
@@ -621,15 +627,16 @@ await check('Round 3: pre-exec headroom check, imageReleased-delta GC backoff, s
   assert.equal(typeof W.buildId, 'string');
 });
 
-await check('Round 4: primitive ops succeed on full table, Array near full table signals WebJSHandleError, and LISTENER_FLAG_NO_TARGET skips targetHandle lazily', () => {
-  // 1. Full handle table: side-effect-free primitive reads/keys/setters/non-function calls succeed;
-  //    object reads throw WebJSHandleFullError; function calls still refuse before side effects.
+await check('Round 4 & 6: primitive calls & reads succeed on full table, overflow stash finishes without re-exec & deletes on non-handle error, OP_DNU0 unary dispatch, and LISTENER_FLAG_NO_TARGET', () => {
+  // 1. Full handle table: primitive reads/keys/setters/calls all succeed; object replies stash via WebJSHandleOverflow.
   let effects = 0;
   const g1 = {
     tagName: 'DIV',
     title: 'old',
     value: 'val0',
     nested: { a: 1 },
+    getAttr: k => 'attr-' + k,
+    ping: () => { effects++; return 'pong'; },
     addRow: () => ({ id: ++effects }),
     addRows: n => { effects++; return Array.from({ length: n }, (_, i) => ({ i })); },
   };
@@ -644,7 +651,7 @@ await check('Round 4: primitive ops succeed on full table, Array near full table
   assert.equal(s1.handleCount, 5);
   assert.equal(effects, 5);
 
-  // Primitive OP_GET, OP_KEYS, OP_DNU1 setter, OP_VALUE getter/setter all succeed when full
+  // Primitive OP_GET, OP_KEYS, OP_DNU1 setter, OP_VALUE getter/setter, AND primitive-returning calls all succeed when full
   assert.deepEqual(decodeReply(call(s1, req(W.OP_GET, ep1, 0, strTlv('tagName')))), { ok: true, value: 'DIV' });
   const keysRes = decodeReply(call(s1, req(W.OP_KEYS, ep1, 0)));
   assert.equal(keysRes.ok, true);
@@ -654,21 +661,56 @@ await check('Round 4: primitive ops succeed on full table, Array near full table
   assert.deepEqual(decodeReply(call(s1, req(W.OP_VALUE, ep1, 0, new Uint8Array([0])))), { ok: true, value: 'val0' });
   assert.deepEqual(decodeReply(call(s1, req(W.OP_VALUE, ep1, 0, new Uint8Array([1]), strTlv('val1')))), { ok: true, value: 'val1' });
   assert.equal(g1.value, 'val1');
-  // Calling non-existent method throws TypeError (not WebJSHandleFullError)
+  // Item B: primitive-returning calls succeed on a full handle table!
+  assert.deepEqual(decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('getAttr'), u32le(1), strTlv('id')))), { ok: true, value: 'attr-id' });
+  assert.deepEqual(decodeReply(call(s1, req(W.OP_DNU0, ep1, 0, strTlv('ping')))), { ok: true, value: 'pong' });
+  assert.equal(effects, 6, 'primitive-returning unary call executed on full table');
+  // Calling non-existent method throws TypeError (not WebJSHandleError)
   const missingRes = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('hasChildNodes'), u32le(0))));
   assert.equal(missingRes.ok, false);
   assert.equal(missingRes.status, W.STATUS_JS_ERROR);
   assert.equal(missingRes.name, 'TypeError');
-  // Object-returning OP_GET throws WebJSHandleFullError (retryable after GC)
+  // Object-returning OP_GET stashes via WebJSHandleOverflow
   const objGet = decodeReply(call(s1, req(W.OP_GET, ep1, 0, strTlv('nested'))));
   assert.equal(objGet.ok, false);
   assert.equal(objGet.status, W.STATUS_BRIDGE_ERROR);
-  assert.equal(objGet.name, 'WebJSHandleFullError');
-  // Function call still refuses BEFORE running side effect
+  assert.equal(objGet.name, 'WebJSHandleOverflow');
+  const getTok = Number(objGet.message.split(':')[0]);
+  decodeReply(call(s1, req(W.OP_DROP_OVERFLOW, ep1, 0, u32le(getTok))));
+  assert.equal(s1.pendingOverflowCount, 0);
+  // Object-returning call executes once, stashes via WebJSHandleOverflow, and finishes with WebJSHandleError on final attempt
   const callFull = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
   assert.equal(callFull.ok, false);
-  assert.equal(callFull.name, 'WebJSHandleFullError');
-  assert.equal(effects, 5, 'function side effect still refused when full');
+  assert.equal(callFull.name, 'WebJSHandleOverflow');
+  assert.equal(effects, 7, 'object-returning call ran once and stashed result');
+  const callTok = Number(callFull.message.split(':')[0]);
+  const callFail = decodeReply(call(s1, req(W.OP_FINISH_OVERFLOW, ep1, 0, u32le(callTok), new Uint8Array([1]))));
+  assert.equal(callFail.ok, false);
+  assert.equal(callFail.name, 'WebJSHandleError');
+  assert.equal(effects, 7, 'final finish did not re-execute addRow');
+  assert.equal(s1.pendingOverflowCount, 0);
+
+  // Item B stash leak fix: if OP_FINISH_OVERFLOW throws a non-handle error during encoding, stash entry MUST be deleted
+  let throwOnSecondRead = false;
+  const flakyArr = ['ok'];
+  Object.defineProperty(flakyArr, 1, {
+    enumerable: true,
+    get() {
+      if (throwOnSecondRead) throw new RangeError('getter blew up on retry');
+      return {};
+    },
+  });
+  g1.getFlaky = () => flakyArr;
+  const flakyOv = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('getFlaky'), u32le(0))));
+  assert.equal(flakyOv.name, 'WebJSHandleOverflow');
+  assert.equal(s1.pendingOverflowCount, 1);
+  const flakyTok = Number(flakyOv.message.split(':')[0]);
+  throwOnSecondRead = true;
+  const flakyErr = decodeReply(call(s1, req(W.OP_FINISH_OVERFLOW, ep1, 0, u32le(flakyTok), new Uint8Array([0]))));
+  assert.equal(flakyErr.ok, false);
+  assert.equal(flakyErr.status, W.STATUS_JS_ERROR);
+  assert.equal(flakyErr.name, 'RangeError');
+  assert.equal(s1.pendingOverflowCount, 0, 'non-handle error during OP_FINISH_OVERFLOW must delete stash entry (no leak)');
 
   // 2. Item 6b: Array reply near full table stashes overflow (no silent JSObject), finishes after release without re-running JS, or fails cleanly on final attempt
   s1.release(held.pop(), ep1);
@@ -717,11 +759,50 @@ await check('Round 4: primitive ops succeed on full table, Array near full table
   const evH = edv.getUint32(4, true);
   const targetH = edv.getUint32(13, true);
   assert.equal(targetH, 0, 'targetHandle is 0 when LISTENER_FLAG_NO_TARGET is set');
-  // Lazy OP_GET currentTarget still returns snapshotted row
+  // Lazy OP_GET and OP_DNU0 currentTarget still return snapshotted row
   const ctReply = decodeReply(call(s2, req(W.OP_GET, ep2, evH, strTlv('currentTarget'))));
   assert.equal(decodeReply(call(s2, req(W.OP_SAME, ep2, ctReply.value.$handle, u32le(rowH)))).value, true, 'lazy OP_GET currentTarget returns snapshotted row');
   assert.equal(decodeReply(call(s2, req(W.OP_GET, ep2, evH, strTlv('eventPhase')))).value, 3, 'lazy OP_GET eventPhase returns snapshotted 3');
+  const ctDnu0 = decodeReply(call(s2, req(W.OP_DNU0, ep2, evH, strTlv('currentTarget'))));
+  assert.equal(decodeReply(call(s2, req(W.OP_SAME, ep2, ctDnu0.value.$handle, u32le(rowH)))).value, true, 'OP_DNU0 currentTarget returns snapshotted row');
+  assert.equal(decodeReply(call(s2, req(W.OP_DNU0, ep2, evH, strTlv('eventPhase')))).value, 3, 'OP_DNU0 eventPhase returns snapshotted 3');
   s2.shutdown();
+
+  // 4. Item A2: OP_DNU0 invokes 0-arg functions (including getters returning functions), gets non-functions, throws on class constructors & errors, OP_VALUE invokes function-valued .value
+  let getterRuns = 0;
+  class Widget {}
+  const g3 = {
+    label: 'hello',
+    count: 41,
+    inc() { return ++this.count; },
+    get lazyFn() { getterRuns++; return function () { return this.label + ':' + getterRuns; }; },
+    Widget,
+    boom() { throw new RangeError('unary boom'); },
+    fnHolder: { value() { return 'from-value-fn'; } },
+  };
+  const s3 = W.create({ global: g3, signal: () => true });
+  const ep3 = s3.open(3);
+  assert.deepEqual(decodeReply(call(s3, req(W.OP_DNU0, ep3, 0, strTlv('label')))), { ok: true, value: 'hello' });
+  assert.deepEqual(decodeReply(call(s3, req(W.OP_DNU0, ep3, 0, strTlv('inc')))), { ok: true, value: 42 });
+  assert.deepEqual(decodeReply(call(s3, req(W.OP_DNU0, ep3, 0, strTlv('lazyFn')))), { ok: true, value: 'hello:1' });
+  assert.equal(getterRuns, 1, 'getter evaluated once by OP_DNU0');
+  const clsErr = decodeReply(call(s3, req(W.OP_DNU0, ep3, 0, strTlv('Widget'))));
+  assert.equal(clsErr.ok, false);
+  assert.equal(clsErr.status, W.STATUS_JS_ERROR);
+  assert.equal(clsErr.name, 'TypeError');
+  const boomErr = decodeReply(call(s3, req(W.OP_DNU0, ep3, 0, strTlv('boom'))));
+  assert.equal(boomErr.ok, false);
+  assert.equal(boomErr.name, 'RangeError');
+  assert.match(boomErr.message, /unary boom/);
+  // Explicit OP_GET fetches constructor & function handles without calling them
+  const clsH = decodeReply(call(s3, req(W.OP_GET, ep3, 0, strTlv('Widget')))).value.$handle;
+  assert.ok(clsH > 0);
+  const instH = decodeReply(call(s3, req(W.OP_NEW, ep3, clsH, u32le(0)))).value.$handle;
+  assert.equal(decodeReply(call(s3, req(W.OP_INSTANCEOF, ep3, instH, u32le(clsH)))).value, true);
+  // OP_VALUE with !hasArg calls function-valued .value property
+  const fh = decodeReply(call(s3, req(W.OP_GET, ep3, 0, strTlv('fnHolder')))).value.$handle;
+  assert.deepEqual(decodeReply(call(s3, req(W.OP_VALUE, ep3, fh, new Uint8Array([0])))), { ok: true, value: 'from-value-fn' });
+  s3.shutdown();
 });
 
 await (async () => {

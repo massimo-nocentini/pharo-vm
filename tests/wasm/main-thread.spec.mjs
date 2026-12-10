@@ -713,8 +713,120 @@ await run(async t => {
     await page.waitForFunction(() => window.PharoNotebook && window.PharoNotebook.channel && window.PharoNotebook.channel.isOpen, null, { timeout: 180000 });
     const nbRes = await page.evaluate(code => PharoNotebook.call('eval', code, { timeoutMs: 30000 }), workerProbe);
     assert(JSON.stringify(nbRes) === '[false,"unsupported operation"]', 'notebook worker: ' + JSON.stringify(nbRes));
+
+    // A1: when world images pre-compile web-js.st, verify WebJS/JSObject exist in Notebook & world.html workers
+    // while still refusing all primitives with WebJSUnavailableError / PrimErrUnsupported and zero extra processes
+    if (t.manifest.world) {
+      const preCompiledProbe = `
+        | docErr rawErr |
+        docErr := [ JSObject document. 'ok' ] on: WebJSUnavailableError do: [ :e | e class name asString ].
+        rawErr := [ WebJS primitiveInvoke: #[18 1 0 0 0 0 0 0 0] meta: (Array new: 2). 'ok' ]
+          on: WebJSUnavailableError do: [ :e | e class name asString ].
+        { Smalltalk hasClassNamed: #WebJS. WebJS isAvailable. docErr. rawErr.
+          (WebJS classPool at: #Dispatcher) isNil. (WebJS classPool at: #FinalizerRegistrar) isNil }
+      `;
+      const nbPre = await page.evaluate(code => PharoNotebook.call('eval', code, { timeoutMs: 30000 }), preCompiledProbe);
+      assert(JSON.stringify(nbPre) === '[true,false,"WebJSUnavailableError","WebJSUnavailableError",true,true]',
+        'A1 Notebook worker pre-compiled trust boundary: ' + JSON.stringify(nbPre));
+
+      await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.worldImageId || t.manifest.imageId || 'p12'));
+      await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.channel && window.PharoWorld.channel.isOpen, null, { timeout: 120000 });
+      const worldPre = await page.evaluate(code => PharoWorld.call('eval', code, { timeoutMs: 30000 }), preCompiledProbe);
+      assert(JSON.stringify(worldPre) === '[true,false,"WebJSUnavailableError","WebJSUnavailableError",true,true]',
+        'A1 World worker pre-compiled trust boundary: ' + JSON.stringify(worldPre));
+    }
+
     const workerWebJsReqs = t.requests.slice(reqBefore).filter(u => u.includes('web-js.js') || u.includes('web-js.st'));
     assert(workerWebJsReqs.length === 0, 'worker page must not fetch web-js.js or web-js.st: ' + JSON.stringify(workerWebJsReqs));
+  });
+
+  await check('Round 6: A3 experimental embed.html links on index.html (Console/Notebook) & world.html, and A2 browser unary DNU', async () => {
+    // A3: Console & Notebook header link opens embed.html with CSP intact
+    await page.goto(base + 'index.html?fresh=' + encodeURIComponent(t.manifest.imageId || 'p12'));
+    await page.waitForFunction(() => window.PharoConsole && window.PharoConsole.channel && window.PharoConsole.channel.isOpen, null, { timeout: 120000 });
+    const idxLink = await page.evaluate(() => {
+      const a = document.getElementById('embed');
+      const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      return {
+        exists: !!a,
+        href: a && a.getAttribute('href'),
+        text: a && a.textContent.trim(),
+        csp: csp && csp.getAttribute('content'),
+      };
+    });
+    assert(idxLink.exists && idxLink.href === 'embed.html', 'index.html #embed link: ' + JSON.stringify(idxLink));
+    assert(/experimental/i.test(idxLink.text), 'index.html #embed marked experimental: ' + idxLink.text);
+    assert(idxLink.csp && !/'unsafe-eval'/.test(idxLink.csp) && idxLink.csp.includes("'wasm-unsafe-eval'"), 'index.html CSP intact: ' + idxLink.csp);
+    // Still visible when switching to Notebook tab
+    await page.click('#tab-notebook');
+    await page.waitForFunction(() => window.PharoNotebook && window.PharoNotebook.channel && window.PharoNotebook.channel.isOpen, null, { timeout: 180000 });
+    assert(await page.isVisible('#embed'), '#embed link visible on Notebook tab');
+    await Promise.all([page.waitForURL(/embed\.html$/), page.click('#embed')]);
+    await page.waitForSelector('#status[data-state="ready"]', { timeout: 120000 });
+    assert(await page.isVisible('#st-code'), 'clicking #embed on index.html opened embed.html');
+    await page.evaluate(() => window.PharoEmbedDemo && window.PharoEmbedDemo.dispose());
+
+    if (t.manifest.world) {
+      await page.goto(base + 'world.html?fresh=' + encodeURIComponent(t.manifest.worldImageId || t.manifest.imageId || 'p12'));
+      await page.waitForFunction(() => window.PharoWorld && window.PharoWorld.channel && window.PharoWorld.channel.isOpen, null, { timeout: 120000 });
+      const wLink = await page.evaluate(() => {
+        const a = document.getElementById('embed');
+        const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+        return {
+          exists: !!a,
+          href: a && a.getAttribute('href'),
+          text: a && a.textContent.trim(),
+          csp: csp && csp.getAttribute('content'),
+        };
+      });
+      assert(wLink.exists && wLink.href === 'embed.html', 'world.html #embed link: ' + JSON.stringify(wLink));
+      assert(/experimental/i.test(wLink.text), 'world.html #embed marked experimental: ' + wLink.text);
+      if (wLink.csp) assert(!/'unsafe-eval'/.test(wLink.csp) && wLink.csp.includes("'wasm-unsafe-eval'"), 'world.html CSP intact: ' + wLink.csp);
+      assert(await page.isVisible('#embed'), '#embed link visible on world.html');
+      await Promise.all([page.waitForURL(/embed\.html$/), page.click('#embed')]);
+      await page.waitForSelector('#status[data-state="ready"]', { timeout: 120000 });
+      assert(await page.isVisible('#st-code'), 'clicking #embed on world.html opened embed.html');
+      await page.evaluate(() => window.PharoEmbedDemo && window.PharoEmbedDemo.dispose());
+    }
+
+    // A2: browser unary DNU (DOM remove/click/focus/hasChildNodes + built-in Date/Array + at: for constructor)
+    await page.goto(base + 'embed.html?manual=1');
+    const a2 = await page.evaluate(async () => {
+      const vm = await PharoEmbed.start({ manifestUrl: 'manifest.json', sliceMs: 6, bridge: true });
+      await vm.whenOpen(120000);
+      try {
+        const res = await vm.call('eval', `
+          | doc inp dt u arr popped hasKids |
+          doc := JSObject document.
+          inp := doc createElement: 'input'.
+          inp id: 'a2-inp'.
+          doc body appendChild: inp.
+          Smalltalk at: #A2Clicks put: 0.
+          inp on: 'click' do: [ :e | Smalltalk at: #A2Clicks put: (Smalltalk at: #A2Clicks) + 1 ].
+          inp focus.
+          inp click.
+          hasKids := inp hasChildNodes.
+          dt := (JSObject global at: 'Date') newWithArguments: #(1700000000000).
+          u := (JSObject global at: 'URL') newWithArguments: #('https://pharo.org/wasm').
+          arr := (JSObject global at: 'Array') newWithArguments: #(10 20 30).
+          popped := arr pop.
+          { doc title. hasKids. dt getTime. u hostname. popped }
+        `);
+        const wasFocused = document.activeElement === document.getElementById('a2-inp');
+        await new Promise(r => setTimeout(r, 150));
+        const clicks = await vm.call('eval', 'Smalltalk at: #A2Clicks');
+        await vm.call('eval', "(JSObject document getElementById: 'a2-inp') remove. true");
+        const removed = document.getElementById('a2-inp') === null;
+        return { res, wasFocused, clicks, removed };
+      } finally {
+        vm.dispose();
+        const leftover = document.getElementById('a2-inp');
+        if (leftover) leftover.remove();
+      }
+    });
+    assert(a2.res[1] === false && a2.res[2] === 1700000000000 && a2.res[3] === 'pharo.org' && a2.res[4] === 30,
+      'A2 browser unary DNU: ' + JSON.stringify(a2));
+    assert(a2.wasFocused && a2.clicks === 1 && a2.removed, 'A2 DOM focus/click/remove: ' + JSON.stringify(a2));
   });
 
   await check('listener lifetime (browser): detached-but-reachable offscreen and tab-panel listeners survive handle release + GC', async () => {

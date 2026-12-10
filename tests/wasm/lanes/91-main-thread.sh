@@ -48,3 +48,29 @@ if test "$cli_out" != "#(true false)"; then
 fi
 echo "ok - node CLI has WebJSPlugin built in and disabled by default"
 rm -rf "$cli_dir"
+
+# If a pre-compiled world image exists, verify WebJS classes exist in CLI but fail with WebJSUnavailableError / PrimErrUnsupported
+if test -f "$WASM_DIR/image/web/Pharo-web.image"; then
+    cli_wdir="$TEST_DIR/91-main-thread-cli-world"
+    rm -rf "$cli_wdir" && mkdir -p "$cli_wdir"
+    cp "$WASM_DIR"/image/web/* "$cli_wdir/"
+    cli_werr="$TEST_DIR/91-main-thread-cli-world.err"
+    cli_wout=$(limit 60 "$WASM_DIR/node/pharo" --headless "$cli_wdir/Pharo-web.image" --no-default-preferences eval "
+| docErr rawErr |
+docErr := [ JSObject document. #ok ] on: WebJSUnavailableError do: [ :e | e class name ].
+rawErr := [ WebJS primitiveInvoke: #[18 1 0 0 0 0 0 0 0] meta: (Array new: 2). #ok ] on: WebJSUnavailableError do: [ :e | e class name ].
+{ Smalltalk hasClassNamed: #WebJS. WebJS isAvailable. docErr. rawErr. (WebJS classPool at: #Dispatcher) isNil. (WebJS classPool at: #FinalizerRegistrar) isNil }
+" 2>"$cli_werr")
+    if test "$cli_wout" != "#(true false #WebJSUnavailableError #WebJSUnavailableError true true)"; then
+        echo "FAIL 91-main-thread: CLI pre-compiled world probe answered '$cli_wout'"
+        cat "$cli_werr"
+        exit 1
+    fi
+    if test -s "$cli_werr"; then
+        echo "FAIL 91-main-thread: CLI pre-compiled world emitted stderr noise:"
+        cat "$cli_werr"
+        exit 1
+    fi
+    echo "ok - node CLI on pre-compiled world image refuses WebJS cleanly with 0 stderr noise"
+    rm -rf "$cli_wdir" "$cli_werr"
+fi

@@ -70,6 +70,8 @@ function makeMockDOM() {
       return child;
     }
     remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    hasChildNodes() { return this.children.length > 0; }
+    focus() { this.focused = true; }
     addEventListener(type, fn, opts) {
       const capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
       const once = !!(opts && typeof opts === 'object' && opts.once);
@@ -123,6 +125,8 @@ function makeMockDOM() {
   const win = {
     document: doc,
     Counter,
+    Date,
+    Math,
     Uint8Array,
     Array,
     Object,
@@ -1495,14 +1499,15 @@ async function main() {
         vmN14.dispose();
       }
 
-      // 2. Item 3a (n16-sidefx): handle table full fails BEFORE executing JS side effect;
-      // spoofed { isBridgeError: true, name: 'WebJSHandleFullError' } is NOT retried;
+      // 2. Item 3a (n16-sidefx) & Round 6 Item B: object-returning calls on a full table execute ONCE
+      // and stash via WebJSHandleOverflow (finishing after GC without re-executing when garbage exists,
+      // or signaling WebJSHandleError with 1 side effect when truly full); spoofed BridgeError is NOT retried;
       // high-priority (45/50) callers still reclaim handles via sync GC retry.
       let sideEffects = 0;
       let spoofRuns = 0;
       const mockN16 = makeMockDOM();
       mockN16.win.addRow = () => { sideEffects++; return { row: sideEffects }; };
-      mockN16.win.spoofFull = () => { spoofRuns++; throw { isBridgeError: true, name: 'WebJSHandleFullError', message: 'spoofed' }; };
+      mockN16.win.spoofFull = () => { spoofRuns++; throw { isBridgeError: true, name: 'WebJSHandleOverflow', message: '1:spoofed' }; };
       const vmN16 = await PharoEmbed.start({
         image: img,
         files: [...libFiles, ...stFiles],
@@ -1544,18 +1549,33 @@ async function main() {
         `, { timeoutMs: 30000 });
         assert.deepEqual(hiPrioErrs, [0, 0], 'high-priority (45/50) callers hit 0 handle errors under maxHandles=50: ' + JSON.stringify(hiPrioErrs));
 
+        // Overflow with garbage handles: addRow runs ONCE, stashes, GCs, and returns the handle without re-executing
+        const garRes = await vmN16.call('eval', `
+          | w d row |
+          w := JSObject window.
+          d := JSObject document.
+          48 timesRepeat: [ d createElement: 'p' ].
+          row := w call: 'addRow'.
+          d release. w release.
+          row at: 'row'
+        `, { timeoutMs: 30000 });
+        assert.equal(garRes, 1, 'overflow with garbage handles returned row=1');
+        assert.equal(sideEffects, 1, 'overflow with garbage handles ran addRow ONCE (not twice)');
+        sideEffects = 0;
+        await vmN16.call('eval', '3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait ]. true');
+
         const n16Res = await vmN16.call('eval', `
-          | w keep errs wasFull |
-          w := JSObject window. keep := OrderedCollection new. errs := 0. wasFull := false.
+          | w keep errs |
+          w := JSObject window. keep := OrderedCollection new. errs := 0.
           [ keep size < 60 ] whileTrue: [
             [ keep add: (w call: 'addRow') ]
               on: WebJSHandleError
-              do: [ :e | errs := errs + 1. wasFull := e isHandleTableFull. e return: nil ].
-            errs > 0 ifTrue: [ ^ { keep size. errs. wasFull } ] ].
-          { keep size. errs. wasFull }
+              do: [ :e | errs := errs + 1. e return: nil ].
+            errs > 0 ifTrue: [ ^ { keep size. errs } ] ].
+          { keep size. errs }
         `, { timeoutMs: 30000 });
-        assert.deepEqual(n16Res, [49, 1, true], 'n16 image got 49 rows + 1 WebJSHandleFullError');
-        assert.equal(sideEffects, 49, 'n16 JS addRow() side effect ran 49 times (never 50!)');
+        assert.deepEqual(n16Res, [49, 1], 'n16 image got 49 rows + 1 WebJSHandleError');
+        assert.equal(sideEffects, 50, 'n16 JS addRow() ran 49 ok + 1 failed = 50 times (side effect once, never retried)');
       } finally {
         vmN16.dispose();
       }
@@ -1720,6 +1740,8 @@ async function main() {
       // 1. Item 1 (fullprim + gcfreeze): primitive reads/setters/keys succeed with 0 full GCs on a full table,
       //    and 20 failing calls in a catching loop throttle sync full GC (<= 1 full GC, bounded time).
       const mockR4 = makeMockDOM();
+      let r4PingCount = 0;
+      mockR4.win.ping = () => { r4PingCount++; return 'pong'; };
       const vmR4 = await PharoEmbed.start({
         image: img,
         files: [...libFiles, ...stFiles],
@@ -1735,33 +1757,41 @@ async function main() {
       try {
         await vmR4.whenOpen(60000);
         const fullRes = await vmR4.call('eval', `
-          | held stop d e g0 r1 r2 r3 r4 g1 t0 errs gcLoop |
+          | held stop d e g0 r1 r2 r3 r4 r5 r6 r7 g1 t0 errs gcLoop |
           held := OrderedCollection new. stop := false. d := JSObject document. held add: d.
           [ stop ] whileFalse: [ [ held add: (d createElement: 'div') ] on: WebJSHandleError do: [ :x | stop := true ] ].
           held removeFirst. e := held first.
+          e setAttribute: 'id' with: 'el-0'.
           g0 := Smalltalk vm parameterAt: 7.
           r1 := e at: 'tagName'.
           e title: 'ok-title'.
           r2 := e at: 'title'.
           r3 := (e keys includes: 'tagName').
-          r4 := [ e call: 'hasChildNodes' ] on: Error do: [ :x | x class name asString ].
+          r4 := [ e call: 'noSuchMethod' ] on: Error do: [ :x | x class name asString ].
+          r5 := e call: 'getAttribute' with: 'id'.
+          r6 := e hasChildNodes.
+          r7 := JSObject global ping.
           g1 := (Smalltalk vm parameterAt: 7) - g0.
           errs := 0.
           g0 := Smalltalk vm parameterAt: 7.
           t0 := Time millisecondClockValue.
           20 timesRepeat: [ [ d createElement: 'p' ] on: WebJSHandleError do: [ :x | errs := errs + 1 ] ].
           gcLoop := (Smalltalk vm parameterAt: 7) - g0.
-          { held size. r1. r2. r3. r4. g1. errs. Time millisecondClockValue - t0. gcLoop }
+          { held size. r1. r2. r3. r4. r5. r6. r7. g1. errs. Time millisecondClockValue - t0. gcLoop }
         `, { timeoutMs: 30000 });
         assert.equal(fullRes[0], 299, 'filled 299 divs + document = 300: ' + JSON.stringify(fullRes));
         assert.equal(fullRes[1], 'DIV', 'fullprim OP_GET tagName returned DIV');
         assert.equal(fullRes[2], 'ok-title', 'fullprim DNU1 primitive setter + OP_GET succeeded');
         assert.equal(fullRes[3], true, 'fullprim OP_KEYS succeeded');
         assert.equal(fullRes[4], 'WebJSError', 'fullprim missing method raised WebJSError (TypeError), not WebJSHandleError');
-        assert.equal(fullRes[5], 0, 'fullprim ran 0 full GCs: ' + JSON.stringify(fullRes));
-        assert.equal(fullRes[6], 20, 'gcfreeze caught 20 WebJSHandleErrors');
-        assert.ok(fullRes[7] < 500, 'gcfreeze 20 failing calls stayed fast (<500 ms): ' + fullRes[7] + ' ms');
-        assert.ok(fullRes[8] <= 1, 'gcfreeze throttled synchronous full GCs (<=1): ' + fullRes[8]);
+        assert.equal(fullRes[5], 'el-0', 'Item B: fullprim string-returning call getAttribute succeeded');
+        assert.equal(fullRes[6], false, 'Item B: fullprim boolean-returning unary call hasChildNodes succeeded');
+        assert.equal(fullRes[7], 'pong', 'Item B: fullprim global unary call ping succeeded');
+        assert.equal(r4PingCount, 1, 'Item B: fullprim ping side effect ran once');
+        assert.equal(fullRes[8], 0, 'fullprim ran 0 full GCs: ' + JSON.stringify(fullRes));
+        assert.equal(fullRes[9], 20, 'gcfreeze caught 20 WebJSHandleErrors');
+        assert.ok(fullRes[10] < 500, 'gcfreeze 20 failing calls stayed fast (<500 ms): ' + fullRes[10] + ' ms');
+        assert.ok(fullRes[11] <= 1, 'gcfreeze throttled synchronous full GCs (<=1): ' + fullRes[11]);
 
         // Item 6c: WebJSListenerScope prunes listeners removed one by one on add:
         const pruneRes = await vmR4.call('eval', `
@@ -2052,6 +2082,252 @@ async function main() {
       } finally {
         vmSec2.dispose();
       }
+    });
+
+    // Round 6 regressions: Item A2 (unary DNU calls 0-arg functions, gets non-functions, at: for functions/constructors,
+    // getters returning functions, class constructor TypeError, unary throw error message), Item C (OLDARR burst recovery
+    // after full table), and Item A1 (stale-stamp reload + pre-compiled world image stamp skip & worker refusal)
+    await check(tag + 'Round 6: unary DNU 0-arg calls (DOM + plain + built-ins + getters + error msg + at:), OLDARR burst recovery & A1 stamp/stale reload', async () => {
+      // 1. Item A2: unary DNU
+      const mockA2 = makeMockDOM();
+      let getterCalls = 0;
+      let clickedCount = 0;
+      mockA2.win.plainObj = {
+        label: 'plain',
+        n: 10,
+        inc() { return ++this.n; },
+        get dynFn() { getterCalls++; return function () { return this.label + '#' + getterCalls; }; },
+        handler() { return 'from-handler'; },
+        invokeCb(fn) { return typeof fn === 'function' ? 'cb:' + fn() : 'not-fn'; },
+        explode() { throw new RangeError('unary-explode-msg'); },
+        valHolder: { value() { return 'fn-prop-val'; } },
+      };
+      const vmA2 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockA2.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmA2.whenOpen(60000);
+        const a2Res = await vmA2.call('eval', `
+          | doc el obj arrH dt dateMs nowMs rnd fn cbRes ctr clsErr boomErr valFn incUnary callStill |
+          doc := JSObject document.
+          el := doc createElement: 'button'.
+          el id: 'u-btn'.
+          el textContent: 'Tap'.
+          doc body appendChild: el.
+          el on: 'click' do: [ :ev | Smalltalk at: #UClicks put: ((Smalltalk at: #UClicks ifAbsent: [ 0 ]) + 1) ].
+          el focus.
+          el click.
+          obj := JSObject global at: 'plainObj'.
+          arrH := (JSObject global at: 'Array') newWithArguments: #(10 20 30).
+          dt := (JSObject global at: 'Date') newWithArguments: #(1700000000000).
+          dateMs := dt getTime.
+          nowMs := (JSObject global at: 'Date') now.
+          rnd := (JSObject global at: 'Math') random.
+          fn := obj at: 'handler'.
+          cbRes := obj invokeCb: fn.
+          ctr := (JSObject global at: 'Counter') newWithArguments: #(7).
+          ctr add: 3.
+          clsErr := [ JSObject global Counter ] on: WebJSError do: [ :e | { e jsName. e messageText } ].
+          boomErr := [ obj explode ] on: WebJSError do: [ :e | { e jsName. e messageText } ].
+          valFn := (obj at: 'valHolder') value.
+          incUnary := obj inc.
+          callStill := obj call: 'inc'.
+          {
+            doc title.
+            el textContent.
+            el focused.
+            el hasChildNodes.
+            obj label.
+            incUnary.
+            obj dynFn.
+            arrH pop.
+            dateMs.
+            nowMs > 1700000000000.
+            rnd isFloat and: [ rnd >= 0.0 and: [ rnd < 1.0 ] ].
+            fn jsTypeOf.
+            fn jsCall.
+            cbRes.
+            ctr at: 'n'.
+            clsErr first.
+            boomErr first.
+            (boomErr second includesSubstring: 'unary-explode-msg').
+            valFn.
+            callStill
+          }
+        `);
+        assert.deepEqual(a2Res, [
+          'Mock Page', 'Tap', true, false,
+          'plain', 11, 'plain#1',
+          30, 1700000000000, true, true,
+          'function', 'from-handler', 'cb:from-handler',
+          10, 'TypeError', 'RangeError', true, 'fn-prop-val', 12,
+        ], 'A2 unary DNU results: ' + JSON.stringify(a2Res));
+        assert.equal(getterCalls, 1, 'getter returning function was invoked once by unary DNU');
+        // DOM el remove via unary DNU (remove is not on Object in Pharo 12/15)
+        assert.ok(mockA2.doc.getElementById('u-btn') !== null, 'u-btn attached before el remove');
+        await vmA2.call('eval', "(JSObject document getElementById: 'u-btn') remove. true");
+        assert.equal(mockA2.doc.getElementById('u-btn'), null, 'el remove removed DOM element via unary DNU');
+        // Verify click event dispatched by el click delivered to Smalltalk
+        await new Promise(r => setTimeout(r, 80));
+        clickedCount = await vmA2.call('eval', 'Smalltalk at: #UClicks ifAbsent: [ 0 ]');
+        assert.equal(clickedCount, 1, 'el click triggered DOM click event via unary DNU');
+      } finally {
+        vmA2.dispose();
+      }
+
+      // 2. Item C (OLDARR=1 burst recovery): full table with probes does not escalate backoff past 1 s,
+      //    and dropping old-space handles recovers with 0/600 errors in a 600-element burst.
+      const mockC = makeMockDOM();
+      const vmC = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockC.win, maxHandles: 300 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmC.whenOpen(60000);
+        const burstRes = await vmC.call('eval', `
+          | arr n stop errs e2 backoff d |
+          arr := Array new: 200000. n := 0. stop := false. d := JSObject document.
+          [ stop ] whileFalse: [ [ arr at: n + 1 put: (d createElement: 'div'). n := n + 1 ] on: WebJSHandleError do: [ :x | stop := true ] ].
+          errs := 0.
+          3 timesRepeat: [
+            [ d createElement: 'p' ] on: WebJSHandleError do: [ :x | errs := errs + 1 ].
+            (Delay forMilliseconds: 1100) wait ].
+          backoff := WebJS classPool at: #SyncFullGCBackoffMs.
+          arr := nil.
+          Smalltalk garbageCollectMost.
+          e2 := 0.
+          600 timesRepeat: [ [ d createElement: 'p' ] on: WebJSHandleError do: [ :x | e2 := e2 + 1 ] ].
+          { n. errs. backoff. e2 }
+        `, { timeoutMs: 60000 });
+        assert.equal(burstRes[0], 299, 'OLDARR filled 299 handles: ' + JSON.stringify(burstRes));
+        assert.equal(burstRes[1], 3, '3 probes failed while live');
+        assert.ok(burstRes[2] <= 1000, 'sync full GC backoff capped <= 1000 ms: ' + burstRes[2]);
+        assert.equal(burstRes[3], 0, 'Item C: 600-element burst after dropping old-space handles had 0 errors: ' + JSON.stringify(burstRes));
+      } finally {
+        vmC.dispose();
+      }
+
+      // 3. Item A1 (stale stamp reloads; pre-compiled world image skips file-in & refuses without bridge)
+      const webJsFile = stFiles.find(f => f.path === '/pharo/st/web-js.st');
+      const staleFiles = stFiles.map(f => {
+        if (f.path !== '/pharo/st/web-js.st') return f;
+        const marker = new TextEncoder().encode('\nSmalltalk at: #WebJSStaleReloadMarker put: true!\n');
+        const combined = new Uint8Array(f.data.length + marker.length);
+        combined.set(f.data, 0);
+        combined.set(marker, f.data.length);
+        return { path: f.path, data: combined };
+      });
+      const mockA1 = makeMockDOM();
+      const vmStale = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...staleFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockA1.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmStale.whenOpen(60000);
+        // Wait briefly for st/web-js-boot.st if the image pre-opened on startUp:
+        let reloaded = false;
+        const tWait = Date.now();
+        while (Date.now() - tWait < 10000) {
+          reloaded = await vmStale.call('eval', 'Smalltalk at: #WebJSStaleReloadMarker ifAbsent: [ false ]');
+          if (reloaded) break;
+          await new Promise(r => setTimeout(r, 30));
+        }
+        assert.equal(reloaded, true, 'Item A1: stale stamp triggered web-js.st reload');
+      } finally {
+        vmStale.dispose();
+      }
+
+      // On the pre-compiled webDir world image, verify boot without bridge: true leaves WebJS unavailable with 0 stderr noise
+      if (img.label === 'webDir' && manifest.world) {
+        let stderrText = '';
+        const vmNoBr = await PharoEmbed.start({
+          image: img,
+          files: [...libFiles, ...stNoBridge],
+          createPharoVM,
+          wasmModule,
+          sliceMs: 6,
+          yieldToFrame: false,
+          bridge: false,
+          PharoVMDriver,
+          PharoChannel,
+          PharoCatalog,
+          onOutput(fd, text) { if (fd === 2) stderrText += text; },
+        });
+        try {
+          await vmNoBr.whenOpen(60000);
+          const offCheck = await vmNoBr.call('eval', `
+            | rawErr |
+            rawErr := [ WebJS primitiveInvoke: #[18 1 0 0 0 0 0 0 0] meta: (Array new: 2). 'ok' ]
+              on: WebJSUnavailableError do: [ :e | e class name asString ].
+            {
+              Smalltalk hasClassNamed: #WebJS.
+              (WebJS classPool at: #Stamp) notNil.
+              WebJS isAvailable.
+              [ JSObject document ] on: WebJSUnavailableError do: [ :e | e class name asString ].
+              rawErr.
+              (WebJS classPool at: #Dispatcher) isNil.
+              (WebJS classPool at: #FinalizerRegistrar) isNil
+            }
+          `);
+          assert.deepEqual(offCheck, [true, true, false, 'WebJSUnavailableError', 'WebJSUnavailableError', true, true],
+            'Item A1 pre-compiled image in worker/no-bridge mode: ' + JSON.stringify(offCheck));
+          assert.equal(stderrText.trim(), '', 'Item A1 pre-compiled image startUp: emitted 0 stderr noise: ' + stderrText);
+        } finally {
+          vmNoBr.dispose();
+        }
+        // Verify stamp matches staged web-js.st and skips file-in when bridge: true
+        const vmPre = await PharoEmbed.start({
+          image: img,
+          files: [...libFiles, ...stFiles],
+          createPharoVM,
+          wasmModule,
+          sliceMs: 6,
+          yieldToFrame: false,
+          bridge: { global: makeMockDOM().win },
+          PharoVMDriver,
+          PharoChannel,
+          PharoCatalog,
+        });
+        try {
+          await vmPre.whenOpen(60000);
+          const preCheck = await vmPre.call('eval', `
+            {
+              WebJS isStamped: (WebJS bytesOfFile: '/pharo/st/web-js.st').
+              WebJS load: '/pharo/st/web-js.st'
+            }
+          `);
+          assert.deepEqual(preCheck, [true, true],
+            'Item A1: pre-compiled world image stamp matches staged web-js.st and skips file-in');
+        } finally {
+          vmPre.dispose();
+        }
+      }
+      void webJsFile;
     });
   }
 

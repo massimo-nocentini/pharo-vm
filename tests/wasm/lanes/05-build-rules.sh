@@ -633,6 +633,7 @@ cp "$SRCDIR/cmake/emscripten/webimage.cmake" "$wi/cmake/emscripten/"
 : >"$st/prepare-web-image.st"
 : >"$st/web-libgit.st"
 : >"$st/web-channel.st"
+: >"$st/web-js.st"
 echo 'Class { #name : #OSWebA }' >"$st/OSWindow-Web/OSWebA.class.st"
 echo 'Class { #name : #OSWebB }' >"$st/OSWindow-Web/OSWebB.class.st"
 : >"$wi/stock/Pharo.image"
@@ -733,6 +734,14 @@ echo '"edited"' >>"$st/web-channel.st"
 wbuild
 calls "prepare"
 step="webimage.cmake, nothing changed after web-channel.st"
+wbuild
+calls
+step="webimage.cmake, web-js.st changes"
+sleep 1
+echo '"edited"' >>"$st/web-js.st"
+wbuild
+calls "prepare"
+step="webimage.cmake, nothing changed after web-js.st"
 wbuild
 calls
 step="webimage.cmake, configured again with the same fonts"
