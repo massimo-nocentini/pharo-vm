@@ -88,6 +88,8 @@ var PharoWebJS = (() => {
   const OP_STATS = 18;
   const OP_REMOVE_TARGET_LISTENERS = 19;
   const OP_VALUE = 20;
+  const OP_FINISH_OVERFLOW = 21;
+  const OP_DROP_OVERFLOW = 22;
 
   const STATUS_OK = 0;
   const STATUS_JS_ERROR = 1;
@@ -101,12 +103,14 @@ var PharoWebJS = (() => {
   const EVENT_FLAG_GONE = 2;
   const EVENT_FLAG_GC = 4;
   const EVENT_FLAG_FULL_GC = 8;
+  const LISTENER_FLAG_NO_TARGET = 16;
 
   const MAX_EPOCH = 0x3fffffff;
   const MAX_HANDLE_ID = 0x3fffffff;
   const DEFAULT_MAX_HANDLES = 100000;
   const DEFAULT_MAX_EVENTS = 4096;
   const DEFAULT_MAX_PENDING_REPLIES = 1024;
+  const DEFAULT_MAX_PENDING_OVERFLOWS = 64;
   const DEFAULT_MAX_REPLY_VALUES = 16384;
   const DEFAULT_MAX_REPLY_HANDLES = 1024;
   const DEFAULT_MAX_REPLY_BYTES = 4 * 1024 * 1024;
@@ -300,6 +304,28 @@ var PharoWebJS = (() => {
     let nextReplyToken = 1;
     let lastReplyToken = 0;
 
+    // Bounded stash of post-execution JS values whose multi-handle reply overflowed maxHandles,
+    // allowing Smalltalk to GC and finish encoding without re-executing JS side effects.
+    const pendingOverflows = new Map(); // token -> { value, forceHandle }
+    let nextOverflowToken = 1;
+
+    function stashOverflow(value, forceHandle) {
+      while (pendingOverflows.size >= DEFAULT_MAX_PENDING_OVERFLOWS) {
+        const oldest = pendingOverflows.keys().next().value;
+        if (oldest === undefined) break;
+        pendingOverflows.delete(oldest);
+      }
+      let tries = 0;
+      while (pendingOverflows.has(nextOverflowToken)) {
+        nextOverflowToken = nextOverflowToken >= MAX_HANDLE_ID ? 1 : nextOverflowToken + 1;
+        if (++tries > DEFAULT_MAX_PENDING_OVERFLOWS + 2) return 0;
+      }
+      const tok = nextOverflowToken;
+      nextOverflowToken = nextOverflowToken >= MAX_HANDLE_ID ? 1 : nextOverflowToken + 1;
+      pendingOverflows.set(tok, { value, forceHandle });
+      return tok;
+    }
+
     const listenerRegistry = hasFinalizationRegistry
       ? new FinalizationRegistry(held => {
           if (gone || !held || held.epoch !== epoch) return;
@@ -389,10 +415,13 @@ var PharoWebJS = (() => {
       wakeEvents();
     }
 
-    function allocHandle(val, trackList) {
+    function allocHandle(val, trackList, fullErrorName = 'WebJSHandleError') {
       if (handles.size >= maxHandles) {
         maybeRequestGC(true);
-        throw new BridgeError('WebJSHandleError', 'JS handle limit (' + maxHandles + ') exceeded');
+        const msg = fullErrorName === 'WebJSHandleFullError'
+          ? 'JS handle table full (' + maxHandles + ')'
+          : 'JS handle limit (' + maxHandles + ') exceeded';
+        throw new BridgeError(fullErrorName, msg);
       }
       let tries = 0;
       while (handles.has(nextHandleId)) {
@@ -474,17 +503,17 @@ var PharoWebJS = (() => {
       }
     }
 
-    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null, budget = null) {
+    function encodeValue(w, val, trackList, forceHandle = false, depth = 0, seen = null, budget = null, fullErrorName = 'WebJSHandleError') {
       if (!budget) {
-        const availHandles = Math.max(1, maxHandles - handles.size - 1);
         budget = {
           values: 0,
           handles: 0,
           bytesAttempted: 0,
           maxValues: maxReplyValues,
-          maxHandles: Math.min(maxReplyHandles, availHandles),
+          maxHandles: maxReplyHandles,
           maxBytes: maxReplyBytes,
           maxWorkBytes,
+          fullErrorName,
         };
       }
       budget.values++;
@@ -494,7 +523,7 @@ var PharoWebJS = (() => {
 
       function writeHandle(v) {
         if (depth > 0 && budget.handles >= budget.maxHandles) throw BUDGET_EXCEEDED;
-        const id = allocHandle(v, trackList);
+        const id = allocHandle(v, trackList, budget.fullErrorName);
         budget.handles++;
         if (depth > 0) budget.bytesAttempted += 9;
         w.u8(TAG_HANDLE);
@@ -534,6 +563,9 @@ var PharoWebJS = (() => {
         if (depth > 0) {
           const est = 5 + val.length;
           if (w.pos + est > budget.maxBytes || budget.bytesAttempted + est > budget.maxWorkBytes) {
+            if (budget.bytesAttempted + est > budget.maxWorkBytes) {
+              budget.bytesAttempted = budget.maxWorkBytes + 1;
+            }
             throw BUDGET_EXCEEDED;
           }
           budget.bytesAttempted += est;
@@ -756,7 +788,7 @@ var PharoWebJS = (() => {
       return true;
     }
 
-    function pushEvent(listenerId, ev, currentTarget, eventPhase, onceFired) {
+    function pushEvent(listenerId, ev, currentTarget, eventPhase, onceFired, wantTargetHandle = true) {
       if (gone || !epoch) return;
       if (totalQueued >= maxEvents) {
         // Bound memory under floods; if an active listener arrives while a
@@ -765,7 +797,8 @@ var PharoWebJS = (() => {
       }
       const hasTarget = currentTarget !== null && currentTarget !== undefined &&
         (typeof currentTarget === 'object' || typeof currentTarget === 'function');
-      const need = hasTarget ? 2 : 1;
+      const mintTarget = wantTargetHandle && hasTarget;
+      const need = mintTarget ? 2 : 1;
       const limit = inInvoke > 0 ? Math.max(0, maxHandles - 1) : maxHandles;
       if (handles.size + need > limit) {
         droppedEvents++;
@@ -776,7 +809,7 @@ var PharoWebJS = (() => {
       let targetHandle = 0;
       try {
         evHandle = allocHandle(ev, null);
-        if (hasTarget) {
+        if (mintTarget) {
           targetHandle = allocHandle(currentTarget, null);
         }
       } catch (e) {
@@ -822,6 +855,7 @@ var PharoWebJS = (() => {
       const preventDefault = !!(flags & 2);
       const stopPropagation = !!(flags & 4);
       const once = !!(flags & 8);
+      const wantTargetHandle = !(flags & LISTENER_FLAG_NO_TARGET);
       const myEpoch = epoch;
       // Note: fn must NOT close over target so target can be GC'd when detached.
       const fn = ev => {
@@ -841,7 +875,7 @@ var PharoWebJS = (() => {
         if (once) {
           detachListenerEntry(listenerId, false, false);
         }
-        pushEvent(listenerId, ev, snapTarget, snapPhase, once);
+        pushEvent(listenerId, ev, snapTarget, snapPhase, once, wantTargetHandle);
       };
       const token = listenerRegistry ? {} : null;
       const entry = hasWeakRef
@@ -893,6 +927,25 @@ var PharoWebJS = (() => {
         const listenerId = r.u32();
         return { value: unregisterListener(listenerId), forceHandle: false };
       }
+      if (op === OP_DROP_OVERFLOW) {
+        const overflowTok = r.u32();
+        pendingOverflows.delete(overflowTok);
+        return { value: null, forceHandle: false };
+      }
+      if (op === OP_FINISH_OVERFLOW) {
+        const overflowTok = r.u32();
+        const finalAttempt = r.u8() !== 0;
+        const entry = pendingOverflows.get(overflowTok);
+        if (!entry) {
+          throw new BridgeError('WebJSHandleError', 'JS handle limit (' + maxHandles + ') exceeded');
+        }
+        return {
+          value: entry.value,
+          forceHandle: entry.forceHandle,
+          overflowToken: overflowTok,
+          finalOverflowAttempt: finalAttempt,
+        };
+      }
       if (op === OP_EVAL) {
         const code = decodeValue(r);
         if (rootGlobal !== realGlobal) {
@@ -907,7 +960,6 @@ var PharoWebJS = (() => {
       switch (op) {
       case OP_GET: {
         const prop = decodeValue(r);
-        checkHandleHeadroom();
         let val = target[prop];
         if (targetId > 0 && eventSnapshots.has(targetId)) {
           const snap = eventSnapshots.get(targetId);
@@ -917,7 +969,7 @@ var PharoWebJS = (() => {
             val = snap.eventPhase;
           }
         }
-        return { value: val, forceHandle: false };
+        return { value: val, forceHandle: false, retryableOnFull: true };
       }
       case OP_SET: {
         const prop = decodeValue(r);
@@ -939,11 +991,11 @@ var PharoWebJS = (() => {
         if (argc > 1024) throw new BridgeError('WebJSProtocolError', 'too many arguments: ' + argc);
         const args = new Array(argc);
         for (let i = 0; i < argc; i++) args[i] = decodeValue(r);
-        checkHandleHeadroom();
         const fn = target[name];
         if (typeof fn !== 'function') {
           throw new TypeError(String(name) + ' is not a function');
         }
+        checkHandleHeadroom();
         return { value: Reflect.apply(fn, target, args), forceHandle: false };
       }
       case OP_APPLY: {
@@ -952,10 +1004,10 @@ var PharoWebJS = (() => {
         if (argc > 1024) throw new BridgeError('WebJSProtocolError', 'too many arguments: ' + argc);
         const args = new Array(argc);
         for (let i = 0; i < argc; i++) args[i] = decodeValue(r);
-        checkHandleHeadroom();
         if (typeof target !== 'function') {
           throw new TypeError('target is not a function');
         }
+        checkHandleHeadroom();
         return { value: Reflect.apply(target, thisArg, args), forceHandle: false };
       }
       case OP_NEW: {
@@ -963,10 +1015,10 @@ var PharoWebJS = (() => {
         if (argc > 1024) throw new BridgeError('WebJSProtocolError', 'too many arguments: ' + argc);
         const args = new Array(argc);
         for (let i = 0; i < argc; i++) args[i] = decodeValue(r);
-        checkHandleHeadroom();
         if (typeof target !== 'function') {
           throw new TypeError('target is not a constructor');
         }
+        checkHandleHeadroom();
         return { value: Reflect.construct(target, args), forceHandle: true };
       }
       case OP_SAME: {
@@ -982,15 +1034,17 @@ var PharoWebJS = (() => {
         return { value: target instanceof ctor, forceHandle: false };
       }
       case OP_KEYS:
-        checkHandleHeadroom();
-        return { value: Object.keys(target), forceHandle: false };
+        return { value: Object.keys(target), forceHandle: false, retryableOnFull: true };
       case OP_DNU1: {
         const name = decodeValue(r);
         const arg = decodeValue(r);
-        checkHandleHeadroom();
         const prop = target[name];
         if (typeof prop === 'function') {
+          checkHandleHeadroom();
           return { value: Reflect.apply(prop, target, [arg]), forceHandle: false };
+        }
+        if (arg !== null && arg !== undefined && (typeof arg === 'object' || typeof arg === 'function')) {
+          checkHandleHeadroom();
         }
         target[name] = arg;
         return { value: arg, forceHandle: false };
@@ -1037,16 +1091,20 @@ var PharoWebJS = (() => {
       case OP_VALUE: {
         const hasArg = r.u8() !== 0;
         const arg = hasArg ? decodeValue(r) : undefined;
-        checkHandleHeadroom();
         if (typeof target === 'function') {
+          checkHandleHeadroom();
           return { value: Reflect.apply(target, undefined, hasArg ? [arg] : []), forceHandle: false };
         }
         if (!hasArg) {
-          return { value: target.value, forceHandle: false };
+          return { value: target.value, forceHandle: false, retryableOnFull: true };
         }
         const prop = target.value;
         if (typeof prop === 'function') {
+          checkHandleHeadroom();
           return { value: Reflect.apply(prop, target, [arg]), forceHandle: false };
+        }
+        if (arg !== null && arg !== undefined && (typeof arg === 'object' || typeof arg === 'function')) {
+          checkHandleHeadroom();
         }
         target.value = arg;
         return { value: arg, forceHandle: false };
@@ -1094,6 +1152,7 @@ var PharoWebJS = (() => {
         }
       }
       pendingReplies.clear();
+      pendingOverflows.clear();
       lastReplyToken = 0;
     }
 
@@ -1121,7 +1180,28 @@ var PharoWebJS = (() => {
           w.u32(res.value.length);
           w.bytes(res.value);
         } else {
-          encodeValue(w, res.value, minted, res.forceHandle);
+          try {
+            encodeValue(w, res.value, minted, res.forceHandle, 0, null, null,
+              res.retryableOnFull ? 'WebJSHandleFullError' : 'WebJSHandleError');
+            if (res.overflowToken) pendingOverflows.delete(res.overflowToken);
+          } catch (encErr) {
+            if (encErr instanceof BridgeError && encErr.name === 'WebJSHandleError' && !res.retryableOnFull) {
+              for (const id of minted) deleteHandle(id);
+              minted.length = 0;
+              if (res.overflowToken) {
+                if (res.finalOverflowAttempt) {
+                  pendingOverflows.delete(res.overflowToken);
+                  throw encErr;
+                }
+                throw new BridgeError('WebJSHandleOverflow', res.overflowToken + ':' + encErr.message);
+              }
+              const ovTok = stashOverflow(res.value, res.forceHandle);
+              if (ovTok) {
+                throw new BridgeError('WebJSHandleOverflow', ovTok + ':' + encErr.message);
+              }
+            }
+            throw encErr;
+          }
         }
         bytes = w.finish();
         replyHandles = minted.length ? minted : null;
@@ -1368,9 +1448,10 @@ var PharoWebJS = (() => {
     OP_GET, OP_SET, OP_DELETE, OP_HAS, OP_CALL_METHOD, OP_APPLY, OP_NEW,
     OP_EVAL, OP_SAME, OP_TYPEOF, OP_INSTANCEOF, OP_KEYS, OP_DNU1,
     OP_TO_STRING, OP_AS_BYTES, OP_ADD_LISTENER, OP_REMOVE_LISTENER, OP_STATS,
-    OP_REMOVE_TARGET_LISTENERS, OP_VALUE,
+    OP_REMOVE_TARGET_LISTENERS, OP_VALUE, OP_FINISH_OVERFLOW, OP_DROP_OVERFLOW,
     STATUS_OK, STATUS_JS_ERROR, STATUS_BRIDGE_ERROR,
     CONTROL_RECORD_SIZE, EVENT_RECORD_SIZE, EVENT_FLAG_ONCE, EVENT_FLAG_GONE, EVENT_FLAG_GC, EVENT_FLAG_FULL_GC,
+    LISTENER_FLAG_NO_TARGET,
   };
 })();
 

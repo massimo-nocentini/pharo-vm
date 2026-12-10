@@ -621,6 +621,109 @@ await check('Round 3: pre-exec headroom check, imageReleased-delta GC backoff, s
   assert.equal(typeof W.buildId, 'string');
 });
 
+await check('Round 4: primitive ops succeed on full table, Array near full table signals WebJSHandleError, and LISTENER_FLAG_NO_TARGET skips targetHandle lazily', () => {
+  // 1. Full handle table: side-effect-free primitive reads/keys/setters/non-function calls succeed;
+  //    object reads throw WebJSHandleFullError; function calls still refuse before side effects.
+  let effects = 0;
+  const g1 = {
+    tagName: 'DIV',
+    title: 'old',
+    value: 'val0',
+    nested: { a: 1 },
+    addRow: () => ({ id: ++effects }),
+    addRows: n => { effects++; return Array.from({ length: n }, (_, i) => ({ i })); },
+  };
+  const s1 = W.create({ global: g1, maxHandles: 5, signal: () => true });
+  const ep1 = s1.open(1);
+  const held = [];
+  for (let i = 0; i < 5; i++) {
+    const r = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
+    assert.equal(r.ok, true);
+    held.push(r.value.$handle);
+  }
+  assert.equal(s1.handleCount, 5);
+  assert.equal(effects, 5);
+
+  // Primitive OP_GET, OP_KEYS, OP_DNU1 setter, OP_VALUE getter/setter all succeed when full
+  assert.deepEqual(decodeReply(call(s1, req(W.OP_GET, ep1, 0, strTlv('tagName')))), { ok: true, value: 'DIV' });
+  const keysRes = decodeReply(call(s1, req(W.OP_KEYS, ep1, 0)));
+  assert.equal(keysRes.ok, true);
+  assert.ok(Array.isArray(keysRes.value) && keysRes.value.includes('tagName'));
+  assert.deepEqual(decodeReply(call(s1, req(W.OP_DNU1, ep1, 0, strTlv('title'), strTlv('new')))), { ok: true, value: 'new' });
+  assert.equal(g1.title, 'new');
+  assert.deepEqual(decodeReply(call(s1, req(W.OP_VALUE, ep1, 0, new Uint8Array([0])))), { ok: true, value: 'val0' });
+  assert.deepEqual(decodeReply(call(s1, req(W.OP_VALUE, ep1, 0, new Uint8Array([1]), strTlv('val1')))), { ok: true, value: 'val1' });
+  assert.equal(g1.value, 'val1');
+  // Calling non-existent method throws TypeError (not WebJSHandleFullError)
+  const missingRes = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('hasChildNodes'), u32le(0))));
+  assert.equal(missingRes.ok, false);
+  assert.equal(missingRes.status, W.STATUS_JS_ERROR);
+  assert.equal(missingRes.name, 'TypeError');
+  // Object-returning OP_GET throws WebJSHandleFullError (retryable after GC)
+  const objGet = decodeReply(call(s1, req(W.OP_GET, ep1, 0, strTlv('nested'))));
+  assert.equal(objGet.ok, false);
+  assert.equal(objGet.status, W.STATUS_BRIDGE_ERROR);
+  assert.equal(objGet.name, 'WebJSHandleFullError');
+  // Function call still refuses BEFORE running side effect
+  const callFull = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRow'), u32le(0))));
+  assert.equal(callFull.ok, false);
+  assert.equal(callFull.name, 'WebJSHandleFullError');
+  assert.equal(effects, 5, 'function side effect still refused when full');
+
+  // 2. Item 6b: Array reply near full table stashes overflow (no silent JSObject), finishes after release without re-running JS, or fails cleanly on final attempt
+  s1.release(held.pop(), ep1);
+  s1.release(held.pop(), ep1); // now 3/5 handles used, 2 slots free
+  assert.equal(s1.handleCount, 3);
+  const effectsBeforeMulti = effects;
+  const arrOv = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRows'), u32le(1), new Uint8Array([W.TAG_INT32]), i32le(4))));
+  assert.equal(arrOv.ok, false, '4-object array with only 2 free slots must not silently return a single JSObject');
+  assert.equal(arrOv.status, W.STATUS_BRIDGE_ERROR);
+  assert.equal(arrOv.name, 'WebJSHandleOverflow');
+  assert.equal(s1.handleCount, 3, 'partial array handles rolled back cleanly');
+  const ovTok = Number(arrOv.message.split(':')[0]);
+  assert.ok(ovTok > 0);
+  // Retrying without freeing handles (final=1) drops stash and returns WebJSHandleError
+  const arrFail = decodeReply(call(s1, req(W.OP_FINISH_OVERFLOW, ep1, 0, u32le(ovTok), new Uint8Array([1]))));
+  assert.equal(arrFail.ok, false);
+  assert.equal(arrFail.name, 'WebJSHandleError');
+  assert.equal(effects, effectsBeforeMulti + 1, 'addRows executed once');
+  // Now overflow again, free 2 handles, and finish overflow WITHOUT re-executing addRows
+  const arrOv2 = decodeReply(call(s1, req(W.OP_CALL_METHOD, ep1, 0, strTlv('addRows'), u32le(1), new Uint8Array([W.TAG_INT32]), i32le(4))));
+  assert.equal(arrOv2.name, 'WebJSHandleOverflow');
+  const ovTok2 = Number(arrOv2.message.split(':')[0]);
+  s1.release(held.pop(), ep1);
+  s1.release(held.pop(), ep1); // now 1/5 handles used, 4 slots free
+  const arrOk = decodeReply(call(s1, req(W.OP_FINISH_OVERFLOW, ep1, 0, u32le(ovTok2), new Uint8Array([1]))));
+  assert.equal(arrOk.ok, true);
+  assert.ok(Array.isArray(arrOk.value) && arrOk.value.length === 4, 'OP_FINISH_OVERFLOW returned all 4 elements as Array');
+  assert.equal(effects, effectsBeforeMulti + 2, 'OP_FINISH_OVERFLOW did NOT re-execute addRows');
+  s1.shutdown();
+
+  // 3. Item 4b: LISTENER_FLAG_NO_TARGET (16) skips minting targetHandle while keeping lazy currentTarget snapshot
+  const row = { id: 'lazy-row', _l: [], addEventListener(t, fn) { this._l.push({ t, fn }); }, removeEventListener() {} };
+  const s2 = W.create({ global: { row }, signal: () => true });
+  const ep2 = s2.open(2);
+  const rowH = decodeReply(call(s2, req(W.OP_GET, ep2, 0, strTlv('row')))).value.$handle;
+  assert.equal(s2.handleCount, 1);
+  decodeReply(call(s2, req(W.OP_ADD_LISTENER, ep2, rowH, u32le(11), new Uint8Array([W.LISTENER_FLAG_NO_TARGET]), strTlv('click'))));
+  const evObj = { type: 'click', currentTarget: row, eventPhase: 3 };
+  row._l[0].fn(evObj);
+  evObj.currentTarget = null;
+  evObj.eventPhase = 0;
+  assert.equal(s2.handleCount, 2, 'only 1 handle minted for event (targetHandle skipped)');
+  const eBuf = new Uint8Array(W.EVENT_RECORD_SIZE);
+  assert.equal(s2.nextEvent(eBuf, false), W.EVENT_RECORD_SIZE);
+  const edv = new DataView(eBuf.buffer);
+  const evH = edv.getUint32(4, true);
+  const targetH = edv.getUint32(13, true);
+  assert.equal(targetH, 0, 'targetHandle is 0 when LISTENER_FLAG_NO_TARGET is set');
+  // Lazy OP_GET currentTarget still returns snapshotted row
+  const ctReply = decodeReply(call(s2, req(W.OP_GET, ep2, evH, strTlv('currentTarget'))));
+  assert.equal(decodeReply(call(s2, req(W.OP_SAME, ep2, ctReply.value.$handle, u32le(rowH)))).value, true, 'lazy OP_GET currentTarget returns snapshotted row');
+  assert.equal(decodeReply(call(s2, req(W.OP_GET, ep2, evH, strTlv('eventPhase')))).value, 3, 'lazy OP_GET eventPhase returns snapshotted 3');
+  s2.shutdown();
+});
+
 await (async () => {
   try {
     const svc = W.create({ global: {} });

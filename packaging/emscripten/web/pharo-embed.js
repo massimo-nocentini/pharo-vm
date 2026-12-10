@@ -1042,19 +1042,26 @@
               loadErr = e;
             }
             if (!loadErr) {
-              webJSLib = (buildId && root && root.__PharoWebJSByBuild && root.__PharoWebJSByBuild[buildId])
-                || (root && root.PharoWebJS)
-                || null;
+              const matched = buildId && root && root.__PharoWebJSByBuild && root.__PharoWebJSByBuild[buildId];
+              const fallback = root && root.PharoWebJS;
+              if (buildId) {
+                webJSLib = matched
+                  || (fallback && (!fallback.buildId || fallback.buildId === '@' + 'BUILD@' || fallback.buildId === buildId) ? fallback : null);
+              } else {
+                webJSLib = fallback || null;
+              }
               if (webJSLib) webJSCache.set(scriptUrl, webJSLib);
-            } else if (!o.bridgeHostUrl && root && root.PharoWebJS) {
+            } else if (!buildId && !o.bridgeHostUrl && root && root.PharoWebJS) {
               webJSLib = root.PharoWebJS;
             } else {
-              throw loadErr;
+              throw new Error('PharoEmbed: failed to load ' + scriptUrl
+                + (buildId ? ' for build ' + buildId : '')
+                + ': ' + (loadErr && loadErr.message ? loadErr.message : String(loadErr)));
             }
           }
         }
       }
-      if (!webJSLib) {
+      if (!webJSLib && !(manifest && manifest.build && typeof document !== 'undefined')) {
         webJSLib = (root && root.PharoWebJS) || null;
       }
       if (!webJSLib && typeof require === 'function') {

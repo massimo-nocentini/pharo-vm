@@ -51,6 +51,19 @@ await run(async t => {
     });
     assert(overlap.widgets === 1 && overlap.listeners === 2, 'overlapping Runs: ' + JSON.stringify(overlap));
 
+    // Item 6d: embed.html's .row rule must be scoped to #controls > .row so Pharo-made DOM with class="row" is not restyled
+    const rowCss = await page.evaluate(() => {
+      const stage = document.getElementById('dom-stage');
+      const r = document.createElement('div');
+      r.className = 'row';
+      stage.appendChild(r);
+      const stageDisplay = getComputedStyle(r).display;
+      r.remove();
+      const ctlRow = document.querySelector('#controls > .row');
+      return { stageDisplay, ctlDisplay: ctlRow ? getComputedStyle(ctlRow).display : null };
+    });
+    assert(rowCss.stageDisplay === 'block' && rowCss.ctlDisplay === 'flex', 'Item 6d scoped .row CSS: ' + JSON.stringify(rowCss));
+
     // Live DOM widget survives Spur GC button and stays clickable
     await page.evaluate(() => { document.getElementById('result').textContent = ''; });
     await page.click('#btn-gc');
@@ -887,6 +900,55 @@ await run(async t => {
         'Item 8 concurrent two-build isolation (root-relative baseUrl): ' + JSON.stringify(multi));
     } finally {
       await page.unroute(routePattern);
+    }
+
+    // Round 4 Item 6a: build C with a failing (404) web-js.js must reject cleanly instead of using build A's global PharoWebJS
+    // Use an isolated page so the intentional 404 network response does not pollute t.errors.
+    const p404 = await t.context.newPage();
+    const missingPattern = /\/(build-ok|build-404)\/(.*)$/;
+    await p404.route(missingPattern, async route => {
+      const reqUrl = new URL(route.request().url());
+      const m = reqUrl.pathname.match(missingPattern);
+      const id = m[1] === 'build-ok' ? 'r4-ok-A' : 'r4-missing-B';
+      const rest = m[2];
+      if (m[1] === 'build-404' && rest === 'web-js.js') {
+        await route.fulfill({ status: 404, body: 'not found' });
+        return;
+      }
+      const fetched = await route.fetch({ url: base + rest + reqUrl.search });
+      if (rest === 'manifest.json') {
+        const json = await fetched.json();
+        json.build = id;
+        await route.fulfill({ response: fetched, body: JSON.stringify(json), contentType: 'application/json' });
+      } else if (rest === 'web-js.js') {
+        const text = (await fetched.text()).replaceAll(origBuild, id);
+        await route.fulfill({ response: fetched, body: text, contentType: 'application/javascript' });
+      } else {
+        await route.fulfill({ response: fetched });
+      }
+    });
+    try {
+      await p404.goto(base + 'embed.html?manual=1');
+      const missRes = await p404.evaluate(async () => {
+        const vmOk = await PharoEmbed.start({ baseUrl: '/build-ok/', manifestUrl: 'manifest.json', mode: 'headless', bridge: true, sliceMs: 6 });
+        await vmOk.whenOpen(120000);
+        try {
+          try {
+            const vmBad = await PharoEmbed.start({ baseUrl: '/build-404/', manifestUrl: 'manifest.json', mode: 'headless', bridge: true, sliceMs: 6 });
+            vmBad.dispose();
+            return { rejected: false };
+          } catch (e) {
+            return { rejected: true, msg: String(e && e.message || e) };
+          }
+        } finally {
+          vmOk.dispose();
+        }
+      });
+      assert(missRes.rejected && missRes.msg.includes('r4-missing-B'),
+        'Item 6a missing web-js.js with manifest.build rejected instead of using another build: ' + JSON.stringify(missRes));
+    } finally {
+      await p404.unroute(missingPattern);
+      await p404.close();
     }
   });
 

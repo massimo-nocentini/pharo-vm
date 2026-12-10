@@ -205,6 +205,7 @@ async function main() {
     const img = extraDirs.length ? loadImageDir(extraDirs[0]) : loadWebDirImage();
     const mockTerm = makeMockDOM();
     mockTerm.win.mk = n => Array.from({ length: n }, (_, i) => ({ i }));
+    let captured = '';
     const vmTerm = await PharoEmbed.start({
       image: img,
       files: [...libFiles, ...stFiles],
@@ -216,6 +217,8 @@ async function main() {
       PharoVMDriver,
       PharoChannel,
       PharoCatalog,
+      onOutput(fd, text) { captured += text; },
+      onDiag(text) { captured += text + '\n'; },
     });
     try {
       await vmTerm.whenOpen(30000);
@@ -242,31 +245,40 @@ async function main() {
       `, { timeoutMs: 25000 });
       assert.equal(n8cDone, 40, 'n8c CTRL=50 completed 40/40');
 
-      // 2. Round 3 Item 1 (n8d KIND=arr): 60 terminations of priority-40 callers decoding 200-handle replies
-      const n8dRes = await vmTerm.call('eval', `
-        | w done |
-        w := JSObject window.
-        done := Semaphore new.
-        Smalltalk at: #R3N8D put: 0.
-        [
-          1 to: 60 do: [ :trial |
-            | p |
-            p := [ [ true ] whileTrue: [ w call: 'mk' with: 200 ] ] newProcess.
-            p priority: 40.
-            p resume.
-            (Delay forMilliseconds: 1 + (trial \\\\ 7)) wait.
-            p terminate.
-            Smalltalk at: #R3N8D put: trial ].
-          done signal
-        ] forkAt: 50.
-        done wait.
-        w release.
-        3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 50) wait ].
-        { Smalltalk at: #R3N8D. WebJS handleCount }
-      `, { timeoutMs: 30000 });
-      assert.equal(n8dRes[0], 60, 'n8d KIND=arr completed 60/60 without FinalizationRegistry crash');
-      assert.equal(n8dRes[1], 0, 'n8d KIND=arr leaked 0 handles: ' + JSON.stringify(n8dRes));
-      assert.equal(vmTerm.bridge.pendingReplyCount, 0, 'n8d KIND=arr left 0 pending replies');
+      // 2. Round 3 Item 1 & Round 4 Item 5 (n8d KIND=arr): 3 x 60 terminations of priority-40 callers decoding 200-handle replies
+      for (let round = 1; round <= 3; round++) {
+        const n8dRes = await vmTerm.call('eval', `
+          | w done |
+          w := JSObject window.
+          done := Semaphore new.
+          Smalltalk at: #R3N8D put: 0.
+          [
+            1 to: 60 do: [ :trial |
+              | p |
+              p := [ [ true ] whileTrue: [ w call: 'mk' with: 200 ] ] newProcess.
+              p priority: 40.
+              p resume.
+              (Delay forMilliseconds: 1 + (trial \\\\ 7)) wait.
+              p terminate.
+              Smalltalk at: #R3N8D put: trial ].
+            done signal
+          ] forkAt: 50.
+          done wait.
+          w release.
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 50) wait ].
+          { Smalltalk at: #R3N8D. WebJS handleCount }
+        `, { timeoutMs: 30000 });
+        assert.equal(n8dRes[0], 60, `n8d KIND=arr round ${round} completed 60/60`);
+        assert.equal(n8dRes[1], 0, `n8d KIND=arr round ${round} leaked 0 handles: ` + JSON.stringify(n8dRes));
+        assert.equal(vmTerm.bridge.pendingReplyCount, 0, `n8d KIND=arr round ${round} left 0 pending replies`);
+      }
+      assert.equal(vmTerm.isRunning, true, 'VM remained alive throughout termination stress');
+      const badMatch = captured.match(/previousLink|MessageNotUnderstood|Error:|removeEphemeron|VMExitedError/);
+      assert.ok(!badMatch, 'VM output contained FinalizationRegistry/VM error (' + (badMatch && badMatch[0]) + '): ' + captured.slice(-800));
+    } catch (e) {
+      console.error('termination-stress failure:', (e && e.stack) || e);
+      if (captured) console.error('captured VM output:\n' + captured.slice(-1200));
+      process.exit(1);
     } finally {
       vmTerm.dispose();
     }
@@ -1245,19 +1257,19 @@ async function main() {
       }
     });
 
-    // Round 2 & 3 Item 1 & 7: isolated child-process termination stress (n8c + n8d KIND=arr) under short timeout
-    await check(tag + 'Round 2 & 3: high-priority terminate (n8c) & 200-handle decode terminate (n8d KIND=arr) in isolated child process (<60s)', async () => {
+    // Round 2, 3 & 4 Item 1 & 5: isolated child-process termination stress (n8c + 3x60 n8d KIND=arr + output error check) under bounded timeout
+    await check(tag + 'Round 2/3/4: high-priority terminate (n8c) & 3x60 200-handle decode terminate (n8d KIND=arr, output checked) in isolated child process (<90s)', async () => {
       const args = [__filename, '--termination-stress', webDir];
       if (img.dir) args.push(img.dir);
       const child = spawnSync(process.execPath, args, {
         encoding: 'utf8',
-        timeout: 60000,
+        timeout: 90000,
         killSignal: 'SIGKILL',
       });
       if (child.error && child.error.code === 'ETIMEDOUT') {
-        assert.fail('n8c / n8d KIND=arr timed out after 60s (possible VM freeze)');
+        assert.fail('n8c / n8d KIND=arr timed out after 90s (possible VM freeze)');
       }
-      assert.equal(child.status, 0, `n8c / n8d KIND=arr child exited ${child.status} (signal=${child.signal}): ${(child.stderr || child.stdout || '').slice(0, 600)}`);
+      assert.equal(child.status, 0, `n8c / n8d KIND=arr child exited ${child.status} (signal=${child.signal}): ${(child.stderr || child.stdout || '').slice(0, 800)}`);
     });
 
     // Round 2 regressions: throughput guard (ratio < 15), n2 (suspend), n3 (per-listener cap), n1 (GC storm), enc3b, n4 (order)
@@ -1280,9 +1292,9 @@ async function main() {
       try {
         await vmR2.whenOpen(60000);
 
-        // 2. Item 2 & Round 3 Item 7: throughput guard bounded by ratio to plain Smalltalk loop (< 15)
-        // Warm up once and take the minimum of 3 plain-loop samples so a one-off post-boot/GC pause
-        // never inflates plainUs and masks a bridge throughput regression.
+        // 2. Item 2, Round 3 Item 7 & Round 4 Item 5: throughput guard bounded by ratio to plain Smalltalk loop (< 15)
+        // Warm up once and take the minimum of 3 samples for BOTH plainUs and bridgeUs so a one-off
+        // post-boot Morphic UI cycle or scavenge pause (e.g. on stock-batteries) never inflates ratio.
         const perf = await vmR2.call('eval', `
           | d t0 plainUs bridgeUs s |
           d := JSObject document.
@@ -1294,9 +1306,10 @@ async function main() {
             s := 0.
             1 to: 500000 do: [ :i | s := s + (i bitAnd: 7) ].
             (Time microsecondClockValue - t0) max: 1 ]) min.
-          t0 := Time microsecondClockValue.
-          1 to: 5000 do: [ :i | d title ].
-          bridgeUs := Time microsecondClockValue - t0.
+          bridgeUs := ((1 to: 3) collect: [ :k |
+            t0 := Time microsecondClockValue.
+            1 to: 5000 do: [ :i | d title ].
+            (Time microsecondClockValue - t0) max: 1 ]) min.
           d release.
           { bridgeUs. plainUs. s }
         `, { timeoutMs: 30000 });
@@ -1698,6 +1711,274 @@ async function main() {
         assert.equal(n12bRes, 1024, 'n12b suspended callers left bridge & FinalizationRegistry alive');
       } finally {
         vmR3.dispose();
+      }
+    });
+
+    // Round 4 regressions: Item 1 (fullprim + gcfreeze), Item 2 (C #vm fail-closed slots/stuck/snapshot),
+    // Item 3 (suspended FinalizerRegistrar), Item 4b (1-arg lazy target), Item 6b (multi Array error) & Item 6c (scope prune)
+    await check(tag + 'Round 4: fullprim & throttled gcfreeze, C #vm fail-closed (slots/stuck/snapshot), suspended FinalizerRegistrar, multi-handle Array error & scope prune', async () => {
+      // 1. Item 1 (fullprim + gcfreeze): primitive reads/setters/keys succeed with 0 full GCs on a full table,
+      //    and 20 failing calls in a catching loop throttle sync full GC (<= 1 full GC, bounded time).
+      const mockR4 = makeMockDOM();
+      const vmR4 = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockR4.win, maxHandles: 300 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmR4.whenOpen(60000);
+        const fullRes = await vmR4.call('eval', `
+          | held stop d e g0 r1 r2 r3 r4 g1 t0 errs gcLoop |
+          held := OrderedCollection new. stop := false. d := JSObject document. held add: d.
+          [ stop ] whileFalse: [ [ held add: (d createElement: 'div') ] on: WebJSHandleError do: [ :x | stop := true ] ].
+          held removeFirst. e := held first.
+          g0 := Smalltalk vm parameterAt: 7.
+          r1 := e at: 'tagName'.
+          e title: 'ok-title'.
+          r2 := e at: 'title'.
+          r3 := (e keys includes: 'tagName').
+          r4 := [ e call: 'hasChildNodes' ] on: Error do: [ :x | x class name asString ].
+          g1 := (Smalltalk vm parameterAt: 7) - g0.
+          errs := 0.
+          g0 := Smalltalk vm parameterAt: 7.
+          t0 := Time millisecondClockValue.
+          20 timesRepeat: [ [ d createElement: 'p' ] on: WebJSHandleError do: [ :x | errs := errs + 1 ] ].
+          gcLoop := (Smalltalk vm parameterAt: 7) - g0.
+          { held size. r1. r2. r3. r4. g1. errs. Time millisecondClockValue - t0. gcLoop }
+        `, { timeoutMs: 30000 });
+        assert.equal(fullRes[0], 299, 'filled 299 divs + document = 300: ' + JSON.stringify(fullRes));
+        assert.equal(fullRes[1], 'DIV', 'fullprim OP_GET tagName returned DIV');
+        assert.equal(fullRes[2], 'ok-title', 'fullprim DNU1 primitive setter + OP_GET succeeded');
+        assert.equal(fullRes[3], true, 'fullprim OP_KEYS succeeded');
+        assert.equal(fullRes[4], 'WebJSError', 'fullprim missing method raised WebJSError (TypeError), not WebJSHandleError');
+        assert.equal(fullRes[5], 0, 'fullprim ran 0 full GCs: ' + JSON.stringify(fullRes));
+        assert.equal(fullRes[6], 20, 'gcfreeze caught 20 WebJSHandleErrors');
+        assert.ok(fullRes[7] < 500, 'gcfreeze 20 failing calls stayed fast (<500 ms): ' + fullRes[7] + ' ms');
+        assert.ok(fullRes[8] <= 1, 'gcfreeze throttled synchronous full GCs (<=1): ' + fullRes[8]);
+
+        // Item 6c: WebJSListenerScope prunes listeners removed one by one on add:
+        const pruneRes = await vmR4.call('eval', `
+          | doc s b |
+          doc := JSObject document.
+          s := WebJS newScope.
+          b := doc createElement: 'button'.
+          1 to: 100 do: [ :i |
+            | l |
+            l := s on: b event: 'click' do: [ :ev | ].
+            l remove ].
+          s on: b event: 'click' do: [ :ev | ].
+          { s size. (s instVarNamed: #listeners) size. s release }
+        `);
+        assert.deepEqual(pruneRes, [1, 1, 1], 'WebJSListenerScope pruned removed listeners on add: ' + JSON.stringify(pruneRes));
+      } finally {
+        vmR4.dispose();
+      }
+
+      // 2. Item 3 (suspended FinalizerRegistrar) + Item 4b (1-arg lazy target)
+      const mockReg = makeMockDOM();
+      const vmReg = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockReg.win, maxHandles: 500 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmReg.whenOpen(60000);
+        const regRes = await vmReg.call('eval', `
+          | ok err b |
+          (WebJS classPool at: #FinalizerRegistrar) suspend.
+          ok := 0. err := 0.
+          1500 timesRepeat: [ [ JSObject document createElement: 'p'. ok := ok + 1 ] on: Error do: [ :e | err := err + 1 ] ].
+          b := JSObject document createElement: 'button'. b id: 'r4-sb'. JSObject document body appendChild: b.
+          Smalltalk at: #R4SB put: b. Smalltalk at: #R4Hits put: 0. Smalltalk at: #R4LazyId put: nil.
+          b on: 'click' do: [ :ev |
+            Smalltalk at: #R4Hits put: (Smalltalk at: #R4Hits) + 1.
+            (Smalltalk at: #R4LazyId) ifNil: [ Smalltalk at: #R4LazyId put: ((ev at: 'currentTarget') at: 'id') ] ].
+          { ok. err }
+        `, { timeoutMs: 60000 });
+        assert.deepEqual(regRes, [1500, 0], 'suspended FinalizerRegistrar registered 1500 allocs inline with 0 errors');
+        const sb = mockReg.doc.getElementById('r4-sb');
+        for (let i = 0; i < 600; i++) {
+          sb.click();
+          if (i % 20 === 19) await new Promise(r => setTimeout(r, 4));
+        }
+        const t0 = Date.now();
+        while (Date.now() - t0 < 5000) {
+          if (await vmReg.call('eval', 'Smalltalk at: #R4Hits') >= 600) break;
+          await new Promise(r => setTimeout(r, 30));
+        }
+        const evAfter = await vmReg.call('eval', `
+          3 timesRepeat: [ Smalltalk garbageCollect. (Delay forMilliseconds: 40) wait ].
+          { Smalltalk at: #R4Hits. Smalltalk at: #R4LazyId. WebJS handleCount }
+        `);
+        assert.ok(evAfter[0] >= 580, 'suspended FinalizerRegistrar delivered clicks without stall: ' + JSON.stringify(evAfter));
+        assert.equal(evAfter[1], 'r4-sb', '1-arg listener still read lazy currentTarget snapshot: ' + JSON.stringify(evAfter));
+        assert.ok(vmReg.bridge.droppedEventCount <= 20, 'minimal/zero dropped clicks with suspended FinalizerRegistrar: ' + vmReg.bridge.droppedEventCount);
+        assert.ok(evAfter[2] < 50, 'handles freed cleanly while FinalizerRegistrar was suspended: ' + evAfter[2]);
+      } finally {
+        vmReg.dispose();
+      }
+
+      // 3. Item 6b (multi): Array reply overflowing maxHandles signals WebJSHandleError, not silent JSObject
+      const mockMulti = makeMockDOM();
+      let multiRuns = 0;
+      mockMulti.win.addRows = n => { multiRuns++; return Array.from({ length: n }, (_, i) => ({ i })); };
+      const vmMulti = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockMulti.win, maxHandles: 50 },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmMulti.whenOpen(60000);
+        const mRes = await vmMulti.call('eval', `
+          | w d held err h0 h1 |
+          w := JSObject window.
+          d := JSObject document.
+          held := (1 to: 45) collect: [ :i | d createElement: 'p' ].
+          d release.
+          Smalltalk garbageCollect. (Delay forMilliseconds: 30) wait.
+          h0 := WebJS handleCount.
+          err := [ (w call: 'addRows' with: 10) size. 'ok' ] on: WebJSHandleError do: [ :e | e class name asString ].
+          h1 := WebJS handleCount.
+          { err. h0. h1 }
+        `);
+        assert.equal(mRes[0], 'WebJSHandleError', 'Array overflowing maxHandles raised WebJSHandleError: ' + JSON.stringify(mRes));
+        assert.equal(mRes[1], mRes[2], 'partial Array handles rolled back with 0 leaks: ' + JSON.stringify(mRes));
+        assert.equal(multiRuns, 1, 'addRows ran once (not retried on overflow)');
+      } finally {
+        vmMulti.dispose();
+      }
+
+      // 4. Item 2 (C #vm fail-closed): >512 concurrent #vm calls, 270 stuck cancel terminators, and #vm snapshot+reload
+      const mockSec = makeMockDOM();
+      let secEffects = 0;
+      mockSec.win.sideEffect = () => { secEffects++; return 'ran'; };
+      const vmSec = await PharoEmbed.start({
+        image: img,
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockSec.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      const rawInvokeExpr = `([ | s mm | s := WriteStream on: ByteArray new.
+        s nextPut: 5. WebJS writeUint32: WebJS currentEpoch on: s. WebJS writeUint32: 0 on: s.
+        WebJS writeString: 'sideEffect' on: s. WebJS writeUint32: 0 on: s.
+        mm := Array new: 2. WebJS primitiveInvoke: s contents meta: mm. 'RAN' ]
+        on: Error do: [ :e | e class name asString ])`;
+      let snapSaved = null;
+      try {
+        await vmSec.whenOpen(60000);
+        await vmSec.call('eval', `
+          WebChannel maxRunning: 1000.
+          Smalltalk at: #R4Gate put: Semaphore new.
+          Smalltalk at: #R4Gate2 put: Semaphore new.
+          WebChannel at: 'r4-blk' mode: #fork origins: #(#vm) put: [ :a | (Smalltalk at: #R4Gate) wait. ${rawInvokeExpr} ].
+          WebChannel at: 'r4-stuck' mode: #fork origins: #(#vm) put: [ :a | [ Semaphore new wait ] ensure: [ (Smalltalk at: #R4Gate2) wait ] ].
+          WebChannel at: 'r4-raw' mode: #fork origins: #(#vm) put: [ :a | ${rawInvokeExpr} ].
+          WebChannel at: 'r4-snap' mode: #fork origins: #(#vm) put: [ :a |
+            | r |
+            r := Smalltalk snapshot: true andQuit: false.
+            (Delay forMilliseconds: 20) wait.
+            ${rawInvokeExpr} ].
+          true
+        `);
+        // 4a. slots: 530 concurrent #vm calls -> excess refused with BusyError, 0 JS side effects
+        const slotCalls = [];
+        for (let i = 0; i < 530; i++) {
+          slotCalls.push(vmSec.call('r4-blk', i, { origin: 'vm', timeoutMs: 60000 }).catch(e => 'REJECT:' + e.name));
+        }
+        for (let i = 0; i < 60; i++) {
+          await new Promise(r => setTimeout(r, 100));
+          const n = await vmSec.call('eval', '(WebChannel classPool at: #VMOriginProcesses) size');
+          if (n >= 512) break;
+        }
+        await vmSec.call('eval', '530 timesRepeat: [ (Smalltalk at: #R4Gate) signal ]. true');
+        const slotRes = await Promise.all(slotCalls);
+        const busyCount = slotRes.filter(x => x === 'REJECT:BusyError').length;
+        const secCount = slotRes.filter(x => x === 'WebJSSecurityError').length;
+        assert.ok(busyCount >= 18 && secCount + busyCount === 530, `slots fail-closed: sec=${secCount} busy=${busyCount}`);
+        assert.equal(secEffects, 0, '530 concurrent #vm raw calls ran 0 JS side effects');
+
+        // 4b. stuck: 270 cancelled stuck #vm calls -> terminators bounded (<=32), fresh #vm calls run 0 JS side effects
+        for (let k = 0; k < 270; k += 50) {
+          const batch = [];
+          for (let i = k; i < Math.min(270, k + 50); i++) {
+            batch.push(vmSec.call('r4-stuck', i, { origin: 'vm', timeoutMs: 150 }).catch(e => e.name));
+          }
+          await Promise.all(batch);
+        }
+        await new Promise(r => setTimeout(r, 250));
+        const stuckInfo = await vmSec.call('eval', `
+          { (WebChannel classPool at: #VMOriginProcesses) size.
+            (Process allInstances select: [ :p | p name = 'WebChannel cancel' and: [ p isTerminated not ] ]) size }
+        `);
+        assert.ok(stuckInfo[1] <= 32, 'cancel terminators bounded <= 32: ' + JSON.stringify(stuckInfo));
+        for (let i = 0; i < 5; i++) {
+          const r = await vmSec.call('r4-raw', i, { origin: 'vm' }).catch(e => 'REJECT:' + e.name);
+          assert.ok(r === 'WebJSSecurityError' || r === 'REJECT:BusyError', 'fresh #vm call blocked: ' + r);
+        }
+        assert.equal(secEffects, 0, 'fresh #vm raw calls after 270 stuck calls ran 0 JS side effects');
+
+        // 4c. snapshot: #vm #fork saves image -> reload -> 0 JS side effects from resumed #vm process
+        await vmSec.call('eval', '600 timesRepeat: [ (Smalltalk at: #R4Gate2) signal ]. true');
+        await new Promise(r => setTimeout(r, 200));
+        const imgPath = await vmSec.call('eval', 'Smalltalk imagePath');
+        const snapAns = await vmSec.call('r4-snap', null, { origin: 'vm', timeoutMs: 60000 }).catch(e => 'REJECT:' + e.name);
+        assert.equal(secEffects, 0, 'snapshot session 1 ran 0 JS side effects (ans=' + snapAns + ')');
+        snapSaved = {
+          image: vmSec.FS.readFile(imgPath),
+          changes: vmSec.FS.readFile(imgPath.replace(/\.image$/, '.changes')),
+        };
+      } finally {
+        vmSec.dispose();
+      }
+      const mockSec2 = makeMockDOM();
+      let secEffects2 = 0;
+      mockSec2.win.sideEffect = () => { secEffects2++; return 'ran'; };
+      const vmSec2 = await PharoEmbed.start({
+        image: Object.assign({}, img, snapSaved),
+        files: [...libFiles, ...stFiles],
+        createPharoVM,
+        wasmModule,
+        sliceMs: 6,
+        yieldToFrame: false,
+        bridge: { global: mockSec2.win },
+        PharoVMDriver,
+        PharoChannel,
+        PharoCatalog,
+      });
+      try {
+        await vmSec2.whenOpen(60000);
+        await new Promise(r => setTimeout(r, 500));
+        assert.equal(await vmSec2.call('eval', '3 + 4'), 7, 'reloaded snapshot VM alive');
+        assert.equal(secEffects2, 0, 'reloaded #vm snapshot ran 0 JS side effects');
+      } finally {
+        vmSec2.dispose();
       }
     });
   }

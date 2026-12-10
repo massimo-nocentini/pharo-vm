@@ -60,7 +60,7 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses. #VMOriginLock. #VMOriginBox }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses. #VMOriginLock. #VMOriginBox. #Terminators. #PendingTerminations }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebChannel) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -639,24 +639,22 @@ forgetCalls
 	Waiting := OrderedCollection new.
 	RunningCount := 0.
 	Finished := WaitfreeQueue new.
-	self vmOriginLock critical: [
-		| dead alive |
-		dead := OrderedCollection new.
-		alive := OrderedCollection new.
-		(VMOriginProcesses ifNil: [ #() ]) do: [ :each |
-			(each isNil or: [ each isTerminated ])
-				ifTrue: [ each ifNotNil: [ dead add: each ] ]
-				ifFalse: [ alive add: each ] ].
-		VMOriginProcesses := alive asArray.
-		dead do: [ :each | self primUntrackVMOrigin: each ] ].
+	self resyncVMOriginProcesses.
 	"(Owned stays: the processes of before post their ends to the new Finished)"
 	calls ifNil: [ ^ self ].
 	calls do: [ :call |
 		call state: #forgotten.
 		call discard.
 		call process ifNotNil: [ :process |
-			(process == Processor activeProcess or: [ self isSaving: process ])
+			(process == Processor activeProcess or: [ call origin ~= #vm and: [ self isSaving: process ] ])
 				ifFalse: [ self terminateLater: process ownedAt: call ownedAt isVM: call origin == #vm ] ] ]! !
+
+!WebChannel class methodsFor: 'running'!
+maxTerminators
+	"Maximum concurrent cancel terminator processes so stuck ensure: blocks cannot grow
+	 processes or exhaust the C #vm tracking table unboundedly."
+
+	^ 32! !
 
 !WebChannel class methodsFor: 'running'!
 terminateLater: aProcess ownedAt: anIndex
@@ -668,10 +666,21 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 	"Terminate aProcess, whose slot in Owned is anIndex (or nil), from a process of its own at
 	 userSchedulingPriority: its unwind blocks run there, never in the dispatcher (nor in the
 	 startUp: of a session), and one that waits keeps only that process waiting.  Stop leaves
-	 both alone until then (own:)"
+	 both alone until then (own:).  Bounds live terminators to maxTerminators; excess cancelled
+	 processes are suspended and queued in PendingTerminations."
 
 	| terminator index isVM |
 	isVM := aBoolean or: [ self isVMOriginProcess: aProcess ].
+	Terminators := (Terminators ifNil: [ OrderedCollection new ])
+		reject: [ :p | p isNil or: [ p isTerminated ] ].
+	Terminators size >= self maxTerminators ifTrue: [
+		(aProcess isTerminated not and: [ aProcess ~~ Processor activeProcess ]) ifTrue: [
+			aProcess suspend ].
+		PendingTerminations ifNil: [ PendingTerminations := OrderedCollection new ].
+		PendingTerminations size < 512
+			ifTrue: [ PendingTerminations addLast: { aProcess. anIndex. isVM } ]
+			ifFalse: [ isVM ifFalse: [ self disown: aProcess at: anIndex ] ].
+		^ self ].
 	terminator := [
 		[ aProcess isTerminated ifFalse: [ aProcess terminate ] ]
 			ensure: [
@@ -679,9 +688,34 @@ terminateLater: aProcess ownedAt: anIndex isVM: aBoolean
 	terminator
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel cancel'.
-	isVM ifTrue: [ self trackVMOriginProcess: terminator ].
+	isVM ifTrue: [
+		(self trackVMOriginProcess: terminator) ifFalse: [
+			terminator terminate.
+			(aProcess isTerminated not and: [ aProcess ~~ Processor activeProcess ]) ifTrue: [
+				aProcess suspend ].
+			^ self ] ].
 	index := self own: terminator.
+	Terminators addLast: terminator.
 	terminator resume! !
+
+!WebChannel class methodsFor: 'running'!
+drainPendingTerminations
+
+	PendingTerminations ifNil: [ ^ self ].
+	Terminators := (Terminators ifNil: [ OrderedCollection new ])
+		reject: [ :p | p isNil or: [ p isTerminated ] ].
+	[ Terminators size < self maxTerminators and: [ PendingTerminations notEmpty ] ] whileTrue: [
+		| entry proc ownedIdx isVM |
+		entry := PendingTerminations removeFirst.
+		proc := entry at: 1.
+		ownedIdx := entry at: 2.
+		isVM := (entry at: 3) == true.
+		proc isTerminated
+			ifTrue: [
+				self disown: proc at: ownedIdx.
+				isVM ifTrue: [ self untrackVMOriginProcess: proc ] ]
+			ifFalse: [
+				self terminateLater: proc ownedAt: ownedIdx isVM: isVM ] ]! !
 
 !WebChannel class methodsFor: 'running'!
 own: aProcess
@@ -828,9 +862,11 @@ syncWebJSOriginBox
 		webJS syncVMOriginBox ]! !
 
 !WebChannel class methodsFor: 'running'!
-trackVMOriginProcess: aProcess
+resyncVMOriginProcesses
+	"Prune terminated #vm processes and re-track every live #vm process in the C-owned
+	 WebJSPlugin slot table (essential after image snapshot/reload, where C static memory
+	 starts empty).  Fails closed by suspending any live #vm process that cannot be tracked."
 
-	aProcess ifNil: [ ^ self ].
 	self vmOriginLock critical: [
 		| dead alive |
 		dead := OrderedCollection new.
@@ -839,10 +875,33 @@ trackVMOriginProcess: aProcess
 			(each isNil or: [ each isTerminated ])
 				ifTrue: [ each ifNotNil: [ dead add: each ] ]
 				ifFalse: [ alive add: each ] ].
-		(alive identityIncludes: aProcess) ifFalse: [ alive add: aProcess ].
-		VMOriginProcesses := alive asArray.
 		dead do: [ :each | self primUntrackVMOrigin: each ].
-		self primTrackVMOrigin: aProcess ]! !
+		alive do: [ :each |
+			(self primTrackVMOrigin: each) == true ifFalse: [
+				each == Processor activeProcess ifFalse: [ each suspend ] ] ].
+		VMOriginProcesses := alive asArray ]! !
+
+!WebChannel class methodsFor: 'running'!
+trackVMOriginProcess: aProcess
+	"Track aProcess in both VMOriginProcesses and the C-owned WebJSPlugin slot table.
+	 Answers true iff tracking succeeded; fails closed (answers false) when the C table is
+	 full or refuses tracking."
+
+	aProcess ifNil: [ ^ false ].
+	^ self vmOriginLock critical: [
+		| dead alive ok |
+		dead := OrderedCollection new.
+		alive := OrderedCollection new.
+		(VMOriginProcesses ifNil: [ #() ]) do: [ :each |
+			(each isNil or: [ each isTerminated ])
+				ifTrue: [ each ifNotNil: [ dead add: each ] ]
+				ifFalse: [ alive add: each ] ].
+		dead do: [ :each | self primUntrackVMOrigin: each ].
+		ok := (self primTrackVMOrigin: aProcess) == true.
+		ok ifTrue: [
+			(alive identityIncludes: aProcess) ifFalse: [ alive add: aProcess ] ].
+		VMOriginProcesses := alive asArray.
+		ok ]! !
 
 !WebChannel class methodsFor: 'running'!
 untrackVMOriginProcess: aProcess
@@ -1116,9 +1175,11 @@ takeFinished
 			ifTrue: [
 				self disown: (item at: 1) at: (item at: 2).
 				self disown: (item at: 3) at: (item at: 4).
+				Terminators ifNotNil: [ :ts | ts remove: (item at: 1) ifAbsent: [ nil ] ].
 				(item size >= 5 and: [ (item at: 5) == true ]) ifTrue: [
 					self untrackVMOriginProcess: (item at: 1).
-					self untrackVMOriginProcess: (item at: 3) ] ]
+					self untrackVMOriginProcess: (item at: 3) ].
+				self drainPendingTerminations ]
 			ifFalse: [
 				self disown: item process at: item ownedAt.
 				(item origin == #vm and: [ item process notNil ]) ifTrue: [
@@ -1195,8 +1256,12 @@ call: id format: format origin: originByte record: record
 			proc
 				priority: self priority;
 				name: 'WebChannel now-vm ' , id printString.
+			(self trackVMOriginProcess: proc) ifFalse: [
+				call state: #refused.
+				call discard.
+				proc terminate.
+				^ self refuse: id status: 4 value: (self problem: 'BusyError' text: 'too many concurrent #vm calls (VM-origin tracking table full)') ].
 			ownedIdx := self own: proc.
-			self trackVMOriginProcess: proc.
 			[ proc resume. sem wait ] ensure: [
 				proc isTerminated
 					ifTrue: [
@@ -1295,9 +1360,16 @@ launch: aCall
 	process
 		priority: Processor userSchedulingPriority;
 		name: 'WebChannel call ' , aCall id printString.
+	aCall origin == #vm ifTrue: [
+		(self trackVMOriginProcess: process) ifFalse: [
+			RunningCount := RunningCount - 1.
+			Calls removeKey: aCall id ifAbsent: [ nil ].
+			aCall state: #refused.
+			aCall discard.
+			process terminate.
+			^ self refuse: aCall id status: 4 value: (self problem: 'BusyError' text: 'too many concurrent #vm calls (VM-origin tracking table full)') ] ].
 	aCall process: process.
 	aCall ownedAt: (self own: process).
-	aCall origin == #vm ifTrue: [ self trackVMOriginProcess: process ].
 	process resume! !
 
 !WebChannel class methodsFor: 'dispatching'!

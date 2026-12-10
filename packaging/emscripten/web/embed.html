@@ -156,7 +156,7 @@ pre {
   max-height: 150px;
   white-space: pre-wrap;
 }
-.row {
+#controls > .row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -214,8 +214,8 @@ nav a:hover { text-decoration: underline; }
   </nav>
 </header>
 
-<main>
-  <section class="card">
+<main id="app">
+  <section id="controls" class="card">
     <h2>Smalltalk → DOM Expression</h2>
     <p class="muted">
       Evaluated on the browser's main thread via <code>PharoEmbed</code> and <code>JSObject</code>.

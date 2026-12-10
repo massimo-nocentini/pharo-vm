@@ -121,7 +121,7 @@ slots := #(#handle #epoch #finalizer).
 			package: 'WebJS') install ]!
 
 | shared |
-shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #PendingLock. #PendingEventCount. #MaxPendingEvents. #MaxPendingPerListener. #Backpressured. #VMOriginSynced. #ChannelClass. #FinalizerQueue. #FinalizerSemaphore. #FinalizerRegistrar }.
+shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #PendingLock. #PendingEventCount. #MaxPendingEvents. #MaxPendingPerListener. #Backpressured. #VMOriginSynced. #ChannelClass. #FinalizerQueue. #FinalizerSemaphore. #FinalizerRegistrar. #FinalizerFlushSemaphore. #FinalizerFlusher. #FinalizerFlushSignalled. #FinalizerPending. #SyncFullGCLastAt. #SyncFullGCBackoffMs. #SyncFullGCBackedOff }.
 ((Smalltalk hasClassNamed: #WebJS) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebJS) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebJS
@@ -374,13 +374,22 @@ initialize
 !WebJSListenerScope methodsFor: 'accessing'!
 size
 
-	^ listeners ifNil: [ 0 ] ifNotNil: [ :c | c size ]! !
+	^ listeners
+		ifNil: [ 0 ]
+		ifNotNil: [ :c | c count: [ :each | each notNil and: [ each isRemoved not ] ] ]! !
 
 !WebJSListenerScope methodsFor: 'registration'!
 add: aListener
 
-	aListener ifNotNil: [
-		(listeners ifNil: [ listeners := OrderedCollection new ]) add: aListener ].
+	| n |
+	listeners
+		ifNil: [ listeners := OrderedCollection new ]
+		ifNotNil: [ :c |
+			n := c size.
+			(n > 0 and: [ n <= 16 or: [ (n bitAnd: n - 1) = 0 ] ]) ifTrue: [
+				listeners := c select: [ :each | each notNil and: [ each isRemoved not ] ] ] ].
+	(aListener notNil and: [ aListener isRemoved not ]) ifTrue: [
+		listeners add: aListener ].
 	^ aListener! !
 
 !WebJSListenerScope methodsFor: 'registration'!
@@ -826,6 +835,11 @@ start
 	PendingLock ifNil: [ PendingLock := Semaphore forMutualExclusion ].
 	PendingEventCount := 0.
 	Backpressured := false.
+	FinalizerFlushSignalled := false.
+	FinalizerPending := 0.
+	SyncFullGCLastAt := nil.
+	SyncFullGCBackoffMs := 1000.
+	SyncFullGCBackedOff := false.
 	MaxPendingEvents ifNil: [ MaxPendingEvents := 1024 ].
 	MaxPendingPerListener ifNil: [ MaxPendingPerListener := 32 ].
 	self registerStartUp.
@@ -880,6 +894,9 @@ close
 	Listeners := Dictionary new.
 	PendingEventCount := 0.
 	Backpressured := false.
+	SyncFullGCLastAt := nil.
+	SyncFullGCBackoffMs := 1000.
+	SyncFullGCBackedOff := false.
 	EventSemaphore ifNotNil: [ :old |
 		EventSemaphore := nil.
 		self primitiveOpen: 0.
@@ -889,11 +906,18 @@ close
 !WebJS class methodsFor: 'running'!
 retireFinalizerRegistrar
 
-	| reg |
+	| reg flusher |
 	reg := FinalizerRegistrar.
 	FinalizerRegistrar := nil.
+	flusher := FinalizerFlusher.
+	FinalizerFlusher := nil.
+	FinalizerFlushSignalled := false.
+	(flusher notNil and: [ flusher ~~ Processor activeProcess ]) ifTrue: [
+		flusher terminate ].
 	(reg notNil and: [ reg ~~ Processor activeProcess ]) ifTrue: [
-		reg terminate ]! !
+		reg terminate ].
+	self drainFinalizerQueue.
+	FinalizerPending := 0! !
 
 !WebJS class methodsFor: 'running'!
 retire
@@ -922,19 +946,42 @@ spawnDispatcherOn: aSemaphore
 ownsProcess: aProcess
 
 	aProcess ifNil: [ ^ false ].
-	^ aProcess == Dispatcher or: [ aProcess == FinalizerRegistrar ]! !
+	^ aProcess == Dispatcher or: [ aProcess == FinalizerRegistrar or: [ aProcess == FinalizerFlusher ] ]! !
 
 !WebJS class methodsFor: 'running'!
 ensureFinalizerRegistrar
 
 	FinalizerQueue ifNil: [ FinalizerQueue := WaitfreeQueue new ].
 	FinalizerSemaphore ifNil: [ FinalizerSemaphore := Semaphore new ].
-	(FinalizerRegistrar notNil and: [ FinalizerRegistrar isTerminated not ]) ifTrue: [ ^ self ].
-	FinalizerRegistrar := [ self runFinalizerRegistrar ] newProcess.
-	FinalizerRegistrar
-		priority: Processor userInterruptPriority - 1;
-		name: 'WebJS finalizer registrar'.
-	FinalizerRegistrar resume! !
+	FinalizerFlushSemaphore ifNil: [ FinalizerFlushSemaphore := Semaphore new ].
+	FinalizerPending ifNil: [ FinalizerPending := 0 ].
+	(FinalizerRegistrar isNil or: [ FinalizerRegistrar isTerminated ]) ifTrue: [
+		FinalizerRegistrar := [ self runFinalizerRegistrar ] newProcess.
+		FinalizerRegistrar
+			priority: Processor userInterruptPriority - 1;
+			name: 'WebJS finalizer registrar'.
+		FinalizerRegistrar resume ].
+	(FinalizerFlusher isNil or: [ FinalizerFlusher isTerminated ]) ifTrue: [
+		FinalizerFlushSignalled := false.
+		FinalizerFlusher := [ self runFinalizerFlusher ] newProcess.
+		FinalizerFlusher
+			priority: Processor userSchedulingPriority;
+			name: 'WebJS finalizer flusher'.
+		FinalizerFlusher resume ]! !
+
+!WebJS class methodsFor: 'running'!
+isFinalizerRegistrarActive
+
+	| reg state |
+	(FinalizerQueue notNil and: [ FinalizerSemaphore notNil ]) ifFalse: [ ^ false ].
+	reg := FinalizerRegistrar.
+	(reg isNil or: [ (state := reg state) == #terminated ]) ifTrue: [
+		(OpenSession == Smalltalk session and: [ EventSemaphore notNil ]) ifFalse: [ ^ false ].
+		self ensureFinalizerRegistrar.
+		reg := FinalizerRegistrar.
+		reg ifNil: [ ^ false ].
+		state := reg state ].
+	^ state ~~ #terminated and: [ state ~~ #suspended ]! !
 
 !WebJS class methodsFor: 'running'!
 runFinalizerRegistrar
@@ -943,12 +990,35 @@ runFinalizerRegistrar
 	me := Processor activeProcess.
 	[ [ FinalizerRegistrar == me ] whileTrue: [
 		FinalizerSemaphore consumeAllSignals.
+		FinalizerFlushSignalled := false.
 		self drainFinalizerQueue.
 		FinalizerRegistrar == me ifTrue: [ FinalizerSemaphore wait ] ] ]
 		ensure: [
+			FinalizerFlushSignalled := false.
 			self drainFinalizerQueue.
 			FinalizerRegistrar == me ifTrue: [
 				FinalizerRegistrar := nil.
+				(OpenSession == Smalltalk session and: [ EventSemaphore notNil ]) ifTrue: [
+					self ensureFinalizerRegistrar ] ] ]! !
+
+!WebJS class methodsFor: 'running'!
+runFinalizerFlusher
+
+	| me |
+	me := Processor activeProcess.
+	[ [ FinalizerFlusher == me ] whileTrue: [
+		FinalizerFlushSemaphore consumeAllSignals.
+		FinalizerFlushSignalled := false.
+		(FinalizerPending notNil and: [ FinalizerPending > 0 ]) ifTrue: [
+			self isFinalizerRegistrarActive
+				ifTrue: [ FinalizerSemaphore signal ]
+				ifFalse: [ self drainFinalizerQueue ] ].
+		(FinalizerFlusher == me and: [ FinalizerFlushSignalled ~= true ]) ifTrue: [
+			FinalizerFlushSemaphore wait ] ] ]
+		ensure: [
+			FinalizerFlushSignalled := false.
+			FinalizerFlusher == me ifTrue: [
+				FinalizerFlusher := nil.
 				(OpenSession == Smalltalk session and: [ EventSemaphore notNil ]) ifTrue: [
 					self ensureFinalizerRegistrar ] ] ]! !
 
@@ -967,27 +1037,66 @@ drainFinalizerQueue
 						ifFalse: [ batch registerFinalizerUnchecked ] ]
 					on: Error
 					do: [ :e | self reportError: e ] ] ].
-		batch notNil ] whileTrue! !
+		batch notNil ] whileTrue.
+	FinalizerPending := 0! !
 
 !WebJS class methodsFor: 'running'!
 enqueueFinalizerObject: aJSObject
 
-	(FinalizerQueue notNil and: [ FinalizerSemaphore notNil and: [ FinalizerRegistrar notNil and: [ FinalizerRegistrar isTerminated not ] ] ])
+	FinalizerFlushSignalled == true ifTrue: [
+		FinalizerQueue nextPut: aJSObject.
+		FinalizerPending := (FinalizerPending ifNil: [ 0 ]) + 1.
+		FinalizerPending >= 64 ifTrue: [
+			self isFinalizerRegistrarActive
+				ifTrue: [ FinalizerSemaphore signal ]
+				ifFalse: [
+					FinalizerFlushSignalled := false.
+					self drainFinalizerQueue ] ].
+		^ self ].
+	self isFinalizerRegistrarActive
 		ifTrue: [
 			FinalizerQueue nextPut: aJSObject.
-			FinalizerSemaphore signal ]
+			FinalizerPending := (FinalizerPending ifNil: [ 0 ]) + 1.
+			FinalizerPending >= 64
+				ifTrue: [ FinalizerSemaphore signal ]
+				ifFalse: [
+					(FinalizerFlushSemaphore notNil and: [ FinalizerFlusher notNil and: [ FinalizerFlusher isTerminated not ] ])
+						ifTrue: [
+							FinalizerFlushSignalled := true.
+							FinalizerFlushSemaphore signal ]
+						ifFalse: [ FinalizerSemaphore signal ] ] ]
 		ifFalse: [ aJSObject registerFinalizerUnchecked ]! !
 
 !WebJS class methodsFor: 'running'!
 enqueueFinalizerBatch: aCollection
 
-	| arr |
-	aCollection isEmpty ifTrue: [ ^ self ].
+	| n arr |
+	n := aCollection size.
+	n = 0 ifTrue: [ ^ self ].
+	n = 1 ifTrue: [ ^ self enqueueFinalizerObject: aCollection first ].
 	arr := aCollection asArray.
-	(FinalizerQueue notNil and: [ FinalizerSemaphore notNil and: [ FinalizerRegistrar notNil and: [ FinalizerRegistrar isTerminated not ] ] ])
+	FinalizerFlushSignalled == true ifTrue: [
+		FinalizerQueue nextPut: arr.
+		FinalizerPending := (FinalizerPending ifNil: [ 0 ]) + n.
+		FinalizerPending >= 64 ifTrue: [
+			self isFinalizerRegistrarActive
+				ifTrue: [ FinalizerSemaphore signal ]
+				ifFalse: [
+					FinalizerFlushSignalled := false.
+					self drainFinalizerQueue ] ].
+		^ self ].
+	self isFinalizerRegistrarActive
 		ifTrue: [
 			FinalizerQueue nextPut: arr.
-			FinalizerSemaphore signal ]
+			FinalizerPending := (FinalizerPending ifNil: [ 0 ]) + n.
+			FinalizerPending >= 64
+				ifTrue: [ FinalizerSemaphore signal ]
+				ifFalse: [
+					(FinalizerFlushSemaphore notNil and: [ FinalizerFlusher notNil and: [ FinalizerFlusher isTerminated not ] ])
+						ifTrue: [
+							FinalizerFlushSignalled := true.
+							FinalizerFlushSemaphore signal ]
+						ifFalse: [ FinalizerSemaphore signal ] ] ]
 		ifFalse: [ arr do: [ :each | each registerFinalizerUnchecked ] ]! !
 
 !WebJS class methodsFor: 'system startup'!
@@ -1211,7 +1320,7 @@ onCallbackError: aBlockOrNil
 !WebJS class methodsFor: 'events'!
 registerListenerOn: aJSObject type: anEventType block: aBlock options: aDictionaryOrNil
 
-	| epoch targetHandle id flags capture prevent stop once listener |
+	| epoch targetHandle id flags capture prevent stop once wantsTarget listener |
 	epoch := self checkAccess.
 	targetHandle := aJSObject activeHandleForEpoch: epoch.
 	capture := false.
@@ -1223,10 +1332,12 @@ registerListenerOn: aJSObject type: anEventType block: aBlock options: aDictiona
 		prevent := (opts at: 'preventDefault' ifAbsent: [ opts at: #preventDefault ifAbsent: [ false ] ]) == true.
 		stop := (opts at: 'stopPropagation' ifAbsent: [ opts at: #stopPropagation ifAbsent: [ false ] ]) == true.
 		once := (opts at: 'once' ifAbsent: [ opts at: #once ifAbsent: [ false ] ]) == true ].
+	wantsTarget := [ aBlock numArgs >= 2 ] on: Error do: [ :e | e return: true ].
 	flags := (capture ifTrue: [ 1 ] ifFalse: [ 0 ])
 		+ (prevent ifTrue: [ 2 ] ifFalse: [ 0 ])
 		+ (stop ifTrue: [ 4 ] ifFalse: [ 0 ])
-		+ (once ifTrue: [ 8 ] ifFalse: [ 0 ]).
+		+ (once ifTrue: [ 8 ] ifFalse: [ 0 ])
+		+ (wantsTarget ifTrue: [ 0 ] ifFalse: [ 16 ]).
 	NextListenerId := (NextListenerId ifNil: [ 0 ]) + 1.
 	id := NextListenerId.
 	listener := WebJSListener new
@@ -1352,6 +1463,7 @@ deliverEventBuffer: aByteArray size: aSize
 		^ self ].
 	(flags bitAnd: 12) ~= 0 ifTrue: [
 		(Epoch notNil and: [ recEpoch = Epoch ]) ifTrue: [
+			self drainFinalizerQueue.
 			(flags bitAnd: 8) ~= 0
 				ifTrue: [ Smalltalk garbageCollect ]
 				ifFalse: [ Smalltalk garbageCollectMost ].
@@ -1496,11 +1608,103 @@ isHandleFullResult: aTuple
 		and: [ (aTuple at: 3) = 'WebJSHandleFullError' ] ]! !
 
 !WebJS class methodsFor: 'protocol'!
+shouldRunSyncFullGC
+	"Throttle synchronous full GC when the previous one freed fewer than minDrop handles
+	 within the exponential backoff window (1000..16000 ms)."
+
+	| now elapsed backoff |
+	SyncFullGCBackedOff == true ifFalse: [ ^ true ].
+	SyncFullGCLastAt ifNil: [ ^ true ].
+	backoff := SyncFullGCBackoffMs ifNil: [ 1000 ].
+	now := Time millisecondClockValue.
+	elapsed := now >= SyncFullGCLastAt
+		ifTrue: [ now - SyncFullGCLastAt ]
+		ifFalse: [ backoff ].
+	^ elapsed >= backoff! !
+
+!WebJS class methodsFor: 'protocol'!
+isHandleOverflowResult: aTuple
+
+	^ aTuple first == #error
+		and: [ (aTuple at: 2) = 2
+		and: [ (aTuple at: 3) = 'WebJSHandleOverflow' ] ]! !
+
+!WebJS class methodsFor: 'protocol'!
+overflowTokenFrom: aTuple
+
+	| msg idx |
+	msg := aTuple at: 4.
+	idx := msg indexOf: $:.
+	idx > 1 ifFalse: [ ^ nil ].
+	^ [ (msg copyFrom: 1 to: idx - 1) asInteger ] on: Error do: [ :e | e return: nil ]! !
+
+!WebJS class methodsFor: 'protocol'!
+finishOverflowToken: aToken final: aBoolean
+
+	| epoch stream |
+	epoch := self currentEpoch.
+	epoch ifNil: [ ^ { #error. 2. 'WebJSHandleError'. 'JS bridge closed during overflow retry' } ].
+	stream := WriteStream on: (ByteArray new: 16).
+	stream nextPut: 21.
+	self writeUint32: epoch on: stream.
+	self writeUint32: 0 on: stream.
+	self writeUint32: aToken on: stream.
+	stream nextPut: (aBoolean ifTrue: [ 1 ] ifFalse: [ 0 ]).
+	^ self invokeRequestOnce: stream contents! !
+
+!WebJS class methodsFor: 'protocol'!
+dropOverflowToken: aToken
+
+	| epoch stream |
+	aToken ifNil: [ ^ self ].
+	epoch := self currentEpoch.
+	epoch ifNil: [ ^ self ].
+	[
+		stream := WriteStream on: (ByteArray new: 16).
+		stream nextPut: 22.
+		self writeUint32: epoch on: stream.
+		self writeUint32: 0 on: stream.
+		self writeUint32: aToken on: stream.
+		self invokeRequestOnce: stream contents ]
+		on: Error
+		do: [ :e | e return: nil ]! !
+
+!WebJS class methodsFor: 'protocol'!
+runThrottledSyncFullGC
+	"Run a synchronous full GC, update exponential backoff when fewer than minDrop handles were
+	 reclaimed, and answer the number of handles freed."
+
+	| beforeHandles afterHandles freed minDrop |
+	beforeHandles := self handleCount.
+	self drainFinalizerQueue.
+	Smalltalk garbageCollect.
+	Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
+		Processor yield ].
+	afterHandles := self handleCount.
+	freed := beforeHandles - afterHandles.
+	minDrop := ((beforeHandles // 20) max: 4) min: ((beforeHandles // 2) max: 1).
+	freed < minDrop
+		ifTrue: [
+			SyncFullGCLastAt := Time millisecondClockValue.
+			SyncFullGCBackoffMs := SyncFullGCBackedOff == true
+				ifTrue: [ ((SyncFullGCBackoffMs ifNil: [ 1000 ]) * 2) min: 16000 ]
+				ifFalse: [ 1000 ].
+			SyncFullGCBackedOff := true ]
+		ifFalse: [
+			SyncFullGCBackedOff := false.
+			SyncFullGCBackoffMs := 1000.
+			SyncFullGCLastAt := nil ].
+	^ freed! !
+
+!WebJS class methodsFor: 'protocol'!
 invokeRequestChecked: aByteArray
 	"Execute a binary TLV request lock-free using host-side token-keyed pending replies.
-	 If the host refuses before executing because the handle table is full
-	 (WebJSHandleFullError, zero side effects ran), drain any pending finalizer registrations,
-	 run a synchronous scavenge and retry, falling back to a full GC and one final retry."
+	 - If the host refuses before executing because the handle table is full
+	   (WebJSHandleFullError, zero side effects ran), drain finalizer registrations, run a
+	   cheap scavenge and retry, falling back to a throttled full GC when handles were freed.
+	 - If a multi-handle reply overflows maxHandles after JS already executed
+	   (WebJSHandleOverflow), the host stashed the JS return value so we GC and finish
+	   encoding via OP_FINISH_OVERFLOW without re-executing the JS side effect."
 
 	| result |
 	result := self invokeRequestOnce: aByteArray.
@@ -1510,12 +1714,30 @@ invokeRequestChecked: aByteArray
 		Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
 			Processor yield ].
 		result := self invokeRequestOnce: aByteArray.
-		(self isHandleFullResult: result) ifTrue: [
-			self drainFinalizerQueue.
-			Smalltalk garbageCollect.
-			Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
-				Processor yield ].
-			result := self invokeRequestOnce: aByteArray ] ].
+		((self isHandleFullResult: result) and: [ self shouldRunSyncFullGC ]) ifTrue: [
+			self runThrottledSyncFullGC > 0 ifTrue: [
+				result := self invokeRequestOnce: aByteArray ] ] ].
+	(self isHandleOverflowResult: result) ifTrue: [
+		| ovTok finished |
+		ovTok := self overflowTokenFrom: result.
+		ovTok ifNotNil: [
+			finished := false.
+			[
+				| allowFull |
+				self drainFinalizerQueue.
+				Smalltalk garbageCollectMost.
+				Processor activeProcess priority >= Processor userInterruptPriority ifTrue: [
+					Processor yield ].
+				allowFull := self shouldRunSyncFullGC.
+				result := self finishOverflowToken: ovTok final: allowFull not.
+				(self isHandleOverflowResult: result)
+					ifTrue: [
+						self runThrottledSyncFullGC.
+						result := self finishOverflowToken: ovTok final: true.
+						finished := true ]
+					ifFalse: [ finished := true ] ]
+				ensure: [
+					finished ifFalse: [ self dropOverflowToken: ovTok ] ] ] ].
 	^ self handleDecodedReply: result! !
 
 !WebJS class methodsFor: 'protocol'!
@@ -1714,8 +1936,15 @@ handleDecodedReply: aTuple
 	name := aTuple third.
 	message := aTuple fourth.
 	status = 2 ifTrue: [
-		(name = 'WebJSHandleError' or: [ name = 'WebJSHandleFullError' ]) ifTrue: [
-			WebJSHandleError signal: message name: name ].
+		(name = 'WebJSHandleError' or: [ name = 'WebJSHandleFullError' or: [ name = 'WebJSHandleOverflow' ] ]) ifTrue: [
+			| msg |
+			msg := name = 'WebJSHandleOverflow'
+				ifTrue: [
+					| idx |
+					idx := message indexOf: $:.
+					idx > 0 ifTrue: [ message copyFrom: idx + 1 to: message size ] ifFalse: [ message ] ]
+				ifFalse: [ message ].
+			WebJSHandleError signal: msg name: (name = 'WebJSHandleOverflow' ifTrue: [ 'WebJSHandleError' ] ifFalse: [ name ]) ].
 		name = 'WebJSUnavailableError' ifTrue: [ WebJSUnavailableError signal: message name: name ].
 		name = 'WebJSSecurityError' ifTrue: [ WebJSSecurityError signal: message name: name ].
 		name = 'WebJSProtocolError' ifTrue: [ WebJSProtocolError signal: message name: name ] ].
