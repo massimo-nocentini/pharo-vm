@@ -89,16 +89,20 @@ Canonical Instruction LLVM IR
 
 ---
 
-## Suggested Validation Prototype
+## Validation Prototype (`experiments/llvm-ir-prototype/`)
 
-Before touching `CoInterpreter` or replacing Cogit:
+Implemented and benchmarked on branch `pharo-12-llvm-ir-prototype` (`make -C experiments/llvm-ir-prototype test`), lowering a single canonical SistaV1 bytecode specification (`src/bytecodes.c` -> `build/canonical.ll`) across all three passes:
 
-1. Select ~15–20 core SistaV1 bytecodes (temps, instVars, literals, `SmallInteger` `+`/`-`/`<`, jumps, returns, monomorphic send) with a fixed uniform frame layout.
-2. Define each bytecode once with a small set of `@vm.*` intrinsics and lower to LLVM IR via `clang -O2 -emit-llvm`.
-3. Build two small LLVM IR passes/tools:
-   - Emit a `musttail` / `preserve_none` interpreter loop.
-   - Emit Copy-and-Patch stencils for x86-64 and ARM64 plus a minimal runtime stitcher.
-4. Benchmark `tinyBenchmarks` (fib, sieve, bytecode loop) against `StackInterpreter`, `src/emscripten/fastinterp/interpret.inc`, and `StackToRegisterMappingCogit`.
+- **Pass 1 (Interpreter)**: native x86-64 `ghccc + musttail` (pinning `vm/ip/sp/fp/tos/method` in `r13/rbp/r12/rbx/r14/r15` with TOS=0/1 caching), native & Wasm `switch`/`switch-tos` (`br_table`), and Wasm `musttail` (`return_call_indirect`).
+- **Pass 2 (Copy-and-Patch JIT)**: 128 PIC stencils extracted from ELF64 for both **x86-64** (4,037 B, 100 trailing fallthrough jumps trimmed) and **AArch64** (5,148 B, 106 trimmed); zero-LLVM runtime stitcher compiles 8 SistaV1 methods in ~8–14 µs/method with 2-page W^X layout (`[RX code | RW data pool]`) so Spur moving GC relocates heap literals without remapping code writable.
+- **Pass 3 (Offline Whole-Method AOT)**: stitches canonical instruction IR across bytecode boundaries and promotes expression stack & temps to SSA via `opt -O3` for both native x86-64 and WebAssembly (`wasm32`), preserving uniform `VMFrame` / `thisContext` interoperability across all tiers.
+
+### Empirical Findings (x86-64 Cascade Lake, LLVM 18, Emscripten 6.0.10, Node 25.2.1)
+
+- **Native x86-64**: `ghccc + musttail` runs **1.8–1.9x** faster than `switch` (77 Msend/s); **Copy-and-Patch JIT** hits **170 Msend/s** (3.7–6.1x over `switch`, ~78% of native Cogit's 217 Msend/s on the same host); **Offline AOT `-O3`** hits **225 Msend/s** (8.9–9.1x over `switch`).
+- **WebAssembly (`wasm32` / V8)**: Contrary to the initial assumption, `musttail` (`return_call_indirect`) is **2–3x slower** than single-loop `br_table` (`switch` / `switch-tos`, 42–48 Msend/s vs. 24 Msend/s) in V8 because of indirect table signature/bounds checks and cross-function local spilling — confirming why `src/emscripten/fastinterp/interpret.inc` uses a single `hotH0` loop. Pass 1 should therefore lower to `ghccc + musttail` on native and single-loop `br_table` + TOS caching on WebAssembly.
+- **Offline AOT on WebAssembly**: reaches **122 Msend/s** and **3.6–5.0x** speedup over Wasm interpreters (vs. 41 Msend/s in `build-wasm/node/pharo`), making offline AOT of hot packaged-image methods (Bloc layout, `PharoGToolkitParagraph`, `Collection`/`String` loops) the highest-leverage browser optimization.
+- **Uniform Frames & Moving GC**: verified live cross-tier call chains (`Interp -> Copy-and-Patch JIT -> AOT`, `JIT -> Interp -> JIT`, and Wasm `musttail -> AOT -> musttail`) with exact `thisContext` PC walking and W^X Spur literal relocation.
 
 ---
 
