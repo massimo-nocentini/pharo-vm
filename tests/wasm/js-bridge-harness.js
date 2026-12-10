@@ -2126,7 +2126,8 @@ async function main() {
           el at: 'className' put: 'btn-primary'.
           el textContent: 'Tap'.
           doc body appendChild: el.
-          el on: 'click' do: [ :ev | Smalltalk at: #UClicks put: ((Smalltalk at: #UClicks ifAbsent: [ 0 ]) + 1) ].
+          Smalltalk at: #UClicks put: 0.
+          el on: 'click' do: [ :ev | Smalltalk at: #UClicks put: (Smalltalk at: #UClicks) + 1 ].
           el focus.
           el click.
           obj := JSObject global at: 'plainObj'.

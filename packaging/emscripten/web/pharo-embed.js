@@ -1079,6 +1079,21 @@
     const mode = o.mode || (hasDisplay ? 'world' : 'headless');
     const vmMode = mode === 'world' ? 'world' : mode === 'notebook' ? 'notebook' : 'console';
     const args = o.args ? o.args.slice() : Driver.vmArgs(vmMode);
+    const channelFile = typeof o.channel === 'string' ? o.channel : Driver.CHANNEL_FILE;
+    const bridgeFile = typeof o.bridge === 'string' ? o.bridge : Driver.BRIDGE_FILE;
+    if (!o.args && (vmMode === 'console' || vmMode === 'notebook')) {
+      // Run web-repl.st / web-notebook.st BEFORE web-js-boot.st and web-channel-boot.st
+      // so class installation (WebRepl / NotebookKernel) and web-libgit.st finish
+      // before whenOpen() resolves and concurrent channel evals can arrive. Otherwise
+      // Smalltalk globals>>#grow during boot can race with OpalCompiler in a concurrent
+      // eval and raise spurious "Undeclared variable named JSObject/Smalltalk" errors.
+      if (enableBridge && memFiles.some(f => f.path === bridgeFile && !f.dir)) {
+        args.push(Driver.channelLoaderPath(bridgeFile));
+      }
+      if (o.channel !== false && memFiles.some(f => f.path === channelFile && !f.dir)) {
+        args.push(Driver.channelLoaderPath(channelFile));
+      }
+    }
     const env = Object.assign({ HOME }, o.env || {});
 
     // 5. Create main-thread scheduler, display (if requested) & stats
@@ -1216,7 +1231,6 @@
     }
 
     const channel = Channel.overDriver(drv);
-    const bridgeFile = typeof o.bridge === 'string' ? o.bridge : Driver.BRIDGE_FILE;
     const bridgeLoaderFile = Driver.channelLoaderPath(bridgeFile);
     const waitForBridge = !!(enableBridge && drv.bridge && drv.args.includes(bridgeLoaderFile));
 

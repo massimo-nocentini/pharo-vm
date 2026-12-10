@@ -162,9 +162,9 @@
     return [
       '"The loader of ' + file.replace(/"/g, '') + ', written by vm-driver.js (channelLoader)"',
       '[ ((Smalltalk at: #WebChannel ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :class | (class respondsTo: #load:) and: [ class load: ' + path + ' ] ])',
-      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebChannel) stampFile: ' + path + ' ] ]',
+      '\tifFalse: [ (CodeImporter fileNamed: ' + path + ') logSource: false; parseChunks; evaluate. (Smalltalk at: #WebChannel) stampFile: ' + path + '; boot ] ]',
       '\ton: Error',
-      "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebChannel: the command channel was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. error return: nil ]",
+      "\tdo: [ :error | [ Stdio stderr nextPutAll: 'WebChannel: the command channel was not loaded: ' , error description; lf; flush ] on: Error do: [ :e | e return: nil ]. (Smalltalk at: #WebChannel ifAbsent: [ nil ]) ifNotNil: [ :class | (class respondsTo: #boot) ifTrue: [ [ class boot ] on: Error do: [ :e | e return: nil ] ] ]. error return: nil ]",
     ].join('\n').replace(/!/g, '!!') + '!\n';
   }
 
@@ -330,12 +330,14 @@
 
     let args = o.args || vmArgs('console');
     let files = o.files || [];
+    let channelBootFile = null;
     if (o.channel) {
       const file = typeof o.channel === 'string' ? o.channel : CHANNEL_FILE;
       if (files.some(f => f.path === file && !f.dir)) {
         const loader = channelLoaderPath(file);
         files = files.filter(f => f.path !== loader).concat([{ path: loader, data: channelLoader(file) }]);
         args = withChannel(args, loader);
+        if (args.includes(loader)) channelBootFile = file;
       }
     }
     let bridgeBootFile = null;
@@ -389,6 +391,7 @@
           if (f.mtime) FS.utime(f.path, f.mtime, f.mtime);
         }
         for (const name in o.env || {}) mod.ENV[name] = String(o.env[name]);
+        if (channelBootFile) mod.ENV.PHARO_WEB_CHANNEL_BOOT = channelBootFile;
         if (bridgeBootFile) mod.ENV.PHARO_WEB_JS_BOOT = bridgeBootFile;
         // stdin stays the terminal (/dev/tty), as for a user at a console:
         // the FilePlugin reads a terminal with a non-blocking read(), and

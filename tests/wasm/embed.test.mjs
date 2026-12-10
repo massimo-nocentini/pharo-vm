@@ -120,6 +120,76 @@ await check('validation: invalid sliceMs and missing image reject cleanly', asyn
   await assert.rejects(() => PharoEmbed.start({ image: {}, PharoVMDriver, PharoChannel }), /image\.image/);
 });
 
+await check('boot order: headless PharoEmbed runs web-repl.st before web-js-boot.st and web-channel-boot.st and defers startUp', async () => {
+  const captured = [];
+  const fakeCreateVM = async opts => {
+    const written = new Map();
+    const env = {};
+    const streams = { 0: { stream_ops: {} }, 1: { stream_ops: {} }, 2: { stream_ops: {} } };
+    const mod = {
+      ENV: env,
+      FS: {
+        mkdirTree() {},
+        chdir() {},
+        writeFile(p, d) { written.set(p, d); },
+        unlink() {},
+        symlink() {},
+        chmod() {},
+        utime() {},
+        init() {},
+        getStream(fd) { return streams[fd]; },
+      },
+      _vm_started() { return 1; },
+      _vm_resume() { return 1; },
+      _vm_wakeup_ms() { return 1000; },
+      _vm_set_slice_ms() {},
+      _vm_request_stop() {},
+      _vm_interrupt() {},
+    };
+    for (const fn of opts.preRun || []) fn(mod);
+    captured.push({ args: opts.arguments.slice(), env: Object.assign({}, env), written });
+    return mod;
+  };
+  const dummyFiles = [
+    { path: '/pharo/st/web-repl.st', data: new Uint8Array([33]) },
+    { path: '/pharo/st/web-channel.st', data: new Uint8Array([33]) },
+    { path: '/pharo/st/web-js.st', data: new Uint8Array([33]) },
+  ];
+  const vmOn = await PharoEmbed.start({
+    image: { image: new Uint8Array([1]), changes: new Uint8Array([1]) },
+    files: dummyFiles,
+    createPharoVM: fakeCreateVM,
+    wasmModule: {},
+    bridge: { global: {} },
+    PharoVMDriver,
+    PharoChannel,
+  });
+  vmOn.dispose();
+  assert.deepEqual(captured[0].args.slice(captured[0].args.indexOf('st')), [
+    'st', '--no-source', '/pharo/st/web-repl.st', '/pharo/st/web-js-boot.st', '/pharo/st/web-channel-boot.st',
+  ]);
+  assert.equal(captured[0].env.PHARO_WEB_CHANNEL_BOOT, '/pharo/st/web-channel.st');
+  assert.equal(captured[0].env.PHARO_WEB_JS_BOOT, '/pharo/st/web-js.st');
+  assert.ok(captured[0].written.has('/pharo/st/web-channel-boot.st'));
+  assert.ok(captured[0].written.has('/pharo/st/web-js-boot.st'));
+
+  const vmOff = await PharoEmbed.start({
+    image: { image: new Uint8Array([1]), changes: new Uint8Array([1]) },
+    files: dummyFiles,
+    createPharoVM: fakeCreateVM,
+    wasmModule: {},
+    bridge: false,
+    PharoVMDriver,
+    PharoChannel,
+  });
+  vmOff.dispose();
+  assert.deepEqual(captured[1].args.slice(captured[1].args.indexOf('st')), [
+    'st', '--no-source', '/pharo/st/web-repl.st', '/pharo/st/web-channel-boot.st',
+  ]);
+  assert.equal(captured[1].env.PHARO_WEB_CHANNEL_BOOT, '/pharo/st/web-channel.st');
+  assert.equal(captured[1].env.PHARO_WEB_JS_BOOT, undefined);
+});
+
 // Load stock/default image bytes from webDir for real pharo-web tests
 const manifestPath = path.join(webDir, 'manifest.json');
 if (fs.existsSync(manifestPath) && fs.existsSync(path.join(webDir, 'pharo-web.js'))) {

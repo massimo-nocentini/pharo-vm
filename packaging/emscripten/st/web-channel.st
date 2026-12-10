@@ -1025,8 +1025,8 @@ load: aPath
 
 	| bytes |
 	bytes := [ self bytesOfFile: aPath ] on: Error do: [ :error | error return: nil ].
-	bytes ifNil: [ ^ true ].
-	(self isStamped: bytes) ifFalse: [ ^ false ].
+	bytes ifNotNil: [
+		(self isStamped: bytes) ifFalse: [ ^ false ] ].
 	[ self boot ] on: Error do: [ :error | self report: error ].
 	^ true! !
 
@@ -1098,7 +1098,19 @@ maxOpSize
 !WebChannel class methodsFor: 'system startup'!
 startUp: isImageStarting
 
-	isImageStarting ifTrue: [ self start ]! !
+	isImageStarting ifFalse: [ ^ self ].
+	([ OSEnvironment current at: 'PHARO_WEB_CHANNEL_BOOT' ifAbsent: [ nil ] ]
+		on: Error
+		do: [ :e | e return: nil ])
+		ifNotNil: [
+			self retire.
+			Epoch := nil.
+			OpenSession := nil.
+			ChannelSemaphore ifNotNil: [ :old |
+				ChannelSemaphore := nil.
+				Smalltalk unregisterExternalObject: old ].
+			^ self ].
+	self start! !
 
 !WebChannel class methodsFor: 'system startup'!
 shutDown: quitting! !
@@ -1756,4 +1768,5 @@ primUntrackVMOrigin: aProcess
 "The VM files this in when the image has not got it (the loader of vm-driver.js, its option
  channel), before the files of its st command: an error here must not keep the REPL, the
  kernel or the world from starting"
-[ WebChannel boot ] on: Error do: [ :error | WebChannel report: error ]!
+([ OSEnvironment current at: 'PHARO_WEB_CHANNEL_BOOT' ifAbsent: [ nil ] ] on: Error do: [ :e | e return: nil ])
+	ifNil: [ [ WebChannel boot ] on: Error do: [ :error | WebChannel report: error ] ]!
