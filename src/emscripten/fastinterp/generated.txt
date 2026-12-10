@@ -90,7 +90,7 @@ cf2104a40795e5ee  bytecode 88
 26a6795c05c8c185  bytecode 91
 1edb8944a687e72d  bytecode 92
 1c848612f54de410  bytecode 93
-3747124067dc8b9f  bytecode 94
+53555ecb7d69ffd6  bytecode 94
 4cd8e70093092f0a  bytecode 96
 d914757a810352b8  bytecode 97
 ab19fe5c1ec3334b  bytecode 98
@@ -233,7 +233,7 @@ f46456ebef96c790  bytecode 245
 b01db413d4645d9b  bytecode 252
 ced0aa83ba916486  bytecode 253
 cf2104a40795e5ee  shared commonReturn
-3747124067dc8b9f  shared commonCallerReturn
+53555ecb7d69ffd6  shared commonCallerReturn
 304b9cd322aac6bc  shared normalSend
 304b9cd322aac6bc  shared commonSendOrdinary
 7d97dcc4532090db  function addNewMethodToCache
