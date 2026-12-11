@@ -15,10 +15,10 @@
 # PharoGToolkit-<version>-Pharo13.1.zip (below),
 # where <version> is the version of the VM without the count of commits
 # since its tag (v12.0.5-beta-4266c4ec4 for v12.0.5-beta+28.4266c4ec4).
-# On a push to pharo-12, when the seven jobs, the batteries, Bloc and
-# Glamorous Toolkit jobs and the cairo-stack job succeed, the zips are also
-# published as the GitHub release PharoVM-<version>, tagged at the commit
-# built, with the batteries, Bloc and Glamorous Toolkit images; other
+# On a push to pharo-12, when the seven jobs, the LLVM-IR job, the batteries,
+# Bloc and Glamorous Toolkit jobs and the cairo-stack job succeed, the zips
+# are also published as the GitHub release PharoVM-<version>, tagged at the
+# commit built, with the batteries, Bloc and Glamorous Toolkit images; other
 # branches keep them as artifacts of their run.
 #
 # The WebAssembly zip is what `make wasm` stages (docs/WebAssembly.md): the
@@ -36,19 +36,31 @@
 # file of its manifest is checked.
 #
 # The generate job runs VMMaker once, on ubuntu-24.04, and hands its C
-# sources and its VMMaker image to the six native jobs, which configure with
-# GENERATE_SOURCES off: every zip is built from the same sources, no native
-# job downloads the VM and the Pharo 14 image of cmake/vmmaker.cmake, and
-# Windows arm64, where VMMaker does not run, builds like the others.  The
+# sources (CoInterpreter for the six native jobs, and StackVM for the Linux
+# LLVM-IR job) and its VMMaker image to the downstream jobs, which configure
+# with GENERATE_SOURCES off: every zip is built from the same sources, no
+# native job downloads the VM and the Pharo 14 image of cmake/vmmaker.cmake,
+# and Windows arm64, where VMMaker does not run, builds like the others.  The
 # steps that test a zip run that VMMaker image with the VM of the zip.  The
 # WebAssembly job generates its own (StackVM) sources in the host tree of
 # make wasm.
 #
-# Every job compiles C with clang and C++ with clang++: CC and CXX on Linux
-# and macOS (AppleClang there), -DCMAKE_C_COMPILER and -DCMAKE_CXX_COMPILER
-# in MSYS2, and in the WebAssembly job emcc and em++ (clang) for the VMs and
-# clang for the native tree that generates their sources.  After configuring,
-# scripts/check-clang.sh fails the job if CMake found another compiler.
+# Every job compiles C with clang and C++ with clang++:
+#   - All Linux jobs (generate, linux x86_64/aarch64, llvm-ir, and the native
+#     host tree of wasm) fetch the exact same upstream LLVM 23.1.7 binary
+#     distribution from github.com/llvm/llvm-project (tag llvmorg-23.1.7,
+#     verified by SHA-256 via scripts/fetch-llvm.sh), giving every job matching
+#     clang, clang++, opt, llc, lld, llvm-objdump, llvm-readobj, llvm-nm,
+#     llvm-ar, llvm-ranlib, llvm-symbolizer and compiler-rt runtimes.
+#   - macOS uses Xcode's AppleClang (upstream llvmorg-23.1.7 publishes no
+#     macOS prebuilt archives, and the app bundles link the Apple SDK).
+#   - Windows uses MSYS2's clang:p (UCRT64 / CLANGARM64) with
+#     -DCMAKE_C_COMPILER and -DCMAKE_CXX_COMPILER (upstream llvmorg-23.1.7 only
+#     ships pc-windows-msvc archives, whereas Windows builds MinGW-w64).
+#   - WebAssembly uses emcc and em++ (clang, from emsdk) for the wasm VMs and
+#     upstream LLVM 23.1.7 clang for the native host tree.
+# After configuring, scripts/check-clang.sh fails the job if CMake found
+# another compiler (or, on Linux, any Clang version other than 23.1.7).
 #
 # Every third-party library of a native zip comes from the cairo stack
 # (docs/CairoStack.md, cmake/cairo-stack/pins.txt): no zip downloads a
@@ -145,9 +157,10 @@ on:
 permissions:
   contents: read
 
-# The stock Pharo 15 image: the default image of the site (the wasm job)
-# and the base of the batteries image (the batteries job)
+# The stock Pharo 15 image (default image of the site / base of batteries)
+# and the pinned upstream LLVM release used by all Linux jobs (scripts/fetch-llvm.sh)
 env:
+  LLVM_VERSION: 23.1.7
   PHARO15_URL: https://files.pharo.org/image/150/Pharo15.0-SNAPSHOT.build.117.sha.053a562682.arch.64bit.zip
   PHARO15_SHA256: fda94ce83896bd3db02c19f4af322fda8ad2446c945489ead92f317373d9452b
 
@@ -168,8 +181,6 @@ jobs:
           - { arch: x86_64,  runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     env:
-      CC: clang
-      CXX: clang++
       # The headers of the desktop backends that SDL2 and SDL3 compile in
       # and load at run time (dlopen: X11, Wayland, PulseAudio, PipeWire,
       # ALSA, D-Bus, IBus, udev, EGL and GL; check.sh requires them in SDL's
@@ -199,6 +210,7 @@ jobs:
           name: generated-sources
           path: build
 
+      # zstd unpacks the upstream LLVM 23.1.7 .tar.zst archive (--long=30);
       # gperf (fontconfig), python3-venv (meson, ninja and pkgconf), nasm (the
       # SIMD of libjpeg-turbo, in Poppler; unused on aarch64) and g++-13 build
       # the cairo stack: build.sh hands clang the libstdc++ headers of GCC 13
@@ -210,7 +222,22 @@ jobs:
       - name: Install the dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake make unzip uuid-dev libssl-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth
+          sudo apt-get install -y --no-install-recommends zstd cmake make unzip uuid-dev libssl-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth
+
+      # Upstream LLVM 23.1.7 (llvm/llvm-project llvmorg-23.1.7), SHA-256
+      # verified by scripts/fetch-llvm.sh and cached across runs
+      - name: Restore LLVM 23.1.7
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('scripts/fetch-llvm.sh') }}
+
+      - name: Install upstream LLVM 23.1.7
+        run: |
+          sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --prefix "$RUNNER_TEMP/llvm-$LLVM_VERSION" --arch "${{ matrix.arch }}"
+          echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+          echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
 
       # The cache key of the cairo stack holds the toolchain that builds it:
       # the compilers, glibc, cmake, gperf, nasm, python, perl (OpenSSL's
@@ -234,7 +261,7 @@ jobs:
             perl -e 'print "perl $^V\n"'
             make --version | sed -n 1p
             g++-13 --version | sed -n 1p
-            clang -v 2>&1 | grep 'Selected GCC'
+            "$CC" -v 2>&1 | grep 'Selected GCC'
             # shellcheck disable=SC2086
             dpkg-query -W $SDL_DEV_PACKAGES
           } | tee "$RUNNER_TEMP/toolchain.txt"
@@ -286,7 +313,7 @@ jobs:
           if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure.txt"; then exit 1; fi
 
       - name: Check that CMake uses clang and clang++
-        run: sh scripts/check-clang.sh build
+        run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build
 
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
@@ -596,8 +623,8 @@ jobs:
       # Linux only), and the callback kit with its test plugin
       # (plugins/CallbackKit/tests/run-c-tests.sh: the rules R, core, and coro
       # and coro-asan against the headers of this configured tree).  The
-      # kernels of the runners randomise mmap with more bits than the TSan of
-      # clang 18 can map around: 28 for this job
+      # kernels of the runners can randomise mmap with more bits than TSan
+      # maps cleanly around: cap to 28 for this job
       - name: Run the C tests of the asynchronous jobs and of the callback kit
         shell: bash
         run: |
@@ -886,6 +913,179 @@ jobs:
           path: build/build/packages/PharoVM-*-Linux-${{ matrix.arch }}-bin.zip
           archive: false
           if-no-files-found: error
+
+  # Opt-in build-time Unified LLVM IR Instruction Representation (docs/LLVMIRInstructionRepresentation.md):
+  # builds and verifies StackVM with Pass 1 (-DLLVM_IR_INTERP=ON) and Pass 2
+  # Copy-and-Patch JIT (-DLLVM_IR_JIT=ON), multi-ISA AArch64 stencil extraction
+  # from the exact same canonical.ll, zero runtime LLVM linkage, real Pharo
+  # SUnit execution, and the experiments/llvm-ir-prototype native + AArch64
+  # suite using the exact same upstream LLVM 23.1.7 distribution.
+  llvm-ir:
+    name: Linux x86_64 (LLVM-IR JIT)
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the release tags
+        run: |
+          git fetch --no-tags --force https://github.com/pharo-project/pharo-vm.git '+refs/tags/v*:refs/tags/v*'
+          git describe --tags --match 'v[0-9]*'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: generated-sources
+          path: build
+
+      # generated-sources-stackvm is uploaded from the single directory
+      # build-stackvm/generated, so its archive root is the contents of
+      # generated/ (64/..., 32/...); extract into build-stackvm/generated so
+      # -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" finds generated/64/vm/src/interp.c
+      - uses: actions/download-artifact@v8
+        with:
+          name: generated-sources-stackvm
+          path: build-stackvm/generated
+
+      - name: Install the dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd cmake make python3 uuid-dev libssl-dev libffi-dev
+
+      - name: Restore LLVM 23.1.7
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-x86_64-${{ hashFiles('scripts/fetch-llvm.sh') }}
+
+      - name: Install upstream LLVM 23.1.7
+        run: |
+          sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --prefix "$RUNNER_TEMP/llvm-$LLVM_VERSION" --arch x86_64
+          echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+          echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
+
+      - name: Configure StackVM (LLVM_IR_INTERP=ON, LLVM_IR_JIT=ON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f build-stackvm/generated/64/vm/src/interp.c
+          test -f build-stackvm/generated/64/vm/include/interp.h
+          cmake -S . -B build-llvmir \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=ON \
+            -DLLVM_IR_JIT=ON \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF 2>&1 | tee "$RUNNER_TEMP/configure-llvmir.txt"
+          llvm_bin="$RUNNER_TEMP/llvm-$LLVM_VERSION/bin"
+          grep -Fq "LLVMIR_CLANG   = $llvm_bin/clang" "$RUNNER_TEMP/configure-llvmir.txt"
+          grep -Fq "LLVMIR_OPT     = $llvm_bin/opt" "$RUNNER_TEMP/configure-llvmir.txt"
+          grep -Fq "LLVMIR_LLC     = $llvm_bin/llc" "$RUNNER_TEMP/configure-llvmir.txt"
+          grep -Fq "LLVMIR_OBJDUMP = $llvm_bin/llvm-objdump" "$RUNNER_TEMP/configure-llvmir.txt"
+          grep -Fq 'LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2) enabled' "$RUNNER_TEMP/configure-llvmir.txt"
+
+      - name: Check that CMake uses LLVM 23.1.7 clang and clang++
+        run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir
+
+      - name: Build StackVM (LLVM_IR_INTERP=ON, LLVM_IR_JIT=ON)
+        run: cmake --build build-llvmir --parallel "$(nproc)"
+
+      - name: Verify zero runtime LLVM dependency and AArch64 cross-compiled stencils
+        shell: bash
+        run: |
+          set -euo pipefail
+          ldd build-llvmir/build/vm/pharo build-llvmir/build/vm/libPharoVMCore.so | tee "$RUNNER_TEMP/llvmir-ldd.txt"
+          if grep -iE 'libLLVM|libclang' "$RUNNER_TEMP/llvmir-ldd.txt"; then
+            echo "unexpected runtime LLVM linkage"
+            exit 1
+          fi
+          python3 -I src/llvmir/tools/lower_pass2.py build-llvmir/llvmir/canonical.ll --target aarch64 \
+            -o "$RUNNER_TEMP/stencils_aarch64.ll"
+          opt -O3 "$RUNNER_TEMP/stencils_aarch64.ll" -o "$RUNNER_TEMP/stencils_aarch64.bc"
+          llc -mtriple=aarch64-unknown-linux-gnu -relocation-model=pic -code-model=small -function-sections -O3 \
+            -filetype=obj "$RUNNER_TEMP/stencils_aarch64.bc" -o "$RUNNER_TEMP/stencils_aarch64.o"
+          python3 -I src/llvmir/tools/extract_stencils.py "$RUNNER_TEMP/stencils_aarch64.o" \
+            --arch aarch64 --objdump "$(command -v llvm-objdump)" \
+            -o "$RUNNER_TEMP/stencils_aarch64.h" | tee "$RUNNER_TEMP/aarch64-stencils.txt"
+          grep -Eq 'extract_stencils \[aarch64\]: [1-9][0-9]* stencils' "$RUNNER_TEMP/aarch64-stencils.txt"
+
+      - name: Test StackVM LLVM-IR Pass 2 JIT on VMMaker.image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-pass2"
+          vm="$PWD/build-llvmir/build/vm/pharo"
+          img="$RUNNER_TEMP/vmmaker-pass2/VMMaker.image"
+          (
+            cd "$RUNNER_TEMP/vmmaker-pass2"
+            "$vm" --version | tee "$RUNNER_TEMP/llvmir-version.txt"
+            grep -Fq "Clang $LLVM_VERSION" "$RUNNER_TEMP/llvmir-version.txt"
+            "$vm" --headless "$img" --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/llvmir-eval.txt"
+            grep -qx 7 "$RUNNER_TEMP/llvmir-eval.txt"
+            LLVMIR_JIT_STATS=1 "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-bench.txt"
+            grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/llvmir-bench.txt"
+            grep -Eq '\[LLVM-IR Pass 2 JIT\] compiled=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-bench.txt"
+            "$vm" --headless "$img" --no-default-preferences eval "
+              | suite res |
+              suite := TestSuite new.
+              #(SmallIntegerTest LargePositiveIntegerTest LargeNegativeIntegerTest FloatTest
+                BlockClosureTest ContextTest BecomeTest CompiledMethodTest
+                DelayTest SemaphoreTest ProcessTest ArrayTest ByteArrayTest StringTest) do: [ :sym |
+                  (Smalltalk globals at: sym ifAbsent: [ nil ]) ifNotNil: [ :c | suite addTests: c buildSuite tests ] ].
+              res := suite run.
+              (res hasPassed and: [ res runCount > 500 ]) ifFalse: [
+                res failures do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'FAIL: '; print: t; lf ] ].
+                res errors do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'ERR: '; print: t; lf ] ].
+                Smalltalk exitFailure ].
+              'LLVMIR SUnit ok: ', res runCount asString, ' passed'
+            " | tee "$RUNNER_TEMP/llvmir-sunit.txt"
+            grep -Eq "LLVMIR SUnit ok: [1-9][0-9]* passed" "$RUNNER_TEMP/llvmir-sunit.txt"
+          )
+
+      - name: Configure, build and smoke-test Pass 1 standalone (LLVM_IR_INTERP=ON, LLVM_IR_JIT=OFF)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-llvmir-pass1 \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=ON \
+            -DLLVM_IR_JIT=OFF \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF
+          sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir-pass1
+          cmake --build build-llvmir-pass1 --parallel "$(nproc)"
+          if ldd build-llvmir-pass1/build/vm/pharo build-llvmir-pass1/build/vm/libPharoVMCore.so | grep -iE 'libLLVM|libclang'; then
+            echo "unexpected runtime LLVM linkage in Pass 1"
+            exit 1
+          fi
+          cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-pass1"
+          vm="$PWD/build-llvmir-pass1/build/vm/pharo"
+          img="$RUNNER_TEMP/vmmaker-pass1/VMMaker.image"
+          (
+            cd "$RUNNER_TEMP/vmmaker-pass1"
+            "$vm" --headless "$img" --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/pass1-eval.txt"
+            grep -qx 7 "$RUNNER_TEMP/pass1-eval.txt"
+            "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' | tee "$RUNNER_TEMP/pass1-bench.txt"
+            grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/pass1-bench.txt"
+          )
+
+      - name: Run the LLVM-IR prototype native and AArch64 stencil checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C experiments/llvm-ir-prototype clean native aarch64-stencils
+          ./experiments/llvm-ir-prototype/build/proto_native
 
   macos:
     name: macOS ${{ matrix.arch }}
@@ -1402,9 +1602,6 @@ jobs:
     name: Generate the C sources
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      CC: clang
-      CXX: clang++
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1419,7 +1616,20 @@ jobs:
       - name: Install the dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake make unzip uuid-dev libssl-dev
+          sudo apt-get install -y --no-install-recommends zstd cmake make unzip uuid-dev libssl-dev
+
+      - name: Restore LLVM 23.1.7
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-x86_64-${{ hashFiles('scripts/fetch-llvm.sh') }}
+
+      - name: Install upstream LLVM 23.1.7
+        run: |
+          sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --prefix "$RUNNER_TEMP/llvm-$LLVM_VERSION" --arch x86_64
+          echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+          echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
 
       # Without the cairo stack, which this job does not bundle, as the host
       # tree of make wasm: BUILD_BUNDLE off (with it, Linux always builds the
@@ -1438,10 +1648,20 @@ jobs:
             -DFEATURE_LIB_FREETYPE2=OFF
 
       - name: Check that CMake uses clang and clang++
-        run: sh scripts/check-clang.sh build
+        run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build
 
       - name: Generate
         run: cmake --build build --target generate-sources
+
+      # Also generate StackVM C sources into a separate directory using the
+      # same VMMaker image (interp.h differs between CoInterpreter and StackVM)
+      # for the Linux LLVM-IR job
+      - name: Generate StackVM sources
+        run: |
+          mkdir -p build-stackvm
+          build/build/vmmaker/vm/pharo --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences \
+            perform PharoVMMaker generate:outputDirectory: StackVM "$PWD/build-stackvm"
+          test -f build-stackvm/generated/64/vm/src/interp.c
 
       # Under build/ (the common directory of the paths), as the native jobs
       # download them: build/generated, build/build/vmmaker/image (the image,
@@ -1455,6 +1675,13 @@ jobs:
             build/build/vmmaker/image/VMMaker.image
             build/build/vmmaker/image/VMMaker.changes
             build/build/vmmaker/image/*.sources
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: generated-sources-stackvm
+          path: build-stackvm/generated
           if-no-files-found: error
           retention-days: 1
 
@@ -2459,10 +2686,6 @@ jobs:
       PHARO15B41_SHA256: 8ce97d8d8a1b466a4a591d52a8f9f5822e2cff03669eacf91713b8f29db46727
       PHARO15B50_URL: https://files.pharo.org/image/150/Pharo15.0-SNAPSHOT.build.50.sha.b85960fcc6.arch.64bit.zip
       PHARO15B50_SHA256: 27164cb9c16685c108df4d2b11106fd6d26a62f37b3e39bb7bfabd176336f036
-      # The native tree of build-wasm/host, which generates the sources;
-      # the toolchain file of emcmake makes the wasm tree use emcc and em++
-      CC: clang
-      CXX: clang++
     steps:
       # (with the submodules plugins/SimdJSONPlugin/simdjson.st,
       # plugins/SimdUTFPlugin/simdutf.st, plugins/TimSortPlugin/timsort.st,
@@ -2484,13 +2707,30 @@ jobs:
           git fetch --no-tags --force https://github.com/pharo-project/pharo-vm.git '+refs/tags/v*:refs/tags/v*'
           git describe --tags --match 'v[0-9]*'
 
-      # (python3, 3.6 or later, makes the fast interpreter: WASM_FAST_INTERP
-      # of docs/WebAssembly.md; emcc needs one too)
-      - name: Install clang and python3
+      # (zstd unpacks upstream LLVM 23.1.7; python3, 3.6 or later, makes the
+      # fast interpreter: WASM_FAST_INTERP of docs/WebAssembly.md; emcc needs
+      # one too)
+      - name: Install zstd and python3
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang python3
+          sudo apt-get install -y --no-install-recommends zstd python3
           python3 --version
+
+      # Upstream LLVM 23.1.7 for the native tree of build-wasm/host, which
+      # generates the sources; the toolchain file of emcmake makes the wasm
+      # tree use emcc and em++
+      - name: Restore LLVM 23.1.7
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-x86_64-${{ hashFiles('scripts/fetch-llvm.sh') }}
+
+      - name: Install upstream LLVM 23.1.7
+        run: |
+          sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --prefix "$RUNNER_TEMP/llvm-$LLVM_VERSION" --arch x86_64
+          echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+          echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
 
       - name: Install Emscripten
         run: |
@@ -2604,7 +2844,9 @@ jobs:
             WASM_PANGO=ON WASM_POPPLER=ON
 
       - name: Check that CMake uses clang and clang++
-        run: sh scripts/check-clang.sh build-wasm/host build-wasm/cmake
+        run: |
+          sh scripts/check-clang.sh --version "$LLVM_VERSION" build-wasm/host
+          sh scripts/check-clang.sh build-wasm/cmake
 
       - name: Run the node test lanes
         run: |
@@ -2667,6 +2909,9 @@ jobs:
       - name: Check the pins
         run: sh scripts/cairo-stack/check-pins.sh
 
+      - name: Check the upstream LLVM 23.1.7 URLs
+        run: sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --check-urls
+
   # The site of the WebAssembly zip, deployed to GitHub Pages directly from
   # the workflow (Settings > Pages > Build and deployment > Source must be
   # set to GitHub Actions).
@@ -2725,7 +2970,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/pharo-12'
-    needs: [linux, macos, windows, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
+    needs: [linux, llvm-ir, macos, windows, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
