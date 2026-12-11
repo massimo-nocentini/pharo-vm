@@ -6,7 +6,7 @@
 #   Pass 3: Offline Whole-Method AOT (native x86-64 & wasm32)
 
 CLANG      ?= clang
-LLVM_DIR   ?= /usr/lib/llvm-18/bin
+LLVM_DIR   ?= $(shell dirname "$$(command -v $(CLANG))")
 OPT        ?= $(LLVM_DIR)/opt
 LLC        ?= $(LLVM_DIR)/llc
 OBJDUMP    ?= $(LLVM_DIR)/llvm-objdump

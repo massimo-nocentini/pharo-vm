@@ -135,6 +135,7 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch0), 248);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch1), 256);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitOutEntry), 264);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, blockCounters), 272);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseRsp), 280);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPicSlot), 32);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 64);
 LLVMIR_CHECK_IS(sizeof(LLVMIRRetMapEntry), 16);
@@ -154,8 +155,6 @@ enum {
 /* Defined in interp_pass1.o (generated from canonical.ll by lower_pass1.py) */
 extern int64_t llvmir_trampoline_run(
     LLVMIRHotState *st, char *ip, char *sp, char *fp, int64_t tos, int64_t method);
-
-static LLVMIRHotState g_llvmir_state __attribute__((aligned(64)));
 
 static __attribute__((noinline)) sqInt interpretGeneric(sqInt hotEntry, sqInt hotArg);
 
@@ -598,12 +597,17 @@ sqInt
 interpret(void)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    /* Stack-local per interpret() activation so re-entrant FFI callbacks
+     * (which enter nested interpret() and exit via siglongjmp over
+     * llvmir_trampoline_run) can NEVER clobber the outer activation's
+     * jitBaseRsp or out_* / jitScratch* fields. */
+    LLVMIRHotState local_state __attribute__((aligned(64)));
     if (GIV(stackLimit) == 0) {
         return interpretGeneric(LLVMIR_HE_INIT, 0);
     }
-    llvmir_sync_hot_state(&g_llvmir_state);
+    llvmir_sync_hot_state(&local_state);
     return (sqInt)llvmir_trampoline_run(
-        &g_llvmir_state,
+        &local_state,
         GIV(instructionPointer) + 1,
         GIV(stackPointer),
         GIV(framePointer),

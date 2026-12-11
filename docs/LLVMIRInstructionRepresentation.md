@@ -170,6 +170,48 @@ Implemented directly on top of Pass 1 inside native x86-64 `StackVM` behind the 
 
 ---
 
+## Phase 3b: LLVM 23.1.7 Migration & Closing the Send-Rate / Compile-Latency Gap
+
+Upgraded the build-time toolchain to **LLVM 23.1.7** (still zero runtime LLVM dependency: `ldd` confirms `0 libLLVM/libclang links`) and eliminated the structural causes of the Phase 3 send-rate gap vs. Native Cogit (BTB mispredictions on indirect `ReturnMap` jumps, monolithic 465 B `send_pic` stencils, frame-push/receiver-store-to-load stalls, and O(methodCache) PIC upgrades):
+
+- **LLVM 23.1.7 Build-Time Compatibility (`cmake/llvmir.cmake`, `experiments/llvm-ir-prototype/Makefile`, `lower_pass1.py`, `ir_common.py`)**:
+  - `cmake/llvmir.cmake` queries `${LLVMIR_CLANG} --version` directly (supporting `-DLLVMIR_CLANG=...` overrides even when `CC` is a different Clang version) and pairs `opt`, `llc`, and `llvm-objdump` strictly from the same LLVM installation (`HINTS ${_clang_dir} ${_clang_real_dir} NAMES_PER_DIR NO_DEFAULT_PATH`), preventing version mismatches while staying 100% backward-compatible with LLVM 18.
+  - Fixed `branch_weights` metadata parsing (`!{!"branch_weights", !"expected", i32 <signed>, i32 <signed>}` with unsigned 32-bit comparison) so `UNLIKELY()` annotations are preserved under LLVM 23 instead of defaulting to `LIKELY`.
+- **Hardware RSB `callq`/`retq` & Specialized Callee Entry-1 Prologues (`lower_pass1.py`, `lower_pass2.py`, `extract_stencils.py`, `jit_pass2.inc`, `runtime_bridge.inc`)**:
+  - Replaced indirect `jmp *%rdi` + 128 KB `ReturnMap` hash-table lookup on the hot send/return path with hardware `callq *pic0+16(%rip)` into specialized callee Entry-1 prologues (`jit_prologue_na{0,1,2,n}_nn{0..4,any}`) and a 34-byte branchless `retq` fast path when `%rsp != vm->jitBaseRsp` (splitting the cold `isBlock` + `cfp == NULL` + `ReturnMap` fallback to 8 shared cold companions `jit_return_slow[_s1]_na{0,1,2,n}`).
+  - Preserved zero-JIT-address C-stack safety via 2-instruction naked `module asm` wrappers (`movq 280(%r13), %rsp; jmp _impl`) on all 22 JIT-to-Pass-1/C thunks, stack-local `LLVMIRHotState` per `interpret()` activation (safe across multi-level nested FFI callbacks exiting via `siglongjmp`), and a **build-time RSB safety check** in `extract_stencils.py` asserting zero `%rsp`-mutating instructions across all x86-64 stencils.
+  - Added **Entry-1 `push_rcvr` skip** (keeping `%r14 = rcvr` live into `insns[1]` to avoid the `FoxIFReceiver` store-to-load stall) and 40 2–3 instruction `retq` quick-primitive stubs (`llvmir_jit_quick_stubs[40]` for prims 256..295: `^self`, constants, `^ivar0..31`).
+- **Hot/Cold Stencil Splitting, Intel JCC-Erratum Alignment, Direct PICs & Fusions (`spur64_types.h`, `bytecodes.c`, `lower_pass2.py`, `extract_stencils.py`, `jit_pass2.inc`)**:
+  - Added `@__vm_hole_cold` + branch-safe `jcc` inversion in `extract_stencils.py`, shrinking `send_pic_0_s1` from 465 B to **48 B** hot, `return_top_na0_s1` from 134 B to **34 B** hot, and splitting `send_add_fast_s1`/`send_sub_fast_s1`, `send_at_fast_s1`/`send_at_put_fast_s1`/`send_at_put_pop_fast_s1` (hot pointer-Array path with zero taken fallthrough jump), and all fused-op cold fallbacks out of the hot straight-line body.
+  - Added **33-byte known-SmallInt 0-arg PIC send (`send_pic_0_smi_s1`)** when the preceding straight-line stencil mathematically guarantees a tagged `SmallInteger` in `%r14`, eliminating redundant tag extraction and taken branches before `callq`.
+  - Added **build-time + stitch-time Intel Skylake/Cascade Lake 32-byte JCC-erratum mitigation** (`jcc_bad_mask` computed by `extract_stencils.py` + minimal multi-byte NOP pre-padding in `jit_pass2.inc`), eliminating DSB uop-cache stalls on 32-byte boundary crossings across all compiled methods.
+  - Simplified `OOP_IS_SMI` to bit-0 test (`(o & 1) != 0`), replaced SmallInteger overflow bit-twiddling with hardware `OF` (`__builtin_add_overflow`/`__builtin_sub_overflow`), folded x86-64 immediates/FP offsets inline via `!absolute_symbol` (`R_X86_64_32S`), eliminated `pic_ptrs[]` double indirection via direct RIP-relative `HOLE_PIC0`, added `jumpTo: returnTop` (preserving exact `returnTop` PC on `BlockCannotReturn`), `at:put:; pop`, and State-0 temp-update (`temp := temp +/- 1`, `t1 := t1 + t2`) fusions, and replaced full `methodCache` scans on compile with O(pending) `g_jit_pending_pics[1024]` upgrades.
+  - Multi-ISA stencil extraction from the single `canonical.ll` under LLVM 23.1.7: **x86-64** (`445` stencils, `29,581` B, `232` trailing fallthrough jumps trimmed) and **AArch64** (`445` stencils, `37,812` B, `190` trailing fallthrough jumps trimmed); also verified clean under LLVM 18 (`445` stencils each).
+
+### Head-to-Head Benchmarks & Verification (Linux x86-64 Xeon Gold 6238R, LLVM 23.1.7, 3 trials)
+
+| Image / Metric | Stock `StackVM` (`OFF`) | Pass 1 (`LLVM_IR_INTERP=ON`) | Pass 2 Copy-and-Patch (`LLVM_IR_JIT=ON`) | Speedup vs. Stock | Native Cogit (Ref) |
+|---|---:|---:|---:|---:|---:|
+| Pharo 13 `0 tinyBenchmarks` (M bc/s, med / range) | 897.5 (895.9–901.4) | 1,256.4 (1,238.2–1,263.4) | **3,402.0** (3,376.8–3,615.2) | **3.79×** (**1.44× Cogit**) | 2,364.9 (2,364.9–2,367.6) |
+| Pharo 13 `0 tinyBenchmarks` (M sends/s, med / range) | 48.0 (47.9–48.0) | 70.2 (70.2–70.7) | **268.8** (267.5–269.5) | **5.60×** (**1.35× Cogit**) | 198.9 (198.9–198.9) |
+| Pharo 15 `0 tinyBenchmarks` (M bc/s, med / range) | 894.3 (892.0–895.1) | 1,268.1 (1,257.2–1,271.3) | **3,419.0** (3,327.4–3,680.1) | **3.82×** (**1.42× Cogit**) | 2,408.0 (2,019.7–2,408.0) |
+| Pharo 15 `0 tinyBenchmarks` (M sends/s, med / range) | 49.5 (49.5–49.5) | 71.4 (71.4–71.6) | **272.6** (272.1–273.0) | **5.51×** (**0.99× Cogit peak**) | 276.0 (203.9–276.0) |
+
+*(Note: `0 tinyBenchmarks` uses integer-millisecond `Time millisecondClockValue`, so at ~3.4–3.7 B bc/s each `benchmark` run takes ~7–8 ms, causing discrete quantization steps. Native Cogit reference is the pre-existing `build/build/vm/pharo` Release binary.)*
+
+- **Zero-LLVM Runtime Compile Latency (`LLVMIR_JIT_STATS=1`, LLVM 23.1.7)**:
+  - Pharo 13 `0 tinyBenchmarks`: `1,406` methods compiled, **median `5.26 µs/method`** (mean `6.73 µs`, p95 `14.14 µs`) — **2.4× faster** than Phase 3 (`12.6 µs`).
+  - Pharo 15 `0 tinyBenchmarks`: `1,420` methods compiled, **median `5.39 µs/method`** (mean `7.05 µs`, p95 `14.91 µs`).
+- **Real Image Verification (LLVM 23.1.7 — 23,532 / 23,532 SUnit passes, 0 failures, 0 errors, 0 VM assertions)**:
+  - **Pharo 13 Release (Pass 2)**: `16,252 / 16,252` passing across `Kernel-Tests`, `OpalCompiler-Tests`, `UnifiedFFI-Tests`, `Collections-Sequenceable-Tests`, `Collections-Unordered-Tests`, `Collections-Strings-Tests`, `Reflectivity-Tests`, `Slot-Tests`, `AST-Core-Tests`, and `Compression-Tests`.
+  - **Pharo 13 `DEBUGVM=1` (Pass 2)**: `2,792 / 2,792` passing (`0` VM assertions) across `Kernel-Tests`, `OpalCompiler-Tests`, and `UnifiedFFI-Tests`.
+  - **Pharo 15 Release (Pass 2)**: `3,305 / 3,305` passing across `Kernel-Tests` and `OpalCompiler-Tests`.
+  - **Pharo 13 Release (Pass 1)**: `1,183 / 1,183` passing across `Kernel-Tests` and `UnifiedFFI-Tests`.
+  - **10-part Adversarial & Invalidation Stress Suite** (verified across Pass 2 Release, Pass 2 `DEBUGVM=1`, and Pass 1 Release): 3-level nested FFI `qsort` callbacks inside 45-deep JIT recursion with `garbageCollect` & `voidCogVMState`, `SmallInteger` boundary overflows (`maxVal`/`minVal`/`0 - minVal`) in direct & fused ops, `jumpTo: returnTop` across 500-deep `StackPage` boundaries + NLR + exact `BlockCannotReturn` `returnTop` PC (`92`), `skip_push_rcvr` across 600-deep `StackPage` overflow + Entry-0 `perform:`, multi-arg `send_pic_n` + `jit_prologue_*_nny`, quick prims `256..295` + `^ivar35` + polymorphic quick/Smalltalk PICs, live `CompiledMethod>>at:put:` bytecode mutation while on stack, concurrent process switching + preemptive `Delay` + `AndreasSystemProfiler`, and `send_at_fast`/`send_at_put_pop_fast`/`send_pic_0_smi` edge cases (`ByteArray`, `ByteString`, immutability, old-to-new write barriers + scavenge, out-of-bounds, custom `#at:`/`#at:put:`, and `voidCogVMState`).
+  - **Prototype (`experiments/llvm-ir-prototype`)**: native x86-64 + AArch64 stencil build (`128` stencils each) and all correctness / cross-tier / moving-GC checks pass under LLVM 23.1.7.
+
+---
+
 ## Open Decisions for Next Iteration
 
 - **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. an external C/C++/Rust DSL (simpler Clang integration, closer to Deegen).

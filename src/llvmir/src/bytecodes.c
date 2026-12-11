@@ -149,8 +149,8 @@ Oop bc_send_add(void) {
     Oop a = vm_stack_peek(0);
     Oop r = vm_stack_peek(1);
     if (LIKELY((r & a & 1) != 0)) {
-        Oop s = (Oop)((UOop)r + (UOop)a - 1ULL);
-        if (UNLIKELY(((s ^ r) & (s ^ a)) < 0)) {
+        Oop s;
+        if (UNLIKELY(__builtin_add_overflow(r, (Oop)((UOop)a - 1ULL), &s))) {
             return vm_cold_generic();
         }
         vm_stack_drop(2);
@@ -169,8 +169,8 @@ Oop bc_send_sub(void) {
     Oop a = vm_stack_peek(0);
     Oop r = vm_stack_peek(1);
     if (LIKELY((r & a & 1) != 0)) {
-        Oop s = (Oop)((UOop)r - (UOop)a + 1ULL);
-        if (UNLIKELY(((r ^ a) & (r ^ s)) < 0)) {
+        Oop s;
+        if (UNLIKELY(__builtin_sub_overflow(r, (Oop)((UOop)a - 1ULL), &s))) {
             return vm_cold_generic();
         }
         vm_stack_drop(2);
@@ -983,8 +983,8 @@ Oop bc_fused_add_temp(void) {
     Oop r = vm_stack_peek(0);
     Oop a = vm_get_temp_fp_off(vm_imm_i32());
     if (LIKELY((r & a & 1) != 0)) {
-        Oop s = (Oop)((UOop)r + (UOop)a - 1ULL);
-        if (LIKELY(((s ^ r) & (s ^ a)) >= 0)) {
+        Oop s;
+        if (LIKELY(!__builtin_add_overflow(r, (Oop)((UOop)a - 1ULL), &s))) {
             vm_stack_replace_top(s);
             return vm_dispatch_next(0);
         }
@@ -996,8 +996,8 @@ Oop bc_fused_sub_temp(void) {
     Oop r = vm_stack_peek(0);
     Oop a = vm_get_temp_fp_off(vm_imm_i32());
     if (LIKELY((r & a & 1) != 0)) {
-        Oop s = (Oop)((UOop)r - (UOop)a + 1ULL);
-        if (LIKELY(((r ^ a) & (r ^ s)) >= 0)) {
+        Oop s;
+        if (LIKELY(!__builtin_sub_overflow(r, (Oop)((UOop)a - 1ULL), &s))) {
             vm_stack_replace_top(s);
             return vm_dispatch_next(0);
         }
@@ -1021,6 +1021,45 @@ Oop bc_fused_lt_temp_jfalse(void) {
     if (LIKELY((r & a & 1) != 0)) {
         vm_stack_drop(1);
         return vm_branch_cond_i1((uint32_t)(r >= a));
+    }
+    return vm_cold_generic();
+}
+
+/* State-0 fused temp update superinstructions (`dst := src + 1`, `dst := src - 1`, `a := a + b`) */
+Oop bc_fused_add1_temp_store(void) {
+    Oop v = vm_get_temp_fp_off(vm_imm_i32());
+    if (LIKELY((v & 1) != 0)) {
+        Oop s;
+        if (LIKELY(!__builtin_add_overflow(v, (Oop)8, &s))) {
+            vm_set_temp_fp_off(vm_imm_i32_1(), s);
+            return vm_dispatch_next(0);
+        }
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_sub1_temp_store(void) {
+    Oop v = vm_get_temp_fp_off(vm_imm_i32());
+    if (LIKELY((v & 1) != 0)) {
+        Oop s;
+        if (LIKELY(!__builtin_add_overflow(v, (Oop)-8, &s))) {
+            vm_set_temp_fp_off(vm_imm_i32_1(), s);
+            return vm_dispatch_next(0);
+        }
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_add_temps_store(void) {
+    int64_t off_a = vm_imm_i32();
+    Oop r = vm_get_temp_fp_off(off_a);
+    Oop a = vm_get_temp_fp_off(vm_imm_i32_1());
+    if (LIKELY((r & a & 1) != 0)) {
+        Oop s;
+        if (LIKELY(!__builtin_add_overflow(r, (Oop)((UOop)a - 1ULL), &s))) {
+            vm_set_temp_fp_off(off_a, s);
+            return vm_dispatch_next(0);
+        }
     }
     return vm_cold_generic();
 }

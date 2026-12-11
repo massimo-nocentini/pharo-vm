@@ -161,6 +161,7 @@ OFF_JIT_SCR0     = 248
 OFF_JIT_SCR1     = 256
 OFF_JIT_OUTENT   = 264
 OFF_BLK_CNTS     = 272
+OFF_JIT_BASERSP  = 280
 
 TERMINATING_INTRINSICS = {
     "vm_dispatch_next",
@@ -199,7 +200,9 @@ class CanonicalFunc:
 
 DEFINE_RE = re.compile(r"^define\s+.*@([a-zA-Z0-9_]+)\([^)]*\)[^{]*\{")
 LABEL_RE = re.compile(r"^([a-zA-Z0-9_.]+):(?:\s*;.*)?$")
-PROF_DEF_RE = re.compile(r'^!(\d+)\s*=\s*!\{!"branch_weights",\s*i32\s+(\d+),\s*i32\s+(\d+)\}')
+PROF_DEF_RE = re.compile(
+    r'^!(\d+)\s*=\s*!\{!"branch_weights",\s*(?:!"expected",\s*)?i32\s+(-?\d+),\s*i32\s+(-?\d+)\}'
+)
 LLVM_DECL_RE = re.compile(r"^(declare\s+.*@llvm\.[a-zA-Z0-9_.]+\([^)]*\))")
 
 CALL_RET_RE = re.compile(
@@ -228,7 +231,9 @@ def parse_canonical_ll(path: str) -> Tuple[Dict[str, CanonicalFunc], Dict[str, s
         ln = lines[i]
         mp = PROF_DEF_RE.match(ln)
         if mp:
-            mid, w1, w2 = mp.group(1), int(mp.group(2)), int(mp.group(3))
+            mid = mp.group(1)
+            w1 = int(mp.group(2)) & 0xFFFFFFFF
+            w2 = int(mp.group(3)) & 0xFFFFFFFF
             prof_map[f"!{mid}"] = "!0" if w1 >= w2 else "!1"
             i += 1
             continue
@@ -2457,7 +2462,7 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
     out.append("  store i64 %fl64, ptr %f8, align 8")
     out.append("  store i64 %rcvr, ptr %sp1, align 8")
     out.append("  %has_nils = icmp ne i32 %nn, 0")
-    out.append("  br i1 %has_nils, label %nil_loop, label %after_nils")
+    out.append("  br i1 %has_nils, label %nil_loop, label %after_nils, !prof !1")
     out.append("nil_loop:")
     out.append("  %ni = phi i32 [ %nn, %push_frame ], [ %ni_dec, %nil_loop ]")
     out.append("  %sp_l = phi ptr [ %sp1, %push_frame ], [ %sp_l1, %nil_loop ]")
@@ -2465,7 +2470,7 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
     out.append("  store i64 %nil, ptr %sp_l1, align 8")
     out.append("  %ni_dec = add i32 %ni, -1")
     out.append("  %n_more = icmp ne i32 %ni_dec, 0")
-    out.append("  br i1 %n_more, label %nil_loop, label %after_nils")
+    out.append("  br i1 %n_more, label %nil_loop, label %after_nils, !llvm.loop !2")
     out.append("after_nils:")
     out.append("  %sp2 = phi ptr [ %sp1, %push_frame ], [ %sp_l1, %nil_loop ]")
     out.append("  %nm_ptr = inttoptr i64 %nm to ptr")
@@ -2738,15 +2743,70 @@ m_p1_s0:
 }}
 
 ; Installed in PIC slot target_entry while callee is not yet compiled.
-; Checks jitMethodTable (in case callee compiled via another site), ticks
-; tier-up counter, or dispatches Pass 1 at callee's first bytecode.
-define dso_local ghccc i64 @llvmir_jit_callee_tierup_stub(ptr %vm, ptr %ip_unused, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+; Called from send_pic via hardware `call` BEFORE frame push (its asm wrapper
+; resets %rsp = vm->jitBaseRsp!). Pushes the real StackPage frame, checks
+; stackLimit, checks jitMethodTable (in case callee compiled via another site),
+; ticks tier-up counter, or dispatches Pass 1 at callee's first bytecode.
+define dso_local ghccc i64 @llvmir_jit_callee_tierup_stub(ptr %vm, ptr %caller_ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %method) nounwind {{
   %mp = inttoptr i64 %method to ptr
   %p_hd = getelementptr inbounds i8, ptr %mp, i64 8
   %hd = load i64, ptr %p_hd, align 8
   %lbytes = and i64 %hd, 262136
   %ip_off = add i64 %lbytes, 16
   %new_ip = getelementptr inbounds i8, ptr %mp, i64 %ip_off
+  %na_sh = lshr i64 %hd, 27
+  %na = and i64 %na_sh, 15
+  %nt_sh = lshr i64 %hd, 21
+  %nt = and i64 %nt_sh, 63
+  %has_ex = icmp ugt i64 %nt, %na
+  %diff = sub i64 %nt, %na
+  %nn64 = select i1 %has_ex, i64 %diff, i64 0
+  %nn = trunc i64 %nn64 to i32
+  %is_na0 = icmp eq i64 %na, 0
+  br i1 %is_na0, label %push_rcvr, label %frame_base
+push_rcvr:
+  %sp_r = getelementptr inbounds i64, ptr %sp, i64 -1
+  store i64 %rcvr, ptr %sp_r, align 8
+  br label %frame_base
+frame_base:
+  %sp0 = phi ptr [ %sp_r, %push_rcvr ], [ %sp, %0 ]
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %sp1 = getelementptr inbounds i8, ptr %sp0, i64 -48
+  %f40 = getelementptr inbounds i8, ptr %sp1, i64 40
+  store ptr %caller_ip, ptr %f40, align 8
+  %f32 = getelementptr inbounds i8, ptr %sp1, i64 32
+  store ptr %fp, ptr %f32, align 8
+  %f24 = getelementptr inbounds i8, ptr %sp1, i64 24
+  store i64 %method, ptr %f24, align 8
+  %f16 = getelementptr inbounds i8, ptr %sp1, i64 16
+  store i64 %nil, ptr %f16, align 8
+  %na_fl = shl i64 %na, 8
+  %fl = or i64 %na_fl, 1
+  %f8 = getelementptr inbounds i8, ptr %sp1, i64 8
+  store i64 %fl, ptr %f8, align 8
+  store i64 %rcvr, ptr %sp1, align 8
+  %has_nils = icmp ne i32 %nn, 0
+  br i1 %has_nils, label %nil_loop, label %after_nils, !prof !1
+nil_loop:
+  %ni = phi i32 [ %nn, %frame_base ], [ %ni_dec, %nil_loop ]
+  %sp_l = phi ptr [ %sp1, %frame_base ], [ %sp_l1, %nil_loop ]
+  %sp_l1 = getelementptr inbounds i64, ptr %sp_l, i64 -1
+  store i64 %nil, ptr %sp_l1, align 8
+  %ni_dec = add i32 %ni, -1
+  %n_more = icmp ne i32 %ni_dec, 0
+  br i1 %n_more, label %nil_loop, label %after_nils, !llvm.loop !2
+after_nils:
+  %sp2 = phi ptr [ %sp1, %frame_base ], [ %sp_l1, %nil_loop ]
+  %p_limp = getelementptr inbounds i8, ptr %vm, i64 {OFF_STACK_LIM_P}
+  %limp = load ptr, ptr %p_limp, align 8
+  %lim = load volatile ptr, ptr %limp, align 8
+  %ovf = icmp ult ptr %sp2, %lim
+  br i1 %ovf, label %do_ovf, label %chk_mtbl, !prof !1
+do_ovf:
+  %ro = musttail call ghccc i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %method)
+  ret i64 %ro
+chk_mtbl:
   %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}
   %mt = load ptr, ptr %p_mt, align 8
   %sh = lshr i64 %method, 4
@@ -2759,7 +2819,7 @@ define dso_local ghccc i64 @llvmir_jit_callee_tierup_stub(ptr %vm, ptr %ip_unuse
 go_jit:
   %p_mc = getelementptr inbounds i8, ptr %me, i64 8
   %mc = load ptr, ptr %p_mc, align 8
-  %rj = musttail call ghccc i64 %mc(ptr %vm, ptr %new_ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  %rj = musttail call ghccc i64 %mc(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %method)
   ret i64 %rj
 chk_cnt:
   %p_bc = getelementptr inbounds i8, ptr %vm, i64 {OFF_BLK_CNTS}
@@ -2772,14 +2832,14 @@ chk_cnt:
   %hot = icmp eq i32 %cv1, 16
   br i1 %hot, label %do_comp, label %go_p1, !prof !1
 do_comp:
-  %rc = musttail call ghccc i64 @llvmir_jit_thunk_compile_block(ptr %vm, ptr %new_ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  %rc = musttail call ghccc i64 @llvmir_jit_thunk_compile_block(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %method)
   ret i64 %rc
 go_p1:
   %b = load i8, ptr %new_ip, align 1
   %bi = zext i8 %b to i64
   %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi
   %fn = load ptr, ptr %sl, align 8
-  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %new_ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %method)
   ret i64 %r1
 }}
 """
@@ -2975,7 +3035,35 @@ def generate_pass1_ir(canonical_path: str, jit: bool = False) -> str:
     parts.extend(handler_defs)
 
     # C-ABI entry trampoline (invoked once by interpret() in runtime_bridge.inc)
-    parts.append("""
+    if jit:
+        parts.append(f"""
+define internal ghccc i64 @llvmir_enter_s0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) noinline nounwind {{
+  %rsp_now = call i64 asm sideeffect "movq %rsp, $0", "=r"()
+  %p_br = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_BASERSP}
+  store i64 %rsp_now, ptr %p_br, align 8
+  %bc = load i8, ptr %ip, align 1
+  %idx = zext i8 %bc to i64
+  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx
+  %fn = load ptr, ptr %slot, align 8
+  %r = musttail call ghccc i64 %fn(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %r
+}}
+
+define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+  %p_br = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_BASERSP}
+  %old_br = load i64, ptr %p_br, align 8
+  %r = call ghccc i64 @llvmir_enter_s0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  store i64 %old_br, ptr %p_br, align 8
+  ret i64 %r
+}}
+
+!0 = !{{!"branch_weights", i32 2000, i32 1}}
+!1 = !{{!"branch_weights", i32 1, i32 2000}}
+!2 = distinct !{{!2, !3}}
+!3 = !{{!"llvm.loop.vectorize.enable", i1 false}}
+""")
+    else:
+        parts.append("""
 define internal ghccc i64 @llvmir_enter_s0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {
   %bc = load i8, ptr %ip, align 1
   %idx = zext i8 %bc to i64
@@ -2992,8 +3080,88 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
 
 !0 = !{!"branch_weights", i32 2000, i32 1}
 !1 = !{!"branch_weights", i32 1, i32 2000}
+!2 = distinct !{!2, !3}
+!3 = !{!"llvm.loop.vectorize.enable", i1 false}
 """)
-    return "\n".join(parts)
+
+    full_ir = "\n".join(parts)
+
+    if jit:
+        # Wrap every JIT-callable thunk/helper with a 2-instruction naked asm stub
+        # that resets %rsp = vm->jitBaseRsp before jumping to the _impl function.
+        # Guarantees 0 JIT return addresses on %rsp during any C/GC/Pass1 execution
+        # AND 16n+8 %rsp alignment before every C call!
+        wrapped_fns = list(JIT_EXPORTED_SHARED_FNS) + [
+            "llvmir_jit_thunk_return_miss",
+            "llvmir_jit_thunk_pic_miss",
+            "llvmir_jit_callee_tierup_stub",
+            "llvmir_send_0",
+            "llvmir_send_1",
+            "llvmir_send_2",
+            "llvmir_send_dyn",
+            "llvmir_send_super",
+        ]
+        for fn in wrapped_fns:
+            full_ir = re.sub(rf"@{fn}\b", f"@{fn}_impl", full_ir)
+
+        asm_lines: List[str] = [".text"]
+        for fn in wrapped_fns:
+            asm_lines.extend([
+                ".p2align 4",
+                f".globl {fn}",
+                f".type {fn},@function",
+                f"{fn}:",
+                f"  movq {OFF_JIT_BASERSP}(%r13), %rsp",
+                f"  jmp {fn}_impl",
+                f".size {fn}, .-{fn}",
+            ])
+
+        # Ultra-fast 0-arg quick primitive stubs (256..295: ^self, consts, ^ivar0..31)
+        # Called from send_pic_0 via hardware `callq`; restore caller %method from -8(%rbx) and `retq`!
+        quick_names = [
+            ("llvmir_jit_quick_self",  []),
+            ("llvmir_jit_quick_true",  [f"  movq {OFF_TRUE}(%r13), %r14"]),
+            ("llvmir_jit_quick_false", [f"  movq {OFF_FALSE}(%r13), %r14"]),
+            ("llvmir_jit_quick_nil",   [f"  movq {OFF_NIL}(%r13), %r14"]),
+            ("llvmir_jit_quick_m1",    ["  movq $-7, %r14"]),
+            ("llvmir_jit_quick_0",     ["  movl $1, %r14d"]),
+            ("llvmir_jit_quick_1",     ["  movl $9, %r14d"]),
+            ("llvmir_jit_quick_2",     ["  movl $17, %r14d"]),
+        ]
+        for k in range(32):
+            quick_names.append((f"llvmir_jit_quick_ivar_{k}", [f"  movq {8 + k * 8}(%r14), %r14"]))
+
+        for qname, body_insns in quick_names:
+            asm_lines.extend([
+                ".p2align 4",
+                f".globl {qname}",
+                f".type {qname},@function",
+                f"{qname}:",
+                "  movq -8(%rbx), %rsi",
+                *body_insns,
+                "  retq",
+                f".size {qname}, .-{qname}",
+            ])
+
+        asm_lines.extend([
+            ".section .data.rel.ro,\"aw\",@progbits",
+            ".p2align 3",
+            ".globl llvmir_jit_quick_stubs",
+            ".type llvmir_jit_quick_stubs,@object",
+            "llvmir_jit_quick_stubs:",
+        ])
+        for qname, _ in quick_names:
+            asm_lines.append(f"  .quad {qname}")
+        asm_lines.append(".size llvmir_jit_quick_stubs, .-llvmir_jit_quick_stubs")
+        asm_lines.append(".text")
+
+        mod_asm_block = "\n".join(
+            'module asm "' + line.replace("\\", "\\5C").replace('"', "\\22") + '"'
+            for line in asm_lines
+        )
+        full_ir = full_ir + "\n" + mod_asm_block + "\n"
+
+    return full_ir
 
 
 def main() -> None:

@@ -145,7 +145,8 @@ typedef struct LLVMIRJitMtblEntry {
  * Spur64 Immediate & Header Helpers
  * ========================================================================= */
 #define OOP_IS_PTR(o)        (((UOop)(o) & SPUR_TAG_MASK) == 0ULL)
-#define OOP_IS_SMI(o)        (((UOop)(o) & SPUR_TAG_MASK) == SPUR_SMI_TAG)
+/* In Spur64, valid tags are 0=ptr, 1=SmallInt, 2=Char, 4=SmallFloat: bit 0 uniquely identifies SmallInt */
+#define OOP_IS_SMI(o)        (((UOop)(o) & SPUR_SMI_TAG) != 0ULL)
 #define OOP_IS_CHAR(o)       (((UOop)(o) & SPUR_TAG_MASK) == SPUR_CHAR_TAG)
 #define OOP_IS_SFLOAT(o)     (((UOop)(o) & SPUR_TAG_MASK) == SPUR_SFLOAT_TAG)
 #define SMI_FROM(v)          ((Oop)(((UOop)(int64_t)(v) << 3) | SPUR_SMI_TAG))
@@ -209,6 +210,7 @@ typedef struct LLVMIRHotState {
     void               *jitScratch1;    /* 256 */
     void               *jitOutEntry;    /* 264 */
     uint32_t           *blockCounters;  /* 272 */
+    uint64_t            jitBaseRsp;     /* 280: exact ghccc base %rsp for hardware RSB call/ret */
 #endif
 } LLVMIRHotState;
 

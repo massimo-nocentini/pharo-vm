@@ -12,9 +12,11 @@ straight through with zero jump overhead, and emits a self-contained C header
 for the zero-LLVM runtime stitcher (src/llvmir/src/jit_pass2.inc).
 """
 import argparse
+import re
 import struct
+import subprocess
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 EM_X86_64 = 62
 EM_AARCH64 = 183
@@ -46,9 +48,16 @@ HOLE_ENUM = {
     "__vm_hole_caller_ip_off":            "HOLE_CALLER_IP_OFF",
     "__vm_hole_target_ip_off":            "HOLE_TARGET_IP_OFF",
     "__vm_hole_lit_off":                  "HOLE_LIT_OFF",
+    "__vm_imm_imm0":                      "HOLE_IMM0",
+    "__vm_imm_imm1":                      "HOLE_IMM1",
+    "__vm_imm_cur_ip_off":                "HOLE_CUR_IP_OFF",
+    "__vm_imm_caller_ip_off":             "HOLE_CALLER_IP_OFF",
+    "__vm_imm_target_ip_off":             "HOLE_TARGET_IP_OFF",
+    "__vm_imm_lit_off":                   "HOLE_LIT_OFF",
     "__vm_hole_pic0":                     "HOLE_PIC0",
     "__vm_hole_target":                   "HOLE_TARGET",
     "__vm_hole_fallthrough":              "HOLE_FALLTHROUGH",
+    "__vm_hole_cold":                     "HOLE_COLD",
     "__vm_hole_thunk_generic_s0":         "HOLE_THUNK_GENERIC_S0",
     "__vm_hole_thunk_generic_s1":         "HOLE_THUNK_GENERIC_S1",
     "__vm_hole_thunk_arith_mixed_s0":     "HOLE_THUNK_ARITH_MIXED_S0",
@@ -107,6 +116,7 @@ class Stencil:
     code: bytes
     relocs: List[Reloc]
     trimmed_fallthrough: bool
+    jcc_bad_mask: int = 0
 
 
 def read_cstr(blob: bytes, off: int) -> str:
@@ -195,19 +205,76 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
             if sym["value"] <= r.offset < sym["value"] + sym["size"]
         ]
 
+        # Build-time RSB safety guard: verify x86-64 stencils never allocate a C stack frame!
+        if e_machine == EM_X86_64 and len(code) > 0:
+            starts_push = (0x50 <= code[0] <= 0x57) or (len(code) >= 2 and code[0] == 0x41 and 0x50 <= code[1] <= 0x57)
+            starts_sub_rsp = (len(code) >= 3 and code[0] == 0x48 and code[1] in (0x81, 0x83) and code[2] == 0xEC)
+            if starts_push or starts_sub_rsp:
+                raise ValueError(
+                    f"RSB safety violation: x86-64 stencil '{sym['name']}' modifies %rsp at entry ({code[:4].hex()})"
+                )
+
         # Trim trailing unconditional fallthrough jump so sequential stencils fall straight through!
+        # Also invert `jcc __vm_hole_fallthrough; jmp __vm_hole_cold` -> `j!cc __vm_hole_cold`
+        # ONLY when no earlier internal branch can target the deleted `jmp __vm_hole_cold`!
         trimmed = False
         if e_machine == EM_X86_64 and rels:
-            last = rels[-1]
             if (
-                last.hole == "HOLE_FALLTHROUGH"
-                and last.kind == "RELOC_X64_REL32"
-                and last.offset == len(code) - 4
-                and code[last.offset - 1] == 0xE9
+                len(rels) >= 2
+                and rels[-1].hole == "HOLE_COLD"
+                and rels[-1].kind == "RELOC_X64_REL32"
+                and rels[-1].offset == len(code) - 4
+                and code[rels[-1].offset - 1] == 0xE9
+                and rels[-2].hole == "HOLE_FALLTHROUGH"
+                and rels[-2].kind == "RELOC_X64_REL32"
+                and rels[-2].offset == len(code) - 9
+                and len(code) >= 11
+                and code[rels[-2].offset - 2] == 0x0F
+                and 0x80 <= code[rels[-2].offset - 1] <= 0x8F
             ):
-                code = code[: len(code) - 5]
-                rels = rels[:-1]
-                trimmed = True
+                jmp_off = len(code) - 5
+                jcc_off = len(code) - 11
+                rel_bytes = set()
+                for r in rels[:-2]:
+                    rlen = 8 if r.kind == "RELOC_X64_ABS64" else 4
+                    rel_bytes.update(range(r.offset, r.offset + rlen))
+                has_branch_to_jmp = False
+                for p in range(jcc_off):
+                    if p in rel_bytes:
+                        continue
+                    b = code[p]
+                    if (0x70 <= b <= 0x7F or b == 0xEB) and p + 2 <= jcc_off:
+                        disp8 = struct.unpack_from("<b", code, p + 1)[0]
+                        if p + 2 + disp8 == jmp_off:
+                            has_branch_to_jmp = True
+                            break
+                    elif b == 0x0F and p + 6 <= jcc_off and 0x80 <= code[p + 1] <= 0x8F:
+                        disp32 = struct.unpack_from("<i", code, p + 2)[0]
+                        if p + 6 + disp32 == jmp_off:
+                            has_branch_to_jmp = True
+                            break
+                    elif b == 0xE9 and p + 5 <= jcc_off:
+                        disp32 = struct.unpack_from("<i", code, p + 1)[0]
+                        if p + 5 + disp32 == jmp_off:
+                            has_branch_to_jmp = True
+                            break
+                if not has_branch_to_jmp:
+                    code[rels[-2].offset - 1] ^= 1
+                    rels[-2] = Reloc(rels[-2].offset, rels[-2].kind, "HOLE_COLD", rels[-2].addend)
+                    code = code[: len(code) - 5]
+                    rels = rels[:-1]
+                    trimmed = True
+            else:
+                last = rels[-1]
+                if (
+                    last.hole == "HOLE_FALLTHROUGH"
+                    and last.kind == "RELOC_X64_REL32"
+                    and last.offset == len(code) - 4
+                    and code[last.offset - 1] == 0xE9
+                ):
+                    code = code[: len(code) - 5]
+                    rels = rels[:-1]
+                    trimmed = True
         elif e_machine == EM_AARCH64 and rels:
             last = rels[-1]
             if (
@@ -223,6 +290,61 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
 
     stencils.sort(key=lambda st: st.name)
     return e_machine, stencils
+
+
+def annotate_x64_jcc_masks(obj_path: str, objdump: str, stencils: List[Stencil]) -> None:
+    """Use llvm-objdump to compute exact Intel Cascade Lake / Skylake 32-byte JCC erratum
+    forbidden start-alignment masks (jcc_bad_mask) AND enforce the zero-%rsp-mutation RSB invariant."""
+    out = subprocess.check_output([objdump, "-d", obj_path], text=True)
+    by_name = {st.name: st for st in stencils}
+    cur_name: Optional[str] = None
+    insns: List[Tuple[int, int, str, str]] = []
+
+    def finalize() -> None:
+        if not cur_name or cur_name not in by_name:
+            return
+        st = by_name[cur_name]
+        sz = len(st.code)
+        mask = 0
+        for i, (addr, length, mnem, line) in enumerate(insns):
+            if addr >= sz:
+                break
+            # Exact build-time RSB invariant check across every instruction:
+            if ("%rsp" in line and "movq\t%rsp" not in line) or mnem in (
+                "pushq", "pushl", "popq", "popl", "leaveq", "leave", "enter", "enterq"
+            ):
+                raise ValueError(
+                    f"RSB safety violation in x86-64 stencil '{cur_name}': {line.strip()}"
+                )
+            if mnem.startswith("j") or mnem.startswith("call") or mnem.startswith("ret"):
+                start = addr
+                if mnem.startswith("j") and mnem != "jmp" and i > 0:
+                    paddr, _, pmnem, _ = insns[i - 1]
+                    if any(pmnem.startswith(k) for k in ("cmp", "test", "add", "sub", "and", "dec", "inc")):
+                        start = paddr
+                end = addr + length
+                for align in range(32):
+                    a, b = align + start, align + end
+                    if (b & 31) == 0 or (a >> 5) != ((b - 1) >> 5):
+                        mask |= (1 << align)
+        st.jcc_bad_mask = mask
+
+    sym_re = re.compile(r"^[0-9a-f]+ <(stencil_[^>]+)>:")
+    ins_re = re.compile(r"^\s+([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(\S+)")
+    for line in out.splitlines():
+        ms = sym_re.match(line)
+        if ms:
+            finalize()
+            cur_name = ms.group(1)
+            insns = []
+            continue
+        mi = ins_re.match(line)
+        if mi and cur_name:
+            addr = int(mi.group(1), 16)
+            length = len(mi.group(2).split())
+            mnem = mi.group(3)
+            insns.append((addr, length, mnem, line))
+    finalize()
 
 
 def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
@@ -277,6 +399,7 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
         "    uint16_t                  size;",
         "    uint16_t                  num_relocs;",
         "    const LLVMIRStencilReloc *relocs;",
+        "    uint32_t                  jcc_bad_mask;",
         "} LLVMIRStencilDesc;",
         "#endif",
         "",
@@ -302,7 +425,7 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
     for st in stencils:
         rptr = f"llvmir_{arch}_{st.name}_relocs" if st.relocs else "NULL"
         out.append(
-            f'    {{ "{st.name}", llvmir_{arch}_{st.name}_code, {len(st.code)}, {len(st.relocs)}, {rptr} }},'
+            f'    {{ "{st.name}", llvmir_{arch}_{st.name}_code, {len(st.code)}, {len(st.relocs)}, {rptr}, 0x{st.jcc_bad_mask:08x}U }},'
         )
     out.append("};")
     out.append("")
@@ -314,10 +437,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Extract ELF64 Copy-and-Patch stencils into a C header")
     ap.add_argument("obj_file")
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
+    ap.add_argument("--objdump", default=None, help="Optional llvm-objdump path for x86-64 JCC-erratum alignment masks")
     ap.add_argument("-o", "--output", required=True)
     args = ap.parse_args()
 
     e_machine, stencils = parse_elf64(args.obj_file)
+    if args.arch == "x86_64" and e_machine == EM_X86_64 and args.objdump:
+        annotate_x64_jcc_masks(args.obj_file, args.objdump, stencils)
     hdr = emit_header(e_machine, stencils, args.arch)
     try:
         prev = open(args.output, "r", encoding="utf-8").read()

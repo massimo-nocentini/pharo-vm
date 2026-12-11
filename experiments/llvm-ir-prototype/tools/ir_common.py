@@ -201,9 +201,9 @@ def remap_prof_metadata(line: str, meta: Dict[str, str]) -> str:
     def repl(m):
         mid = m.group(1)
         val = meta.get(mid, "")
-        nums = re.findall(r"i32 (\d+)", val)
+        nums = re.findall(r"i32 (-?\d+)", val)
         if len(nums) == 2:
-            a, b = int(nums[0]), int(nums[1])
+            a, b = int(nums[0]) & 0xFFFFFFFF, int(nums[1]) & 0xFFFFFFFF
             return "!prof !0" if a >= b else "!prof !1"
         return ""
 
