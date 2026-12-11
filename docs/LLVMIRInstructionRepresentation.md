@@ -212,6 +212,51 @@ Upgraded the build-time toolchain to **LLVM 23.1.7** (still zero runtime LLVM de
 
 ---
 
+## Phase 4: Native AArch64 Support & Upstream LLVM 23.1.7 CI Matrix
+
+Extended the exact same single-source-of-truth pipeline (`canonical.ll`) to native **AArch64** (Linux ARM64 primary, live-verified on GitHub Actions `ubuntu-24.04-arm`, plus Apple Silicon macOS readiness):
+
+- **Calling Convention & Hardware RSB ABI (`lower_pass1.py`, `lower_pass2.py`, `spur64_types.h`)**:
+  - Uses **`preserve_nonecc`** on AArch64 (pinning `%vm=x20, %ip=x21, %sp=x22, %fp=x23, %tos=x24, %method=x25` with zero frame spills on both Linux ELF64 and Darwin Mach-O).
+  - `llvmir_enter_s0` saves both `sp` (`jitBaseRsp` +280) and `x30` (`jitBaseLr` +288) in a single `stp`; all 22 JIT-callable thunks use 3-instruction naked wrappers (`ldp x16, x30, [x20, #280]; mov sp, x16; b *_impl`); all 40 quick-primitive stubs emit `ldur x25, [x23, #-8]; <body updating x24>; ret`.
+  - Pass 2 AArch64 stencils use `-mattr=+reserve-x18`, atomic `str x30, [sp, #-16]!; blr x16; ldr x30, [sp], #16` on PIC hits, 1-instruction RSB `ret` on fast returns, and build-time `verify_a64_stencils` (`--objdump`) enforcing zero `x18`/`x29` touches, zero `sp`/`ret` in non-PIC/non-return stencils, and exact `ReturnMap` `code_end` alignment.
+- **AArch64 Stitcher & CI (`jit_pass2.inc`, `extract_stencils.py`, `cmake/llvmir.cmake`, `.github/workflows/build.yml`, `scripts/fetch-llvm.sh`)**:
+  - Range- and alignment-checked AArch64 relocation patcher (`JUMP26`, `CALL26`, `CONDBR19`, `TSTBR14`, `ADR_HI21`, `ADD_LO12`, `LDST{8,16,32,64,128}_LO12`, `ABS64`), 4-byte `skip_push_rcvr` branch, dynamic `u32_pool` compaction/rollback, Linux `__builtin___clear_cache`, and Apple Silicon `MAP_JIT` ±4 GB `ADRP` range checks.
+  - All Linux CI jobs fetch & SHA-256 verify upstream `llvmorg-23.1.7` via `scripts/fetch-llvm.sh`; the `llvm-ir` CI job runs natively on both `ubuntu-24.04` (`x86_64`) and `ubuntu-24.04-arm` (`aarch64`) — **passing on the very first live ARM64 run**.
+
+---
+
+## Phase 5: Real-World Macrobenchmarks & Hot Primitive / Block-Call Coverage
+
+Profiled 8 diverse real-world Pharo 13 workloads (`LLVMIR_JIT_STATS=2` + `MessageTally`), uncovering **17.6M `pic_misses`** (primitive sends, 2-way polymorphic thrashing, uncached `atCache` on new objects, non-RSB block activation/returns, and O(N) PIC scans on every OpalCompiler bytecode/literal write into brand-new `CompiledMethod`s). Implemented single-source-of-truth dual-ISA (x86-64 + AArch64) optimizations across `src/llvmir/`:
+
+- **41 Direct Hardware-RSB Leaf / Block / Megamorphic Stubs (`lower_pass1.py`, `jit_pass2.inc`)**:
+  - Direct `callq`/`blr` -> `retq`/`ret` LLVM-IR stubs installed into PIC slots for `SmallInteger` ops (`1..17`, `asFloat` 40 -> `SmallFloat64`), inline Spur64 Eden `basicNew` (70) & `basicNew:` (71), `size`/`class`/`==`/`~~`/`identityHash`/`asciiValue`/`Character value:`, `at:`/`at:put:`/`stringAt:`/`stringAt:put:`/`objectAt:`, `stringCompare` (158), `stringReplace` (105), and verified `MiscPrimitivePlugin` `stringHash` & `indexOfAscii` (117).
+  - Direct RSB `FullBlockClosure` activation (`value`, `value:`, `value:value:` via bytecodes `121`/`122` & PIC prims `206..208`) + RSB `ret` on local block returns (`93`/`94`) + dedicated NLR stencils (`88..92`).
+  - Direct RSB 3-probe megamorphic `methodCache` dispatch (`llvmir_jit_mega_send_{0,1,2}`) + 4-way PIC (`128` B) + `16 MB` code / `8 MB` data demand-paged arena.
+  - Reflectivity-safe `classIndex` fast paths (`Array`/`ByteString`/`ByteArray` `at:`/`at:put:`/`size`, `Character =`, `eqIdentClasses`) + L1-resident 64-Kbit 2-hash Bloom filter (`g_jit_seen_bloom`) eliminating O(N) PIC scans during Opal compilation.
+  - Verified dual-ISA parity: **487 stencils** on both x86-64 (`35,126` B, `240` trimmed) and AArch64 (`36,512` B, `236` trimmed, `1,795/1,795` patched instructions decoded exact, `41/41` RSB stubs with `0` violations on Linux & Darwin).
+
+### Real-World Macrobenchmark Results (Linux x86-64, Pharo 13, LLVM 23.1.7)
+
+| Workload | Native Cogit | Pass 2 JIT (Before) | Pass 2 JIT (Phase 5) | Stock `StackVM` | Phase 5 Speedup | vs. Native Cogit |
+|---|---:|---:|---:|---:|---:|---:|
+| `tinyBenchmarks` (bc/s) | 2,290 M/s | 3,618 M/s | **3,828–3,864 M/s** | 902 M/s | **+6.1%** | **1.67× faster** |
+| `tinyBenchmarks` (sends/s) | 212.8 M/s | 267.9 M/s | **267.3–273.0 M/s** | 49.4 M/s | parity | **1.26–1.38× faster** |
+| `dict_lookup` (`Dictionary` put/get) | 15.26 ms | 21.43 ms | **11.28 ms** | 22.14 ms | **1.90×** | **1.35× faster** |
+| `float_math` (Mandelbrot `SmallFloat64`) | 172.32 ms | 261.33 ms | **166.23 ms** | 422.27 ms | **1.57×** | **1.04× faster** |
+| `alloc_point` (`Point x:y:` + `Array new:`) | 16.32 ms | 54.89 ms | **16.86 ms** (16.03) | 53.36 ms | **3.26×** | **~1.00–1.03×** |
+| `sunit_wall` (1,632 real SUnit tests) | 1,305.8 ms | 1,434.4 ms | **1,328.2 ms** | 1,472.6 ms | **1.08×** | **1.02×** |
+| `string_ops` (`Stream` / `findString:`) | 26.92 ms | 70.82 ms | **30.53 ms** (26.66) | 80.17 ms | **2.32×** | 1.13× |
+| `bit_ops` (`bitXor:` / `bitAnd:` / `bitShift:`) | 18.40 ms | 105.05 ms | **20.89 ms** | 100.91 ms | **5.03×** | 1.14× |
+| `block_value` (`collect:` / `inject:into:`) | 6.64 ms | 14.56 ms | **9.75 ms** (8.97) | 19.20 ms | **1.49×** | 1.47× |
+| `opal_compile` (compile 678 methods) | 247.71 ms | 854.47 ms | **403.82 ms** | 845.96 ms | **2.12×** | 1.63× |
+
+- `pic_misses` on the macro suite dropped **185.5×** (`17,603,970` -> `94,888`); median compile latency stayed **`5.65–5.99 µs/method`**.
+- Verified across Pharo 13 Release & `DEBUGVM=1` (`Kernel-Tests`, `OpalCompiler-Tests`, `UnifiedFFI-Tests`, `Collections-*`, `Reflectivity-Tests`), Pharo 15 Release (`Kernel-Tests`, `OpalCompiler-Tests`), and an 11,119-check adversarial stress suite (`Release` + `DEBUGVM=1`, `0` VM assertions).
+
+---
+
 ## Open Decisions for Next Iteration
 
 - **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. an external C/C++/Rust DSL (simpler Clang integration, closer to Deegen).

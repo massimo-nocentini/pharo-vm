@@ -49,6 +49,7 @@ LLVMIR_CHECK_IS(SpecialSelectors, SPUR_SPECIAL_SELECTORS_IDX);
 LLVMIR_CHECK_IS(ClassFloatCompactIndex, SPUR_CLASS_FLOAT_IDX);
 LLVMIR_CHECK_IS(ClassMethodContextCompactIndex, SPUR_CLASS_CONTEXT_IDX);
 LLVMIR_CHECK_IS(ClassFullBlockClosureCompactIndex, SPUR_CLASS_FULL_CLOSURE_IDX);
+LLVMIR_CHECK_IS(ClassByteArrayCompactIndex, SPUR_CLASS_BYTEARRAY_IDX);
 LLVMIR_CHECK_IS(ClassArrayCompactIndex, SPUR_CLASS_ARRAY_IDX);
 LLVMIR_CHECK_IS(ClassByteStringCompactIndex, SPUR_CLASS_BYTESTRING_IDX);
 
@@ -137,8 +138,20 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitOutEntry), 264);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, blockCounters), 272);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseRsp), 280);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseLr), 288);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtClassIdx), 296);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtClassIdx), 300);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtClassIdx), 304);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtPutClassIdx), 308);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtPutClassIdx), 312);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtPutClassIdx), 316);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, eqIdentClasses), 320);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteSymbolEqClassIdx), 328);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArraySizeClassIdx), 332);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, charEqIsIdent), 336);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primSize), 344);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primNewWithArg), 352);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPicSlot), 32);
-LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 64);
+LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 128);
 LLVMIR_CHECK_IS(sizeof(LLVMIRRetMapEntry), 16);
 LLVMIR_CHECK_IS(sizeof(LLVMIRJitMtblEntry), 16);
 #endif
@@ -163,13 +176,169 @@ static __attribute__((noinline)) sqInt interpretGeneric(sqInt hotEntry, sqInt ho
 static LLVMIRRetMapEntry  g_jit_ret_map[LLVMIR_RETMAP_SIZE] __attribute__((aligned(64)));
 static LLVMIRJitMtblEntry g_jit_mtbl[LLVMIR_JIT_MTBL_SIZE]  __attribute__((aligned(64)));
 static uint32_t           g_jit_blk_cnts[LLVMIR_BLK_CNT_SIZE] __attribute__((aligned(64)));
+static uint32_t           g_jit_eq_ident_cls[256] __attribute__((aligned(64)));
+static uint32_t           g_jit_fc_arr_at  = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_bstr_at = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_barr_at = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_arr_ap  = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_bstr_ap = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_barr_ap = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_bsym_eq = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_barr_sz = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_char_eq = 0U;
+
+static inline void
+llvmir_jit_invalidate_fast_classes(void)
+{
+    g_jit_fc_arr_at  = 0xFFFFFFFFU;
+    g_jit_fc_bstr_at = 0xFFFFFFFFU;
+    g_jit_fc_barr_at = 0xFFFFFFFFU;
+    g_jit_fc_arr_ap  = 0xFFFFFFFFU;
+    g_jit_fc_bstr_ap = 0xFFFFFFFFU;
+    g_jit_fc_barr_ap = 0xFFFFFFFFU;
+    g_jit_fc_bsym_eq = 0xFFFFFFFFU;
+    g_jit_fc_barr_sz = 0xFFFFFFFFU;
+    g_jit_fc_char_eq = 0U;
+    memset(g_jit_eq_ident_cls, 0, sizeof(g_jit_eq_ident_cls));
+}
+static uint8_t            g_jit_prof_enabled = 0;
+static uint64_t           g_jit_prof_generic_op[256];
+static uint64_t           g_jit_prof_arith_op[256];
+static uint64_t           g_jit_prof_arith_tags[64];
+static uint64_t           g_jit_prof_send_miss = 0;
+static uint64_t           g_jit_prof_exec_method = 0;
+static uint64_t           g_jit_prof_call_prim = 0;
+static uint64_t           g_jit_prof_call_prim_quick = 0;
+static uint64_t           g_jit_prof_return_miss = 0;
+
+static void  llvmir_jit_prof_record_prim(Oop sel, Oop callee_m, sqIntptr_t pf, uint32_t nargs, int from_pic);
+static void  llvmir_jit_prof_record_pic_cat(int cat);
+static void  llvmir_jit_prof_record_decline(const char *reason, uint32_t op);
+
 static void *llvmir_jit_lookup_code(Oop m);
 static void  llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile);
 static void  llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip);
 static void  llvmir_jit_flush_all(void);
 static void  llvmir_jit_on_scavenge(void);
+static uint64_t           g_jit_seen_bloom[1024] __attribute__((aligned(64)));
+static inline void
+llvmir_jit_mark_seen(Oop m)
+{
+    uint64_t k = (uint64_t)m >> 4;
+    uint32_t b1 = (uint32_t)(k & 65535ULL);
+    uint32_t b2 = (uint32_t)(((k * 2654435761ULL) >> 16) & 65535ULL);
+    g_jit_seen_bloom[b1 >> 6] |= (1ULL << (b1 & 63U));
+    g_jit_seen_bloom[b2 >> 6] |= (1ULL << (b2 & 63U));
+}
+static inline int
+llvmir_jit_maybe_seen(Oop m)
+{
+    uint64_t k = (uint64_t)m >> 4;
+    uint32_t b1 = (uint32_t)(k & 65535ULL);
+    uint32_t b2 = (uint32_t)(((k * 2654435761ULL) >> 16) & 65535ULL);
+    return (((g_jit_seen_bloom[b1 >> 6] >> (b1 & 63U))
+             & (g_jit_seen_bloom[b2 >> 6] >> (b2 & 63U))) & 1ULL) != 0;
+}
 static void  llvmir_jit_flush_method(sqInt methodOop);
+static void  llvmir_jit_flush_method_on_write(sqInt methodOop);
 static void  llvmir_jit_flush_selector(sqInt selectorOop);
+static void
+llvmir_jit_record_fast_class(sqIntptr_t *e, usqInt m)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!GIV(specialObjectsOop)) return;
+    /* All standard Array/ByteString/ByteArray/ByteSymbol/Object/Character methods live in
+     * OldSpace/PermSpace; never promote a NewSpace method into fast-class caches (closes
+     * any scavenge-movement + Bloom-filter invalidation window!). */
+    if (OOP_IS_PTR((Oop)m)
+        && m >= GIV(memoryMap)->newSpaceStart
+        && m < GIV(memoryMap)->newSpaceEnd) {
+        return;
+    }
+    Oop spls = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8U + SpecialSelectors * 8U));
+    if (!OOP_IS_PTR(spls)) return;
+    Oop sel = (Oop)e[MethodCacheSelector];
+    uint32_t cls = (uint32_t)e[MethodCacheClass];
+    sqIntptr_t pf = e[MethodCachePrimFunction];
+    uint32_t *w = (uint32_t *)e;
+    Oop sel_at    = *(Oop *)((char *)(uintptr_t)spls + 8U + 16U * 16U);
+    Oop sel_atput = *(Oop *)((char *)(uintptr_t)spls + 8U + 17U * 16U);
+    Oop sel_size  = *(Oop *)((char *)(uintptr_t)spls + 8U + 18U * 16U);
+    Oop sel_eq    = *(Oop *)((char *)(uintptr_t)spls + 8U + 6U  * 16U);
+    if (sel == sel_at) {
+        if (cls == SPUR_CLASS_ARRAY_IDX && pf == (sqIntptr_t)primitiveAt)
+            g_jit_fc_arr_at = SPUR_CLASS_ARRAY_IDX;
+        else if (cls == SPUR_CLASS_BYTESTRING_IDX && pf == (sqIntptr_t)primitiveStringAt)
+            g_jit_fc_bstr_at = SPUR_CLASS_BYTESTRING_IDX;
+        else if (cls == SPUR_CLASS_BYTEARRAY_IDX && pf == (sqIntptr_t)primitiveAt)
+            g_jit_fc_barr_at = SPUR_CLASS_BYTEARRAY_IDX;
+    } else if (sel == sel_atput) {
+        if (cls == SPUR_CLASS_ARRAY_IDX && pf == (sqIntptr_t)primitiveAtPut)
+            g_jit_fc_arr_ap = SPUR_CLASS_ARRAY_IDX;
+        else if (cls == SPUR_CLASS_BYTESTRING_IDX && pf == (sqIntptr_t)primitiveStringAtPut)
+            g_jit_fc_bstr_ap = SPUR_CLASS_BYTESTRING_IDX;
+        else if (cls == SPUR_CLASS_BYTEARRAY_IDX && pf == (sqIntptr_t)primitiveAtPut)
+            g_jit_fc_barr_ap = SPUR_CLASS_BYTEARRAY_IDX;
+    } else if (sel == sel_size) {
+        if (cls == SPUR_CLASS_BYTEARRAY_IDX && pf == (sqIntptr_t)primitiveSize)
+            g_jit_fc_barr_sz = SPUR_CLASS_BYTEARRAY_IDX;
+    } else if (sel == sel_eq) {
+        if (cls == 2U && pf == (sqIntptr_t)primitiveIdentical) {
+            g_jit_fc_char_eq = 1U;
+            g_jit_eq_ident_cls[2] = 2U;
+        } else if (cls != 0U && cls != SPUR_FWD_PUN && cls != SPUR_CLASS_FLOAT_IDX) {
+            if (pf == (sqIntptr_t)primitiveIdentical) {
+                g_jit_eq_ident_cls[cls & 255U] = cls;
+            } else if (pf == 0 && w[11] == 0U && ((w[12] >> 8) & 255U) == 1U && OOP_IS_PTR(m)) {
+                uint32_t mfmt = (uint32_t)(((usqInt)longAt(m) >> 24) & 31U);
+                uint64_t mns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)m + 7);
+                if (mns == 255ULL) mns = (*(uint64_t *)((char *)(uintptr_t)m - 8)) & 0x00FFFFFFFFFFFFFFULL;
+                uint64_t mbytes = 8ULL + mns * 8ULL - (uint64_t)(mfmt & 7U);
+                uint32_t bcs = w[10];
+                if (mbytes >= (uint64_t)bcs + 4ULL) {
+                    const uint8_t *bc = (const uint8_t *)(uintptr_t)m + bcs;
+                    /* Exact Object>>= (`^ self == anObject`): [76, 64, 118, 92] */
+                    if (bc[0] == 76U && bc[1] == 64U && bc[2] == 118U && bc[3] == 92U) {
+                        g_jit_eq_ident_cls[cls & 255U] = cls;
+                    } else if (OOP_IS_PTR(sel)
+                               && cls == ((*(uint32_t *)(uintptr_t)sel) & SPUR_CLASS_INDEX_MASK)
+                               && mbytes >= (uint64_t)bcs + 14ULL
+                               && bc[0] == 76U && bc[1] == 64U && bc[2] == 118U
+                               && bc[3] == 192U && bc[4] == 89U && bc[5] == 79U && bc[6] == 216U) {
+                        /* Exact ByteSymbol>>= fast prefix:
+                         * self == aSymbol ifTrue: [^true]. self class == aSymbol class ifTrue: [^false]. */
+                        Oop sel_cls = *(Oop *)((char *)(uintptr_t)spls + 8U + 23U * 16U);
+                        Oop lit0 = *(Oop *)((char *)(uintptr_t)m + 16U);
+                        int ok_cls_chk =
+                            (bc[7] == 76U && bc[8] == 119U && bc[9] == 64U && bc[10] == 119U
+                             && bc[11] == 118U && bc[12] == 192U && bc[13] == 90U)
+                            || (bc[7] == 76U && bc[8] == 128U && bc[9] == 64U && bc[10] == 128U
+                                && bc[11] == 118U && bc[12] == 192U && bc[13] == 90U
+                                && lit0 == sel_cls);
+                        if (ok_cls_chk) {
+                            g_jit_fc_bsym_eq = cls;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void
+llvmir_jit_promote_mc(Oop sel, uint32_t cls)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!cls || cls == SPUR_FWD_PUN) return;
+    uint32_t h = LLVMIR_MCHASH((uint32_t)sel, cls);
+    for (int p = 0; p < 3; p++) {
+        sqIntptr_t *e = &GIV(methodCache)[(h >> p) & MethodCacheMask];
+        if ((Oop)e[MethodCacheSelector] == sel && (uint32_t)e[MethodCacheClass] == cls) {
+            llvmir_jit_record_fast_class(e, (usqInt)e[MethodCacheMethod]);
+            return;
+        }
+    }
+}
 #endif
 
 /* =========================================================================
@@ -179,6 +348,7 @@ static void  llvmir_jit_flush_selector(sqInt selectorOop);
 static void
 llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
 {
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
     uint32_t *w = (uint32_t *)e;
     uint32_t nn = 255, na = 0, nt;
     usqInt hd = 0;
@@ -203,6 +373,10 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
         e[7] = 0;
         w[13] = 0;
     }
+    /* Reflectivity-safe fast-class verification: populated ONLY when methodCache
+     * confirms the standard primitive or exact bytecode; cleared on every flush/become! */
+    llvmir_jit_mark_seen((Oop)m);
+    llvmir_jit_record_fast_class(e, (usqInt)m);
 #endif
 }
 
@@ -250,9 +424,21 @@ llvmir_sync_hot_state(LLVMIRHotState *st)
     st->primAtPut         = (int64_t)(intptr_t)primitiveAtPut;
     st->primStringAtPut   = (int64_t)(intptr_t)primitiveStringAtPut;
 #ifdef LLVM_IR_JIT
-    st->retMap            = g_jit_ret_map;
-    st->jitMethodTable    = g_jit_mtbl;
-    st->blockCounters     = g_jit_blk_cnts;
+    st->retMap                 = g_jit_ret_map;
+    st->jitMethodTable         = g_jit_mtbl;
+    st->blockCounters          = g_jit_blk_cnts;
+    st->arrayAtClassIdx        = g_jit_fc_arr_at;
+    st->byteStringAtClassIdx   = g_jit_fc_bstr_at;
+    st->byteArrayAtClassIdx    = g_jit_fc_barr_at;
+    st->arrayAtPutClassIdx     = g_jit_fc_arr_ap;
+    st->byteStringAtPutClassIdx = g_jit_fc_bstr_ap;
+    st->byteArrayAtPutClassIdx = g_jit_fc_barr_ap;
+    st->eqIdentClasses         = g_jit_eq_ident_cls;
+    st->byteSymbolEqClassIdx   = g_jit_fc_bsym_eq;
+    st->byteArraySizeClassIdx  = g_jit_fc_barr_sz;
+    st->charEqIsIdent          = g_jit_fc_char_eq;
+    st->primSize               = (int64_t)(intptr_t)primitiveSize;
+    st->primNewWithArg         = (int64_t)(intptr_t)primitiveNewWithArg;
 #endif
 }
 
@@ -299,11 +485,37 @@ void
 llvmir_rt_generic(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+#ifdef LLVM_IR_JIT
+    unsigned char op_before = (unsigned char)(*arg_ip);
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_generic_op[op_before]++;
+    }
+#endif
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
     GIV(stackPointer)       = arg_sp;
     GIV(method)             = (usqInt)arg_method;
     interpretGeneric(LLVMIR_HE_DISPATCH, 0);
+#ifdef LLVM_IR_JIT
+    if ((op_before == 112U || op_before == 113U || op_before == 114U) && GIV(framePointer) == arg_fp) {
+        /* commonAt/commonAtPut/bytecodePrimSize just ran without switching frames; promote verified
+         * Array/ByteString/ByteArray classIndex from methodCache into fast-class slots. */
+        Oop ssel = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8 + SpecialSelectors * 8));
+        uint32_t sidx = (op_before == 112U) ? 16U : ((op_before == 113U) ? 17U : 18U);
+        Oop sel = *(Oop *)((char *)(uintptr_t)ssel + 8 + (size_t)sidx * 16U);
+        if (op_before == 112U) {
+            if (g_jit_fc_arr_at  == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_ARRAY_IDX);
+            if (g_jit_fc_bstr_at == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_BYTESTRING_IDX);
+            if (g_jit_fc_barr_at == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_BYTEARRAY_IDX);
+        } else if (op_before == 113U) {
+            if (g_jit_fc_arr_ap  == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_ARRAY_IDX);
+            if (g_jit_fc_bstr_ap == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_BYTESTRING_IDX);
+            if (g_jit_fc_barr_ap == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_BYTEARRAY_IDX);
+        } else {
+            if (g_jit_fc_barr_sz == 0xFFFFFFFFU) llvmir_jit_promote_mc(sel, SPUR_CLASS_BYTEARRAY_IDX);
+        }
+    }
+#endif
     llvmir_write_out_state(st, 0);
 }
 
@@ -312,6 +524,11 @@ llvmir_rt_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp
                     Oop arg_selector, uint32_t arg_class_tag, uint32_t arg_nargs)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+#ifdef LLVM_IR_JIT
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_send_miss++;
+    }
+#endif
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
     GIV(stackPointer)       = arg_sp;
@@ -327,6 +544,11 @@ llvmir_rt_exec_method(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_
                       sqIntptr_t *arg_mc_entry, uint32_t arg_nargs)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+#ifdef LLVM_IR_JIT
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_exec_method++;
+    }
+#endif
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
     GIV(stackPointer)       = arg_sp;
@@ -349,6 +571,14 @@ llvmir_rt_call_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp
     st->jitOutEntry = NULL;
 #endif
     sqIntptr_t pf = arg_mc_entry[MethodCachePrimFunction];
+#ifdef LLVM_IR_JIT
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_call_prim++;
+        if (pf <= MaxQuickPrimitiveIndex) g_jit_prof_call_prim_quick++;
+        llvmir_jit_prof_record_prim((Oop)arg_mc_entry[MethodCacheSelector],
+                                    (Oop)arg_mc_entry[MethodCacheMethod], pf, arg_nargs, 0);
+    }
+#endif
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
     GIV(stackPointer)       = arg_sp;
@@ -445,6 +675,12 @@ llvmir_rt_arith_mixed(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_
     uint32_t op = (uint32_t)(unsigned char)(*arg_ip);
     Oop r = *(Oop *)(arg_sp + 8);
     Oop a = *(Oop *)arg_sp;
+#ifdef LLVM_IR_JIT
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_arith_op[op]++;
+        g_jit_prof_arith_tags[(((uint32_t)r & 7U) << 3) | ((uint32_t)a & 7U)]++;
+    }
+#endif
     double x, y;
     uint32_t t;
 
@@ -524,7 +760,18 @@ fallback_send: {
     GIV(messageSelector)    = (sqInt)sel;
     GIV(argumentCount)      = 1;
     interpretGeneric(LLVMIR_HE_SEND, (sqInt)class_tag);
+#ifdef LLVM_IR_JIT
+    if (op == 102U) {
+        llvmir_jit_promote_mc(sel, class_tag);
+    }
+#endif
     llvmir_write_out_state(st, 0);
+#ifdef LLVM_IR_JIT
+    if (st->out_fp != arg_fp) {
+        llvmir_jit_try_osr(st, 0);
+        if (st->jitOutEntry) return 2;
+    }
+#endif
     return 0;
 }
 

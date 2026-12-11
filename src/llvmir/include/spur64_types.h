@@ -51,6 +51,7 @@ typedef uint64_t UOop;
 #define SPUR_CLASS_FLOAT_IDX         34U
 #define SPUR_CLASS_CONTEXT_IDX       36U
 #define SPUR_CLASS_FULL_CLOSURE_IDX  38U
+#define SPUR_CLASS_BYTEARRAY_IDX     50U
 #define SPUR_CLASS_ARRAY_IDX         51U
 #define SPUR_CLASS_BYTESTRING_IDX    52U
 
@@ -99,17 +100,17 @@ typedef uint64_t UOop;
 #define LLVMIR_MC_OFF_JITENTRY       56  /* void *:   Pass 2 JIT native entry (or NULL) */
 
 /* =========================================================================
- * Pass 2 Copy-and-Patch JIT Structures (2-way PIC, ReturnMap, MethodTable)
+ * Pass 2 Copy-and-Patch JIT Structures (4-way PIC, ReturnMap, MethodTable)
  * ========================================================================= */
-#define LLVMIR_PIC_WAYS              2U
+#define LLVMIR_PIC_WAYS              4U
 #define LLVMIR_PIC_META_QUICK        254U
-#define LLVMIR_RETMAP_BITS           13U
-#define LLVMIR_RETMAP_SIZE           (1U << LLVMIR_RETMAP_BITS) /* 8192 entries = 128 KB */
+#define LLVMIR_RETMAP_BITS           15U
+#define LLVMIR_RETMAP_SIZE           (1U << LLVMIR_RETMAP_BITS) /* 32768 entries = 512 KB */
 #define LLVMIR_RETMAP_MASK           (LLVMIR_RETMAP_SIZE - 1U)
-#define LLVMIR_JIT_MTBL_BITS         12U
-#define LLVMIR_JIT_MTBL_SIZE         (1U << LLVMIR_JIT_MTBL_BITS) /* 4096 entries = 64 KB */
+#define LLVMIR_JIT_MTBL_BITS         14U
+#define LLVMIR_JIT_MTBL_SIZE         (1U << LLVMIR_JIT_MTBL_BITS) /* 16384 entries = 256 KB */
 #define LLVMIR_JIT_MTBL_MASK         (LLVMIR_JIT_MTBL_SIZE - 1U)
-#define LLVMIR_BLK_CNT_SIZE          1024U
+#define LLVMIR_BLK_CNT_SIZE          4096U
 #define LLVMIR_BLK_CNT_MASK          (LLVMIR_BLK_CNT_SIZE - 1U)
 #define LLVMIR_JIT_THRESHOLD         16
 
@@ -117,12 +118,12 @@ typedef struct LLVMIRPicSlot {
     uint32_t class_tag;      /*  0: 0 = empty; Spur classIndex (1..0x3FFFFF) */
     uint32_t meta;           /*  4: [0..7]=numNils (254=quickPrim), [8..15]=nargs, [16..31]=ipOff/qPrim */
     Oop      callee_method;  /*  8: callee CompiledMethod oop */
-    void    *target_entry;   /* 16: JIT native entry or llvmir_jit_callee_tierup_stub */
-    uint64_t reserved;       /* 24: pad to 32 bytes (2 slots = 1 cache line) */
+    void    *target_entry;   /* 16: JIT native entry or RSB prim/block/quick stub */
+    uint64_t reserved;       /* 24: pad to 32 bytes (4 slots = 2 cache lines) */
 } LLVMIRPicSlot;
 
 typedef struct LLVMIRPic {
-    LLVMIRPicSlot ways[LLVMIR_PIC_WAYS]; /* 64 bytes */
+    LLVMIRPicSlot ways[LLVMIR_PIC_WAYS]; /* 128 bytes */
 } LLVMIRPic;
 
 typedef struct LLVMIRRetMapEntry {
@@ -212,6 +213,20 @@ typedef struct LLVMIRHotState {
     uint32_t           *blockCounters;  /* 272 */
     uint64_t            jitBaseRsp;     /* 280: exact VM-CC base stack pointer (rsp/sp) for hardware RSB call/ret */
     uint64_t            jitBaseLr;      /* 288: AArch64 saved x30 return address into trampoline (unused on x86-64) */
+    /* Reflectivity-safe ClassIndex fast-path cache (0xFFFFFFFFU when invalidated!) */
+    uint32_t            arrayAtClassIdx;        /* 296 */
+    uint32_t            byteStringAtClassIdx;   /* 300 */
+    uint32_t            byteArrayAtClassIdx;    /* 304 */
+    uint32_t            arrayAtPutClassIdx;     /* 308 */
+    uint32_t            byteStringAtPutClassIdx;/* 312 */
+    uint32_t            byteArrayAtPutClassIdx; /* 316 */
+    uint32_t           *eqIdentClasses;         /* 320: 256-entry direct-mapped #= -> == classTag table */
+    uint32_t            byteSymbolEqClassIdx;   /* 328: verified ByteSymbol>>= classTag (0xFFFFFFFF if invalid) */
+    uint32_t            byteArraySizeClassIdx;  /* 332: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
+    uint32_t            charEqIsIdent;          /* 336: 1 if Character>>= verified as prim 110 */
+    uint32_t            padFastCls;             /* 340 */
+    int64_t             primSize;               /* 344: &primitiveSize */
+    int64_t             primNewWithArg;         /* 352: &primitiveNewWithArg */
 #endif
 } LLVMIRHotState;
 

@@ -210,8 +210,8 @@ def main() -> None:
     if jit_mode:
         tail = (
             tail[:pj]
-            + "\n\tif (_index == 1) llvmirRefillMethodCache();"
-            + "\n\tllvmir_jit_flush_method(_thisReceiver);"
+            + "\n\tif (_index == 1 && llvmir_jit_maybe_seen((Oop)_thisReceiver)) llvmirRefillMethodCache();"
+            + "\n\tllvmir_jit_flush_method_on_write(_thisReceiver);"
             + tail[pj:]
         )
     else:
@@ -273,7 +273,7 @@ def main() -> None:
         atxt = rewrite_in(
             atxt,
             "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {",
-            "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method(_rcvr);",
+            "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method_on_write(_rcvr);",
             1,
             "JIT primitiveAtPut compiledMethod guard",
         )
@@ -288,7 +288,7 @@ def main() -> None:
         satxt = rewrite_in(
             satxt,
             "if (!GIV(primFailCode)) {\n\t\t/* begin pop:thenPush: */",
-            "if (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method(_rcvr);\n\t\t/* begin pop:thenPush: */",
+            "if (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method_on_write(_rcvr);\n\t\t/* begin pop:thenPush: */",
             1,
             "JIT primitiveStringAtPut compiledMethod guard",
         )
@@ -297,7 +297,7 @@ def main() -> None:
         body = rewrite_in(
             body,
             "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {",
-            "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {\n\t\t\t\t\t\t\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method(_rcvr);",
+            "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {\n\t\t\t\t\t\t\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method_on_write(_rcvr);",
             1,
             "JIT bytecodePrimAtPut compiledMethod guard",
         )

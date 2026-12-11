@@ -77,6 +77,9 @@ HOLE_ENUM = {
     "__vm_hole_thunk_caller_return":      "HOLE_THUNK_CALLER_RETURN",
     "__vm_hole_thunk_return_miss":        "HOLE_THUNK_RETURN_MISS",
     "__vm_hole_thunk_pic_miss":           "HOLE_THUNK_PIC_MISS",
+    "__vm_hole_thunk_mega_send_0":        "HOLE_THUNK_MEGA_SEND_0",
+    "__vm_hole_thunk_mega_send_1":        "HOLE_THUNK_MEGA_SEND_1",
+    "__vm_hole_thunk_mega_send_2":        "HOLE_THUNK_MEGA_SEND_2",
     "__vm_hole_send_0":                   "HOLE_SEND_0",
     "__vm_hole_send_1":                   "HOLE_SEND_1",
     "__vm_hole_send_2":                   "HOLE_SEND_2",
@@ -128,8 +131,11 @@ def is_cold_companion_stencil(name: str) -> bool:
     next unrelated cold stencil instead of returning to ins->code_end!)."""
     return (
         name.endswith("_cold")
+        or name.endswith("_cold_s0")
+        or name.endswith("_cold_s1")
         or name in COLD_COMPANION_EXACT
         or name.startswith("stencil_jit_return_slow_")
+        or name.startswith("stencil_jit_return_block_slow_")
         or name.startswith("stencil_jit_cold_fallback_")
     )
 
@@ -512,6 +518,7 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
     insns: List[Tuple[int, str, str, str]] = []
 
     x18_re = re.compile(r"\b[xw]18\b")
+    x29_re = re.compile(r"\b(?:[xw]29|fp)\b")
     x30_re = re.compile(r"\b(?:[xw]30|lr)\b")
     sp_re = re.compile(r"\bw?sp\b")
     mov_from_sp_re = re.compile(r"^x\d+,\s*sp$")
@@ -530,7 +537,22 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
             return
         st = by_name[cur_name]
         sz = len(st.code)
-        is_pic = cur_name.startswith("stencil_send_pic")
+        is_pic = (
+            cur_name.startswith("stencil_send_pic")
+            or cur_name in (
+                "stencil_send_at_cold_s1",
+                "stencil_send_at_put_cold_s1",
+                "stencil_send_at_put_pop_cold_s1",
+                "stencil_send_size_cold_s0",
+                "stencil_send_size_cold_s1",
+                "stencil_send_eq_cold_s0",
+                "stencil_send_eq_cold_s1",
+                "stencil_fused_eq_jfalse_cold_s0",
+                "stencil_fused_eq_jfalse_cold_s1",
+                "stencil_fused_eq_jtrue_cold_s0",
+                "stencil_fused_eq_jtrue_cold_s1",
+            )
+        )
         is_ret_st = cur_name.startswith("stencil_return_")
 
         str_x30_idxs: List[int] = []
@@ -543,6 +565,10 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
             if x18_re.search(ops):
                 raise ValueError(
                     f"Darwin x18 safety violation in AArch64 stencil '{cur_name}': {line.strip()}"
+                )
+            if x29_re.search(ops):
+                raise ValueError(
+                    f"AArch64 x29 frame-pointer violation in stencil '{cur_name}': {line.strip()}"
                 )
             if not is_ret_st and mnem.startswith("ret"):
                 raise ValueError(
@@ -617,7 +643,7 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
                         f"RSB shrink-wrap violation in AArch64 stencil '{cur_name}': branch inside [str x30..ldr x30]: {line.strip()}"
                     )
 
-            if not cur_name.endswith("_cold"):
+            if not (cur_name.endswith("_cold") or "_cold_s" in cur_name):
                 # Hot send_pic*: must have a HOLE_COLD miss branch strictly before str x30,
                 # and ldr x30 MUST be the final instruction so ReturnMap's code_end skips it!
                 if not any(off < s_addr for off in cold_rel_offs):
@@ -630,8 +656,8 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
                         f"is not final instruction (size={sz})"
                     )
             else:
-                # Cold send_pic*_cold: must have a conditional branch strictly before str x30
-                # jumping past ldr x30 into the miss/thunk_pic_miss block!
+                # Cold send_pic*_cold / send_{at,at_put,size}_cold_s*: must have a conditional branch
+                # strictly before str x30 bypassing [s_addr, l_addr] to the miss/fallback block!
                 has_miss_br = False
                 for addr, mnem, ops, _ in active_insns[:s_i]:
                     if is_cond_branch(mnem):
@@ -641,7 +667,7 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
                             break
                 if not has_miss_br:
                     raise ValueError(
-                        f"RSB shrink-wrap violation in cold AArch64 stencil '{cur_name}': missing Way-1 miss branch before str x30"
+                        f"RSB shrink-wrap violation in cold AArch64 stencil '{cur_name}': missing miss/fallback branch before str x30"
                     )
 
     sym_re = re.compile(r"^[0-9a-f]+ <(stencil_[^>]+)>:")

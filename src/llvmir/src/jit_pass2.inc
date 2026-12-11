@@ -69,13 +69,61 @@ extern void llvmir_closure_0(void);
 extern void llvmir_closure_1(void);
 extern void * const llvmir_jit_quick_stubs[40];
 
+/* Direct hardware-RSB PIC primitive & FullBlockClosure stubs (interp_pass1.o) */
+extern void llvmir_jit_prim_fallback_0(void);
+extern void llvmir_jit_prim_fallback_1(void);
+extern void llvmir_jit_prim_fallback_2(void);
+extern void llvmir_jit_prim_fallback_3(void);
+extern void llvmir_jit_prim_fallback_4(void);
+extern void llvmir_jit_prim_class(void);
+extern void llvmir_jit_prim_as_float(void);
+extern void llvmir_jit_prim_hash_multiply(void);
+extern void llvmir_jit_prim_imm_as_int(void);
+extern void llvmir_jit_prim_id_hash(void);
+extern void llvmir_jit_prim_size(void);
+extern void llvmir_jit_prim_basic_new(void);
+extern void llvmir_jit_prim_bitxor(void);
+extern void llvmir_jit_prim_bitand(void);
+extern void llvmir_jit_prim_bitor(void);
+extern void llvmir_jit_prim_bitshift(void);
+extern void llvmir_jit_prim_add(void);
+extern void llvmir_jit_prim_sub(void);
+extern void llvmir_jit_prim_mul(void);
+extern void llvmir_jit_prim_mod(void);
+extern void llvmir_jit_prim_intdiv(void);
+extern void llvmir_jit_prim_lt(void);
+extern void llvmir_jit_prim_gt(void);
+extern void llvmir_jit_prim_le(void);
+extern void llvmir_jit_prim_ge(void);
+extern void llvmir_jit_prim_eq(void);
+extern void llvmir_jit_prim_ne(void);
+extern void llvmir_jit_prim_basic_new_arg(void);
+extern void llvmir_jit_prim_as_char(void);
+extern void llvmir_jit_prim_identical(void);
+extern void llvmir_jit_prim_not_identical(void);
+extern void llvmir_jit_prim_at(void);
+extern void llvmir_jit_prim_string_at(void);
+extern void llvmir_jit_prim_object_at(void);
+extern void llvmir_jit_prim_string_compare(void);
+extern void llvmir_jit_prim_at_put(void);
+extern void llvmir_jit_prim_string_at_put(void);
+extern void llvmir_jit_prim_string_hash(void);
+extern void llvmir_jit_prim_index_of_ascii(void);
+extern void llvmir_jit_prim_string_replace(void);
+extern void llvmir_jit_pic_block_0(void);
+extern void llvmir_jit_pic_block_1(void);
+extern void llvmir_jit_pic_block_2(void);
+extern void llvmir_jit_mega_send_0(void);
+extern void llvmir_jit_mega_send_1(void);
+extern void llvmir_jit_mega_send_2(void);
+
 /* =========================================================================
- * W^X Slab Arena & Metadata Tables
+ * W^X Slab Arena & Metadata Tables (demand-paged: untouched pages use 0 RSS)
  * ========================================================================= */
-#define LLVMIR_JIT_CODE_BYTES   (4U * 1024U * 1024U)
-#define LLVMIR_JIT_DATA_BYTES   (4U * 1024U * 1024U)
-#define LLVMIR_JIT_MAX_METHODS  4096U
-#define LLVMIR_JIT_MHASH_SIZE   8192U
+#define LLVMIR_JIT_CODE_BYTES   (16U * 1024U * 1024U)
+#define LLVMIR_JIT_DATA_BYTES   (8U  * 1024U * 1024U)
+#define LLVMIR_JIT_MAX_METHODS  16384U
+#define LLVMIR_JIT_MHASH_SIZE   32768U
 #define LLVMIR_JIT_MHASH_MASK   (LLVMIR_JIT_MHASH_SIZE - 1U)
 #define LLVMIR_JIT_MAX_BC       2048U
 #define LLVMIR_JIT_MAX_INSNS    1024U
@@ -95,6 +143,9 @@ enum {
     LLVMIR_TH_CALLER_RETURN,
     LLVMIR_TH_RETURN_MISS,
     LLVMIR_TH_PIC_MISS,
+    LLVMIR_TH_MEGA_SEND_0,
+    LLVMIR_TH_MEGA_SEND_1,
+    LLVMIR_TH_MEGA_SEND_2,
     LLVMIR_TH_SEND_0,
     LLVMIR_TH_SEND_1,
     LLVMIR_TH_SEND_2,
@@ -126,10 +177,11 @@ typedef struct LLVMIRJitMethod {
     LLVMIRPic        *pics;
 } LLVMIRJitMethod;
 
-#define LLVMIR_JIT_MAX_PENDING_PICS 1024U
+#define LLVMIR_JIT_MAX_PENDING_PICS 4096U
 static LLVMIRPicSlot *g_jit_pending_pics[LLVMIR_JIT_MAX_PENDING_PICS];
 static uint32_t       g_jit_pending_pic_cnt = 0;
 static uint8_t        g_jit_pending_pic_overflow = 0;
+static uint32_t       g_jit_pic_evict_rr = 0;
 
 static uint8_t  *g_jit_code_base = NULL;
 static uint8_t  *g_jit_data_base = NULL;
@@ -157,6 +209,142 @@ static uint64_t g_jit_stat_pic_misses = 0;
 static uint64_t g_jit_stat_osr_entries = 0;
 static uint32_t g_jit_lat_samples[LLVMIR_JIT_LAT_SAMPLES];
 static uint32_t g_jit_lat_count = 0;
+
+/* Detailed opt-in profiler (active ONLY when LLVMIR_JIT_STATS=2; zero overhead otherwise) */
+enum {
+    LLVMIR_PCAT_PURE_FILL = 0,
+    LLVMIR_PCAT_PURE_POLY,
+    LLVMIR_PCAT_QUICK_LE295,
+    LLVMIR_PCAT_QUICK_GT295,
+    LLVMIR_PCAT_C_PRIM,
+    LLVMIR_PCAT_MC_MISS,
+    LLVMIR_PCAT_COUNT
+};
+static uint64_t g_jit_prof_pic_cat[LLVMIR_PCAT_COUNT];
+
+typedef struct {
+    char       sel[48];
+    uint32_t   prim_idx;
+    uint32_t   nargs;
+    sqIntptr_t pf;
+    uint64_t   pic_hits;
+    uint64_t   call_hits;
+} LLVMIRProfPrimEntry;
+
+#define LLVMIR_PROF_MAX_PRIMS 512U
+static LLVMIRProfPrimEntry g_jit_prof_prims[LLVMIR_PROF_MAX_PRIMS];
+static uint32_t            g_jit_prof_prim_cnt = 0;
+
+typedef struct {
+    const char *reason;
+    uint32_t    op;
+    uint64_t    count;
+} LLVMIRProfDeclineEntry;
+
+#define LLVMIR_PROF_MAX_DECLINES 64U
+static LLVMIRProfDeclineEntry g_jit_prof_declines[LLVMIR_PROF_MAX_DECLINES];
+static uint32_t               g_jit_prof_decline_cnt = 0;
+
+static void
+llvmir_copy_symbol_name(Oop sel, char *dst, size_t cap)
+{
+    if (!OOP_IS_PTR(sel)) {
+        snprintf(dst, cap, "<imm:%lld>", (long long)sel);
+        return;
+    }
+    uint32_t h = *(uint32_t *)(uintptr_t)sel;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 16U || fmt > 23U) {
+        snprintf(dst, cap, "<fmt:%u>", fmt);
+        return;
+    }
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)sel + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)sel - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    uint64_t blen = ns * 8ULL - (uint64_t)(fmt & 7U);
+    if (blen >= cap) blen = cap - 1U;
+    memcpy(dst, (const char *)(uintptr_t)sel + 8, (size_t)blen);
+    dst[blen] = '\0';
+}
+
+static uint32_t
+llvmir_extract_prim_index(Oop callee_m, sqIntptr_t pf)
+{
+    if (pf > 0 && pf <= MaxQuickPrimitiveIndex) return (uint32_t)pf;
+    if (!OOP_IS_PTR(callee_m)) return 0U;
+    uint64_t hd = *(uint64_t *)((char *)(uintptr_t)callee_m + 8);
+    if (!(hd & SPUR_METHOD_HAS_PRIM_FLAG)) return 0U;
+    uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
+    const uint8_t *bc = (const uint8_t *)(uintptr_t)callee_m + bc_start;
+    if (bc[0] == 248U) {
+        return (uint32_t)bc[1] | ((uint32_t)bc[2] << 8);
+    }
+    return 0U;
+}
+
+static void
+llvmir_jit_prof_record_pic_cat(int cat)
+{
+    if (cat >= 0 && cat < LLVMIR_PCAT_COUNT) g_jit_prof_pic_cat[cat]++;
+}
+
+static void
+llvmir_jit_prof_record_prim(Oop sel, Oop callee_m, sqIntptr_t pf, uint32_t nargs, int from_pic)
+{
+    char sbuf[48];
+    llvmir_copy_symbol_name(sel, sbuf, sizeof(sbuf));
+    uint32_t pidx = llvmir_extract_prim_index(callee_m, pf);
+    for (uint32_t i = 0; i < g_jit_prof_prim_cnt; i++) {
+        if (g_jit_prof_prims[i].pf == pf
+            && g_jit_prof_prims[i].prim_idx == pidx
+            && g_jit_prof_prims[i].nargs == nargs
+            && strcmp(g_jit_prof_prims[i].sel, sbuf) == 0) {
+            if (from_pic) g_jit_prof_prims[i].pic_hits++;
+            else          g_jit_prof_prims[i].call_hits++;
+            return;
+        }
+    }
+    if (g_jit_prof_prim_cnt < LLVMIR_PROF_MAX_PRIMS) {
+        LLVMIRProfPrimEntry *e = &g_jit_prof_prims[g_jit_prof_prim_cnt++];
+        memcpy(e->sel, sbuf, sizeof(e->sel));
+        e->prim_idx  = pidx;
+        e->nargs     = nargs;
+        e->pf        = pf;
+        e->pic_hits  = from_pic ? 1ULL : 0ULL;
+        e->call_hits = from_pic ? 0ULL : 1ULL;
+    }
+}
+
+static void
+llvmir_jit_prof_record_decline(const char *reason, uint32_t op)
+{
+    if (!g_jit_prof_enabled) return;
+    for (uint32_t i = 0; i < g_jit_prof_decline_cnt; i++) {
+        if (g_jit_prof_declines[i].op == op && strcmp(g_jit_prof_declines[i].reason, reason) == 0) {
+            g_jit_prof_declines[i].count++;
+            return;
+        }
+    }
+    if (g_jit_prof_decline_cnt < LLVMIR_PROF_MAX_DECLINES) {
+        g_jit_prof_declines[g_jit_prof_decline_cnt].reason = reason;
+        g_jit_prof_declines[g_jit_prof_decline_cnt].op     = op;
+        g_jit_prof_declines[g_jit_prof_decline_cnt].count  = 1ULL;
+        g_jit_prof_decline_cnt++;
+    }
+}
+
+static int
+llvmir_cmp_prof_prim(const void *a, const void *b)
+{
+    const LLVMIRProfPrimEntry *x = (const LLVMIRProfPrimEntry *)a;
+    const LLVMIRProfPrimEntry *y = (const LLVMIRProfPrimEntry *)b;
+    uint64_t tx = x->pic_hits + x->call_hits;
+    uint64_t ty = y->pic_hits + y->call_hits;
+    if (ty > tx) return 1;
+    if (ty < tx) return -1;
+    return 0;
+}
 
 static int
 llvmir_cmp_u32(const void *a, const void *b)
@@ -190,6 +378,70 @@ llvmir_jit_print_stats(void)
         (unsigned long long)g_jit_stat_osr_entries,
         (unsigned long long)g_jit_stat_flushes,
         (unsigned long long)g_jit_stat_scav_scans);
+    if (!g_jit_prof_enabled) return;
+    fprintf(stderr,
+        "  [PROF] pic_miss breakdown: pure_fill=%llu pure_poly=%llu quick<=295=%llu quick>295=%llu c_prim=%llu mc_miss=%llu\n",
+        (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_PURE_FILL],
+        (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_PURE_POLY],
+        (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_QUICK_LE295],
+        (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_QUICK_GT295],
+        (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_C_PRIM],
+        (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_MC_MISS]);
+    fprintf(stderr,
+        "  [PROF] rt_calls: send_miss=%llu exec_method=%llu call_prim=%llu (quick=%llu) return_miss=%llu\n",
+        (unsigned long long)g_jit_prof_send_miss,
+        (unsigned long long)g_jit_prof_exec_method,
+        (unsigned long long)g_jit_prof_call_prim,
+        (unsigned long long)g_jit_prof_call_prim_quick,
+        (unsigned long long)g_jit_prof_return_miss);
+    if (g_jit_prof_prim_cnt > 0) {
+        qsort(g_jit_prof_prims, g_jit_prof_prim_cnt, sizeof(LLVMIRProfPrimEntry), llvmir_cmp_prof_prim);
+        fprintf(stderr, "  [PROF] Top 25 (selector, primIdx, nargs) hitting pic_miss / call_prim:\n");
+        uint32_t lim = g_jit_prof_prim_cnt < 25U ? g_jit_prof_prim_cnt : 25U;
+        for (uint32_t i = 0; i < lim; i++) {
+            const LLVMIRProfPrimEntry *e = &g_jit_prof_prims[i];
+            fprintf(stderr, "    %2u. %-28s prim=%-4u nargs=%u pic=%-9llu call=%-9llu pf=%p\n",
+                i + 1U, e->sel, e->prim_idx, e->nargs,
+                (unsigned long long)e->pic_hits, (unsigned long long)e->call_hits, (void *)(uintptr_t)e->pf);
+        }
+    }
+    {
+        uint64_t tot_gen = 0, tot_arith = 0;
+        for (int i = 0; i < 256; i++) { tot_gen += g_jit_prof_generic_op[i]; tot_arith += g_jit_prof_arith_op[i]; }
+        if (tot_gen > 0) {
+            fprintf(stderr, "  [PROF] rt_generic total=%llu top opcodes:", (unsigned long long)tot_gen);
+            for (int k = 0; k < 10; k++) {
+                int best = -1; uint64_t bv = 0;
+                for (int i = 0; i < 256; i++) {
+                    if (g_jit_prof_generic_op[i] > bv) { bv = g_jit_prof_generic_op[i]; best = i; }
+                }
+                if (best < 0 || bv == 0) break;
+                fprintf(stderr, " op%d=%llu", best, (unsigned long long)bv);
+                g_jit_prof_generic_op[best] = 0;
+            }
+            fprintf(stderr, "\n");
+        }
+        if (tot_arith > 0) {
+            fprintf(stderr, "  [PROF] rt_arith_mixed total=%llu ops:", (unsigned long long)tot_arith);
+            for (int i = 0; i < 256; i++) {
+                if (g_jit_prof_arith_op[i]) fprintf(stderr, " op%d=%llu", i, (unsigned long long)g_jit_prof_arith_op[i]);
+            }
+            fprintf(stderr, " | tags(r,a):");
+            for (int i = 0; i < 64; i++) {
+                if (g_jit_prof_arith_tags[i]) fprintf(stderr, " (%d,%d)=%llu", i >> 3, i & 7, (unsigned long long)g_jit_prof_arith_tags[i]);
+            }
+            fprintf(stderr, "\n");
+        }
+        if (g_jit_prof_decline_cnt > 0) {
+            fprintf(stderr, "  [PROF] declined reasons:");
+            for (uint32_t i = 0; i < g_jit_prof_decline_cnt; i++) {
+                fprintf(stderr, " %s(op=%u)=%llu",
+                    g_jit_prof_declines[i].reason, g_jit_prof_declines[i].op,
+                    (unsigned long long)g_jit_prof_declines[i].count);
+            }
+            fprintf(stderr, "\n");
+        }
+    }
 }
 
 static inline int
@@ -320,6 +572,9 @@ llvmir_jit_init_arena(void)
     g_jit_shared_thunks[LLVMIR_TH_CALLER_RETURN] = (uint64_t)(uintptr_t)&llvmir_thunk_caller_return;
     g_jit_shared_thunks[LLVMIR_TH_RETURN_MISS]   = (uint64_t)(uintptr_t)&llvmir_jit_thunk_return_miss;
     g_jit_shared_thunks[LLVMIR_TH_PIC_MISS]      = (uint64_t)(uintptr_t)&llvmir_jit_thunk_pic_miss;
+    g_jit_shared_thunks[LLVMIR_TH_MEGA_SEND_0]   = (uint64_t)(uintptr_t)&llvmir_jit_mega_send_0;
+    g_jit_shared_thunks[LLVMIR_TH_MEGA_SEND_1]   = (uint64_t)(uintptr_t)&llvmir_jit_mega_send_1;
+    g_jit_shared_thunks[LLVMIR_TH_MEGA_SEND_2]   = (uint64_t)(uintptr_t)&llvmir_jit_mega_send_2;
     g_jit_shared_thunks[LLVMIR_TH_SEND_0]        = (uint64_t)(uintptr_t)&llvmir_send_0;
     g_jit_shared_thunks[LLVMIR_TH_SEND_1]        = (uint64_t)(uintptr_t)&llvmir_send_1;
     g_jit_shared_thunks[LLVMIR_TH_SEND_2]        = (uint64_t)(uintptr_t)&llvmir_send_2;
@@ -336,7 +591,8 @@ llvmir_jit_init_arena(void)
     if (!g_jit_stats_registered) {
         g_jit_stats_registered = 1;
         const char *env = getenv("LLVMIR_JIT_STATS");
-        if (env && env[0] == '1') {
+        if (env && (env[0] == '1' || env[0] == '2')) {
+            if (env[0] == '2') g_jit_prof_enabled = 1;
             atexit(llvmir_jit_print_stats);
         }
     }
@@ -361,7 +617,7 @@ static inline uint32_t
 llvmir_mhash_slot(Oop m)
 {
     uint64_t h = ((uint64_t)m >> 4) * 11400714819323198485ULL;
-    return (uint32_t)(h >> (64 - 13)) & LLVMIR_JIT_MHASH_MASK;
+    return (uint32_t)(h >> (64 - 15)) & LLVMIR_JIT_MHASH_MASK;
 }
 
 static LLVMIRJitMethod *
@@ -437,6 +693,7 @@ static void
 llvmir_jit_flush_all(void)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    llvmir_jit_invalidate_fast_classes();
     if (!g_jit_code_base) return;
     g_jit_stat_flushes++;
     g_jit_code_used = 0;
@@ -448,9 +705,13 @@ llvmir_jit_flush_all(void)
     memset(g_jit_ret_map, 0, sizeof(g_jit_ret_map));
     memset(g_jit_mtbl, 0, sizeof(g_jit_mtbl));
     memset(g_jit_blk_cnts, 0, sizeof(g_jit_blk_cnts));
+    memset(g_jit_seen_bloom, 0, sizeof(g_jit_seen_bloom));
     for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
     /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache) */
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheMethod]) {
+            llvmir_jit_mark_seen((Oop)GIV(methodCache)[i + MethodCacheMethod]);
+        }
         if (GIV(methodCache)[i + 7]) {
             GIV(methodCache)[i + 7] = 0;
             ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
@@ -459,11 +720,15 @@ llvmir_jit_flush_all(void)
 }
 
 static void
-llvmir_jit_flush_method(sqInt methodOop)
+llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (always_inval_fc) {
+        llvmir_jit_invalidate_fast_classes();
+    }
     if (!g_jit_num_methods) return;
     Oop m = (Oop)methodOop;
+    int found = 0;
 
     /* Clear any PIC slot across all compiled methods that targets `m` */
     for (uint32_t i = 0; i < g_jit_num_methods; i++) {
@@ -475,6 +740,7 @@ llvmir_jit_flush_method(sqInt methodOop)
                     jm->pics[p].ways[w].class_tag = 0;
                     jm->pics[p].ways[w].callee_method = 0;
                     jm->pics[p].ways[w].target_entry = NULL;
+                    found = 1;
                 }
             }
         }
@@ -485,12 +751,14 @@ llvmir_jit_flush_method(sqInt methodOop)
         if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
             GIV(methodCache)[i + 7] = 0;
             ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
+            found = 1;
         }
     }
 
     /* Invalidate `m` itself if compiled */
     LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
     if (jm) {
+        found = 1;
         jm->valid = 0;
         llvmir_jit_mhash_remove(m);
         uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
@@ -510,12 +778,32 @@ llvmir_jit_flush_method(sqInt methodOop)
             }
         }
     }
+    if (found && !always_inval_fc) {
+        llvmir_jit_invalidate_fast_classes();
+    }
+}
+
+static void
+llvmir_jit_flush_method(sqInt methodOop)
+{
+    llvmir_jit_flush_method_impl(methodOop, 1);
+}
+
+static void
+llvmir_jit_flush_method_on_write(sqInt methodOop)
+{
+    /* Brand-new CompiledMethod/CompiledBlock being constructed by OpalCompiler has
+     * never entered methodCache or JIT; skip O(N) scan & fast-class wipe in 2 ns!
+     * Once seen, invalidate fast-class caches unconditionally (even if g_jit_num_methods == 0). */
+    if (!llvmir_jit_maybe_seen((Oop)methodOop)) return;
+    llvmir_jit_flush_method_impl(methodOop, 1);
 }
 
 static void
 llvmir_jit_flush_selector(sqInt selectorOop)
 {
     (void)selectorOop;
+    llvmir_jit_invalidate_fast_classes();
     if (!g_jit_num_methods) return;
     /* Clear all PIC slots so redefined selectors re-resolve cleanly */
     for (uint32_t i = 0; i < g_jit_num_methods; i++) {
@@ -677,6 +965,19 @@ llvmir_stencil_store_temp(int32_t fp_off, uint8_t s)
 }
 
 static uint16_t
+llvmir_stencil_return_nlr(uint8_t op, uint8_t s)
+{
+    static const uint16_t tbl[5][2] = {
+        { ST_STENCIL_RETURN_RCVR_NLR_S0,  ST_STENCIL_RETURN_RCVR_NLR_S1 },
+        { ST_STENCIL_RETURN_TRUE_NLR_S0,  ST_STENCIL_RETURN_TRUE_NLR_S1 },
+        { ST_STENCIL_RETURN_FALSE_NLR_S0, ST_STENCIL_RETURN_FALSE_NLR_S1 },
+        { ST_STENCIL_RETURN_NIL_NLR_S0,   ST_STENCIL_RETURN_NIL_NLR_S1 },
+        { ST_STENCIL_RETURN_TOP_NLR_S0,   ST_STENCIL_RETURN_TOP_NLR_S1 },
+    };
+    return tbl[op - 88U][s ? 1U : 0U];
+}
+
+static uint16_t
 llvmir_stencil_return(uint8_t op, uint32_t na, uint8_t s)
 {
     /* op: 88..94 */
@@ -813,10 +1114,12 @@ llvmir_cold_companion(uint16_t stencil_id, uint8_t in_tos)
     case ST_STENCIL_SEND_PIC_SPECIAL_2_S1: return ST_STENCIL_SEND_PIC_SPECIAL_2_COLD;
     case ST_STENCIL_SEND_ADD_FAST_S1:      return ST_STENCIL_SEND_ADD_S1;
     case ST_STENCIL_SEND_SUB_FAST_S1:      return ST_STENCIL_SEND_SUB_S1;
-    case ST_STENCIL_SEND_AT_FAST_S1:       return ST_STENCIL_SEND_AT_S1;
-    case ST_STENCIL_SEND_AT_PUT_FAST_S1:   return ST_STENCIL_SEND_AT_PUT_S1;
+    case ST_STENCIL_SEND_AT_FAST_S1:       return ST_STENCIL_SEND_AT_COLD_S1;
+    case ST_STENCIL_SEND_AT_PUT_FAST_S1:   return ST_STENCIL_SEND_AT_PUT_COLD_S1;
     case ST_STENCIL_SEND_AT_PUT_POP_FAST_S1:
-        return ST_STENCIL_JIT_COLD_FALLBACK_S1;
+        return ST_STENCIL_SEND_AT_PUT_POP_COLD_S1;
+    case ST_STENCIL_SEND_SIZE_FAST_S0:     return ST_STENCIL_SEND_SIZE_COLD_S0;
+    case ST_STENCIL_SEND_SIZE_FAST_S1:     return ST_STENCIL_SEND_SIZE_COLD_S1;
     case ST_STENCIL_RETURN_RCVR_NA0_S0:
     case ST_STENCIL_RETURN_RCVR_NA0_S1:
     case ST_STENCIL_RETURN_TRUE_NA0_S0:
@@ -865,6 +1168,52 @@ llvmir_cold_companion(uint16_t stencil_id, uint8_t in_tos)
         return ST_STENCIL_JIT_RETURN_SLOW_NAN;
     case ST_STENCIL_RETURN_TOP_NAN_S1:
         return ST_STENCIL_JIT_RETURN_SLOW_S1_NAN;
+    case ST_STENCIL_RETURN_NIL_BLOCK_NA0_S0:
+    case ST_STENCIL_RETURN_NIL_BLOCK_NA0_S1:
+    case ST_STENCIL_RETURN_TOP_BLOCK_NA0_S0:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NA0;
+    case ST_STENCIL_RETURN_TOP_BLOCK_NA0_S1:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NA0;
+    case ST_STENCIL_RETURN_NIL_BLOCK_NA1_S0:
+    case ST_STENCIL_RETURN_NIL_BLOCK_NA1_S1:
+    case ST_STENCIL_RETURN_TOP_BLOCK_NA1_S0:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NA1;
+    case ST_STENCIL_RETURN_TOP_BLOCK_NA1_S1:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NA1;
+    case ST_STENCIL_RETURN_NIL_BLOCK_NA2_S0:
+    case ST_STENCIL_RETURN_NIL_BLOCK_NA2_S1:
+    case ST_STENCIL_RETURN_TOP_BLOCK_NA2_S0:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NA2;
+    case ST_STENCIL_RETURN_TOP_BLOCK_NA2_S1:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NA2;
+    case ST_STENCIL_RETURN_NIL_BLOCK_NAN_S0:
+    case ST_STENCIL_RETURN_NIL_BLOCK_NAN_S1:
+    case ST_STENCIL_RETURN_TOP_BLOCK_NAN_S0:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NAN;
+    case ST_STENCIL_RETURN_TOP_BLOCK_NAN_S1:
+        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NAN;
+    case ST_STENCIL_FUSED_ADD_TEMP_S1:
+        return ST_STENCIL_FUSED_ADD_TEMP_COLD_S1;
+    case ST_STENCIL_FUSED_SUB_TEMP_S1:
+        return ST_STENCIL_FUSED_SUB_TEMP_COLD_S1;
+    case ST_STENCIL_FUSED_LE_TEMP_JFALSE_S1:
+        return ST_STENCIL_FUSED_LE_TEMP_JFALSE_COLD_S1;
+    case ST_STENCIL_FUSED_LT_TEMP_JFALSE_S1:
+        return ST_STENCIL_FUSED_LT_TEMP_JFALSE_COLD_S1;
+    case ST_STENCIL_FUSED_ADD_TEMPS_STORE_S0:
+        return ST_STENCIL_FUSED_ADD_TEMPS_STORE_COLD_S0;
+    case ST_STENCIL_SEND_EQ_FAST_S0:
+        return ST_STENCIL_SEND_EQ_COLD_S0;
+    case ST_STENCIL_SEND_EQ_FAST_S1:
+        return ST_STENCIL_SEND_EQ_COLD_S1;
+    case ST_STENCIL_FUSED_EQ_JFALSE_FAST_S0:
+        return ST_STENCIL_FUSED_EQ_JFALSE_COLD_S0;
+    case ST_STENCIL_FUSED_EQ_JFALSE_FAST_S1:
+        return ST_STENCIL_FUSED_EQ_JFALSE_COLD_S1;
+    case ST_STENCIL_FUSED_EQ_JTRUE_FAST_S0:
+        return ST_STENCIL_FUSED_EQ_JTRUE_COLD_S0;
+    case ST_STENCIL_FUSED_EQ_JTRUE_FAST_S1:
+        return ST_STENCIL_FUSED_EQ_JTRUE_COLD_S1;
     case ST_STENCIL_FUSED_ADD_ONE_S0:
     case ST_STENCIL_FUSED_ADD_ONE_S1:
     case ST_STENCIL_FUSED_SUB_ONE_S0:
@@ -877,13 +1226,8 @@ llvmir_cold_companion(uint16_t stencil_id, uint8_t in_tos)
     case ST_STENCIL_FUSED_LT_IMM_JFALSE_S1:
     case ST_STENCIL_FUSED_LE_IMM_JFALSE_S0:
     case ST_STENCIL_FUSED_LE_IMM_JFALSE_S1:
-    case ST_STENCIL_FUSED_ADD_TEMP_S1:
-    case ST_STENCIL_FUSED_SUB_TEMP_S1:
-    case ST_STENCIL_FUSED_LE_TEMP_JFALSE_S1:
-    case ST_STENCIL_FUSED_LT_TEMP_JFALSE_S1:
     case ST_STENCIL_FUSED_ADD1_TEMP_STORE_S0:
     case ST_STENCIL_FUSED_SUB1_TEMP_STORE_S0:
-    case ST_STENCIL_FUSED_ADD_TEMPS_STORE_S0:
         return in_tos ? ST_STENCIL_JIT_COLD_FALLBACK_S1 : ST_STENCIL_JIT_COLD_FALLBACK_S0;
     default:
         return 0xFFFFU;
@@ -973,6 +1317,9 @@ llvmir_resolve_slot_addr(
     case HOLE_THUNK_CALLER_RETURN:      return &g_jit_shared_thunks[LLVMIR_TH_CALLER_RETURN];
     case HOLE_THUNK_RETURN_MISS:        return &g_jit_shared_thunks[LLVMIR_TH_RETURN_MISS];
     case HOLE_THUNK_PIC_MISS:           return &g_jit_shared_thunks[LLVMIR_TH_PIC_MISS];
+    case HOLE_THUNK_MEGA_SEND_0:        return &g_jit_shared_thunks[LLVMIR_TH_MEGA_SEND_0];
+    case HOLE_THUNK_MEGA_SEND_1:        return &g_jit_shared_thunks[LLVMIR_TH_MEGA_SEND_1];
+    case HOLE_THUNK_MEGA_SEND_2:        return &g_jit_shared_thunks[LLVMIR_TH_MEGA_SEND_2];
     case HOLE_SEND_0:                   return &g_jit_shared_thunks[LLVMIR_TH_SEND_0];
     case HOLE_SEND_1:                   return &g_jit_shared_thunks[LLVMIR_TH_SEND_1];
     case HOLE_SEND_2:                   return &g_jit_shared_thunks[LLVMIR_TH_SEND_2];
@@ -1200,7 +1547,7 @@ llvmir_decode_const_smi(Oop method, uint32_t num_lits, const uint8_t *bc, uint32
 
 static int
 llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const uint8_t *bc, uint32_t bc_len,
-                      uint32_t pc, uint8_t in_tos, const uint8_t *is_target,
+                      uint32_t pc, uint8_t in_tos, const uint8_t *is_target, int is_block,
                       LLVMIRJitInsn *ins)
 {
     memset(ins, 0, sizeof(*ins));
@@ -1361,7 +1708,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
                         { ST_STENCIL_FUSED_GT_JFALSE_S0,        ST_STENCIL_FUSED_GT_JFALSE_S1 },
                         { ST_STENCIL_FUSED_LE_JFALSE_S0,        ST_STENCIL_FUSED_LE_JFALSE_S1 },
                         { ST_STENCIL_FUSED_GE_JFALSE_S0,        ST_STENCIL_FUSED_GE_JFALSE_S1 },
-                        { ST_STENCIL_FUSED_EQ_JFALSE_S0,        ST_STENCIL_FUSED_EQ_JFALSE_S1 },
+                        { ST_STENCIL_FUSED_EQ_JFALSE_FAST_S0,   ST_STENCIL_FUSED_EQ_JFALSE_FAST_S1 },
                         { ST_STENCIL_FUSED_NE_JFALSE_S0,        ST_STENCIL_FUSED_NE_JFALSE_S1 },
                         { ST_STENCIL_FUSED_IDENT_JFALSE_S0,     ST_STENCIL_FUSED_IDENT_JFALSE_S1 },
                         { ST_STENCIL_FUSED_NOT_IDENT_JFALSE_S0, ST_STENCIL_FUSED_NOT_IDENT_JFALSE_S1 },
@@ -1371,7 +1718,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
                         { ST_STENCIL_FUSED_GT_JTRUE_S0,        ST_STENCIL_FUSED_GT_JTRUE_S1 },
                         { ST_STENCIL_FUSED_LE_JTRUE_S0,        ST_STENCIL_FUSED_LE_JTRUE_S1 },
                         { ST_STENCIL_FUSED_GE_JTRUE_S0,        ST_STENCIL_FUSED_GE_JTRUE_S1 },
-                        { ST_STENCIL_FUSED_EQ_JTRUE_S0,        ST_STENCIL_FUSED_EQ_JTRUE_S1 },
+                        { ST_STENCIL_FUSED_EQ_JTRUE_FAST_S0,   ST_STENCIL_FUSED_EQ_JTRUE_FAST_S1 },
                         { ST_STENCIL_FUSED_NE_JTRUE_S0,        ST_STENCIL_FUSED_NE_JTRUE_S1 },
                         { ST_STENCIL_FUSED_IDENT_JTRUE_S0,     ST_STENCIL_FUSED_IDENT_JTRUE_S1 },
                         { ST_STENCIL_FUSED_NOT_IDENT_JTRUE_S0, ST_STENCIL_FUSED_NOT_IDENT_JTRUE_S1 },
@@ -1487,7 +1834,13 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
     case 82: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_THIS_CONTEXT_S1 : ST_STENCIL_PUSH_THIS_CONTEXT_S0; return 1;
     case 83: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_DUP_S1 : ST_STENCIL_DUP_S0; return 1;
 
-    case 88: case 89: case 90: case 91: case 92: case 93: case 94:
+    case 88: case 89: case 90: case 91: case 92:
+        ins->byte_len = 1; ins->is_return = 1; ins->out_tos = 0;
+        ins->stencil_id = is_block
+            ? llvmir_stencil_return_nlr(op, in_tos)
+            : llvmir_stencil_return(op, num_args, in_tos);
+        return 1;
+    case 93: case 94:
         ins->byte_len = 1; ins->is_return = 1; ins->out_tos = 0;
         ins->stencil_id = llvmir_stencil_return(op, num_args, in_tos);
         return 1;
@@ -1502,7 +1855,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
     case 99:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_GT_S1 : ST_STENCIL_SEND_GT_S0; return 1;
     case 100: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_LE_S1 : ST_STENCIL_SEND_LE_S0; return 1;
     case 101: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_GE_S1 : ST_STENCIL_SEND_GE_S0; return 1;
-    case 102: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_EQ_S1 : ST_STENCIL_SEND_EQ_S0; return 1;
+    case 102: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_EQ_FAST_S1 : ST_STENCIL_SEND_EQ_FAST_S0; return 1;
     case 103: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_NE_S1 : ST_STENCIL_SEND_NE_S0; return 1;
     case 104: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_MUL_S1 : ST_STENCIL_SEND_MUL_S0; return 1;
     case 105: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_DIV_S1 : ST_STENCIL_SEND_DIV_S0; return 1;
@@ -1521,12 +1874,20 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
         ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1;
         ins->stencil_id = in_tos ? ST_STENCIL_SEND_AT_PUT_FAST_S1 : ST_STENCIL_SEND_AT_PUT_S0;
         return 1;
-    case 114: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_SIZE_S1 : ST_STENCIL_SEND_SIZE_S0; return 1;
+    case 114: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_SIZE_FAST_S1 : ST_STENCIL_SEND_SIZE_FAST_S0; return 1;
     case 118: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_IDENTICAL_S1 : ST_STENCIL_SEND_IDENTICAL_S0; return 1;
     case 119: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_CLASS_S1 : ST_STENCIL_SEND_CLASS_S0; return 1;
     case 120: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_NOT_IDENTICAL_S1 : ST_STENCIL_SEND_NOT_IDENTICAL_S0; return 1;
-    case 121: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_VALUE_0_S1 : ST_STENCIL_SEND_VALUE_0_S0; return 1;
-    case 122: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_VALUE_1_S1 : ST_STENCIL_SEND_VALUE_1_S0; return 1;
+    case 121: /* #value (special selector 25, 0-arg) -> 4-way RSB PIC (FullBlockClosure / Valuable!) */
+        ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
+        ins->lit_off = 25U;
+        ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_SPECIAL_0_S1 : ST_STENCIL_SEND_PIC_SPECIAL_0_S0;
+        return 1;
+    case 122: /* #value: (special selector 26, 1-arg) -> 4-way RSB PIC (FullBlockClosure / Character class!) */
+        ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
+        ins->lit_off = 26U;
+        ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_SPECIAL_1_S1 : ST_STENCIL_SEND_PIC_SPECIAL_1_S0;
+        return 1;
 
     /* Special selector sends (107, 115..117, 123..127) -> 2-way PIC! */
     case 107: case 115: case 116: case 117:
@@ -1570,7 +1931,10 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
             } else if (bc[tgt] == 92U || bc[tgt] == 94U) {
                 /* Jump-to-return fusion (eliminates jump before returnTop / returnTopBlock!) */
                 ins->has_target = 0; ins->is_uncond_jump = 0; ins->is_return = 1; ins->out_tos = 0;
-                ins->stencil_id = llvmir_stencil_return(bc[tgt], num_args, in_tos);
+                ins->target_pc = (uint16_t)tgt;
+                ins->stencil_id = (bc[tgt] == 92U && is_block)
+                    ? llvmir_stencil_return_nlr(92U, in_tos)
+                    : llvmir_stencil_return(bc[tgt], num_args, in_tos);
             } else {
                 ins->out_tos = in_tos;
                 ins->stencil_id = in_tos ? ST_STENCIL_JUMP_FWD_S1 : ST_STENCIL_JUMP_FWD_S0;
@@ -1632,7 +1996,9 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
         ins->byte_len = 2;
         if (bc[tgt] == 92U || bc[tgt] == 94U) {
             ins->is_return = 1; ins->out_tos = 0; ins->target_pc = (uint16_t)tgt;
-            ins->stencil_id = llvmir_stencil_return(bc[tgt], num_args, in_tos);
+            ins->stencil_id = (bc[tgt] == 92U && is_block)
+                ? llvmir_stencil_return_nlr(92U, in_tos)
+                : llvmir_stencil_return(bc[tgt], num_args, in_tos);
             return 1;
         }
         ins->has_target = 1; ins->is_uncond_jump = 1;
@@ -1706,7 +2072,9 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
         ins->byte_len = 1;
         if (bc[tgt] == 92U || bc[tgt] == 94U) {
             ins->is_return = 1; ins->out_tos = 0; ins->target_pc = (uint16_t)tgt;
-            ins->stencil_id = llvmir_stencil_return(bc[tgt], num_args, in_tos);
+            ins->stencil_id = (bc[tgt] == 92U && is_block)
+                ? llvmir_stencil_return_nlr(92U, in_tos)
+                : llvmir_stencil_return(bc[tgt], num_args, in_tos);
             return 1;
         }
         ins->has_target = 1; ins->is_uncond_jump = 1;
@@ -1817,9 +2185,9 @@ llvmir_jit_compile_method(Oop m)
     }
     uint64_t total_obj_bytes = 8ULL + nslots * 8ULL - (uint64_t)(fmt & 7U);
     uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
-    if (bc_start >= total_obj_bytes) { g_jit_stat_declined++; return NULL; }
+    if (bc_start >= total_obj_bytes) { g_jit_stat_declined++; llvmir_jit_prof_record_decline("bc_start", 0); return NULL; }
     uint32_t max_len = (uint32_t)(total_obj_bytes - bc_start);
-    if (max_len == 0U || max_len > LLVMIR_JIT_MAX_BC) { g_jit_stat_declined++; return NULL; }
+    if (max_len == 0U || max_len > LLVMIR_JIT_MAX_BC) { g_jit_stat_declined++; llvmir_jit_prof_record_decline("max_bc", max_len); return NULL; }
 
     const uint8_t *bc = (const uint8_t *)(uintptr_t)m + bc_start;
     uint32_t num_args = (uint32_t)((hd >> SPUR_METHOD_ARG_SHIFT) & 15ULL);
@@ -1835,19 +2203,21 @@ llvmir_jit_compile_method(Oop m)
 
     uint32_t bc_len = 0;
     uint32_t latest_cont = 0;
+    int has_block_ret = 0;
     for (uint32_t pc = 0; pc < max_len; ) {
         valid_pc[pc] = 1U;
         uint8_t op = bc[pc];
+        if (op == 93U || op == 94U) has_block_ret = 1;
         if (op == 224U) { /* extA -> bail to Pass 1 */
-            g_jit_stat_declined++; return NULL;
+            g_jit_stat_declined++; llvmir_jit_prof_record_decline("extA", op); return NULL;
         }
         if (op == 225U) { /* extB */
-            if (pc + 3U >= max_len) { g_jit_stat_declined++; return NULL; }
+            if (pc + 3U >= max_len) { g_jit_stat_declined++; llvmir_jit_prof_record_decline("extB_len", op); return NULL; }
             uint8_t op2 = bc[pc + 2U];
             if (op2 == 237U || op2 == 238U || op2 == 239U) {
                 int32_t delta = (int32_t)bc[pc + 3U] + ((int32_t)(int8_t)bc[pc + 1U] * 256);
                 int32_t tgt = (int32_t)(pc + 4U) + delta;
-                if (tgt < 0 || (uint32_t)tgt >= max_len) { g_jit_stat_declined++; return NULL; }
+                if (tgt < 0 || (uint32_t)tgt >= max_len) { g_jit_stat_declined++; llvmir_jit_prof_record_decline("extB_tgt", op2); return NULL; }
                 is_target[tgt] = 1U;
                 if ((uint32_t)tgt <= pc) is_back_target[tgt] = 1U;
                 if ((uint32_t)tgt > latest_cont) latest_cont = (uint32_t)tgt;
@@ -1858,7 +2228,7 @@ llvmir_jit_compile_method(Oop m)
                 pc += 4U;
                 continue;
             }
-            g_jit_stat_declined++; return NULL;
+            g_jit_stat_declined++; llvmir_jit_prof_record_decline("extB_op2", op2); return NULL;
         }
         uint32_t len = llvmir_sista_op_len(op);
         if (pc + len > max_len) { g_jit_stat_declined++; return NULL; }
@@ -1887,6 +2257,20 @@ llvmir_jit_compile_method(Oop m)
         if (is_target[pc] && !valid_pc[pc]) { g_jit_stat_declined++; return NULL; }
     }
 
+    /* Detect CompiledBlock (last literal is enclosing CompiledCode, or has op 93/94) */
+    int is_block = has_block_ret;
+    if (!is_block && num_lits > 0U) {
+        Oop last_lit = *(Oop *)((char *)(uintptr_t)m + 8U + (size_t)num_lits * 8U);
+        while (OOP_IS_PTR(last_lit)
+               && ((*(uint32_t *)(uintptr_t)last_lit) & SPUR_CLASS_INDEX_MASK) == SPUR_FWD_PUN) {
+            last_lit = *(Oop *)((char *)(uintptr_t)last_lit + 8U);
+        }
+        if (OOP_IS_PTR(last_lit)
+            && (((*(uint32_t *)(uintptr_t)last_lit) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK) >= SPUR_FMT_FIRST_METHOD) {
+            is_block = 1;
+        }
+    }
+
     /* Pass 2: Sound TOS=0/1 CFG dataflow + stencil selection + fusion */
     int8_t tos_at[LLVMIR_JIT_MAX_BC];
     memset(tos_at, -1, bc_len);
@@ -1906,8 +2290,8 @@ llvmir_jit_compile_method(Oop m)
             if (n_insns >= LLVMIR_JIT_MAX_INSNS) { g_jit_stat_declined++; return NULL; }
             uint8_t in_s = (tos_at[pc] >= 0) ? (uint8_t)tos_at[pc] : 0U;
             LLVMIRJitInsn *ins = &insns[n_insns++];
-            if (!llvmir_choose_stencil(m, num_args, num_lits, bc, bc_len, pc, in_s, is_target, ins)) {
-                g_jit_stat_declined++; return NULL;
+            if (!llvmir_choose_stencil(m, num_args, num_lits, bc, bc_len, pc, in_s, is_target, is_block, ins)) {
+                g_jit_stat_declined++; llvmir_jit_prof_record_decline("choose_op", bc[pc]); return NULL;
             }
             uint32_t next_pc = pc + ins->byte_len;
             if (ins->has_target) {
@@ -1995,8 +2379,18 @@ llvmir_jit_compile_method(Oop m)
         total_code = pro_code_off + pro_size;
         base_mod32 = 0U;
     } else {
-        /* alloc_base is 32-byte aligned; shift jit_entry if prologue hits JCC erratum */
+        /* alloc_base is 32-byte aligned; ensure BOTH jit_entry avoids JCC erratum
+         * AND code_dst (alloc_base + pro_pre_pad + pro_size) is 2-byte aligned so bit 0
+         * of code_dst is ALWAYS 0 (reserved for CompiledBlock tag in g_jit_mtbl!). */
         pro_pre_pad = llvmir_jcc_pad(0U, pro_sd->jcc_bad_mask, 24U);
+        while (pro_pre_pad < 32U
+               && (((pro_pre_pad + pro_size) & 1U)
+                   || ((pro_sd->jcc_bad_mask >> (pro_pre_pad & 31U)) & 1U))) {
+            pro_pre_pad++;
+        }
+        if ((pro_pre_pad + pro_size) & 1U) {
+            pro_pre_pad++;
+        }
         base_mod32 = (pro_pre_pad + pro_size) & 31U;
     }
 
@@ -2230,10 +2624,12 @@ llvmir_jit_compile_method(Oop m)
     jm->pics        = pics;
     if (jm->in_newspace) g_jit_has_newspace_refs = 1U;
 
+    llvmir_jit_mark_seen(m);
     llvmir_jit_mhash_insert(m, (int32_t)midx);
     uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
     g_jit_mtbl[mt_ix].method = m;
-    g_jit_mtbl[mt_ix].code   = code_dst;
+    /* Bit 0 tags CompiledBlocks so llvmir_jit_pic_block_* ONLY RSB-jumps into verified blocks! */
+    g_jit_mtbl[mt_ix].code   = (void *)((uintptr_t)code_dst | (is_block ? 1ULL : 0ULL));
 
     /* Upgrade pending PIC slots targeting `m` in O(pending) (no 256 KB methodCache scan!) */
     if (!g_jit_pending_pic_overflow) {
@@ -2287,7 +2683,9 @@ llvmir_rt_jit_compile(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_
                       Oop arg_method, sqIntptr_t *arg_mc_entry)
 {
     (void)arg_ip; (void)arg_sp; (void)arg_fp;
+    uint64_t fg = g_jit_stat_flushes;
     LLVMIRJitMethod *jm = llvmir_jit_compile_method(arg_method);
+    if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
     if (jm) {
         if (arg_mc_entry && arg_mc_entry[MethodCacheMethod] == (sqInt)arg_method) {
             arg_mc_entry[7] = (sqIntptr_t)jm->code;
@@ -2308,7 +2706,9 @@ llvmir_rt_jit_compile_block(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char
                             Oop arg_method)
 {
     (void)arg_ip; (void)arg_sp; (void)arg_fp;
+    uint64_t fg = g_jit_stat_flushes;
     LLVMIRJitMethod *jm = llvmir_jit_compile_method(arg_method);
+    if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
     if (jm) {
         g_jit_blk_cnts[((uint64_t)arg_method >> 4) & LLVMIR_BLK_CNT_MASK] = 0U;
         st->jitOutEntry = jm->code;
@@ -2322,6 +2722,7 @@ void *
 llvmir_rt_jit_return_miss(LLVMIRHotState *st, char *arg_next_ip, Oop arg_caller_method)
 {
     (void)st;
+    if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_return_miss++;
     LLVMIRJitMethod *jm = llvmir_jit_find_method(arg_caller_method);
     if (!jm) return NULL;
     char *cip = arg_next_ip - 1;
@@ -2346,7 +2747,9 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
     Oop m = st->out_method;
     LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
     if (!jm && allow_compile) {
+        uint64_t fg = g_jit_stat_flushes;
         jm = llvmir_jit_compile_method(m);
+        if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
     }
     if (!jm) return;
     intptr_t diff = (intptr_t)st->out_ip - (intptr_t)m;
@@ -2381,9 +2784,206 @@ llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip)
     }
 }
 
+static inline LLVMIRPicSlot *
+llvmir_jit_pick_pic_slot(LLVMIRPic *pic, uint32_t rtag)
+{
+    for (uint32_t w = 0; w < LLVMIR_PIC_WAYS; w++) {
+        if (pic->ways[w].class_tag == rtag) return &pic->ways[w];
+    }
+    for (uint32_t w = 0; w < LLVMIR_PIC_WAYS; w++) {
+        if (pic->ways[w].class_tag == 0U) return &pic->ways[w];
+    }
+    /* All 4 ways occupied: round-robin evict among Ways 0..3 */
+    return &pic->ways[g_jit_pic_evict_rr++ & (LLVMIR_PIC_WAYS - 1U)];
+}
+
+static inline int
+llvmir_sym_equals(Oop sym, const char *lit_str, size_t lit_len)
+{
+    if (!OOP_IS_PTR(sym)) return 0;
+    uint32_t h = *(uint32_t *)(uintptr_t)sym;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 16U || fmt > 23U) return 0;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)sym + 7);
+    if (ns == 255ULL) ns = (*(uint64_t *)((char *)(uintptr_t)sym - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    uint64_t blen = ns * 8ULL - (uint64_t)(fmt & 7U);
+    if (blen != (uint64_t)lit_len) return 0;
+    return memcmp((const char *)(uintptr_t)sym + 8, lit_str, lit_len) == 0;
+}
+
+/* Select a direct hardware-RSB leaf stub (or wrapped generic C-prim trampoline)
+ * for a verified methodCache C-primitive hit. Strictly gated on exact `nargs`! */
+static void *
+llvmir_jit_select_prim_stub(Oop callee_m, sqIntptr_t pf, uint32_t rtag, uint32_t nargs, uint32_t mc_nargs)
+{
+    if (mc_nargs != nargs) return NULL;
+    if (pf <= MaxQuickPrimitiveIndex) return NULL;
+    uint32_t prim_idx = llvmir_extract_prim_index(callee_m, pf);
+
+    /* Direct hardware-RSB FullBlockClosure activation (value, value:, value:value:) */
+    if (pf == (sqIntptr_t)primitiveFullClosureValue && rtag == SPUR_CLASS_FULL_CLOSURE_IDX) {
+        if (nargs == 0U) return (void *)&llvmir_jit_pic_block_0;
+        if (nargs == 1U) return (void *)&llvmir_jit_pic_block_1;
+        if (nargs == 2U) return (void *)&llvmir_jit_pic_block_2;
+    }
+
+    if (nargs == 0U) {
+        if (pf == (sqIntptr_t)primitiveClass)               return (void *)&llvmir_jit_prim_class;
+        if (pf == (sqIntptr_t)primitiveNew)                 return (void *)&llvmir_jit_prim_basic_new;
+        if (pf == (sqIntptr_t)primitiveAsFloat)             return (void *)&llvmir_jit_prim_as_float;
+        if (pf == (sqIntptr_t)primitiveHashMultiply)        return (void *)&llvmir_jit_prim_hash_multiply;
+        if (pf == (sqIntptr_t)primitiveImmediateAsInteger)  return (void *)&llvmir_jit_prim_imm_as_int;
+        if (pf == (sqIntptr_t)primitiveIdentityHash
+            || pf == (sqIntptr_t)primitiveBehaviorHash)     return (void *)&llvmir_jit_prim_id_hash;
+        if (pf == (sqIntptr_t)primitiveSize)                return (void *)&llvmir_jit_prim_size;
+    } else if (nargs == 1U) {
+        if (pf == (sqIntptr_t)primitiveBitXor)              return (void *)&llvmir_jit_prim_bitxor;
+        if (pf == (sqIntptr_t)primitiveBitAnd)              return (void *)&llvmir_jit_prim_bitand;
+        if (pf == (sqIntptr_t)primitiveBitOr)               return (void *)&llvmir_jit_prim_bitor;
+        if (pf == (sqIntptr_t)primitiveBitShift)            return (void *)&llvmir_jit_prim_bitshift;
+        if (pf == (sqIntptr_t)primitiveAdd)                 return (void *)&llvmir_jit_prim_add;
+        if (pf == (sqIntptr_t)primitiveSubtract)            return (void *)&llvmir_jit_prim_sub;
+        if (pf == (sqIntptr_t)primitiveMultiply)            return (void *)&llvmir_jit_prim_mul;
+        if (pf == (sqIntptr_t)primitiveMod)                 return (void *)&llvmir_jit_prim_mod;
+        if (pf == (sqIntptr_t)primitiveDiv)                 return (void *)&llvmir_jit_prim_intdiv;
+        if (pf == (sqIntptr_t)primitiveLessThan)            return (void *)&llvmir_jit_prim_lt;
+        if (pf == (sqIntptr_t)primitiveGreaterThan)         return (void *)&llvmir_jit_prim_gt;
+        if (pf == (sqIntptr_t)primitiveLessOrEqual)         return (void *)&llvmir_jit_prim_le;
+        if (pf == (sqIntptr_t)primitiveGreaterOrEqual)      return (void *)&llvmir_jit_prim_ge;
+        if (pf == (sqIntptr_t)primitiveEqual)               return (void *)&llvmir_jit_prim_eq;
+        if (pf == (sqIntptr_t)primitiveNotEqual)            return (void *)&llvmir_jit_prim_ne;
+        if (pf == (sqIntptr_t)primitiveNewWithArg)          return (void *)&llvmir_jit_prim_basic_new_arg;
+        if (pf == (sqIntptr_t)primitiveAsCharacter)         return (void *)&llvmir_jit_prim_as_char;
+        if (pf == (sqIntptr_t)primitiveIdentical)           return (void *)&llvmir_jit_prim_identical;
+        if (pf == (sqIntptr_t)primitiveNotIdentical)        return (void *)&llvmir_jit_prim_not_identical;
+        if (pf == (sqIntptr_t)primitiveAt)                  return (void *)&llvmir_jit_prim_at;
+        if (pf == (sqIntptr_t)primitiveStringAt)            return (void *)&llvmir_jit_prim_string_at;
+        if (pf == (sqIntptr_t)primitiveObjectAt)            return (void *)&llvmir_jit_prim_object_at;
+        if (pf == (sqIntptr_t)primitiveStringCompareWith)   return (void *)&llvmir_jit_prim_string_compare;
+    } else if (nargs == 2U) {
+        if (pf == (sqIntptr_t)primitiveAtPut)               return (void *)&llvmir_jit_prim_at_put;
+        if (pf == (sqIntptr_t)primitiveStringAtPut)         return (void *)&llvmir_jit_prim_string_at_put;
+    } else if (nargs == 4U) {
+        if (pf == (sqIntptr_t)primitiveStringReplace)       return (void *)&llvmir_jit_prim_string_replace;
+    }
+
+    /* Named MiscPrimitivePlugin direct RSB leaf stubs (verified via literal 0!) */
+    if (prim_idx == 117U && pf != (sqIntptr_t)primitiveExternalCall && OOP_IS_PTR(callee_m)) {
+        uint64_t hd = *(uint64_t *)((char *)(uintptr_t)callee_m + 8);
+        uint32_t nlits = (uint32_t)((hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+        if (nlits > 0U) {
+            Oop lit0 = *(Oop *)((char *)(uintptr_t)callee_m + 16);
+            if (OOP_IS_PTR(lit0) && (((*(uint32_t *)(uintptr_t)lit0) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK) == 2U
+                && *(uint8_t *)((char *)(uintptr_t)lit0 + 7) == 4U) {
+                Oop mod_sym = *(Oop *)((char *)(uintptr_t)lit0 + 8);
+                Oop fn_sym  = *(Oop *)((char *)(uintptr_t)lit0 + 16);
+                if (llvmir_sym_equals(mod_sym, "MiscPrimitivePlugin", 19)) {
+                    if (nargs == 2U && llvmir_sym_equals(fn_sym, "primitiveStringHash", 19)) {
+                        return (void *)&llvmir_jit_prim_string_hash;
+                    }
+                    if (nargs == 3U && llvmir_sym_equals(fn_sym, "primitiveIndexOfAsciiInString", 29)) {
+                        return (void *)&llvmir_jit_prim_index_of_ascii;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Generic wrapped C-prim PIC trampoline for other safe leaf C primitives (0..4 args):
+     * skips pic_miss + methodCache hash on every call! Exclude perform/meta/unresolved-extcall. */
+    if (nargs <= 4U && prim_idx > 0U
+        && prim_idx != 83U && prim_idx != 84U && prim_idx != 100U
+        && prim_idx != 118U && prim_idx != 188U && prim_idx != 189U
+        && prim_idx != 218U && prim_idx != 240U
+        && !(prim_idx == 117U && pf == (sqIntptr_t)primitiveExternalCall)) {
+        static void * const fb_tbl[5] = {
+            (void *)&llvmir_jit_prim_fallback_0,
+            (void *)&llvmir_jit_prim_fallback_1,
+            (void *)&llvmir_jit_prim_fallback_2,
+            (void *)&llvmir_jit_prim_fallback_3,
+            (void *)&llvmir_jit_prim_fallback_4,
+        };
+        return fb_tbl[nargs];
+    }
+    return NULL;
+}
+
+/* Fallback C primitive executor called from wrapped llvmir_jit_prim_fallback_{0..4}_impl.
+ * Resolves exact C function pointer directly from callee_m's primIndex (or externalPrimitiveTable
+ * for prim 117) without touching lastMethodCacheProbeWrite! */
+int32_t
+llvmir_rt_jit_prim_fallback(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, char *arg_fp,
+                            Oop arg_callee_m, uint32_t arg_nargs)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    Oop caller_m = *(Oop *)(arg_fp - 8);
+    void (*pf)(void) = NULL;
+    uint32_t prim_idx = llvmir_extract_prim_index(arg_callee_m, 0);
+
+    if (prim_idx == 117U) {
+        if (OOP_IS_PTR(arg_callee_m)) {
+            uint64_t hd = *(uint64_t *)((char *)(uintptr_t)arg_callee_m + 8);
+            uint32_t nlits = (uint32_t)((hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+            if (nlits > 0U) {
+                Oop lit0 = *(Oop *)((char *)(uintptr_t)arg_callee_m + 16);
+                if (OOP_IS_PTR(lit0)
+                    && (((*(uint32_t *)(uintptr_t)lit0) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK) == 2U
+                    && *(uint8_t *)((char *)(uintptr_t)lit0 + 7) == 4U) {
+                    Oop idx_o = *(Oop *)((char *)(uintptr_t)lit0 + 32);
+                    if (OOP_IS_SMI(idx_o)) {
+                        int64_t ext_i = SMI_VAL(idx_o);
+                        if (ext_i > 0 && ext_i <= MaxExternalPrimitiveTableSize) {
+                            pf = externalPrimitiveTable[ext_i - 1];
+                        }
+                    }
+                }
+            }
+        }
+    } else if (prim_idx > 0U && prim_idx <= MaxPrimitiveIndex) {
+        pf = primitiveTable[prim_idx];
+    }
+
+    st->jitOutEntry = NULL;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_caller_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)caller_m;
+    GIV(argumentCount)      = (sqInt)arg_nargs;
+    GIV(newMethod)          = (usqInt)arg_callee_m;
+    primitiveFunctionPointer = pf;
+    GIV(primFailCode)       = 0;
+
+    if (pf != NULL) {
+        char *savedFP = arg_fp;
+        char *savedSP = arg_sp + (uintptr_t)arg_nargs * 8;
+        pf();
+        if ((!GIV(primFailCode) && !checkAllocFiller && GIV(nextProfileTick) <= 0
+             && (GIV(framePointer) != savedFP || GIV(stackPointer) == savedSP))
+            || llvmirAfterPrimitive(savedFP, savedSP)) {
+            llvmir_write_out_state(st, 1);
+            if (GIV(framePointer) == savedFP && GIV(stackPointer) == savedSP && GIV(instructionPointer) == arg_caller_ip) {
+                llvmir_jit_try_retmap_after_prim(st, arg_caller_ip);
+                if (st->jitOutEntry) return 3;
+            } else if (GIV(framePointer) != savedFP) {
+                llvmir_jit_try_osr(st, 0);
+                if (st->jitOutEntry) return 2;
+            }
+            return 0;
+        }
+    }
+
+    interpretGeneric(LLVMIR_HE_ACTIVATE, 0);
+    llvmir_write_out_state(st, 0);
+    if (st->out_fp != arg_fp) {
+        llvmir_jit_try_osr(st, 0);
+        if (st->jitOutEntry) return 2;
+    }
+    return 0;
+}
+
 /* PIC miss handler: resolves send via methodCache / interpretGeneric, installs
- * pure-Smalltalk or quick-prim entry into the 2-way PIC (RW slab!), and
- * returns resume mode (0=P1_S0, 1=P1_S1, 2=JIT_S0, 3=JIT_S1). */
+ * pure-Smalltalk, quick-prim, direct RSB leaf prim, or FullBlockClosure stub
+ * into the 4-way PIC (RW slab!), and returns resume mode (0=P1_S0, 1=P1_S1, 2=JIT_S0, 3=JIT_S1). */
 int32_t
 llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, char *arg_fp,
                        Oop arg_method, Oop arg_selector)
@@ -2417,21 +3017,33 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
         uint32_t ip_off = w[10];
         uint32_t nn = w[11];
 
-        /* 1a. Pure Smalltalk method (no primitive): install into PIC + activate directly! */
+        /* 1a. Pure Smalltalk method (no primitive): install into 4-way PIC + activate directly! */
         if (pf == 0 && nn < 254U && ip_off <= 65535U && ((w[12] >> 8) & 255U) == nargs) {
+            if (__builtin_expect(g_jit_prof_enabled, 0)) {
+                int all_full = (pic != NULL);
+                if (pic) {
+                    for (uint32_t pw = 0; pw < LLVMIR_PIC_WAYS; pw++) {
+                        if (pic->ways[pw].class_tag == 0U || pic->ways[pw].class_tag == rtag) {
+                            all_full = 0; break;
+                        }
+                    }
+                }
+                llvmir_jit_prof_record_pic_cat(all_full ? LLVMIR_PCAT_PURE_POLY : LLVMIR_PCAT_PURE_FILL);
+                if (all_full) llvmir_jit_prof_record_prim(arg_selector, callee_m, 0, nargs, 1);
+            }
             uint64_t flush_gen = g_jit_stat_flushes;
             LLVMIRJitMethod *jm = llvmir_jit_find_method(callee_m);
             if (!jm && ((int32_t *)w)[13] > 0) {
                 if (--((int32_t *)w)[13] == 0) {
                     jm = llvmir_jit_compile_method(callee_m);
+                    if (g_jit_stat_flushes != flush_gen) llvmir_sync_hot_state(st);
                     if (jm) mc_hit[7] = (sqIntptr_t)jm->code;
                     else ((int32_t *)w)[13] = -1;
                 }
             }
             /* Only write to caller's PIC if compilation did not reset the arena! */
-            if (g_jit_stat_flushes == flush_gen) {
-                LLVMIRPicSlot *dst = (pic->ways[0].class_tag == 0U || pic->ways[0].class_tag == rtag)
-                    ? &pic->ways[0] : &pic->ways[1];
+            if (pic && g_jit_stat_flushes == flush_gen) {
+                LLVMIRPicSlot *dst = llvmir_jit_pick_pic_slot(pic, rtag);
                 dst->class_tag     = rtag;
                 dst->meta          = (nn & 0xFFU) | ((nargs & 0xFFU) << 8) | ((ip_off & 0xFFFFU) << 16);
                 dst->callee_method = callee_m;
@@ -2489,11 +3101,14 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
             return 0;
         }
 
-        /* 1b. Quick primitive (256..519, 0 args): install direct retq stub into PIC & return! */
+        /* 1b. Quick primitive (256..519, 0 args): install direct retq stub into 4-way PIC & return! */
         if (pf > 0 && pf <= MaxQuickPrimitiveIndex && nargs == 0U) {
-            if (pf >= 256 && pf < 296) {
-                LLVMIRPicSlot *dst = (pic->ways[0].class_tag == 0U || pic->ways[0].class_tag == rtag)
-                    ? &pic->ways[0] : &pic->ways[1];
+            if (__builtin_expect(g_jit_prof_enabled, 0)) {
+                llvmir_jit_prof_record_pic_cat((pf >= 256 && pf < 296) ? LLVMIR_PCAT_QUICK_LE295 : LLVMIR_PCAT_QUICK_GT295);
+                if (pf >= 296) llvmir_jit_prof_record_prim(arg_selector, callee_m, pf, nargs, 1);
+            }
+            if (pic && pf >= 256 && pf < 296) {
+                LLVMIRPicSlot *dst = llvmir_jit_pick_pic_slot(pic, rtag);
                 dst->class_tag     = rtag;
                 dst->meta          = LLVMIR_PIC_META_QUICK | (((uint32_t)pf & 0xFFFFU) << 16);
                 dst->callee_method = callee_m;
@@ -2526,13 +3141,35 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
             return 1;
         }
 
-        /* 1c. C primitive or primitive method: run via llvmir_rt_call_prim! */
+        /* 1c. C primitive or primitive method: install direct RSB leaf/block/cprim stub into 4-way PIC! */
+        if (__builtin_expect(g_jit_prof_enabled, 0)) {
+            llvmir_jit_prof_record_pic_cat(LLVMIR_PCAT_C_PRIM);
+            llvmir_jit_prof_record_prim(arg_selector, callee_m, pf, nargs, 1);
+        }
+        if (pic) {
+            void *pstub = llvmir_jit_select_prim_stub(callee_m, pf, rtag, nargs, (w[12] >> 8) & 255U);
+            if (pstub != NULL) {
+                LLVMIRPicSlot *dst = llvmir_jit_pick_pic_slot(pic, rtag);
+                dst->class_tag     = rtag;
+                dst->meta          = LLVMIR_PIC_META_QUICK | ((nargs & 0xFFU) << 8);
+                dst->callee_method = callee_m;
+                dst->target_entry  = pstub;
+                if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+            }
+        }
         llvmir_rt_call_prim(st, arg_caller_ip, arg_sp, arg_fp, arg_method, mc_hit, nargs);
         if (st->jitOutEntry) return 3;
+        if (st->out_fp != arg_fp) {
+            llvmir_jit_try_osr(st, 0);
+            if (st->jitOutEntry) return 2;
+        }
         return 0;
     }
 
     /* 2. Full methodCache miss: invoke StackInterpreter's send lookup */
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        llvmir_jit_prof_record_pic_cat(LLVMIR_PCAT_MC_MISS);
+    }
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_caller_ip;
     GIV(stackPointer)       = arg_sp;

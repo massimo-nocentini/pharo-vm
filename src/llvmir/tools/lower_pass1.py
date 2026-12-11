@@ -163,6 +163,18 @@ OFF_JIT_OUTENT   = 264
 OFF_BLK_CNTS     = 272
 OFF_JIT_BASERSP  = 280
 OFF_JIT_BASELR   = 288
+OFF_ARR_AT_CI    = 296
+OFF_BSTR_AT_CI   = 300
+OFF_BARR_AT_CI   = 304
+OFF_ARR_AP_CI    = 308
+OFF_BSTR_AP_CI   = 312
+OFF_BARR_AP_CI   = 316
+OFF_EQ_IDENT_TBL = 320
+OFF_BSYM_EQ_CI   = 328
+OFF_BARR_SZ_CI   = 332
+OFF_CHAR_EQ_ID   = 336
+OFF_PRIM_SIZE    = 344
+OFF_PRIM_NEW_ARG = 352
 
 TERMINATING_INTRINSICS = {
     "vm_dispatch_next",
@@ -2614,6 +2626,7 @@ JIT_BRIDGE_IR = f"""
 declare i32 @llvmir_rt_jit_compile(ptr, ptr, ptr, ptr, i64, ptr) cold noinline nounwind
 declare i32 @llvmir_rt_jit_compile_block(ptr, ptr, ptr, ptr, i64) cold noinline nounwind
 declare i32 @llvmir_rt_jit_pic_miss(ptr, ptr, ptr, ptr, i64, i64) cold noinline nounwind
+declare i32 @llvmir_rt_jit_prim_fallback(ptr, ptr, ptr, ptr, i64, i32) cold noinline nounwind
 declare ptr @llvmir_rt_jit_return_miss(ptr, ptr, i64) cold noinline nounwind
 
 ; Fast State-1 resume helper: if caller_ip (= ip - 1) is in ReturnMap, jump straight
@@ -2623,9 +2636,9 @@ define internal ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %ip, ptr %sp, ptr %
   %p_rm = getelementptr inbounds i8, ptr %vm, i64 {OFF_RETMAP}
   %rm = load ptr, ptr %p_rm, align 8
   %cip_i = ptrtoint ptr %cip to i64
-  %cip_hi = lshr i64 %cip_i, 13
+  %cip_hi = lshr i64 %cip_i, 15
   %rh = xor i64 %cip_i, %cip_hi
-  %ix = and i64 %rh, 8191
+  %ix = and i64 %rh, 32767
   %bo = shl i64 %ix, 4
   %re = getelementptr inbounds i8, ptr %rm, i64 %bo
   %re_ip = load ptr, ptr %re, align 8
@@ -2811,7 +2824,7 @@ chk_mtbl:
   %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}
   %mt = load ptr, ptr %p_mt, align 8
   %sh = lshr i64 %method, 4
-  %ix = and i64 %sh, 4095
+  %ix = and i64 %sh, 16383
   %bo = shl i64 %ix, 4
   %me = getelementptr inbounds i8, ptr %mt, i64 %bo
   %mm = load i64, ptr %me, align 8
@@ -2819,13 +2832,15 @@ chk_mtbl:
   br i1 %hit, label %go_jit, label %chk_cnt, !prof !0
 go_jit:
   %p_mc = getelementptr inbounds i8, ptr %me, i64 8
-  %mc = load ptr, ptr %p_mc, align 8
+  %mc_raw = load i64, ptr %p_mc, align 8
+  %mc_clr = and i64 %mc_raw, -2
+  %mc = inttoptr i64 %mc_clr to ptr
   %rj = musttail call ghccc i64 %mc(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %method)
   ret i64 %rj
 chk_cnt:
   %p_bc = getelementptr inbounds i8, ptr %vm, i64 {OFF_BLK_CNTS}
   %bcnt = load ptr, ptr %p_bc, align 8
-  %cix = and i64 %sh, 1023
+  %cix = and i64 %sh, 4095
   %cp = getelementptr inbounds i32, ptr %bcnt, i64 %cix
   %cv = load i32, ptr %cp, align 4
   %cv1 = add i32 %cv, 1
@@ -2881,6 +2896,29 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
         assert old_tail in seg, f"{th} tail mismatch"
         ir = ir[:i] + seg.replace(old_tail, new_tail, 1) + ir[j:]
 
+    # 2b. Allow llvmir_thunk_arith_mixed_s0 to enter JIT directly when mode == 2 (e.g. ByteString>>=)
+    marker = "define dso_local ghccc i64 @llvmir_thunk_arith_mixed_s0("
+    i = ir.index(marker)
+    j = ir.index("\n}\n", i)
+    seg = ir[i:j]
+    old_am = (
+        "  %c = icmp ne i32 %is_s1, 0\n"
+        "  br i1 %c, label %ret_s1, label %ret_s0\n"
+    )
+    new_am = (
+        "  switch i32 %is_s1, label %ret_s0 [\n"
+        "    i32 1, label %ret_s1\n"
+        "    i32 2, label %ret_jit0\n"
+        "  ]\n"
+        "ret_jit0:\n"
+        f"  %p_je_am = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}\n"
+        "  %je_am = load ptr, ptr %p_je_am, align 8\n"
+        "  %rjam = musttail call ghccc i64 %je_am(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)\n"
+        "  ret i64 %rjam\n"
+    )
+    assert old_am in seg, "arith_mixed_s0 branch mismatch"
+    ir = ir[:i] + seg.replace(old_am, new_am, 1) + ir[j:]
+
     # 3. Allow llvmir_thunk_call_prim to resume directly into JIT caller after leaf C primitive!
     marker = "define internal ghccc i64 @llvmir_thunk_call_prim("
     i = ir.index(marker)
@@ -2928,7 +2966,7 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
         f"  %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}\n"
         "  %mt = load ptr, ptr %p_mt, align 8\n"
         "  %cb_sh = lshr i64 %cb, 4\n"
-        "  %cb_ix = and i64 %cb_sh, 4095\n"
+        "  %cb_ix = and i64 %cb_sh, 16383\n"
         "  %cb_bo = shl i64 %cb_ix, 4\n"
         "  %cb_me = getelementptr inbounds i8, ptr %mt, i64 %cb_bo\n"
         "  %cb_mm = load i64, ptr %cb_me, align 8\n"
@@ -2936,13 +2974,15 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
         "  br i1 %cb_hit, label %cb_jit, label %cb_cnt, !prof !0\n"
         "cb_jit:\n"
         "  %p_cbj = getelementptr inbounds i8, ptr %cb_me, i64 8\n"
-        "  %cbj = load ptr, ptr %p_cbj, align 8\n"
+        "  %cbj_raw = load i64, ptr %p_cbj, align 8\n"
+        "  %cbj_clr = and i64 %cbj_raw, -2\n"
+        "  %cbj = inttoptr i64 %cbj_clr to ptr\n"
         "  %rcbj = musttail call ghccc i64 %cbj(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
         "  ret i64 %rcbj\n"
         "cb_cnt:\n"
         f"  %p_bcnt = getelementptr inbounds i8, ptr %vm, i64 {OFF_BLK_CNTS}\n"
         "  %bcnt = load ptr, ptr %p_bcnt, align 8\n"
-        "  %bc_ix = and i64 %cb_sh, 1023\n"
+        "  %bc_ix = and i64 %cb_sh, 4095\n"
         "  %bc_p = getelementptr inbounds i32, ptr %bcnt, i64 %bc_ix\n"
         "  %bc_v = load i32, ptr %bc_p, align 4\n"
         "  %bc_v1 = add i32 %bc_v, 1\n"
@@ -2995,6 +3035,1992 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
     ir = ir[:i] + seg + ir[j:]
 
     return ir + JIT_BRIDGE_IR
+
+
+def emit_jit_rsb_stubs(arch: str, cc: str) -> str:
+    """Emit Single-Source-of-Truth direct hardware-RSB PIC primitive stubs and
+    FullBlockClosure activation stubs (compiled natively for BOTH x86-64 and AArch64!).
+    Appended AFTER wrapped_fns renaming so every fallback call targets the naked asm
+    sp/x30-resetting wrapper (@llvmir_jit_prim_fallback_N / @llvmir_jit_pic_block_slow_N /
+    @llvmir_thunk_overflow)."""
+    if arch == "aarch64":
+        ret_asm = 'call void asm sideeffect "ret", "{x20},{x22},{x23},{x24},{x25},~{memory}"'
+    else:
+        ret_asm = 'call void asm sideeffect "retq", "{r13},{r12},{rbx},{r14},{rsi},~{memory}"'
+
+    def rsb_ret(sp_v: str, res_v: str, tag: str = "") -> str:
+        return (
+            f"  %p_cm{tag} = getelementptr inbounds i8, ptr %fp, i64 -8\n"
+            f"  %cm{tag} = load i64, ptr %p_cm{tag}, align 8\n"
+            f"  {ret_asm}(ptr %vm, ptr {sp_v}, ptr %fp, i64 {res_v}, i64 %cm{tag})\n"
+            f"  unreachable"
+        )
+
+    def tail_fb(nargs: int, tag: str = "") -> str:
+        return (
+            f"  %rfb{tag} = musttail call {cc} i64 @llvmir_jit_prim_fallback_{nargs}"
+            f"(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)\n"
+            f"  ret i64 %rfb{tag}"
+        )
+
+    out: List[str] = [
+        "",
+        "; =========================================================================",
+        "; Direct Hardware-RSB PIC Primitive & FullBlockClosure Stubs (x86-64 & AArch64)",
+        "; =========================================================================",
+        f"declare {cc} i64 @llvmir_thunk_overflow(ptr, ptr, ptr, ptr, i64, i64) nounwind",
+    ]
+    for na in range(5):
+        out.append(f"declare {cc} i64 @llvmir_jit_prim_fallback_{na}(ptr, ptr, ptr, ptr, i64, i64) cold noinline nounwind")
+    for na in range(3):
+        out.append(f"declare {cc} i64 @llvmir_jit_pic_block_slow_{na}(ptr, ptr, ptr, ptr, i64, i64) cold noinline nounwind")
+    for na in range(3):
+        out.append(f"declare {cc} i64 @llvmir_jit_mega_miss_{na}(ptr, ptr, ptr, ptr, i64, i64) cold noinline nounwind")
+
+    # -------------------------------------------------------------------------
+    # Wrapped fallback _impls (reached ONLY after naked asm resets sp/x30!)
+    # Also serve directly as generic C-prim PIC trampolines for nargs=0..4!
+    # -------------------------------------------------------------------------
+    for na in range(5):
+        push_r = ""
+        sp_arg = "%sp"
+        if na == 0:
+            push_r = (
+                "  %sp_p0 = getelementptr inbounds i64, ptr %sp, i64 -1\n"
+                "  store i64 %rcvr, ptr %sp_p0, align 8\n"
+            )
+            sp_arg = "%sp_p0"
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_fallback_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) cold noinline nounwind {{
+{push_r}  %mode = call i32 @llvmir_rt_jit_prim_fallback(ptr %vm, ptr %ip, ptr {sp_arg}, ptr %fp, i64 %callee_m, i32 {na})
+  %p_ip = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_IP}
+  %nip = load ptr, ptr %p_ip, align 8
+  %p_sp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}
+  %nsp = load ptr, ptr %p_sp, align 8
+  %p_fp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_FP}
+  %nfp = load ptr, ptr %p_fp, align 8
+  %p_m = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}
+  %nm = load i64, ptr %p_m, align 8
+  switch i32 %mode, label %m_p1_s0 [
+    i32 1, label %m_p1_s1
+    i32 2, label %m_jit_s0
+    i32 3, label %m_jit_s1
+  ]
+m_jit_s0:
+  %p_je0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je0 = load ptr, ptr %p_je0, align 8
+  %rj0 = musttail call {cc} i64 %je0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %rj0
+m_jit_s1:
+  %p_je1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je1 = load ptr, ptr %p_je1, align 8
+  %p_t1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
+  %nt1 = load i64, ptr %p_t1, align 8
+  %rj1 = musttail call {cc} i64 %je1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt1, i64 %nm)
+  ret i64 %rj1
+m_p1_s1:
+  %p_t2 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
+  %nt2 = load i64, ptr %p_t2, align 8
+  %bc1 = load i8, ptr %nip, align 1
+  %bi1 = zext i8 %bc1 to i64
+  %sl1 = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi1
+  %fn1 = load ptr, ptr %sl1, align 8
+  %r1 = musttail call {cc} i64 %fn1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt2, i64 %nm)
+  ret i64 %r1
+m_p1_s0:
+  %bc0 = load i8, ptr %nip, align 1
+  %bi0 = zext i8 %bc0 to i64
+  %sl0 = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi0
+  %fn0 = load ptr, ptr %sl0, align 8
+  %r0 = musttail call {cc} i64 %fn0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %r0
+}}""")
+
+    # -------------------------------------------------------------------------
+    # 0-arg Direct RSB PIC Primitive Stubs
+    # -------------------------------------------------------------------------
+    # 1. primitiveClass (prim 111: class / species)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_class(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %tag = and i64 %rcvr, 7
+  %is_imm = icmp ne i64 %tag, 0
+  br i1 %is_imm, label %lookup, label %load_ci
+load_ci:
+  %rp = inttoptr i64 %rcvr to ptr
+  %rh = load i32, ptr %rp, align 4
+  %rci = and i32 %rh, 4194303
+  %rci64 = zext i32 %rci to i64
+  br label %lookup
+lookup:
+  %ci = phi i64 [ %tag, %0 ], [ %rci64, %load_ci ]
+  %p_hr = getelementptr inbounds i8, ptr %vm, i64 {OFF_HIDDEN_ROOTS}
+  %hr = load i64, ptr %p_hr, align 8
+  %hrp = inttoptr i64 %hr to ptr
+  %maj = lshr i64 %ci, 10
+  %maj8 = shl i64 %maj, 3
+  %majoff = add i64 %maj8, 8
+  %pagep = getelementptr inbounds i8, ptr %hrp, i64 %majoff
+  %page = load i64, ptr %pagep, align 8
+  %pageptr = inttoptr i64 %page to ptr
+  %min = and i64 %ci, 1023
+  %min8 = shl i64 %min, 3
+  %minoff = add i64 %min8, 8
+  %clsp = getelementptr inbounds i8, ptr %pageptr, i64 %minoff
+  %cls = load i64, ptr %clsp, align 8
+{rsb_ret("%sp", "%cls")}
+}}""")
+
+    # 2. primitiveAsFloat (prim 40: SmallInteger>>asFloat -> direct SmallFloat64)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_as_float(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %is_smi = and i64 %rcvr, 1
+  %ok = icmp ne i64 %is_smi, 0
+  br i1 %ok, label %conv, label %slow, !prof !0
+conv:
+  %iv = ashr i64 %rcvr, 3
+  %dv = sitofp i64 %iv to double
+  %bits = bitcast double %dv to i64
+  %lo = shl i64 %bits, 1
+  %hi = lshr i64 %bits, 63
+  %rot = or i64 %lo, %hi
+  %is_zero = icmp ule i64 %rot, 1
+  br i1 %is_zero, label %ret_z, label %non_zero, !prof !1
+ret_z:
+  %rz0 = shl i64 %rot, 3
+  %rz = or i64 %rz0, 4
+{rsb_ret("%sp", "%rz", "_z")}
+non_zero:
+  %rot2 = sub i64 %rot, 8070450532247928832
+  %chk = add i64 %rot2, -2
+  %fits = icmp ult i64 %chk, 2305843009213693950
+  br i1 %fits, label %ret_f, label %slow, !prof !0
+ret_f:
+  %rf0 = shl i64 %rot2, 3
+  %rf = or i64 %rf0, 4
+{rsb_ret("%sp", "%rf", "_f")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # 3. primitiveHashMultiply (prim 159: SmallInteger>>hashMultiply)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_hash_multiply(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %is_smi = and i64 %rcvr, 1
+  %ok = icmp ne i64 %is_smi, 0
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %v = ashr i64 %rcvr, 3
+  %m = mul i64 %v, 1664525
+  %m28 = and i64 %m, 268435455
+  %sh = shl i64 %m28, 3
+  %res = or i64 %sh, 1
+{rsb_ret("%sp", "%res")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # 4. primitiveImmediateAsInteger (prim 171: Character>>asciiValue / asInteger)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_imm_as_int(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %t = and i64 %rcvr, 7
+  %is_ch = icmp eq i64 %t, 2
+  br i1 %is_ch, label %do_ch, label %chk_smi, !prof !0
+do_ch:
+  %res_ch = xor i64 %rcvr, 3
+{rsb_ret("%sp", "%res_ch", "_ch")}
+chk_smi:
+  %is_smi = icmp eq i64 %t, 1
+  br i1 %is_smi, label %do_smi, label %slow, !prof !0
+do_smi:
+{rsb_ret("%sp", "%rcvr", "_smi")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # 5. primitiveIdentityHash (prim 75) & primitiveBehaviorHash (prim 175)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_id_hash(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %t = and i64 %rcvr, 7
+  %is_ptr = icmp eq i64 %t, 0
+  br i1 %is_ptr, label %ld_h, label %slow, !prof !0
+ld_h:
+  %rp = inttoptr i64 %rcvr to ptr
+  %p_h = getelementptr inbounds i8, ptr %rp, i64 4
+  %hraw = load i32, ptr %p_h, align 4
+  %h = and i32 %hraw, 4194303
+  %nz = icmp ne i32 %h, 0
+  br i1 %nz, label %fast, label %slow, !prof !0
+fast:
+  %h64 = zext i32 %h to i64
+  %hsh = shl i64 %h64, 3
+  %res = or i64 %hsh, 1
+{rsb_ret("%sp", "%res")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # 6. primitiveSize (prim 62: size / basicSize)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_size(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %t = and i64 %rcvr, 7
+  %is_ptr = icmp eq i64 %t, 0
+  br i1 %is_ptr, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %is_arr = icmp eq i32 %fmt, 2
+  %is_64 = icmp eq i32 %fmt, 9
+  %is_word = or i1 %is_arr, %is_64
+  br i1 %is_word, label %ret_len, label %chk_byte
+chk_byte:
+  %fmt_hi = and i32 %fmt, -8
+  %is_byte = icmp eq i32 %fmt_hi, 16
+  br i1 %is_byte, label %do_byte, label %chk_long
+do_byte:
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  br label %ret_len
+chk_long:
+  %is_32 = icmp uge i32 %fmt, 10
+  %lt_16 = icmp ult i32 %fmt, 16
+  %is_mid = and i1 %is_32, %lt_16
+  br i1 %is_mid, label %do_mid, label %slow, !prof !0
+do_mid:
+  %is_16 = icmp uge i32 %fmt, 12
+  br i1 %is_16, label %do_short, label %do_32
+do_short:
+  %ns4x = shl i64 %ns, 2
+  %srem = and i32 %fmt, 3
+  %srem64 = zext i32 %srem to i64
+  %slen = sub i64 %ns4x, %srem64
+  br label %ret_len
+do_32:
+  %ns2x = shl i64 %ns, 1
+  %lrem = and i32 %fmt, 1
+  %lrem64 = zext i32 %lrem to i64
+  %llen = sub i64 %ns2x, %lrem64
+  br label %ret_len
+ret_len:
+  %len = phi i64 [ %ns, %have_ns ], [ %blen, %do_byte ], [ %slen, %do_short ], [ %llen, %do_32 ]
+  %lsh = shl i64 %len, 3
+  %res = or i64 %lsh, 1
+{rsb_ret("%sp", "%res")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # 7. primitiveNew (prim 70: Behavior>>basicNew - Spur64 Eden allocation!)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_basic_new(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %rt = and i64 %rcvr, 7
+  %rptr_ok = icmp eq i64 %rt, 0
+  br i1 %rptr_ok, label %chk_beh, label %slow, !prof !0
+chk_beh:
+  %rp = inttoptr i64 %rcvr to ptr
+  %rh = load i32, ptr %rp, align 4
+  %rfmt0 = lshr i32 %rh, 24
+  %rfmt = and i32 %rfmt0, 31
+  %rf_ok = icmp ule i32 %rfmt, 5
+  %p_rns = getelementptr inbounds i8, ptr %rp, i64 7
+  %rns = load i8, ptr %p_rns, align 1
+  %rns_ok = icmp ugt i8 %rns, 2
+  %b_ok = and i1 %rf_ok, %rns_ok
+  br i1 %b_ok, label %chk_spec, label %slow, !prof !0
+chk_spec:
+  %p_spec = getelementptr inbounds i8, ptr %rp, i64 24
+  %spec = load i64, ptr %p_spec, align 8
+  %spec_t = and i64 %spec, 7
+  %spec_smi = icmp eq i64 %spec_t, 1
+  %p_ci = getelementptr inbounds i8, ptr %rp, i64 4
+  %ci_raw = load i32, ptr %p_ci, align 4
+  %ci = and i32 %ci_raw, 4194303
+  %ci_nz = icmp ne i32 %ci, 0
+  %sp_fmt0 = lshr i64 %spec, 19
+  %sp_fmt = and i64 %sp_fmt0, 31
+  %sp_ok = icmp ule i64 %sp_fmt, 1
+  %nf0 = lshr i64 %spec, 3
+  %nf = and i64 %nf0, 65535
+  %nf_ok = icmp ult i64 %nf, 255
+  %ok1 = and i1 %spec_smi, %ci_nz
+  %ok2 = and i1 %sp_ok, %nf_ok
+  %ok_all = and i1 %ok1, %ok2
+  br i1 %ok_all, label %chk_ctbl, label %slow, !prof !0
+chk_ctbl:
+  %p_hr = getelementptr inbounds i8, ptr %vm, i64 {OFF_HIDDEN_ROOTS}
+  %hr = load i64, ptr %p_hr, align 8
+  %hrp = inttoptr i64 %hr to ptr
+  %ci64 = zext i32 %ci to i64
+  %maj = lshr i64 %ci64, 10
+  %maj8 = shl i64 %maj, 3
+  %majoff = add i64 %maj8, 8
+  %pagep = getelementptr inbounds i8, ptr %hrp, i64 %majoff
+  %page = load i64, ptr %pagep, align 8
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %pg_ok = icmp ne i64 %page, %nil
+  br i1 %pg_ok, label %chk_ctbl2, label %slow, !prof !0
+chk_ctbl2:
+  %pageptr = inttoptr i64 %page to ptr
+  %min = and i64 %ci64, 1023
+  %min8 = shl i64 %min, 3
+  %minoff = add i64 %min8, 8
+  %clsp = getelementptr inbounds i8, ptr %pageptr, i64 %minoff
+  %cls = load i64, ptr %clsp, align 8
+  %cmatch = icmp eq i64 %cls, %rcvr
+  br i1 %cmatch, label %try_alloc, label %slow, !prof !0
+try_alloc:
+  %n_nz = icmp ne i64 %nf, 0
+  %n_alloc = select i1 %n_nz, i64 %nf, i64 1
+  %by0 = shl i64 %n_alloc, 3
+  %by = add i64 %by0, 8
+  %p_fsp = getelementptr inbounds i8, ptr %vm, i64 {OFF_FREE_START_P}
+  %fsp = load ptr, ptr %p_fsp, align 8
+  %fs = load i64, ptr %fsp, align 8
+  %p_stp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SCAV_THR_P}
+  %stp = load ptr, ptr %p_stp, align 8
+  %st = load i64, ptr %stp, align 8
+  %nfs = add i64 %fs, %by
+  %fits = icmp ule i64 %nfs, %st
+  br i1 %fits, label %do_alloc, label %slow, !prof !0
+do_alloc:
+  store i64 %nfs, ptr %fsp, align 8
+  %objp = inttoptr i64 %fs to ptr
+  %h_ns = shl i64 %nf, 56
+  %h_fmt = shl i64 %sp_fmt, 24
+  %h0 = or i64 %h_ns, %h_fmt
+  %h1 = or i64 %h0, %ci64
+  store i64 %h1, ptr %objp, align 8
+  br i1 %n_nz, label %fill_loop, label %fill_zero
+fill_zero:
+  %pz = getelementptr inbounds i8, ptr %objp, i64 8
+  store i64 0, ptr %pz, align 8
+  br label %done
+fill_loop:
+  %fi = phi i64 [ 0, %do_alloc ], [ %fi_n, %fill_loop ]
+  %fi8 = shl i64 %fi, 3
+  %foff = add i64 %fi8, 8
+  %fp_el = getelementptr inbounds i8, ptr %objp, i64 %foff
+  store i64 %nil, ptr %fp_el, align 8
+  %fi_n = add nuw nsw i64 %fi, 1
+  %fdone = icmp eq i64 %fi_n, %nf
+  br i1 %fdone, label %done, label %fill_loop, !llvm.loop !2
+done:
+{rsb_ret("%sp", "%fs")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # -------------------------------------------------------------------------
+    # 1-arg Direct RSB PIC Primitive Stubs
+    # -------------------------------------------------------------------------
+    # 8. primitiveBitXor (prim 16: SmallInteger>>bitXor:)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_bitxor(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok = icmp ne i64 %smi, 0
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %xr = xor i64 %rcvr, %arg
+  %res = or i64 %xr, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 9. primitiveBitAnd (prim 14) & primitiveBitOr (prim 15) (non-negative SmallIntegers!)
+    for pname, op in (("bitand", "and"), ("bitor", "or")):
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_{pname}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok_smi = icmp ne i64 %smi, 0
+  %comb = or i64 %rcvr, %arg
+  %nonneg = icmp sge i64 %comb, 0
+  %ok = and i1 %ok_smi, %nonneg
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %res = {op} i64 %rcvr, %arg
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 10. primitiveBitShift (prim 17)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_bitshift(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok = icmp ne i64 %smi, 0
+  br i1 %ok, label %chk_dir, label %slow, !prof !0
+chk_dir:
+  %n = ashr i64 %arg, 3
+  %v = ashr i64 %rcvr, 3
+  %is_neg = icmp slt i64 %n, 0
+  br i1 %is_neg, label %shr_path, label %shl_path
+shr_path:
+  %neg_ok = icmp sge i64 %n, -61
+  br i1 %neg_ok, label %do_shr, label %slow, !prof !0
+do_shr:
+  %nn = sub i64 0, %n
+  %rv = ashr i64 %v, %nn
+  %rsh = shl i64 %rv, 3
+  %res_r = or i64 %rsh, 1
+  %nsp_r = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp_r", "%res_r", "_r")}
+shl_path:
+  %pos_ok = icmp sle i64 %n, 60
+  br i1 %pos_ok, label %do_shl, label %slow, !prof !0
+do_shl:
+  %sv = shl i64 %v, %n
+  %back = ashr i64 %sv, %n
+  %no_ov1 = icmp eq i64 %back, %v
+  %top = lshr i64 %sv, 60
+  %top1 = add i64 %top, 1
+  %topm = and i64 %top1, 15
+  %no_ov2 = icmp ule i64 %topm, 1
+  %no_ov = and i1 %no_ov1, %no_ov2
+  br i1 %no_ov, label %ret_shl, label %slow, !prof !0
+ret_shl:
+  %ssh = shl i64 %sv, 3
+  %res_l = or i64 %ssh, 1
+  %nsp_l = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp_l", "%res_l", "_l")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 11. SmallInt arithmetic & compare 1-arg prims (add=1, sub=2, mul=9, mod=11, div=12, cmp=3..8)
+    for pname, intr in (("add", "@llvm.sadd.with.overflow.i64"), ("sub", "@llvm.ssub.with.overflow.i64")):
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_{pname}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok = icmp ne i64 %smi, 0
+  br i1 %ok, label %do_op, label %slow, !prof !0
+do_op:
+  %a0 = add i64 %arg, -1
+  %ov = call {{ i64, i1 }} {intr}(i64 %rcvr, i64 %a0)
+  %res = extractvalue {{ i64, i1 }} %ov, 0
+  %ovf = extractvalue {{ i64, i1 }} %ov, 1
+  br i1 %ovf, label %slow, label %done, !prof !1
+done:
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_mul(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok = icmp ne i64 %smi, 0
+  br i1 %ok, label %do_mul, label %slow, !prof !0
+do_mul:
+  %rv = ashr i64 %rcvr, 3
+  %av = ashr i64 %arg, 3
+  %rv32 = trunc i64 %rv to i32
+  %rv_e = sext i32 %rv32 to i64
+  %av32 = trunc i64 %av to i32
+  %av_e = sext i32 %av32 to i64
+  %c1 = icmp eq i64 %rv, %rv_e
+  %c2 = icmp eq i64 %av, %av_e
+  %c12 = and i1 %c1, %c2
+  br i1 %c12, label %mul_chk, label %slow, !prof !0
+mul_chk:
+  %prod = mul nsw i64 %rv, %av
+  %top = lshr i64 %prod, 60
+  %top1 = add i64 %top, 1
+  %topm = and i64 %top1, 15
+  %fits = icmp ule i64 %topm, 1
+  br i1 %fits, label %done, label %slow, !prof !0
+done:
+  %psh = shl i64 %prod, 3
+  %res = or i64 %psh, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    for pname, divop in (("mod", "urem"), ("intdiv", "udiv")):
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_{pname}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok_s = icmp ne i64 %smi, 0
+  %ok_a = icmp sgt i64 %arg, 1
+  %ok_r = icmp sgt i64 %rcvr, 0
+  %ok1 = and i1 %ok_s, %ok_a
+  %ok = and i1 %ok1, %ok_r
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %rv = lshr i64 %rcvr, 3
+  %av = lshr i64 %arg, 3
+  %q = {divop} i64 %rv, %av
+  %qsh = shl i64 %q, 3
+  %res = or i64 %qsh, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    for pname, pred in (("lt", "slt"), ("gt", "sgt"), ("le", "sle"), ("ge", "sge"), ("eq", "eq"), ("ne", "ne")):
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_{pname}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %both = and i64 %rcvr, %arg
+  %smi = and i64 %both, 1
+  %ok = icmp ne i64 %smi, 0
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %c = icmp {pred} i64 %rcvr, %arg
+  %p_t = getelementptr inbounds i8, ptr %vm, i64 {OFF_TRUE}
+  %tv = load i64, ptr %p_t, align 8
+  %p_f = getelementptr inbounds i8, ptr %vm, i64 {OFF_FALSE}
+  %fv = load i64, ptr %p_f, align 8
+  %res = select i1 %c, i64 %tv, i64 %fv
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 12. primitiveNewWithArg (prim 71: Behavior>>basicNew: / new:)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_basic_new_arg(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %at = and i64 %arg, 1
+  %rt = and i64 %rcvr, 7
+  %a_smi = icmp ne i64 %at, 0
+  %r_ptr = icmp eq i64 %rt, 0
+  %ok0 = and i1 %a_smi, %r_ptr
+  br i1 %ok0, label %chk_n, label %slow, !prof !0
+chk_n:
+  %nel = ashr i64 %arg, 3
+  %nel_ok = icmp ult i64 %nel, 2033
+  br i1 %nel_ok, label %chk_beh, label %slow, !prof !0
+chk_beh:
+  %rp = inttoptr i64 %rcvr to ptr
+  %rh = load i32, ptr %rp, align 4
+  %rfmt0 = lshr i32 %rh, 24
+  %rfmt = and i32 %rfmt0, 31
+  %rf_ok = icmp ule i32 %rfmt, 5
+  %p_rns = getelementptr inbounds i8, ptr %rp, i64 7
+  %rns = load i8, ptr %p_rns, align 1
+  %rns_ok = icmp ugt i8 %rns, 2
+  %b_ok = and i1 %rf_ok, %rns_ok
+  br i1 %b_ok, label %chk_spec, label %slow, !prof !0
+chk_spec:
+  %p_spec = getelementptr inbounds i8, ptr %rp, i64 24
+  %spec = load i64, ptr %p_spec, align 8
+  %spec_t = and i64 %spec, 7
+  %spec_smi = icmp eq i64 %spec_t, 1
+  %p_ci = getelementptr inbounds i8, ptr %rp, i64 4
+  %ci_raw = load i32, ptr %p_ci, align 4
+  %ci = and i32 %ci_raw, 4194303
+  %ci_nz = icmp ne i32 %ci, 0
+  %ok1 = and i1 %spec_smi, %ci_nz
+  br i1 %ok1, label %chk_ctbl, label %slow, !prof !0
+chk_ctbl:
+  %p_hr = getelementptr inbounds i8, ptr %vm, i64 {OFF_HIDDEN_ROOTS}
+  %hr = load i64, ptr %p_hr, align 8
+  %hrp = inttoptr i64 %hr to ptr
+  %ci64 = zext i32 %ci to i64
+  %maj = lshr i64 %ci64, 10
+  %maj8 = shl i64 %maj, 3
+  %majoff = add i64 %maj8, 8
+  %pagep = getelementptr inbounds i8, ptr %hrp, i64 %majoff
+  %page = load i64, ptr %pagep, align 8
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %pg_ok = icmp ne i64 %page, %nil
+  br i1 %pg_ok, label %chk_ctbl2, label %slow, !prof !0
+chk_ctbl2:
+  %pageptr = inttoptr i64 %page to ptr
+  %min = and i64 %ci64, 1023
+  %min8 = shl i64 %min, 3
+  %minoff = add i64 %min8, 8
+  %clsp = getelementptr inbounds i8, ptr %pageptr, i64 %minoff
+  %cls = load i64, ptr %clsp, align 8
+  %cmatch = icmp eq i64 %cls, %rcvr
+  br i1 %cmatch, label %dispatch_fmt, label %slow, !prof !0
+dispatch_fmt:
+  %sp_fmt0 = lshr i64 %spec, 19
+  %sp_fmt = and i64 %sp_fmt0, 31
+  switch i64 %sp_fmt, label %slow [
+    i64 2, label %fmt_arr
+    i64 16, label %fmt_byte
+    i64 3, label %fmt_fixvar
+    i64 4, label %fmt_fixvar
+  ]
+fmt_arr:
+  br label %try_alloc
+fmt_fixvar:
+  %ff0 = lshr i64 %spec, 3
+  %ff = and i64 %ff0, 65535
+  %fv_ns = add i64 %ff, %nel
+  br label %try_alloc
+fmt_byte:
+  %nb7 = add i64 %nel, 7
+  %b_ns = lshr i64 %nb7, 3
+  %b_rem0 = sub i64 8, %nel
+  %b_rem = and i64 %b_rem0, 7
+  %b_fmt = add i64 16, %b_rem
+  br label %try_alloc
+try_alloc:
+  %nslots = phi i64 [ %nel, %fmt_arr ], [ %fv_ns, %fmt_fixvar ], [ %b_ns, %fmt_byte ]
+  %hfmt   = phi i64 [ 2, %fmt_arr ], [ %sp_fmt, %fmt_fixvar ], [ %b_fmt, %fmt_byte ]
+  %fillv  = phi i64 [ %nil, %fmt_arr ], [ %nil, %fmt_fixvar ], [ 0, %fmt_byte ]
+  %ns_ok = icmp ult i64 %nslots, 255
+  br i1 %ns_ok, label %chk_eden, label %slow, !prof !0
+chk_eden:
+  %n_nz = icmp ne i64 %nslots, 0
+  %n_alloc = select i1 %n_nz, i64 %nslots, i64 1
+  %by0 = shl i64 %n_alloc, 3
+  %by = add i64 %by0, 8
+  %p_fsp = getelementptr inbounds i8, ptr %vm, i64 {OFF_FREE_START_P}
+  %fsp = load ptr, ptr %p_fsp, align 8
+  %fs = load i64, ptr %fsp, align 8
+  %p_stp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SCAV_THR_P}
+  %stp = load ptr, ptr %p_stp, align 8
+  %st = load i64, ptr %stp, align 8
+  %nfs = add i64 %fs, %by
+  %fits = icmp ule i64 %nfs, %st
+  br i1 %fits, label %do_alloc, label %slow, !prof !0
+do_alloc:
+  store i64 %nfs, ptr %fsp, align 8
+  %objp = inttoptr i64 %fs to ptr
+  %h_ns = shl i64 %nslots, 56
+  %h_f = shl i64 %hfmt, 24
+  %h0 = or i64 %h_ns, %h_f
+  %h1 = or i64 %h0, %ci64
+  store i64 %h1, ptr %objp, align 8
+  %fval = select i1 %n_nz, i64 %fillv, i64 0
+  br label %fill_loop
+fill_loop:
+  %fi = phi i64 [ 0, %do_alloc ], [ %fi_n, %fill_loop ]
+  %fi8 = shl i64 %fi, 3
+  %foff = add i64 %fi8, 8
+  %fp_el = getelementptr inbounds i8, ptr %objp, i64 %foff
+  store i64 %fval, ptr %fp_el, align 8
+  %fi_n = add nuw nsw i64 %fi, 1
+  %fdone = icmp eq i64 %fi_n, %n_alloc
+  br i1 %fdone, label %done, label %fill_loop, !llvm.loop !2
+done:
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%fs")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 13. primitiveAsCharacter (prim 170: Character class>>value: 1-arg)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_as_char(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %at = and i64 %arg, 1
+  %a_smi = icmp ne i64 %at, 0
+  br i1 %a_smi, label %chk_rng, label %slow, !prof !0
+chk_rng:
+  %code = ashr i64 %arg, 3
+  %ok = icmp ule i64 %code, 1073741823
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %res = xor i64 %arg, 3
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 14. primitiveIdentical (prim 110) & primitiveNotIdentical (prim 169)
+    for pname, pred in (("identical", "eq"), ("not_identical", "ne")):
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_{pname}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %at = and i64 %arg, 7
+  %a_ptr = icmp eq i64 %at, 0
+  br i1 %a_ptr, label %chk_fwd, label %fast
+chk_fwd:
+  %ap = inttoptr i64 %arg to ptr
+  %ah = load i32, ptr %ap, align 4
+  %af = and i32 %ah, 4194295
+  %afwd = icmp eq i32 %af, 0
+  br i1 %afwd, label %slow, label %fast, !prof !1
+fast:
+  %c = icmp {pred} i64 %rcvr, %arg
+  %p_t = getelementptr inbounds i8, ptr %vm, i64 {OFF_TRUE}
+  %tv = load i64, ptr %p_t, align 8
+  %p_f = getelementptr inbounds i8, ptr %vm, i64 {OFF_FALSE}
+  %fv = load i64, ptr %p_f, align 8
+  %res = select i1 %c, i64 %tv, i64 %fv
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 15. primitiveAt (prim 60) & primitiveStringAt (prim 63)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %rt = and i64 %rcvr, 7
+  %at = and i64 %arg, 1
+  %r_ptr = icmp eq i64 %rt, 0
+  %a_smi = icmp ne i64 %at, 0
+  %ok = and i1 %r_ptr, %a_smi
+  br i1 %ok, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %ix0 = ashr i64 %arg, 3
+  %ix = add i64 %ix0, -1
+  %is_arr = icmp eq i32 %fmt, 2
+  br i1 %is_arr, label %do_arr, label %chk_byte
+do_arr:
+  %inb_a = icmp ult i64 %ix, %ns
+  br i1 %inb_a, label %ld_arr, label %slow, !prof !0
+ld_arr:
+  %ix8 = shl i64 %ix, 3
+  %aoff = add i64 %ix8, 8
+  %ap = getelementptr inbounds i8, ptr %rp, i64 %aoff
+  %av = load i64, ptr %ap, align 8
+  %nsp_a = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp_a", "%av", "_a")}
+chk_byte:
+  %fhi = and i32 %fmt, -8
+  %is_b = icmp eq i32 %fhi, 16
+  br i1 %is_b, label %do_byte, label %slow, !prof !0
+do_byte:
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  %inb_b = icmp ult i64 %ix, %blen
+  br i1 %inb_b, label %ld_byte, label %slow, !prof !0
+ld_byte:
+  %boff = add i64 %ix, 8
+  %bp = getelementptr inbounds i8, ptr %rp, i64 %boff
+  %b8 = load i8, ptr %bp, align 1
+  %b64 = zext i8 %b8 to i64
+  %bsh = shl i64 %b64, 3
+  %bv = or i64 %bsh, 1
+  %nsp_b = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp_b", "%bv", "_b")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_string_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %rt = and i64 %rcvr, 7
+  %at = and i64 %arg, 1
+  %r_ptr = icmp eq i64 %rt, 0
+  %a_smi = icmp ne i64 %at, 0
+  %ok = and i1 %r_ptr, %a_smi
+  br i1 %ok, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %fhi = and i32 %fmt, -8
+  %is_b = icmp eq i32 %fhi, 16
+  br i1 %is_b, label %ld_ns, label %slow, !prof !0
+ld_ns:
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %ix0 = ashr i64 %arg, 3
+  %ix = add i64 %ix0, -1
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  %inb = icmp ult i64 %ix, %blen
+  br i1 %inb, label %ld_b, label %slow, !prof !0
+ld_b:
+  %boff = add i64 %ix, 8
+  %bp = getelementptr inbounds i8, ptr %rp, i64 %boff
+  %b8 = load i8, ptr %bp, align 1
+  %b64 = zext i8 %b8 to i64
+  %bsh = shl i64 %b64, 3
+  %cv = or i64 %bsh, 2
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%cv")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 16. primitiveObjectAt (prim 68: CompiledCode>>objectAt:)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_object_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %at = and i64 %arg, 1
+  %rt = and i64 %rcvr, 7
+  %a_smi = icmp ne i64 %at, 0
+  %r_ptr = icmp eq i64 %rt, 0
+  %ok = and i1 %a_smi, %r_ptr
+  br i1 %ok, label %chk_b, label %slow, !prof !0
+chk_b:
+  %rp = inttoptr i64 %rcvr to ptr
+  %p_hd = getelementptr inbounds i8, ptr %rp, i64 8
+  %hd = load i64, ptr %p_hd, align 8
+  %nl0 = lshr i64 %hd, 3
+  %nl = and i64 %nl0, 32767
+  %ix0 = ashr i64 %arg, 3
+  %ix1 = add i64 %ix0, -1
+  %inb = icmp ule i64 %ix1, %nl
+  br i1 %inb, label %fast, label %slow, !prof !0
+fast:
+  %ix8 = shl i64 %ix1, 3
+  %off = add i64 %ix8, 8
+  %ep = getelementptr inbounds i8, ptr %rp, i64 %off
+  %val = load i64, ptr %ep, align 8
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%val")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # 17. primitiveStringCompareWith (prim 158, 1-arg: ByteString>>compareWith:)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_string_compare(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %arg = load i64, ptr %sp, align 8
+  %rt = and i64 %rcvr, 7
+  %at = and i64 %arg, 7
+  %both = or i64 %rt, %at
+  %both_ptr = icmp eq i64 %both, 0
+  br i1 %both_ptr, label %chk_fmts, label %slow, !prof !0
+chk_fmts:
+  %p1 = inttoptr i64 %rcvr to ptr
+  %h1 = load i32, ptr %p1, align 4
+  %f10 = lshr i32 %h1, 24
+  %f1 = and i32 %f10, 31
+  %f1hi = and i32 %f1, -8
+  %ok1 = icmp eq i32 %f1hi, 16
+  %p2 = inttoptr i64 %arg to ptr
+  %h2 = load i32, ptr %p2, align 4
+  %f20 = lshr i32 %h2, 24
+  %f2 = and i32 %f20, 31
+  %f2hi = and i32 %f2, -8
+  %ok2 = icmp eq i32 %f2hi, 16
+  %fok = and i1 %ok1, %ok2
+  br i1 %fok, label %ld_l1, label %slow, !prof !0
+ld_l1:
+  %p_ns1 = getelementptr inbounds i8, ptr %p1, i64 7
+  %ns1_8 = load i8, ptr %p_ns1, align 1
+  %ov1 = icmp eq i8 %ns1_8, -1
+  br i1 %ov1, label %ov1_b, label %sm1_b, !prof !1
+ov1_b:
+  %po1 = getelementptr inbounds i8, ptr %p1, i64 -8
+  %ro1 = load i64, ptr %po1, align 8
+  %ns1_big = and i64 %ro1, 72057594037927935
+  br label %ld_l2
+sm1_b:
+  %ns1_sm = zext i8 %ns1_8 to i64
+  br label %ld_l2
+ld_l2:
+  %ns1 = phi i64 [ %ns1_big, %ov1_b ], [ %ns1_sm, %sm1_b ]
+  %p_ns2 = getelementptr inbounds i8, ptr %p2, i64 7
+  %ns2_8 = load i8, ptr %p_ns2, align 1
+  %ov2 = icmp eq i8 %ns2_8, -1
+  br i1 %ov2, label %ov2_b, label %sm2_b, !prof !1
+ov2_b:
+  %po2 = getelementptr inbounds i8, ptr %p2, i64 -8
+  %ro2 = load i64, ptr %po2, align 8
+  %ns2_big = and i64 %ro2, 72057594037927935
+  br label %cmp_prep
+sm2_b:
+  %ns2_sm = zext i8 %ns2_8 to i64
+  br label %cmp_prep
+cmp_prep:
+  %ns2 = phi i64 [ %ns2_big, %ov2_b ], [ %ns2_sm, %sm2_b ]
+  %l1a = shl i64 %ns1, 3
+  %f1lo = and i32 %f1, 7
+  %f1lo64 = zext i32 %f1lo to i64
+  %len1 = sub i64 %l1a, %f1lo64
+  %l2a = shl i64 %ns2, 3
+  %f2lo = and i32 %f2, 7
+  %f2lo64 = zext i32 %f2lo to i64
+  %len2 = sub i64 %l2a, %f2lo64
+  %lt_len = icmp ult i64 %len1, %len2
+  %minl = select i1 %lt_len, i64 %len1, i64 %len2
+  %has_b = icmp ne i64 %minl, 0
+  br i1 %has_b, label %loop, label %eq_prefix
+loop:
+  %i = phi i64 [ 0, %cmp_prep ], [ %inext, %loop_next ]
+  %off = add i64 %i, 8
+  %bp1 = getelementptr inbounds i8, ptr %p1, i64 %off
+  %bp2 = getelementptr inbounds i8, ptr %p2, i64 %off
+  %c1_8 = load i8, ptr %bp1, align 1
+  %c2_8 = load i8, ptr %bp2, align 1
+  %same = icmp eq i8 %c1_8, %c2_8
+  br i1 %same, label %loop_next, label %diff_byte
+loop_next:
+  %inext = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %inext, %minl
+  br i1 %more, label %loop, label %eq_prefix, !llvm.loop !2
+diff_byte:
+  %c1 = zext i8 %c1_8 to i64
+  %c2 = zext i8 %c2_8 to i64
+  %cdiff = sub i64 %c1, %c2
+  br label %finish
+eq_prefix:
+  %ldiff = sub i64 %len1, %len2
+  br label %finish
+finish:
+  %diff = phi i64 [ %cdiff, %diff_byte ], [ %ldiff, %eq_prefix ]
+  %dsh = shl i64 %diff, 3
+  %res = or i64 %dsh, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}""")
+
+    # -------------------------------------------------------------------------
+    # 2-arg Direct RSB PIC Primitive Stubs
+    # -------------------------------------------------------------------------
+    # 18. primitiveAtPut (prim 61) & primitiveStringAtPut (prim 64)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_at_put(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %val = load i64, ptr %sp, align 8
+  %p_ix = getelementptr inbounds i64, ptr %sp, i64 1
+  %ix_o = load i64, ptr %p_ix, align 8
+  %rt = and i64 %rcvr, 7
+  %it = and i64 %ix_o, 1
+  %r_ptr = icmp eq i64 %rt, 0
+  %i_smi = icmp ne i64 %it, 0
+  %ok0 = and i1 %r_ptr, %i_smi
+  br i1 %ok0, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %imm = and i32 %hdr, 8388608
+  %mut = icmp eq i32 %imm, 0
+  br i1 %mut, label %ld_ns, label %slow, !prof !0
+ld_ns:
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %ix0 = ashr i64 %ix_o, 3
+  %ix = add i64 %ix0, -1
+  %is_arr = icmp eq i32 %fmt, 2
+  br i1 %is_arr, label %do_arr, label %chk_byte
+do_arr:
+  %inb_a = icmp ult i64 %ix, %ns
+  br i1 %inb_a, label %chk_wb, label %slow, !prof !0
+chk_wb:
+  %vt = and i64 %val, 7
+  %vptr = icmp eq i64 %vt, 0
+  br i1 %vptr, label %wb_ptr, label %st_arr, !prof !1
+wb_ptr:
+  %p_sm = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPACE_MASK}
+  %sm = load i64, ptr %p_sm, align 8
+  %p_om = getelementptr inbounds i8, ptr %vm, i64 {OFF_OLD_MASK}
+  %om = load i64, ptr %p_om, align 8
+  %p_ps = getelementptr inbounds i8, ptr %vm, i64 {OFF_PERM_START}
+  %ps = load i64, ptr %p_ps, align 8
+  %rm_ = and i64 %rcvr, %sm
+  %is_old = icmp eq i64 %rm_, %om
+  %is_perm = icmp uge i64 %rcvr, %ps
+  %r_chk = or i1 %is_old, %is_perm
+  br i1 %r_chk, label %wb_old, label %st_arr
+wb_old:
+  %p_nm = getelementptr inbounds i8, ptr %vm, i64 {OFF_NEW_MASK}
+  %nm = load i64, ptr %p_nm, align 8
+  %vm_ = and i64 %val, %sm
+  %c_new = icmp eq i64 %vm_, %nm
+  %hrem = and i32 %hdr, 536870912
+  %c_unrem = icmp eq i32 %hrem, 0
+  %old_wb = and i1 %c_new, %c_unrem
+  %need_wb = or i1 %is_perm, %old_wb
+  br i1 %need_wb, label %slow, label %st_arr, !prof !1
+st_arr:
+  %ix8 = shl i64 %ix, 3
+  %aoff = add i64 %ix8, 8
+  %ap = getelementptr inbounds i8, ptr %rp, i64 %aoff
+  store i64 %val, ptr %ap, align 8
+  %nsp_a = getelementptr inbounds i64, ptr %sp, i64 3
+{rsb_ret("%nsp_a", "%val", "_a")}
+chk_byte:
+  %fhi = and i32 %fmt, -8
+  %is_b = icmp eq i32 %fhi, 16
+  br i1 %is_b, label %do_byte, label %slow, !prof !0
+do_byte:
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  %inb_b = icmp ult i64 %ix, %blen
+  %vtb = and i64 %val, 7
+  %vsmi = icmp eq i64 %vtb, 1
+  %bv = lshr i64 %val, 3
+  %b_ok = icmp ult i64 %bv, 256
+  %bok1 = and i1 %inb_b, %vsmi
+  %bok = and i1 %bok1, %b_ok
+  br i1 %bok, label %st_byte, label %slow, !prof !0
+st_byte:
+  %boff = add i64 %ix, 8
+  %bp = getelementptr inbounds i8, ptr %rp, i64 %boff
+  %b8 = trunc i64 %bv to i8
+  store i8 %b8, ptr %bp, align 1
+  %nsp_b = getelementptr inbounds i64, ptr %sp, i64 3
+{rsb_ret("%nsp_b", "%val", "_b")}
+slow:
+{tail_fb(2)}
+}}""")
+
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_string_at_put(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %val = load i64, ptr %sp, align 8
+  %p_ix = getelementptr inbounds i64, ptr %sp, i64 1
+  %ix_o = load i64, ptr %p_ix, align 8
+  %rt = and i64 %rcvr, 7
+  %it = and i64 %ix_o, 1
+  %vt = and i64 %val, 7
+  %r_ptr = icmp eq i64 %rt, 0
+  %i_smi = icmp ne i64 %it, 0
+  %v_ch = icmp eq i64 %vt, 2
+  %bv = lshr i64 %val, 3
+  %b_ok = icmp ult i64 %bv, 256
+  %ok1 = and i1 %r_ptr, %i_smi
+  %ok2 = and i1 %v_ch, %b_ok
+  %ok0 = and i1 %ok1, %ok2
+  br i1 %ok0, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %imm = and i32 %hdr, 8388608
+  %mut = icmp eq i32 %imm, 0
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %fhi = and i32 %fmt, -8
+  %is_b = icmp eq i32 %fhi, 16
+  %ok_h = and i1 %mut, %is_b
+  br i1 %ok_h, label %ld_ns, label %slow, !prof !0
+ld_ns:
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %ix0 = ashr i64 %ix_o, 3
+  %ix = add i64 %ix0, -1
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  %inb = icmp ult i64 %ix, %blen
+  br i1 %inb, label %st_b, label %slow, !prof !0
+st_b:
+  %boff = add i64 %ix, 8
+  %bp = getelementptr inbounds i8, ptr %rp, i64 %boff
+  %b8 = trunc i64 %bv to i8
+  store i8 %b8, ptr %bp, align 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 3
+{rsb_ret("%nsp", "%val")}
+slow:
+{tail_fb(2)}
+}}""")
+
+    # 19. MiscPrimitivePlugin>>primitiveStringHash (2-arg: stringHash:initialHash:)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_string_hash(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %ih_o = load i64, ptr %sp, align 8
+  %p_str = getelementptr inbounds i64, ptr %sp, i64 1
+  %str_o = load i64, ptr %p_str, align 8
+  %iht = and i64 %ih_o, 1
+  %st = and i64 %str_o, 7
+  %ih_ok = icmp ne i64 %iht, 0
+  %s_ptr = icmp eq i64 %st, 0
+  %ok0 = and i1 %ih_ok, %s_ptr
+  br i1 %ok0, label %chk_fmt, label %slow, !prof !0
+chk_fmt:
+  %sp_ = inttoptr i64 %str_o to ptr
+  %hdr = load i32, ptr %sp_, align 4
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %fhi = and i32 %fmt, -8
+  %is_b = icmp eq i32 %fhi, 16
+  br i1 %is_b, label %ld_ns, label %slow, !prof !0
+ld_ns:
+  %p_ns = getelementptr inbounds i8, ptr %sp_, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %sp_, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  %h0_64 = ashr i64 %ih_o, 3
+  %h0 = trunc i64 %h0_64 to i32
+  %has_b = icmp ne i64 %blen, 0
+  br i1 %has_b, label %loop, label %done
+loop:
+  %i = phi i64 [ 0, %have_ns ], [ %inext, %loop ]
+  %h = phi i32 [ %h0, %have_ns ], [ %hnext, %loop ]
+  %boff = add i64 %i, 8
+  %bp = getelementptr inbounds i8, ptr %sp_, i64 %boff
+  %b8 = load i8, ptr %bp, align 1
+  %b32 = zext i8 %b8 to i32
+  %h1 = add i32 %h, %b32
+  %hnext = mul i32 %h1, 1664525
+  %inext = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %inext, %blen
+  br i1 %more, label %loop, label %done, !llvm.loop !2
+done:
+  %hfin = phi i32 [ %h0, %have_ns ], [ %hnext, %loop ]
+  %h28 = and i32 %hfin, 268435455
+  %h64 = zext i32 %h28 to i64
+  %hsh = shl i64 %h64, 3
+  %res = or i64 %hsh, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 3
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(2)}
+}}""")
+
+    # -------------------------------------------------------------------------
+    # 3-arg Direct RSB PIC Primitive Stub: MiscPrimitivePlugin>>primitiveIndexOfAsciiInString
+    # -------------------------------------------------------------------------
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_index_of_ascii(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %start_o = load i64, ptr %sp, align 8
+  %p_str = getelementptr inbounds i64, ptr %sp, i64 1
+  %str_o = load i64, ptr %p_str, align 8
+  %p_ch = getelementptr inbounds i64, ptr %sp, i64 2
+  %ch_o = load i64, ptr %p_ch, align 8
+  %both_s = and i64 %start_o, %ch_o
+  %smi_ok = and i64 %both_s, 1
+  %st = and i64 %str_o, 7
+  %ok1 = icmp ne i64 %smi_ok, 0
+  %ok2 = icmp eq i64 %st, 0
+  %ok0 = and i1 %ok1, %ok2
+  br i1 %ok0, label %chk_start, label %slow, !prof !0
+chk_start:
+  %start = ashr i64 %start_o, 3
+  %ch = ashr i64 %ch_o, 3
+  %st_ok = icmp sge i64 %start, 1
+  br i1 %st_ok, label %chk_fmt, label %slow, !prof !0
+chk_fmt:
+  %sp_ = inttoptr i64 %str_o to ptr
+  %hdr = load i32, ptr %sp_, align 4
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %fhi = and i32 %fmt, -8
+  %is_b = icmp eq i32 %fhi, 16
+  br i1 %is_b, label %ld_ns, label %slow, !prof !0
+ld_ns:
+  %p_ns = getelementptr inbounds i8, ptr %sp_, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %sp_, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %have_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %have_ns
+have_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %ns8x = shl i64 %ns, 3
+  %flo = and i32 %fmt, 7
+  %flo64 = zext i32 %flo to i64
+  %blen = sub i64 %ns8x, %flo64
+  %pos0 = add i64 %start, -1
+  %ch_in = icmp ult i64 %ch, 256
+  %in_rng = icmp ult i64 %pos0, %blen
+  %run = and i1 %ch_in, %in_rng
+  br i1 %run, label %loop_pre, label %not_found
+loop_pre:
+  %ch8 = trunc i64 %ch to i8
+  br label %loop
+loop:
+  %pos = phi i64 [ %pos0, %loop_pre ], [ %pnext, %loop_next ]
+  %boff = add i64 %pos, 8
+  %bp = getelementptr inbounds i8, ptr %sp_, i64 %boff
+  %b8 = load i8, ptr %bp, align 1
+  %eq = icmp eq i8 %b8, %ch8
+  br i1 %eq, label %found, label %loop_next
+loop_next:
+  %pnext = add nuw nsw i64 %pos, 1
+  %more = icmp ult i64 %pnext, %blen
+  br i1 %more, label %loop, label %not_found, !llvm.loop !2
+found:
+  %pos1 = add i64 %pos, 1
+  %psh = shl i64 %pos1, 3
+  %res_f = or i64 %psh, 1
+  %nsp_f = getelementptr inbounds i64, ptr %sp, i64 4
+{rsb_ret("%nsp_f", "%res_f", "_f")}
+not_found:
+  %nsp_n = getelementptr inbounds i64, ptr %sp, i64 4
+{rsb_ret("%nsp_n", "1", "_n")}
+slow:
+{tail_fb(3)}
+}}""")
+
+    # -------------------------------------------------------------------------
+    # 4-arg Direct RSB PIC Primitive Stub: primitiveStringReplace (prim 105, byte-to-byte!)
+    # -------------------------------------------------------------------------
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_string_replace(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %rs_o = load i64, ptr %sp, align 8
+  %p_repl = getelementptr inbounds i64, ptr %sp, i64 1
+  %repl = load i64, ptr %p_repl, align 8
+  %p_stop = getelementptr inbounds i64, ptr %sp, i64 2
+  %stop_o = load i64, ptr %p_stop, align 8
+  %p_start = getelementptr inbounds i64, ptr %sp, i64 3
+  %start_o = load i64, ptr %p_start, align 8
+
+  %s1 = and i64 %start_o, %stop_o
+  %s2 = and i64 %s1, %rs_o
+  %smi_ok = and i64 %s2, 1
+  %ptrs = or i64 %rcvr, %repl
+  %pt = and i64 %ptrs, 7
+  %ok1 = icmp ne i64 %smi_ok, 0
+  %ok2 = icmp eq i64 %pt, 0
+  %diff_obj = icmp ne i64 %rcvr, %repl
+  %ok12 = and i1 %ok1, %ok2
+  %ok0 = and i1 %ok12, %diff_obj
+  br i1 %ok0, label %chk_hdrs, label %slow, !prof !0
+chk_hdrs:
+  %dp = inttoptr i64 %rcvr to ptr
+  %dh = load i32, ptr %dp, align 4
+  %dimm = and i32 %dh, 8388608
+  %dmut = icmp eq i32 %dimm, 0
+  %df0 = lshr i32 %dh, 24
+  %df = and i32 %df0, 31
+  %dfhi = and i32 %df, -8
+  %dok = icmp eq i32 %dfhi, 16
+  %sp_ = inttoptr i64 %repl to ptr
+  %sh = load i32, ptr %sp_, align 4
+  %sf0 = lshr i32 %sh, 24
+  %sf = and i32 %sf0, 31
+  %sfhi = and i32 %sf, -8
+  %sok = icmp eq i32 %sfhi, 16
+  %h_ok1 = and i1 %dmut, %dok
+  %h_ok = and i1 %h_ok1, %sok
+  br i1 %h_ok, label %ld_dlen, label %slow, !prof !0
+ld_dlen:
+  %p_dns = getelementptr inbounds i8, ptr %dp, i64 7
+  %dns8 = load i8, ptr %p_dns, align 1
+  %dov = icmp eq i8 %dns8, -1
+  br i1 %dov, label %dov_b, label %dsm_b, !prof !1
+dov_b:
+  %pdo = getelementptr inbounds i8, ptr %dp, i64 -8
+  %rdo = load i64, ptr %pdo, align 8
+  %dns_big = and i64 %rdo, 72057594037927935
+  br label %ld_slen
+dsm_b:
+  %dns_sm = zext i8 %dns8 to i64
+  br label %ld_slen
+ld_slen:
+  %dns = phi i64 [ %dns_big, %dov_b ], [ %dns_sm, %dsm_b ]
+  %p_sns = getelementptr inbounds i8, ptr %sp_, i64 7
+  %sns8 = load i8, ptr %p_sns, align 1
+  %sov = icmp eq i8 %sns8, -1
+  br i1 %sov, label %sov_b, label %ssm_b, !prof !1
+sov_b:
+  %pso = getelementptr inbounds i8, ptr %sp_, i64 -8
+  %rso = load i64, ptr %pso, align 8
+  %sns_big = and i64 %rso, 72057594037927935
+  br label %chk_bnds
+ssm_b:
+  %sns_sm = zext i8 %sns8 to i64
+  br label %chk_bnds
+chk_bnds:
+  %sns = phi i64 [ %sns_big, %sov_b ], [ %sns_sm, %ssm_b ]
+  %d8 = shl i64 %dns, 3
+  %dlo = and i32 %df, 7
+  %dlo64 = zext i32 %dlo to i64
+  %dlen = sub i64 %d8, %dlo64
+  %s8 = shl i64 %sns, 3
+  %slo = and i32 %sf, 7
+  %slo64 = zext i32 %slo to i64
+  %slen = sub i64 %s8, %slo64
+  %start = ashr i64 %start_o, 3
+  %stop = ashr i64 %stop_o, 3
+  %rstart = ashr i64 %rs_o, 3
+  %c_st = icmp sge i64 %start, 1
+  %c_le = icmp sge i64 %stop, %start
+  %c_rs = icmp sge i64 %rstart, 1
+  %c_db = icmp sle i64 %stop, %dlen
+  %cnt0 = sub i64 %stop, %start
+  %cnt = add i64 %cnt0, 1
+  %rend0 = add i64 %rstart, %cnt0
+  %c_sb = icmp sle i64 %rend0, %slen
+  %b1 = and i1 %c_st, %c_le
+  %b2 = and i1 %c_rs, %c_db
+  %b12 = and i1 %b1, %b2
+  %bok = and i1 %b12, %c_sb
+  br i1 %bok, label %copy_prep, label %slow, !prof !0
+copy_prep:
+  %doff = add i64 %start, 7
+  %soff = add i64 %rstart, 7
+  %dst_p = getelementptr inbounds i8, ptr %dp, i64 %doff
+  %src_p = getelementptr inbounds i8, ptr %sp_, i64 %soff
+  %has_8 = icmp uge i64 %cnt, 8
+  br i1 %has_8, label %loop8, label %tail_chk
+loop8:
+  %i8 = phi i64 [ 0, %copy_prep ], [ %i8n, %loop8 ]
+  %sp8 = getelementptr inbounds i8, ptr %src_p, i64 %i8
+  %dp8 = getelementptr inbounds i8, ptr %dst_p, i64 %i8
+  %w = load i64, ptr %sp8, align 1
+  store i64 %w, ptr %dp8, align 1
+  %i8n = add nuw nsw i64 %i8, 8
+  %rem8 = sub i64 %cnt, %i8n
+  %more8 = icmp uge i64 %rem8, 8
+  br i1 %more8, label %loop8, label %tail_chk, !llvm.loop !2
+tail_chk:
+  %it0 = phi i64 [ 0, %copy_prep ], [ %i8n, %loop8 ]
+  %has_t = icmp ult i64 %it0, %cnt
+  br i1 %has_t, label %loopt, label %done
+loopt:
+  %it = phi i64 [ %it0, %tail_chk ], [ %itn, %loopt ]
+  %spt = getelementptr inbounds i8, ptr %src_p, i64 %it
+  %dpt = getelementptr inbounds i8, ptr %dst_p, i64 %it
+  %b = load i8, ptr %spt, align 1
+  store i8 %b, ptr %dpt, align 1
+  %itn = add nuw nsw i64 %it, 1
+  %moret = icmp ult i64 %itn, %cnt
+  br i1 %moret, label %loopt, label %done, !llvm.loop !2
+done:
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 5
+{rsb_ret("%nsp", "%rcvr")}
+slow:
+{tail_fb(4)}
+}}""")
+
+    # -------------------------------------------------------------------------
+    # Direct Hardware-RSB FullBlockClosure Activation Stubs (0, 1, 2 args!)
+    # Called via send_pic_{0,1,2} hardware callq/blr -> pushes StackPage block
+    # frame and musttail-jumps straight into compiledBlock's JIT code, which
+    # returns directly to the caller via hardware RSB retq/ret!
+    # -------------------------------------------------------------------------
+    for na in range(3):
+        exp_na_smi = (na << 3) | 1
+        fl_val = (na << 8) | 16777217
+        if na == 0:
+            push_r = (
+                "  %sp0 = getelementptr inbounds i64, ptr %sp, i64 -1\n"
+                "  store i64 %rcvr, ptr %sp0, align 8\n"
+            )
+            sp_frame_base = "%sp0"
+        else:
+            push_r = ""
+            sp_frame_base = "%sp"
+
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_pic_block_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %rptr = inttoptr i64 %rcvr to ptr
+  %p_na = getelementptr inbounds i8, ptr %rptr, i64 24
+  %c_na = load i64, ptr %p_na, align 8
+  %ok_na = icmp eq i64 %c_na, {exp_na_smi}
+  br i1 %ok_na, label %chk_ns, label %slow, !prof !0
+chk_ns:
+  %p_ns = getelementptr inbounds i8, ptr %rptr, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %ok_ns = icmp ne i8 %ns8, -1
+  br i1 %ok_ns, label %chk_cb, label %slow, !prof !0
+chk_cb:
+  %p_cb = getelementptr inbounds i8, ptr %rptr, i64 16
+  %cb = load i64, ptr %p_cb, align 8
+  %cb_tag = and i64 %cb, 7
+  %cb_ptr_ok = icmp eq i64 %cb_tag, 0
+  br i1 %cb_ptr_ok, label %chk_mtbl, label %slow, !prof !0
+chk_mtbl:
+  %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}
+  %mt = load ptr, ptr %p_mt, align 8
+  %cb_sh = lshr i64 %cb, 4
+  %cb_ix = and i64 %cb_sh, 16383
+  %cb_bo = shl i64 %cb_ix, 4
+  %cb_me = getelementptr inbounds i8, ptr %mt, i64 %cb_bo
+  %cb_mm = load i64, ptr %cb_me, align 8
+  %cb_hit = icmp eq i64 %cb_mm, %cb
+  br i1 %cb_hit, label %chk_blkbit, label %slow, !prof !0
+chk_blkbit:
+  %p_cbj = getelementptr inbounds i8, ptr %cb_me, i64 8
+  %cbj_raw = load i64, ptr %p_cbj, align 8
+  %is_blk_code = and i64 %cbj_raw, 1
+  %ok_blk = icmp ne i64 %is_blk_code, 0
+  br i1 %ok_blk, label %chk_br, label %slow, !prof !0
+chk_br:
+  %p_br = getelementptr inbounds i8, ptr %rptr, i64 32
+  %br = load i64, ptr %p_br, align 8
+  %br_tag = and i64 %br, 7
+  %br_is_ptr = icmp eq i64 %br_tag, 0
+  br i1 %br_is_ptr, label %chk_brfwd, label %do_act
+chk_brfwd:
+  %br_ptr = inttoptr i64 %br to ptr
+  %br_h = load i32, ptr %br_ptr, align 4
+  %br_f = and i32 %br_h, 4194295
+  %br_fwd = icmp eq i32 %br_f, 0
+  br i1 %br_fwd, label %slow, label %do_act, !prof !1
+do_act:
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %cb_ptr = inttoptr i64 %cb to ptr
+  %p_hd = getelementptr inbounds i8, ptr %cb_ptr, i64 8
+  %hd = load i64, ptr %p_hd, align 8
+  %ns64 = zext i8 %ns8 to i64
+  %nc = sub i64 %ns64, 4
+{push_r}  %sp1 = getelementptr inbounds i8, ptr {sp_frame_base}, i64 -48
+  %f40 = getelementptr inbounds i8, ptr %sp1, i64 40
+  store ptr %ip, ptr %f40, align 8
+  %f32 = getelementptr inbounds i8, ptr %sp1, i64 32
+  store ptr %fp, ptr %f32, align 8
+  %f24 = getelementptr inbounds i8, ptr %sp1, i64 24
+  store i64 %cb, ptr %f24, align 8
+  %f16 = getelementptr inbounds i8, ptr %sp1, i64 16
+  store i64 %nil, ptr %f16, align 8
+  %f8 = getelementptr inbounds i8, ptr %sp1, i64 8
+  store i64 {fl_val}, ptr %f8, align 8
+  store i64 %br, ptr %sp1, align 8
+  %has_nc = icmp sgt i64 %nc, 0
+  br i1 %has_nc, label %copy_loop, label %after_copy, !prof !1
+copy_loop:
+  %ci = phi i64 [ 0, %do_act ], [ %ci_next, %copy_loop ]
+  %sp_c = phi ptr [ %sp1, %do_act ], [ %sp_c1, %copy_loop ]
+  %ci8 = shl i64 %ci, 3
+  %coff = add i64 %ci8, 40
+  %cp = getelementptr inbounds i8, ptr %rptr, i64 %coff
+  %cv = load i64, ptr %cp, align 8
+  %sp_c1 = getelementptr inbounds i64, ptr %sp_c, i64 -1
+  store i64 %cv, ptr %sp_c1, align 8
+  %ci_next = add nuw nsw i64 %ci, 1
+  %c_done = icmp eq i64 %ci_next, %nc
+  br i1 %c_done, label %after_copy, label %copy_loop, !llvm.loop !2
+after_copy:
+  %sp2 = phi ptr [ %sp1, %do_act ], [ %sp_c1, %copy_loop ]
+  %nt0 = lshr i64 %hd, 21
+  %nt = and i64 %nt0, 63
+  %ac_nc = add i64 {na}, %nc
+  %has_nils = icmp ult i64 %ac_nc, %nt
+  br i1 %has_nils, label %nil_loop, label %after_nils, !prof !1
+nil_loop:
+  %ni = phi i64 [ %ac_nc, %after_copy ], [ %ni_next, %nil_loop ]
+  %sp_n = phi ptr [ %sp2, %after_copy ], [ %sp_n1, %nil_loop ]
+  %sp_n1 = getelementptr inbounds i64, ptr %sp_n, i64 -1
+  store i64 %nil, ptr %sp_n1, align 8
+  %ni_next = add nuw nsw i64 %ni, 1
+  %n_done = icmp eq i64 %ni_next, %nt
+  br i1 %n_done, label %after_nils, label %nil_loop, !llvm.loop !2
+after_nils:
+  %sp3 = phi ptr [ %sp2, %after_copy ], [ %sp_n1, %nil_loop ]
+  %p_limp = getelementptr inbounds i8, ptr %vm, i64 {OFF_STACK_LIM_P}
+  %limp = load ptr, ptr %p_limp, align 8
+  %lim = load volatile ptr, ptr %limp, align 8
+  %ovf = icmp ult ptr %sp3, %lim
+  br i1 %ovf, label %do_ovf, label %go_jit, !prof !1
+do_ovf:
+  %lbytes = and i64 %hd, 262136
+  %ip_off = add i64 %lbytes, 16
+  %new_ip = getelementptr inbounds i8, ptr %cb_ptr, i64 %ip_off
+  %ro = musttail call {cc} i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)
+  ret i64 %ro
+go_jit:
+  %cbj_clr = and i64 %cbj_raw, -2
+  %cbj = inttoptr i64 %cbj_clr to ptr
+  %rj = musttail call {cc} i64 %cbj(ptr %vm, ptr poison, ptr %sp3, ptr %f32, i64 0, i64 %cb)
+  ret i64 %rj
+slow:
+  %rs = musttail call {cc} i64 @llvmir_jit_pic_block_slow_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)
+  ret i64 %rs
+}}
+
+define dso_local {cc} i64 @llvmir_jit_pic_block_slow_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) cold noinline nounwind {{
+  %rptr = inttoptr i64 %rcvr to ptr
+  %p_na = getelementptr inbounds i8, ptr %rptr, i64 24
+  %c_na = load i64, ptr %p_na, align 8
+  %ok_na = icmp eq i64 %c_na, {exp_na_smi}
+  br i1 %ok_na, label %chk_ns, label %to_fb, !prof !0
+chk_ns:
+  %p_ns = getelementptr inbounds i8, ptr %rptr, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %ok_ns = icmp ne i8 %ns8, -1
+  br i1 %ok_ns, label %chk_cb, label %to_fb, !prof !0
+chk_cb:
+  %p_cb = getelementptr inbounds i8, ptr %rptr, i64 16
+  %cb = load i64, ptr %p_cb, align 8
+  %cb_tag = and i64 %cb, 7
+  %cb_ok = icmp eq i64 %cb_tag, 0
+  br i1 %cb_ok, label %chk_cbf, label %to_fb, !prof !0
+chk_cbf:
+  %cbp = inttoptr i64 %cb to ptr
+  %cbh = load i32, ptr %cbp, align 4
+  %cbf0 = lshr i32 %cbh, 24
+  %cbf = and i32 %cbf0, 31
+  %cbf_ok = icmp uge i32 %cbf, 24
+  br i1 %cbf_ok, label %chk_br, label %to_fb, !prof !0
+chk_br:
+  %p_br = getelementptr inbounds i8, ptr %rptr, i64 32
+  %br = load i64, ptr %p_br, align 8
+  %br_tag = and i64 %br, 7
+  %br_ptr_b = icmp eq i64 %br_tag, 0
+  br i1 %br_ptr_b, label %chk_brfwd, label %do_act_p1
+chk_brfwd:
+  %brp = inttoptr i64 %br to ptr
+  %brh = load i32, ptr %brp, align 4
+  %brf = and i32 %brh, 4194295
+  %br_fwd = icmp eq i32 %brf, 0
+  br i1 %br_fwd, label %to_fb, label %do_act_p1, !prof !1
+do_act_p1:
+{push_r}  %p_acp = getelementptr inbounds i8, ptr %vm, i64 {OFF_ARGC_P}
+  %acp = load ptr, ptr %p_acp, align 8
+  store i64 {na}, ptr %acp, align 8
+  %p_cm = getelementptr inbounds i8, ptr %fp, i64 -8
+  %cm = load i64, ptr %p_cm, align 8
+  %ra = musttail call {cc} i64 @llvmir_activate_closure(ptr %vm, ptr %ip, ptr {sp_frame_base}, ptr %fp, i64 0, i64 %cm)
+  ret i64 %ra
+to_fb:
+  %rfb = musttail call {cc} i64 @llvmir_jit_prim_fallback_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)
+  ret i64 %rfb
+}}""")
+
+    # -------------------------------------------------------------------------
+    # Megamorphic Hardware-RSB methodCache Dispatch Stubs (0, 1, 2 args)
+    # Called via hardware callq/blr from send_pic_{0,1,2}_cold (when 4-way PIC is full)
+    # AND from send_at_cold / send_at_put_cold / send_size_cold!
+    # Entry ABI: %tos = rcvr, %method = selector, vm->jitScratch0 = rtag, vm->jitScratch1 = pic (or NULL).
+    # Zero C calls, zero %rsp/x30 reset, 100% hardware RSB call->ret on hit!
+    # -------------------------------------------------------------------------
+    for na in range(3):
+        if na == 0:
+            push_r_miss = (
+                "  %sp_m = getelementptr inbounds i64, ptr %sp, i64 -1\n"
+                "  store i64 %rcvr, ptr %sp_m, align 8\n"
+            )
+            sp_miss_arg = "%sp_m"
+            frame_push = (
+                "  %sp1 = getelementptr inbounds i8, ptr %sp, i64 -56\n"
+                "  %p_sr = getelementptr inbounds i8, ptr %sp1, i64 48\n"
+                "  store i64 %rcvr, ptr %p_sr, align 8\n"
+                "  %p_sip = getelementptr inbounds i8, ptr %sp1, i64 40\n"
+                "  store ptr %ip, ptr %p_sip, align 8\n"
+                "  %p_sfp = getelementptr inbounds i8, ptr %sp1, i64 32\n"
+                "  store ptr %fp, ptr %p_sfp, align 8\n"
+                "  %p_sm = getelementptr inbounds i8, ptr %sp1, i64 24\n"
+                "  store i64 %cm, ptr %p_sm, align 8\n"
+                "  %p_sc = getelementptr inbounds i8, ptr %sp1, i64 16\n"
+                "  store i64 %nil, ptr %p_sc, align 8\n"
+                "  %p_sf = getelementptr inbounds i8, ptr %sp1, i64 8\n"
+                "  store i64 %fl64, ptr %p_sf, align 8\n"
+                "  store i64 %rcvr, ptr %sp1, align 8\n"
+                "  %new_fp = getelementptr inbounds i8, ptr %sp1, i64 32\n"
+            )
+            prim_dispatch = f"""chk_prim:
+  %p_pfl = getelementptr inbounds i8, ptr %ent, i64 48
+  %pfl32 = load i32, ptr %p_pfl, align 4
+  %pfl_na0 = lshr i32 %pfl32, 8
+  %pfl_na = and i32 %pfl_na0, 255
+  %pna_ok = icmp eq i32 %pfl_na, 0
+  br i1 %pna_ok, label %chk_quick, label %miss, !prof !0
+chk_quick:
+  %is_qlo = icmp uge i64 %pf, 256
+  %is_qhi = icmp ule i64 %pf, 519
+  %is_q = and i1 %is_qlo, %is_qhi
+  br i1 %is_q, label %do_quick, label %chk_cprim, !prof !0
+do_quick:
+  %is_iv = icmp uge i64 %pf, 264
+  br i1 %is_iv, label %q_ivar, label %q_const, !prof !0
+q_ivar:
+  %iv_i = add i64 %pf, -264
+  %iv_s = shl i64 %iv_i, 3
+  %iv_o = add i64 %iv_s, 8
+  %rp_q = inttoptr i64 %rcvr to ptr
+  %p_iv = getelementptr inbounds i8, ptr %rp_q, i64 %iv_o
+  %iv_v = load i64, ptr %p_iv, align 8
+{rsb_ret("%sp", "%iv_v", "_qi")}
+q_const:
+  %q_is_s = icmp eq i64 %pf, 256
+  br i1 %q_is_s, label %q_ret_s, label %q_c2
+q_ret_s:
+{rsb_ret("%sp", "%rcvr", "_qs")}
+q_c2:
+  %q_is_t = icmp eq i64 %pf, 257
+  br i1 %q_is_t, label %q_ret_t, label %q_c3
+q_ret_t:
+  %p_qt = getelementptr inbounds i8, ptr %vm, i64 {OFF_TRUE}
+  %qt_v = load i64, ptr %p_qt, align 8
+{rsb_ret("%sp", "%qt_v", "_qt")}
+q_c3:
+  %q_is_f = icmp eq i64 %pf, 258
+  br i1 %q_is_f, label %q_ret_f, label %q_c4
+q_ret_f:
+  %p_qf = getelementptr inbounds i8, ptr %vm, i64 {OFF_FALSE}
+  %qf_v = load i64, ptr %p_qf, align 8
+{rsb_ret("%sp", "%qf_v", "_qf")}
+q_c4:
+  %q_is_n = icmp eq i64 %pf, 259
+  br i1 %q_is_n, label %q_ret_n, label %q_ret_i
+q_ret_n:
+  %p_qn = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %qn_v = load i64, ptr %p_qn, align 8
+{rsb_ret("%sp", "%qn_v", "_qn")}
+q_ret_i:
+  %qi_d = add i64 %pf, -261
+  %qi_s = shl i64 %qi_d, 3
+  %qi_o = or i64 %qi_s, 1
+{rsb_ret("%sp", "%qi_o", "_qk")}
+chk_cprim:
+  %p_pnew = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_NEW}
+  %pnew = load i64, ptr %p_pnew, align 8
+  %is_new = icmp eq i64 %pf, %pnew
+  br i1 %is_new, label %go_new, label %chk_cls, !prof !0
+go_new:
+  %rn = musttail call {cc} i64 @llvmir_jit_prim_basic_new(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rn
+chk_cls:
+  %p_pcls = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_CLASS}
+  %pcls = load i64, ptr %p_pcls, align 8
+  %is_cls = icmp eq i64 %pf, %pcls
+  br i1 %is_cls, label %go_cls, label %chk_sz
+go_cls:
+  %rc = musttail call {cc} i64 @llvmir_jit_prim_class(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rc
+chk_sz:
+  %p_psz = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_SIZE}
+  %psz = load i64, ptr %p_psz, align 8
+  %is_sz = icmp eq i64 %pf, %psz
+  br i1 %is_sz, label %go_sz, label %chk_blk
+go_sz:
+  %rsz = musttail call {cc} i64 @llvmir_jit_prim_size(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rsz
+chk_blk:
+  %p_pblk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
+  %pblk = load i64, ptr %p_pblk, align 8
+  %is_pblk = icmp eq i64 %pf, %pblk
+  %is_fcl = icmp eq i64 %ctag, 38
+  %is_blk = and i1 %is_pblk, %is_fcl
+  br i1 %is_blk, label %go_blk, label %miss
+go_blk:
+  %rbl = musttail call {cc} i64 @llvmir_jit_pic_block_0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rbl"""
+        else:
+            push_r_miss = ""
+            sp_miss_arg = "%sp"
+            frame_push = (
+                "  %sp1 = getelementptr inbounds i8, ptr %sp, i64 -48\n"
+                "  %p_sip = getelementptr inbounds i8, ptr %sp1, i64 40\n"
+                "  store ptr %ip, ptr %p_sip, align 8\n"
+                "  %p_sfp = getelementptr inbounds i8, ptr %sp1, i64 32\n"
+                "  store ptr %fp, ptr %p_sfp, align 8\n"
+                "  %p_sm = getelementptr inbounds i8, ptr %sp1, i64 24\n"
+                "  store i64 %cm, ptr %p_sm, align 8\n"
+                "  %p_sc = getelementptr inbounds i8, ptr %sp1, i64 16\n"
+                "  store i64 %nil, ptr %p_sc, align 8\n"
+                "  %p_sf = getelementptr inbounds i8, ptr %sp1, i64 8\n"
+                "  store i64 %fl64, ptr %p_sf, align 8\n"
+                "  store i64 %rcvr, ptr %sp1, align 8\n"
+                "  %new_fp = getelementptr inbounds i8, ptr %sp1, i64 32\n"
+            )
+            if na == 1:
+                prim_dispatch = f"""chk_prim:
+  %p_pfl = getelementptr inbounds i8, ptr %ent, i64 48
+  %pfl32 = load i32, ptr %p_pfl, align 4
+  %pfl_na0 = lshr i32 %pfl32, 8
+  %pfl_na = and i32 %pfl_na0, 255
+  %pna_ok = icmp eq i32 %pfl_na, 1
+  br i1 %pna_ok, label %chk_cprim, label %miss, !prof !0
+chk_cprim:
+  %p_pna = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_NEW_ARG}
+  %pna = load i64, ptr %p_pna, align 8
+  %is_na = icmp eq i64 %pf, %pna
+  br i1 %is_na, label %go_na, label %chk_at
+go_na:
+  %rna = musttail call {cc} i64 @llvmir_jit_prim_basic_new_arg(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rna
+chk_at:
+  %p_pat = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_AT}
+  %pat = load i64, ptr %p_pat, align 8
+  %is_at = icmp eq i64 %pf, %pat
+  br i1 %is_at, label %go_at, label %chk_sat
+go_at:
+  %rat = musttail call {cc} i64 @llvmir_jit_prim_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rat
+chk_sat:
+  %p_psat = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_SAT}
+  %psat = load i64, ptr %p_psat, align 8
+  %is_sat = icmp eq i64 %pf, %psat
+  br i1 %is_sat, label %go_sat, label %chk_id
+go_sat:
+  %rsat = musttail call {cc} i64 @llvmir_jit_prim_string_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rsat
+chk_id:
+  %p_pid = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_IDENT}
+  %pid = load i64, ptr %p_pid, align 8
+  %is_id = icmp eq i64 %pf, %pid
+  br i1 %is_id, label %go_id, label %chk_blk
+go_id:
+  %rid = musttail call {cc} i64 @llvmir_jit_prim_identical(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rid
+chk_blk:
+  %p_pblk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
+  %pblk = load i64, ptr %p_pblk, align 8
+  %is_pblk = icmp eq i64 %pf, %pblk
+  %is_fcl = icmp eq i64 %ctag, 38
+  %is_blk = and i1 %is_pblk, %is_fcl
+  br i1 %is_blk, label %go_blk, label %miss
+go_blk:
+  %rbl = musttail call {cc} i64 @llvmir_jit_pic_block_1(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rbl"""
+            else:
+                prim_dispatch = f"""chk_prim:
+  %p_pfl = getelementptr inbounds i8, ptr %ent, i64 48
+  %pfl32 = load i32, ptr %p_pfl, align 4
+  %pfl_na0 = lshr i32 %pfl32, 8
+  %pfl_na = and i32 %pfl_na0, 255
+  %pna_ok = icmp eq i32 %pfl_na, 2
+  br i1 %pna_ok, label %chk_cprim, label %miss, !prof !0
+chk_cprim:
+  %p_pap = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_ATPUT}
+  %pap = load i64, ptr %p_pap, align 8
+  %is_ap = icmp eq i64 %pf, %pap
+  br i1 %is_ap, label %go_ap, label %chk_sap
+go_ap:
+  %rap = musttail call {cc} i64 @llvmir_jit_prim_at_put(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rap
+chk_sap:
+  %p_psap = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_SATPUT}
+  %psap = load i64, ptr %p_psap, align 8
+  %is_sap = icmp eq i64 %pf, %psap
+  br i1 %is_sap, label %go_sap, label %chk_blk
+go_sap:
+  %rsap = musttail call {cc} i64 @llvmir_jit_prim_string_at_put(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rsap
+chk_blk:
+  %p_pblk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
+  %pblk = load i64, ptr %p_pblk, align 8
+  %is_pblk = icmp eq i64 %pf, %pblk
+  %is_fcl = icmp eq i64 %ctag, 38
+  %is_blk = and i1 %is_pblk, %is_fcl
+  br i1 %is_blk, label %go_blk, label %miss
+go_blk:
+  %rbl = musttail call {cc} i64 @llvmir_jit_pic_block_2(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rbl"""
+
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_mega_send_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %sel) nounwind "no-builtins" {{
+  %p_ct = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR0}
+  %ctag = load i64, ptr %p_ct, align 8
+  %ct_nz = icmp ne i64 %ctag, 0
+  %ct_nf = icmp ne i64 %ctag, 8
+  %ct_ok = and i1 %ct_nz, %ct_nf
+  br i1 %ct_ok, label %probe0, label %miss, !prof !0
+probe0:
+  %sel32 = trunc i64 %sel to i32
+  %ct32 = trunc i64 %ctag to i32
+  %ctsh = shl i32 %ct32, 3
+  %h = xor i32 %sel32, %ctsh
+  %p_mc = getelementptr inbounds i8, ptr %vm, i64 {OFF_MC}
+  %mc_base = load ptr, ptr %p_mc, align 8
+  %m0 = and i32 %h, 32760
+  %m64_0 = zext i32 %m0 to i64
+  %bo0 = shl i64 %m64_0, 3
+  %e0 = getelementptr inbounds i8, ptr %mc_base, i64 %bo0
+  %es0_p = getelementptr inbounds i8, ptr %e0, i64 8
+  %es0 = load i64, ptr %es0_p, align 8
+  %ec0_p = getelementptr inbounds i8, ptr %e0, i64 16
+  %ec0 = load i64, ptr %ec0_p, align 8
+  %ms0 = icmp eq i64 %es0, %sel
+  %mc0 = icmp eq i64 %ec0, %ctag
+  %hit0 = and i1 %ms0, %mc0
+  br i1 %hit0, label %hit, label %probe1, !prof !0
+probe1:
+  %h1 = lshr i32 %h, 1
+  %m1 = and i32 %h1, 32760
+  %m64_1 = zext i32 %m1 to i64
+  %bo1 = shl i64 %m64_1, 3
+  %e1 = getelementptr inbounds i8, ptr %mc_base, i64 %bo1
+  %es1_p = getelementptr inbounds i8, ptr %e1, i64 8
+  %es1 = load i64, ptr %es1_p, align 8
+  %ec1_p = getelementptr inbounds i8, ptr %e1, i64 16
+  %ec1 = load i64, ptr %ec1_p, align 8
+  %ms1 = icmp eq i64 %es1, %sel
+  %mc1 = icmp eq i64 %ec1, %ctag
+  %hit1 = and i1 %ms1, %mc1
+  br i1 %hit1, label %hit, label %probe2
+probe2:
+  %h2 = lshr i32 %h, 2
+  %m2 = and i32 %h2, 32760
+  %m64_2 = zext i32 %m2 to i64
+  %bo2 = shl i64 %m64_2, 3
+  %e2 = getelementptr inbounds i8, ptr %mc_base, i64 %bo2
+  %es2_p = getelementptr inbounds i8, ptr %e2, i64 8
+  %es2 = load i64, ptr %es2_p, align 8
+  %ec2_p = getelementptr inbounds i8, ptr %e2, i64 16
+  %ec2 = load i64, ptr %ec2_p, align 8
+  %ms2 = icmp eq i64 %es2, %sel
+  %mc2 = icmp eq i64 %ec2, %ctag
+  %hit2 = and i1 %ms2, %mc2
+  br i1 %hit2, label %hit, label %miss
+hit:
+  %ent = phi ptr [ %e0, %probe0 ], [ %e1, %probe1 ], [ %e2, %probe2 ]
+  %p_cm = getelementptr inbounds i8, ptr %ent, i64 24
+  %cm = load i64, ptr %p_cm, align 8
+  %p_pf = getelementptr inbounds i8, ptr %ent, i64 32
+  %pf = load i64, ptr %p_pf, align 8
+  %is_pure = icmp eq i64 %pf, 0
+  br i1 %is_pure, label %do_pure, label %chk_prim, !prof !0
+do_pure:
+  %p_jc = getelementptr inbounds i8, ptr %ent, i64 56
+  %jc = load ptr, ptr %p_jc, align 8
+  %has_jc = icmp ne ptr %jc, null
+  %p_nn = getelementptr inbounds i8, ptr %ent, i64 44
+  %nn32 = load i32, ptr %p_nn, align 4
+  %nn_ok = icmp ult i32 %nn32, 254
+  %p_fl = getelementptr inbounds i8, ptr %ent, i64 48
+  %fl32 = load i32, ptr %p_fl, align 4
+  %fl_na0 = lshr i32 %fl32, 8
+  %fl_na = and i32 %fl_na0, 255
+  %na_ok = icmp eq i32 %fl_na, {na}
+  %ok12 = and i1 %has_jc, %nn_ok
+  %ok_all = and i1 %ok12, %na_ok
+  br i1 %ok_all, label %push_fr, label %miss, !prof !0
+push_fr:
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %fl64 = zext i32 %fl32 to i64
+{frame_push}  %has_nils = icmp ne i32 %nn32, 0
+  br i1 %has_nils, label %nil_pre, label %chk_lim, !prof !1
+nil_pre:
+  %nn64 = zext i32 %nn32 to i64
+  br label %nil_loop
+nil_loop:
+  %ni = phi i64 [ 0, %nil_pre ], [ %ni_n, %nil_loop ]
+  %sp_n = phi ptr [ %sp1, %nil_pre ], [ %sp_n1, %nil_loop ]
+  %sp_n1 = getelementptr inbounds i64, ptr %sp_n, i64 -1
+  store i64 %nil, ptr %sp_n1, align 8
+  %ni_n = add nuw nsw i64 %ni, 1
+  %ndone = icmp eq i64 %ni_n, %nn64
+  br i1 %ndone, label %chk_lim, label %nil_loop, !llvm.loop !2
+chk_lim:
+  %sp2 = phi ptr [ %sp1, %push_fr ], [ %sp_n1, %nil_loop ]
+  %p_limp = getelementptr inbounds i8, ptr %vm, i64 {OFF_STACK_LIM_P}
+  %limp = load ptr, ptr %p_limp, align 8
+  %lim = load volatile ptr, ptr %limp, align 8
+  %ovf = icmp ult ptr %sp2, %lim
+  br i1 %ovf, label %do_ovf, label %go_jit, !prof !1
+do_ovf:
+  %p_io = getelementptr inbounds i8, ptr %ent, i64 40
+  %io32 = load i32, ptr %p_io, align 4
+  %io64 = zext i32 %io32 to i64
+  %cmp = inttoptr i64 %cm to ptr
+  %new_ip = getelementptr inbounds i8, ptr %cmp, i64 %io64
+  %ro = musttail call {cc} i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp2, ptr %new_fp, i64 0, i64 %cm)
+  ret i64 %ro
+go_jit:
+  %rj = musttail call {cc} i64 %jc(ptr %vm, ptr poison, ptr %sp2, ptr %new_fp, i64 0, i64 %cm)
+  ret i64 %rj
+{prim_dispatch}
+miss:
+  %rm = musttail call {cc} i64 @llvmir_jit_mega_miss_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %sel)
+  ret i64 %rm
+}}
+
+define dso_local {cc} i64 @llvmir_jit_mega_miss_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %sel) cold noinline nounwind {{
+{push_r_miss}  %p_acp = getelementptr inbounds i8, ptr %vm, i64 {OFF_ARGC_P}
+  %acp = load ptr, ptr %p_acp, align 8
+  store i64 {na}, ptr %acp, align 8
+  %p_cm = getelementptr inbounds i8, ptr %fp, i64 -8
+  %caller_m = load i64, ptr %p_cm, align 8
+  %rm = musttail call {cc} i64 @llvmir_jit_thunk_pic_miss_impl(ptr %vm, ptr %ip, ptr {sp_miss_arg}, ptr %fp, i64 %sel, i64 %caller_m)
+  ret i64 %rm
+}}""")
+
+    return "\n".join(out) + "\n"
 
 
 PASS1_TARGETS = {
@@ -3163,9 +5189,24 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
             "llvmir_send_2",
             "llvmir_send_dyn",
             "llvmir_send_super",
+            "llvmir_jit_prim_fallback_0",
+            "llvmir_jit_prim_fallback_1",
+            "llvmir_jit_prim_fallback_2",
+            "llvmir_jit_prim_fallback_3",
+            "llvmir_jit_prim_fallback_4",
+            "llvmir_jit_pic_block_slow_0",
+            "llvmir_jit_pic_block_slow_1",
+            "llvmir_jit_pic_block_slow_2",
+            "llvmir_jit_mega_miss_0",
+            "llvmir_jit_mega_miss_1",
+            "llvmir_jit_mega_miss_2",
         ]
         for fn in wrapped_fns:
             full_ir = re.sub(rf"@{fn}\b", f"@{fn}_impl", full_ir)
+
+        # Append direct hardware-RSB PIC primitive & FullBlockClosure stubs AFTER
+        # wrapped_fns renaming so their slow paths jump to the sp/x30-resetting wrappers!
+        full_ir = full_ir + emit_jit_rsb_stubs(arch, cc)
 
         is_darwin = (target_os == "darwin")
         sym_prefix = "_" if is_darwin else ""
