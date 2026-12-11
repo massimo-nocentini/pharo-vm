@@ -1,0 +1,548 @@
+/* runtime_bridge.inc - C-side bridge between Pharo's generated StackInterpreter
+ *                      (interp_llvmir.c) and the LLVM-IR Pass 1 threaded
+ *                      interpreter (interp_pass1.o).
+ *
+ * Included by src/llvmir/tools/prepare_interp.py directly into interp_llvmir.c
+ * just ahead of interpretGeneric().
+ */
+#include "spur64_types.h"
+#include <string.h>
+
+/* =========================================================================
+ * Compile-time ABI & Spur64 Layout Verification against generated interp.c
+ * ========================================================================= */
+#define LLVMIR_CHECK_IS(name, value) \
+    _Static_assert((name) == (value), "LLVM-IR Pass 1 assumes " #name " == " #value)
+
+LLVMIR_CHECK_IS(sizeof(sqInt), 8);
+LLVMIR_CHECK_IS(sizeof(sqIntptr_t), 8);
+LLVMIR_CHECK_IS(BytesPerWord, SPUR_BYTES_PER_WORD);
+LLVMIR_CHECK_IS(BytesPerOop, SPUR_BYTES_PER_WORD);
+LLVMIR_CHECK_IS(BaseHeaderSize, SPUR_BASE_HEADER_SIZE);
+LLVMIR_CHECK_IS(VMBIGENDIAN, 0);
+LLVMIR_CHECK_IS(tagMask(), SPUR_TAG_MASK);
+LLVMIR_CHECK_IS(numTagBits(), SPUR_NUM_TAG_BITS);
+LLVMIR_CHECK_IS(smallIntegerTag(), SPUR_SMI_TAG);
+LLVMIR_CHECK_IS(characterTag(), SPUR_CHAR_TAG);
+LLVMIR_CHECK_IS(smallFloatTag(), SPUR_SFLOAT_TAG);
+LLVMIR_CHECK_IS(smallFloatExponentOffset(), SPUR_SFLOAT_EXP_OFFSET);
+LLVMIR_CHECK_IS(smallFloatMantissaBits(), SPUR_SFLOAT_MANTISSA_BITS);
+
+LLVMIR_CHECK_IS(classIndexMask(), SPUR_CLASS_INDEX_MASK);
+LLVMIR_CHECK_IS(identityHashHalfWordMask(), SPUR_CLASS_INDEX_MASK);
+LLVMIR_CHECK_IS(isForwardedObjectClassIndexPun(), SPUR_FWD_PUN);
+LLVMIR_CHECK_IS(immutableBitShift(), 23);
+LLVMIR_CHECK_IS(formatShift(), SPUR_FORMAT_SHIFT);
+LLVMIR_CHECK_IS(formatMask(), SPUR_FORMAT_MASK);
+LLVMIR_CHECK_IS(rememberedBitShift(), 29);
+LLVMIR_CHECK_IS(numSlotsFullShift(), SPUR_NUM_SLOTS_SHIFT);
+LLVMIR_CHECK_IS(numSlotsMask(), SPUR_NUM_SLOTS_MASK);
+LLVMIR_CHECK_IS(shiftForWord(), 3);
+LLVMIR_CHECK_IS(indexablePointersFormat(), SPUR_FMT_INDEXABLE_PTRS);
+LLVMIR_CHECK_IS(weakArrayFormat(), SPUR_FMT_WEAK_ARRAY);
+LLVMIR_CHECK_IS(firstByteFormat(), SPUR_FMT_FIRST_BYTE);
+LLVMIR_CHECK_IS(firstCompiledMethodFormat(), SPUR_FMT_FIRST_METHOD);
+LLVMIR_CHECK_IS(classTableMajorIndexShift(), SPUR_CLASS_TABLE_MAJOR_SHIFT);
+LLVMIR_CHECK_IS(IMMUTABILITY, 1);
+
+LLVMIR_CHECK_IS(SpecialSelectors, SPUR_SPECIAL_SELECTORS_IDX);
+LLVMIR_CHECK_IS(ClassFloatCompactIndex, SPUR_CLASS_FLOAT_IDX);
+LLVMIR_CHECK_IS(ClassMethodContextCompactIndex, SPUR_CLASS_CONTEXT_IDX);
+LLVMIR_CHECK_IS(ClassFullBlockClosureCompactIndex, SPUR_CLASS_FULL_CLOSURE_IDX);
+LLVMIR_CHECK_IS(ClassArrayCompactIndex, SPUR_CLASS_ARRAY_IDX);
+LLVMIR_CHECK_IS(ClassByteStringCompactIndex, SPUR_CLASS_BYTESTRING_IDX);
+
+LLVMIR_CHECK_IS(HeaderIndex, 0);
+LLVMIR_CHECK_IS(LiteralStart, 1);
+LLVMIR_CHECK_IS(AlternateHeaderHasPrimFlag, SPUR_METHOD_HAS_PRIM_FLAG);
+LLVMIR_CHECK_IS(AlternateHeaderNumLiteralsMask, SPUR_METHOD_NUMLITS_MASK);
+LLVMIR_CHECK_IS(MethodHeaderArgCountShift, SPUR_METHOD_ARG_SHIFT);
+LLVMIR_CHECK_IS(MethodHeaderTempCountShift, SPUR_METHOD_TEMP_SHIFT);
+LLVMIR_CHECK_IS(FullClosureOuterContextIndex, 0);
+LLVMIR_CHECK_IS(FullClosureCompiledBlockIndex, 1);
+LLVMIR_CHECK_IS(FullClosureNumArgsIndex, 2);
+LLVMIR_CHECK_IS(FullClosureReceiverIndex, 3);
+LLVMIR_CHECK_IS(FullClosureFirstCopiedValueIndex, 4);
+LLVMIR_CHECK_IS(SenderIndex, 0);
+LLVMIR_CHECK_IS(InstructionPointerIndex, 1);
+LLVMIR_CHECK_IS(StackPointerIndex, 2);
+LLVMIR_CHECK_IS(MaxQuickPrimitiveIndex, SPUR_MAX_QUICK_PRIM_INDEX);
+
+LLVMIR_CHECK_IS(IFrameSlots, 6);
+LLVMIR_CHECK_IS(FoxCallerSavedIP, SPUR_FOX_CALLER_IP);
+LLVMIR_CHECK_IS(FoxSavedFP, SPUR_FOX_SAVED_FP);
+LLVMIR_CHECK_IS(FoxMethod, SPUR_FOX_METHOD);
+LLVMIR_CHECK_IS(FoxThisContext, SPUR_FOX_THIS_CONTEXT);
+LLVMIR_CHECK_IS(FoxIFrameFlags, SPUR_FOX_IFRAME_FLAGS);
+LLVMIR_CHECK_IS(FoxIFReceiver, SPUR_FOX_IF_RECEIVER);
+
+LLVMIR_CHECK_IS(MethodCacheSelector, 1);
+LLVMIR_CHECK_IS(MethodCacheClass, 2);
+LLVMIR_CHECK_IS(MethodCacheMethod, 3);
+LLVMIR_CHECK_IS(MethodCachePrimFunction, 4);
+LLVMIR_CHECK_IS(MethodCacheEntries, LLVMIR_MC_ENTRIES);
+LLVMIR_CHECK_IS(MethodCacheEntrySize, LLVMIR_MC_ENTRY_SIZE);
+LLVMIR_CHECK_IS(MethodCacheMask, LLVMIR_MC_MASK);
+LLVMIR_CHECK_IS(MethodCacheSize, LLVMIR_MC_SIZE);
+LLVMIR_CHECK_IS(CacheProbeMax, 3);
+
+LLVMIR_CHECK_IS(AtCacheOop, 1);
+LLVMIR_CHECK_IS(AtCacheSize, 2);
+LLVMIR_CHECK_IS(AtCacheFmt, 3);
+LLVMIR_CHECK_IS(AtCacheFixedFields, 4);
+LLVMIR_CHECK_IS(AtPutBase, LLVMIR_AC_PUT_BASE);
+LLVMIR_CHECK_IS(AtCacheMask, LLVMIR_AC_MASK);
+LLVMIR_CHECK_IS(AtCacheTotalSize, LLVMIR_AC_TOTAL_SIZE);
+
+LLVMIR_CHECK_IS(COGVM, 0);
+LLVMIR_CHECK_IS(BytecodeSetHasExtensions, 1);
+LLVMIR_CHECK_IS(FailImbalancedPrimitives, 1);
+
+/* Verify LLVMIRHotState struct field offsets match lower_pass1.py */
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, nilObj), 0);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, trueObj), 8);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, falseObj), 16);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, methodCache), 24);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, atCache), 32);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, stackLimitPtr), 40);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, hiddenRootsObj), 48);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, specialSelectorsOop), 56);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, freeStartPtr), 64);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, scavengeThreshPtr), 72);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, argumentCountPtr), 80);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, spaceMaskToUse), 88);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, oldSpaceMask), 96);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, newSpaceMask), 104);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, newSpaceStart), 112);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, permSpaceStart), 120);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primFullClosureValue), 128);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primClass), 136);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIdentical), 144);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primNew), 152);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primAt), 160);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primStringAt), 168);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primAtPut), 176);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primStringAtPut), 184);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_ip), 192);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_sp), 200);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_fp), 208);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_method), 216);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_tos), 224);
+
+enum {
+    LLVMIR_HE_DISPATCH,
+    LLVMIR_HE_SEND,
+    LLVMIR_HE_EXECUTE,
+    LLVMIR_HE_ACTIVATE,
+    LLVMIR_HE_RETURN,
+    LLVMIR_HE_CALLERRETURN,
+    LLVMIR_HE_INIT
+};
+
+/* Defined in interp_pass1.o (generated from canonical.ll by lower_pass1.py) */
+extern int64_t llvmir_trampoline_run(
+    LLVMIRHotState *st, char *ip, char *sp, char *fp, int64_t tos, int64_t method);
+
+static LLVMIRHotState g_llvmir_state __attribute__((aligned(64)));
+
+static __attribute__((noinline)) sqInt interpretGeneric(sqInt hotEntry, sqInt hotArg);
+
+/* =========================================================================
+ * MethodCache activation metadata filler (called by addNewMethodToCache,
+ * postBecome/followForwardedMethodsInMethodCache, and primitiveObjectAtPut)
+ * ========================================================================= */
+static void
+llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
+{
+    uint32_t *w = (uint32_t *)e;
+    uint32_t nn = 255, na = 0, nt;
+    usqInt hd = 0;
+    if (((m & 7) == 0) && ((((usqInt)longAt(m)) >> 24) & 31) >= 24) {
+        hd = (usqInt)longAt(m + 8);
+        na = (uint32_t)((hd >> 27) & 15);
+        nt = (uint32_t)((hd >> 21) & 63);
+        if (!(hd & AlternateHeaderHasPrimFlag)) {
+            nn = nt > na ? nt - na : 0;
+        }
+    }
+    /* First bytecode offset = (hd & 0x3FFF8) + 16 (pointing AT the first bytecode) */
+    w[10] = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
+    w[11] = nn;
+    w[12] = 1U + (na << 8);
+}
+
+static __attribute__((noinline)) void
+llvmirRefillMethodCache(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt i;
+    for (i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheSelector] && GIV(methodCache)[i + MethodCacheMethod]) {
+            llvmirFillMethodCacheEntry(&GIV(methodCache)[i], GIV(methodCache)[i + MethodCacheMethod]);
+        }
+    }
+}
+
+/* =========================================================================
+ * Sync LLVMIRHotState from StackInterpreter globals
+ * ========================================================================= */
+static inline void
+llvmir_sync_hot_state(LLVMIRHotState *st)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    st->nilObj            = (Oop)GIV(nilObj);
+    st->trueObj           = (Oop)GIV(trueObj);
+    st->falseObj          = (Oop)GIV(falseObj);
+    st->methodCache       = (void *)GIV(methodCache);
+    st->atCache           = (void *)GIV(atCache);
+    st->stackLimitPtr     = &GIV(stackLimit);
+    st->hiddenRootsObj    = (Oop)GIV(hiddenRootsObj);
+    st->specialSelectorsOop = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8 + SpecialSelectors * 8));
+    st->freeStartPtr      = (uint64_t *)&GIV(freeStart);
+    st->scavengeThreshPtr = (uint64_t *)&GIV(scavengeThreshold);
+    st->argumentCountPtr  = (int64_t *)&GIV(argumentCount);
+    st->spaceMaskToUse    = GIV(memoryMap)->spaceMaskToUse;
+    st->oldSpaceMask      = GIV(memoryMap)->oldSpaceMask;
+    st->newSpaceMask      = GIV(memoryMap)->newSpaceMask;
+    st->newSpaceStart     = GIV(memoryMap)->newSpaceStart;
+    st->permSpaceStart    = SPUR_PERM_SPACE_START;
+    st->primFullClosureValue = (int64_t)(intptr_t)primitiveFullClosureValue;
+    st->primClass         = (int64_t)(intptr_t)primitiveClass;
+    st->primIdentical     = (int64_t)(intptr_t)primitiveIdentical;
+    st->primNew           = (int64_t)(intptr_t)primitiveNew;
+    st->primAt            = (int64_t)(intptr_t)primitiveAt;
+    st->primStringAt      = (int64_t)(intptr_t)primitiveStringAt;
+    st->primAtPut         = (int64_t)(intptr_t)primitiveAtPut;
+    st->primStringAtPut   = (int64_t)(intptr_t)primitiveStringAtPut;
+}
+
+static inline void
+llvmir_write_out_state(LLVMIRHotState *st, int ip_delta)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    llvmir_sync_hot_state(st);
+    st->out_ip     = GIV(instructionPointer) + ip_delta;
+    st->out_sp     = GIV(stackPointer);
+    st->out_fp     = GIV(framePointer);
+    st->out_method = (Oop)GIV(method);
+}
+
+static __attribute__((noinline)) sqInt
+llvmirAfterPrimitive(char *savedFP, char *savedSP)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(primFailCode)) {
+        retryPrimitiveOnFailure();
+    }
+    if (checkAllocFiller && (freeStart()) < GIV(scavengeThreshold) && (unsignedLongAt(freeStart())) != (freeStart())) {
+        GIV(primFailCode) = PrimErrWritePastObject;
+    }
+    if (!GIV(primFailCode) && GIV(framePointer) == savedFP && GIV(stackPointer) != savedSP) {
+        failUnbalancedPrimitive();
+        GIV(stackPointer) = savedSP - GIV(argumentCount) * 8;
+    }
+    if (GIV(nextProfileTick) > 0) {
+        checkProfileTick(GIV(newMethod));
+    }
+    return !GIV(primFailCode);
+}
+
+/* =========================================================================
+ * Cold C Runtime Helpers (called ONLY from cold ghccc thunks in interp_pass1.o)
+ * NOTE: Parameters use `arg_` prefix so they NEVER shadow file-scope globals
+ *       when SQ_USE_GLOBAL_STRUCT == 0 (where GIV(x) expands to bare `x`).
+ * ========================================================================= */
+void
+llvmir_rt_generic(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    interpretGeneric(LLVMIR_HE_DISPATCH, 0);
+    llvmir_write_out_state(st, 0);
+}
+
+void
+llvmir_rt_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method,
+                    Oop arg_selector, uint32_t arg_class_tag, uint32_t arg_nargs)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    GIV(messageSelector)    = (sqInt)arg_selector;
+    GIV(argumentCount)      = (sqInt)arg_nargs;
+    interpretGeneric(LLVMIR_HE_SEND, (sqInt)arg_class_tag);
+    llvmir_write_out_state(st, 0);
+}
+
+void
+llvmir_rt_exec_method(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method,
+                      sqIntptr_t *arg_mc_entry, uint32_t arg_nargs)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    GIV(argumentCount)      = (sqInt)arg_nargs;
+    GIV(messageSelector)    = (sqInt)arg_mc_entry[MethodCacheSelector];
+    GIV(newMethod)          = (usqInt)arg_mc_entry[MethodCacheMethod];
+    GIV(lastMethodCacheProbeWrite) = (sqInt)(arg_mc_entry - GIV(methodCache));
+    primitiveFunctionPointer = (void (*)())arg_mc_entry[MethodCachePrimFunction];
+    interpretGeneric(LLVMIR_HE_EXECUTE, 0);
+    llvmir_write_out_state(st, 0);
+}
+
+void
+llvmir_rt_call_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method,
+                    sqIntptr_t *arg_mc_entry, uint32_t arg_nargs)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqIntptr_t pf = arg_mc_entry[MethodCachePrimFunction];
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    GIV(argumentCount)      = (sqInt)arg_nargs;
+    GIV(messageSelector)    = (sqInt)arg_mc_entry[MethodCacheSelector];
+    GIV(newMethod)          = (usqInt)arg_mc_entry[MethodCacheMethod];
+    GIV(lastMethodCacheProbeWrite) = (sqInt)(arg_mc_entry - GIV(methodCache));
+    primitiveFunctionPointer = (void (*)())pf;
+    if (pf <= MaxQuickPrimitiveIndex) {
+        interpretGeneric(LLVMIR_HE_EXECUTE, 0);
+        llvmir_write_out_state(st, 0);
+        return;
+    }
+    GIV(primFailCode) = 0;
+    char *savedFP = arg_fp;
+    char *savedSP = arg_sp + (uintptr_t)arg_nargs * 8;
+    primitiveFunctionPointer();
+    if ((!GIV(primFailCode) && !checkAllocFiller && GIV(nextProfileTick) <= 0
+         && (GIV(framePointer) != savedFP || GIV(stackPointer) == savedSP))
+        || llvmirAfterPrimitive(savedFP, savedSP)) {
+        llvmir_write_out_state(st, 1);
+        return;
+    }
+    interpretGeneric(LLVMIR_HE_ACTIVATE, 0);
+    llvmir_write_out_state(st, 0);
+}
+
+void
+llvmir_rt_overflow(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip_next - 1;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    PHARO_POLL_HEARTBEAT();
+    if (GIV(stackPointer) < GIV(stackLimit)) {
+        sqInt allowSwitch = byteAt((sqInt)GIV(framePointer) + FoxIFrameFlags + 3)
+            ? 1
+            : canContextSwitchIfActivatingheader((sqInt)GIV(method), (sqInt)unsignedLongAt(GIV(method) + 8));
+        handleStackOverflowOrEventAllowContextSwitch(allowSwitch);
+    }
+    llvmir_write_out_state(st, 1);
+}
+
+void
+llvmir_rt_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip_next - 1;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    PHARO_POLL_HEARTBEAT();
+    if (GIV(stackPointer) < GIV(stackLimit)) {
+        checkForEventsMayContextSwitch(1);
+    }
+    llvmir_write_out_state(st, 1);
+}
+
+void
+llvmir_rt_return(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method,
+                 Oop arg_ret_val, uint32_t arg_is_caller_return)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    interpretGeneric(arg_is_caller_return ? LLVMIR_HE_CALLERRETURN : LLVMIR_HE_RETURN, (sqInt)arg_ret_val);
+    llvmir_write_out_state(st, 0);
+}
+
+/* Returns 1 if result is in st->out_tos (resume State 1), 0 if resumed in State 0 */
+int32_t
+llvmir_rt_arith_mixed(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    uint32_t op = (uint32_t)(unsigned char)(*arg_ip);
+    Oop r = *(Oop *)(arg_sp + 8);
+    Oop a = *(Oop *)arg_sp;
+    double x, y;
+    uint32_t t;
+
+    if ((r & a & 1) != 0) {
+        goto fallback_generic;
+    }
+    t = (uint32_t)r & 7U;
+    if (t == 4U) {
+        x = spur64_sfloat_val(r);
+    } else if (t == 1U) {
+        if ((int64_t)((uint64_t)r << 9) >> 9 != r) goto fallback_generic;
+        x = (double)(r >> 3);
+    } else if (t == 0U && ((*(uint32_t *)(uintptr_t)r) & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_FLOAT_IDX) {
+        memcpy(&x, (char *)(uintptr_t)r + 8, sizeof(x));
+    } else {
+        goto fallback_send;
+    }
+
+    t = (uint32_t)a & 7U;
+    if (t == 4U) {
+        y = spur64_sfloat_val(a);
+    } else if (t == 1U) {
+        if ((int64_t)((uint64_t)a << 9) >> 9 != a) goto fallback_generic;
+        y = (double)(a >> 3);
+    } else if (t == 0U && ((*(uint32_t *)(uintptr_t)a) & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_FLOAT_IDX) {
+        memcpy(&y, (char *)(uintptr_t)a + 8, sizeof(y));
+    } else {
+        goto fallback_send;
+    }
+
+    double res_d;
+    int cmp_res;
+    switch (op) {
+    case 96:  res_d = x + y; goto finish_float;
+    case 97:  res_d = x - y; goto finish_float;
+    case 104: res_d = x * y; goto finish_float;
+    case 105: if (y == 0.0) goto fallback_generic; res_d = x / y; goto finish_float;
+    case 98:  cmp_res = (x <  y); goto finish_cmp;
+    case 99:  cmp_res = (x >  y); goto finish_cmp;
+    case 100: cmp_res = (x <= y); goto finish_cmp;
+    case 101: cmp_res = (x >= y); goto finish_cmp;
+    case 102: cmp_res = (x == y); goto finish_cmp;
+    case 103: cmp_res = (x != y); goto finish_cmp;
+    default:  goto fallback_generic;
+    }
+
+finish_float:
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp + 16;
+    GIV(method)             = (usqInt)arg_method;
+    st->out_tos             = (Oop)floatObjectOf(res_d);
+    llvmir_write_out_state(st, 1);
+    return 1;
+
+finish_cmp:
+    st->out_ip     = arg_ip + 1;
+    st->out_sp     = arg_sp + 16;
+    st->out_fp     = arg_fp;
+    st->out_method = arg_method;
+    st->out_tos    = cmp_res ? st->trueObj : st->falseObj;
+    return 1;
+
+fallback_send: {
+    uint32_t class_tag = (uint32_t)r & 7U;
+    if (class_tag == 0U) {
+        class_tag = (*(uint32_t *)(uintptr_t)r) & SPUR_CLASS_INDEX_MASK;
+    }
+    if (class_tag == SPUR_FWD_PUN) {
+        goto fallback_generic;
+    }
+    Oop sel = *(Oop *)((char *)(uintptr_t)st->specialSelectorsOop + 8 + (size_t)(op - 96U) * 16U);
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    GIV(messageSelector)    = (sqInt)sel;
+    GIV(argumentCount)      = 1;
+    interpretGeneric(LLVMIR_HE_SEND, (sqInt)class_tag);
+    llvmir_write_out_state(st, 0);
+    return 0;
+}
+
+fallback_generic:
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    interpretGeneric(LLVMIR_HE_DISPATCH, 0);
+    llvmir_write_out_state(st, 0);
+    return 0;
+}
+
+void
+llvmir_rt_float_box(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method, double arg_val)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    st->out_tos             = (Oop)floatObjectOf(arg_val);
+    llvmir_write_out_state(st, 1);
+}
+
+void
+llvmir_rt_marry_this_context(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    st->out_tos             = (Oop)marryFrameSP(arg_fp, arg_sp);
+    llvmir_write_out_state(st, 1);
+}
+
+void
+llvmir_rt_marry_for_closure(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method, uint32_t arg_num_copied)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    marryFrameSP(arg_fp, arg_sp + (uintptr_t)arg_num_copied * 8);
+    llvmir_write_out_state(st, 0);
+}
+
+void
+llvmir_rt_context_ivar(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method, uint32_t arg_idx)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    Oop rcvr = *(Oop *)(arg_fp + FoxIFReceiver);
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip + 2;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    st->out_tos             = (Oop)instVarofContext((sqInt)arg_idx, (sqInt)rcvr);
+    llvmir_write_out_state(st, 0);
+}
+
+/* =========================================================================
+ * Main StackInterpreter entry point: launches the LLVM-IR Pass 1 threaded loop
+ * ========================================================================= */
+sqInt
+interpret(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(stackLimit) == 0) {
+        return interpretGeneric(LLVMIR_HE_INIT, 0);
+    }
+    llvmir_sync_hot_state(&g_llvmir_state);
+    return (sqInt)llvmir_trampoline_run(
+        &g_llvmir_state,
+        GIV(instructionPointer) + 1,
+        GIV(stackPointer),
+        GIV(framePointer),
+        0,
+        (Oop)GIV(method));
+}

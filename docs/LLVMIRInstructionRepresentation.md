@@ -106,6 +106,32 @@ Implemented and benchmarked on branch `pharo-12-llvm-ir-prototype` (`make -C exp
 
 ---
 
+## Phase 1 + Phase 2: Native `StackInterpreter` Integration (`LLVM_IR_INTERP=ON`)
+
+Implemented directly inside `pharo-vm` behind the opt-in CMake option `-DLLVM_IR_INTERP=ON` (default `OFF`, leaving stock `StackVM` and `CoInterpreter`/`Cogit` completely untouched):
+
+- **Phase 1 — Canonical Spur64 SistaV1 Instruction IR (`src/llvmir/`)**:
+  - `src/llvmir/include/spur64_types.h`: real `Spur64BitMemoryManager` header layout, tags (`SmallInteger`, `Character`, `SmallFloat64`), forwarding pun, immutability & remembered bits, compact class indices, real `StackInterpreter` `StackPage` frame offsets, and `LLVMIRHotState` bridge ABI.
+  - `src/llvmir/include/vm_intrinsics.h` + `src/llvmir/src/bytecodes.c`: constrained C DSL defining 74 canonical `@bc_*` functions covering the SistaV1 hot bytecode set (pushes, ivars, literal vars with forwarding guards, temps/args, returns, `SmallInteger` + `SmallFloat64` arithmetic/comparisons with compare-branch fusion, `at:`/`at:put:`/`size` with `atCache` & 255-slot overflow headers, `==`/`~~`/`class`, `FullBlockClosure` activation & eden allocation, `Array` eden allocation, sends, `super` sends, jumps with `stackLimit` back-edge safepoints, remote temps, `thisContext`, and immutability/write-barrier guards). Compiled at build time via `clang -O2 -fno-inline-functions -emit-llvm -S` into `canonical.ll`.
+- **Phase 2 — Pass 1 Native Threaded Interpreter (`cmake/llvmir.cmake`, `src/llvmir/tools/`)**:
+  - `src/llvmir/tools/lower_pass1.py`: CFG-aware LLVM IR lowering from `canonical.ll` to a native x86-64 `ghccc + musttail` threaded interpreter (`interp_pass1.o`, zero runtime LLVM dependency) pinning `vm/ip/sp/fp/tos/method` in `r13/rbp/r12/rbx/r14/rsi`, dual 256-entry TOS=0/1 dispatch tables, shared `ghccc` 3-probe `methodCache` send & hot-primitive helpers, and zero-C-call hot handlers (all slow paths tail-call cold `ghccc` thunks).
+  - `src/llvmir/tools/prepare_interp.py` + `src/llvmir/src/runtime_bridge.inc`: rewrites generated `interp.c` into `interp_llvmir.c` (renaming `interpret()` to `interpretGeneric()` for cold fallbacks, enlarging `methodCache` to 4096×8-word entries with precomputed activation metadata and `atCache` to 64 entries, and checking all Spur64/`StackPage`/`LLVMIRHotState` invariants via `_Static_assert`).
+
+### Real Image Verification & Head-to-Head Benchmarks (Linux x86-64, Clang 18 / LLVM 18)
+
+| Image / Workload | Stock `StackVM` (`LLVM_IR_INTERP=OFF`, `gcc3x-interp.c`) | LLVM-IR Pass 1 (`LLVM_IR_INTERP=ON`) | Speedup vs. Stock | Native Cogit (Ref) |
+|---|---:|---:|---:|---:|
+| Pharo 13 `0 tinyBenchmarks` (bytecodes/s) | 853–856 M/s | **1,166–1,167 M/s** | **+36.5%** | 2,305 M/s |
+| Pharo 13 `0 tinyBenchmarks` (sends/s) | 47.6–47.8 M/s | **65.7–68.9 M/s** | **+38–44.6%** | 207.5 M/s |
+| Pharo 15 `0 tinyBenchmarks` (bytecodes/s) | 846–856 M/s | **1,166–1,170 M/s** | **+37.3%** | — |
+| Pharo 15 `0 tinyBenchmarks` (sends/s) | 48.7–49.1 M/s | **62.6–66.1 M/s** | **+34.5%** | — |
+
+- **Real Pharo 13 test suites (`LLVM_IR_INTERP=ON`, verified across Clang 18 Release, `DEBUGVM=1` assertions, and GCC 13 Release)**:
+  - `Kernel-Tests` (981/981), `OpalCompiler-Tests` (1,609/1,609), `UnifiedFFI-Tests` including FFI callbacks (202/202), `Collections-Sequenceable-Tests`, `Collections-Strings-Tests`, `Collections-Unordered-Tests`, and `Reflectivity-Tests` (**7,500+ total passing, 0 VM failures/errors**).
+  - Targeted Spur64 & runtime edge-case checks (Release + `DEBUGVM=1`): anonymous `Behavior` `basicNew` (unhashed fallback + `classTable`-verified fast path), `super` sends (`nil` superclass / `FullBlockClosure` / nested blocks), `receiverIsOnStack` closures, object-as-method (`run:with:in:`), `become:` on cached methods, `primitiveObjectAtPut`, >255-slot overflow headers, `SmallFloat64`/`BoxedFloat64`, old-to-new write barrier, immutability, `AndreasSystemProfiler`, and full GC.
+
+---
+
 ## Open Decisions for Next Iteration
 
 - **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. an external C/C++/Rust DSL (simpler Clang integration, closer to Deegen).

@@ -24,7 +24,7 @@ endif()
 
 #If not StackVM, include also JIT related files
 if(FLAVOUR MATCHES "StackVM")
-  if(${FEATURE_COMPILE_GNUISATION})
+  if(${FEATURE_COMPILE_GNUISATION} AND NOT LLVM_IR_INTERP)
       set(VMSOURCEFILES ${PHARO_CURRENT_GENERATED}/vm/src/gcc3x-interp.c)
   else()
       set(VMSOURCEFILES ${PHARO_CURRENT_GENERATED}/vm/src/interp.c)

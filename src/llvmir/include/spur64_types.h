@@ -1,0 +1,167 @@
+/* spur64_types.h - Real Spur64 object layout, StackInterpreter StackPage frame
+ *                  layout, and LLVM-IR Pass 1 hot-state bridge ABI.
+ *
+ * Shared between:
+ *   - src/llvmir/src/bytecodes.c      (canonical C DSL -> clang -emit-llvm)
+ *   - src/llvmir/src/runtime_bridge.inc (included in interp_llvmir.c, verified
+ *                                       against generated interp.c via _Static_assert)
+ *   - src/llvmir/tools/lower_pass1.py  (LLVM IR Pass 1 lowering)
+ */
+#ifndef PHARO_LLVMIR_SPUR64_TYPES_H
+#define PHARO_LLVMIR_SPUR64_TYPES_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef int64_t  Oop;
+typedef uint64_t UOop;
+
+/* =========================================================================
+ * Spur64 Tag & Header Constants (checked via _Static_assert in runtime_bridge.inc)
+ * ========================================================================= */
+#define SPUR_BYTES_PER_WORD          8
+#define SPUR_BASE_HEADER_SIZE        8
+#define SPUR_TAG_MASK                7ULL
+#define SPUR_NUM_TAG_BITS            3
+#define SPUR_SMI_TAG                 1ULL
+#define SPUR_CHAR_TAG                2ULL
+#define SPUR_SFLOAT_TAG              4ULL
+
+#define SPUR_SFLOAT_EXP_OFFSET       896ULL
+#define SPUR_SFLOAT_MANTISSA_BITS    52
+
+#define SPUR_CLASS_INDEX_MASK        0x3FFFFFU
+#define SPUR_FWD_PUN                 8U
+#define SPUR_FWD_MASK                (SPUR_CLASS_INDEX_MASK - SPUR_FWD_PUN) /* 0x3FFFF7 */
+#define SPUR_IMMUTABLE_BIT           (1U << 23)
+#define SPUR_FORMAT_SHIFT            24
+#define SPUR_FORMAT_MASK             0x1FU
+#define SPUR_REMEMBERED_BIT          (1U << 29)
+#define SPUR_NUM_SLOTS_SHIFT         56
+#define SPUR_NUM_SLOTS_MASK          0xFFU
+
+#define SPUR_FMT_INDEXABLE_PTRS      3U
+#define SPUR_FMT_WEAK_ARRAY          4U
+#define SPUR_FMT_FIRST_BYTE          16U
+#define SPUR_FMT_FIRST_METHOD        24U
+
+#define SPUR_CLASS_TABLE_MAJOR_SHIFT 10
+#define SPUR_CLASS_TABLE_MINOR_MASK  1023U
+
+#define SPUR_CLASS_FLOAT_IDX         34U
+#define SPUR_CLASS_CONTEXT_IDX       36U
+#define SPUR_CLASS_FULL_CLOSURE_IDX  38U
+#define SPUR_CLASS_ARRAY_IDX         51U
+#define SPUR_CLASS_BYTESTRING_IDX    52U
+
+#define SPUR_SPECIAL_SELECTORS_IDX   23
+#define SPUR_MAX_QUICK_PRIM_INDEX    519
+
+#define SPUR_METHOD_HAS_PRIM_FLAG    0x80000ULL
+#define SPUR_METHOD_NUMLITS_MASK     0x7FFFULL
+#define SPUR_METHOD_ARG_SHIFT        27
+#define SPUR_METHOD_TEMP_SHIFT       21
+
+#define SPUR_PERM_SPACE_START        0x20000000000ULL
+
+/* =========================================================================
+ * Real StackInterpreter StackPage Frame Offsets (stack grows down)
+ * ========================================================================= */
+#define SPUR_FOX_CALLER_IP           8
+#define SPUR_FOX_SAVED_FP            0
+#define SPUR_FOX_METHOD              (-8)
+#define SPUR_FOX_THIS_CONTEXT        (-16)
+#define SPUR_FOX_IFRAME_FLAGS        (-24)
+#define SPUR_FOX_IF_RECEIVER         (-32)
+
+/* =========================================================================
+ * Enlarged MethodCache (4096 entries x 8 words = 64 B/entry) & AtCache (64 entries)
+ * ========================================================================= */
+#define LLVMIR_MC_ENTRIES            4096U
+#define LLVMIR_MC_ENTRY_SIZE         8U
+#define LLVMIR_MC_MASK               ((LLVMIR_MC_ENTRIES - 1U) * LLVMIR_MC_ENTRY_SIZE) /* 0x7FF8 */
+#define LLVMIR_MC_SIZE               (LLVMIR_MC_ENTRIES * LLVMIR_MC_ENTRY_SIZE)
+
+#define LLVMIR_AC_ENTRIES            64U
+#define LLVMIR_AC_PUT_BASE           256U /* 64 * 4 sqInt slots */
+#define LLVMIR_AC_MASK               252U /* (64 - 1) * 4 = 0xFC */
+#define LLVMIR_AC_TOTAL_SIZE         512U
+
+/* MethodCache word offsets inside a 64-byte entry (byte offsets from entry base) */
+#define LLVMIR_MC_OFF_SELECTOR       8
+#define LLVMIR_MC_OFF_CLASS          16
+#define LLVMIR_MC_OFF_METHOD         24
+#define LLVMIR_MC_OFF_PRIMFN         32
+#define LLVMIR_MC_OFF_IPOFFSET       40  /* uint32_t: offset to first bytecode (hd & 0x3FFF8) + 16 */
+#define LLVMIR_MC_OFF_NUMNILS        44  /* uint32_t: numTemps - numArgs, or 255 if hasPrimitive/non-method */
+#define LLVMIR_MC_OFF_FLAGS          48  /* uint32_t: 1 + (numArgs << 8) */
+
+/* AtCache word offsets (byte offsets from entry base) */
+#define LLVMIR_AC_OFF_OOP            8
+#define LLVMIR_AC_OFF_SIZE           16
+#define LLVMIR_AC_OFF_FMT            24
+#define LLVMIR_AC_OFF_FIXED          32
+
+/* =========================================================================
+ * Spur64 Immediate & Header Helpers
+ * ========================================================================= */
+#define OOP_IS_PTR(o)        (((UOop)(o) & SPUR_TAG_MASK) == 0ULL)
+#define OOP_IS_SMI(o)        (((UOop)(o) & SPUR_TAG_MASK) == SPUR_SMI_TAG)
+#define OOP_IS_CHAR(o)       (((UOop)(o) & SPUR_TAG_MASK) == SPUR_CHAR_TAG)
+#define OOP_IS_SFLOAT(o)     (((UOop)(o) & SPUR_TAG_MASK) == SPUR_SFLOAT_TAG)
+#define SMI_FROM(v)          ((Oop)(((UOop)(int64_t)(v) << 3) | SPUR_SMI_TAG))
+#define SMI_VAL(o)           ((int64_t)(o) >> 3)
+#define CHAR_FROM(v)         ((Oop)(((UOop)(uint64_t)(v) << 3) | SPUR_CHAR_TAG))
+
+/* Spur64 SmallFloat64 decode (exact match to Spur64BitMemoryManager>>smallFloatValueOf:) */
+static inline __attribute__((always_inline)) double spur64_sfloat_val(Oop oop) {
+    uint64_t rot = (uint64_t)oop >> 3;
+    double d;
+    if (rot > 1ULL) {
+        rot += (SPUR_SFLOAT_EXP_OFFSET << (SPUR_SFLOAT_MANTISSA_BITS + 1));
+    }
+    rot = (rot << 63) | (rot >> 1);
+    __builtin_memcpy(&d, &rot, sizeof(d));
+    return d;
+}
+
+/* =========================================================================
+ * LLVMIRHotState - Compact cache-aligned bridge struct pinned in %vm (r13).
+ *
+ * Fixed offsets checked via _Static_assert in runtime_bridge.inc and matched
+ * by lower_pass1.py!
+ * ========================================================================= */
+typedef struct LLVMIRHotState {
+    Oop       nilObj;               /*   0 */
+    Oop       trueObj;              /*   8 */
+    Oop       falseObj;             /*  16 */
+    void     *methodCache;          /*  24 */
+    void     *atCache;              /*  32 */
+    char    **stackLimitPtr;        /*  40: &GIV(stackLimit) (heartbeat thread updates!) */
+    Oop       hiddenRootsObj;       /*  48 */
+    Oop       specialSelectorsOop;  /*  56: refreshed on every C return */
+    uint64_t *freeStartPtr;         /*  64: &GIV(freeStart) */
+    uint64_t *scavengeThreshPtr;    /*  72: &GIV(scavengeThreshold) */
+    int64_t  *argumentCountPtr;     /*  80: &GIV(argumentCount) */
+    uint64_t  spaceMaskToUse;       /*  88 */
+    uint64_t  oldSpaceMask;         /*  96 */
+    uint64_t  newSpaceMask;         /* 104 */
+    uint64_t  newSpaceStart;        /* 112 */
+    uint64_t  permSpaceStart;       /* 120 */
+    int64_t   primFullClosureValue; /* 128 */
+    int64_t   primClass;            /* 136 */
+    int64_t   primIdentical;        /* 144 */
+    int64_t   primNew;              /* 152 */
+    int64_t   primAt;               /* 160 */
+    int64_t   primStringAt;         /* 168 */
+    int64_t   primAtPut;            /* 176 */
+    int64_t   primStringAtPut;      /* 184 */
+    /* Return state written by cold C runtime helpers before resuming ghccc */
+    char     *out_ip;               /* 192 */
+    char     *out_sp;               /* 200 */
+    char     *out_fp;               /* 208 */
+    Oop       out_method;           /* 216 */
+    Oop       out_tos;              /* 224 */
+} LLVMIRHotState;
+
+#endif /* PHARO_LLVMIR_SPUR64_TYPES_H */

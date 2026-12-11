@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""prepare_interp.py - Prepare generated StackInterpreter interp.c for LLVM-IR Pass 1.
+
+Usage:
+    prepare_interp.py INTERP.c OUT.c LLVMIR_SRC_DIR
+
+Transforms generated Slang interp.c into interp_llvmir.c:
+  1. Renames interpret() -> static interpretGeneric(hotEntry, hotArg) that executes
+     one bytecode (including any extA/extB prefix) or finishes one slow send/return
+     and returns to the LLVM-IR Pass 1 threaded interpreter.
+  2. Enlarges methodCache to 4096 x 8-word (64-byte aligned) entries holding
+     precomputed activation metadata (first-bytecode IP offset, numNilTemps, frameFlags)
+     and enlarges atCache to 64 entries.
+  3. Includes LLVMIR_SRC_DIR/runtime_bridge.inc (which provides the compile-time
+     _Static_assert layout checks, cold C runtime helpers, and interpret() entry).
+"""
+import re
+import sys
+
+
+def fail(msg: str) -> None:
+    raise SystemExit(f"prepare_interp.py: {msg}")
+
+
+def rewrite_in(text: str, old: str, new: str, count: int, label: str) -> str:
+    n = text.count(old)
+    if n != count:
+        fail(f"{label}: expected {count} occurrence(s), found {n}:\n{old[:240]}")
+    return text.replace(old, new)
+
+
+def redefine(text: str, name: str, old: str, new: str) -> str:
+    matches = re.findall(rf"^#define {name} (.*)$", text, re.M)
+    if matches != [old]:
+        fail(f"expected #define {name} {old}, found {matches}")
+    return re.sub(
+        rf"^(#define {name} ).*$",
+        lambda m: m.group(1) + new,
+        text,
+        flags=re.M,
+    )
+
+
+def main() -> None:
+    if len(sys.argv) != 4:
+        raise SystemExit(__doc__)
+    interp_path, out_path, bridge_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+    src = open(interp_path, "r", encoding="utf-8").read()
+
+    start_marker = "\nsqInt\ninterpret(void)\n{"
+    if src.count(start_marker) != 1:
+        fail(f"{interp_path} has {src.count(start_marker)} interpret() definitions")
+    s = src.index(start_marker) + 1
+    e = src.index("\n}\n", s) + 3
+    head, body, tail = src[:s], src[s:e], src[e:]
+
+    # 1. Transform interpret() -> static interpretGeneric(hotEntry, hotArg)
+    body = rewrite_in(
+        body,
+        "sqInt\ninterpret(void)\n{",
+        "static __attribute__((noinline)) sqInt\ninterpretGeneric(sqInt hotEntry, sqInt hotArg)\n{",
+        1,
+        "interpret signature",
+    )
+
+    fetch_loop = (
+        "\tcurrentBytecode = byteAtPointer(++local_instructionPointer);\n"
+        "\t/* end fetchByte */\n"
+        "\t/* end fetchNextBytecode */\n"
+        "\twhile (1) {"
+    )
+    generic_entry = (
+        "\tcurrentBytecode = byteAtPointer(local_instructionPointer);\n"
+        "\tif (hotEntry == LLVMIR_HE_SEND) { lkupClassTag = hotArg; goto commonSendOrdinary; }\n"
+        "\tif (hotEntry == LLVMIR_HE_EXECUTE) goto llvmirExecuteNewMethod;\n"
+        "\tif (hotEntry == LLVMIR_HE_ACTIVATE) goto llvmirActivateNewMethod;\n"
+        "\tif (hotEntry == LLVMIR_HE_RETURN) { localReturnValue = hotArg; goto commonReturn; }\n"
+        "\tif (hotEntry == LLVMIR_HE_CALLERRETURN) { localReturnValue = hotArg; goto commonCallerReturn; }\n"
+        "\twhile (1) {\n"
+        "\t\tllvmirGenericExt:"
+    )
+    body = rewrite_in(body, fetch_loop, generic_entry, 1, "interpret entry loop")
+
+    # extA (224) and extB (225) must loop back inside interpretGeneric to run the extended bytecode
+    for lab, nxt in (("extABytecode", "case 225:"), ("extBBytecode", "case 226:")):
+        if body.count(f"VM_LABEL({lab})") != 1:
+            fail(f"expected 1 VM_LABEL({lab}), found {body.count(f'VM_LABEL({lab})')}")
+        i = body.index(f"VM_LABEL({lab})")
+        j = body.find("\t\t\tbreak;\n\t\t\t" + nxt, i)
+        if j < 0:
+            fail(f"{lab} does not end immediately before {nxt}")
+        body = (
+            body[:j]
+            + "\t\t\tgoto llvmirGenericExt;\n\t\t\t"
+            + nxt
+            + body[j + len("\t\t\tbreak;\n\t\t\t" + nxt):]
+        )
+
+    # Labels inside commonSendOrdinary for HE_EXECUTE and HE_ACTIVATE
+    if body.count("VM_LABEL(commonSendOrdinary)") != 1:
+        fail("expected 1 VM_LABEL(commonSendOrdinary)")
+    k = body.index("VM_LABEL(commonSendOrdinary)")
+    end_find = "\t/* end findNewMethodInClassTag:ifFound: */\n"
+    i = body.find(end_find, k)
+    if i < 0:
+        fail("commonSendOrdinary missing end findNewMethodInClassTag:ifFound:")
+    i += len(end_find)
+    body = body[:i] + "\t\t\t\t\t\t\t\tllvmirExecuteNewMethod:\n\t\t\t\t\t\t\t\t;\n" + body[i:]
+    a = body.find("/* begin activateNewMethod */", i)
+    if a < 0 or body.find("VM_LABEL(", i) < a:
+        fail("commonSendOrdinary missing begin activateNewMethod")
+    body = body[:a] + "llvmirActivateNewMethod:\n" + body[a:]
+
+    # Return after executing one bytecode (or one extension sequence / slow send / return)
+    loop_end = "\t\t\tbreak;\n\t\t}\n\t}\n\tlocal_instructionPointer -= 1;"
+    loop_ret = (
+        "\t\t\tbreak;\n\t\t}\n"
+        "\t\tGIV(framePointer) = (char *)local_framePointer;\n"
+        "\t\tGIV(instructionPointer) = (char *)local_instructionPointer;\n"
+        "\t\tGIV(stackPointer) = (char *)local_stackPointer;\n"
+        "\t\treturn 0;\n"
+        "\t}\n"
+        "\tlocal_instructionPointer -= 1;"
+    )
+    body = rewrite_in(body, loop_end, loop_ret, 1, "interpret loop end")
+
+    # 2. Enlarge methodCache (4096 x 8 words, 64-byte aligned) and atCache (64 entries)
+    n_mc = 4096
+    head = redefine(head, "MethodCacheEntries", "0x400", hex(n_mc))
+    head = redefine(head, "MethodCacheEntrySize", "4", "8")
+    head = redefine(head, "MethodCacheMask", "0xFFC", hex((n_mc - 1) * 8))
+    head = redefine(head, "MethodCacheSize", "4096", str(n_mc * 8))
+    head = rewrite_in(
+        head,
+        "_iss sqIntptr_t methodCache[",
+        "__attribute__((aligned(64))) _iss sqIntptr_t methodCache[",
+        1,
+        "methodCache alignment",
+    )
+
+    n_ac = 64
+    head = redefine(head, "AtCacheMask", "0x1C", hex((n_ac - 1) * 4))
+    head = redefine(head, "AtPutBase", "32", str(n_ac * 4))
+    head = redefine(head, "AtCacheTotalSize", "64", str(n_ac * 8))
+    head = rewrite_in(
+        head,
+        "#define AtCacheFmt 3\n",
+        "#define LLVMIR_ATIX(r) (((r) >> 1) & AtCacheMask)\n#define AtCacheFmt 3\n",
+        1,
+        "AtCache index macro",
+    )
+    body = rewrite_in(body, "_rcvr & AtCacheMask", "LLVMIR_ATIX(_rcvr)", 2, "atCache index in interpretGeneric")
+
+    mc_hash_macro = (
+        "#define MethodCacheSelector 1\n"
+        "#define LLVMIR_MCHASH(s, t) ((uint32_t)(s) ^ ((uint32_t)(t) << 3))\n"
+    )
+    head = rewrite_in(head, "#define MethodCacheSelector 1\n", mc_hash_macro, 1, "MCHASH macro")
+
+    # Rewrite methodCache hash sites in tail (addNewMethodToCache & lookup functions)
+    tail = rewrite_in(
+        tail,
+        "GIV(messageSelector) ^ ((sqInt) (((usqInt) _classTag ) << 2) )",
+        "LLVMIR_MCHASH(GIV(messageSelector), _classTag)",
+        1,
+        "addNewMethodToCache hash",
+    )
+    tail = rewrite_in(
+        tail,
+        "_selector ^ ((sqInt) (((usqInt) _classTag ) << 2) )",
+        "LLVMIR_MCHASH(_selector, _classTag)",
+        2,
+        "lookupInMethodCache hash",
+    )
+
+    # Populate precomputed activation words in addNewMethodToCache
+    i = tail.find("\naddNewMethodToCache(sqInt _classObj)\n{")
+    if i < 0:
+        fail("addNewMethodToCache not found after interpret()")
+    j = tail.index("\n}\n", i)
+    fn_txt = tail[i:j]
+    old_store = "GIV(methodCache)[_probe + MethodCachePrimFunction] = ((sqIntptr_t) primitiveFunctionPointer );"
+    if fn_txt.count(old_store) != 2:
+        fail(f"addNewMethodToCache stores MethodCachePrimFunction {fn_txt.count(old_store)} times, expected 2")
+    fn_txt = re.sub(
+        r"\n(\t+)" + re.escape(old_store),
+        lambda m: m.group(0) + "\n" + m.group(1) + "llvmirFillMethodCacheEntry(&GIV(methodCache)[_probe], GIV(newMethod));",
+        fn_txt,
+    )
+    tail = tail[:i] + fn_txt + tail[j:]
+
+    # Refill precomputed activation metadata after two-way become: or method header mutation
+    tail = rewrite_in(
+        tail,
+        "/* end followForwardedMethodsInMethodCache */",
+        "llvmirRefillMethodCache();\n\t\t\t/* end followForwardedMethodsInMethodCache */",
+        1,
+        "followForwardedMethodsInMethodCache",
+    )
+    prim_obj_at_put = "\nprimitiveObjectAtPut(void)\n{"
+    if tail.count(prim_obj_at_put) != 1:
+        fail(f"primitiveObjectAtPut found {tail.count(prim_obj_at_put)} times in tail")
+    pi = tail.index(prim_obj_at_put)
+    pj = tail.index("\n}\n", pi)
+    tail = tail[:pj] + "\n\tif (_index == 1) llvmirRefillMethodCache();" + tail[pj:]
+
+    # 3. Include runtime_bridge.inc immediately before interpretGeneric()
+    bridge_inc = f'#include "{bridge_dir}/runtime_bridge.inc"\n'
+    out_text = head + bridge_inc + body + tail
+
+    try:
+        prev = open(out_path, "r", encoding="utf-8").read()
+    except OSError:
+        prev = None
+    if prev != out_text:
+        open(out_path, "w", encoding="utf-8").write(out_text)
+
+
+if __name__ == "__main__":
+    main()

@@ -78,6 +78,8 @@ option(ALWAYS_INTERACTIVE		"Be interactive by default"											OFF)
 option(BUILD_BUNDLE				"Builds a bundle with all dependencies"								ON)
 option(FEATURE_COMPILE_GNUISATION
 								"Use gcc gnu extensions to compile the VM"							ON)
+option(LLVM_IR_INTERP
+								"Use the build-time LLVM-IR Pass 1 threaded interpreter for StackVM"	OFF)
 option(FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS
 								"Use inline memory accessors instead of macros"						ON)
 option(PHARO_VM_IN_WORKER_THREAD
@@ -482,6 +484,7 @@ message(STATUS "Resource Compiler: ${CMAKE_RC_COMPILER}")
 
 set(VM_FRONTEND_APPLICATION_TYPE)
 include(cmake/${CMAKE_SYSTEM_NAME}.cmake)
+include(cmake/llvmir.cmake)
 
 set(GENERATED_SOURCES ${VMSOURCEFILES})
 
@@ -582,6 +585,7 @@ PUBLIC
     ${PHARO_CURRENT_GENERATED}/vm/include
 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include/semaphores
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/llvmir/include
 )
 add_platform_headers()
 
