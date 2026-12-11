@@ -315,8 +315,87 @@ Unified the WebAssembly fast interpreter directly onto the **exact same canonica
 
 ---
 
+## Phase 7: Pass 3 Offline Whole-Method AOT (`LLVM_IR_AOT=ON` / `WASM_LLVM_IR_AOT=ON`)
+
+Extended the **exact same canonical Spur64 SistaV1 instruction IR** (`src/llvmir/src/bytecodes.c` -> `canonical.ll`) into a single shared build-time **Whole-Method AOT lowerer (`src/llvmir/tools/lower_pass3_aot.py`)** targeting **both WebAssembly (`WASM_LLVM_IR_AOT=ON`) and Native `StackVM` (`LLVM_IR_AOT=ON`, x86-64 + AArch64, with or without Pass 2 JIT)** with **zero runtime LLVM dependency** and **zero W^X / RWX memory**:
+
+- **Curated Cross-Image Hot Method Profile (`src/llvmir/tools/extract_aot_profile.py`, `src/llvmir/profiles/aot_core_profile.json`)**:
+  - **145 unique pure-Smalltalk SistaV1 methods** extracted and deduplicated across Pharo 12, Pharo 13, Pharo 15, and Glamorous Toolkit (`Pharo 13.1`), covering core benchmarks & arithmetic (`Integer>>benchmark`, `benchFib`, `gcd:`, `Magnitude>>min:/max:`, `Number`), geometry (`Point`, `Rectangle`, `Margin`), collections/hashing/streams (`SequenceableCollection`, `Dictionary`, `Set`, `HashedCollection`, `OrderedCollection`, `String`, `Streams`), and GToolkit/Bloc layout & rendering (`BlBounds`, `BlMatrix2D`, `BlInsets`, `BlMeasurementSpec`, `BlChildrenArray`, `BlElement`, `PharoGToolkitParagraph`).
+  - Structurally identical methods across classes and Pharo versions (e.g., `Point class>>x:y:` / `Rectangle class>>origin:corner:`, `Point>>setX:setY:` / `Association>>key:value:`) deduplicate automatically to a single compiled AOT function.
+- **Whole-Method SSA Lowering (`src/llvmir/tools/lower_pass3_aot.py`)**:
+  - Reads the exact same `canonical.ll` as Pass 1 and Pass 2, stitches each method's bytecodes into a single LLVM IR function (`ptr noalias %vm`), promotes expression stack slots and local temps to SSA allocas (`mem2reg` into native CPU registers / Wasm SSA locals), folds compare+jump pairs into direct conditional branches, and short-circuits NewSpace write barriers.
+  - Emits 6-arg register-only `@llvmir_aot_send_0` (with inline `256..519` quick primitives `^ivarN`/`^self`/`^true`/`^false`/`^nil`/`^-1..2` directly on probe-0 hit) and `@llvmir_aot_send_tag` (with inline `primitiveClass`, `primitiveIdentical`, and Spur64 Eden bump-allocator `primitiveNew`), plus `atCache` population (`llvmir_aot_populate_at_cache`, strictly gated on `#at:`/`#at:put:` special selector match, zero GC movement across the call, mutability on `at:put:`, and `fmt == 2` `Array` or byte formats `16..23`, never `fmt == 4` `WeakArray` subclasses).
+  - Supports **back-edge & slice-resume OSR re-entry** (`((start_pc + 1) << 8) | depth` packed into the 5th argument, supporting loop headers and PC 0, wired into `llvmir_rt_events` and `interpret()`, gated via `LLVMIRAotEntry.flags & 1` so non-loop methods skip OSR probes), including **married frames and base frames** created by preemptive `Delay`/process switches: `vm_return_method` checks `(hasContext == 0 && *(void **)fp != NULL)` before doing a fast direct return (statically elided on non-OSR/no-safepoint returns like `benchFib`'s base case) and otherwise delegates cleanly to `llvmir_rt_return` (`commonReturn`). Dedicated `llvmir_rt_aot_events` avoids redundant OSR FNV-1a hashing on in-AOT heartbeat polls, and `--target wasm64` omits all `nounwind` attributes for strict Emscripten SJLJ (`wasm`/`wasm-legacy`/`emscripten`) compliance.
+- **Live-Image Safety & Pass 1 / Pass 2 Interop (`spur64_types.h`, `runtime_bridge.inc`, `jit_pass2.inc`, `prepare_interp.py`, `lower_pass1.py`, `lower_pass1_wasm.py`, `emscriptenMain.c`)**:
+  - **Zero embedded raw GC oops**; every candidate `CompiledMethod` is verified lazily via an O(1) 1024-slot open-addressed 64-bit FNV-1a table (`header_oop`, `bc_len`, and exact byte-for-byte `memcmp` against the embedded bytecode array). Edited, recompiled, `become:`-swapped, `at:put:`-mutated, or Reflectivity-instrumented methods fail the exact match and fall back transparently to Pass 1/Pass 2.
+  - **Exact `StackPage` frames & `0x7` bailout sentinel**: materializes real `StackInterpreter` frames (`FoxCallerSavedIP`..`FoxIFReceiver`) at every send/safepoint, reloads GC-movable oops (`method`, `ip`, `rcvr`, `temps`) across safepoints (comparing relative IP offset against `GIV(method)` across GC compaction), and unwinds cleanly on `thisContext`, NLR, divorce, debugger `Context>>step`, or `AOT_MAX_DEPTH = 64` via the impossible Spur64 tag-7 (`0x7`) sentinel.
+  - **Unified invalidation & hybrid tiering**: `g_aot_epoch` bumps on explicit cache flushes (`primitiveFlushCache*`, `primitiveUnloadModule`), `postBecomeAction`, `primitiveAtPut`/`primitiveObjectAtPut`/`primitiveStringAtPut` (including an unconditional 1 ns bump in hybrid JIT+AOT mode so active AOT frames surviving `fullGC` Bloom clears still bail), `readImageNamed`, and snapshot voiding — while GC-only `flushMethodCache` sites (`fullGC` / `forgetFreedClassIndices`) zero `methodCache`/`atCache` and flush Pass 2 JIT code without bumping `g_aot_epoch`. `LLVMIR_AOT_STATS=1` prints breakdown counters on both Native (`atexit`) and WebAssembly Node (`emscriptenRegisterExitHook`). In hybrid native builds (`LLVM_IR_JIT=ON -DLLVM_IR_AOT=ON`), Pass 3 AOT encodes its index in `methodCache[+52]` as `0x80000000 | aidx` (`< -1`), executes cold calls immediately from call #1, and lets hot Pass 2 JIT callers promote PIC callees / OSR loops into Pass 2 JIT's hardware RSB + monomorphic inline PICs (retaining Pass 3 AOT for methods Pass 2 declines).
+- **Build & CI Wiring (`CMakeLists.txt`, `cmake/llvmir.cmake`, `cmake/Emscripten.cmake`, `GNUmakefile`, `.github/workflows/build.yml`)**:
+  - Native: `-DLLVM_IR_INTERP=ON -DLLVM_IR_AOT=ON` (with `-DLLVM_IR_JIT=OFF` or `ON`; custom profile via `-DLLVM_IR_AOT_PROFILE=...`).
+  - WebAssembly: `make wasm WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON` (supports both `--address32` `MEMORY64=2` and full 64-bit `MEMORY64=1`, plus mixed mode; leaves `pharo-web-stock.wasm` untouched).
+  - Cross-ISA build verified across all 8 target configurations from the single `canonical.ll` (`x86_64` Linux/Darwin, `aarch64` Linux/Darwin, `wasm64` m64/`--address32`).
+
+### WebAssembly Binary Size Impact (`pharo-web.wasm`, 145 AOT Methods, `MEMORY64=2` + `WASM_TUNE=NARROW`)
+
+| Build | Raw `.wasm` | Gzipped `.wasm` | Delta vs. Pass 1 (`WASM_LLVM_IR=ON`) |
+|---|---:|---:|---:|
+| `pharo-web-stock.wasm` (untouched stock interp) | 5,740,789 B | 2,014,205 B | — |
+| `build-wasm-llvmir/web/pharo-web.wasm` (Pass 1) | 5,767,911 B | 2,022,329 B | baseline |
+| **`build-wasm-llvmir-aot/web/pharo-web.wasm` (Pass 1 + Pass 3 AOT)** | **6,027,995 B** | **2,081,046 B** | **+260.1 KB raw / +57.3 KB gzipped (+2.90%, well under 100 KB budget)** |
+
+### Head-to-Head Benchmarks (Linux x86-64, LLVM 23.1.7, Emscripten 6.0.10, Node 24.19 / V8)
+
+#### WebAssembly (`MEMORY64=2` + `WASM_TUNE=NARROW`, Node CLI)
+
+| Workload | Hand-written `fastinterp` (`build-wasm`) | Pass 1 LLVM-IR (`build-wasm-llvmir`) | **Pass 3 AOT (`build-wasm-llvmir-aot`)** | vs. Pass 1 | vs. `fastinterp` |
+|---|---:|---:|---:|---:|---:|
+| Pharo 13 `0 tinyBenchmarks` (bc/s, 20 ms / 5000 ms slice) | 651.0M | 703.8M | **1,877.2M** (1,866.9M @ 5s) | **2.67×** | **2.88×** |
+| Pharo 13 `0 tinyBenchmarks` (sends/s, 20 ms / 5000 ms slice) | 38.7M | 40.0M | **66.4M** (66.5M @ 5s) | **1.66×** | **1.72×** |
+| Pharo 13 `500 benchmark` (sieve) | 389 ms | 359 ms | **143 ms** (steady 134 ms) | **2.51–2.68×** | **2.72–2.90×** |
+| Pharo 13 `2048 benchmark` (20 ms / 5000 ms slice) | — | — | **568 ms** / **574 ms** | — | — |
+| Pharo 13 `30 benchFib` | 70 ms | 67 ms | **43 ms** | **1.56×** | **1.63×** |
+| Pharo 13 `indexOf:startingAt:ifAbsent:` (10M scans) | 286 ms | 248 ms | **48 ms** | **5.17×** | **5.96×** |
+| Pharo 13 `SmallInteger>>gcd:` (200K calls) | 57 ms | 50 ms | **28 ms** | **1.79×** | **2.04×** |
+| GToolkit `BlBounds` geometry (200K ops) | 74 ms | 75 ms | **49 ms** | **1.53×** | **1.51×** |
+| GToolkit `BlMatrix2D>>transformBounds:` (100K) | 120 ms | 121 ms | **115 ms** | **1.05×** | **1.04×** |
+| Pharo 12 `40-bench` `tinyBenchmarks` (bc/s) | 646.0M | 702.3M | **1,846.7M** *(1.96× faster than 941.0M native stock)* | **2.63×** | **2.86×** |
+| Pharo 12 `40-bench` `26 benchFib` | 10 ms | 10 ms | **9 ms** | **1.11×** | **1.11×** |
+
+#### Native `StackVM` (Linux x86-64, Release, Pharo 13 & GToolkit)
+
+| Workload | Stock `StackVM` | Pass 1 LLVM-IR | **Pass 3 AOT (Zero JIT)** | Pass 2 JIT | **Pass 1+2+3 (JIT+AOT)** | Native Cogit | Pass 3 AOT vs. Pass 1 | Pass 3 AOT vs. Cogit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `500 benchmark` (sieve) | 277 ms | 198 ms | **67 ms** | 67 ms | **68 ms** | 123 ms | **2.96×** | **1.84× faster** |
+| `30 benchFib` | 54 ms | 39 ms | **24 ms** | 9 ms | 27 ms | 10 ms | **1.63×** | 0.42× |
+| `indexOf:startingAt:ifAbsent:` | 180 ms | 132 ms | **35 ms** | 36 ms | **35 ms** | 106 ms | **3.77×** | **3.03× faster** |
+| `SmallInteger>>gcd:` | 42 ms | 32 ms | **22 ms** | 25 ms | **22 ms** | 31 ms | **1.45×** | **1.41× faster** |
+| `0 tinyBenchmarks` (bc/s) | 889M | 1,287M | **3,644.1M** (3,621–3,670M) | 3,828M | **3,842.4M** | 2,190M | **2.83×** | **1.66× faster** |
+| GToolkit `BlBounds` geometry | 47 ms | 35 ms | **27 ms** | 16 ms | **12 ms** | — | **1.30×** | — |
+| GToolkit `BlMatrix2D>>transformBounds:` | 77 ms | 77 ms | **79 ms** | 80 ms | **91 ms** | — | 0.97× | — |
+| GToolkit `BlElement forceLayout` | 186 ms | 153 ms | **146 ms** | 104 ms | 115 ms | — | **1.05×** | — |
+
+*(Note: Pure-AOT macrobenchmarks that call non-AOT C primitives on every iteration — such as `Point>>+` calling `Number>>@` (`primitiveMakePoint`) or `Rectangle>>expandBy:` creating `Margin` instances — remain within ~0.95–1.00× of Pass 1.)*
+
+### Phase 7 Verification Record
+- **Native SUnit Suites (`0` failures, `0` errors, `0` `DEBUGVM=1` assertions, `0` `libLLVM` links)**:
+  - **Pharo 13 Release (Pass 1 + Pass 3 AOT)**: `7,500 / 7,500` passing across `Kernel-Tests` (981), `OpalCompiler-Tests` (1,609), `UnifiedFFI-Tests` (202), `Reflectivity-Tests` (322), `Collections-Sequenceable-Tests` (1,762), `Collections-Unordered-Tests` (1,781), and `Collections-Strings-Tests` (843).
+  - **Pharo 13 `DEBUGVM=1` (Pass 1 + Pass 3 AOT)**: `1,505 / 1,505` passing across `Kernel-Tests` (981), `Reflectivity-Tests` (322), and `UnifiedFFI-Tests` (202).
+  - **Pharo 13 Release (Pass 1 + Pass 2 JIT + Pass 3 AOT)**: `3,267 / 3,267` passing across `Kernel-Tests` (981), `Collections-Sequenceable-Tests` (1,762), `Reflectivity-Tests` (322), and `UnifiedFFI-Tests` (202); **`DEBUGVM=1` (Pass 1 + Pass 2 JIT + Pass 3 AOT)**: `1,496 / 1,496` passing across `Kernel-Tests`, `Reflectivity-Tests`, and `UnifiedFFI-Tests` (`0` assertions).
+  - **Pharo 15 Release (Pass 1 + Pass 3 AOT)**: `906 / 906` passing on `Kernel-Tests`.
+- **WebAssembly Official Test Lanes (`build-wasm-llvmir-aot`, `WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON`)**:
+  - `05-build-rules.sh`: all checks passed; `20-smoke.sh`: `26/26` passed (`2` skipped: S14b/S22); `50-prim-audit.sh`: passed (`699` rows, `569` void trampolines, `0` fpcast-emu wrappers, all table indices `>= 1024`); `40-bench.sh`: `8/8` passed (`1,846.7M bc/s`, `44.1M sends/s`, `26 benchFib = 9 ms`); `58-ffi.sh`: `3/3` passed; `60-vm-harness.sh`: `35/35` × 3 engines (`pharo-web` default, Liftoff, `pharo-web-stock`) passed; `30-engines.sh`: `8/8` passed; `77-interpreter.sh`: `12/12` passed (`arith`, `objects`, `control`, `methods`, `1 ms` slices, `pharo-web`, and native AOT agreement).
+  - **WebAssembly Mixed `MEMORY64=1/2` & Debug `WASM_SJLJ=emscripten`**: Verified live `WASM_WEB_MEMORY64=2 WASM_NODE_MEMORY64=1` (pure 64-bit node + `--address32` web) and `WASM_DEBUG=1 WASM_SJLJ=emscripten` (`-sASSERTIONS=2 -sSTACK_OVERFLOW_CHECK=2` + `1 ms` slices), both passing `77-interpreter.sh` `12/12` with zero stack drift or assertions.
+  - **GToolkit / Bloc / Sparta-Cairo (`packaging/gtoolkit/smoke.st`)**: `50/50` unit checks passed (`19` classes, `0` failed, `0` errors), rendering `BlElement`, `BrButton`, `BrEditor`, `GtPharoSnippetCoder`, `GtInspector`, `GtWorldElement`, and `PharoGToolkitMorphicForm`.
+- **Live-Image Adversarial Safety Suite** (all passing across `Native-AOT`, `Native-AOT-DEBUGVM`, `Native-JIT-AOT`, `Native-JIT-AOT-DEBUGVM`, and `Wasm-AOT`):
+  - Baseline AOT execution, preemptive `Delay`-triggered married/base-frame OSR + `fullGC` + `ensure:` return across `benchmark` and `benchFib`, live recompilation & restoration of `Point>>+`, Reflectivity `MetaLink` install/fire/uninstall on `Point>>+` & `Magnitude>>max:`, two-way `become:` swapping `Point>>+`/`-` and active `CompiledMethod` copies, in-place `CompiledMethod>>at:put:` and `objectAt:put:` mutation immediately after `fullGC`, Debugger `Context>>runSimulated:` / `Context>>step` over AOT `Integer>>benchFib`, `WeakValueDictionary` (`fmt == 4`) & non-`#at:` `<primitive: 60>` `atCache` poisoning guards (custom `Array` subclass & `ByteString`), GC-relocated active NewSpace `CompiledMethod`, `beReadOnlyObject` immutability, OldSpace->NewSpace write barriers, nested `qsort` FFI callback re-entering `interpret()` while AOT active, 300–400-deep recursion crossing `AOT_MAX_DEPTH = 64` + `StackPage` overflow, and non-local return through AOT `SequenceableCollection>>do:`.
+- **Cross-ISA & Zero-Regression Checks**:
+  - All 8 Pass 3 AOT compilation targets (`x86_64`/`aarch64` × `linux`/`darwin`, `wasm64` 64-bit/`--address32`) build cleanly from the single `canonical.ll`.
+  - Existing `LLVM_IR_AOT=OFF` builds (`build/stack-llvm`, `build/stack-llvm-jit`, `build-wasm-llvmir`) rebuilt and verified with zero regressions.
+
+---
+
 ## Open Decisions for Next Iteration
 
 - **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. constrained C DSL (`src/llvmir/src/bytecodes.c`).
-- **Retiring hand-written `src/emscripten/fastinterp/`**: Now that Phase 6 (`WASM_LLVM_IR=ON`) matches/exceeds `fastinterp` across benchmarks (+3.4% Node / +5.3% Web geomean, half the gzipped binary delta) from the single canonical IR, decide whether to switch the Emscripten default to `WASM_LLVM_IR=ON` (and test Firefox/Chromium Playwright specs) before deprecating `fastinterp`.
-- **Pass 3 (Offline Whole-Method AOT for WebAssembly)**: Prototyping showed 3.6–5.0× speedups on Wasm (`122 Msend/s`) by stitching canonical IR across bytecode boundaries for hot packaged-image methods (Bloc/GToolkit layout, `Collection`/`String` loops).
+- **Retiring hand-written `src/emscripten/fastinterp/`**: Now that Phase 6 (`WASM_LLVM_IR=ON`) and Phase 7 (`WASM_LLVM_IR_AOT=ON`) beat `fastinterp` across benchmarks (up to **2.86–2.88×** on `tinyBenchmarks`, **2.90×** on sieve, **5.96×** on `indexOf:`, **1.51×** on Bloc `BlBounds` geometry) from the single canonical IR, decide whether to switch the Emscripten default to `WASM_LLVM_IR=ON` (+ opt-in or default `WASM_LLVM_IR_AOT=ON`) before deprecating `fastinterp`.
+- **Expanding Pass 3 AOT**: Inline `primitiveMakePoint` (`#@`) and block-loop inlining (`to:do:` / `do:` / `collect:`) to unlock further speedups on `Point`/`Rectangle`/`Dictionary` and Bloc `BlElement forceLayout` without exceeding the `<100 KB` gzipped `.wasm` budget.

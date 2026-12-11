@@ -136,6 +136,21 @@ typedef struct LLVMIRJitMtblEntry {
     void    *code;           /*  8: JIT native entry */
 } LLVMIRJitMtblEntry;
 
+#ifdef LLVM_IR_AOT
+/* =========================================================================
+ * Pass 3 Offline Whole-Method AOT Table Entry (exported from aot_pass3.o)
+ * ========================================================================= */
+typedef struct LLVMIRAotEntry {
+    uint64_t       hash;        /*  0: FNV-1a 64-bit hash of (header_oop, bc_len, bc_bytes) */
+    uint64_t       header_oop;  /*  8: exact Spur64 method header oop at m+8 */
+    uint32_t       bc_len;      /* 16: exact bytecode byte length (excluding 5-byte Pharo trailer) */
+    uint32_t       flags;       /* 20: bit 0 = has OSR loop targets */
+    const uint8_t *bc_bytes;    /* 24: exact bytecode bytes for memcmp verification */
+    void          *aot_fn;      /* 32: ccc AOT function pointer */
+    void          *jit_e0;      /* 40: optional VM-CC Entry-0 wrapper (when LLVM_IR_JIT=1) */
+} LLVMIRAotEntry;
+#endif
+
 /* AtCache word offsets (byte offsets from entry base) */
 #define LLVMIR_AC_OFF_OOP            8
 #define LLVMIR_AC_OFF_SIZE           16
@@ -227,6 +242,13 @@ typedef struct LLVMIRHotState {
     uint32_t            padFastCls;             /* 340 */
     int64_t             primSize;               /* 344: &primitiveSize */
     int64_t             primNewWithArg;         /* 352: &primitiveNewWithArg */
+#endif
+#ifdef LLVM_IR_AOT
+    /* Pass 3 Offline Whole-Method AOT runtime state (232/240/248 without JIT, 360/368/376 with JIT) */
+    void               *aotOutEntry;
+    uint64_t           *aotEpochPtr;
+    uint32_t            aotOutPc;
+    uint32_t            aotPad;
 #endif
 } LLVMIRHotState;
 

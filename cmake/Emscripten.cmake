@@ -216,7 +216,10 @@ set(PHARO_WASM_STOCK_INTERP_SOURCE ${VMSOURCEFILES})
 #   - WASM_FAST_INTERP=ON (default when LLVM_IR_INTERP=OFF): src/emscripten/fastinterp
 #     in front of the generated interpreter, rewritten by fastInterpreter.py.
 if(LLVM_IR_JIT)
-    message(FATAL_ERROR "LLVM_IR_JIT=ON is not supported on Emscripten (WebAssembly has no W^X runtime code generation); use LLVM_IR_INTERP=ON alone")
+    message(FATAL_ERROR "LLVM_IR_JIT=ON is not supported on Emscripten (WebAssembly has no W^X runtime code generation); use LLVM_IR_INTERP=ON (optionally with LLVM_IR_AOT=ON)")
+endif()
+if(LLVM_IR_AOT AND NOT LLVM_IR_INTERP)
+    message(FATAL_ERROR "LLVM_IR_AOT=ON requires LLVM_IR_INTERP=ON (Pass 3 AOT builds on top of Pass 1)")
 endif()
 if(LLVM_IR_INTERP OR WASM_FAST_INTERP)
     # (the python of emcc, which needs one: EMSDK_PYTHON, or python3, looked up
@@ -257,10 +260,21 @@ if(LLVM_IR_INTERP)
     if(WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
         set(_llvmir_wasm_addr_flag "--address32")
     endif()
+    set(_llvmir_wasm_aot_flag)
+    if(LLVM_IR_AOT)
+        if(NOT EXISTS "${LLVM_IR_AOT_PROFILE}")
+            message(FATAL_ERROR "LLVM_IR_AOT=ON: profile file not found: ${LLVM_IR_AOT_PROFILE}")
+        endif()
+        set(_llvmir_wasm_aot_flag "--aot")
+        set(LLVMIR_AOT_WASM_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.ll")
+        set(LLVMIR_AOT_WASM_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.o")
+        message(STATUS "LLVM_IR_AOT=ON (Emscripten): build-time Pass 3 Offline Whole-Method AOT enabled (profile=${LLVM_IR_AOT_PROFILE})")
+    endif()
     message(STATUS "LLVM_IR_INTERP=ON (Emscripten): build-time canonical LLVM IR Pass 1 WebAssembly br_table interpreter enabled")
     add_custom_command(
         OUTPUT "${LLVMIR_INTERP_C}"
         COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/prepare_interp.py"
+                ${_llvmir_wasm_aot_flag}
                 "${VMSOURCEFILES}" "${LLVMIR_INTERP_C}" "${LLVMIR_ROOT}/src"
         COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_INTERP_C}"
         DEPENDS "${VMSOURCEFILES}"
@@ -283,7 +297,7 @@ if(LLVM_IR_INTERP)
     add_custom_command(
         OUTPUT "${LLVMIR_PASS1_WASM_LL}"
         COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
-                ${_llvmir_wasm_addr_flag}
+                ${_llvmir_wasm_addr_flag} ${_llvmir_wasm_aot_flag}
                 "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
                 "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
@@ -303,14 +317,37 @@ if(LLVM_IR_INTERP)
         VERBATIM)
     set_source_files_properties("${LLVMIR_PASS1_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     set(PHARO_WASM_LLVMIR_OBJ "${LLVMIR_PASS1_WASM_OBJ}")
+    if(LLVM_IR_AOT)
+        add_custom_command(
+            OUTPUT "${LLVMIR_AOT_WASM_LL}"
+            COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
+                    "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
+                    --target wasm64 --os emscripten ${_llvmir_wasm_addr_flag}
+                    -o "${LLVMIR_AOT_WASM_LL}"
+            DEPENDS "${LLVMIR_CANONICAL_LL}"
+                    "${LLVM_IR_AOT_PROFILE}"
+                    "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
+                    "${LLVMIR_ROOT}/tools/lower_pass1.py"
+            COMMENT "LLVM-IR Wasm Pass 3: lowering canonical IR + profile to WebAssembly Whole-Method AOT IR"
+            VERBATIM)
+        add_custom_command(
+            OUTPUT "${LLVMIR_AOT_WASM_OBJ}"
+            COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
+                    -c "${LLVMIR_AOT_WASM_LL}" -o "${LLVMIR_AOT_WASM_OBJ}"
+            DEPENDS "${LLVMIR_AOT_WASM_LL}"
+            COMMENT "LLVM-IR Wasm Pass 3: compiling WebAssembly Whole-Method AOT object"
+            VERBATIM)
+        set_source_files_properties("${LLVMIR_AOT_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        list(APPEND PHARO_WASM_LLVMIR_OBJ "${LLVMIR_AOT_WASM_OBJ}")
+    endif()
     if(WASM_WEB_MEMORY64 STREQUAL "2" AND NOT WASM_NODE_MEMORY64 STREQUAL "2")
-        # Mixed mode (web 32-bit memory, node memory64): give pharo-web its own --address32 object
+        # Mixed mode (web 32-bit memory, node memory64): give pharo-web its own --address32 object(s)
         set(LLVMIR_PASS1_WASM_WEB_LL  "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.ll")
         set(LLVMIR_PASS1_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.o")
         add_custom_command(
             OUTPUT "${LLVMIR_PASS1_WASM_WEB_LL}"
             COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
-                    --address32
+                    --address32 ${_llvmir_wasm_aot_flag}
                     "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_WEB_LL}"
             DEPENDS "${LLVMIR_CANONICAL_LL}"
                     "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
@@ -326,6 +363,31 @@ if(LLVM_IR_INTERP)
             VERBATIM)
         set_source_files_properties("${LLVMIR_PASS1_WASM_WEB_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
         set(PHARO_WASM_LLVMIR_WEB_OBJ "${LLVMIR_PASS1_WASM_WEB_OBJ}")
+        if(LLVM_IR_AOT)
+            set(LLVMIR_AOT_WASM_WEB_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm_a32.ll")
+            set(LLVMIR_AOT_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm_a32.o")
+            add_custom_command(
+                OUTPUT "${LLVMIR_AOT_WASM_WEB_LL}"
+                COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
+                        "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
+                        --target wasm64 --os emscripten --address32
+                        -o "${LLVMIR_AOT_WASM_WEB_LL}"
+                DEPENDS "${LLVMIR_CANONICAL_LL}"
+                        "${LLVM_IR_AOT_PROFILE}"
+                        "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
+                        "${LLVMIR_ROOT}/tools/lower_pass1.py"
+                COMMENT "LLVM-IR Wasm Pass 3 (web --address32): lowering canonical IR + profile to WebAssembly Whole-Method AOT IR"
+                VERBATIM)
+            add_custom_command(
+                OUTPUT "${LLVMIR_AOT_WASM_WEB_OBJ}"
+                COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
+                        -c "${LLVMIR_AOT_WASM_WEB_LL}" -o "${LLVMIR_AOT_WASM_WEB_OBJ}"
+                DEPENDS "${LLVMIR_AOT_WASM_WEB_LL}"
+                COMMENT "LLVM-IR Wasm Pass 3 (web --address32): compiling WebAssembly Whole-Method AOT object"
+                VERBATIM)
+            set_source_files_properties("${LLVMIR_AOT_WASM_WEB_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+            list(APPEND PHARO_WASM_LLVMIR_WEB_OBJ "${LLVMIR_AOT_WASM_WEB_OBJ}")
+        endif()
     endif()
     set(VMSOURCEFILES "${LLVMIR_INTERP_C}")
 elseif(WASM_FAST_INTERP)
@@ -361,6 +423,9 @@ if(NOT LLVM_IR_INTERP AND WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AN
 endif()
 if(LLVM_IR_INTERP)
     set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY OBJECT_DEPENDS "${LLVMIR_INTERP_C};${LLVMIR_ROOT}/src/runtime_bridge.inc;${LLVMIR_ROOT}/include/spur64_types.h")
+    if(LLVM_IR_AOT)
+        set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY COMPILE_DEFINITIONS LLVM_IR_AOT=1)
+    endif()
 endif()
 # The callouts of the interpreter go through emscriptenFFICall()
 # (emscriptenSupport.c), which turns what ffi_call throws in JavaScript (a

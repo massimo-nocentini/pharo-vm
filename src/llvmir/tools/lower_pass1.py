@@ -2359,7 +2359,7 @@ call_prim:
 """
 
 
-def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = False, jit: bool = False) -> str:
+def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = False, jit: bool = False, aot: bool = False) -> str:
     """Emit a specialized 3-probe methodCache send helper (0, 1, 2, dyn, or super)."""
     linkage = "dso_local" if jit else "internal"
     out: List[str] = [
@@ -2518,6 +2518,16 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
         out.append("  %mc_ic = ptrtoint ptr %entry to i64")
         out.append("  %rc_ = musttail call ghccc i64 @llvmir_jit_thunk_compile(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 %mc_ic, i64 %nm)")
         out.append("  ret i64 %rc_")
+        out.append("go_p1:")
+    elif aot:
+        # Check Pass 3 AOT entry in methodCache[+56] (same 64-byte cache line!)
+        out.append("  %p_ae = getelementptr inbounds i8, ptr %entry, i64 56")
+        out.append("  %ae = load ptr, ptr %p_ae, align 8")
+        out.append("  %has_ae = icmp ne ptr %ae, null")
+        out.append("  br i1 %has_ae, label %go_aot, label %go_p1, !prof !1")
+        out.append("go_aot:")
+        out.append("  %ra = musttail call ghccc i64 @llvmir_aot_exec_e0(ptr %vm, ptr %ae, ptr %sp2, ptr %f32, i64 0, i64 %nm)")
+        out.append("  ret i64 %ra")
         out.append("go_p1:")
     out.append("  %bc = load i8, ptr %new_ip, align 1")
     out.append("  %bidx = zext i8 %bc to i64")
@@ -5043,11 +5053,131 @@ PASS1_TARGETS = {
 }
 
 
+def emit_aot_exec_helper(jit: bool) -> str:
+    if jit:
+        ret_disp = """  %r = musttail call ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %nip, ptr %nsp, ptr %cfp, i64 %ares, i64 %cm)
+  ret i64 %r"""
+    else:
+        ret_disp = """  %bc = load i8, ptr %nip, align 1
+  %idx = zext i8 %bc to i64
+  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %idx
+  %fn = load ptr, ptr %slot, align 8
+  %r = musttail call ghccc i64 %fn(ptr %vm, ptr %nip, ptr %nsp, ptr %cfp, i64 %ares, i64 %cm)
+  ret i64 %r"""
+    return f"""
+; Pass 3 Offline Whole-Method AOT Entry-0 Runner (invokes ccc @aot_fn, pops frame on fast return,
+; or reloads State 0 from LLVMIRHotState on tag-7 bailout).
+define dso_local ghccc i64 @llvmir_aot_exec_e0(ptr %vm, ptr %aot_fn, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+entry:
+  %dpc = trunc i64 %tos to i32
+  %ares = call i64 %aot_fn(ptr %vm, ptr %sp, ptr %fp, i64 %method, i32 %dpc)
+  %is_bail = icmp eq i64 %ares, 7
+  br i1 %is_bail, label %bail, label %ret_ok, !prof !1
+ret_ok:
+  %p_fl = getelementptr inbounds i8, ptr %fp, i64 -24
+  %fl = load i32, ptr %p_fl, align 4
+  %na0 = lshr i32 %fl, 8
+  %na = and i32 %na0, 255
+  %na64 = zext i32 %na to i64
+  %na8 = shl nuw nsw i64 %na64, 3
+  %spoff = add nuw nsw i64 %na8, 24
+  %nsp = getelementptr inbounds i8, ptr %fp, i64 %spoff
+  %cfp = load ptr, ptr %fp, align 8
+  %p_cip = getelementptr inbounds i8, ptr %fp, i64 8
+  %cip = load ptr, ptr %p_cip, align 8
+  %nip = getelementptr inbounds i8, ptr %cip, i64 1
+  %p_cm = getelementptr inbounds i8, ptr %cfp, i64 -8
+  %cm = load i64, ptr %p_cm, align 8
+{ret_disp}
+bail:
+  %p_oip = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_IP}
+  %oip = load ptr, ptr %p_oip, align 8
+  %p_osp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}
+  %osp = load ptr, ptr %p_osp, align 8
+  %p_ofp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_FP}
+  %ofp = load ptr, ptr %p_ofp, align 8
+  %p_om = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}
+  %om = load i64, ptr %p_om, align 8
+  %obc = load i8, ptr %oip, align 1
+  %oidx = zext i8 %obc to i64
+  %oslot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %oidx
+  %ofn = load ptr, ptr %oslot, align 8
+  %or = musttail call ghccc i64 %ofn(ptr %vm, ptr %oip, ptr %osp, ptr %ofp, i64 0, i64 %om)
+  ret i64 %or
+}}
+"""
+
+
+def transform_shared_runtime_for_aot(ir: str, jit: bool) -> str:
+    """Wire 1st-call AOT interception inside @llvmir_thunk_send_miss AND OSR inside @llvmir_thunk_events."""
+    off_aot = 360 if jit else 232
+    off_pc = 376 if jit else 248
+    old_tail = """  %p_m = getelementptr inbounds i8, ptr %vm, i64 216
+  %nm = load i64, ptr %p_m, align 8
+  %bc = load i8, ptr %nip, align 1
+  %idx = zext i8 %bc to i64
+  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx
+  %fn = load ptr, ptr %slot, align 8
+  %r = musttail call ghccc i64 %fn(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %r"""
+    new_tail = f"""  %p_m = getelementptr inbounds i8, ptr %vm, i64 216
+  %nm = load i64, ptr %p_m, align 8
+  %p_ae = getelementptr inbounds i8, ptr %vm, i64 {off_aot}
+  %ae = load ptr, ptr %p_ae, align 8
+  %has_ae = icmp ne ptr %ae, null
+  br i1 %has_ae, label %sm_go_aot, label %sm_go_p1, !prof !1
+sm_go_aot:
+  store ptr null, ptr %p_ae, align 8
+  %ra = musttail call ghccc i64 @llvmir_aot_exec_e0(ptr %vm, ptr %ae, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %ra
+sm_go_p1:
+  %bc = load i8, ptr %nip, align 1
+  %idx = zext i8 %bc to i64
+  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx
+  %fn = load ptr, ptr %slot, align 8
+  %r = musttail call ghccc i64 %fn(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %r"""
+    marker = "define internal ghccc i64 @llvmir_thunk_send_miss("
+    idx = ir.index(marker)
+    end = ir.index("\n}\n", idx)
+    chunk = ir[idx:end]
+    assert old_tail in chunk, "send_miss tail not found for AOT hook"
+    ir = ir[:idx] + chunk.replace(old_tail, new_tail, 1) + ir[end:]
+
+    # Wire OSR re-entry inside @llvmir_thunk_events
+    ev_marker = "define dso_local ghccc i64 @llvmir_thunk_events(" if jit else "define internal ghccc i64 @llvmir_thunk_events("
+    eidx = ir.index(ev_marker)
+    eend = ir.index("\n}\n", eidx)
+    echunk = ir[eidx:eend]
+    ev_old = "  %p_m = getelementptr inbounds i8, ptr %vm, i64 216\n  %nm = load i64, ptr %p_m, align 8\n"
+    ev_new = f"""  %p_m = getelementptr inbounds i8, ptr %vm, i64 216
+  %nm = load i64, ptr %p_m, align 8
+  %p_eae = getelementptr inbounds i8, ptr %vm, i64 {off_aot}
+  %eae = load ptr, ptr %p_eae, align 8
+  %has_eae = icmp ne ptr %eae, null
+  br i1 %has_eae, label %ev_go_aot, label %ev_go_next, !prof !1
+ev_go_aot:
+  store ptr null, ptr %p_eae, align 8
+  %p_epc = getelementptr inbounds i8, ptr %vm, i64 {off_pc}
+  %epc = load i32, ptr %p_epc, align 4
+  %epc1 = add nuw nsw i32 %epc, 1
+  %edpc32 = shl i32 %epc1, 8
+  %edpc64 = zext i32 %edpc32 to i64
+  %era = musttail call ghccc i64 @llvmir_aot_exec_e0(ptr %vm, ptr %eae, ptr %nsp, ptr %nfp, i64 %edpc64, i64 %nm)
+  ret i64 %era
+ev_go_next:
+"""
+    assert ev_old in echunk, "events tail not found for AOT OSR hook"
+    ir = ir[:eidx] + echunk.replace(ev_old, ev_new, 1) + ir[eend:]
+    return ir
+
+
 def generate_pass1_ir(
     canonical_path: str,
     jit: bool = False,
     arch: str = "x86_64",
     target_os: str = "linux",
+    aot: bool = False,
 ) -> str:
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_path)
     cc = "preserve_nonecc" if arch == "aarch64" else "ghccc"
@@ -5060,12 +5190,15 @@ def generate_pass1_ir(
         "",
     ]
     parts.extend(llvm_decls)
-    parts.append(transform_shared_runtime_for_jit(SHARED_RUNTIME_IR) if jit else SHARED_RUNTIME_IR)
-    parts.append(emit_send_helper("llvmir_send_0", 0, jit=jit))
-    parts.append(emit_send_helper("llvmir_send_1", 1, jit=jit))
-    parts.append(emit_send_helper("llvmir_send_2", 2, jit=jit))
-    parts.append(emit_send_helper("llvmir_send_dyn", None, jit=jit))
-    parts.append(emit_send_helper("llvmir_send_super", None, is_super=True, jit=jit))
+    shared_ir = transform_shared_runtime_for_jit(SHARED_RUNTIME_IR) if jit else SHARED_RUNTIME_IR
+    if aot:
+        shared_ir = transform_shared_runtime_for_aot(shared_ir, jit=jit) + emit_aot_exec_helper(jit=jit)
+    parts.append(shared_ir)
+    parts.append(emit_send_helper("llvmir_send_0", 0, jit=jit, aot=aot))
+    parts.append(emit_send_helper("llvmir_send_1", 1, jit=jit, aot=aot))
+    parts.append(emit_send_helper("llvmir_send_2", 2, jit=jit, aot=aot))
+    parts.append(emit_send_helper("llvmir_send_dyn", None, jit=jit, aot=aot))
+    parts.append(emit_send_helper("llvmir_send_super", None, is_super=True, jit=jit, aot=aot))
 
     s0_entries = ["ptr @llvmir_thunk_generic_s0"] * 256
     s1_entries = ["ptr @llvmir_thunk_generic_s1"] * 256
@@ -5201,6 +5334,8 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
             "llvmir_jit_mega_miss_1",
             "llvmir_jit_mega_miss_2",
         ]
+        if aot:
+            wrapped_fns.append("llvmir_aot_exec_e0")
         for fn in wrapped_fns:
             full_ir = re.sub(rf"@{fn}\b", f"@{fn}_impl", full_ir)
 
@@ -5340,10 +5475,11 @@ def main() -> None:
     ap.add_argument("--arch", choices=["x86_64", "aarch64"], default="x86_64", help="Target ISA")
     ap.add_argument("--os", choices=["linux", "darwin"], default="linux", help="Target OS ABI")
     ap.add_argument("--jit", action="store_true", help="Enable Pass 2 Copy-and-Patch JIT bridge hooks")
+    ap.add_argument("--aot", action="store_true", help="Enable Pass 3 Offline Whole-Method AOT bridge hooks")
     ap.add_argument("-o", "--output", required=True, help="Output Pass 1 LLVM IR (.ll)")
     args = ap.parse_args()
 
-    ir_text = generate_pass1_ir(args.canonical_ll, jit=args.jit, arch=args.arch, target_os=args.os)
+    ir_text = generate_pass1_ir(args.canonical_ll, jit=args.jit, arch=args.arch, target_os=args.os, aot=args.aot)
     try:
         prev = open(args.output, "r", encoding="utf-8").read()
     except OSError:

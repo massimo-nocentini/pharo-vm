@@ -2,11 +2,16 @@
 #                Pass 1: native x86-64 (ghccc) / AArch64 (preserve_nonecc) + musttail threaded interpreter,
 #                        or WebAssembly single-loop br_table + TOS=0/1 interpreter (in cmake/Emscripten.cmake) (-DLLVM_IR_INTERP=ON)
 #                Pass 2: native build-time Copy-and-Patch Baseline JIT (-DLLVM_IR_JIT=ON with -DLLVM_IR_INTERP=ON)
+#                Pass 3: Offline Whole-Method AOT (-DLLVM_IR_AOT=ON with -DLLVM_IR_INTERP=ON; works with or without Pass 2)
 #
 # Stock StackVM and CoInterpreter (Cogit) builds remain completely untouched when OFF.
 
 if(LLVM_IR_JIT AND NOT LLVM_IR_INTERP)
     message(FATAL_ERROR "LLVM_IR_JIT=ON requires LLVM_IR_INTERP=ON (Pass 2 builds on top of Pass 1)")
+endif()
+
+if(LLVM_IR_AOT AND NOT LLVM_IR_INTERP)
+    message(FATAL_ERROR "LLVM_IR_AOT=ON requires LLVM_IR_INTERP=ON (Pass 3 builds on top of Pass 1)")
 endif()
 
 if(NOT LLVM_IR_INTERP)
@@ -188,25 +193,43 @@ set(LLVMIR_PASS1_BC    "${LLVMIR_BUILD_DIR}/interp_pass1.bc")
 set(LLVMIR_PASS1_OBJ   "${LLVMIR_BUILD_DIR}/interp_pass1.o")
 
 set(_llvmir_jit_flag)
+set(_llvmir_aot_flag)
+set(_llvmir_aot_with_jit_flag)
 set(_llvmir_extra_interp_deps)
+set(_llvmir_interp_defs)
+set(_llvmir_extra_objs)
 if(LLVM_IR_JIT)
     message(STATUS "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, ${LLVMIR_ARCH}) enabled")
     set(_llvmir_jit_flag "--jit")
+    set(_llvmir_aot_with_jit_flag "--with-jit")
+    list(APPEND _llvmir_interp_defs "LLVM_IR_JIT=1")
     set(LLVMIR_STENCILS_LL  "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.ll")
     set(LLVMIR_STENCILS_BC  "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.bc")
     set(LLVMIR_STENCILS_OBJ "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.o")
     set(LLVMIR_STENCILS_H   "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.h")
-    set(_llvmir_extra_interp_deps
+    list(APPEND _llvmir_extra_interp_deps
         "${LLVMIR_ROOT}/src/jit_pass2.inc"
         "${LLVMIR_STENCILS_H}"
     )
+endif()
+if(LLVM_IR_AOT)
+    if(NOT EXISTS "${LLVM_IR_AOT_PROFILE}")
+        message(FATAL_ERROR "LLVM_IR_AOT=ON: profile file not found: ${LLVM_IR_AOT_PROFILE}")
+    endif()
+    message(STATUS "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, ${LLVMIR_ARCH}) enabled")
+    message(STATUS "  LLVM_IR_AOT_PROFILE = ${LLVM_IR_AOT_PROFILE}")
+    set(_llvmir_aot_flag "--aot")
+    list(APPEND _llvmir_interp_defs "LLVM_IR_AOT=1")
+    set(LLVMIR_AOT_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.ll")
+    set(LLVMIR_AOT_BC  "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.bc")
+    set(LLVMIR_AOT_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.o")
 endif()
 
 # Step 1: Rewrite generated interp.c -> interp_llvmir.c (interpretGeneric + caches + bridge)
 add_custom_command(
     OUTPUT "${LLVMIR_INTERP_C}"
     COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/prepare_interp.py"
-            ${_llvmir_jit_flag}
+            ${_llvmir_jit_flag} ${_llvmir_aot_flag}
             "${LLVMIR_ORIG_INTERP}" "${LLVMIR_INTERP_C}" "${LLVMIR_ROOT}/src"
     COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_INTERP_C}"
     DEPENDS "${LLVMIR_ORIG_INTERP}"
@@ -241,7 +264,7 @@ add_custom_command(
     OUTPUT "${LLVMIR_PASS1_LL}"
     COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/lower_pass1.py"
             --arch "${LLVMIR_ARCH}" --os "${LLVMIR_OS}"
-            ${_llvmir_jit_flag}
+            ${_llvmir_jit_flag} ${_llvmir_aot_flag}
             "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_LL}"
     DEPENDS "${LLVMIR_CANONICAL_LL}"
             "${LLVMIR_ROOT}/tools/lower_pass1.py"
@@ -296,10 +319,42 @@ if(LLVM_IR_JIT)
     )
 
     include_directories("${LLVMIR_BUILD_DIR}")
+endif()
+
+if(LLVM_IR_AOT)
+    # Step 6 (Pass 3): Lower the EXACT SAME canonical.ll + profile -> native Offline Whole-Method AOT object
+    add_custom_command(
+        OUTPUT "${LLVMIR_AOT_LL}"
+        COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
+                "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
+                --target "${LLVMIR_ARCH}" --os "${LLVMIR_OS}"
+                ${_llvmir_aot_with_jit_flag}
+                -o "${LLVMIR_AOT_LL}"
+        DEPENDS "${LLVMIR_CANONICAL_LL}"
+                "${LLVM_IR_AOT_PROFILE}"
+                "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
+                "${LLVMIR_ROOT}/tools/lower_pass1.py"
+        COMMENT "LLVM-IR Pass 3: lowering canonical IR + profile to native ${LLVMIR_ARCH} Whole-Method AOT IR"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${LLVMIR_AOT_OBJ}"
+        COMMAND "${LLVMIR_OPT}" -O3 "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
+        COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj
+                "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
+        DEPENDS "${LLVMIR_AOT_LL}"
+        COMMENT "LLVM-IR Pass 3: compiling native ${LLVMIR_ARCH} Whole-Method AOT object"
+        VERBATIM
+    )
+    set_source_files_properties("${LLVMIR_AOT_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    list(APPEND _llvmir_extra_objs "${LLVMIR_AOT_OBJ}")
+endif()
+
+if(_llvmir_interp_defs)
     set_source_files_properties("${LLVMIR_INTERP_C}" PROPERTIES
         GENERATED TRUE
-        COMPILE_DEFINITIONS "LLVM_IR_JIT=1"
-        OBJECT_DEPENDS "${LLVMIR_STENCILS_H};${LLVMIR_ROOT}/src/jit_pass2.inc"
+        COMPILE_DEFINITIONS "${_llvmir_interp_defs}"
+        OBJECT_DEPENDS "${_llvmir_extra_interp_deps}"
     )
 else()
     set_source_files_properties("${LLVMIR_INTERP_C}" PROPERTIES GENERATED TRUE)
@@ -307,4 +362,4 @@ endif()
 
 set_source_files_properties("${LLVMIR_PASS1_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
 
-set(VMSOURCEFILES "${LLVMIR_INTERP_C}" "${LLVMIR_PASS1_OBJ}")
+set(VMSOURCEFILES "${LLVMIR_INTERP_C}" "${LLVMIR_PASS1_OBJ}" ${_llvmir_extra_objs})

@@ -1036,6 +1036,18 @@ jobs:
               "$RUNNER_TEMP/interp_${tag}.bc" -o "$RUNNER_TEMP/interp_${tag}.o"
             test -s "$RUNNER_TEMP/interp_${tag}.o"
           done
+          # Phase 7: verify Pass 3 Offline Whole-Method AOT lowering across x86_64, aarch64, and wasm64 from the EXACT SAME canonical.ll
+          aot_profile="src/llvmir/profiles/aot_core_profile.json"
+          for spec in "x86_64:linux::x86_64-unknown-linux-gnu" "aarch64:linux::aarch64-unknown-linux-gnu" "wasm64:emscripten:--address32:wasm64-unknown-emscripten"; do
+            IFS=: read -r a_tgt a_os a_extra a_triple <<< "$spec"
+            a_tag="${a_tgt}_${a_os}"
+            python3 -I src/llvmir/tools/lower_pass3_aot.py build-llvmir/llvmir/canonical.ll "$aot_profile" \
+              --target "$a_tgt" --os "$a_os" $a_extra -o "$RUNNER_TEMP/aot_${a_tag}.ll"
+            opt -O3 "$RUNNER_TEMP/aot_${a_tag}.ll" -o "$RUNNER_TEMP/aot_${a_tag}.bc"
+            llc -mtriple="$a_triple" -O3 -filetype=obj \
+              "$RUNNER_TEMP/aot_${a_tag}.bc" -o "$RUNNER_TEMP/aot_${a_tag}.o"
+            test -s "$RUNNER_TEMP/aot_${a_tag}.o"
+          done
 
       - name: Test StackVM LLVM-IR Pass 2 JIT on VMMaker.image
         shell: bash
@@ -1068,6 +1080,36 @@ jobs:
               'LLVMIR SUnit ok: ', res runCount asString, ' passed'
             " | tee "$RUNNER_TEMP/llvmir-sunit.txt"
             grep -Eq "LLVMIR SUnit ok: [1-9][0-9]* passed" "$RUNNER_TEMP/llvmir-sunit.txt"
+          )
+
+      - name: Build and verify StackVM Pass 3 Offline Whole-Method AOT (LLVM_IR_AOT=ON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-llvmir-aot \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=ON \
+            -DLLVM_IR_JIT=OFF \
+            -DLLVM_IR_AOT=ON \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF
+          cmake --build build-llvmir-aot --target pharo --parallel "$(nproc)"
+          ldd build-llvmir-aot/build/vm/pharo build-llvmir-aot/build/vm/libPharoVMCore.so | tee "$RUNNER_TEMP/llvmir-aot-ldd.txt"
+          if grep -iE 'libLLVM|libclang' "$RUNNER_TEMP/llvmir-aot-ldd.txt"; then
+            echo "unexpected runtime LLVM linkage"
+            exit 1
+          fi
+          vm="$PWD/build-llvmir-aot/build/vm/pharo"
+          img="$RUNNER_TEMP/vmmaker-pass2/VMMaker.image"
+          (
+            cd "$RUNNER_TEMP/vmmaker-pass2"
+            LLVMIR_AOT_STATS=1 "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-aot-bench.txt"
+            grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/llvmir-aot-bench.txt"
+            grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-aot-bench.txt"
           )
 
       - name: Configure, build and smoke-test Pass 1 standalone (LLVM_IR_INTERP=ON, LLVM_IR_JIT=OFF)
@@ -2882,7 +2924,7 @@ jobs:
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
             WASM_PANGO=ON WASM_POPPLER=ON
 
-      - name: Verify Phase 6 Unified LLVM-IR WebAssembly interpreter (WASM_LLVM_IR=ON)
+      - name: Verify Phase 6 & 7 Unified LLVM-IR WebAssembly (WASM_LLVM_IR=ON and WASM_LLVM_IR_AOT=ON)
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
@@ -2894,7 +2936,20 @@ jobs:
             HOST_PHARO="$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
             sh tests/wasm/lanes/77-interpreter.sh
           WASM_DIR="$PWD/build-wasm-llvmir" sh tests/wasm/lanes/40-bench.sh
-          rm -rf build-wasm-llvmir
+          make wasm WASM_BUILDDIR=build-wasm-llvmir-aot WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON \
+            WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
+            WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
+            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF
+          WASM_DIR="$PWD/build-wasm-llvmir-aot" GEN="$PWD/build-wasm/host/generated/64" \
+            HOST_PHARO="$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
+            sh tests/wasm/lanes/77-interpreter.sh
+          WASM_DIR="$PWD/build-wasm-llvmir-aot" sh tests/wasm/lanes/40-bench.sh
+          gz_p1=$(gzip -c build-wasm-llvmir/web/pharo-web.wasm | wc -c)
+          gz_p3=$(gzip -c build-wasm-llvmir-aot/web/pharo-web.wasm | wc -c)
+          delta=$((gz_p3 - gz_p1))
+          echo "Pass 3 AOT pharo-web.wasm gzipped delta: ${delta} bytes (budget: 102400)"
+          test "$delta" -lt 102400
+          rm -rf build-wasm-llvmir build-wasm-llvmir-aot
 
       # The logs of the lanes (and the stderr of the VMs of the failed cases,
       # kept in their directories), which the job log shows only in part

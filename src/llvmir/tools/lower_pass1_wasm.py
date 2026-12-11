@@ -133,6 +133,7 @@ def emit_wasm_interpreter(
     prof_map: Dict[str, str],
     llvm_decls: List[str],
     address32: bool = False,
+    aot: bool = False,
 ) -> str:
     tg_top = TempGen("w_")
     # Address type for hot VM locals (%ip, %sp, %fpb, %vm_mc, %vm_limp, mc entries):
@@ -1685,7 +1686,34 @@ def emit_wasm_interpreter(
             ov_ip=st_nip, ov_sp="%st_sp2", ov_fpb=st_nfpb, ov_m=st_nm,
         )
         shared_blocks.append("st_act_disp:")
-        emit_fetch_dispatch(shared_blocks, tg_top, "st_act_disp", st_nip, "%st_sp2", st_nfpb, "0", st_nm, 0)
+        if aot:
+            st_aot_fn = addr_ld(shared_blocks, tg_top, "ptr", "%st_e", 56, 8)
+            shared_blocks.extend([
+                f"  %st_has_aot = icmp ne ptr {st_aot_fn}, null",
+                "  br i1 %st_has_aot, label %st_call_aot, label %st_act_p1, !prof !1",
+                "st_call_aot:",
+            ])
+            st_aot_sp = addr_to_ptr(shared_blocks, tg_top, "%st_sp2", 0)
+            st_aot_fp = addr_to_ptr(shared_blocks, tg_top, st_nfpb, FP_BIAS)
+            shared_blocks.extend([
+                f"  %st_ares = call i64 {st_aot_fn}(ptr %vm, ptr {st_aot_sp}, ptr {st_aot_fp}, i64 {st_nm}, i32 0)",
+                "  %st_abail = icmp eq i64 %st_ares, 7",
+                "  br i1 %st_abail, label %st_aot_bail, label %st_aot_ok, !prof !1",
+                "st_aot_ok:",
+                "  %st_ana1 = add nuw nsw i32 %st_nargs, 1",
+                "  %st_ana8 = shl nuw nsw i32 %st_ana1, 3",
+            ])
+            st_arsp = addr_add_i32(shared_blocks, tg_top, "%st_sp", "%st_ana8")
+            st_arcip = addr_ld_addr(shared_blocks, tg_top, st_nfpb, FP_BIAS + 8)
+            st_arnip = addr_add_const(shared_blocks, tg_top, st_arcip, 1)
+            st_arm = addr_ld(shared_blocks, tg_top, "i64", "%st_fpb", FP_BIAS - 8, 8)
+            emit_fetch_dispatch(shared_blocks, tg_top, "st_aot_ok", st_arnip, st_arsp, "%st_fpb", "%st_ares", st_arm, 1)
+            shared_blocks.append("st_aot_bail:")
+            emit_reload_and_dispatch(shared_blocks, tg_top, "st_aot_bail", 0)
+            shared_blocks.append("st_act_p1:")
+            emit_fetch_dispatch(shared_blocks, tg_top, "st_act_p1", st_nip, "%st_sp2", st_nfpb, "0", st_nm, 0)
+        else:
+            emit_fetch_dispatch(shared_blocks, tg_top, "st_act_disp", st_nip, "%st_sp2", st_nfpb, "0", st_nm, 0)
 
         # Quick primitives (256..519) & inline hot primitives
         shared_blocks.extend([
@@ -2519,7 +2547,48 @@ def emit_wasm_interpreter(
     if m_cold_events.emit_header(cold_blocks):
         pip, psp, pfp = cold_ptrs(cold_blocks, "%ev_ip", "%ev_sp", "%ev_fpb")
         cold_blocks.append(f"  call void @llvmir_rt_events(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %ev_m)")
-        emit_reload_and_dispatch(cold_blocks, tg_top, "cold_events", 0)
+        if aot:
+            cold_blocks.extend([
+                "  %ev_aot_p = getelementptr inbounds i8, ptr %vm, i64 232",
+                "  %ev_aot_fn = load ptr, ptr %ev_aot_p, align 8",
+                "  %ev_has_aot = icmp ne ptr %ev_aot_fn, null",
+                "  br i1 %ev_has_aot, label %ev_call_aot, label %ev_rel_p1, !prof !1",
+                "ev_call_aot:",
+                "  store ptr null, ptr %ev_aot_p, align 8",
+                "  %ev_pc_p = getelementptr inbounds i8, ptr %vm, i64 248",
+                "  %ev_pc = load i32, ptr %ev_pc_p, align 4",
+                "  %ev_pc1 = add nuw nsw i32 %ev_pc, 1",
+                "  %ev_dpc = shl i32 %ev_pc1, 8",
+                f"  %ev_osp_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}",
+                "  %ev_osp = load ptr, ptr %ev_osp_p, align 8",
+                f"  %ev_ofp_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_FP}",
+                "  %ev_ofp = load ptr, ptr %ev_ofp_p, align 8",
+                f"  %ev_om_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}",
+                "  %ev_om = load i64, ptr %ev_om_p, align 8",
+                "  %ev_ares = call i64 %ev_aot_fn(ptr %vm, ptr %ev_osp, ptr %ev_ofp, i64 %ev_om, i32 %ev_dpc)",
+                "  %ev_abail = icmp eq i64 %ev_ares, 7",
+                "  br i1 %ev_abail, label %ev_rel_p1, label %ev_aot_ok, !prof !1",
+                "ev_aot_ok:",
+            ])
+            ev_ofp_a = ptr_to_addr(cold_blocks, tg_top, "%ev_ofp")
+            ev_fl = addr_ld(cold_blocks, tg_top, "i32", ev_ofp_a, -24, 4)
+            cold_blocks.extend([
+                f"  %ev_sh = lshr i32 {ev_fl}, 8",
+                "  %ev_na = and i32 %ev_sh, 255",
+                "  %ev_na8 = shl nuw nsw i32 %ev_na, 3",
+                "  %ev_spoff = add nuw nsw i32 %ev_na8, 24",
+            ])
+            ev_nsp = addr_add_i32(cold_blocks, tg_top, ev_ofp_a, "%ev_spoff")
+            ev_cfp = addr_ld_addr(cold_blocks, tg_top, ev_ofp_a, 0)
+            ev_cip = addr_ld_addr(cold_blocks, tg_top, ev_ofp_a, 8)
+            ev_nip = addr_add_const(cold_blocks, tg_top, ev_cip, 1)
+            ev_cfpb = addr_add_const(cold_blocks, tg_top, ev_cfp, -FP_BIAS)
+            ev_cm = addr_ld(cold_blocks, tg_top, "i64", ev_cfpb, FP_BIAS - 8, 8)
+            emit_fetch_dispatch(cold_blocks, tg_top, "ev_aot_ok", ev_nip, ev_nsp, ev_cfpb, "%ev_ares", ev_cm, 1)
+            cold_blocks.append("ev_rel_p1:")
+            emit_reload_and_dispatch(cold_blocks, tg_top, "ev_rel_p1", 0)
+        else:
+            emit_reload_and_dispatch(cold_blocks, tg_top, "cold_events", 0)
 
     if m_cold_return.emit_header(cold_blocks):
         pip, psp, pfp = cold_ptrs(cold_blocks, "%cr_ip", "%cr_sp", "%cr_fpb")
@@ -2533,7 +2602,44 @@ def emit_wasm_interpreter(
         cold_blocks.append(
             f"  call void @llvmir_rt_send_miss(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %sm_m, i64 %sm_sel, i32 %sm_tag, i32 %sm_nargs)"
         )
-        emit_reload_and_dispatch(cold_blocks, tg_top, "cold_send_miss", 0)
+        if aot:
+            cold_blocks.extend([
+                "  %sm_aot_p = getelementptr inbounds i8, ptr %vm, i64 232",
+                "  %sm_aot_fn = load ptr, ptr %sm_aot_p, align 8",
+                "  %sm_has_aot = icmp ne ptr %sm_aot_fn, null",
+                "  br i1 %sm_has_aot, label %sm_call_aot, label %sm_rel_p1, !prof !1",
+                "sm_call_aot:",
+                "  store ptr null, ptr %sm_aot_p, align 8",
+                f"  %sm_osp_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}",
+                "  %sm_osp = load ptr, ptr %sm_osp_p, align 8",
+                f"  %sm_ofp_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_FP}",
+                "  %sm_ofp = load ptr, ptr %sm_ofp_p, align 8",
+                f"  %sm_om_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}",
+                "  %sm_om = load i64, ptr %sm_om_p, align 8",
+                "  %sm_ares = call i64 %sm_aot_fn(ptr %vm, ptr %sm_osp, ptr %sm_ofp, i64 %sm_om, i32 0)",
+                "  %sm_abail = icmp eq i64 %sm_ares, 7",
+                "  br i1 %sm_abail, label %sm_rel_p1, label %sm_aot_ok, !prof !1",
+                "sm_aot_ok:",
+            ])
+            sm_ofp_a = ptr_to_addr(cold_blocks, tg_top, "%sm_ofp")
+            sm_fl = addr_ld(cold_blocks, tg_top, "i32", sm_ofp_a, -24, 4)
+            cold_blocks.extend([
+                f"  %sm_sh = lshr i32 {sm_fl}, 8",
+                "  %sm_na = and i32 %sm_sh, 255",
+                "  %sm_na8 = shl nuw nsw i32 %sm_na, 3",
+                "  %sm_spoff = add nuw nsw i32 %sm_na8, 24",
+            ])
+            sm_nsp = addr_add_i32(cold_blocks, tg_top, sm_ofp_a, "%sm_spoff")
+            sm_cfp = addr_ld_addr(cold_blocks, tg_top, sm_ofp_a, 0)
+            sm_cip = addr_ld_addr(cold_blocks, tg_top, sm_ofp_a, 8)
+            sm_nip = addr_add_const(cold_blocks, tg_top, sm_cip, 1)
+            sm_cfpb = addr_add_const(cold_blocks, tg_top, sm_cfp, -FP_BIAS)
+            sm_cm = addr_ld(cold_blocks, tg_top, "i64", sm_cfpb, FP_BIAS - 8, 8)
+            emit_fetch_dispatch(cold_blocks, tg_top, "sm_aot_ok", sm_nip, sm_nsp, sm_cfpb, "%sm_ares", sm_cm, 1)
+            cold_blocks.append("sm_rel_p1:")
+            emit_reload_and_dispatch(cold_blocks, tg_top, "sm_rel_p1", 0)
+        else:
+            emit_reload_and_dispatch(cold_blocks, tg_top, "cold_send_miss", 0)
 
     if m_cold_call_prim.emit_header(cold_blocks):
         pip, psp, pfp = cold_ptrs(cold_blocks, "%cp_ip", "%cp_sp", "%cp_fpb")
@@ -2644,10 +2750,15 @@ def main() -> None:
         action="store_true",
         help="Target 32-bit linear memory (MEMORY64=2): native i32 hot address locals",
     )
+    ap.add_argument(
+        "--aot",
+        action="store_true",
+        help="Enable Pass 3 Offline Whole-Method AOT dispatch hooks",
+    )
     args = ap.parse_args()
 
     funcs, prof_map, llvm_decls = parse_canonical_ll(args.canonical_ll)
-    ir = emit_wasm_interpreter(funcs, prof_map, llvm_decls, address32=args.address32)
+    ir = emit_wasm_interpreter(funcs, prof_map, llvm_decls, address32=args.address32, aot=args.aot)
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(ir)
 

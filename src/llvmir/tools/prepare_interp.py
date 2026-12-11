@@ -41,12 +41,61 @@ def redefine(text: str, name: str, old: str, new: str) -> str:
     )
 
 
+def hook_flush_method_cache(text: str, non_gc_hook: str, gc_hook: str) -> str:
+    """Hook /* end flushMethodCache */ distinguishing GC-only flushes from code/cache invalidation.
+
+    fullGC() and forgetFreedClassIndices() already zero GIV(methodCache)[1..MethodCacheSize]
+    and GIV(atCache)[1..AtCacheTotalSize] and never mutate CompiledMethod bytecodes/headers,
+    so they must NOT bump Pass 3 AOT's g_aot_epoch (while Pass 2 JIT still flushes its code
+    cache via gc_hook because JIT embeds raw heap oops).
+    """
+    marker = "/* end flushMethodCache */"
+    gc_fns = {"fullGC", "forgetFreedClassIndices"}
+    gc_seen = {fn: 0 for fn in gc_fns}
+    non_gc_count = 0
+    fn_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\(", re.M)
+
+    out_parts = []
+    pos = 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx < 0:
+            out_parts.append(text[pos:])
+            break
+        out_parts.append(text[pos:idx])
+        # Find enclosing top-level C function definition immediately preceding idx
+        fn_name = None
+        for m in fn_re.finditer(text, 0, idx):
+            fn_name = m.group(1)
+        if fn_name in gc_fns:
+            gc_seen[fn_name] += 1
+            if gc_hook:
+                out_parts.append(f"{gc_hook}\n\t{marker}")
+            else:
+                out_parts.append(marker)
+        else:
+            non_gc_count += 1
+            out_parts.append(f"{non_gc_hook}\n\t{marker}")
+        pos = idx + len(marker)
+
+    for fn, cnt in gc_seen.items():
+        if cnt != 1:
+            fail(f"hook_flush_method_cache: expected 1 flushMethodCache in {fn}, found {cnt}")
+    if non_gc_count < 1:
+        fail("hook_flush_method_cache: expected at least 1 non-GC flushMethodCache site")
+    return "".join(out_parts)
+
+
 def main() -> None:
     jit_mode = False
+    aot_mode = False
     argv = list(sys.argv[1:])
     if "--jit" in argv:
         jit_mode = True
         argv.remove("--jit")
+    if "--aot" in argv:
+        aot_mode = True
+        argv.remove("--aot")
     if len(argv) != 3:
         raise SystemExit(__doc__)
     interp_path, out_path, bridge_dir = argv[0], argv[1], argv[2]
@@ -214,18 +263,20 @@ def main() -> None:
             + "\n\tllvmir_jit_flush_method_on_write(_thisReceiver);"
             + tail[pj:]
         )
+    elif aot_mode:
+        tail = (
+            tail[:pj]
+            + "\n\tif (_index == 1) llvmirRefillMethodCache();"
+            + "\n\tllvmir_aot_flush_method(_thisReceiver);"
+            + tail[pj:]
+        )
     else:
         tail = tail[:pj] + "\n\tif (_index == 1) llvmirRefillMethodCache();" + tail[pj:]
 
     if jit_mode:
         # Hook all Spur64 GC, become:, and cache invalidation sites for Pass 2 JIT!
-        tail = rewrite_in(
-            tail,
-            "/* end flushMethodCache */",
-            "llvmir_jit_flush_all();\n\t/* end flushMethodCache */",
-            tail.count("/* end flushMethodCache */"),
-            "JIT flushMethodCache hook",
-        )
+        # GC-only flushes (fullGC / forgetFreedClassIndices) flush JIT code without bumping AOT epoch.
+        tail = hook_flush_method_cache(tail, "llvmir_jit_flush_all();", "llvmir_jit_flush_all_gc();")
         tail = rewrite_in(
             tail,
             "/* end flushMethodCacheFrom:to: */",
@@ -316,6 +367,92 @@ def main() -> None:
             "_activeContext = divorceAllFrames();\n\tllvmir_jit_flush_all();",
             1,
             "JIT voidVMStateForSnapshot hook",
+        )
+        tail = tail[:vi] + vtxt + tail[vj:]
+    elif aot_mode:
+        # Hook Spur64 become: / cache invalidation / CompiledCode bytecode writes for Pass 3 AOT
+        # (when Pass 2 JIT is OFF, e.g. WebAssembly or Native Pass 1 + Pass 3 AOT).
+        # GC-only flushes (fullGC / forgetFreedClassIndices) already zero methodCache & atCache
+        # and never mutate CompiledMethod bytecodes, so they must NOT bump g_aot_epoch.
+        tail = hook_flush_method_cache(tail, "llvmir_aot_invalidate_all();", "")
+        tail = rewrite_in(
+            tail,
+            "/* end flushMethodCacheForMethod: */",
+            "llvmir_aot_flush_method(_oldMethod);\n\t/* end flushMethodCacheForMethod: */",
+            1,
+            "AOT flushMethodCacheForMethod hook",
+        )
+        sel_fn = "\nprimitiveFlushCacheBySelector(void)\n{"
+        if tail.count(sel_fn) != 1:
+            fail("primitiveFlushCacheBySelector not found")
+        si = tail.index(sel_fn)
+        sj = tail.index("\n}\n", si)
+        tail = tail[:sj] + "\n\tllvmir_aot_flush_selector();" + tail[sj:]
+        become_fn = "\npostBecomeAction(sqInt _theBecomeEffectsFlags)\n{"
+        if tail.count(become_fn) != 1:
+            fail("postBecomeAction not found")
+        bi = tail.index(become_fn)
+        bj = tail.index("\n}\n", bi)
+        btxt = tail[bi:bj]
+        btxt = rewrite_in(
+            btxt,
+            "if (_theBecomeEffectsFlags != 0) {",
+            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_aot_invalidate_all();",
+            1,
+            "AOT postBecomeAction hook",
+        )
+        tail = tail[:bi] + btxt + tail[bj:]
+
+        atput_fn = "\nprimitiveAtPut(void)\n{"
+        if tail.count(atput_fn) != 1:
+            fail("primitiveAtPut not found")
+        ai = tail.index(atput_fn)
+        aj = tail.index("\n}\n", ai)
+        atxt = tail[ai:aj]
+        atxt = rewrite_in(
+            atxt,
+            "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {",
+            "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_aot_flush_method(_rcvr);",
+            1,
+            "AOT primitiveAtPut compiledMethod guard",
+        )
+        tail = tail[:ai] + atxt + tail[aj:]
+
+        satput_fn = "\nprimitiveStringAtPut(void)\n{"
+        if tail.count(satput_fn) != 1:
+            fail("primitiveStringAtPut not found")
+        sai = tail.index(satput_fn)
+        saj = tail.index("\n}\n", sai)
+        satxt = tail[sai:saj]
+        satxt = rewrite_in(
+            satxt,
+            "if (!GIV(primFailCode)) {\n\t\t/* begin pop:thenPush: */",
+            "if (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_aot_flush_method(_rcvr);\n\t\t/* begin pop:thenPush: */",
+            1,
+            "AOT primitiveStringAtPut compiledMethod guard",
+        )
+        tail = tail[:sai] + satxt + tail[saj:]
+
+        body = rewrite_in(
+            body,
+            "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {",
+            "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {\n\t\t\t\t\t\t\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_aot_flush_method(_rcvr);",
+            1,
+            "AOT bytecodePrimAtPut compiledMethod guard",
+        )
+
+        void_fn = "\nvoidVMStateForSnapshotFlushingExternalPrimitivesIf("
+        if tail.count(void_fn) != 1:
+            fail("voidVMStateForSnapshotFlushingExternalPrimitivesIf not found")
+        vi = tail.index(void_fn)
+        vj = tail.index("\n}\n", vi)
+        vtxt = tail[vi:vj]
+        vtxt = rewrite_in(
+            vtxt,
+            "_activeContext = divorceAllFrames();",
+            "_activeContext = divorceAllFrames();\n\tllvmir_aot_invalidate_all();",
+            1,
+            "AOT voidVMStateForSnapshot hook",
         )
         tail = tail[:vi] + vtxt + tail[vj:]
 

@@ -164,9 +164,19 @@ emscriptenRequestYield(void)
  */
 #undef exit
 
+static void (*exitHook)(void) = NULL;
+
+void
+emscriptenRegisterExitHook(void (*fn)(void))
+{
+	exitHook = fn;
+}
+
 void
 emscriptenExit(int status)
 {
+	if (exitHook)
+		exitHook();
 	fflush(NULL);
 	exit(status);
 }
@@ -178,6 +188,8 @@ emscriptenExit(int status)
 static void
 exitFromVMMain(int status)
 {
+	if (exitHook)
+		exitHook();
 	fflush(NULL);
 	emscripten_force_exit(status);
 }

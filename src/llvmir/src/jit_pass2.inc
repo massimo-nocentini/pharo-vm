@@ -690,11 +690,25 @@ llvmir_oop_in_newspace(Oop oop)
  * GC, become:, and Cache Invalidation Hooks (called from interp_llvmir.c)
  * ========================================================================= */
 static void
-llvmir_jit_flush_all(void)
+llvmir_jit_flush_all_impl(int bump_aot_epoch)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     llvmir_jit_invalidate_fast_classes();
+#ifdef LLVM_IR_AOT
+    if (!g_jit_code_base) {
+        if (bump_aot_epoch) {
+            llvmir_aot_invalidate_all();
+        }
+        return;
+    }
+    if (bump_aot_epoch) {
+        g_aot_epoch++;
+        g_aot_stat_invals++;
+    }
+#else
+    (void)bump_aot_epoch;
     if (!g_jit_code_base) return;
+#endif
     g_jit_stat_flushes++;
     g_jit_code_used = 0;
     g_jit_data_used = (uint32_t)((LLVMIR_TH_COUNT * sizeof(uint64_t) + 63U) & ~63U);
@@ -720,12 +734,44 @@ llvmir_jit_flush_all(void)
 }
 
 static void
+llvmir_jit_flush_all(void)
+{
+    llvmir_jit_flush_all_impl(1);
+}
+
+static void
+llvmir_jit_flush_all_gc(void)
+{
+    llvmir_jit_flush_all_impl(0);
+}
+
+static void
 llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     if (always_inval_fc) {
         llvmir_jit_invalidate_fast_classes();
     }
+#ifdef LLVM_IR_AOT
+    g_aot_epoch++;
+    g_aot_stat_invals++;
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
+            GIV(methodCache)[i + 7] = 0;
+            ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
+        }
+    }
+    /* Also clear g_jit_mtbl in case a Pass-2-declined AOT method was cached there
+     * by llvmir_rt_jit_pic_miss (it won't be in g_jit_methods!). */
+    {
+        Oop aot_m = (Oop)methodOop;
+        uint32_t mt_ix = (uint32_t)(((uint64_t)aot_m >> 4) & LLVMIR_JIT_MTBL_MASK);
+        if (g_jit_mtbl[mt_ix].method == aot_m) {
+            g_jit_mtbl[mt_ix].method = 0;
+            g_jit_mtbl[mt_ix].code = NULL;
+        }
+    }
+#endif
     if (!g_jit_num_methods) return;
     Oop m = (Oop)methodOop;
     int found = 0;
@@ -792,6 +838,11 @@ llvmir_jit_flush_method(sqInt methodOop)
 static void
 llvmir_jit_flush_method_on_write(sqInt methodOop)
 {
+#ifdef LLVM_IR_AOT
+    /* Always bump AOT epoch on CompiledCode write (1 ns, zero scan) so an active
+     * AOT frame that survived fullGC (which clears g_jit_seen_bloom) still bails! */
+    g_aot_epoch++;
+#endif
     /* Brand-new CompiledMethod/CompiledBlock being constructed by OpalCompiler has
      * never entered methodCache or JIT; skip O(N) scan & fast-class wipe in 2 ns!
      * Once seen, invalidate fast-class caches unconditionally (even if g_jit_num_methods == 0). */
@@ -804,6 +855,10 @@ llvmir_jit_flush_selector(sqInt selectorOop)
 {
     (void)selectorOop;
     llvmir_jit_invalidate_fast_classes();
+#ifdef LLVM_IR_AOT
+    g_aot_epoch++;
+    g_aot_stat_invals++;
+#endif
     if (!g_jit_num_methods) return;
     /* Clear all PIC slots so redefined selectors re-resolve cleanly */
     for (uint32_t i = 0; i < g_jit_num_methods; i++) {
@@ -866,6 +921,18 @@ llvmir_jit_on_scavenge(void)
             }
         }
     }
+#ifdef LLVM_IR_AOT
+    /* Pass-2-declined AOT methods live in g_jit_mtbl without a g_jit_methods[] entry;
+     * evict any NewSpace address so a newly allocated CompiledMethod at the same address
+     * can never invoke the stale AOT function! */
+    for (uint32_t m = 0; m < LLVMIR_JIT_MTBL_SIZE; m++) {
+        usqInt mo = (usqInt)g_jit_mtbl[m].method;
+        if (mo >= ns_start && mo < ns_end) {
+            g_jit_mtbl[m].method = 0;
+            g_jit_mtbl[m].code = NULL;
+        }
+    }
+#endif
     g_jit_has_newspace_refs = 0;
 }
 
@@ -3032,6 +3099,73 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                 if (all_full) llvmir_jit_prof_record_prim(arg_selector, callee_m, 0, nargs, 1);
             }
             uint64_t flush_gen = g_jit_stat_flushes;
+#ifdef LLVM_IR_AOT
+            /* When a hot Pass 2 JIT caller calls an AOT callee via a PIC miss,
+             * try Pass 2 JIT compilation first so the JIT caller gets direct
+             * hardware call/ret RSB + monomorphic inline PICs (avoiding the
+             * tierup_stub + pcMap-bsearch trampoline on every tiny call).
+             * If Pass 2 JIT declines the method, keep Pass 3 AOT active! */
+            void *aot_e0 = (((int32_t *)w)[13] < -1) ? (void *)mc_hit[7] : NULL;
+            if (aot_e0) {
+                LLVMIRJitMethod *jm_up = llvmir_jit_compile_method(callee_m);
+                if (g_jit_stat_flushes != flush_gen) llvmir_sync_hot_state(st);
+                if (jm_up && jm_up->code) {
+                    mc_hit[7] = (sqIntptr_t)jm_up->code;
+                    w[13] = 0U;
+                    aot_e0 = NULL;
+                }
+            }
+            if (aot_e0) {
+                uint32_t mt_ix = (uint32_t)(((uint64_t)callee_m >> 4) & LLVMIR_JIT_MTBL_MASK);
+                g_jit_mtbl[mt_ix].method = callee_m;
+                g_jit_mtbl[mt_ix].code = aot_e0;
+                if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+                if (pic && g_jit_stat_flushes == flush_gen) {
+                    LLVMIRPicSlot *dst = llvmir_jit_pick_pic_slot(pic, rtag);
+                    dst->class_tag     = rtag;
+                    dst->meta          = (nn & 0xFFU) | ((nargs & 0xFFU) << 8) | ((ip_off & 0xFFFFU) << 16);
+                    dst->callee_method = callee_m;
+                    dst->target_entry  = (void *)&llvmir_jit_callee_tierup_stub;
+                }
+                Oop rcvr = *(Oop *)(arg_sp + (size_t)nargs * 8U);
+                Oop nil_v = (Oop)GIV(nilObj);
+                char *sp1 = arg_sp - 48;
+                *(char **)(sp1 + 40) = arg_caller_ip;
+                *(char **)(sp1 + 32) = arg_fp;
+                *(Oop   *)(sp1 + 24) = callee_m;
+                *(Oop   *)(sp1 + 16) = nil_v;
+                *(uint64_t *)(sp1 + 8) = (uint64_t)(1U | (nargs << 8));
+                *(Oop   *)(sp1 +  0) = rcvr;
+                char *sp2 = sp1;
+                for (uint32_t k = 0; k < nn; k++) {
+                    sp2 -= 8;
+                    *(Oop *)sp2 = nil_v;
+                }
+                char *new_fp = sp1 + 32;
+                char *new_ip = (char *)(uintptr_t)callee_m + ip_off;
+                if (sp2 < GIV(stackLimit)) {
+                    GIV(framePointer)       = new_fp;
+                    GIV(instructionPointer) = new_ip - 1;
+                    GIV(stackPointer)       = sp2;
+                    GIV(method)             = (usqInt)callee_m;
+                    PHARO_POLL_HEARTBEAT();
+                    if (GIV(stackPointer) < GIV(stackLimit)) {
+                        sqInt allowSwitch = canContextSwitchIfActivatingheader(
+                            (sqInt)callee_m, (sqInt)unsignedLongAt(callee_m + 8));
+                        handleStackOverflowOrEventAllowContextSwitch(allowSwitch);
+                    }
+                    llvmir_write_out_state(st, 1);
+                    llvmir_jit_try_osr(st, 0);
+                    return st->jitOutEntry ? 2 : 0;
+                }
+                st->out_ip      = new_ip;
+                st->out_sp      = sp2;
+                st->out_fp      = new_fp;
+                st->out_method  = callee_m;
+                st->jitOutEntry = aot_e0;
+                return 2;
+            }
+#endif
             LLVMIRJitMethod *jm = llvmir_jit_find_method(callee_m);
             if (!jm && ((int32_t *)w)[13] > 0) {
                 if (--((int32_t *)w)[13] == 0) {
