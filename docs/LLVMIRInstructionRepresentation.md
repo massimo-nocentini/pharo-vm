@@ -257,9 +257,66 @@ Profiled 8 diverse real-world Pharo 13 workloads (`LLVMIR_JIT_STATS=2` + `Messag
 
 ---
 
+## Phase 6: WebAssembly Unification (`LLVM_IR_INTERP=ON` / `WASM_LLVM_IR=ON`)
+
+Unified the WebAssembly fast interpreter directly onto the **exact same canonical Spur64 SistaV1 instruction IR** (`src/llvmir/src/bytecodes.c` -> `canonical.ll`) used by native x86-64 and AArch64 Pass 1 & Pass 2, eliminating the need to maintain a third hand-written C bytecode interpreter (`src/emscripten/fastinterp/interpret.inc`) while keeping existing `WASM_FAST_INTERP=ON/OFF` and `WASM_STOCK_INTERP=ON` builds 100% intact:
+
+- **Single-Source-of-Truth WebAssembly Pass 1 Backend (`src/llvmir/tools/lower_pass1_wasm.py`, `src/llvmir/src/runtime_bridge.inc`)**:
+  - Lowers `canonical.ll` (compiled at build time directly by Emscripten's own `emcc -m64 -O2 -fno-inline-functions -emit-llvm -S`, requiring **zero external LLVM tools**) into a single-function, reducible WebAssembly `br_table` loop (`@llvmir_trampoline_run` in `interp_pass1_wasm.o`) with unified TOS=0/1 dispatch (`0..255` = State 0, `256..511` = State 1) and zero C shadow-stack frame (`0` `__stack_pointer` touches, immune to `longjmp` stack drift).
+  - **Biased Frame Pointer & Native 32-bit Address Locals (`--address32` for `MEMORY64=2`)**: pins `%ip`, `%sp`, `%fpb` (`%fp - 128`), `%vm_mc`, and `%vm_limp` as native `i32` SSA locals so all StackPage frame slots (`FoxIFReceiver`..`FoxCallerSavedIP`) and short temps `0..11` fold non-negative constant offsets directly into WebAssembly `load`/`store offset=N`, and pairs cleanly with Emscripten's `--memory64-lowering`, `--low-memory-unused`, and `wasm-narrow.mjs` (`9,932` narrowed ops); also supports full 64-bit `MEMORY64=1` (`--address32` off).
+  - **Compact Grouped Handlers & Shared Hot Paths**: groups slot-masked families (`push_lit_var`, `push_lit`, `send_special`, `send_lit_{0,1,2}`, short jumps, `pop_store_ivar`) while constant-specializing `push_ivar` (`0..15`), `push_temp` (`0..11`), and `pop_store_temp` (`0..7`), yielding a **9.5% smaller** interpreter function (`16,083` vs `17,765` Wasm instructions, `21` vs `23` locals) and only **`+6.6 KB` gzipped** (`pharo-web.wasm` `1,271,824 B` vs `pharo-web-stock.wasm` `1,265,076 B`).
+  - **Synchronous Heartbeat & Slice Yielding**: decrements and checks `@ioHeartbeatPollCountdown < 0 || sp < *stackLimitPtr` on every method activation, `FullBlockClosure` activation, and backward jump (`_Static_assert`-checked against `PHARO_POLL_HEARTBEAT()` in `runtime_bridge.inc`), preserving exact 1 ms slice yielding and 0 ms `Stop` responsiveness across `WASM_SJLJ=wasm`, `wasm-legacy`, and `emscripten`.
+  - **Streamlined C-Bridge State Sync**: Pass 1 `llvmir_write_out_state` refreshes only `specialSelectorsOop` (all other `LLVMIRHotState` fields are pinned Spur roots, static C addresses, fixed `memoryMap` masks, or C function pointers), cutting primitive-callout bridge overhead.
+- **Build & CI Integration (`cmake/Emscripten.cmake`, `cmake/llvmir.cmake`, `cmake/emscripten/stage.cmake`, `GNUmakefile`, `.github/workflows/build.yml`)**:
+  - Opt-in via `make wasm WASM_LLVM_IR=ON` (or `-DLLVM_IR_INTERP=ON` under Emscripten); cleanly rejects `-DLLVM_IR_JIT=ON` on Emscripten; wraps `interp_llvmir.c` through `pharo_wasm_primitive_table` (`void(void)` trampolines, `--fatal-warnings`) and preserves `pharo-web-stock` (`WASM_STOCK_INTERP=ON`) automatically.
+  - CI verifies 3-target lowering from the identical `canonical.ll` (`x86_64` + `aarch64` + `wasm64`) on both `ubuntu-24.04` and `ubuntu-24.04-arm`, plus live `WASM_LLVM_IR=ON` build, `77-interpreter.sh`, and `40-bench.sh` in the `wasm` job.
+
+### WebAssembly Head-to-Head Benchmarks (Linux x86-64, Emscripten 6.0.10, Node 24.19 / V8, `MEMORY64=2` + `WASM_TUNE=NARROW`)
+
+#### Pharo 12 `40-bench` Suite (Node CLI)
+
+| Metric | Stock (`critic` / `e2e`) | Hand-written `fastinterp` (`WASM_FAST_INTERP=ON`) | **Phase 6 Unified LLVM-IR (`WASM_LLVM_IR=ON`)** | LLVM-IR vs. `fastinterp` |
+|---|---:|---:|---:|---:|
+| `tinyBenchmarks` bytecodes/s | 167.0M | 651.8M | **702.3M** | **+7.7%** |
+| `tinyBenchmarks` sends/s | 10.1M | 37.8M | **41.8M** | **+10.6%** |
+| `26 benchFib` | 39 ms | 11 ms | **10 ms** | **+10.0%** |
+| `20 × 100000 inject:into:` | 535 ms | 137 ms | **128 ms** | **+7.0%** |
+| `300k`-deep block recursion | 225 ms | 171 ms | **168 ms** | **+1.8%** |
+| `1M`-deep block recursion | 987 ms | 873 ms | **884 ms** | 0.99× |
+| `eval '3+4'` wall (best of 3) | 350 ms | 259 ms | **256 ms** | **+1.2%** |
+
+#### Pharo 13 Macrobenchmarks (3 interleaved trials, median)
+
+| Workload | Stock (`pharo-web-stock`) | Hand-written `fastinterp` (Node) | **Phase 6 LLVM-IR Wasm (Node)** | vs. Stock | vs. `fastinterp` (Node) | vs. `fastinterp` (`pharo-web`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `tinyBenchmarks` (bc/s) | 455.1M | 649.7M | **700.4M** | **1.54×** | **1.078×** | **1.072×** |
+| `tinyBenchmarks` (sends/s) | 28.4M | 38.9M | **39.9M** | **1.40×** | **1.027×** | **1.024×** |
+| `float_math` (Mandelbrot) | 119 ms | 69 ms | **57 ms** | **2.09×** | **1.211×** | **1.211×** |
+| `block_value` (`collect:`/`inject:`) | 38 ms | 25 ms | **23 ms** | **1.65×** | **1.087×** | **1.087×** |
+| `bit_ops` (`bitXor:`/`bitShift:`) | 45 ms | 37 ms | **35 ms** | **1.29×** | **1.057×** | **1.057×** |
+| `alloc_point` (`Point x:y:`) | 9 ms | 6 ms | **6 ms** | **1.50×** | **1.000×** | **1.167×** |
+| `opal_compile` (compile 3 classes) | 337 ms | 271 ms | **274 ms** | **1.23×** | 0.989× | **1.007×** |
+| `string_ops` (`Stream`/`findString:`) | 52 ms | 40 ms | **42 ms** | **1.24×** | 0.952× | 0.929× |
+| `dict_lookup` (`Dictionary` put/get) | 77 ms | 65 ms | **70 ms** | **1.10×** | 0.929× | 0.957× |
+| **Geomean (9 workloads)** | 1.00× | — | — | **1.424×** | **1.034×** | **1.053×** |
+
+### Phase 6 Verification Record
+- **WebAssembly Test Lanes (`WASM_LLVM_IR=ON`, Release `MEMORY64=2` + `WASM_TUNE=NARROW`)**:
+  - `10-types` (0 signature mismatch stubs across `pharo`, `pharo-web`, `pharo-web-stock`, `--fatal-warnings`), `20-smoke` (`27/27`), `22-old-space` (`7/7`), `25-session-id` (`8/8`), `40-bench` (`8/8`), `50-prim-audit` (`626` rows, `500` void trampolines, all table indices `>= 1024`), `58-ffi` (`3/3`, `26` UFFI checks + busy callbacks), `60-vm-harness` (`35/35` on `pharo-web` AND `35/35` on `pharo-web-stock`), `66-libgit2` (`23/23` full `WASM_WORLD=ON WASM_LIBGIT2=ON` + `gtoolkit` + `HOST_PHARO` parity), `77-interpreter` (`12/12`: `arith`, `objects`, `control`, `methods`, 1 ms slices, `pharo-web`, and native VM agreement), and `93-gtoolkit` (`3/3`: Sparta-Cairo/FreeType registry, `50/50` GToolkit smoke, `8/8` world harness).
+- **Real Image SUnit Suites (`WASM_LLVM_IR=ON`)**:
+  - **Pharo 13**: `1,894 / 1,894` passing (`0` failures, `0` errors) across `SmallIntegerTest`, `LargePositiveIntegerTest`, `LargeNegativeIntegerTest`, `FloatTest`, `BlockClosureTest`, `ContextTest`, `BecomeTest`, `CompiledMethodTest`, `DelayTest`, `SemaphoreTest`, `ProcessTest`, `ArrayTest`, `ByteArrayTest`, `StringTest`, `DictionaryTest`, `SetTest`, `OrderedCollectionTest`, and `ReadWriteStreamTest`.
+  - **Pharo 15**: `1,743 / 1,743` passing (`0` failures, `0` errors) across the same 18 core test classes.
+- **Matrix & Guard Edge Cases**:
+  - `MEMORY64=1` (`address32=OFF`, `WASM_TUNE=OFF`) and mixed memory mode (`WASM_WEB_MEMORY64=2 WASM_NODE_MEMORY64=1`, `WASM_FAST_INTERP=OFF`, `WASM_STOCK_INTERP=ON` — linking dedicated `--address32` `interp_pass1_wasm_a32.o` into `pharo-web` and 64-bit `interp_pass1_wasm.o` into `pharo`): `10-types`, `60-vm-harness`, and `77-interpreter` (`9/9` including 1 ms slices and `pharo-web`) passing.
+  - All three Emscripten SJLJ modes (`WASM_SJLJ=wasm`, `wasm-legacy`, `emscripten`, with zero `nounwind` UB on unwinding runtime helpers): `20-smoke` (`26/26`), `60-vm-harness`, and `77-interpreter` (`9/9` including 1 ms slices and `pharo-web`) passing.
+  - `Debug` (`DEBUGVM=1`, `-sASSERTIONS=2`, `-sSTACK_OVERFLOW_CHECK=2`, `checkStackDrift`) with **1 ms slices**: `arith`, `objects`, `control`, `methods` `4/4` passing with `0` stack drift and `0` VM assertions.
+  - `LLVM_IR_JIT=ON` on Emscripten: cleanly refused at CMake configure time.
+  - Existing `WASM_FAST_INTERP=ON` (`build-wasm/`): `78-fast-interp` (`8/8`, all `405` guard mutations caught) passing unchanged; native x86-64 Pass 1 (`build/stack-llvm`) and Pass 2 JIT (`build/stack-llvm-jit`) rebuild and pass cleanly; upstream LLVM 23.1.7 cross-compiles both `x86_64` and `aarch64` `canonical.ll` -> `wasm64-unknown-emscripten` objects (`--address32` and 64-bit) cleanly.
+
+---
+
 ## Open Decisions for Next Iteration
 
-- **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. an external C/C++/Rust DSL (simpler Clang integration, closer to Deegen).
-- **Target scope**: Start with hot primitives only (Dru-style), or start with a minimal core bytecode subset + uniform frame prototype?
-- **GC oop handling in stencils**: Embedded oops with per-method relocation tables vs. literal-frame indirection.
-- **WebAssembly alignment**: Whether the interpreter backend can also unify and replace the hand-written `src/emscripten/fastinterp/interpret.inc`.
+- **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. constrained C DSL (`src/llvmir/src/bytecodes.c`).
+- **Retiring hand-written `src/emscripten/fastinterp/`**: Now that Phase 6 (`WASM_LLVM_IR=ON`) matches/exceeds `fastinterp` across benchmarks (+3.4% Node / +5.3% Web geomean, half the gzipped binary delta) from the single canonical IR, decide whether to switch the Emscripten default to `WASM_LLVM_IR=ON` (and test Firefox/Chromium Playwright specs) before deprecating `fastinterp`.
+- **Pass 3 (Offline Whole-Method AOT for WebAssembly)**: Prototyping showed 3.6–5.0× speedups on Wasm (`122 Msend/s`) by stitching canonical IR across bytecode boundaries for hot packaged-image methods (Bloc/GToolkit layout, `Collection`/`String` loops).

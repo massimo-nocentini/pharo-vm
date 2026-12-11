@@ -1026,6 +1026,16 @@ jobs:
             --arch "$cross" --objdump "$(command -v llvm-objdump)" \
             -o "$RUNNER_TEMP/stencils_${cross}.h" | tee "$RUNNER_TEMP/${cross}-stencils.txt"
           grep -Eq "extract_stencils \[$cross\]: [1-9][0-9]* stencils" "$RUNNER_TEMP/${cross}-stencils.txt"
+          # Phase 6: verify WebAssembly Pass 1 lowering (both --address32 and 64-bit) from the EXACT SAME canonical.ll
+          for wflag in "--address32" ""; do
+            tag="wasm64${wflag:+_a32}"
+            python3 -I src/llvmir/tools/lower_pass1_wasm.py $wflag build-llvmir/llvmir/canonical.ll \
+              -o "$RUNNER_TEMP/interp_${tag}.ll"
+            opt -O3 "$RUNNER_TEMP/interp_${tag}.ll" -o "$RUNNER_TEMP/interp_${tag}.bc"
+            llc -mtriple=wasm64-unknown-emscripten -O3 -filetype=obj \
+              "$RUNNER_TEMP/interp_${tag}.bc" -o "$RUNNER_TEMP/interp_${tag}.o"
+            test -s "$RUNNER_TEMP/interp_${tag}.o"
+          done
 
       - name: Test StackVM LLVM-IR Pass 2 JIT on VMMaker.image
         shell: bash
@@ -2871,6 +2881,20 @@ jobs:
             WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP gtoolkit=$PHARO_GTOOLKIT_ZIP" WASM_WORLD_DEFAULT=batteries \
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
             WASM_PANGO=ON WASM_POPPLER=ON
+
+      - name: Verify Phase 6 Unified LLVM-IR WebAssembly interpreter (WASM_LLVM_IR=ON)
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export PATH="$(dirname "$EMSDK_NODE"):$PATH"
+          make wasm WASM_BUILDDIR=build-wasm-llvmir WASM_LLVM_IR=ON \
+            WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
+            WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
+            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF
+          WASM_DIR="$PWD/build-wasm-llvmir" GEN="$PWD/build-wasm/host/generated/64" \
+            HOST_PHARO="$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
+            sh tests/wasm/lanes/77-interpreter.sh
+          WASM_DIR="$PWD/build-wasm-llvmir" sh tests/wasm/lanes/40-bench.sh
+          rm -rf build-wasm-llvmir
 
       # The logs of the lanes (and the stderr of the VMs of the failed cases,
       # kept in their directories), which the job log shows only in part

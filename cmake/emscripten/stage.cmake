@@ -343,11 +343,16 @@ if(PHARO_WASM_HAS_LIBGIT2 AND PHARO_WASM_HAS_LIBGIT2_HTTP)
 else()
     set(PHARO_WASM_STAGE_LIBGIT2_HTTP 0)
 endif()
+if(WASM_FAST_INTERP OR LLVM_IR_INTERP)
+    set(PHARO_WASM_STAGE_INTERP fast)
+else()
+    set(PHARO_WASM_STAGE_INTERP stock)
+endif()
 set(PHARO_WASM_STAGE_ARGUMENTS
     --out "${PHARO_WASM_WEB_DIR}"
     --web "${CMAKE_CURRENT_SOURCE_DIR}/packaging/emscripten/web"
     --module "$<TARGET_FILE:pharo-web>"
-    --interpreter $<IF:$<BOOL:${WASM_FAST_INTERP}>,fast,stock>
+    --interpreter ${PHARO_WASM_STAGE_INTERP}
     --memory64 ${WASM_WEB_MEMORY64}
     --git "${PharoVM_VERSION_GIT_SHA}"
     --ffi ${PHARO_WASM_STAGE_FFI}

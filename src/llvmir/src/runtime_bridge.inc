@@ -98,6 +98,12 @@ LLVMIR_CHECK_IS(AtCacheTotalSize, LLVMIR_AC_TOTAL_SIZE);
 LLVMIR_CHECK_IS(COGVM, 0);
 LLVMIR_CHECK_IS(BytecodeSetHasExtensions, 1);
 LLVMIR_CHECK_IS(FailImbalancedPrimitives, 1);
+#ifdef __EMSCRIPTEN__
+#define LLVMIR_STR1(x) #x
+#define LLVMIR_STR(x)  LLVMIR_STR1(x)
+_Static_assert(__builtin_strcmp(LLVMIR_STR(PHARO_POLL_HEARTBEAT()), "(--ioHeartbeatPollCountdown < 0 ? ioHeartbeatPoll() : (void)0)") == 0,
+    "LLVM-IR Pass 1 WebAssembly assumes sqPlatformSpecific.h PHARO_POLL_HEARTBEAT() decrements ioHeartbeatPollCountdown");
+#endif
 
 /* Verify LLVMIRHotState struct field offsets match lower_pass1.py */
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, nilObj), 0);
@@ -446,7 +452,14 @@ static inline void
 llvmir_write_out_state(LLVMIRHotState *st, int ip_delta)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+#ifdef LLVM_IR_JIT
     llvmir_sync_hot_state(st);
+#else
+    /* All other Pass 1 LLVMIRHotState fields are pinned roots, static C addresses,
+     * fixed memoryMap constants, or C function pointers; only specialSelectorsOop
+     * can relocate on GC/become:. */
+    st->specialSelectorsOop = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8 + SpecialSelectors * 8));
+#endif
     st->out_ip     = GIV(instructionPointer) + ip_delta;
     st->out_sp     = GIV(stackPointer);
     st->out_fp     = GIV(framePointer);
@@ -623,7 +636,13 @@ llvmir_rt_overflow(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *ar
     GIV(instructionPointer) = arg_ip_next - 1;
     GIV(stackPointer)       = arg_sp;
     GIV(method)             = (usqInt)arg_method;
+#ifdef __EMSCRIPTEN__
+    if (ioHeartbeatPollCountdown < 0) {
+        ioHeartbeatPoll();
+    }
+#else
     PHARO_POLL_HEARTBEAT();
+#endif
     if (GIV(stackPointer) < GIV(stackLimit)) {
         sqInt allowSwitch = byteAt((sqInt)GIV(framePointer) + FoxIFrameFlags + 3)
             ? 1
@@ -644,7 +663,13 @@ llvmir_rt_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *arg_
     GIV(instructionPointer) = arg_ip_next - 1;
     GIV(stackPointer)       = arg_sp;
     GIV(method)             = (usqInt)arg_method;
+#ifdef __EMSCRIPTEN__
+    if (ioHeartbeatPollCountdown < 0) {
+        ioHeartbeatPoll();
+    }
+#else
     PHARO_POLL_HEARTBEAT();
+#endif
     if (GIV(stackPointer) < GIV(stackLimit)) {
         checkForEventsMayContextSwitch(1);
     }

@@ -208,15 +208,20 @@ endif()
 pharo_wasm_check_markers(${VMSOURCEFILES})
 # The generated interpreter as it is, for pharo-web-stock (WASM_STOCK_INTERP)
 set(PHARO_WASM_STOCK_INTERP_SOURCE ${VMSOURCEFILES})
-# WASM_FAST_INTERP: src/emscripten/fastinterp in front of the generated
-# interpreter, which fastInterpreter.py rewrites (it stops the build when the
-# generated code is not the one that it repeats).  When only the web VM has a
-# 32-bit memory, it has its own object of it, with 32-bit addresses.
-if(WASM_FAST_INTERP)
-    set(PHARO_WASM_FAST_INTERP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/emscripten/fastinterp)
+# WASM_FAST_INTERP / LLVM_IR_INTERP:
+#   - LLVM_IR_INTERP=ON (Phase 6 WebAssembly Unification): lowers the single-source-of-truth
+#     canonical Spur64 SistaV1 instruction IR (src/llvmir/src/bytecodes.c -> canonical.ll)
+#     into a single-loop WebAssembly br_table + TOS=0/1 interpreter (interp_pass1_wasm.o)
+#     in front of interpretGeneric() (interp_llvmir.c). Takes precedence over WASM_FAST_INTERP.
+#   - WASM_FAST_INTERP=ON (default when LLVM_IR_INTERP=OFF): src/emscripten/fastinterp
+#     in front of the generated interpreter, rewritten by fastInterpreter.py.
+if(LLVM_IR_JIT)
+    message(FATAL_ERROR "LLVM_IR_JIT=ON is not supported on Emscripten (WebAssembly has no W^X runtime code generation); use LLVM_IR_INTERP=ON alone")
+endif()
+if(LLVM_IR_INTERP OR WASM_FAST_INTERP)
     # (the python of emcc, which needs one: EMSDK_PYTHON, or python3, looked up
     # at each configure, since the one of an emsdk goes with its version)
-    set(PHARO_WASM_PYTHON3 "" CACHE STRING "The python3 that makes the fast interpreter, when not EMSDK_PYTHON or the python3 of the PATH")
+    set(PHARO_WASM_PYTHON3 "" CACHE STRING "The python3 that makes the fast/LLVM-IR interpreter, when not EMSDK_PYTHON or the python3 of the PATH")
     if(PHARO_WASM_PYTHON3)
         set(PHARO_WASM_FAST_INTERP_PYTHON "${PHARO_WASM_PYTHON3}")
     elseif(DEFINED ENV{EMSDK_PYTHON} AND EXISTS "$ENV{EMSDK_PYTHON}")
@@ -229,9 +234,102 @@ if(WASM_FAST_INTERP)
     execute_process(COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I -c "import sys; sys.exit(sys.version_info < (3, 6))"
         RESULT_VARIABLE PHARO_WASM_PYTHON3_STATUS OUTPUT_QUIET ERROR_QUIET)
     if(NOT PHARO_WASM_PYTHON3_STATUS STREQUAL "0")
-        message(FATAL_ERROR "WASM_FAST_INTERP=ON needs python3 (3.6 or later), and ${PHARO_WASM_FAST_INTERP_PYTHON} is none: "
-            "give it in the environment as EMSDK_PYTHON, or to CMake as PHARO_WASM_PYTHON3, or set WASM_FAST_INTERP=OFF")
+        if(LLVM_IR_INTERP)
+            message(FATAL_ERROR "LLVM_IR_INTERP=ON needs python3 (3.6 or later), and ${PHARO_WASM_FAST_INTERP_PYTHON} is none: "
+                "give it in the environment as EMSDK_PYTHON, or to CMake as PHARO_WASM_PYTHON3, or set LLVM_IR_INTERP=OFF")
+        else()
+            message(FATAL_ERROR "WASM_FAST_INTERP=ON needs python3 (3.6 or later), and ${PHARO_WASM_FAST_INTERP_PYTHON} is none: "
+                "give it in the environment as EMSDK_PYTHON, or to CMake as PHARO_WASM_PYTHON3, or set WASM_FAST_INTERP=OFF")
+        endif()
     endif()
+endif()
+set(PHARO_WASM_LLVMIR_OBJ "")
+set(PHARO_WASM_LLVMIR_WEB_OBJ "")
+if(LLVM_IR_INTERP)
+    set(LLVMIR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src/llvmir")
+    set(LLVMIR_BUILD_DIR "${CMAKE_BINARY_DIR}/llvmir")
+    file(MAKE_DIRECTORY "${LLVMIR_BUILD_DIR}")
+    set(LLVMIR_INTERP_C      "${LLVMIR_BUILD_DIR}/interp_llvmir.c")
+    set(LLVMIR_CANONICAL_LL  "${LLVMIR_BUILD_DIR}/canonical.ll")
+    set(LLVMIR_PASS1_WASM_LL "${LLVMIR_BUILD_DIR}/interp_pass1_wasm.ll")
+    set(LLVMIR_PASS1_WASM_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm.o")
+    set(_llvmir_wasm_addr_flag)
+    if(WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
+        set(_llvmir_wasm_addr_flag "--address32")
+    endif()
+    message(STATUS "LLVM_IR_INTERP=ON (Emscripten): build-time canonical LLVM IR Pass 1 WebAssembly br_table interpreter enabled")
+    add_custom_command(
+        OUTPUT "${LLVMIR_INTERP_C}"
+        COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/prepare_interp.py"
+                "${VMSOURCEFILES}" "${LLVMIR_INTERP_C}" "${LLVMIR_ROOT}/src"
+        COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_INTERP_C}"
+        DEPENDS "${VMSOURCEFILES}"
+                "${LLVMIR_ROOT}/tools/prepare_interp.py"
+                "${LLVMIR_ROOT}/src/runtime_bridge.inc"
+                "${LLVMIR_ROOT}/include/spur64_types.h"
+        COMMENT "LLVM-IR Wasm: preparing StackInterpreter bridge (${LLVMIR_INTERP_C})"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${LLVMIR_CANONICAL_LL}"
+        COMMAND "${CMAKE_C_COMPILER}" -m64 -O2 -fno-inline-functions -emit-llvm -S
+                -I "${LLVMIR_ROOT}/include"
+                "${LLVMIR_ROOT}/src/bytecodes.c"
+                -o "${LLVMIR_CANONICAL_LL}"
+        DEPENDS "${LLVMIR_ROOT}/src/bytecodes.c"
+                "${LLVMIR_ROOT}/include/spur64_types.h"
+                "${LLVMIR_ROOT}/include/vm_intrinsics.h"
+        COMMENT "LLVM-IR Wasm Phase 1: compiling canonical Spur64 SistaV1 instruction IR"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${LLVMIR_PASS1_WASM_LL}"
+        COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
+                ${_llvmir_wasm_addr_flag}
+                "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_LL}"
+        DEPENDS "${LLVMIR_CANONICAL_LL}"
+                "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
+                "${LLVMIR_ROOT}/tools/lower_pass1.py"
+        COMMENT "LLVM-IR Wasm Pass 1: lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
+        VERBATIM)
+    set(_llvmir_wasm_opt_flag -O3)
+    if(CMAKE_BUILD_TYPE MATCHES "Debug")
+        set(_llvmir_wasm_opt_flag -O2)
+    endif()
+    add_custom_command(
+        OUTPUT "${LLVMIR_PASS1_WASM_OBJ}"
+        COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
+                -c "${LLVMIR_PASS1_WASM_LL}" -o "${LLVMIR_PASS1_WASM_OBJ}"
+        DEPENDS "${LLVMIR_PASS1_WASM_LL}"
+        COMMENT "LLVM-IR Wasm Pass 1: compiling WebAssembly threaded interpreter object"
+        VERBATIM)
+    set_source_files_properties("${LLVMIR_PASS1_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    set(PHARO_WASM_LLVMIR_OBJ "${LLVMIR_PASS1_WASM_OBJ}")
+    if(WASM_WEB_MEMORY64 STREQUAL "2" AND NOT WASM_NODE_MEMORY64 STREQUAL "2")
+        # Mixed mode (web 32-bit memory, node memory64): give pharo-web its own --address32 object
+        set(LLVMIR_PASS1_WASM_WEB_LL  "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.ll")
+        set(LLVMIR_PASS1_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.o")
+        add_custom_command(
+            OUTPUT "${LLVMIR_PASS1_WASM_WEB_LL}"
+            COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
+                    --address32
+                    "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_WEB_LL}"
+            DEPENDS "${LLVMIR_CANONICAL_LL}"
+                    "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
+                    "${LLVMIR_ROOT}/tools/lower_pass1.py"
+            COMMENT "LLVM-IR Wasm Pass 1 (web --address32): lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
+            VERBATIM)
+        add_custom_command(
+            OUTPUT "${LLVMIR_PASS1_WASM_WEB_OBJ}"
+            COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
+                    -c "${LLVMIR_PASS1_WASM_WEB_LL}" -o "${LLVMIR_PASS1_WASM_WEB_OBJ}"
+            DEPENDS "${LLVMIR_PASS1_WASM_WEB_LL}"
+            COMMENT "LLVM-IR Wasm Pass 1 (web --address32): compiling WebAssembly threaded interpreter object"
+            VERBATIM)
+        set_source_files_properties("${LLVMIR_PASS1_WASM_WEB_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+        set(PHARO_WASM_LLVMIR_WEB_OBJ "${LLVMIR_PASS1_WASM_WEB_OBJ}")
+    endif()
+    set(VMSOURCEFILES "${LLVMIR_INTERP_C}")
+elseif(WASM_FAST_INTERP)
+    set(PHARO_WASM_FAST_INTERP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/emscripten/fastinterp)
     set(PHARO_WASM_FAST_INTERP_SOURCE ${CMAKE_BINARY_DIR}/wasm/fastinterp/interp.c)
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/wasm/fastinterp)
     add_custom_command(
@@ -249,17 +347,20 @@ endif()
 pharo_wasm_primitive_table(PHARO_WASM_VM_PRIMITIVES SOURCE ${VMSOURCEFILES} TABLE vm_exports MARKERS)
 # WASM_STOCK_INTERP: pharo-web-stock links the generated interpreter in front
 # of the library (whose object of the fast one is then not needed), the same
-# way as pharo_web_interpreter below.  Only when the web VM has the fast one.
+# way as pharo_web_interpreter below.  Only when the web VM has the fast/LLVM-IR one.
 set(PHARO_WASM_HAS_STOCK_WEB OFF)
-if(WASM_FAST_INTERP AND WASM_STOCK_INTERP)
+if((WASM_FAST_INTERP OR LLVM_IR_INTERP) AND WASM_STOCK_INTERP)
     set(PHARO_WASM_HAS_STOCK_WEB ON)
     pharo_wasm_primitive_table(PHARO_WASM_STOCK_VM_PRIMITIVES SOURCE ${PHARO_WASM_STOCK_INTERP_SOURCE}
         TABLE vm_exports MARKERS NAME vm_primitives_stock)
 endif()
-set(VMSOURCEFILES ${PHARO_WASM_VM_PRIMITIVES})
-if(WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
+set(VMSOURCEFILES ${PHARO_WASM_VM_PRIMITIVES} ${PHARO_WASM_LLVMIR_OBJ})
+if(NOT LLVM_IR_INTERP AND WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
     # both VMs have a 32-bit memory: one object, with 32-bit addresses
     set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY COMPILE_DEFINITIONS PHARO_WASM_ADDRESS32=1)
+endif()
+if(LLVM_IR_INTERP)
+    set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY OBJECT_DEPENDS "${LLVMIR_INTERP_C};${LLVMIR_ROOT}/src/runtime_bridge.inc;${LLVMIR_ROOT}/include/spur64_types.h")
 endif()
 # The callouts of the interpreter go through emscriptenFFICall()
 # (emscriptenSupport.c), which turns what ffi_call throws in JavaScript (a
@@ -461,7 +562,10 @@ macro(add_third_party_dependencies_per_platform)
     target_link_libraries(${VM_EXECUTABLE_NAME} ${PHARO_WASM_BUILTIN_PLUGINS})
 
     add_executable(pharo-web ${VM_FRONTEND_SOURCES})
-    if(WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AND NOT WASM_NODE_MEMORY64 STREQUAL "2")
+    if(PHARO_WASM_LLVMIR_WEB_OBJ)
+        # Mixed mode: link --address32 Pass 1 object before libPharoVMCore.a so pharo-web uses 32-bit locals
+        target_sources(pharo-web PRIVATE ${PHARO_WASM_LLVMIR_WEB_OBJ})
+    elseif(NOT LLVM_IR_INTERP AND WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AND NOT WASM_NODE_MEMORY64 STREQUAL "2")
         # before the library, whose object of the same source is then not needed
         add_library(pharo_web_interpreter OBJECT ${PHARO_WASM_VM_PRIMITIVES})
         target_compile_definitions(pharo_web_interpreter PRIVATE PHARO_WASM_ADDRESS32=1

@@ -1,6 +1,7 @@
 # llvmir.cmake - Opt-in build-time Unified LLVM IR Instruction Representation
-#                Pass 1: native x86-64 (ghccc) / AArch64 (preserve_nonecc) + musttail threaded interpreter (-DLLVM_IR_INTERP=ON)
-#                Pass 2: build-time Copy-and-Patch Baseline JIT (-DLLVM_IR_JIT=ON with -DLLVM_IR_INTERP=ON)
+#                Pass 1: native x86-64 (ghccc) / AArch64 (preserve_nonecc) + musttail threaded interpreter,
+#                        or WebAssembly single-loop br_table + TOS=0/1 interpreter (in cmake/Emscripten.cmake) (-DLLVM_IR_INTERP=ON)
+#                Pass 2: native build-time Copy-and-Patch Baseline JIT (-DLLVM_IR_JIT=ON with -DLLVM_IR_INTERP=ON)
 #
 # Stock StackVM and CoInterpreter (Cogit) builds remain completely untouched when OFF.
 
@@ -9,6 +10,15 @@ if(LLVM_IR_JIT AND NOT LLVM_IR_INTERP)
 endif()
 
 if(NOT LLVM_IR_INTERP)
+    return()
+endif()
+
+if(EMSCRIPTEN)
+    if(LLVM_IR_JIT)
+        message(FATAL_ERROR "LLVM_IR_JIT=ON is not supported on Emscripten (WebAssembly has no W^X runtime code generation); use LLVM_IR_INTERP=ON alone")
+    endif()
+    # Emscripten Pass 1 WebAssembly lowering is wired directly inside cmake/Emscripten.cmake
+    # before pharo_wasm_primitive_table wraps interp_llvmir.c.
     return()
 endif()
 
@@ -51,10 +61,6 @@ else()
 endif()
 # Pass 2 stencil extraction parses ELF64 .o (identical PIC machine code on Linux & macOS; zero x18 use on AArch64)
 set(LLVMIR_STENCIL_TRIPLE "${LLVMIR_ARCH}-unknown-linux-gnu")
-
-if(EMSCRIPTEN)
-    message(FATAL_ERROR "LLVM_IR_INTERP=ON is for native StackVM builds; use WASM_FAST_INTERP for Emscripten")
-endif()
 
 set(LLVMIR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/src/llvmir")
 set(LLVMIR_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/llvmir")
