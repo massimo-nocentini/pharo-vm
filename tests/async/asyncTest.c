@@ -1128,11 +1128,14 @@ caseShrinkLane(void)
 		Rec recs[3];
 
 		x->worker = a->worker = -2;
-		threads(2);
+		/* Start X with targetThreads = 1 so worker 0 must take it; then grow to
+		 * 2 so worker 1 takes A deterministically (even under TSan scheduling). */
+		threads(1);
 		idX = submit(owner, x, 0, NULL);
+		waitStarted(x);
+		threads(2);
 		idA = submit(owner, a, 7, NULL);
 		idB = submit(owner, b, 7, NULL);	/* waits in lane 7 */
-		waitStarted(x);
 		waitStarted(a);
 		placed = __atomic_load_n(&a->worker, __ATOMIC_ACQUIRE) == 1;
 		if (placed) {
