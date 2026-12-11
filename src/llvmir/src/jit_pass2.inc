@@ -1,0 +1,1903 @@
+/* jit_pass2.inc - Zero-LLVM-at-runtime Pass 2 Copy-and-Patch Baseline JIT
+ *                 for Pharo's native x86-64 Spur64 StackInterpreter.
+ *
+ * Included from runtime_bridge.inc ONLY when -DLLVM_IR_JIT=1 is enabled.
+ * Uses build-time extracted stencils (`stencils_x86_64.h`, lowered from the
+ * exact same `canonical.ll` as Pass 1).
+ *
+ * Design invariants:
+ *   1. Strict W^X: 4 MB RX code slab + adjacent 4 MB RW data/PIC slab.
+ *      No page is ever simultaneously PROT_WRITE | PROT_EXEC; runtime PIC
+ *      updates touch ONLY the RW slab.
+ *   2. Zero JIT code addresses on the C stack or StackPages: all cold paths
+ *      `musttail` into permanent static ghccc thunks in interp_pass1.o, so
+ *      arena flushes (fullGC / become: / primitiveFlushCache) are O(1) and
+ *      100% memory-safe.
+ *   3. Zero raw Spur64 heap oops embedded in RX code pages: literals load
+ *      live from `%method`, and `cur_ip`/`caller_ip` compute `%method + off`.
+ *   4. Uniform StackInterpreter StackPage frame layout across Pass 1 and
+ *      Pass 2 (Context marriage, Debugger, NLR, FullBlockClosure, FFI).
+ */
+#ifndef PHARO_LLVMIR_JIT_PASS2_INC
+#define PHARO_LLVMIR_JIT_PASS2_INC
+
+#include "stencils_x86_64.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+/* =========================================================================
+ * External permanent ghccc thunks & helpers in interp_pass1.o
+ * ========================================================================= */
+extern void llvmir_thunk_generic_s0(void);
+extern void llvmir_thunk_generic_s1(void);
+extern void llvmir_thunk_arith_mixed_s0(void);
+extern void llvmir_thunk_arith_mixed_s1(void);
+extern void llvmir_thunk_float_box(void);
+extern void llvmir_thunk_marry_this_context(void);
+extern void llvmir_thunk_marry_for_closure(void);
+extern void llvmir_thunk_context_ivar(void);
+extern void llvmir_thunk_overflow(void);
+extern void llvmir_thunk_events(void);
+extern void llvmir_thunk_return(void);
+extern void llvmir_thunk_caller_return(void);
+extern void llvmir_jit_thunk_return_miss(void);
+extern void llvmir_jit_thunk_pic_miss(void);
+extern void llvmir_jit_callee_tierup_stub(void);
+extern void llvmir_send_0(void);
+extern void llvmir_send_1(void);
+extern void llvmir_send_2(void);
+extern void llvmir_send_dyn(void);
+extern void llvmir_send_super(void);
+extern void llvmir_closure_0(void);
+extern void llvmir_closure_1(void);
+
+/* =========================================================================
+ * W^X Slab Arena & Metadata Tables
+ * ========================================================================= */
+#define LLVMIR_JIT_CODE_BYTES   (4U * 1024U * 1024U)
+#define LLVMIR_JIT_DATA_BYTES   (4U * 1024U * 1024U)
+#define LLVMIR_JIT_MAX_METHODS  4096U
+#define LLVMIR_JIT_MHASH_SIZE   8192U
+#define LLVMIR_JIT_MHASH_MASK   (LLVMIR_JIT_MHASH_SIZE - 1U)
+#define LLVMIR_JIT_MAX_BC       2048U
+#define LLVMIR_JIT_MAX_INSNS    1024U
+
+enum {
+    LLVMIR_TH_GENERIC_S0 = 0,
+    LLVMIR_TH_GENERIC_S1,
+    LLVMIR_TH_ARITH_S0,
+    LLVMIR_TH_ARITH_S1,
+    LLVMIR_TH_FLOAT_BOX,
+    LLVMIR_TH_MARRY_CTX,
+    LLVMIR_TH_MARRY_FCL,
+    LLVMIR_TH_CTX_IVAR,
+    LLVMIR_TH_OVERFLOW,
+    LLVMIR_TH_EVENTS,
+    LLVMIR_TH_RETURN,
+    LLVMIR_TH_CALLER_RETURN,
+    LLVMIR_TH_RETURN_MISS,
+    LLVMIR_TH_PIC_MISS,
+    LLVMIR_TH_SEND_0,
+    LLVMIR_TH_SEND_1,
+    LLVMIR_TH_SEND_2,
+    LLVMIR_TH_SEND_DYN,
+    LLVMIR_TH_SEND_SUPER,
+    LLVMIR_TH_CLOSURE_0,
+    LLVMIR_TH_CLOSURE_1,
+    LLVMIR_TH_COUNT
+};
+
+typedef struct LLVMIRJitPcEntry {
+    uint16_t bc_off;    /* byte offset from method oop */
+    uint16_t code_off;  /* byte offset from jit->code */
+    uint8_t  in_tos;    /* 0 or 1 */
+    uint8_t  is_send;   /* 1: bc_off == caller_ip_off, code_off == resume_pc */
+    uint16_t pad;
+} LLVMIRJitPcEntry;
+
+typedef struct LLVMIRJitMethod {
+    Oop               method;
+    uint8_t          *code;
+    uint32_t          code_size;
+    uint16_t          num_pcs;
+    uint16_t          num_pics;
+    uint8_t           valid;
+    uint8_t           in_newspace;
+    LLVMIRJitPcEntry *pcs;
+    LLVMIRPic        *pics;
+} LLVMIRJitMethod;
+
+static uint8_t  *g_jit_code_base = NULL;
+static uint8_t  *g_jit_data_base = NULL;
+static uint64_t *g_jit_shared_thunks = NULL;
+static size_t    g_jit_page_size = 4096;
+static uint32_t  g_jit_code_used = 0;
+static uint32_t  g_jit_data_used = 0;
+static uint32_t  g_jit_num_methods = 0;
+static uint8_t   g_jit_has_newspace_refs = 0;
+static uint8_t   g_jit_stats_registered = 0;
+
+static LLVMIRJitMethod    g_jit_methods[LLVMIR_JIT_MAX_METHODS];
+static int32_t            g_jit_mhash[LLVMIR_JIT_MHASH_SIZE];
+
+/* Compile latency & runtime counters (printed only if LLVMIR_JIT_STATS=1) */
+#define LLVMIR_JIT_LAT_SAMPLES 4096U
+static uint64_t g_jit_stat_compiles = 0;
+static uint64_t g_jit_stat_declined = 0;
+static uint64_t g_jit_stat_compile_ns = 0;
+static uint64_t g_jit_stat_compile_ns_max = 0;
+static uint64_t g_jit_stat_code_bytes = 0;
+static uint64_t g_jit_stat_flushes = 0;
+static uint64_t g_jit_stat_scav_scans = 0;
+static uint64_t g_jit_stat_pic_misses = 0;
+static uint64_t g_jit_stat_osr_entries = 0;
+static uint32_t g_jit_lat_samples[LLVMIR_JIT_LAT_SAMPLES];
+static uint32_t g_jit_lat_count = 0;
+
+static int
+llvmir_cmp_u32(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void
+llvmir_jit_print_stats(void)
+{
+    if (!g_jit_stat_compiles && !g_jit_stat_declined) return;
+    double mean_us = g_jit_stat_compiles
+        ? ((double)g_jit_stat_compile_ns / 1000.0) / (double)g_jit_stat_compiles
+        : 0.0;
+    double med_us = 0.0, p95_us = 0.0;
+    if (g_jit_lat_count > 0) {
+        qsort(g_jit_lat_samples, g_jit_lat_count, sizeof(uint32_t), llvmir_cmp_u32);
+        med_us = (double)g_jit_lat_samples[g_jit_lat_count / 2] / 1000.0;
+        p95_us = (double)g_jit_lat_samples[(g_jit_lat_count * 95) / 100] / 1000.0;
+    }
+    fprintf(stderr,
+        "[LLVM-IR Pass 2 JIT] compiled=%llu declined=%llu code_bytes=%llu "
+        "latency(us): mean=%.2f median=%.2f p95=%.2f max=%.2f "
+        "pic_misses=%llu osr=%llu flushes=%llu scav_scans=%llu\n",
+        (unsigned long long)g_jit_stat_compiles,
+        (unsigned long long)g_jit_stat_declined,
+        (unsigned long long)g_jit_stat_code_bytes,
+        mean_us, med_us, p95_us, (double)g_jit_stat_compile_ns_max / 1000.0,
+        (unsigned long long)g_jit_stat_pic_misses,
+        (unsigned long long)g_jit_stat_osr_entries,
+        (unsigned long long)g_jit_stat_flushes,
+        (unsigned long long)g_jit_stat_scav_scans);
+}
+
+static void
+llvmir_jit_init_arena(void)
+{
+    if (g_jit_code_base != NULL) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    g_jit_page_size = (ps > 0) ? (size_t)ps : 4096U;
+
+    size_t total = (size_t)LLVMIR_JIT_CODE_BYTES + (size_t)LLVMIR_JIT_DATA_BYTES;
+    uint8_t *region = (uint8_t *)mmap(NULL, total, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (region == MAP_FAILED) {
+        return;
+    }
+    /* Seal code slab RX immediately (strict W^X) */
+    if (mprotect(region, LLVMIR_JIT_CODE_BYTES, PROT_READ | PROT_EXEC) != 0) {
+        munmap(region, total);
+        return;
+    }
+    g_jit_code_base = region;
+    g_jit_data_base = region + LLVMIR_JIT_CODE_BYTES;
+
+    /* Reserve shared thunk pointer table at offset 0 of the RW data slab */
+    g_jit_shared_thunks = (uint64_t *)g_jit_data_base;
+    g_jit_shared_thunks[LLVMIR_TH_GENERIC_S0]    = (uint64_t)(uintptr_t)&llvmir_thunk_generic_s0;
+    g_jit_shared_thunks[LLVMIR_TH_GENERIC_S1]    = (uint64_t)(uintptr_t)&llvmir_thunk_generic_s1;
+    g_jit_shared_thunks[LLVMIR_TH_ARITH_S0]      = (uint64_t)(uintptr_t)&llvmir_thunk_arith_mixed_s0;
+    g_jit_shared_thunks[LLVMIR_TH_ARITH_S1]      = (uint64_t)(uintptr_t)&llvmir_thunk_arith_mixed_s1;
+    g_jit_shared_thunks[LLVMIR_TH_FLOAT_BOX]     = (uint64_t)(uintptr_t)&llvmir_thunk_float_box;
+    g_jit_shared_thunks[LLVMIR_TH_MARRY_CTX]     = (uint64_t)(uintptr_t)&llvmir_thunk_marry_this_context;
+    g_jit_shared_thunks[LLVMIR_TH_MARRY_FCL]     = (uint64_t)(uintptr_t)&llvmir_thunk_marry_for_closure;
+    g_jit_shared_thunks[LLVMIR_TH_CTX_IVAR]      = (uint64_t)(uintptr_t)&llvmir_thunk_context_ivar;
+    g_jit_shared_thunks[LLVMIR_TH_OVERFLOW]      = (uint64_t)(uintptr_t)&llvmir_thunk_overflow;
+    g_jit_shared_thunks[LLVMIR_TH_EVENTS]        = (uint64_t)(uintptr_t)&llvmir_thunk_events;
+    g_jit_shared_thunks[LLVMIR_TH_RETURN]        = (uint64_t)(uintptr_t)&llvmir_thunk_return;
+    g_jit_shared_thunks[LLVMIR_TH_CALLER_RETURN] = (uint64_t)(uintptr_t)&llvmir_thunk_caller_return;
+    g_jit_shared_thunks[LLVMIR_TH_RETURN_MISS]   = (uint64_t)(uintptr_t)&llvmir_jit_thunk_return_miss;
+    g_jit_shared_thunks[LLVMIR_TH_PIC_MISS]      = (uint64_t)(uintptr_t)&llvmir_jit_thunk_pic_miss;
+    g_jit_shared_thunks[LLVMIR_TH_SEND_0]        = (uint64_t)(uintptr_t)&llvmir_send_0;
+    g_jit_shared_thunks[LLVMIR_TH_SEND_1]        = (uint64_t)(uintptr_t)&llvmir_send_1;
+    g_jit_shared_thunks[LLVMIR_TH_SEND_2]        = (uint64_t)(uintptr_t)&llvmir_send_2;
+    g_jit_shared_thunks[LLVMIR_TH_SEND_DYN]      = (uint64_t)(uintptr_t)&llvmir_send_dyn;
+    g_jit_shared_thunks[LLVMIR_TH_SEND_SUPER]    = (uint64_t)(uintptr_t)&llvmir_send_super;
+    g_jit_shared_thunks[LLVMIR_TH_CLOSURE_0]     = (uint64_t)(uintptr_t)&llvmir_closure_0;
+    g_jit_shared_thunks[LLVMIR_TH_CLOSURE_1]     = (uint64_t)(uintptr_t)&llvmir_closure_1;
+
+    g_jit_data_used = (uint32_t)((LLVMIR_TH_COUNT * sizeof(uint64_t) + 63U) & ~63U);
+    g_jit_code_used = 0;
+    g_jit_num_methods = 0;
+    for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
+
+    if (!g_jit_stats_registered) {
+        g_jit_stats_registered = 1;
+        const char *env = getenv("LLVMIR_JIT_STATS");
+        if (env && env[0] == '1') {
+            atexit(llvmir_jit_print_stats);
+        }
+    }
+}
+
+static inline uint32_t
+llvmir_retmap_idx(const char *caller_ip)
+{
+    uint64_t v = (uint64_t)(uintptr_t)caller_ip;
+    return (uint32_t)((v ^ (v >> LLVMIR_RETMAP_BITS)) & LLVMIR_RETMAP_MASK);
+}
+
+static inline void
+llvmir_retmap_put(char *caller_ip, void *resume_pc)
+{
+    uint32_t ix = llvmir_retmap_idx(caller_ip);
+    g_jit_ret_map[ix].caller_ip = caller_ip;
+    g_jit_ret_map[ix].resume_pc = resume_pc;
+}
+
+static inline uint32_t
+llvmir_mhash_slot(Oop m)
+{
+    uint64_t h = ((uint64_t)m >> 4) * 11400714819323198485ULL;
+    return (uint32_t)(h >> (64 - 13)) & LLVMIR_JIT_MHASH_MASK;
+}
+
+static LLVMIRJitMethod *
+llvmir_jit_find_method(Oop m)
+{
+    if (!g_jit_num_methods) return NULL;
+    uint32_t ix = llvmir_mhash_slot(m);
+    for (uint32_t step = 0; step < LLVMIR_JIT_MHASH_SIZE; step++) {
+        int32_t idx = g_jit_mhash[(ix + step) & LLVMIR_JIT_MHASH_MASK];
+        if (idx == -1) return NULL;
+        if (idx >= 0 && g_jit_methods[idx].valid && g_jit_methods[idx].method == m) {
+            return &g_jit_methods[idx];
+        }
+    }
+    return NULL;
+}
+
+static void *
+llvmir_jit_lookup_code(Oop m)
+{
+    LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
+    return jm ? (void *)jm->code : NULL;
+}
+
+static void
+llvmir_jit_mhash_insert(Oop m, int32_t idx)
+{
+    uint32_t ix = llvmir_mhash_slot(m);
+    int32_t first_tomb = -1;
+    for (uint32_t step = 0; step < LLVMIR_JIT_MHASH_SIZE; step++) {
+        uint32_t pos = (ix + step) & LLVMIR_JIT_MHASH_MASK;
+        int32_t cur = g_jit_mhash[pos];
+        if (cur == -1) {
+            g_jit_mhash[(first_tomb >= 0) ? (uint32_t)first_tomb : pos] = idx;
+            return;
+        }
+        if (cur == -2 && first_tomb < 0) {
+            first_tomb = (int32_t)pos;
+        } else if (cur >= 0 && g_jit_methods[cur].method == m) {
+            g_jit_mhash[pos] = idx;
+            return;
+        }
+    }
+}
+
+static void
+llvmir_jit_mhash_remove(Oop m)
+{
+    uint32_t ix = llvmir_mhash_slot(m);
+    for (uint32_t step = 0; step < LLVMIR_JIT_MHASH_SIZE; step++) {
+        uint32_t pos = (ix + step) & LLVMIR_JIT_MHASH_MASK;
+        int32_t cur = g_jit_mhash[pos];
+        if (cur == -1) return;
+        if (cur >= 0 && g_jit_methods[cur].method == m) {
+            g_jit_mhash[pos] = -2;
+            return;
+        }
+    }
+}
+
+static inline int
+llvmir_oop_in_newspace(Oop oop)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    usqInt u = (usqInt)oop;
+    return (u >= GIV(memoryMap)->newSpaceStart && u < GIV(memoryMap)->newSpaceEnd);
+}
+
+/* =========================================================================
+ * GC, become:, and Cache Invalidation Hooks (called from interp_llvmir.c)
+ * ========================================================================= */
+static void
+llvmir_jit_flush_all(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!g_jit_code_base) return;
+    g_jit_stat_flushes++;
+    g_jit_code_used = 0;
+    g_jit_data_used = (uint32_t)((LLVMIR_TH_COUNT * sizeof(uint64_t) + 63U) & ~63U);
+    g_jit_num_methods = 0;
+    g_jit_has_newspace_refs = 0;
+    memset(g_jit_ret_map, 0, sizeof(g_jit_ret_map));
+    memset(g_jit_mtbl, 0, sizeof(g_jit_mtbl));
+    memset(g_jit_blk_cnts, 0, sizeof(g_jit_blk_cnts));
+    for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
+    /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache) */
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + 7]) {
+            GIV(methodCache)[i + 7] = 0;
+            ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
+        }
+    }
+}
+
+static void
+llvmir_jit_flush_method(sqInt methodOop)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!g_jit_num_methods) return;
+    Oop m = (Oop)methodOop;
+
+    /* Clear any PIC slot across all compiled methods that targets `m` */
+    for (uint32_t i = 0; i < g_jit_num_methods; i++) {
+        LLVMIRJitMethod *jm = &g_jit_methods[i];
+        if (!jm->valid) continue;
+        for (uint16_t p = 0; p < jm->num_pics; p++) {
+            for (uint32_t w = 0; w < LLVMIR_PIC_WAYS; w++) {
+                if (jm->pics[p].ways[w].callee_method == m) {
+                    jm->pics[p].ways[w].class_tag = 0;
+                    jm->pics[p].ways[w].callee_method = 0;
+                    jm->pics[p].ways[w].target_entry = NULL;
+                }
+            }
+        }
+    }
+
+    /* Clear methodCache JIT entry for `m` */
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
+            GIV(methodCache)[i + 7] = 0;
+            ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
+        }
+    }
+
+    /* Invalidate `m` itself if compiled */
+    LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
+    if (jm) {
+        jm->valid = 0;
+        llvmir_jit_mhash_remove(m);
+        uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
+        if (g_jit_mtbl[mt_ix].method == m) {
+            g_jit_mtbl[mt_ix].method = 0;
+            g_jit_mtbl[mt_ix].code = NULL;
+        }
+        /* Clear ReturnMap entries belonging to `m` */
+        for (uint16_t k = 0; k < jm->num_pcs; k++) {
+            if (jm->pcs[k].is_send) {
+                char *cip = (char *)(uintptr_t)m + jm->pcs[k].bc_off;
+                uint32_t rix = llvmir_retmap_idx(cip);
+                if (g_jit_ret_map[rix].caller_ip == cip) {
+                    g_jit_ret_map[rix].caller_ip = NULL;
+                    g_jit_ret_map[rix].resume_pc = NULL;
+                }
+            }
+        }
+    }
+}
+
+static void
+llvmir_jit_flush_selector(sqInt selectorOop)
+{
+    (void)selectorOop;
+    if (!g_jit_num_methods) return;
+    /* Clear all PIC slots so redefined selectors re-resolve cleanly */
+    for (uint32_t i = 0; i < g_jit_num_methods; i++) {
+        LLVMIRJitMethod *jm = &g_jit_methods[i];
+        if (!jm->valid) continue;
+        for (uint16_t p = 0; p < jm->num_pics; p++) {
+            for (uint32_t w = 0; w < LLVMIR_PIC_WAYS; w++) {
+                jm->pics[p].ways[w].class_tag = 0;
+                jm->pics[p].ways[w].callee_method = 0;
+                jm->pics[p].ways[w].target_entry = NULL;
+            }
+        }
+    }
+}
+
+static void
+llvmir_jit_on_scavenge(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!g_jit_has_newspace_refs) return;
+    g_jit_stat_scav_scans++;
+    usqInt ns_start = GIV(memoryMap)->newSpaceStart;
+    usqInt ns_end   = GIV(memoryMap)->newSpaceEnd;
+    int cleared_any = 0;
+
+    for (uint32_t i = 0; i < g_jit_num_methods; i++) {
+        LLVMIRJitMethod *jm = &g_jit_methods[i];
+        if (!jm->valid) continue;
+        usqInt mo = (usqInt)jm->method;
+        if (jm->in_newspace || (mo >= ns_start && mo < ns_end)) {
+            jm->valid = 0;
+            llvmir_jit_mhash_remove(jm->method);
+            uint32_t mt_ix = (uint32_t)(((uint64_t)jm->method >> 4) & LLVMIR_JIT_MTBL_MASK);
+            if (g_jit_mtbl[mt_ix].method == jm->method) {
+                g_jit_mtbl[mt_ix].method = 0;
+                g_jit_mtbl[mt_ix].code = NULL;
+            }
+            cleared_any = 1;
+            continue;
+        }
+        for (uint16_t p = 0; p < jm->num_pics; p++) {
+            for (uint32_t w = 0; w < LLVMIR_PIC_WAYS; w++) {
+                usqInt cm = (usqInt)jm->pics[p].ways[w].callee_method;
+                if (cm >= ns_start && cm < ns_end) {
+                    jm->pics[p].ways[w].class_tag = 0;
+                    jm->pics[p].ways[w].callee_method = 0;
+                    jm->pics[p].ways[w].target_entry = NULL;
+                }
+            }
+        }
+    }
+    if (cleared_any) {
+        /* Only clear ReturnMap entries whose caller_ip was in NewSpace;
+         * OldSpace JITted methods keep all their ReturnMap entries hot! */
+        for (uint32_t r = 0; r < LLVMIR_RETMAP_SIZE; r++) {
+            usqInt cip = (usqInt)(uintptr_t)g_jit_ret_map[r].caller_ip;
+            if (cip >= ns_start && cip < ns_end) {
+                g_jit_ret_map[r].caller_ip = NULL;
+                g_jit_ret_map[r].resume_pc = NULL;
+            }
+        }
+    }
+    g_jit_has_newspace_refs = 0;
+}
+
+/* =========================================================================
+ * Stencil Lookup Helpers (FP-offset temp slots, returns, etc.)
+ * ========================================================================= */
+static int
+llvmir_fp_off_index(int32_t fp_off)
+{
+    switch (fp_off) {
+    case  16: return 0;  case  24: return 1;  case  32: return 2;  case  40: return 3;
+    case -40: return 4;  case -48: return 5;  case -56: return 6;  case -64: return 7;
+    case -72: return 8;  case -80: return 9;  case -88: return 10; case -96: return 11;
+    default:  return -1;
+    }
+}
+
+static inline int32_t
+llvmir_temp_fp_off(uint32_t idx, uint32_t num_args)
+{
+    if (idx < num_args) {
+        return 8 + (int32_t)(num_args - idx) * 8;
+    }
+    return -40 + (int32_t)(num_args - idx) * 8;
+}
+
+static uint16_t
+llvmir_stencil_push_temp(int32_t fp_off, uint8_t s)
+{
+    static const uint16_t s0[12] = {
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_P16_S0, ST_X86_64_STENCIL_PUSH_TEMP_FP_P24_S0,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_P32_S0, ST_X86_64_STENCIL_PUSH_TEMP_FP_P40_S0,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M40_S0, ST_X86_64_STENCIL_PUSH_TEMP_FP_M48_S0,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M56_S0, ST_X86_64_STENCIL_PUSH_TEMP_FP_M64_S0,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M72_S0, ST_X86_64_STENCIL_PUSH_TEMP_FP_M80_S0,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M88_S0, ST_X86_64_STENCIL_PUSH_TEMP_FP_M96_S0,
+    };
+    static const uint16_t s1[12] = {
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_P16_S1, ST_X86_64_STENCIL_PUSH_TEMP_FP_P24_S1,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_P32_S1, ST_X86_64_STENCIL_PUSH_TEMP_FP_P40_S1,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M40_S1, ST_X86_64_STENCIL_PUSH_TEMP_FP_M48_S1,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M56_S1, ST_X86_64_STENCIL_PUSH_TEMP_FP_M64_S1,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M72_S1, ST_X86_64_STENCIL_PUSH_TEMP_FP_M80_S1,
+        ST_X86_64_STENCIL_PUSH_TEMP_FP_M88_S1, ST_X86_64_STENCIL_PUSH_TEMP_FP_M96_S1,
+    };
+    int k = llvmir_fp_off_index(fp_off);
+    if (k >= 0) return s ? s1[k] : s0[k];
+    return s ? ST_X86_64_STENCIL_PUSH_TEMP_FP_ANY_S1 : ST_X86_64_STENCIL_PUSH_TEMP_FP_ANY_S0;
+}
+
+static uint16_t
+llvmir_stencil_pop_store_temp(int32_t fp_off, uint8_t s)
+{
+    static const uint16_t s0[12] = {
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P16_S0, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P24_S0,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P32_S0, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P40_S0,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M40_S0, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M48_S0,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M56_S0, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M64_S0,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M72_S0, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M80_S0,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M88_S0, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M96_S0,
+    };
+    static const uint16_t s1[12] = {
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P16_S1, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P24_S1,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P32_S1, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_P40_S1,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M40_S1, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M48_S1,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M56_S1, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M64_S1,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M72_S1, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M80_S1,
+        ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M88_S1, ST_X86_64_STENCIL_POP_STORE_TEMP_FP_M96_S1,
+    };
+    int k = llvmir_fp_off_index(fp_off);
+    if (k >= 0) return s ? s1[k] : s0[k];
+    return s ? ST_X86_64_STENCIL_POP_STORE_TEMP_FP_ANY_S1 : ST_X86_64_STENCIL_POP_STORE_TEMP_FP_ANY_S0;
+}
+
+static uint16_t
+llvmir_stencil_store_temp(int32_t fp_off, uint8_t s)
+{
+    static const uint16_t s0[12] = {
+        ST_X86_64_STENCIL_STORE_TEMP_FP_P16_S0, ST_X86_64_STENCIL_STORE_TEMP_FP_P24_S0,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_P32_S0, ST_X86_64_STENCIL_STORE_TEMP_FP_P40_S0,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M40_S0, ST_X86_64_STENCIL_STORE_TEMP_FP_M48_S0,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M56_S0, ST_X86_64_STENCIL_STORE_TEMP_FP_M64_S0,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M72_S0, ST_X86_64_STENCIL_STORE_TEMP_FP_M80_S0,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M88_S0, ST_X86_64_STENCIL_STORE_TEMP_FP_M96_S0,
+    };
+    static const uint16_t s1[12] = {
+        ST_X86_64_STENCIL_STORE_TEMP_FP_P16_S1, ST_X86_64_STENCIL_STORE_TEMP_FP_P24_S1,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_P32_S1, ST_X86_64_STENCIL_STORE_TEMP_FP_P40_S1,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M40_S1, ST_X86_64_STENCIL_STORE_TEMP_FP_M48_S1,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M56_S1, ST_X86_64_STENCIL_STORE_TEMP_FP_M64_S1,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M72_S1, ST_X86_64_STENCIL_STORE_TEMP_FP_M80_S1,
+        ST_X86_64_STENCIL_STORE_TEMP_FP_M88_S1, ST_X86_64_STENCIL_STORE_TEMP_FP_M96_S1,
+    };
+    int k = llvmir_fp_off_index(fp_off);
+    if (k >= 0) return s ? s1[k] : s0[k];
+    return s ? ST_X86_64_STENCIL_STORE_TEMP_FP_ANY_S1 : ST_X86_64_STENCIL_STORE_TEMP_FP_ANY_S0;
+}
+
+static uint16_t
+llvmir_stencil_return(uint8_t op, uint32_t na, uint8_t s)
+{
+    /* op: 88..94 */
+    static const uint16_t tbl[7][4][2] = {
+        { { ST_X86_64_STENCIL_RETURN_RCVR_NA0_S0,      ST_X86_64_STENCIL_RETURN_RCVR_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_RCVR_NA1_S0,      ST_X86_64_STENCIL_RETURN_RCVR_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_RCVR_NA2_S0,      ST_X86_64_STENCIL_RETURN_RCVR_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_RCVR_NAN_S0,      ST_X86_64_STENCIL_RETURN_RCVR_NAN_S1 } },
+        { { ST_X86_64_STENCIL_RETURN_TRUE_NA0_S0,      ST_X86_64_STENCIL_RETURN_TRUE_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_TRUE_NA1_S0,      ST_X86_64_STENCIL_RETURN_TRUE_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_TRUE_NA2_S0,      ST_X86_64_STENCIL_RETURN_TRUE_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_TRUE_NAN_S0,      ST_X86_64_STENCIL_RETURN_TRUE_NAN_S1 } },
+        { { ST_X86_64_STENCIL_RETURN_FALSE_NA0_S0,     ST_X86_64_STENCIL_RETURN_FALSE_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_FALSE_NA1_S0,     ST_X86_64_STENCIL_RETURN_FALSE_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_FALSE_NA2_S0,     ST_X86_64_STENCIL_RETURN_FALSE_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_FALSE_NAN_S0,     ST_X86_64_STENCIL_RETURN_FALSE_NAN_S1 } },
+        { { ST_X86_64_STENCIL_RETURN_NIL_NA0_S0,       ST_X86_64_STENCIL_RETURN_NIL_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_NIL_NA1_S0,       ST_X86_64_STENCIL_RETURN_NIL_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_NIL_NA2_S0,       ST_X86_64_STENCIL_RETURN_NIL_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_NIL_NAN_S0,       ST_X86_64_STENCIL_RETURN_NIL_NAN_S1 } },
+        { { ST_X86_64_STENCIL_RETURN_TOP_NA0_S0,       ST_X86_64_STENCIL_RETURN_TOP_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_TOP_NA1_S0,       ST_X86_64_STENCIL_RETURN_TOP_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_TOP_NA2_S0,       ST_X86_64_STENCIL_RETURN_TOP_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_TOP_NAN_S0,       ST_X86_64_STENCIL_RETURN_TOP_NAN_S1 } },
+        { { ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NA0_S0, ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NA1_S0, ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NA2_S0, ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NAN_S0, ST_X86_64_STENCIL_RETURN_NIL_BLOCK_NAN_S1 } },
+        { { ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NA0_S0, ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NA0_S1 },
+          { ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NA1_S0, ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NA1_S1 },
+          { ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NA2_S0, ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NA2_S1 },
+          { ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NAN_S0, ST_X86_64_STENCIL_RETURN_TOP_BLOCK_NAN_S1 } },
+    };
+    uint32_t na_i = (na <= 2U) ? na : 3U;
+    return tbl[op - 88U][na_i][s ? 1U : 0U];
+}
+
+/* =========================================================================
+ * SistaV1 Bytecode Decoder + Superinstruction Fusion + Copy-and-Patch Stitcher
+ * ========================================================================= */
+typedef struct {
+    uint16_t pc;             /* offset from bc_start */
+    uint16_t byte_len;
+    uint16_t target_pc;      /* offset from bc_start (if has_target) */
+    uint16_t stencil_id;
+    uint8_t  has_target;
+    uint8_t  is_uncond_jump;
+    uint8_t  is_back_jump;
+    uint8_t  is_return;
+    uint8_t  is_send;
+    uint8_t  uses_pic;
+    uint8_t  in_tos;
+    uint8_t  out_tos;
+    uint8_t  need_post_flush;
+    uint8_t  is_cold_fallback;
+    int32_t  imm0;
+    int32_t  imm1;
+    uint32_t lit_off;        /* byte offset into method, or special selector index */
+    uint16_t pic_idx;
+    uint32_t code_off;
+    uint32_t code_end;       /* right after main stencil (before optional post_flush) */
+    uint32_t total_end;      /* after optional post_flush */
+} LLVMIRJitInsn;
+
+static inline uint32_t
+llvmir_sista_op_len(uint8_t op)
+{
+    if (op < 224U) return 1U;
+    if (op < 248U) return 2U;
+    return 3U;
+}
+
+/* Decode a conditional jump starting at `jpc` (not a jump target).
+ * Returns 1 if jumpFalse, 2 if jumpTrue, 0 otherwise. */
+static int
+llvmir_decode_cond_jump(const uint8_t *bc, uint32_t bc_len, uint32_t jpc,
+                        uint32_t *out_len, int32_t *out_delta)
+{
+    if (jpc >= bc_len) return 0;
+    uint8_t op = bc[jpc];
+    if (op >= 184U && op <= 191U) {
+        *out_len = 1U;
+        *out_delta = (int32_t)(op - 184U) + 1;
+        return 2; /* jumpTrue */
+    }
+    if (op >= 192U && op <= 199U) {
+        *out_len = 1U;
+        *out_delta = (int32_t)(op - 192U) + 1;
+        return 1; /* jumpFalse */
+    }
+    if (op == 238U && jpc + 1U < bc_len) {
+        *out_len = 2U;
+        *out_delta = (int32_t)bc[jpc + 1U];
+        return 2; /* jumpTrue */
+    }
+    if (op == 239U && jpc + 1U < bc_len) {
+        *out_len = 2U;
+        *out_delta = (int32_t)bc[jpc + 1U];
+        return 1; /* jumpFalse */
+    }
+    if (op == 225U && jpc + 3U < bc_len && (bc[jpc + 2U] == 238U || bc[jpc + 2U] == 239U)) {
+        *out_len = 4U;
+        *out_delta = (int32_t)bc[jpc + 3U] + ((int32_t)(int8_t)bc[jpc + 1U] * 256);
+        return (bc[jpc + 2U] == 238U) ? 2 : 1;
+    }
+    return 0;
+}
+
+/* Try to read a compile-time constant SmallInteger pushed by bytecode at `pc`,
+ * whose tagged oop and shifted delta fit in int32_t. */
+static int
+llvmir_decode_const_smi(Oop method, uint32_t num_lits, const uint8_t *bc, uint32_t bc_len, uint32_t pc,
+                        uint32_t *out_len, Oop *out_smi)
+{
+    uint8_t op = bc[pc];
+    if (op == 80U) { *out_len = 1U; *out_smi = SMI_FROM(0); return 1; }
+    if (op == 81U) { *out_len = 1U; *out_smi = SMI_FROM(1); return 1; }
+    if (op == 232U && pc + 1U < bc_len) {
+        *out_len = 2U;
+        *out_smi = SMI_FROM((int64_t)bc[pc + 1U]);
+        return 1;
+    }
+    if (op >= 32U && op <= 63U && (op - 32U) < num_lits) {
+        Oop lit = *(Oop *)((char *)(uintptr_t)method + 16U + (size_t)(op - 32U) * 8U);
+        if (OOP_IS_SMI(lit) && lit >= (Oop)INT32_MIN && lit <= (Oop)INT32_MAX) {
+            *out_len = 1U;
+            *out_smi = lit;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const uint8_t *bc, uint32_t bc_len,
+                      uint32_t pc, uint8_t in_tos, const uint8_t *is_target,
+                      LLVMIRJitInsn *ins)
+{
+    memset(ins, 0, sizeof(*ins));
+    ins->pc = (uint16_t)pc;
+    ins->in_tos = in_tos;
+    uint8_t op = bc[pc];
+
+    /* ---------------------------------------------------------------------
+     * 1. Hot Superinstruction Fusion (never merges across a jump target!)
+     * --------------------------------------------------------------------- */
+
+    /* 1a. State-1 FP-temp + arith/compare-branch (`k + prime`, `k <= size ifFalse:`) */
+    if (in_tos == 1U && ((op >= 64U && op <= 75U) || (op == 229U && pc + 1U < bc_len))) {
+        uint32_t tlen = (op == 229U) ? 2U : 1U;
+        uint32_t tidx = (op == 229U) ? (uint32_t)bc[pc + 1U] : (uint32_t)(op - 64U);
+        uint32_t op2_pc = pc + tlen;
+        if (op2_pc < bc_len && !is_target[op2_pc]) {
+            uint8_t op2 = bc[op2_pc];
+            if (op2 == 96U || op2 == 97U) {
+                ins->byte_len = (uint16_t)(tlen + 1U);
+                ins->imm0 = llvmir_temp_fp_off(tidx, num_args);
+                ins->out_tos = 1U;
+                ins->stencil_id = (op2 == 96U)
+                    ? ST_X86_64_STENCIL_FUSED_ADD_TEMP_S1
+                    : ST_X86_64_STENCIL_FUSED_SUB_TEMP_S1;
+                return 1;
+            }
+            if ((op2 == 98U || op2 == 100U) && op2_pc + 1U < bc_len && !is_target[op2_pc + 1U]) {
+                uint32_t jlen = 0; int32_t jdelta = 0;
+                int jkind = llvmir_decode_cond_jump(bc, bc_len, op2_pc + 1U, &jlen, &jdelta);
+                if (jkind == 1) { /* jumpFalse */
+                    int32_t tgt = (int32_t)(op2_pc + 1U + jlen) + jdelta;
+                    if (tgt >= 0 && (uint32_t)tgt < bc_len) {
+                        ins->byte_len = (uint16_t)(tlen + 1U + jlen);
+                        ins->imm0 = llvmir_temp_fp_off(tidx, num_args);
+                        ins->target_pc = (uint16_t)tgt;
+                        ins->has_target = 1U;
+                        ins->out_tos = 0U;
+                        ins->stencil_id = (op2 == 100U)
+                            ? ST_X86_64_STENCIL_FUSED_LE_TEMP_JFALSE_S1
+                            : ST_X86_64_STENCIL_FUSED_LT_TEMP_JFALSE_S1;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 1b. Constant SmallInteger + send +/- or send </<= + jumpFalse */
+    {
+        uint32_t clen = 0;
+        Oop smi = 0;
+        if (llvmir_decode_const_smi(method, num_lits, bc, bc_len, pc, &clen, &smi)) {
+            uint32_t op2_pc = pc + clen;
+            if (op2_pc < bc_len && !is_target[op2_pc]) {
+                uint8_t op2 = bc[op2_pc];
+                if (op2 == 96U || op2 == 97U) {
+                    int64_t raw_delta = (op2 == 96U) ? (smi - 1) : -(smi - 1);
+                    if (raw_delta >= INT32_MIN && raw_delta <= INT32_MAX) {
+                        ins->byte_len = (uint16_t)(clen + 1U);
+                        ins->out_tos = 1U;
+                        ins->imm0 = (int32_t)raw_delta;
+                        if (raw_delta == 8) {
+                            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_FUSED_ADD_ONE_S1 : ST_X86_64_STENCIL_FUSED_ADD_ONE_S0;
+                        } else if (raw_delta == -8) {
+                            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_FUSED_SUB_ONE_S1 : ST_X86_64_STENCIL_FUSED_SUB_ONE_S0;
+                        } else if (raw_delta == -16) {
+                            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_FUSED_SUB_TWO_S1 : ST_X86_64_STENCIL_FUSED_SUB_TWO_S0;
+                        } else {
+                            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_FUSED_ADD_IMM_S1 : ST_X86_64_STENCIL_FUSED_ADD_IMM_S0;
+                        }
+                        return 1;
+                    }
+                }
+                if ((op2 == 98U || op2 == 100U) && op2_pc + 1U < bc_len && !is_target[op2_pc + 1U]) {
+                    uint32_t jlen = 0; int32_t jdelta = 0;
+                    int jkind = llvmir_decode_cond_jump(bc, bc_len, op2_pc + 1U, &jlen, &jdelta);
+                    if (jkind == 1) { /* jumpFalse */
+                        int32_t tgt = (int32_t)(op2_pc + 1U + jlen) + jdelta;
+                        if (tgt >= 0 && (uint32_t)tgt < bc_len) {
+                            ins->byte_len = (uint16_t)(clen + 1U + jlen);
+                            ins->imm0 = (int32_t)smi;
+                            ins->target_pc = (uint16_t)tgt;
+                            ins->has_target = 1U;
+                            ins->out_tos = 0U;
+                            if (op2 == 98U) {
+                                ins->stencil_id = in_tos ? ST_X86_64_STENCIL_FUSED_LT_IMM_JFALSE_S1 : ST_X86_64_STENCIL_FUSED_LT_IMM_JFALSE_S0;
+                            } else {
+                                ins->stencil_id = in_tos ? ST_X86_64_STENCIL_FUSED_LE_IMM_JFALSE_S1 : ST_X86_64_STENCIL_FUSED_LE_IMM_JFALSE_S0;
+                            }
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 1c. Compare (<,>,<=,>=,=,~=,==,~~) + jumpFalse / jumpTrue */
+    if ((op >= 98U && op <= 103U) || op == 118U || op == 120U) {
+        if (pc + 1U < bc_len && !is_target[pc + 1U]) {
+            uint32_t jlen = 0; int32_t jdelta = 0;
+            int jkind = llvmir_decode_cond_jump(bc, bc_len, pc + 1U, &jlen, &jdelta);
+            if (jkind != 0) {
+                int32_t tgt = (int32_t)(pc + 1U + jlen) + jdelta;
+                if (tgt >= 0 && (uint32_t)tgt < bc_len) {
+                    static const uint16_t jf[8][2] = {
+                        { ST_X86_64_STENCIL_FUSED_LT_JFALSE_S0,        ST_X86_64_STENCIL_FUSED_LT_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_GT_JFALSE_S0,        ST_X86_64_STENCIL_FUSED_GT_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_LE_JFALSE_S0,        ST_X86_64_STENCIL_FUSED_LE_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_GE_JFALSE_S0,        ST_X86_64_STENCIL_FUSED_GE_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_EQ_JFALSE_S0,        ST_X86_64_STENCIL_FUSED_EQ_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_NE_JFALSE_S0,        ST_X86_64_STENCIL_FUSED_NE_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_IDENT_JFALSE_S0,     ST_X86_64_STENCIL_FUSED_IDENT_JFALSE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_NOT_IDENT_JFALSE_S0, ST_X86_64_STENCIL_FUSED_NOT_IDENT_JFALSE_S1 },
+                    };
+                    static const uint16_t jt[8][2] = {
+                        { ST_X86_64_STENCIL_FUSED_LT_JTRUE_S0,        ST_X86_64_STENCIL_FUSED_LT_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_GT_JTRUE_S0,        ST_X86_64_STENCIL_FUSED_GT_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_LE_JTRUE_S0,        ST_X86_64_STENCIL_FUSED_LE_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_GE_JTRUE_S0,        ST_X86_64_STENCIL_FUSED_GE_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_EQ_JTRUE_S0,        ST_X86_64_STENCIL_FUSED_EQ_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_NE_JTRUE_S0,        ST_X86_64_STENCIL_FUSED_NE_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_IDENT_JTRUE_S0,     ST_X86_64_STENCIL_FUSED_IDENT_JTRUE_S1 },
+                        { ST_X86_64_STENCIL_FUSED_NOT_IDENT_JTRUE_S0, ST_X86_64_STENCIL_FUSED_NOT_IDENT_JTRUE_S1 },
+                    };
+                    uint32_t ci = (op <= 103U) ? (op - 98U) : (op == 118U ? 6U : 7U);
+                    ins->byte_len = (uint16_t)(1U + jlen);
+                    ins->target_pc = (uint16_t)tgt;
+                    ins->has_target = 1U;
+                    ins->out_tos = 0U;
+                    ins->stencil_id = (jkind == 1) ? jf[ci][in_tos] : jt[ci][in_tos];
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 2. Individual SistaV1 Bytecodes
+     * --------------------------------------------------------------------- */
+    if (op <= 15U) {
+        static const uint16_t s0[16] = {
+            ST_X86_64_STENCIL_PUSH_IVAR_0_S0,  ST_X86_64_STENCIL_PUSH_IVAR_1_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_2_S0,  ST_X86_64_STENCIL_PUSH_IVAR_3_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_4_S0,  ST_X86_64_STENCIL_PUSH_IVAR_5_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_6_S0,  ST_X86_64_STENCIL_PUSH_IVAR_7_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_8_S0,  ST_X86_64_STENCIL_PUSH_IVAR_9_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_10_S0, ST_X86_64_STENCIL_PUSH_IVAR_11_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_12_S0, ST_X86_64_STENCIL_PUSH_IVAR_13_S0,
+            ST_X86_64_STENCIL_PUSH_IVAR_14_S0, ST_X86_64_STENCIL_PUSH_IVAR_15_S0,
+        };
+        static const uint16_t s1[16] = {
+            ST_X86_64_STENCIL_PUSH_IVAR_0_S1,  ST_X86_64_STENCIL_PUSH_IVAR_1_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_2_S1,  ST_X86_64_STENCIL_PUSH_IVAR_3_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_4_S1,  ST_X86_64_STENCIL_PUSH_IVAR_5_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_6_S1,  ST_X86_64_STENCIL_PUSH_IVAR_7_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_8_S1,  ST_X86_64_STENCIL_PUSH_IVAR_9_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_10_S1, ST_X86_64_STENCIL_PUSH_IVAR_11_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_12_S1, ST_X86_64_STENCIL_PUSH_IVAR_13_S1,
+            ST_X86_64_STENCIL_PUSH_IVAR_14_S1, ST_X86_64_STENCIL_PUSH_IVAR_15_S1,
+        };
+        ins->byte_len = 1U; ins->out_tos = 1U;
+        ins->stencil_id = in_tos ? s1[op] : s0[op];
+        return 1;
+    }
+    if (op <= 31U) {
+        static const uint16_t s0[8] = {
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_0_S0, ST_X86_64_STENCIL_PUSH_LIT_VAR_1_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_2_S0, ST_X86_64_STENCIL_PUSH_LIT_VAR_3_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_4_S0, ST_X86_64_STENCIL_PUSH_LIT_VAR_5_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_6_S0, ST_X86_64_STENCIL_PUSH_LIT_VAR_7_S0,
+        };
+        static const uint16_t s1[8] = {
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_0_S1, ST_X86_64_STENCIL_PUSH_LIT_VAR_1_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_2_S1, ST_X86_64_STENCIL_PUSH_LIT_VAR_3_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_4_S1, ST_X86_64_STENCIL_PUSH_LIT_VAR_5_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_VAR_6_S1, ST_X86_64_STENCIL_PUSH_LIT_VAR_7_S1,
+        };
+        uint32_t k = op - 16U;
+        ins->byte_len = 1U; ins->out_tos = 1U;
+        if (k < 8U) {
+            ins->stencil_id = in_tos ? s1[k] : s0[k];
+        } else {
+            ins->imm0 = (int32_t)k;
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_LIT_VAR_U8_S1 : ST_X86_64_STENCIL_PUSH_LIT_VAR_U8_S0;
+        }
+        return 1;
+    }
+    if (op <= 63U) {
+        static const uint16_t s0[16] = {
+            ST_X86_64_STENCIL_PUSH_LIT_0_S0,  ST_X86_64_STENCIL_PUSH_LIT_1_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_2_S0,  ST_X86_64_STENCIL_PUSH_LIT_3_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_4_S0,  ST_X86_64_STENCIL_PUSH_LIT_5_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_6_S0,  ST_X86_64_STENCIL_PUSH_LIT_7_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_8_S0,  ST_X86_64_STENCIL_PUSH_LIT_9_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_10_S0, ST_X86_64_STENCIL_PUSH_LIT_11_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_12_S0, ST_X86_64_STENCIL_PUSH_LIT_13_S0,
+            ST_X86_64_STENCIL_PUSH_LIT_14_S0, ST_X86_64_STENCIL_PUSH_LIT_15_S0,
+        };
+        static const uint16_t s1[16] = {
+            ST_X86_64_STENCIL_PUSH_LIT_0_S1,  ST_X86_64_STENCIL_PUSH_LIT_1_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_2_S1,  ST_X86_64_STENCIL_PUSH_LIT_3_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_4_S1,  ST_X86_64_STENCIL_PUSH_LIT_5_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_6_S1,  ST_X86_64_STENCIL_PUSH_LIT_7_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_8_S1,  ST_X86_64_STENCIL_PUSH_LIT_9_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_10_S1, ST_X86_64_STENCIL_PUSH_LIT_11_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_12_S1, ST_X86_64_STENCIL_PUSH_LIT_13_S1,
+            ST_X86_64_STENCIL_PUSH_LIT_14_S1, ST_X86_64_STENCIL_PUSH_LIT_15_S1,
+        };
+        uint32_t k = op - 32U;
+        ins->byte_len = 1U; ins->out_tos = 1U;
+        if (k < 16U) {
+            ins->stencil_id = in_tos ? s1[k] : s0[k];
+        } else {
+            ins->imm0 = (int32_t)k;
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_LIT_U8_S1 : ST_X86_64_STENCIL_PUSH_LIT_U8_S0;
+        }
+        return 1;
+    }
+    if (op <= 75U) {
+        int32_t fp_off = llvmir_temp_fp_off(op - 64U, num_args);
+        ins->byte_len = 1U; ins->out_tos = 1U; ins->imm0 = fp_off;
+        ins->stencil_id = llvmir_stencil_push_temp(fp_off, in_tos);
+        return 1;
+    }
+
+    switch (op) {
+    case 76: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_RCVR_S1 : ST_X86_64_STENCIL_PUSH_RCVR_S0; return 1;
+    case 77: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_TRUE_S1 : ST_X86_64_STENCIL_PUSH_TRUE_S0; return 1;
+    case 78: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_FALSE_S1 : ST_X86_64_STENCIL_PUSH_FALSE_S0; return 1;
+    case 79: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_NIL_S1 : ST_X86_64_STENCIL_PUSH_NIL_S0; return 1;
+    case 80: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_ZERO_S1 : ST_X86_64_STENCIL_PUSH_ZERO_S0; return 1;
+    case 81: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_ONE_S1 : ST_X86_64_STENCIL_PUSH_ONE_S0; return 1;
+    case 82: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_THIS_CONTEXT_S1 : ST_X86_64_STENCIL_PUSH_THIS_CONTEXT_S0; return 1;
+    case 83: ins->byte_len = 1; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_DUP_S1 : ST_X86_64_STENCIL_DUP_S0; return 1;
+
+    case 88: case 89: case 90: case 91: case 92: case 93: case 94:
+        ins->byte_len = 1; ins->is_return = 1; ins->out_tos = 0;
+        ins->stencil_id = llvmir_stencil_return(op, num_args, in_tos);
+        return 1;
+    case 95:
+        ins->byte_len = 1; ins->out_tos = in_tos;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_EXT_NOP_S1 : ST_X86_64_STENCIL_EXT_NOP_S0;
+        return 1;
+
+    case 96:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_ADD_S1 : ST_X86_64_STENCIL_SEND_ADD_S0; return 1;
+    case 97:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_SUB_S1 : ST_X86_64_STENCIL_SEND_SUB_S0; return 1;
+    case 98:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_LT_S1 : ST_X86_64_STENCIL_SEND_LT_S0; return 1;
+    case 99:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_GT_S1 : ST_X86_64_STENCIL_SEND_GT_S0; return 1;
+    case 100: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_LE_S1 : ST_X86_64_STENCIL_SEND_LE_S0; return 1;
+    case 101: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_GE_S1 : ST_X86_64_STENCIL_SEND_GE_S0; return 1;
+    case 102: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_EQ_S1 : ST_X86_64_STENCIL_SEND_EQ_S0; return 1;
+    case 103: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_NE_S1 : ST_X86_64_STENCIL_SEND_NE_S0; return 1;
+    case 104: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_MUL_S1 : ST_X86_64_STENCIL_SEND_MUL_S0; return 1;
+    case 105: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_DIV_S1 : ST_X86_64_STENCIL_SEND_DIV_S0; return 1;
+    case 106: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_MOD_S1 : ST_X86_64_STENCIL_SEND_MOD_S0; return 1;
+    case 108: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_BITSHIFT_S1 : ST_X86_64_STENCIL_SEND_BITSHIFT_S0; return 1;
+    case 109: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_INTDIV_S1 : ST_X86_64_STENCIL_SEND_INTDIV_S0; return 1;
+    case 110: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_BITAND_S1 : ST_X86_64_STENCIL_SEND_BITAND_S0; return 1;
+    case 111: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_BITOR_S1 : ST_X86_64_STENCIL_SEND_BITOR_S0; return 1;
+    case 112: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_AT_S1 : ST_X86_64_STENCIL_SEND_AT_S0; return 1;
+    case 113: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_AT_PUT_S1 : ST_X86_64_STENCIL_SEND_AT_PUT_S0; return 1;
+    case 114: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_SIZE_S1 : ST_X86_64_STENCIL_SEND_SIZE_S0; return 1;
+    case 118: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_IDENTICAL_S1 : ST_X86_64_STENCIL_SEND_IDENTICAL_S0; return 1;
+    case 119: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_CLASS_S1 : ST_X86_64_STENCIL_SEND_CLASS_S0; return 1;
+    case 120: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_NOT_IDENTICAL_S1 : ST_X86_64_STENCIL_SEND_NOT_IDENTICAL_S0; return 1;
+    case 121: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_VALUE_0_S1 : ST_X86_64_STENCIL_SEND_VALUE_0_S0; return 1;
+    case 122: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_VALUE_1_S1 : ST_X86_64_STENCIL_SEND_VALUE_1_S0; return 1;
+
+    /* Special selector sends (107, 115..117, 123..127) -> 2-way PIC! */
+    case 107: case 115: case 116: case 117:
+    case 123: case 124: case 125: case 126: case 127: {
+        DECL_MAYBE_SQ_GLOBAL_STRUCT;
+        uint32_t sp_idx = op - 96U;
+        Oop spls = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8U + SpecialSelectors * 8U));
+        uint32_t na = (uint32_t)(*(Oop *)((char *)(uintptr_t)spls + 16U + (size_t)sp_idx * 16U) >> 3);
+        ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
+        ins->lit_off = sp_idx;
+        if (na == 0U) {
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_SPECIAL_0_S1 : ST_X86_64_STENCIL_SEND_PIC_SPECIAL_0_S0;
+        } else if (na == 1U) {
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_SPECIAL_1_S1 : ST_X86_64_STENCIL_SEND_PIC_SPECIAL_1_S0;
+        } else if (na == 2U) {
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_SPECIAL_2_S1 : ST_X86_64_STENCIL_SEND_PIC_SPECIAL_2_S0;
+        } else {
+            ins->uses_pic = 0; ins->is_cold_fallback = 1; ins->out_tos = 0;
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JIT_COLD_FALLBACK_S1 : ST_X86_64_STENCIL_JIT_COLD_FALLBACK_S0;
+        }
+        return 1;
+    }
+
+    case 216:
+        ins->byte_len = 1; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_POP_S1 : ST_X86_64_STENCIL_POP_S0;
+        return 1;
+
+    /* Extended 2-byte and 3-byte bytecodes */
+    case 225: /* extB */
+        if (pc + 3U < bc_len && bc[pc + 2U] == 237U) {
+            int32_t delta = (int32_t)bc[pc + 3U] + ((int32_t)(int8_t)bc[pc + 1U] * 256);
+            int32_t tgt = (int32_t)(pc + 4U) + delta;
+            if (tgt < 0 || (uint32_t)tgt >= bc_len) return 0;
+            ins->byte_len = 4; ins->has_target = 1; ins->is_uncond_jump = 1;
+            ins->target_pc = (uint16_t)tgt;
+            if (delta < 0) {
+                ins->is_back_jump = 1;
+                ins->out_tos = 0;
+                ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_BACK_FLUSH_S1 : ST_X86_64_STENCIL_JUMP_BACK_S0;
+            } else {
+                ins->out_tos = in_tos;
+                ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_FWD_S1 : ST_X86_64_STENCIL_JUMP_FWD_S0;
+            }
+            return 1;
+        }
+        if (pc + 3U < bc_len && (bc[pc + 2U] == 238U || bc[pc + 2U] == 239U)) {
+            int32_t delta = (int32_t)bc[pc + 3U] + ((int32_t)(int8_t)bc[pc + 1U] * 256);
+            int32_t tgt = (int32_t)(pc + 4U) + delta;
+            if (tgt < 0 || (uint32_t)tgt >= bc_len) return 0;
+            ins->byte_len = 4; ins->has_target = 1; ins->target_pc = (uint16_t)tgt;
+            ins->out_tos = 0;
+            ins->stencil_id = (bc[pc + 2U] == 238U)
+                ? (in_tos ? ST_X86_64_STENCIL_JUMP_TRUE_S1 : ST_X86_64_STENCIL_JUMP_TRUE_S0)
+                : (in_tos ? ST_X86_64_STENCIL_JUMP_FALSE_S1 : ST_X86_64_STENCIL_JUMP_FALSE_S0);
+            return 1;
+        }
+        if (pc + 3U < bc_len && bc[pc + 2U] == 232U) {
+            int32_t val = (int32_t)bc[pc + 3U] + ((int32_t)(int8_t)bc[pc + 1U] * 256);
+            ins->byte_len = 4; ins->out_tos = 1;
+            ins->imm0 = (int32_t)SMI_FROM((int64_t)val);
+            ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_SMI_IMM_S1 : ST_X86_64_STENCIL_PUSH_SMI_IMM_S0;
+            return 1;
+        }
+        return 0; /* Multi-extB or rare extended op: let Pass 1 run this method */
+
+    case 226: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_IVAR_U8_S1 : ST_X86_64_STENCIL_PUSH_IVAR_U8_S0; return 1;
+    case 227: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_LIT_VAR_U8_S1 : ST_X86_64_STENCIL_PUSH_LIT_VAR_U8_S0; return 1;
+    case 228: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_LIT_U8_S1 : ST_X86_64_STENCIL_PUSH_LIT_U8_S0; return 1;
+    case 229: {
+        int32_t fp_off = llvmir_temp_fp_off(bc[pc + 1], num_args);
+        ins->byte_len = 2; ins->imm0 = fp_off; ins->out_tos = 1;
+        ins->stencil_id = llvmir_stencil_push_temp(fp_off, in_tos);
+        return 1;
+    }
+    case 231: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_NEW_ARRAY_S1 : ST_X86_64_STENCIL_PUSH_NEW_ARRAY_S0; return 1;
+    case 232: ins->byte_len = 2; ins->imm0 = (int32_t)SMI_FROM((int64_t)bc[pc + 1]); ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_SMI_IMM_S1 : ST_X86_64_STENCIL_PUSH_SMI_IMM_S0; return 1;
+    case 233: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_CHAR_U8_S1 : ST_X86_64_STENCIL_PUSH_CHAR_U8_S0; return 1;
+    case 234: {
+        uint8_t b = bc[pc + 1];
+        uint32_t lidx = b >> 3;
+        uint32_t na = b & 7U;
+        ins->byte_len = 2; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
+        ins->lit_off = 16U + lidx * 8U;
+        ins->imm0 = (int32_t)na;
+        if (na == 0U) ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_0_S1 : ST_X86_64_STENCIL_SEND_PIC_0_S0;
+        else if (na == 1U) ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_1_S1 : ST_X86_64_STENCIL_SEND_PIC_1_S0;
+        else if (na == 2U) ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_2_S1 : ST_X86_64_STENCIL_SEND_PIC_2_S0;
+        else ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_N_S1 : ST_X86_64_STENCIL_SEND_PIC_N_S0;
+        return 1;
+    }
+    case 235:
+        ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->is_send = 1;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_SUPER_EXT_S1 : ST_X86_64_STENCIL_SEND_SUPER_EXT_S0;
+        return 1;
+    case 237: {
+        uint32_t tgt = pc + 2U + bc[pc + 1];
+        if (tgt >= bc_len) return 0;
+        ins->byte_len = 2; ins->has_target = 1; ins->is_uncond_jump = 1;
+        ins->target_pc = (uint16_t)tgt; ins->out_tos = in_tos;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_FWD_S1 : ST_X86_64_STENCIL_JUMP_FWD_S0;
+        return 1;
+    }
+    case 238: {
+        uint32_t tgt = pc + 2U + bc[pc + 1];
+        if (tgt >= bc_len) return 0;
+        ins->byte_len = 2; ins->has_target = 1; ins->target_pc = (uint16_t)tgt; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_TRUE_S1 : ST_X86_64_STENCIL_JUMP_TRUE_S0;
+        return 1;
+    }
+    case 239: {
+        uint32_t tgt = pc + 2U + bc[pc + 1];
+        if (tgt >= bc_len) return 0;
+        ins->byte_len = 2; ins->has_target = 1; ins->target_pc = (uint16_t)tgt; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_FALSE_S1 : ST_X86_64_STENCIL_JUMP_FALSE_S0;
+        return 1;
+    }
+    case 240: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 0; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_POP_STORE_IVAR_U8_S1 : ST_X86_64_STENCIL_POP_STORE_IVAR_U8_S0; return 1;
+    case 242: {
+        int32_t fp_off = llvmir_temp_fp_off(bc[pc + 1], num_args);
+        ins->byte_len = 2; ins->imm0 = fp_off; ins->out_tos = 0;
+        ins->stencil_id = llvmir_stencil_pop_store_temp(fp_off, in_tos);
+        return 1;
+    }
+    case 243: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = in_tos; ins->stencil_id = in_tos ? ST_X86_64_STENCIL_STORE_IVAR_U8_S1 : ST_X86_64_STENCIL_STORE_IVAR_U8_S0; return 1;
+    case 245: {
+        int32_t fp_off = llvmir_temp_fp_off(bc[pc + 1], num_args);
+        ins->byte_len = 2; ins->imm0 = fp_off; ins->out_tos = in_tos;
+        ins->stencil_id = llvmir_stencil_store_temp(fp_off, in_tos);
+        return 1;
+    }
+    case 249:
+        ins->byte_len = 3; ins->imm0 = bc[pc + 1]; ins->imm1 = bc[pc + 2]; ins->out_tos = 1;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_FULL_CLOSURE_S1 : ST_X86_64_STENCIL_PUSH_FULL_CLOSURE_S0;
+        return 1;
+    case 251:
+        ins->byte_len = 3; ins->imm0 = bc[pc + 1]; ins->imm1 = bc[pc + 2]; ins->out_tos = 1;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_PUSH_REMOTE_TEMP_S1 : ST_X86_64_STENCIL_PUSH_REMOTE_TEMP_S0;
+        return 1;
+    case 252:
+        ins->byte_len = 3; ins->imm0 = bc[pc + 1]; ins->imm1 = bc[pc + 2]; ins->out_tos = in_tos;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_STORE_REMOTE_TEMP_S1 : ST_X86_64_STENCIL_STORE_REMOTE_TEMP_S0;
+        return 1;
+    case 253:
+        ins->byte_len = 3; ins->imm0 = bc[pc + 1]; ins->imm1 = bc[pc + 2]; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_POP_STORE_REMOTE_TEMP_S1 : ST_X86_64_STENCIL_POP_STORE_REMOTE_TEMP_S0;
+        return 1;
+    default:
+        break;
+    }
+
+    /* Literal sends 128..175 -> 2-way PIC! */
+    if (op >= 128U && op <= 175U) {
+        uint32_t na = (op - 128U) >> 4;
+        uint32_t lidx = op & 15U;
+        ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
+        ins->lit_off = 16U + lidx * 8U;
+        if (na == 0U) ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_0_S1 : ST_X86_64_STENCIL_SEND_PIC_0_S0;
+        else if (na == 1U) ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_1_S1 : ST_X86_64_STENCIL_SEND_PIC_1_S0;
+        else ins->stencil_id = in_tos ? ST_X86_64_STENCIL_SEND_PIC_2_S1 : ST_X86_64_STENCIL_SEND_PIC_2_S0;
+        return 1;
+    }
+    /* Short jumps 176..199 */
+    if (op >= 176U && op <= 183U) {
+        uint32_t tgt = pc + 1U + (op - 176U) + 1U;
+        if (tgt >= bc_len) return 0;
+        ins->byte_len = 1; ins->has_target = 1; ins->is_uncond_jump = 1;
+        ins->target_pc = (uint16_t)tgt; ins->out_tos = in_tos;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_FWD_S1 : ST_X86_64_STENCIL_JUMP_FWD_S0;
+        return 1;
+    }
+    if (op >= 184U && op <= 191U) {
+        uint32_t tgt = pc + 1U + (op - 184U) + 1U;
+        if (tgt >= bc_len) return 0;
+        ins->byte_len = 1; ins->has_target = 1; ins->target_pc = (uint16_t)tgt; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_TRUE_S1 : ST_X86_64_STENCIL_JUMP_TRUE_S0;
+        return 1;
+    }
+    if (op >= 192U && op <= 199U) {
+        uint32_t tgt = pc + 1U + (op - 192U) + 1U;
+        if (tgt >= bc_len) return 0;
+        ins->byte_len = 1; ins->has_target = 1; ins->target_pc = (uint16_t)tgt; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JUMP_FALSE_S1 : ST_X86_64_STENCIL_JUMP_FALSE_S0;
+        return 1;
+    }
+    /* Short popStoreIvar 200..207 */
+    if (op >= 200U && op <= 207U) {
+        static const uint16_t s0[8] = {
+            ST_X86_64_STENCIL_POP_STORE_IVAR_0_S0, ST_X86_64_STENCIL_POP_STORE_IVAR_1_S0,
+            ST_X86_64_STENCIL_POP_STORE_IVAR_2_S0, ST_X86_64_STENCIL_POP_STORE_IVAR_3_S0,
+            ST_X86_64_STENCIL_POP_STORE_IVAR_4_S0, ST_X86_64_STENCIL_POP_STORE_IVAR_5_S0,
+            ST_X86_64_STENCIL_POP_STORE_IVAR_6_S0, ST_X86_64_STENCIL_POP_STORE_IVAR_7_S0,
+        };
+        static const uint16_t s1[8] = {
+            ST_X86_64_STENCIL_POP_STORE_IVAR_0_S1, ST_X86_64_STENCIL_POP_STORE_IVAR_1_S1,
+            ST_X86_64_STENCIL_POP_STORE_IVAR_2_S1, ST_X86_64_STENCIL_POP_STORE_IVAR_3_S1,
+            ST_X86_64_STENCIL_POP_STORE_IVAR_4_S1, ST_X86_64_STENCIL_POP_STORE_IVAR_5_S1,
+            ST_X86_64_STENCIL_POP_STORE_IVAR_6_S1, ST_X86_64_STENCIL_POP_STORE_IVAR_7_S1,
+        };
+        ins->byte_len = 1; ins->out_tos = 0;
+        ins->stencil_id = in_tos ? s1[op - 200U] : s0[op - 200U];
+        return 1;
+    }
+    /* Short popStoreTemp 208..215 */
+    if (op >= 208U && op <= 215U) {
+        int32_t fp_off = llvmir_temp_fp_off(op - 208U, num_args);
+        ins->byte_len = 1; ins->imm0 = fp_off; ins->out_tos = 0;
+        ins->stencil_id = llvmir_stencil_pop_store_temp(fp_off, in_tos);
+        return 1;
+    }
+
+    /* Cold non-jump bytecodes (e.g. popStoreLitVar 241, storeLitVar 244):
+     * emit cold fallback stencil to Pass 1 so the rest of the method still compiles! */
+    if (op == 241U || op == 244U) {
+        ins->byte_len = 2;
+        ins->out_tos = 0;
+        ins->is_cold_fallback = 1;
+        ins->stencil_id = in_tos ? ST_X86_64_STENCIL_JIT_COLD_FALLBACK_S1 : ST_X86_64_STENCIL_JIT_COLD_FALLBACK_S0;
+        return 1;
+    }
+
+    return 0; /* Unsupported/extended bytecode (e.g. extA, callPrimitive) -> run in Pass 1 */
+}
+
+/* Allocate aligned bytes from the RW data slab */
+static void *
+llvmir_data_alloc(uint32_t bytes, uint32_t align)
+{
+    uint32_t off = (g_jit_data_used + (align - 1U)) & ~(align - 1U);
+    if (off + bytes > LLVMIR_JIT_DATA_BYTES) return NULL;
+    g_jit_data_used = off + bytes;
+    return g_jit_data_base + off;
+}
+
+static uint32_t *
+llvmir_pool_find_or_add_u32(uint32_t *pool, uint32_t *len, uint32_t cap, uint32_t val)
+{
+    for (uint32_t i = 0; i < *len; i++) {
+        if (pool[i] == val) return &pool[i];
+    }
+    if (*len >= cap) return NULL;
+    uint32_t idx = (*len)++;
+    pool[idx] = val;
+    return &pool[idx];
+}
+
+static LLVMIRJitMethod *
+llvmir_jit_compile_method(Oop m)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!OOP_IS_PTR(m)) return NULL;
+    uint32_t hdr = *(uint32_t *)(uintptr_t)m;
+    uint32_t fmt = (hdr >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < SPUR_FMT_FIRST_METHOD) return NULL;
+
+    uint64_t hd = *(uint64_t *)((char *)(uintptr_t)m + 8);
+    if (hd & SPUR_METHOD_HAS_PRIM_FLAG) return NULL;
+
+    LLVMIRJitMethod *existing = llvmir_jit_find_method(m);
+    if (existing) return existing;
+
+    llvmir_jit_init_arena();
+    if (!g_jit_code_base) return NULL;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    /* Compute object byte length and bytecode start offset */
+    uint64_t nslots = (uint64_t)*(uint8_t *)((char *)(uintptr_t)m + 7);
+    if (nslots == 255ULL) {
+        nslots = (*(uint64_t *)((char *)(uintptr_t)m - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    uint64_t total_obj_bytes = 8ULL + nslots * 8ULL - (uint64_t)(fmt & 7U);
+    uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
+    if (bc_start >= total_obj_bytes) { g_jit_stat_declined++; return NULL; }
+    uint32_t max_len = (uint32_t)(total_obj_bytes - bc_start);
+    if (max_len == 0U || max_len > LLVMIR_JIT_MAX_BC) { g_jit_stat_declined++; return NULL; }
+
+    const uint8_t *bc = (const uint8_t *)(uintptr_t)m + bc_start;
+    uint32_t num_args = (uint32_t)((hd >> SPUR_METHOD_ARG_SHIFT) & 15ULL);
+    uint32_t num_lits = (uint32_t)((hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+
+    /* Pass 1: Cogit-style endPC discovery + jump-target map */
+    uint8_t is_target[LLVMIR_JIT_MAX_BC];
+    uint8_t is_back_target[LLVMIR_JIT_MAX_BC];
+    uint8_t valid_pc[LLVMIR_JIT_MAX_BC];
+    memset(is_target, 0, max_len);
+    memset(is_back_target, 0, max_len);
+    memset(valid_pc, 0, max_len);
+
+    uint32_t bc_len = 0;
+    uint32_t latest_cont = 0;
+    for (uint32_t pc = 0; pc < max_len; ) {
+        valid_pc[pc] = 1U;
+        uint8_t op = bc[pc];
+        if (op == 224U) { /* extA -> bail to Pass 1 */
+            g_jit_stat_declined++; return NULL;
+        }
+        if (op == 225U) { /* extB */
+            if (pc + 3U >= max_len) { g_jit_stat_declined++; return NULL; }
+            uint8_t op2 = bc[pc + 2U];
+            if (op2 == 237U || op2 == 238U || op2 == 239U) {
+                int32_t delta = (int32_t)bc[pc + 3U] + ((int32_t)(int8_t)bc[pc + 1U] * 256);
+                int32_t tgt = (int32_t)(pc + 4U) + delta;
+                if (tgt < 0 || (uint32_t)tgt >= max_len) { g_jit_stat_declined++; return NULL; }
+                is_target[tgt] = 1U;
+                if ((uint32_t)tgt <= pc) is_back_target[tgt] = 1U;
+                if ((uint32_t)tgt > latest_cont) latest_cont = (uint32_t)tgt;
+                pc += 4U;
+                continue;
+            }
+            if (op2 == 232U) {
+                pc += 4U;
+                continue;
+            }
+            g_jit_stat_declined++; return NULL;
+        }
+        uint32_t len = llvmir_sista_op_len(op);
+        if (pc + len > max_len) { g_jit_stat_declined++; return NULL; }
+
+        if (op >= 88U && op <= 94U && pc >= latest_cont) {
+            bc_len = pc + 1U;
+            break;
+        }
+        if (op >= 176U && op <= 199U) {
+            uint32_t tgt = pc + 1U + (op & 7U) + 1U;
+            if (tgt >= max_len) { g_jit_stat_declined++; return NULL; }
+            is_target[tgt] = 1U;
+            if (tgt > latest_cont) latest_cont = tgt;
+        } else if (op >= 237U && op <= 239U) {
+            uint32_t tgt = pc + 2U + bc[pc + 1U];
+            if (tgt >= max_len) { g_jit_stat_declined++; return NULL; }
+            is_target[tgt] = 1U;
+            if (tgt > latest_cont) latest_cont = tgt;
+        }
+        pc += len;
+    }
+    if (bc_len == 0U || bc_len > LLVMIR_JIT_MAX_BC || bc_start + bc_len > 65535U) { g_jit_stat_declined++; return NULL; }
+
+    /* Verify every jump target falls on a valid bytecode boundary */
+    for (uint32_t pc = 0; pc < bc_len; pc++) {
+        if (is_target[pc] && !valid_pc[pc]) { g_jit_stat_declined++; return NULL; }
+    }
+
+    /* Pass 2: Sound TOS=0/1 CFG dataflow + stencil selection + fusion */
+    int8_t tos_at[LLVMIR_JIT_MAX_BC];
+    memset(tos_at, -1, bc_len);
+    tos_at[0] = 0;
+    for (uint32_t pc = 0; pc < bc_len; pc++) {
+        if (is_back_target[pc]) tos_at[pc] = 0;
+    }
+
+    LLVMIRJitInsn insns[LLVMIR_JIT_MAX_INSNS];
+    uint32_t n_insns = 0;
+    int converged = 0;
+
+    for (int iter = 0; iter < 16; iter++) {
+        int changed = 0;
+        n_insns = 0;
+        for (uint32_t pc = 0; pc < bc_len; ) {
+            if (n_insns >= LLVMIR_JIT_MAX_INSNS) { g_jit_stat_declined++; return NULL; }
+            uint8_t in_s = (tos_at[pc] >= 0) ? (uint8_t)tos_at[pc] : 0U;
+            LLVMIRJitInsn *ins = &insns[n_insns++];
+            if (!llvmir_choose_stencil(m, num_args, num_lits, bc, bc_len, pc, in_s, is_target, ins)) {
+                g_jit_stat_declined++; return NULL;
+            }
+            uint32_t next_pc = pc + ins->byte_len;
+            if (ins->has_target) {
+                uint8_t tgt_out = ins->out_tos;
+                if (ins->is_uncond_jump && tos_at[ins->target_pc] == 0 && tgt_out == 1U) {
+                    /* Will use flush-on-jump stencil */
+                } else if (tos_at[ins->target_pc] < 0) {
+                    tos_at[ins->target_pc] = (int8_t)tgt_out;
+                    changed = 1;
+                } else if (tos_at[ins->target_pc] != (int8_t)tgt_out) {
+                    if (tos_at[ins->target_pc] != 0) {
+                        tos_at[ins->target_pc] = 0;
+                        changed = 1;
+                    }
+                }
+            }
+            int falls_through = (!ins->is_uncond_jump && !ins->is_return && !ins->is_cold_fallback);
+            if (falls_through && next_pc < bc_len) {
+                if (tos_at[next_pc] < 0) {
+                    tos_at[next_pc] = (int8_t)ins->out_tos;
+                    changed = 1;
+                } else if (tos_at[next_pc] != (int8_t)ins->out_tos) {
+                    if (tos_at[next_pc] != 0) {
+                        tos_at[next_pc] = 0;
+                        changed = 1;
+                    }
+                }
+            }
+            pc = next_pc;
+        }
+        if (!changed) { converged = 1; break; }
+    }
+    if (!converged) { g_jit_stat_declined++; return NULL; }
+
+    /* Finalize flush edges & compute exact code layout */
+    uint32_t pc_to_code_off[LLVMIR_JIT_MAX_BC];
+    uint8_t  pc_has_code[LLVMIR_JIT_MAX_BC];
+    memset(pc_has_code, 0, bc_len);
+
+    const uint16_t flush_st_id = ST_X86_64_STENCIL_JIT_FLUSH_TOS_S1;
+    if (llvmir_x86_64_stencils[flush_st_id].num_relocs != 0) { g_jit_stat_declined++; return NULL; }
+    const uint32_t flush_sz = llvmir_x86_64_stencils[flush_st_id].size;
+    uint32_t total_code = 0;
+    uint16_t num_pics = 0;
+    uint16_t num_pcs = 0;
+
+    for (uint32_t i = 0; i < n_insns; i++) {
+        LLVMIRJitInsn *ins = &insns[i];
+        /* Upgrade jump_fwd_s1 to jump_fwd_flush_s1 if target expects TOS=0 */
+        if (ins->is_uncond_jump && !ins->is_back_jump && ins->in_tos == 1U && tos_at[ins->target_pc] == 0) {
+            ins->stencil_id = ST_X86_64_STENCIL_JUMP_FWD_FLUSH_S1;
+            ins->out_tos = 0U;
+        }
+        /* Check if fallthrough needs TOS flush before next_pc expecting TOS=0 */
+        uint32_t next_pc = (uint32_t)ins->pc + ins->byte_len;
+        int falls_through = (!ins->is_uncond_jump && !ins->is_return && !ins->is_cold_fallback);
+        if (falls_through && next_pc < bc_len && ins->out_tos == 1U && tos_at[next_pc] == 0) {
+            ins->need_post_flush = 1U;
+        }
+        if (ins->uses_pic) {
+            ins->pic_idx = num_pics++;
+        }
+
+        const LLVMIRStencilDesc *sd = &llvmir_x86_64_stencils[ins->stencil_id];
+        ins->code_off = total_code;
+        pc_to_code_off[ins->pc] = total_code;
+        pc_has_code[ins->pc] = 1U;
+        total_code += sd->size;
+        ins->code_end = total_code;
+        if (ins->need_post_flush) {
+            total_code += flush_sz;
+        }
+        ins->total_end = total_code;
+
+        /* Count PC map entries (entry PC 0, back-edge targets, and send resume points) */
+        if (ins->pc == 0 || is_back_target[ins->pc]) num_pcs++;
+        if (ins->is_send) num_pcs++;
+    }
+
+    /* Verify every jump target maps to a compiled instruction start & code size fits uint16_t */
+    if (total_code > 65535U) { g_jit_stat_declined++; return NULL; }
+    for (uint32_t i = 0; i < n_insns; i++) {
+        if (insns[i].has_target && !pc_has_code[insns[i].target_pc]) {
+            g_jit_stat_declined++; return NULL;
+        }
+    }
+
+    /* Check arena space; if full, reset arena cleanly (zero live JIT frames on C stack!) */
+    uint32_t code_aligned = (total_code + 15U) & ~15U;
+    uint32_t est_data = (uint32_t)num_pics * sizeof(LLVMIRPic)
+                      + (uint32_t)num_pics * sizeof(uint64_t)
+                      + n_insns * 16U
+                      + (uint32_t)num_pcs * sizeof(LLVMIRJitPcEntry) + 256U;
+    if (g_jit_num_methods >= LLVMIR_JIT_MAX_METHODS
+        || g_jit_code_used + code_aligned > LLVMIR_JIT_CODE_BYTES
+        || g_jit_data_used + est_data > LLVMIR_JIT_DATA_BYTES) {
+        llvmir_jit_flush_all();
+        if (code_aligned > LLVMIR_JIT_CODE_BYTES || est_data > LLVMIR_JIT_DATA_BYTES) {
+            g_jit_stat_declined++; return NULL;
+        }
+    }
+
+    /* Allocate RW data pool structures (PICs, PIC ptrs, u32 imm pool, PC map) */
+    LLVMIRPic *pics = num_pics ? (LLVMIRPic *)llvmir_data_alloc(num_pics * sizeof(LLVMIRPic), 64U) : NULL;
+    uint64_t  *pic_ptrs = num_pics ? (uint64_t *)llvmir_data_alloc(num_pics * sizeof(uint64_t), 8U) : NULL;
+    uint32_t   u32_cap = n_insns * 4U + 8U;
+    uint32_t  *u32_pool = (uint32_t *)llvmir_data_alloc(u32_cap * sizeof(uint32_t), 4U);
+    LLVMIRJitPcEntry *pcs = num_pcs ? (LLVMIRJitPcEntry *)llvmir_data_alloc(num_pcs * sizeof(LLVMIRJitPcEntry), 8U) : NULL;
+    if ((num_pics && (!pics || !pic_ptrs)) || !u32_pool || (num_pcs && !pcs)) {
+        g_jit_stat_declined++; return NULL;
+    }
+    if (num_pics) {
+        memset(pics, 0, num_pics * sizeof(LLVMIRPic));
+        for (uint16_t p = 0; p < num_pics; p++) {
+            pic_ptrs[p] = (uint64_t)(uintptr_t)&pics[p];
+        }
+    }
+    uint32_t u32_len = 0;
+
+    /* Temporarily unseal ONLY the page(s) spanning [code_dst, code_dst + total_code) */
+    uint8_t *code_dst = g_jit_code_base + g_jit_code_used;
+    uintptr_t p_start = (uintptr_t)code_dst & ~(g_jit_page_size - 1U);
+    uintptr_t p_end   = ((uintptr_t)(code_dst + total_code) + g_jit_page_size - 1U) & ~(g_jit_page_size - 1U);
+    size_t    p_len   = (size_t)(p_end - p_start);
+    if (mprotect((void *)p_start, p_len, PROT_READ | PROT_WRITE) != 0) {
+        g_jit_stat_declined++; return NULL;
+    }
+
+    /* Pass 3: Copy stencils & patch all relocations */
+    for (uint32_t i = 0; i < n_insns; i++) {
+        const LLVMIRJitInsn *ins = &insns[i];
+        const LLVMIRStencilDesc *sd = &llvmir_x86_64_stencils[ins->stencil_id];
+        if (sd->size > 0) {
+            memcpy(code_dst + ins->code_off, sd->code, sd->size);
+        }
+
+        for (uint16_t r_i = 0; r_i < sd->num_relocs; r_i++) {
+            const LLVMIRStencilReloc *rel = &sd->relocs[r_i];
+            uint8_t *patch_site = code_dst + ins->code_off + rel->offset;
+
+            if (rel->kind == RELOC_X64_REL32) {
+                uint8_t *target_addr = NULL;
+                if (rel->hole == HOLE_TARGET) {
+                    target_addr = code_dst + pc_to_code_off[ins->target_pc];
+                } else if (rel->hole == HOLE_FALLTHROUGH) {
+                    target_addr = code_dst + ins->code_end;
+                } else {
+                    mprotect((void *)p_start, p_len, PROT_READ | PROT_EXEC);
+                    g_jit_stat_declined++; return NULL;
+                }
+                intptr_t disp = (intptr_t)target_addr - (intptr_t)patch_site + (intptr_t)rel->addend;
+                int32_t disp32 = (int32_t)disp;
+                memcpy(patch_site, &disp32, sizeof(disp32));
+            } else if (rel->kind == RELOC_X64_PC32) {
+                void *slot_addr = NULL;
+                switch (rel->hole) {
+                case HOLE_IMM0:
+                    slot_addr = llvmir_pool_find_or_add_u32(u32_pool, &u32_len, u32_cap, (uint32_t)ins->imm0);
+                    break;
+                case HOLE_IMM1:
+                    slot_addr = llvmir_pool_find_or_add_u32(u32_pool, &u32_len, u32_cap, (uint32_t)ins->imm1);
+                    break;
+                case HOLE_CUR_IP_OFF:
+                    slot_addr = llvmir_pool_find_or_add_u32(u32_pool, &u32_len, u32_cap, bc_start + ins->pc);
+                    break;
+                case HOLE_CALLER_IP_OFF:
+                    slot_addr = llvmir_pool_find_or_add_u32(u32_pool, &u32_len, u32_cap, bc_start + ins->pc + ins->byte_len - 1U);
+                    break;
+                case HOLE_TARGET_IP_OFF:
+                    slot_addr = llvmir_pool_find_or_add_u32(u32_pool, &u32_len, u32_cap, bc_start + ins->target_pc);
+                    break;
+                case HOLE_LIT_OFF:
+                    slot_addr = llvmir_pool_find_or_add_u32(u32_pool, &u32_len, u32_cap, ins->lit_off);
+                    break;
+                case HOLE_PIC0:
+                    slot_addr = &pic_ptrs[ins->pic_idx];
+                    break;
+                case HOLE_THUNK_GENERIC_S0:         slot_addr = &g_jit_shared_thunks[LLVMIR_TH_GENERIC_S0]; break;
+                case HOLE_THUNK_GENERIC_S1:         slot_addr = &g_jit_shared_thunks[LLVMIR_TH_GENERIC_S1]; break;
+                case HOLE_THUNK_ARITH_MIXED_S0:     slot_addr = &g_jit_shared_thunks[LLVMIR_TH_ARITH_S0]; break;
+                case HOLE_THUNK_ARITH_MIXED_S1:     slot_addr = &g_jit_shared_thunks[LLVMIR_TH_ARITH_S1]; break;
+                case HOLE_THUNK_FLOAT_BOX:          slot_addr = &g_jit_shared_thunks[LLVMIR_TH_FLOAT_BOX]; break;
+                case HOLE_THUNK_MARRY_THIS_CONTEXT: slot_addr = &g_jit_shared_thunks[LLVMIR_TH_MARRY_CTX]; break;
+                case HOLE_THUNK_MARRY_FOR_CLOSURE:  slot_addr = &g_jit_shared_thunks[LLVMIR_TH_MARRY_FCL]; break;
+                case HOLE_THUNK_CONTEXT_IVAR:       slot_addr = &g_jit_shared_thunks[LLVMIR_TH_CTX_IVAR]; break;
+                case HOLE_THUNK_OVERFLOW:           slot_addr = &g_jit_shared_thunks[LLVMIR_TH_OVERFLOW]; break;
+                case HOLE_THUNK_EVENTS:             slot_addr = &g_jit_shared_thunks[LLVMIR_TH_EVENTS]; break;
+                case HOLE_THUNK_RETURN:             slot_addr = &g_jit_shared_thunks[LLVMIR_TH_RETURN]; break;
+                case HOLE_THUNK_CALLER_RETURN:      slot_addr = &g_jit_shared_thunks[LLVMIR_TH_CALLER_RETURN]; break;
+                case HOLE_THUNK_RETURN_MISS:        slot_addr = &g_jit_shared_thunks[LLVMIR_TH_RETURN_MISS]; break;
+                case HOLE_THUNK_PIC_MISS:           slot_addr = &g_jit_shared_thunks[LLVMIR_TH_PIC_MISS]; break;
+                case HOLE_SEND_0:                   slot_addr = &g_jit_shared_thunks[LLVMIR_TH_SEND_0]; break;
+                case HOLE_SEND_1:                   slot_addr = &g_jit_shared_thunks[LLVMIR_TH_SEND_1]; break;
+                case HOLE_SEND_2:                   slot_addr = &g_jit_shared_thunks[LLVMIR_TH_SEND_2]; break;
+                case HOLE_SEND_DYN:                 slot_addr = &g_jit_shared_thunks[LLVMIR_TH_SEND_DYN]; break;
+                case HOLE_SEND_SUPER:               slot_addr = &g_jit_shared_thunks[LLVMIR_TH_SEND_SUPER]; break;
+                case HOLE_CLOSURE_0:                slot_addr = &g_jit_shared_thunks[LLVMIR_TH_CLOSURE_0]; break;
+                case HOLE_CLOSURE_1:                slot_addr = &g_jit_shared_thunks[LLVMIR_TH_CLOSURE_1]; break;
+                default:
+                    mprotect((void *)p_start, p_len, PROT_READ | PROT_EXEC);
+                    g_jit_stat_declined++; return NULL;
+                }
+                if (!slot_addr) {
+                    mprotect((void *)p_start, p_len, PROT_READ | PROT_EXEC);
+                    g_jit_stat_declined++; return NULL;
+                }
+                intptr_t disp = (intptr_t)slot_addr - (intptr_t)patch_site + (intptr_t)rel->addend;
+                int32_t disp32 = (int32_t)disp;
+                memcpy(patch_site, &disp32, sizeof(disp32));
+            } else {
+                mprotect((void *)p_start, p_len, PROT_READ | PROT_EXEC);
+                g_jit_stat_declined++; return NULL;
+            }
+        }
+
+        if (ins->need_post_flush) {
+            const LLVMIRStencilDesc *fsd = &llvmir_x86_64_stencils[flush_st_id];
+            memcpy(code_dst + ins->code_end, fsd->code, fsd->size);
+        }
+    }
+
+    /* Re-seal code page(s) RX immediately (strict W^X!) */
+    mprotect((void *)p_start, p_len, PROT_READ | PROT_EXEC);
+    g_jit_code_used += code_aligned;
+
+    /* Populate PC map (OSR + ReturnMap send resume points) */
+    uint16_t pc_i = 0;
+    for (uint32_t i = 0; i < n_insns; i++) {
+        const LLVMIRJitInsn *ins = &insns[i];
+        if (ins->pc == 0 || is_back_target[ins->pc]) {
+            pcs[pc_i].bc_off   = (uint16_t)(bc_start + ins->pc);
+            pcs[pc_i].code_off = (uint16_t)ins->code_off;
+            pcs[pc_i].in_tos   = ins->in_tos;
+            pcs[pc_i].is_send  = 0;
+            pc_i++;
+        }
+        if (ins->is_send) {
+            uint16_t cip_off = (uint16_t)(bc_start + ins->pc + ins->byte_len - 1U);
+            /* Resume at ins->code_end (which runs optional post_flush if next_pc expects TOS=0!) */
+            pcs[pc_i].bc_off   = cip_off;
+            pcs[pc_i].code_off = (uint16_t)ins->code_end;
+            pcs[pc_i].in_tos   = 1U;
+            pcs[pc_i].is_send  = 1U;
+            pc_i++;
+            llvmir_retmap_put((char *)(uintptr_t)m + cip_off, code_dst + ins->code_end);
+        }
+    }
+
+    /* Record JitMethod in metadata table + hash map + direct-mapped block cache */
+    uint32_t midx = g_jit_num_methods++;
+    LLVMIRJitMethod *jm = &g_jit_methods[midx];
+    jm->method      = m;
+    jm->code        = code_dst;
+    jm->code_size   = total_code;
+    jm->num_pcs     = pc_i;
+    jm->num_pics    = num_pics;
+    jm->valid       = 1U;
+    jm->in_newspace = (uint8_t)llvmir_oop_in_newspace(m);
+    jm->pcs         = pcs;
+    jm->pics        = pics;
+    if (jm->in_newspace) g_jit_has_newspace_refs = 1U;
+
+    llvmir_jit_mhash_insert(m, (int32_t)midx);
+    uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
+    g_jit_mtbl[mt_ix].method = m;
+    g_jit_mtbl[mt_ix].code   = code_dst;
+
+    /* Upgrade any existing PIC slots & methodCache entries targeting `m`! */
+    for (uint32_t i = 0; i < midx; i++) {
+        LLVMIRJitMethod *other = &g_jit_methods[i];
+        if (!other->valid) continue;
+        for (uint16_t p = 0; p < other->num_pics; p++) {
+            for (uint32_t w = 0; w < LLVMIR_PIC_WAYS; w++) {
+                if (other->pics[p].ways[w].callee_method == m) {
+                    other->pics[p].ways[w].target_entry = code_dst;
+                }
+            }
+        }
+    }
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheMethod] == (sqInt)m
+            && GIV(methodCache)[i + MethodCachePrimFunction] == 0
+            && ((uint32_t *)&GIV(methodCache)[i])[11] != 255U) {
+            GIV(methodCache)[i + 7] = (sqIntptr_t)code_dst;
+        }
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint64_t dt_ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL
+                   + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    g_jit_stat_compiles++;
+    g_jit_stat_compile_ns += dt_ns;
+    if (dt_ns > g_jit_stat_compile_ns_max) g_jit_stat_compile_ns_max = dt_ns;
+    g_jit_stat_code_bytes += total_code;
+    if (g_jit_lat_count < LLVMIR_JIT_LAT_SAMPLES) {
+        g_jit_lat_samples[g_jit_lat_count++] = (dt_ns > UINT32_MAX) ? UINT32_MAX : (uint32_t)dt_ns;
+    }
+
+    return jm;
+}
+
+/* =========================================================================
+ * Runtime C Helpers called by Permanent Static ghccc Thunks in interp_pass1.o
+ * ========================================================================= */
+int32_t
+llvmir_rt_jit_compile(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
+                      Oop arg_method, sqIntptr_t *arg_mc_entry)
+{
+    (void)arg_ip; (void)arg_sp; (void)arg_fp;
+    LLVMIRJitMethod *jm = llvmir_jit_compile_method(arg_method);
+    if (jm) {
+        if (arg_mc_entry && arg_mc_entry[MethodCacheMethod] == (sqInt)arg_method) {
+            arg_mc_entry[7] = (sqIntptr_t)jm->code;
+        }
+        st->jitOutEntry = jm->code;
+        return 1;
+    }
+    if (arg_mc_entry) {
+        /* Decline further retries on this cache entry until refilled */
+        ((int32_t *)arg_mc_entry)[13] = -1;
+    }
+    st->jitOutEntry = NULL;
+    return 0;
+}
+
+int32_t
+llvmir_rt_jit_compile_block(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
+                            Oop arg_method)
+{
+    (void)arg_ip; (void)arg_sp; (void)arg_fp;
+    LLVMIRJitMethod *jm = llvmir_jit_compile_method(arg_method);
+    if (jm) {
+        g_jit_blk_cnts[((uint64_t)arg_method >> 4) & LLVMIR_BLK_CNT_MASK] = 0U;
+        st->jitOutEntry = jm->code;
+        return 1;
+    }
+    st->jitOutEntry = NULL;
+    return 0;
+}
+
+void *
+llvmir_rt_jit_return_miss(LLVMIRHotState *st, char *arg_next_ip, Oop arg_caller_method)
+{
+    (void)st;
+    LLVMIRJitMethod *jm = llvmir_jit_find_method(arg_caller_method);
+    if (!jm) return NULL;
+    char *cip = arg_next_ip - 1;
+    intptr_t diff = (intptr_t)cip - (intptr_t)arg_caller_method;
+    if (diff < 0 || diff > 65535) return NULL;
+    uint16_t want = (uint16_t)diff;
+    for (uint16_t k = 0; k < jm->num_pcs; k++) {
+        if (jm->pcs[k].is_send && jm->pcs[k].bc_off == want) {
+            void *rpc = jm->code + jm->pcs[k].code_off;
+            llvmir_retmap_put(cip, rpc);
+            return rpc;
+        }
+    }
+    return NULL;
+}
+
+/* Try OSR into JIT after heartbeat/stack-overflow check (State 0 only!) */
+static void
+llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
+{
+    st->jitOutEntry = NULL;
+    Oop m = st->out_method;
+    LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
+    if (!jm && allow_compile) {
+        jm = llvmir_jit_compile_method(m);
+    }
+    if (!jm) return;
+    intptr_t diff = (intptr_t)st->out_ip - (intptr_t)m;
+    if (diff < 0 || diff > 65535) return;
+    uint16_t want = (uint16_t)diff;
+    for (uint16_t k = 0; k < jm->num_pcs; k++) {
+        if (!jm->pcs[k].is_send && jm->pcs[k].in_tos == 0 && jm->pcs[k].bc_off == want) {
+            st->jitOutEntry = jm->code + jm->pcs[k].code_off;
+            g_jit_stat_osr_entries++;
+            return;
+        }
+    }
+}
+
+/* Check if a leaf C primitive can resume straight into a JIT caller via ReturnMap
+ * (self-heals ReturnMap on hash collision). */
+static void
+llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip)
+{
+    st->jitOutEntry = NULL;
+    uint32_t rix = llvmir_retmap_idx(caller_ip);
+    void *rpc = NULL;
+    if (g_jit_ret_map[rix].caller_ip == caller_ip) {
+        rpc = g_jit_ret_map[rix].resume_pc;
+    } else {
+        rpc = llvmir_rt_jit_return_miss(st, caller_ip + 1, st->out_method);
+    }
+    if (rpc) {
+        st->out_tos     = *(Oop *)st->out_sp;
+        st->out_sp     += 8;
+        st->jitOutEntry = rpc;
+    }
+}
+
+/* PIC miss handler: resolves send via methodCache / interpretGeneric, installs
+ * pure-Smalltalk or quick-prim entry into the 2-way PIC (RW slab!), and
+ * returns resume mode (0=P1_S0, 1=P1_S1, 2=JIT_S0, 3=JIT_S1). */
+int32_t
+llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, char *arg_fp,
+                       Oop arg_method, Oop arg_selector)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    g_jit_stat_pic_misses++;
+    uint32_t rtag = (uint32_t)st->jitScratch0;
+    LLVMIRPic *pic = (LLVMIRPic *)st->jitScratch1;
+    uint32_t nargs = (uint32_t)GIV(argumentCount);
+
+    st->jitOutEntry = NULL;
+
+    /* 1. Try 3-probe methodCache first (avoids interpretGeneric on first PIC fill!) */
+    sqIntptr_t *mc_hit = NULL;
+    if (rtag != 0U && rtag != SPUR_FWD_PUN) {
+        uint32_t h = LLVMIR_MCHASH((uint32_t)arg_selector, rtag);
+        for (int p = 0; p < 3; p++) {
+            uint32_t off = (h >> p) & MethodCacheMask;
+            sqIntptr_t *e = &GIV(methodCache)[off];
+            if ((Oop)e[MethodCacheSelector] == arg_selector && (uint32_t)e[MethodCacheClass] == rtag) {
+                mc_hit = e;
+                break;
+            }
+        }
+    }
+
+    if (mc_hit) {
+        sqIntptr_t pf = mc_hit[MethodCachePrimFunction];
+        Oop callee_m = (Oop)mc_hit[MethodCacheMethod];
+        uint32_t *w = (uint32_t *)mc_hit;
+        uint32_t ip_off = w[10];
+        uint32_t nn = w[11];
+
+        /* 1a. Pure Smalltalk method (no primitive): install into PIC + activate directly! */
+        if (pf == 0 && nn < 254U && ip_off <= 65535U) {
+            uint64_t flush_gen = g_jit_stat_flushes;
+            LLVMIRJitMethod *jm = llvmir_jit_find_method(callee_m);
+            if (!jm && ((int32_t *)w)[13] > 0) {
+                if (--((int32_t *)w)[13] == 0) {
+                    jm = llvmir_jit_compile_method(callee_m);
+                    if (jm) mc_hit[7] = (sqIntptr_t)jm->code;
+                    else ((int32_t *)w)[13] = -1;
+                }
+            }
+            /* Only write to caller's PIC if compilation did not reset the arena! */
+            if (g_jit_stat_flushes == flush_gen) {
+                LLVMIRPicSlot *dst = (pic->ways[0].class_tag == 0U || pic->ways[0].class_tag == rtag)
+                    ? &pic->ways[0] : &pic->ways[1];
+                dst->class_tag     = rtag;
+                dst->meta          = (nn & 0xFFU) | ((nargs & 0xFFU) << 8) | ((ip_off & 0xFFFFU) << 16);
+                dst->callee_method = callee_m;
+                dst->target_entry  = jm ? (void *)jm->code : (void *)&llvmir_jit_callee_tierup_stub;
+                if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+            }
+
+            /* Push real StackPage frame & activate */
+            Oop rcvr = *(Oop *)(arg_sp + (size_t)nargs * 8U);
+            Oop nil_v = (Oop)GIV(nilObj);
+            char *sp1 = arg_sp - 48;
+            *(char **)(sp1 + 40) = arg_caller_ip;
+            *(char **)(sp1 + 32) = arg_fp;
+            *(Oop   *)(sp1 + 24) = callee_m;
+            *(Oop   *)(sp1 + 16) = nil_v;
+            *(uint64_t *)(sp1 + 8) = (uint64_t)(1U | (nargs << 8));
+            *(Oop   *)(sp1 +  0) = rcvr;
+            char *sp2 = sp1;
+            for (uint32_t k = 0; k < nn; k++) {
+                sp2 -= 8;
+                *(Oop *)sp2 = nil_v;
+            }
+            char *new_fp = sp1 + 32;
+            char *new_ip = (char *)(uintptr_t)callee_m + ip_off;
+            if (sp2 < GIV(stackLimit)) {
+                GIV(framePointer)       = new_fp;
+                GIV(instructionPointer) = new_ip - 1;
+                GIV(stackPointer)       = sp2;
+                GIV(method)             = (usqInt)callee_m;
+                PHARO_POLL_HEARTBEAT();
+                if (GIV(stackPointer) < GIV(stackLimit)) {
+                    sqInt allowSwitch = canContextSwitchIfActivatingheader(
+                        (sqInt)callee_m, (sqInt)unsignedLongAt(callee_m + 8));
+                    handleStackOverflowOrEventAllowContextSwitch(allowSwitch);
+                }
+                llvmir_write_out_state(st, 1);
+                llvmir_jit_try_osr(st, 0);
+                return st->jitOutEntry ? 2 : 0;
+            }
+            st->out_ip     = new_ip;
+            st->out_sp     = sp2;
+            st->out_fp     = new_fp;
+            st->out_method = callee_m;
+            if (jm) {
+                st->jitOutEntry = jm->code;
+                return 2;
+            }
+            return 0;
+        }
+
+        /* 1b. Quick primitive (256..519, 0 args): install into PIC & return directly! */
+        if (pf > 0 && pf <= MaxQuickPrimitiveIndex && nargs == 0U) {
+            LLVMIRPicSlot *dst = (pic->ways[0].class_tag == 0U || pic->ways[0].class_tag == rtag)
+                ? &pic->ways[0] : &pic->ways[1];
+            dst->class_tag     = rtag;
+            dst->meta          = LLVMIR_PIC_META_QUICK | (((uint32_t)pf & 0xFFFFU) << 16);
+            dst->callee_method = callee_m;
+            dst->target_entry  = NULL;
+            if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+
+            Oop rcvr = *(Oop *)arg_sp;
+            Oop qval;
+            if (pf >= 264) qval = *(Oop *)((char *)(uintptr_t)rcvr + 8U + (size_t)(pf - 264) * 8U);
+            else if (pf == 256) qval = rcvr;
+            else if (pf == 257) qval = (Oop)GIV(trueObj);
+            else if (pf == 258) qval = (Oop)GIV(falseObj);
+            else if (pf == 259) qval = (Oop)GIV(nilObj);
+            else qval = SMI_FROM((int64_t)(pf - 261));
+
+            st->out_ip     = arg_caller_ip + 1;
+            st->out_sp     = arg_sp + 8;
+            st->out_fp     = arg_fp;
+            st->out_method = arg_method;
+            st->out_tos    = qval;
+            uint32_t rix = llvmir_retmap_idx(arg_caller_ip);
+            void *rpc = (g_jit_ret_map[rix].caller_ip == arg_caller_ip)
+                ? g_jit_ret_map[rix].resume_pc
+                : llvmir_rt_jit_return_miss(st, arg_caller_ip + 1, arg_method);
+            if (rpc) {
+                st->jitOutEntry = rpc;
+                return 3;
+            }
+            return 1;
+        }
+
+        /* 1c. C primitive or primitive method: run via llvmir_rt_call_prim! */
+        llvmir_rt_call_prim(st, arg_caller_ip, arg_sp, arg_fp, arg_method, mc_hit, nargs);
+        if (st->jitOutEntry) return 3;
+        return 0;
+    }
+
+    /* 2. Full methodCache miss: invoke StackInterpreter's send lookup */
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_caller_ip;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    GIV(messageSelector)    = (sqInt)arg_selector;
+    GIV(argumentCount)      = (sqInt)nargs;
+    interpretGeneric(LLVMIR_HE_SEND, (sqInt)rtag);
+    llvmir_write_out_state(st, 0);
+
+    /* If interpretGeneric activated a pure method we already compiled, enter JIT! */
+    if (st->out_fp != arg_fp) {
+        llvmir_jit_try_osr(st, 0);
+        if (st->jitOutEntry) return 2;
+    } else if (st->out_ip == arg_caller_ip + 1 && st->out_method == arg_method) {
+        /* A leaf primitive succeeded in interpretGeneric -> resume caller in JIT! */
+        llvmir_jit_try_retmap_after_prim(st, arg_caller_ip);
+        if (st->jitOutEntry) return 3;
+    }
+    return 0;
+}
+
+#endif /* PHARO_LLVMIR_JIT_PASS2_INC */

@@ -42,9 +42,14 @@ def redefine(text: str, name: str, old: str, new: str) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) != 4:
+    jit_mode = False
+    argv = list(sys.argv[1:])
+    if "--jit" in argv:
+        jit_mode = True
+        argv.remove("--jit")
+    if len(argv) != 3:
         raise SystemExit(__doc__)
-    interp_path, out_path, bridge_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+    interp_path, out_path, bridge_dir = argv[0], argv[1], argv[2]
     src = open(interp_path, "r", encoding="utf-8").read()
 
     start_marker = "\nsqInt\ninterpret(void)\n{"
@@ -202,7 +207,117 @@ def main() -> None:
         fail(f"primitiveObjectAtPut found {tail.count(prim_obj_at_put)} times in tail")
     pi = tail.index(prim_obj_at_put)
     pj = tail.index("\n}\n", pi)
-    tail = tail[:pj] + "\n\tif (_index == 1) llvmirRefillMethodCache();" + tail[pj:]
+    if jit_mode:
+        tail = (
+            tail[:pj]
+            + "\n\tif (_index == 1) llvmirRefillMethodCache();"
+            + "\n\tllvmir_jit_flush_method(_thisReceiver);"
+            + tail[pj:]
+        )
+    else:
+        tail = tail[:pj] + "\n\tif (_index == 1) llvmirRefillMethodCache();" + tail[pj:]
+
+    if jit_mode:
+        # Hook all Spur64 GC, become:, and cache invalidation sites for Pass 2 JIT!
+        tail = rewrite_in(
+            tail,
+            "/* end flushMethodCache */",
+            "llvmir_jit_flush_all();\n\t/* end flushMethodCache */",
+            tail.count("/* end flushMethodCache */"),
+            "JIT flushMethodCache hook",
+        )
+        tail = rewrite_in(
+            tail,
+            "/* end flushMethodCacheFrom:to: */",
+            "llvmir_jit_on_scavenge();\n\t\t/* end flushMethodCacheFrom:to: */",
+            1,
+            "JIT scavenge hook",
+        )
+        tail = rewrite_in(
+            tail,
+            "/* end flushMethodCacheForMethod: */",
+            "llvmir_jit_flush_method(_oldMethod);\n\t/* end flushMethodCacheForMethod: */",
+            1,
+            "JIT flushMethodCacheForMethod hook",
+        )
+        sel_fn = "\nprimitiveFlushCacheBySelector(void)\n{"
+        if tail.count(sel_fn) != 1:
+            fail("primitiveFlushCacheBySelector not found")
+        si = tail.index(sel_fn)
+        sj = tail.index("\n}\n", si)
+        tail = tail[:sj] + "\n\tllvmir_jit_flush_selector(_selector);" + tail[sj:]
+
+        become_fn = "\npostBecomeAction(sqInt _theBecomeEffectsFlags)\n{"
+        if tail.count(become_fn) != 1:
+            fail("postBecomeAction not found")
+        bi = tail.index(become_fn)
+        bj = tail.index("\n}\n", bi)
+        btxt = tail[bi:bj]
+        btxt = rewrite_in(
+            btxt,
+            "if (_theBecomeEffectsFlags != 0) {",
+            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_jit_flush_all();",
+            1,
+            "JIT postBecomeAction hook",
+        )
+        tail = tail[:bi] + btxt + tail[bj:]
+
+        # Guard direct CompiledMethod bytecode patching via primitiveAtPut,
+        # primitiveStringAtPut, AND inline bytecodePrimAtPut (case 113 in interpretGeneric)
+        atput_fn = "\nprimitiveAtPut(void)\n{"
+        if tail.count(atput_fn) != 1:
+            fail("primitiveAtPut not found")
+        ai = tail.index(atput_fn)
+        aj = tail.index("\n}\n", ai)
+        atxt = tail[ai:aj]
+        atxt = rewrite_in(
+            atxt,
+            "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {",
+            "/* end stObject:at:put: */\n\t}\n\tif (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method(_rcvr);",
+            1,
+            "JIT primitiveAtPut compiledMethod guard",
+        )
+        tail = tail[:ai] + atxt + tail[aj:]
+
+        satput_fn = "\nprimitiveStringAtPut(void)\n{"
+        if tail.count(satput_fn) != 1:
+            fail("primitiveStringAtPut not found")
+        sai = tail.index(satput_fn)
+        saj = tail.index("\n}\n", sai)
+        satxt = tail[sai:saj]
+        satxt = rewrite_in(
+            satxt,
+            "if (!GIV(primFailCode)) {\n\t\t/* begin pop:thenPush: */",
+            "if (!GIV(primFailCode)) {\n\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method(_rcvr);\n\t\t/* begin pop:thenPush: */",
+            1,
+            "JIT primitiveStringAtPut compiledMethod guard",
+        )
+        tail = tail[:sai] + satxt + tail[saj:]
+
+        body = rewrite_in(
+            body,
+            "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {",
+            "/* end commonVariable:at:put:cacheIndex: */\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\tif (!GIV(primFailCode)) {\n\t\t\t\t\t\t\t\tif ((((usqInt)longAt(_rcvr) >> 24) & 31) >= 24) llvmir_jit_flush_method(_rcvr);",
+            1,
+            "JIT bytecodePrimAtPut compiledMethod guard",
+        )
+
+        # Hook voidVMStateForSnapshotFlushingExternalPrimitivesIf (called by both
+        # primitiveVoidVMState / Smalltalk vm voidCogVMState AND primitiveSnapshot)
+        void_fn = "\nvoidVMStateForSnapshotFlushingExternalPrimitivesIf("
+        if tail.count(void_fn) != 1:
+            fail("voidVMStateForSnapshotFlushingExternalPrimitivesIf not found")
+        vi = tail.index(void_fn)
+        vj = tail.index("\n}\n", vi)
+        vtxt = tail[vi:vj]
+        vtxt = rewrite_in(
+            vtxt,
+            "_activeContext = divorceAllFrames();",
+            "_activeContext = divorceAllFrames();\n\tllvmir_jit_flush_all();",
+            1,
+            "JIT voidVMStateForSnapshot hook",
+        )
+        tail = tail[:vi] + vtxt + tail[vj:]
 
     # 3. Include runtime_bridge.inc immediately before interpretGeneric()
     bridge_inc = f'#include "{bridge_dir}/runtime_bridge.inc"\n'

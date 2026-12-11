@@ -102,6 +102,16 @@ extern Oop vm_cold_marry_this_context(void);
 extern Oop vm_cold_marry_for_closure(uint32_t num_copied);
 extern Oop vm_cold_context_ivar(uint32_t idx);
 
+/* -------------------------------------------------------------------------
+ * Pass 2 Copy-and-Patch Stencil Intrinsics (ignored by Pass 1)
+ * ------------------------------------------------------------------------- */
+extern int32_t vm_imm_i32(void);
+extern Oop     vm_get_temp_fp_off(int32_t fp_off);
+extern void    vm_set_temp_fp_off(int32_t fp_off, Oop val);
+extern Oop     vm_branch_cond_i1(uint32_t take_branch);
+extern Oop     vm_send_pic(uint32_t nargs);
+extern Oop     vm_send_pic_special(uint32_t nargs);
+
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 

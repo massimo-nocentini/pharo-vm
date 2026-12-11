@@ -95,6 +95,45 @@ typedef uint64_t UOop;
 #define LLVMIR_MC_OFF_IPOFFSET       40  /* uint32_t: offset to first bytecode (hd & 0x3FFF8) + 16 */
 #define LLVMIR_MC_OFF_NUMNILS        44  /* uint32_t: numTemps - numArgs, or 255 if hasPrimitive/non-method */
 #define LLVMIR_MC_OFF_FLAGS          48  /* uint32_t: 1 + (numArgs << 8) */
+#define LLVMIR_MC_OFF_HITCOUNT       52  /* int32_t:  Pass 2 lazy tier-up countdown */
+#define LLVMIR_MC_OFF_JITENTRY       56  /* void *:   Pass 2 JIT native entry (or NULL) */
+
+/* =========================================================================
+ * Pass 2 Copy-and-Patch JIT Structures (2-way PIC, ReturnMap, MethodTable)
+ * ========================================================================= */
+#define LLVMIR_PIC_WAYS              2U
+#define LLVMIR_PIC_META_QUICK        254U
+#define LLVMIR_RETMAP_BITS           13U
+#define LLVMIR_RETMAP_SIZE           (1U << LLVMIR_RETMAP_BITS) /* 8192 entries = 128 KB */
+#define LLVMIR_RETMAP_MASK           (LLVMIR_RETMAP_SIZE - 1U)
+#define LLVMIR_JIT_MTBL_BITS         12U
+#define LLVMIR_JIT_MTBL_SIZE         (1U << LLVMIR_JIT_MTBL_BITS) /* 4096 entries = 64 KB */
+#define LLVMIR_JIT_MTBL_MASK         (LLVMIR_JIT_MTBL_SIZE - 1U)
+#define LLVMIR_BLK_CNT_SIZE          1024U
+#define LLVMIR_BLK_CNT_MASK          (LLVMIR_BLK_CNT_SIZE - 1U)
+#define LLVMIR_JIT_THRESHOLD         16
+
+typedef struct LLVMIRPicSlot {
+    uint32_t class_tag;      /*  0: 0 = empty; Spur classIndex (1..0x3FFFFF) */
+    uint32_t meta;           /*  4: [0..7]=numNils (254=quickPrim), [8..15]=nargs, [16..31]=ipOff/qPrim */
+    Oop      callee_method;  /*  8: callee CompiledMethod oop */
+    void    *target_entry;   /* 16: JIT native entry or llvmir_jit_callee_tierup_stub */
+    uint64_t reserved;       /* 24: pad to 32 bytes (2 slots = 1 cache line) */
+} LLVMIRPicSlot;
+
+typedef struct LLVMIRPic {
+    LLVMIRPicSlot ways[LLVMIR_PIC_WAYS]; /* 64 bytes */
+} LLVMIRPic;
+
+typedef struct LLVMIRRetMapEntry {
+    char    *caller_ip;      /*  0: exact FoxCallerSavedIP */
+    void    *resume_pc;      /*  8: native JIT resume address (expects State 1, %tos = retVal) */
+} LLVMIRRetMapEntry;
+
+typedef struct LLVMIRJitMtblEntry {
+    Oop      method;         /*  0: CompiledMethod / CompiledBlock oop */
+    void    *code;           /*  8: JIT native entry */
+} LLVMIRJitMtblEntry;
 
 /* AtCache word offsets (byte offsets from entry base) */
 #define LLVMIR_AC_OFF_OOP            8
@@ -162,6 +201,15 @@ typedef struct LLVMIRHotState {
     char     *out_fp;               /* 208 */
     Oop       out_method;           /* 216 */
     Oop       out_tos;              /* 224 */
+#ifdef LLVM_IR_JIT
+    /* Pass 2 Copy-and-Patch Baseline JIT runtime pointers & scratch */
+    LLVMIRRetMapEntry  *retMap;         /* 232 */
+    LLVMIRJitMtblEntry *jitMethodTable; /* 240 */
+    uint64_t            jitScratch0;    /* 248 */
+    void               *jitScratch1;    /* 256 */
+    void               *jitOutEntry;    /* 264 */
+    uint32_t           *blockCounters;  /* 272 */
+#endif
 } LLVMIRHotState;
 
 #endif /* PHARO_LLVMIR_SPUR64_TYPES_H */

@@ -132,6 +132,44 @@ Implemented directly inside `pharo-vm` behind the opt-in CMake option `-DLLVM_IR
 
 ---
 
+## Phase 3: Pass 2 Build-Time Copy-and-Patch Baseline JIT (`LLVM_IR_JIT=ON`)
+
+Implemented directly on top of Pass 1 inside native x86-64 `StackVM` behind the opt-in CMake option `-DLLVM_IR_JIT=ON` (used together with `-DLLVM_IR_INTERP=ON`, default `OFF`; stock `StackVM`, `LLVM_IR_INTERP=ON` alone, and `CoInterpreter`/`Cogit` remain untouched):
+
+- **Single-Source-of-Truth Build-Time Stencil Pipeline (`src/llvmir/tools/lower_pass2.py`, `src/llvmir/tools/extract_stencils.py`, `cmake/llvmir.cmake`)**:
+  - Lowers the **exact same `canonical.ll`** (compiled from `src/llvmir/src/bytecodes.c`) into 396 position-independent Copy-and-Patch stencils with zero runtime LLVM dependency (`ldd` links zero `libLLVM*` libraries).
+  - Verified multi-ISA stencil extraction from the identical `canonical.ll`: **x86-64** (`396` stencils, `33,773` B, `173` trailing fallthrough jumps trimmed) and **AArch64** (`396` stencils, `36,052` B, `174` trailing fallthrough jumps trimmed).
+  - Eliminates per-bytecode dispatch, constant-folds per-method FP-relative temp offsets (removing runtime `numArgs` branching on `pushTemp`/`popStoreTemp`/`storeTemp`), specializes constant-`numArgs` returns, caches TOS=0/1 via a sound 2-pass CFG dataflow (inserting `jit_flush_tos` / flush-on-jump at disagreeing merge edges), and fuses hot superinstructions (`compare + jumpIfFalse/True`, constant SmallInt `+/-` & `</<= + jumpFalse`, and State-1 FP-temp `+/-` & `</<= + jumpFalse`).
+- **Uniform `StackPage` Frames & Seamless Mixed-Tier Interoperability (`src/llvmir/src/jit_pass2.inc`, `src/llvmir/tools/lower_pass1.py --jit`)**:
+  - Pass 2 shares the exact 6-word `StackInterpreter` `StackPage` frame layout (`FoxCallerSavedIP` .. `FoxIFReceiver`) and `ghccc` register assignment (`r13/rbp/r12/rbx/r14/rsi`) as Pass 1, so mixed Pass 1 + Pass 2 frames interoperate transparently for `thisContext` / `Context` marriage, Debugger `Context>>step`, non-local returns, `FullBlockClosure`, `super` sends, and re-entrant FFI callbacks.
+  - **2-way Polymorphic Inline Caches (PICs)** (`64` B = 1 cache line in RW memory) dispatch monomorphic/polymorphic Smalltalk sends directly to callee JIT code and inline 0-arg quick primitives (`^self`, `^ivarN`, constants) with zero frame push; returns resume JIT callers in O(1) via a direct-mapped `ReturnMap` (`8192` entries) with self-healing miss refill.
+  - **Lazy tier-up & heartbeat OSR**: hot `CompiledMethod`s compile lazily from Pass 1 via `methodCache[+52/+56]` countdown (`LLVMIR_JIT_THRESHOLD = 16`), hot `CompiledBlock`s compile via `blockCounters`, and long-running loops OSR into Pass 2 on back-edge heartbeat checks (`llvmir_rt_events` -> `llvmir_jit_try_osr`).
+- **Strict W^X, Spur64 Moving-GC & Cache-Invalidation Safety (`src/llvmir/src/jit_pass2.inc`, `src/llvmir/tools/prepare_interp.py --jit`)**:
+  - Contiguous 8 MB arena split into `[4 MB RX code slab | 4 MB RW data/PIC slab]`; code pages are only briefly `mprotect`ed `RW` during method stitching and immediately resealed `RX` (no page is ever `W+X`).
+  - Zero raw Spur64 heap oops embedded in RX code pages (literals load live from `%method`; `cur_ip`/`caller_ip` compute `%method + const_bc_off`), and zero JIT code addresses ever live on the C stack or `StackPage`s (every cold path `musttail`s a permanent static `ghccc` thunk in `interp_pass1.o`).
+  - Full hooks wired for `flushMethodCache` / `fullGC` / `voidVMStateForSnapshot` (`llvmir_jit_flush_all`), `doScavenge` (`llvmir_jit_on_scavenge`, selectively invalidating NewSpace refs while preserving OldSpace JIT code and `ReturnMap` entries), `postBecomeAction`, `primitiveFlushCacheByMethod`, `primitiveFlushCacheBySelector`, `primitiveObjectAtPut`, and `primitiveAtPut` / `primitiveStringAtPut` / inline `bytecodePrimAtPut` on `CompiledCode`.
+
+### Real Image Verification & Head-to-Head Benchmarks (Linux x86-64, Clang 18 / LLVM 18, 3 trials)
+
+| Image / Metric | Stock `StackVM` (`OFF`) | Pass 1 (`LLVM_IR_INTERP=ON`) | Pass 2 Copy-and-Patch (`LLVM_IR_JIT=ON`) | Speedup vs. Stock | Native Cogit (Ref) |
+|---|---:|---:|---:|---:|---:|
+| Pharo 13 `0 tinyBenchmarks` (M bc/s, med / range) | 844 (774–858) | 1,161 (1,161–1,167) | **2,563** (2,237–2,565) | **3.04×** (**1.10× Cogit**) | 2,335 (2,335–2,337) |
+| Pharo 13 `0 tinyBenchmarks` (M sends/s, med / range) | 48.9 (48.9–49.0) | 68.5 (58.4–68.9) | **178.9** (169.8–178.9) | **3.66×** (73% Cogit) | 244.4 (244.2–244.4) |
+| Pharo 15 `0 tinyBenchmarks` (M bc/s, med / range) | 857 (852–857) | 1,168 (1,168–1,168) | **2,457** (2,230–2,570) | **2.87×** (**1.15× Cogit**) | 2,143 (2,141–2,302) |
+| Pharo 15 `0 tinyBenchmarks` (M sends/s, med / range) | 49.3 (48.0–49.3) | 66.0 (65.7–66.2) | **181.6** (165.1–181.6) | **3.69×** (84% Cogit) | 216.6 (216.3–229.8) |
+
+- **Zero-LLVM Runtime Compile Latency** (`LLVMIR_JIT_STATS=1`):
+  - `0 tinyBenchmarks`: `1,401` methods compiled, **median `12.6 µs/method`** (mean `15.1 µs`, p95 `30.0 µs`).
+  - Full Pharo 13 7,500-test workload: `20,229` methods compiled across `48` full arena flushes, **median `14.9 µs/method`** (mean `18.7 µs`, p95 `44.8 µs`).
+  - Full Pharo 15 3,305-test workload: `12,895` methods compiled across `31` arena flushes, **median `13.5 µs/method`** (mean `17.2 µs`, p95 `36.5 µs`).
+- **Real Pharo 13 & Pharo 15 Test Suites (`LLVM_IR_JIT=ON`, Release Clang 18 AND `DEBUGVM=1` assertions)**:
+  - **Pharo 13 Release**: `7,500 / 7,500` passing (`0` failures, `0` errors) across `Kernel-Tests` (981), `OpalCompiler-Tests` (1,609), `UnifiedFFI-Tests` (202), `Collections-Sequenceable-Tests` (1,762), `Collections-Unordered-Tests` (1,781), `Collections-Strings-Tests` (843), and `Reflectivity-Tests` (322).
+  - **Pharo 13 `DEBUGVM=1`**: `2,792 / 2,792` passing (`0` failures, `0` errors, `0` VM assertions) across `Kernel-Tests` (981), `OpalCompiler-Tests` (1,609), and `UnifiedFFI-Tests` (202).
+  - **Pharo 15 Release**: `3,305 / 3,305` passing (`0` failures, `0` errors) across `Kernel-Tests` (906) and `OpalCompiler-Tests` (2,399).
+  - **Targeted Spur64 & Runtime Stress Suite (Release + `DEBUGVM=1`)**: hot loops interleaved with `Smalltalk garbageCollect` / `voidCogVMState` / `Object flushCache`, two-way `become:` on live JITted `CompiledMethod`s, live method recompilation, `FullBlockClosure` non-local returns, Debugger `Context>>step` over JITted methods, `super` sends, megamorphic PIC sites, `SmallInteger` overflow + `SmallFloat64`/`BoxedFloat64`/`NaN` edge cases in fused ops, old-to-new write barriers + >255-slot arrays + immutability, re-entrant `FFICallbackParametersTest` interleaved with GC & `flushCache`, and `AndreasSystemProfiler`.
+
+---
+
 ## Open Decisions for Next Iteration
 
 - **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. an external C/C++/Rust DSL (simpler Clang integration, closer to Deegen).

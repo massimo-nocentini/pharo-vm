@@ -128,6 +128,18 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_sp), 200);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_fp), 208);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_method), 216);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, out_tos), 224);
+#ifdef LLVM_IR_JIT
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, retMap), 232);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitMethodTable), 240);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch0), 248);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch1), 256);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitOutEntry), 264);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, blockCounters), 272);
+LLVMIR_CHECK_IS(sizeof(LLVMIRPicSlot), 32);
+LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 64);
+LLVMIR_CHECK_IS(sizeof(LLVMIRRetMapEntry), 16);
+LLVMIR_CHECK_IS(sizeof(LLVMIRJitMtblEntry), 16);
+#endif
 
 enum {
     LLVMIR_HE_DISPATCH,
@@ -146,6 +158,19 @@ extern int64_t llvmir_trampoline_run(
 static LLVMIRHotState g_llvmir_state __attribute__((aligned(64)));
 
 static __attribute__((noinline)) sqInt interpretGeneric(sqInt hotEntry, sqInt hotArg);
+
+#ifdef LLVM_IR_JIT
+static LLVMIRRetMapEntry  g_jit_ret_map[LLVMIR_RETMAP_SIZE] __attribute__((aligned(64)));
+static LLVMIRJitMtblEntry g_jit_mtbl[LLVMIR_JIT_MTBL_SIZE]  __attribute__((aligned(64)));
+static uint32_t           g_jit_blk_cnts[LLVMIR_BLK_CNT_SIZE] __attribute__((aligned(64)));
+static void *llvmir_jit_lookup_code(Oop m);
+static void  llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile);
+static void  llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip);
+static void  llvmir_jit_flush_all(void);
+static void  llvmir_jit_on_scavenge(void);
+static void  llvmir_jit_flush_method(sqInt methodOop);
+static void  llvmir_jit_flush_selector(sqInt selectorOop);
+#endif
 
 /* =========================================================================
  * MethodCache activation metadata filler (called by addNewMethodToCache,
@@ -169,6 +194,16 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
     w[10] = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
     w[11] = nn;
     w[12] = 1U + (na << 8);
+#ifdef LLVM_IR_JIT
+    if (nn != 255U && e[MethodCachePrimFunction] == 0) {
+        void *jcode = llvmir_jit_lookup_code((Oop)m);
+        e[7] = (sqIntptr_t)jcode;
+        w[13] = jcode ? 0U : (uint32_t)LLVMIR_JIT_THRESHOLD;
+    } else {
+        e[7] = 0;
+        w[13] = 0;
+    }
+#endif
 }
 
 static __attribute__((noinline)) void
@@ -214,6 +249,11 @@ llvmir_sync_hot_state(LLVMIRHotState *st)
     st->primStringAt      = (int64_t)(intptr_t)primitiveStringAt;
     st->primAtPut         = (int64_t)(intptr_t)primitiveAtPut;
     st->primStringAtPut   = (int64_t)(intptr_t)primitiveStringAtPut;
+#ifdef LLVM_IR_JIT
+    st->retMap            = g_jit_ret_map;
+    st->jitMethodTable    = g_jit_mtbl;
+    st->blockCounters     = g_jit_blk_cnts;
+#endif
 }
 
 static inline void
@@ -225,6 +265,9 @@ llvmir_write_out_state(LLVMIRHotState *st, int ip_delta)
     st->out_sp     = GIV(stackPointer);
     st->out_fp     = GIV(framePointer);
     st->out_method = (Oop)GIV(method);
+#ifdef LLVM_IR_JIT
+    st->jitOutEntry = NULL;
+#endif
 }
 
 static __attribute__((noinline)) sqInt
@@ -302,6 +345,9 @@ llvmir_rt_call_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp
                     sqIntptr_t *arg_mc_entry, uint32_t arg_nargs)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+#ifdef LLVM_IR_JIT
+    st->jitOutEntry = NULL;
+#endif
     sqIntptr_t pf = arg_mc_entry[MethodCachePrimFunction];
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
@@ -318,6 +364,9 @@ llvmir_rt_call_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp
         return;
     }
     GIV(primFailCode) = 0;
+#ifdef LLVM_IR_JIT
+    st->jitOutEntry = NULL;
+#endif
     char *savedFP = arg_fp;
     char *savedSP = arg_sp + (uintptr_t)arg_nargs * 8;
     primitiveFunctionPointer();
@@ -325,6 +374,11 @@ llvmir_rt_call_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp
          && (GIV(framePointer) != savedFP || GIV(stackPointer) == savedSP))
         || llvmirAfterPrimitive(savedFP, savedSP)) {
         llvmir_write_out_state(st, 1);
+#ifdef LLVM_IR_JIT
+        if (GIV(framePointer) == savedFP && GIV(stackPointer) == savedSP && GIV(instructionPointer) == arg_ip) {
+            llvmir_jit_try_retmap_after_prim(st, arg_ip);
+        }
+#endif
         return;
     }
     interpretGeneric(LLVMIR_HE_ACTIVATE, 0);
@@ -347,6 +401,9 @@ llvmir_rt_overflow(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *ar
         handleStackOverflowOrEventAllowContextSwitch(allowSwitch);
     }
     llvmir_write_out_state(st, 1);
+#ifdef LLVM_IR_JIT
+    llvmir_jit_try_osr(st, 0);
+#endif
 }
 
 void
@@ -362,6 +419,9 @@ llvmir_rt_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *arg_
         checkForEventsMayContextSwitch(1);
     }
     llvmir_write_out_state(st, 1);
+#ifdef LLVM_IR_JIT
+    llvmir_jit_try_osr(st, 1);
+#endif
 }
 
 void
@@ -526,6 +586,10 @@ llvmir_rt_context_ivar(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg
     st->out_tos             = (Oop)instVarofContext((sqInt)arg_idx, (sqInt)rcvr);
     llvmir_write_out_state(st, 0);
 }
+
+#ifdef LLVM_IR_JIT
+#include "jit_pass2.inc"
+#endif
 
 /* =========================================================================
  * Main StackInterpreter entry point: launches the LLVM-IR Pass 1 threaded loop

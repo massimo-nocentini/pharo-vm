@@ -818,3 +818,209 @@ Oop bc_pop_store_remote_temp(void) {
     vm_stack_drop(1);
     return vm_dispatch_next(3);
 }
+
+/* =========================================================================
+ * Pass 2 Copy-and-Patch Canonical Helpers & Fused Superinstructions
+ * (Compiled into the exact same canonical.ll; ignored by Pass 1)
+ * ========================================================================= */
+Oop bc_jit_flush_tos(void) {
+    vm_stack_flush();
+    return vm_dispatch_next(0);
+}
+
+Oop bc_jit_cold_fallback(void) {
+    return vm_cold_generic();
+}
+
+Oop bc_jit_jump_fwd(void) {
+    return vm_branch_rel(0, 0);
+}
+
+Oop bc_jit_jump_back(void) {
+    return vm_branch_back_rel(0, 0);
+}
+
+Oop bc_jit_push_smi_imm(void) {
+    vm_stack_push((Oop)(int64_t)vm_imm_i32());
+    return vm_dispatch_next(0);
+}
+
+Oop bc_jit_push_temp_fp(void) {
+    vm_stack_push(vm_get_temp_fp_off(vm_imm_i32()));
+    return vm_dispatch_next(0);
+}
+
+Oop bc_jit_pop_store_temp_fp(void) {
+    Oop v = vm_stack_peek(0);
+    vm_set_temp_fp_off(vm_imm_i32(), v);
+    vm_stack_drop(1);
+    return vm_dispatch_next(0);
+}
+
+Oop bc_jit_store_temp_fp(void) {
+    Oop v = vm_stack_peek(0);
+    vm_set_temp_fp_off(vm_imm_i32(), v);
+    return vm_dispatch_next(0);
+}
+
+Oop bc_jit_send_pic_0(void) { return vm_send_pic(0); }
+Oop bc_jit_send_pic_1(void) { return vm_send_pic(1); }
+Oop bc_jit_send_pic_2(void) { return vm_send_pic(2); }
+Oop bc_jit_send_pic_n(void) { return vm_send_pic(vm_imm_u8(1)); }
+
+Oop bc_jit_send_pic_special_0(void) { return vm_send_pic_special(0); }
+Oop bc_jit_send_pic_special_1(void) { return vm_send_pic_special(1); }
+Oop bc_jit_send_pic_special_2(void) { return vm_send_pic_special(2); }
+
+/* Fused comparison + conditional branch superinstructions */
+#define DEFINE_FUSED_CMP_BR(NAME, OP, INVERT)                       \
+Oop NAME(void) {                                                    \
+    Oop a = vm_stack_peek(0);                                       \
+    Oop r = vm_stack_peek(1);                                       \
+    if (LIKELY((r & a & 1) != 0)) {                                 \
+        vm_stack_drop(2);                                           \
+        return vm_branch_cond_i1((uint32_t)((r OP a) ^ (INVERT)));  \
+    }                                                               \
+    if (OOP_IS_SFLOAT(r) && OOP_IS_SFLOAT(a)) {                     \
+        double x = spur64_sfloat_val(r);                            \
+        double y = spur64_sfloat_val(a);                            \
+        vm_stack_drop(2);                                           \
+        return vm_branch_cond_i1((uint32_t)((x OP y) ^ (INVERT)));  \
+    }                                                               \
+    return vm_cold_arith_mixed();                                   \
+}
+
+DEFINE_FUSED_CMP_BR(bc_fused_lt_jfalse, <,  1U)
+DEFINE_FUSED_CMP_BR(bc_fused_gt_jfalse, >,  1U)
+DEFINE_FUSED_CMP_BR(bc_fused_le_jfalse, <=, 1U)
+DEFINE_FUSED_CMP_BR(bc_fused_ge_jfalse, >=, 1U)
+DEFINE_FUSED_CMP_BR(bc_fused_eq_jfalse, ==, 1U)
+DEFINE_FUSED_CMP_BR(bc_fused_ne_jfalse, !=, 1U)
+
+DEFINE_FUSED_CMP_BR(bc_fused_lt_jtrue,  <,  0U)
+DEFINE_FUSED_CMP_BR(bc_fused_gt_jtrue,  >,  0U)
+DEFINE_FUSED_CMP_BR(bc_fused_le_jtrue,  <=, 0U)
+DEFINE_FUSED_CMP_BR(bc_fused_ge_jtrue,  >=, 0U)
+DEFINE_FUSED_CMP_BR(bc_fused_eq_jtrue,  ==, 0U)
+DEFINE_FUSED_CMP_BR(bc_fused_ne_jtrue,  !=, 0U)
+#undef DEFINE_FUSED_CMP_BR
+
+Oop bc_fused_ident_jfalse(void) {
+    Oop a = vm_stack_peek(0);
+    Oop r = vm_stack_peek(1);
+    if (UNLIKELY(spur64_is_forwarded(r) || spur64_is_forwarded(a))) {
+        return vm_cold_generic();
+    }
+    vm_stack_drop(2);
+    return vm_branch_cond_i1((uint32_t)(r != a));
+}
+
+Oop bc_fused_ident_jtrue(void) {
+    Oop a = vm_stack_peek(0);
+    Oop r = vm_stack_peek(1);
+    if (UNLIKELY(spur64_is_forwarded(r) || spur64_is_forwarded(a))) {
+        return vm_cold_generic();
+    }
+    vm_stack_drop(2);
+    return vm_branch_cond_i1((uint32_t)(r == a));
+}
+
+Oop bc_fused_not_ident_jfalse(void) {
+    Oop a = vm_stack_peek(0);
+    Oop r = vm_stack_peek(1);
+    if (UNLIKELY(spur64_is_forwarded(r) || spur64_is_forwarded(a))) {
+        return vm_cold_generic();
+    }
+    vm_stack_drop(2);
+    return vm_branch_cond_i1((uint32_t)(r == a));
+}
+
+Oop bc_fused_not_ident_jtrue(void) {
+    Oop a = vm_stack_peek(0);
+    Oop r = vm_stack_peek(1);
+    if (UNLIKELY(spur64_is_forwarded(r) || spur64_is_forwarded(a))) {
+        return vm_cold_generic();
+    }
+    vm_stack_drop(2);
+    return vm_branch_cond_i1((uint32_t)(r != a));
+}
+
+/* Fused constant SmallInteger arithmetic & compare-branch */
+Oop bc_fused_add_imm(void) {
+    Oop v = vm_stack_peek(0);
+    if (LIKELY((v & 1) != 0)) {
+        Oop res;
+        if (LIKELY(!__builtin_add_overflow(v, (Oop)(int64_t)vm_imm_i32(), &res))) {
+            vm_stack_replace_top(res);
+            return vm_dispatch_next(0);
+        }
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_lt_imm_jfalse(void) {
+    Oop r = vm_stack_peek(0);
+    if (LIKELY((r & 1) != 0)) {
+        Oop rhs = (Oop)(int64_t)vm_imm_i32();
+        vm_stack_drop(1);
+        return vm_branch_cond_i1((uint32_t)(r >= rhs));
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_le_imm_jfalse(void) {
+    Oop r = vm_stack_peek(0);
+    if (LIKELY((r & 1) != 0)) {
+        Oop rhs = (Oop)(int64_t)vm_imm_i32();
+        vm_stack_drop(1);
+        return vm_branch_cond_i1((uint32_t)(r > rhs));
+    }
+    return vm_cold_generic();
+}
+
+/* Fused FP-temp arithmetic & compare-branch (State 1: zero stack traffic!) */
+Oop bc_fused_add_temp(void) {
+    Oop r = vm_stack_peek(0);
+    Oop a = vm_get_temp_fp_off(vm_imm_i32());
+    if (LIKELY((r & a & 1) != 0)) {
+        Oop s = (Oop)((UOop)r + (UOop)a - 1ULL);
+        if (LIKELY(((s ^ r) & (s ^ a)) >= 0)) {
+            vm_stack_replace_top(s);
+            return vm_dispatch_next(0);
+        }
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_sub_temp(void) {
+    Oop r = vm_stack_peek(0);
+    Oop a = vm_get_temp_fp_off(vm_imm_i32());
+    if (LIKELY((r & a & 1) != 0)) {
+        Oop s = (Oop)((UOop)r - (UOop)a + 1ULL);
+        if (LIKELY(((r ^ a) & (r ^ s)) >= 0)) {
+            vm_stack_replace_top(s);
+            return vm_dispatch_next(0);
+        }
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_le_temp_jfalse(void) {
+    Oop r = vm_stack_peek(0);
+    Oop a = vm_get_temp_fp_off(vm_imm_i32());
+    if (LIKELY((r & a & 1) != 0)) {
+        vm_stack_drop(1);
+        return vm_branch_cond_i1((uint32_t)(r > a));
+    }
+    return vm_cold_generic();
+}
+
+Oop bc_fused_lt_temp_jfalse(void) {
+    Oop r = vm_stack_peek(0);
+    Oop a = vm_get_temp_fp_off(vm_imm_i32());
+    if (LIKELY((r & a & 1) != 0)) {
+        vm_stack_drop(1);
+        return vm_branch_cond_i1((uint32_t)(r >= a));
+    }
+    return vm_cold_generic();
+}

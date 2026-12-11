@@ -154,6 +154,13 @@ OFF_OUT_SP       = 200
 OFF_OUT_FP       = 208
 OFF_OUT_METHOD   = 216
 OFF_OUT_TOS      = 224
+# Pass 2 Copy-and-Patch JIT fields (only emitted when --jit is passed)
+OFF_RETMAP       = 232
+OFF_JIT_MTBL     = 240
+OFF_JIT_SCR0     = 248
+OFF_JIT_SCR1     = 256
+OFF_JIT_OUTENT   = 264
+OFF_BLK_CNTS     = 272
 
 TERMINATING_INTRINSICS = {
     "vm_dispatch_next",
@@ -409,6 +416,7 @@ def lower_handler(
     in_tos: int,
     imm_val: int,
     opcode: int,
+    jit: bool = False,
 ) -> str:
     prefix = f"h_{opcode}_s{in_tos}_"
     tg = TempGen(prefix)
@@ -1017,7 +1025,10 @@ def lower_handler(
                     b_lines.append(f"  {new_ip} = getelementptr inbounds i8, ptr {cip}, i64 1")
                     b_lines.append(f"  {cmp_} = getelementptr inbounds i8, ptr {cfp}, i64 -8")
                     b_lines.append(f"  {new_m} = load i64, ptr {cmp_}, align 8")
-                    emit_dispatch(b_lines, tg, new_ip, new_sp, cfp, ret_val, new_m, 1)
+                    if jit:
+                        emit_tail_call(b_lines, tg, "@llvmir_jit_resume_s1", new_ip, new_sp, cfp, ret_val, new_m)
+                    else:
+                        emit_dispatch(b_lines, tg, new_ip, new_sp, cfp, ret_val, new_m, 1)
                     terminated = True
                 elif name == "vm_cold_generic":
                     if has_tos:
@@ -2330,10 +2341,11 @@ call_prim:
 """
 
 
-def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = False) -> str:
+def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = False, jit: bool = False) -> str:
     """Emit a specialized 3-probe methodCache send helper (0, 1, 2, dyn, or super)."""
+    linkage = "dso_local" if jit else "internal"
     out: List[str] = [
-        f"define internal ghccc i64 @{name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %method) nounwind {{"
+        f"define {linkage} ghccc i64 @{name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %method) nounwind {{"
     ]
     if fixed_nargs is not None:
         if fixed_nargs == 0:
@@ -2468,6 +2480,27 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
     out.append("  %ro = musttail call ghccc i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %nm)")
     out.append("  ret i64 %ro")
     out.append("do_disp:")
+    if jit:
+        # Check Pass 2 JIT entry in methodCache[+56] (same 64-byte cache line!)
+        out.append("  %p_je = getelementptr inbounds i8, ptr %entry, i64 56")
+        out.append("  %je = load ptr, ptr %p_je, align 8")
+        out.append("  %has_je = icmp ne ptr %je, null")
+        out.append("  br i1 %has_je, label %go_jit, label %chk_tierup, !prof !0")
+        out.append("go_jit:")
+        out.append("  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %nm)")
+        out.append("  ret i64 %rj")
+        out.append("chk_tierup:")
+        out.append("  %p_hc = getelementptr inbounds i8, ptr %entry, i64 52")
+        out.append("  %hc = load i32, ptr %p_hc, align 4")
+        out.append("  %hc_dec = add i32 %hc, -1")
+        out.append("  store i32 %hc_dec, ptr %p_hc, align 4")
+        out.append("  %do_comp = icmp eq i32 %hc_dec, 0")
+        out.append("  br i1 %do_comp, label %go_compile, label %go_p1, !prof !1")
+        out.append("go_compile:")
+        out.append("  %mc_ic = ptrtoint ptr %entry to i64")
+        out.append("  %rc_ = musttail call ghccc i64 @llvmir_jit_thunk_compile(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 %mc_ic, i64 %nm)")
+        out.append("  ret i64 %rc_")
+        out.append("go_p1:")
     out.append("  %bc = load i8, ptr %new_ip, align 1")
     out.append("  %bidx = zext i8 %bc to i64")
     out.append("  %dslot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bidx")
@@ -2517,12 +2550,16 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
     out.append("  %qval = phi i64 [ %qiv, %quick_ivar ], [ %rcvr, %quick_const ], [ %qt, %qc_t ], [ %qf, %qc_f ], [ %qn, %qc_n ], [ %qs, %qc_smi ]")
     out.append("  %sp_q = getelementptr inbounds i64, ptr %sp, i64 1")
     out.append("  %ip_q = getelementptr inbounds i8, ptr %ip, i64 1")
-    out.append("  %bc_q = load i8, ptr %ip_q, align 1")
-    out.append("  %bi_q = zext i8 %bc_q to i64")
-    out.append("  %sl_q = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi_q")
-    out.append("  %fn_q = load ptr, ptr %sl_q, align 8")
-    out.append("  %rq = musttail call ghccc i64 %fn_q(ptr %vm, ptr %ip_q, ptr %sp_q, ptr %fp, i64 %qval, i64 %method)")
-    out.append("  ret i64 %rq")
+    if jit:
+        out.append("  %rq = musttail call ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %ip_q, ptr %sp_q, ptr %fp, i64 %qval, i64 %method)")
+        out.append("  ret i64 %rq")
+    else:
+        out.append("  %bc_q = load i8, ptr %ip_q, align 1")
+        out.append("  %bi_q = zext i8 %bc_q to i64")
+        out.append("  %sl_q = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi_q")
+        out.append("  %fn_q = load ptr, ptr %sl_q, align 8")
+        out.append("  %rq = musttail call ghccc i64 %fn_q(ptr %vm, ptr %ip_q, ptr %sp_q, ptr %fp, i64 %qval, i64 %method)")
+        out.append("  ret i64 %rq")
 
     # Hot primitives / C primitives
     out.append("to_hot_prim:")
@@ -2547,7 +2584,359 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
     return "\n".join(out)
 
 
-def generate_pass1_ir(canonical_path: str) -> str:
+JIT_EXPORTED_SHARED_FNS = (
+    "llvmir_thunk_generic_s0",
+    "llvmir_thunk_generic_s1",
+    "llvmir_thunk_arith_mixed_s0",
+    "llvmir_thunk_arith_mixed_s1",
+    "llvmir_thunk_float_box",
+    "llvmir_thunk_marry_this_context",
+    "llvmir_thunk_marry_for_closure",
+    "llvmir_thunk_context_ivar",
+    "llvmir_thunk_overflow",
+    "llvmir_thunk_events",
+    "llvmir_thunk_return",
+    "llvmir_thunk_caller_return",
+    "llvmir_closure_0",
+    "llvmir_closure_1",
+)
+
+JIT_BRIDGE_IR = f"""
+; =========================================================================
+; Pass 2 Copy-and-Patch JIT Runtime Bridge Thunks (permanent in interp_pass1.o)
+; =========================================================================
+declare i32 @llvmir_rt_jit_compile(ptr, ptr, ptr, ptr, i64, ptr) cold noinline nounwind
+declare i32 @llvmir_rt_jit_compile_block(ptr, ptr, ptr, ptr, i64) cold noinline nounwind
+declare i32 @llvmir_rt_jit_pic_miss(ptr, ptr, ptr, ptr, i64, i64) cold noinline nounwind
+declare ptr @llvmir_rt_jit_return_miss(ptr, ptr, i64) cold noinline nounwind
+
+; Fast State-1 resume helper: if caller_ip (= ip - 1) is in ReturnMap, jump straight
+; back into the JITted caller; otherwise dispatch Pass 1 vm_dispatch_s1.
+define internal ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+  %cip = getelementptr inbounds i8, ptr %ip, i64 -1
+  %p_rm = getelementptr inbounds i8, ptr %vm, i64 {OFF_RETMAP}
+  %rm = load ptr, ptr %p_rm, align 8
+  %cip_i = ptrtoint ptr %cip to i64
+  %cip_hi = lshr i64 %cip_i, 13
+  %rh = xor i64 %cip_i, %cip_hi
+  %ix = and i64 %rh, 8191
+  %bo = shl i64 %ix, 4
+  %re = getelementptr inbounds i8, ptr %rm, i64 %bo
+  %re_ip = load ptr, ptr %re, align 8
+  %hit = icmp eq ptr %re_ip, %cip
+  br i1 %hit, label %go_jit, label %go_p1, !prof !0
+go_jit:
+  %p_rpc = getelementptr inbounds i8, ptr %re, i64 8
+  %rpc = load ptr, ptr %p_rpc, align 8
+  %rj = musttail call ghccc i64 %rpc(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %rj
+go_p1:
+  %bc = load i8, ptr %ip, align 1
+  %bi = zext i8 %bc to i64
+  %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi
+  %fn = load ptr, ptr %sl, align 8
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %r1
+}}
+
+define dso_local ghccc i64 @llvmir_jit_thunk_return_miss(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) cold noinline nounwind {{
+  %res = call ptr @llvmir_rt_jit_return_miss(ptr %vm, ptr %ip, i64 %method)
+  %ok = icmp ne ptr %res, null
+  br i1 %ok, label %go_jit, label %go_p1
+go_jit:
+  %rj = musttail call ghccc i64 %res(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %rj
+go_p1:
+  %bc = load i8, ptr %ip, align 1
+  %bi = zext i8 %bc to i64
+  %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi
+  %fn = load ptr, ptr %sl, align 8
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %r1
+}}
+
+define internal ghccc i64 @llvmir_jit_thunk_compile(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %mc_int, i64 %method) cold noinline nounwind {{
+  %mc = inttoptr i64 %mc_int to ptr
+  %ok = call i32 @llvmir_rt_jit_compile(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method, ptr %mc)
+  %is_ok = icmp ne i32 %ok, 0
+  br i1 %is_ok, label %go_jit, label %go_p1
+go_jit:
+  %p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je = load ptr, ptr %p_je, align 8
+  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %rj
+go_p1:
+  %bc = load i8, ptr %ip, align 1
+  %bi = zext i8 %bc to i64
+  %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi
+  %fn = load ptr, ptr %sl, align 8
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %r1
+}}
+
+define internal ghccc i64 @llvmir_jit_thunk_compile_block(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) cold noinline nounwind {{
+  %ok = call i32 @llvmir_rt_jit_compile_block(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method)
+  %is_ok = icmp ne i32 %ok, 0
+  br i1 %is_ok, label %go_jit, label %go_p1
+go_jit:
+  %p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je = load ptr, ptr %p_je, align 8
+  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %rj
+go_p1:
+  %bc = load i8, ptr %ip, align 1
+  %bi = zext i8 %bc to i64
+  %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi
+  %fn = load ptr, ptr %sl, align 8
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %r1
+}}
+
+define dso_local ghccc i64 @llvmir_jit_thunk_pic_miss(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %method) cold noinline nounwind {{
+  %mode = call i32 @llvmir_rt_jit_pic_miss(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method, i64 %sel)
+  %p_ip = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_IP}
+  %nip = load ptr, ptr %p_ip, align 8
+  %p_sp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}
+  %nsp = load ptr, ptr %p_sp, align 8
+  %p_fp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_FP}
+  %nfp = load ptr, ptr %p_fp, align 8
+  %p_m = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}
+  %nm = load i64, ptr %p_m, align 8
+  switch i32 %mode, label %m_p1_s0 [
+    i32 1, label %m_p1_s1
+    i32 2, label %m_jit_s0
+    i32 3, label %m_jit_s1
+  ]
+m_jit_s0:
+  %p_je0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je0 = load ptr, ptr %p_je0, align 8
+  %rj0 = musttail call ghccc i64 %je0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %rj0
+m_jit_s1:
+  %p_je1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je1 = load ptr, ptr %p_je1, align 8
+  %p_t1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
+  %nt1 = load i64, ptr %p_t1, align 8
+  %rj1 = musttail call ghccc i64 %je1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt1, i64 %nm)
+  ret i64 %rj1
+m_p1_s1:
+  %p_t2 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
+  %nt2 = load i64, ptr %p_t2, align 8
+  %bc1 = load i8, ptr %nip, align 1
+  %bi1 = zext i8 %bc1 to i64
+  %sl1 = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi1
+  %fn1 = load ptr, ptr %sl1, align 8
+  %r1 = musttail call ghccc i64 %fn1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt2, i64 %nm)
+  ret i64 %r1
+m_p1_s0:
+  %bc0 = load i8, ptr %nip, align 1
+  %bi0 = zext i8 %bc0 to i64
+  %sl0 = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi0
+  %fn0 = load ptr, ptr %sl0, align 8
+  %r0 = musttail call ghccc i64 %fn0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
+  ret i64 %r0
+}}
+
+; Installed in PIC slot target_entry while callee is not yet compiled.
+; Checks jitMethodTable (in case callee compiled via another site), ticks
+; tier-up counter, or dispatches Pass 1 at callee's first bytecode.
+define dso_local ghccc i64 @llvmir_jit_callee_tierup_stub(ptr %vm, ptr %ip_unused, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+  %mp = inttoptr i64 %method to ptr
+  %p_hd = getelementptr inbounds i8, ptr %mp, i64 8
+  %hd = load i64, ptr %p_hd, align 8
+  %lbytes = and i64 %hd, 262136
+  %ip_off = add i64 %lbytes, 16
+  %new_ip = getelementptr inbounds i8, ptr %mp, i64 %ip_off
+  %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}
+  %mt = load ptr, ptr %p_mt, align 8
+  %sh = lshr i64 %method, 4
+  %ix = and i64 %sh, 4095
+  %bo = shl i64 %ix, 4
+  %me = getelementptr inbounds i8, ptr %mt, i64 %bo
+  %mm = load i64, ptr %me, align 8
+  %hit = icmp eq i64 %mm, %method
+  br i1 %hit, label %go_jit, label %chk_cnt, !prof !0
+go_jit:
+  %p_mc = getelementptr inbounds i8, ptr %me, i64 8
+  %mc = load ptr, ptr %p_mc, align 8
+  %rj = musttail call ghccc i64 %mc(ptr %vm, ptr %new_ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %rj
+chk_cnt:
+  %p_bc = getelementptr inbounds i8, ptr %vm, i64 {OFF_BLK_CNTS}
+  %bcnt = load ptr, ptr %p_bc, align 8
+  %cix = and i64 %sh, 1023
+  %cp = getelementptr inbounds i32, ptr %bcnt, i64 %cix
+  %cv = load i32, ptr %cp, align 4
+  %cv1 = add i32 %cv, 1
+  store i32 %cv1, ptr %cp, align 4
+  %hot = icmp eq i32 %cv1, 16
+  br i1 %hot, label %do_comp, label %go_p1, !prof !1
+do_comp:
+  %rc = musttail call ghccc i64 @llvmir_jit_thunk_compile_block(ptr %vm, ptr %new_ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %rc
+go_p1:
+  %b = load i8, ptr %new_ip, align 1
+  %bi = zext i8 %b to i64
+  %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi
+  %fn = load ptr, ptr %sl, align 8
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %new_ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %r1
+}}
+"""
+
+
+def transform_shared_runtime_for_jit(ir: str) -> str:
+    # 1. Export thunks/closure helpers referenced by Pass 2 stencils
+    for fn in JIT_EXPORTED_SHARED_FNS:
+        old = f"define internal ghccc i64 @{fn}("
+        new = f"define dso_local ghccc i64 @{fn}("
+        assert old in ir, f"missing {old}"
+        ir = ir.replace(old, new, 1)
+
+    # 2. Allow llvmir_thunk_overflow and llvmir_thunk_events to resume directly in JIT (OSR)
+    for th in ("llvmir_thunk_overflow", "llvmir_thunk_events"):
+        marker = f"define dso_local ghccc i64 @{th}("
+        i = ir.index(marker)
+        j = ir.index("\n}\n", i)
+        seg = ir[i:j]
+        old_tail = (
+            "  %bc = load i8, ptr %nip, align 1\n"
+            "  %idx = zext i8 %bc to i64\n"
+            "  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx\n"
+            "  %fn = load ptr, ptr %slot, align 8\n"
+            "  %r = musttail call ghccc i64 %fn(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)\n"
+            "  ret i64 %r"
+        )
+        new_tail = (
+            f"  %p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}\n"
+            "  %je = load ptr, ptr %p_je, align 8\n"
+            "  %has_je = icmp ne ptr %je, null\n"
+            "  br i1 %has_je, label %go_jit, label %go_p1, !prof !0\n"
+            "go_jit:\n"
+            "  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)\n"
+            "  ret i64 %rj\n"
+            "go_p1:\n" + old_tail
+        )
+        assert old_tail in seg, f"{th} tail mismatch"
+        ir = ir[:i] + seg.replace(old_tail, new_tail, 1) + ir[j:]
+
+    # 3. Allow llvmir_thunk_call_prim to resume directly into JIT caller after leaf C primitive!
+    marker = "define internal ghccc i64 @llvmir_thunk_call_prim("
+    i = ir.index(marker)
+    j = ir.index("\n}\n", i)
+    seg = ir[i:j]
+    old_tail = (
+        "  %bc = load i8, ptr %nip, align 1\n"
+        "  %idx = zext i8 %bc to i64\n"
+        "  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx\n"
+        "  %fn = load ptr, ptr %slot, align 8\n"
+        "  %r = musttail call ghccc i64 %fn(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)\n"
+        "  ret i64 %r"
+    )
+    new_tail = (
+        f"  %p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}\n"
+        "  %je = load ptr, ptr %p_je, align 8\n"
+        "  %has_je = icmp ne ptr %je, null\n"
+        "  br i1 %has_je, label %go_jit, label %go_p1\n"
+        "go_jit:\n"
+        f"  %p_ot = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}\n"
+        "  %ot = load i64, ptr %p_ot, align 8\n"
+        "  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %ot, i64 %nm)\n"
+        "  ret i64 %rj\n"
+        "go_p1:\n" + old_tail
+    )
+    assert old_tail in seg, "call_prim tail mismatch"
+    ir = ir[:i] + seg.replace(old_tail, new_tail, 1) + ir[j:]
+
+    # 4. Enter JIT for CompiledBlocks inside llvmir_activate_closure!
+    marker = "define internal ghccc i64 @llvmir_activate_closure("
+    i = ir.index(marker)
+    j = ir.index("\n}\n", i)
+    seg = ir[i:j]
+    old_disp = (
+        "do_disp:\n"
+        "  %bc = load i8, ptr %new_ip, align 1\n"
+        "  %idx = zext i8 %bc to i64\n"
+        "  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx\n"
+        "  %fn = load ptr, ptr %slot, align 8\n"
+        "  %rd = musttail call ghccc i64 %fn(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
+        "  ret i64 %rd"
+    )
+    new_disp = (
+        "do_disp:\n"
+        f"  %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}\n"
+        "  %mt = load ptr, ptr %p_mt, align 8\n"
+        "  %cb_sh = lshr i64 %cb, 4\n"
+        "  %cb_ix = and i64 %cb_sh, 4095\n"
+        "  %cb_bo = shl i64 %cb_ix, 4\n"
+        "  %cb_me = getelementptr inbounds i8, ptr %mt, i64 %cb_bo\n"
+        "  %cb_mm = load i64, ptr %cb_me, align 8\n"
+        "  %cb_hit = icmp eq i64 %cb_mm, %cb\n"
+        "  br i1 %cb_hit, label %cb_jit, label %cb_cnt, !prof !0\n"
+        "cb_jit:\n"
+        "  %p_cbj = getelementptr inbounds i8, ptr %cb_me, i64 8\n"
+        "  %cbj = load ptr, ptr %p_cbj, align 8\n"
+        "  %rcbj = musttail call ghccc i64 %cbj(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
+        "  ret i64 %rcbj\n"
+        "cb_cnt:\n"
+        f"  %p_bcnt = getelementptr inbounds i8, ptr %vm, i64 {OFF_BLK_CNTS}\n"
+        "  %bcnt = load ptr, ptr %p_bcnt, align 8\n"
+        "  %bc_ix = and i64 %cb_sh, 1023\n"
+        "  %bc_p = getelementptr inbounds i32, ptr %bcnt, i64 %bc_ix\n"
+        "  %bc_v = load i32, ptr %bc_p, align 4\n"
+        "  %bc_v1 = add i32 %bc_v, 1\n"
+        "  store i32 %bc_v1, ptr %bc_p, align 4\n"
+        "  %bc_hot = icmp eq i32 %bc_v1, 16\n"
+        "  br i1 %bc_hot, label %cb_comp, label %cb_p1, !prof !1\n"
+        "cb_comp:\n"
+        "  %rcbc = musttail call ghccc i64 @llvmir_jit_thunk_compile_block(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
+        "  ret i64 %rcbc\n"
+        "cb_p1:\n"
+        "  %bc = load i8, ptr %new_ip, align 1\n"
+        "  %idx = zext i8 %bc to i64\n"
+        "  %slot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %idx\n"
+        "  %fn = load ptr, ptr %slot, align 8\n"
+        "  %rd = musttail call ghccc i64 %fn(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
+        "  ret i64 %rd"
+    )
+    assert old_disp in seg, "activate_closure do_disp mismatch"
+    ir = ir[:i] + seg.replace(old_disp, new_disp, 1) + ir[j:]
+
+    # 5. Route all 7 inline hot-primitive exits in llvmir_send_hot_prim through llvmir_jit_resume_s1!
+    marker = "define internal ghccc i64 @llvmir_send_hot_prim("
+    i = ir.index(marker)
+    j = ir.index("\n}\n", i)
+    seg = ir[i:j]
+    for sfx, val_var in (
+        ("c", "%clso"),
+        ("i", "%bv"),
+        ("n", "%fs"),
+        ("a", "%av"),
+        ("b", "%bv2"),
+        ("p1", "%ap_v"),
+        ("p2", "%ap_v"),
+    ):
+        ret_var = f"%r{sfx}" if sfx not in ("p1", "p2") else f"%r{sfx}_r"
+        old_ex = (
+            f"  %bc_{sfx} = load i8, ptr %ip_{sfx}, align 1\n"
+            f"  %bi_{sfx} = zext i8 %bc_{sfx} to i64\n"
+            f"  %sl_{sfx} = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi_{sfx}\n"
+            f"  %fn_{sfx} = load ptr, ptr %sl_{sfx}, align 8\n"
+            f"  {ret_var} = musttail call ghccc i64 %fn_{sfx}(ptr %vm, ptr %ip_{sfx}, ptr %sp_{sfx}, ptr %fp, i64 {val_var}, i64 %method)\n"
+            f"  ret i64 {ret_var}"
+        )
+        new_ex = (
+            f"  {ret_var} = musttail call ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %ip_{sfx}, ptr %sp_{sfx}, ptr %fp, i64 {val_var}, i64 %method)\n"
+            f"  ret i64 {ret_var}"
+        )
+        assert old_ex in seg, f"hot_prim exit {sfx} mismatch"
+        seg = seg.replace(old_ex, new_ex, 1)
+    ir = ir[:i] + seg + ir[j:]
+
+    return ir + JIT_BRIDGE_IR
+
+
+def generate_pass1_ir(canonical_path: str, jit: bool = False) -> str:
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_path)
 
     parts: List[str] = [
@@ -2557,12 +2946,12 @@ def generate_pass1_ir(canonical_path: str) -> str:
         "",
     ]
     parts.extend(llvm_decls)
-    parts.append(SHARED_RUNTIME_IR)
-    parts.append(emit_send_helper("llvmir_send_0", 0))
-    parts.append(emit_send_helper("llvmir_send_1", 1))
-    parts.append(emit_send_helper("llvmir_send_2", 2))
-    parts.append(emit_send_helper("llvmir_send_dyn", None))
-    parts.append(emit_send_helper("llvmir_send_super", None, is_super=True))
+    parts.append(transform_shared_runtime_for_jit(SHARED_RUNTIME_IR) if jit else SHARED_RUNTIME_IR)
+    parts.append(emit_send_helper("llvmir_send_0", 0, jit=jit))
+    parts.append(emit_send_helper("llvmir_send_1", 1, jit=jit))
+    parts.append(emit_send_helper("llvmir_send_2", 2, jit=jit))
+    parts.append(emit_send_helper("llvmir_send_dyn", None, jit=jit))
+    parts.append(emit_send_helper("llvmir_send_super", None, is_super=True, jit=jit))
 
     s0_entries = ["ptr @llvmir_thunk_generic_s0"] * 256
     s1_entries = ["ptr @llvmir_thunk_generic_s1"] * 256
@@ -2575,7 +2964,7 @@ def generate_pass1_ir(canonical_path: str) -> str:
         cf = funcs[bc_name]
         for state in (0, 1):
             hname = f"vm_h_{op}_{bc_name}_s{state}"
-            handler_defs.append(lower_handler(hname, cf, prof_map, state, imm_val, op))
+            handler_defs.append(lower_handler(hname, cf, prof_map, state, imm_val, op, jit=jit))
             if state == 0:
                 s0_entries[op] = f"ptr @{hname}"
             else:
@@ -2610,10 +2999,11 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pass 1 LLVM IR lowering for Pharo Spur64 StackInterpreter")
     ap.add_argument("canonical_ll", help="Input canonical LLVM IR (.ll)")
+    ap.add_argument("--jit", action="store_true", help="Enable Pass 2 Copy-and-Patch JIT bridge hooks")
     ap.add_argument("-o", "--output", required=True, help="Output Pass 1 LLVM IR (.ll)")
     args = ap.parse_args()
 
-    ir_text = generate_pass1_ir(args.canonical_ll)
+    ir_text = generate_pass1_ir(args.canonical_ll, jit=args.jit)
     try:
         prev = open(args.output, "r", encoding="utf-8").read()
     except OSError:

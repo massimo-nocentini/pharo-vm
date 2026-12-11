@@ -80,6 +80,8 @@ option(FEATURE_COMPILE_GNUISATION
 								"Use gcc gnu extensions to compile the VM"							ON)
 option(LLVM_IR_INTERP
 								"Use the build-time LLVM-IR Pass 1 threaded interpreter for StackVM"	OFF)
+option(LLVM_IR_JIT
+								"Use the build-time LLVM-IR Pass 2 Copy-and-Patch JIT for StackVM"		OFF)
 option(FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS
 								"Use inline memory accessors instead of macros"						ON)
 option(PHARO_VM_IN_WORKER_THREAD
