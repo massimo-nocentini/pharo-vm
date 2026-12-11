@@ -34,10 +34,15 @@ R_X86_64_REX_GOTPCRELX = 42
 R_AARCH64_ABS64 = 257
 R_AARCH64_ADR_PREL_PG_HI21 = 275
 R_AARCH64_ADD_ABS_LO12_NC = 277
+R_AARCH64_LDST8_ABS_LO12_NC = 278
+R_AARCH64_TSTBR14 = 279
+R_AARCH64_CONDBR19 = 280
 R_AARCH64_JUMP26 = 282
 R_AARCH64_CALL26 = 283
+R_AARCH64_LDST16_ABS_LO12_NC = 284
 R_AARCH64_LDST32_ABS_LO12_NC = 285
 R_AARCH64_LDST64_ABS_LO12_NC = 286
+R_AARCH64_LDST128_ABS_LO12_NC = 299
 R_AARCH64_ADR_GOT_PAGE = 311
 R_AARCH64_LD64_GOT_LO12_NC = 312
 
@@ -81,25 +86,52 @@ HOLE_ENUM = {
     "__vm_hole_closure_1":                "HOLE_CLOSURE_1",
 }
 
-RELOC_KIND_MAP = {
-    R_X86_64_32:                  "RELOC_X64_IMM32",
-    R_X86_64_32S:                 "RELOC_X64_IMM32S",
-    R_X86_64_PC32:                "RELOC_X64_PC32",
-    R_X86_64_PLT32:               "RELOC_X64_REL32",
-    R_X86_64_GOTPCREL:            "RELOC_X64_GOT_PC32",
-    R_X86_64_GOTPCRELX:           "RELOC_X64_GOT_PC32",
-    R_X86_64_REX_GOTPCRELX:       "RELOC_X64_GOT_PC32",
-    R_X86_64_64:                  "RELOC_X64_ABS64",
-    R_AARCH64_JUMP26:             "RELOC_A64_JUMP26",
-    R_AARCH64_CALL26:             "RELOC_A64_CALL26",
-    R_AARCH64_ADR_PREL_PG_HI21:   "RELOC_A64_ADR_HI21",
-    R_AARCH64_ADD_ABS_LO12_NC:    "RELOC_A64_ADD_LO12",
-    R_AARCH64_LDST32_ABS_LO12_NC: "RELOC_A64_LDST32_LO12",
-    R_AARCH64_LDST64_ABS_LO12_NC: "RELOC_A64_LDST64_LO12",
-    R_AARCH64_ADR_GOT_PAGE:       "RELOC_A64_GOT_PAGE",
-    R_AARCH64_LD64_GOT_LO12_NC:   "RELOC_A64_GOT_LO12",
-    R_AARCH64_ABS64:              "RELOC_A64_ABS64",
+GOT_RELOC_TYPES = {
+    R_X86_64_GOTPCREL,
+    R_X86_64_GOTPCRELX,
+    R_X86_64_REX_GOTPCRELX,
+    R_AARCH64_ADR_GOT_PAGE,
+    R_AARCH64_LD64_GOT_LO12_NC,
 }
+
+RELOC_KIND_MAP = {
+    R_X86_64_32:                   "RELOC_X64_IMM32",
+    R_X86_64_32S:                  "RELOC_X64_IMM32S",
+    R_X86_64_PC32:                 "RELOC_X64_PC32",
+    R_X86_64_PLT32:                "RELOC_X64_REL32",
+    R_X86_64_64:                   "RELOC_X64_ABS64",
+    R_AARCH64_JUMP26:              "RELOC_A64_JUMP26",
+    R_AARCH64_CALL26:              "RELOC_A64_CALL26",
+    R_AARCH64_CONDBR19:            "RELOC_A64_CONDBR19",
+    R_AARCH64_TSTBR14:             "RELOC_A64_TSTBR14",
+    R_AARCH64_ADR_PREL_PG_HI21:    "RELOC_A64_ADR_HI21",
+    R_AARCH64_ADD_ABS_LO12_NC:     "RELOC_A64_ADD_LO12",
+    R_AARCH64_LDST8_ABS_LO12_NC:   "RELOC_A64_LDST8_LO12",
+    R_AARCH64_LDST16_ABS_LO12_NC:  "RELOC_A64_LDST16_LO12",
+    R_AARCH64_LDST32_ABS_LO12_NC:  "RELOC_A64_LDST32_LO12",
+    R_AARCH64_LDST64_ABS_LO12_NC:  "RELOC_A64_LDST64_LO12",
+    R_AARCH64_LDST128_ABS_LO12_NC: "RELOC_A64_LDST128_LO12",
+    R_AARCH64_ABS64:               "RELOC_A64_ABS64",
+}
+
+COLD_COMPANION_EXACT = {
+    "stencil_send_add_s1",
+    "stencil_send_sub_s1",
+    "stencil_send_at_s1",
+    "stencil_send_at_put_s1",
+}
+
+
+def is_cold_companion_stencil(name: str) -> bool:
+    """Cold-tail companion stencils are laid out after the hot body and MUST NEVER
+    have trailing HOLE_FALLTHROUGH jumps trimmed (falling through would enter the
+    next unrelated cold stencil instead of returning to ins->code_end!)."""
+    return (
+        name.endswith("_cold")
+        or name in COLD_COMPANION_EXACT
+        or name.startswith("stencil_jit_return_slow_")
+        or name.startswith("stencil_jit_cold_fallback_")
+    )
 
 
 @dataclass
@@ -122,6 +154,37 @@ class Stencil:
 def read_cstr(blob: bytes, off: int) -> str:
     end = blob.index(b"\x00", off)
     return blob[off:end].decode("utf-8")
+
+
+def _sign_extend(val: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (val ^ sign) - sign
+
+
+def _a64_branch_info(insn: int, off: int) -> Tuple[Optional[str], Optional[int]]:
+    """Decode an AArch64 PC-relative branch instruction at byte offset `off`.
+    Returns (kind, target_off) where kind is 'B', 'BL', 'BCOND', 'CBZ', 'TBZ', or None."""
+    if (insn & 0xFC000000) == 0x14000000:
+        return "B", off + (_sign_extend(insn & 0x03FFFFFF, 26) << 2)
+    if (insn & 0xFC000000) == 0x94000000:
+        return "BL", off + (_sign_extend(insn & 0x03FFFFFF, 26) << 2)
+    if (insn & 0xFF000010) == 0x54000000:
+        return "BCOND", off + (_sign_extend((insn >> 5) & 0x7FFFF, 19) << 2)
+    if (insn & 0x7E000000) == 0x34000000:
+        return "CBZ", off + (_sign_extend((insn >> 5) & 0x7FFFF, 19) << 2)
+    if (insn & 0x7E000000) == 0x36000000:
+        return "TBZ", off + (_sign_extend((insn >> 5) & 0x3FFF, 14) << 2)
+    return None, None
+
+
+def _a64_invert_cond_branch(insn: int) -> Optional[int]:
+    if (insn & 0xFF000010) == 0x54000000 and (insn & 0xF) < 14:
+        return insn ^ 1
+    if (insn & 0x7E000000) == 0x34000000:
+        return insn ^ (1 << 24)
+    if (insn & 0x7E000000) == 0x36000000:
+        return insn ^ (1 << 24)
+    return None
 
 
 def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
@@ -185,6 +248,11 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                 raise ValueError(
                     f"Unexpected relocation symbol '{sym_name}' (type={r_type}) in section {target_name}"
                 )
+            if r_type in GOT_RELOC_TYPES:
+                raise ValueError(
+                    f"Unsupported GOT relocation (type={r_type}) for '{sym_name}' in section {target_name}; "
+                    f"stencils must use dso_local PC-relative addressing without GOT indirection"
+                )
             if r_type not in RELOC_KIND_MAP:
                 raise ValueError(
                     f"Unsupported relocation type {r_type} for '{sym_name}' in section {target_name}"
@@ -215,10 +283,12 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                 )
 
         # Trim trailing unconditional fallthrough jump so sequential stencils fall straight through!
+        # NEVER trim cold-tail companion stencils (they must always branch back to ins->code_end).
         # Also invert `jcc __vm_hole_fallthrough; jmp __vm_hole_cold` -> `j!cc __vm_hole_cold`
         # ONLY when no earlier internal branch can target the deleted `jmp __vm_hole_cold`!
         trimmed = False
-        if e_machine == EM_X86_64 and rels:
+        allow_trim = not is_cold_companion_stencil(sym["name"])
+        if allow_trim and e_machine == EM_X86_64 and rels:
             if (
                 len(rels) >= 2
                 and rels[-1].hole == "HOLE_COLD"
@@ -275,16 +345,91 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                     code = code[: len(code) - 5]
                     rels = rels[:-1]
                     trimmed = True
-        elif e_machine == EM_AARCH64 and rels:
-            last = rels[-1]
+        elif allow_trim and e_machine == EM_AARCH64 and rels:
+            rel_offs = {r.offset for r in rels}
+            # Case 1: trailing `<condbr> __vm_hole_fallthrough; b __vm_hole_cold`
+            # -> invert `<condbr>` to target HOLE_COLD and trim trailing 4 bytes if nothing targets last 4 bytes.
             if (
-                last.hole == "HOLE_FALLTHROUGH"
-                and last.kind == "RELOC_A64_JUMP26"
-                and last.offset == len(code) - 4
+                len(rels) >= 2
+                and len(code) >= 8
+                and rels[-1].hole == "HOLE_COLD"
+                and rels[-1].kind == "RELOC_A64_JUMP26"
+                and rels[-1].offset == len(code) - 4
+                and rels[-2].hole == "HOLE_FALLTHROUGH"
+                and rels[-2].kind in ("RELOC_A64_CONDBR19", "RELOC_A64_TSTBR14")
+                and rels[-2].offset == len(code) - 8
             ):
-                code = code[: len(code) - 4]
-                rels = rels[:-1]
-                trimmed = True
+                cold_b_off = len(code) - 4
+                has_branch_to_cold_b = False
+                for p in range(0, len(code) - 8, 4):
+                    if p in rel_offs:
+                        continue
+                    w = struct.unpack_from("<I", code, p)[0]
+                    _, tgt = _a64_branch_info(w, p)
+                    if tgt == cold_b_off:
+                        has_branch_to_cold_b = True
+                        break
+                w_cond = struct.unpack_from("<I", code, len(code) - 8)[0]
+                inv = _a64_invert_cond_branch(w_cond)
+                if not has_branch_to_cold_b and inv is not None:
+                    struct.pack_into("<I", code, len(code) - 8, inv)
+                    rels[-2] = Reloc(rels[-2].offset, rels[-2].kind, "HOLE_COLD", rels[-2].addend)
+                    code = code[: len(code) - 4]
+                    rels = rels[:-1]
+                    trimmed = True
+            # Case 2: trailing `b __vm_hole_fallthrough; b __vm_hole_cold`
+            # -> redirect earlier internal conditional branches targeting the final `b __vm_hole_cold`
+            #    directly to HOLE_COLD (RELOC_A64_CONDBR19 / RELOC_A64_TSTBR14) ONLY when no
+            #    unconditional `b`/`bl` targets it, and trim BOTH trailing 4-byte `b`s!
+            elif (
+                len(rels) >= 2
+                and len(code) >= 8
+                and rels[-1].hole == "HOLE_COLD"
+                and rels[-1].kind == "RELOC_A64_JUMP26"
+                and rels[-1].offset == len(code) - 4
+                and rels[-2].hole == "HOLE_FALLTHROUGH"
+                and rels[-2].kind == "RELOC_A64_JUMP26"
+                and rels[-2].offset == len(code) - 8
+            ):
+                cold_b_off = len(code) - 4
+                redirectable: List[Tuple[int, str]] = []
+                blocked = False
+                for p in range(0, len(code) - 8, 4):
+                    if p in rel_offs:
+                        continue
+                    w = struct.unpack_from("<I", code, p)[0]
+                    kind, tgt = _a64_branch_info(w, p)
+                    if tgt == cold_b_off:
+                        if kind in ("BCOND", "CBZ", "TBZ"):
+                            redirectable.append((p, kind))
+                        else:
+                            blocked = True
+                            break
+                if not blocked and redirectable:
+                    new_rels = list(rels[:-2])
+                    for p, kind in redirectable:
+                        w = struct.unpack_from("<I", code, p)[0]
+                        if kind in ("BCOND", "CBZ"):
+                            struct.pack_into("<I", code, p, w & 0xFF00001F)
+                            new_rels.append(Reloc(p, "RELOC_A64_CONDBR19", "HOLE_COLD", 0))
+                        else:  # TBZ
+                            struct.pack_into("<I", code, p, w & 0xFFF8001F)
+                            new_rels.append(Reloc(p, "RELOC_A64_TSTBR14", "HOLE_COLD", 0))
+                    new_rels.sort(key=lambda r: r.offset)
+                    code = code[: len(code) - 8]
+                    rels = new_rels
+                    trimmed = True
+            # Case 3: trailing `b __vm_hole_fallthrough`
+            else:
+                last = rels[-1]
+                if (
+                    last.hole == "HOLE_FALLTHROUGH"
+                    and last.kind == "RELOC_A64_JUMP26"
+                    and last.offset == len(code) - 4
+                ):
+                    code = code[: len(code) - 4]
+                    rels = rels[:-1]
+                    trimmed = True
 
         stencils.append(Stencil(name=sym["name"], code=bytes(code), relocs=rels, trimmed_fallthrough=trimmed))
 
@@ -347,6 +492,176 @@ def annotate_x64_jcc_masks(obj_path: str, objdump: str, stencils: List[Stencil])
     finalize()
 
 
+def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) -> None:
+    """Build-time AArch64 RSB / sp / x30 / x18 safety verifier across ALL extracted stencils:
+    1. Across ALL stencils: ZERO reads/writes of x18/w18 (Darwin platform register safety).
+    2. For non-return stencils: ZERO `ret*` instructions.
+    3. For non-send_pic stencils: ZERO sp/wsp mutations (reading `mov xN, sp` is allowed)
+       and ZERO x30/lr touches or bl/blr calls.
+    4. For send_pic* stencils:
+       - `str x30, [sp, #-0x10]!`, `blr x16`, and `ldr x30, [sp], #0x10` appear as a
+         single balanced sequence with `ldr x30` IMMEDIATELY following `blr x16` (`l_i == b_i + 1`).
+       - `str x30, [sp, #-0x10]!` is strictly AFTER the PIC miss branch (no HOLE_COLD
+         branch relocation or miss-path branch may occur at or after `str x30`).
+       - For hot (non-`_cold`) send_pic* stencils: `ldr x30, [sp], #0x10` MUST be the
+         very last instruction (`addr + 4 == len(st.code)`) so ReturnMap's `code_end`
+         skips `ldr x30` while hardware `ret` executes it and falls straight through."""
+    out = subprocess.check_output([objdump, "-d", obj_path], text=True)
+    by_name = {st.name: st for st in stencils}
+    cur_name: Optional[str] = None
+    insns: List[Tuple[int, str, str, str]] = []
+
+    x18_re = re.compile(r"\b[xw]18\b")
+    x30_re = re.compile(r"\b(?:[xw]30|lr)\b")
+    sp_re = re.compile(r"\bw?sp\b")
+    mov_from_sp_re = re.compile(r"^x\d+,\s*sp$")
+    str_x30_re = re.compile(r"^(?:x30|lr),\s*\[sp,\s*#-(?:0x10|16)\]!$")
+    ldr_x30_re = re.compile(r"^(?:x30|lr),\s*\[sp\],\s*#(?:0x10|16)$")
+    branch_tgt_re = re.compile(r"\b0x([0-9a-f]+)\b")
+
+    def is_cond_branch(mnem: str) -> bool:
+        return mnem.startswith("b.") or mnem in ("cbz", "cbnz", "tbz", "tbnz")
+
+    def is_any_branch(mnem: str) -> bool:
+        return mnem == "b" or is_cond_branch(mnem)
+
+    def finalize() -> None:
+        if not cur_name or cur_name not in by_name:
+            return
+        st = by_name[cur_name]
+        sz = len(st.code)
+        is_pic = cur_name.startswith("stencil_send_pic")
+        is_ret_st = cur_name.startswith("stencil_return_")
+
+        str_x30_idxs: List[int] = []
+        ldr_x30_idxs: List[int] = []
+        blr_idxs: List[int] = []
+        first_cond_idx: Optional[int] = None
+        active_insns = [item for item in insns if item[0] < sz]
+
+        for idx, (addr, mnem, ops, line) in enumerate(active_insns):
+            if x18_re.search(ops):
+                raise ValueError(
+                    f"Darwin x18 safety violation in AArch64 stencil '{cur_name}': {line.strip()}"
+                )
+            if not is_ret_st and mnem.startswith("ret"):
+                raise ValueError(
+                    f"RSB safety violation: non-return AArch64 stencil '{cur_name}' executes {mnem}: {line.strip()}"
+                )
+            if first_cond_idx is None and is_cond_branch(mnem):
+                first_cond_idx = idx
+            if not is_pic:
+                if mnem in ("bl", "blr"):
+                    raise ValueError(
+                        f"RSB safety violation: non-send_pic AArch64 stencil '{cur_name}' calls {mnem}: {line.strip()}"
+                    )
+                if x30_re.search(ops):
+                    raise ValueError(
+                        f"RSB safety violation: non-send_pic AArch64 stencil '{cur_name}' touches x30: {line.strip()}"
+                    )
+                if sp_re.search(ops):
+                    if not (mnem == "mov" and mov_from_sp_re.match(ops)):
+                        raise ValueError(
+                            f"RSB safety violation: non-send_pic AArch64 stencil '{cur_name}' mutates sp: {line.strip()}"
+                        )
+            else:
+                if mnem == "bl":
+                    raise ValueError(
+                        f"RSB safety violation: send_pic AArch64 stencil '{cur_name}' uses bl: {line.strip()}"
+                    )
+                if mnem == "blr":
+                    if ops != "x16":
+                        raise ValueError(
+                            f"RSB safety violation: send_pic AArch64 stencil '{cur_name}' blr must use x16, got '{ops}': {line.strip()}"
+                        )
+                    blr_idxs.append(idx)
+                elif mnem == "str" and str_x30_re.match(ops):
+                    str_x30_idxs.append(idx)
+                elif mnem == "ldr" and ldr_x30_re.match(ops):
+                    ldr_x30_idxs.append(idx)
+                elif sp_re.search(ops) or x30_re.search(ops):
+                    raise ValueError(
+                        f"RSB safety violation: unexpected sp/x30 touch in AArch64 send_pic stencil '{cur_name}': {line.strip()}"
+                    )
+
+        if is_pic:
+            if len(blr_idxs) != 1 or len(str_x30_idxs) != 1 or len(ldr_x30_idxs) != 1:
+                raise ValueError(
+                    f"RSB safety violation in AArch64 stencil '{cur_name}': expected exactly 1 str_x30 / blr / ldr_x30, "
+                    f"got str={str_x30_idxs}, blr={blr_idxs}, ldr={ldr_x30_idxs}"
+                )
+            s_i, b_i, l_i = str_x30_idxs[0], blr_idxs[0], ldr_x30_idxs[0]
+            if not (s_i < b_i and l_i == b_i + 1):
+                raise ValueError(
+                    f"RSB safety violation in AArch64 stencil '{cur_name}': expected str_x30 < blr and ldr_x30 == blr+1, "
+                    f"got str={s_i}, blr={b_i}, ldr={l_i}"
+                )
+            s_addr = active_insns[s_i][0]
+            l_addr = active_insns[l_i][0]
+            if first_cond_idx is None or s_i <= first_cond_idx:
+                raise ValueError(
+                    f"RSB shrink-wrap violation in AArch64 stencil '{cur_name}': str x30 at insn {s_i} "
+                    f"is NOT strictly after PIC check branch (first_cond={first_cond_idx})"
+                )
+
+            cold_rel_offs = {r.offset for r in st.relocs if r.hole == "HOLE_COLD"}
+            # Ensure NO HOLE_COLD branch relocation occurs at or after s_addr
+            if any(off >= s_addr for off in cold_rel_offs):
+                raise ValueError(
+                    f"RSB shrink-wrap violation in AArch64 stencil '{cur_name}': HOLE_COLD branch at/after str x30 ({hex(s_addr)})"
+                )
+            # Ensure NO branch inside [s_addr, l_addr] escapes to cold/miss code!
+            for addr, mnem, ops, line in active_insns[s_i : l_i + 1]:
+                if is_any_branch(mnem):
+                    raise ValueError(
+                        f"RSB shrink-wrap violation in AArch64 stencil '{cur_name}': branch inside [str x30..ldr x30]: {line.strip()}"
+                    )
+
+            if not cur_name.endswith("_cold"):
+                # Hot send_pic*: must have a HOLE_COLD miss branch strictly before str x30,
+                # and ldr x30 MUST be the final instruction so ReturnMap's code_end skips it!
+                if not any(off < s_addr for off in cold_rel_offs):
+                    raise ValueError(
+                        f"RSB shrink-wrap violation in hot AArch64 stencil '{cur_name}': missing HOLE_COLD miss branch before str x30"
+                    )
+                if l_addr + 4 != sz:
+                    raise ValueError(
+                        f"RSB ReturnMap violation in hot AArch64 stencil '{cur_name}': ldr x30 at {hex(l_addr)} "
+                        f"is not final instruction (size={sz})"
+                    )
+            else:
+                # Cold send_pic*_cold: must have a conditional branch strictly before str x30
+                # jumping past ldr x30 into the miss/thunk_pic_miss block!
+                has_miss_br = False
+                for addr, mnem, ops, _ in active_insns[:s_i]:
+                    if is_cond_branch(mnem):
+                        m = branch_tgt_re.search(ops)
+                        if m and int(m.group(1), 16) > l_addr:
+                            has_miss_br = True
+                            break
+                if not has_miss_br:
+                    raise ValueError(
+                        f"RSB shrink-wrap violation in cold AArch64 stencil '{cur_name}': missing Way-1 miss branch before str x30"
+                    )
+
+    sym_re = re.compile(r"^[0-9a-f]+ <(stencil_[^>]+)>:")
+    ins_re = re.compile(r"^\s+([0-9a-f]+):\s+[0-9a-f]{8}\s+(\S+)(?:\s+(.*))?$")
+    for line in out.splitlines():
+        ms = sym_re.match(line)
+        if ms:
+            finalize()
+            cur_name = ms.group(1)
+            insns = []
+            continue
+        mi = ins_re.match(line)
+        if mi and cur_name:
+            addr = int(mi.group(1), 16)
+            mnem = mi.group(2)
+            ops = (mi.group(3) or "").split("//", 1)[0].strip()
+            insns.append((addr, mnem, ops, line))
+    finalize()
+
+
 def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
     guard = f"PHARO_LLVMIR_STENCILS_{arch.upper()}_H"
     hole_names = list(dict.fromkeys(HOLE_ENUM.values()))
@@ -377,10 +692,15 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
         "    RELOC_X64_ABS64,",
         "    RELOC_A64_JUMP26,",
         "    RELOC_A64_CALL26,",
+        "    RELOC_A64_CONDBR19,",
+        "    RELOC_A64_TSTBR14,",
         "    RELOC_A64_ADR_HI21,",
         "    RELOC_A64_ADD_LO12,",
+        "    RELOC_A64_LDST8_LO12,",
+        "    RELOC_A64_LDST16_LO12,",
         "    RELOC_A64_LDST32_LO12,",
         "    RELOC_A64_LDST64_LO12,",
+        "    RELOC_A64_LDST128_LO12,",
         "    RELOC_A64_GOT_PAGE,",
         "    RELOC_A64_GOT_LO12,",
         "    RELOC_A64_ABS64",
@@ -406,7 +726,8 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
     ])
 
     for st in stencils:
-        hex_bytes = ", ".join(f"0x{b:02x}" for b in st.code) if st.code else "0x90"
+        empty_pad = "0x1f, 0x20, 0x03, 0xd5" if arch == "aarch64" else "0x90"
+        hex_bytes = ", ".join(f"0x{b:02x}" for b in st.code) if st.code else empty_pad
         out.append(f"static const uint8_t llvmir_{arch}_{st.name}_code[] = {{ {hex_bytes} }};")
         if st.relocs:
             rel_items = ", ".join(
@@ -429,6 +750,15 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
         )
     out.append("};")
     out.append("")
+    out.append("/* Arch-neutral stencil aliases for DRY runtime stitcher (jit_pass2.inc) */")
+    out.append("#ifndef PHARO_LLVMIR_STENCIL_ALIASES_DEFINED")
+    out.append("#define PHARO_LLVMIR_STENCIL_ALIASES_DEFINED")
+    for st in stencils:
+        out.append(f"#define ST_{st.name.upper()} ST_{arch.upper()}_{st.name.upper()}")
+    out.append(f"#define ST_COUNT ST_{arch.upper()}_COUNT")
+    out.append(f"#define llvmir_stencils llvmir_{arch}_stencils")
+    out.append("#endif")
+    out.append("")
     out.append(f"#endif /* {guard} */")
     return "\n".join(out) + "\n"
 
@@ -444,6 +774,8 @@ def main() -> None:
     e_machine, stencils = parse_elf64(args.obj_file)
     if args.arch == "x86_64" and e_machine == EM_X86_64 and args.objdump:
         annotate_x64_jcc_masks(args.obj_file, args.objdump, stencils)
+    elif args.arch == "aarch64" and e_machine == EM_AARCH64 and args.objdump:
+        verify_a64_stencils(args.obj_file, args.objdump, stencils)
     hdr = emit_header(e_machine, stencils, args.arch)
     try:
         prev = open(args.output, "r", encoding="utf-8").read()

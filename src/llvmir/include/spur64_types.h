@@ -210,7 +210,8 @@ typedef struct LLVMIRHotState {
     void               *jitScratch1;    /* 256 */
     void               *jitOutEntry;    /* 264 */
     uint32_t           *blockCounters;  /* 272 */
-    uint64_t            jitBaseRsp;     /* 280: exact ghccc base %rsp for hardware RSB call/ret */
+    uint64_t            jitBaseRsp;     /* 280: exact VM-CC base stack pointer (rsp/sp) for hardware RSB call/ret */
+    uint64_t            jitBaseLr;      /* 288: AArch64 saved x30 return address into trampoline (unused on x86-64) */
 #endif
 } LLVMIRHotState;
 

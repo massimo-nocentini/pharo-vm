@@ -288,6 +288,63 @@ def emit_jump_target(
     b_lines.append(f"  ret i64 {r}")
 
 
+A64_RSB_CALL_CONSTRAINTS = (
+    "={x22},={x23},={x24},={x25},{x16},{x20},{x21},{x22},{x23},{x24},{x25},"
+    "~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},"
+    "~{x12},~{x13},~{x14},~{x15},~{x17},~{x19},~{x26},~{x27},~{x28},~{x30},"
+    "~{q0},~{q1},~{q2},~{q3},~{q4},~{q5},~{q6},~{q7},~{q8},~{q9},~{q10},~{q11},"
+    "~{q12},~{q13},~{q14},~{q15},~{q16},~{q17},~{q18},~{q19},~{q20},~{q21},"
+    "~{q22},~{q23},~{q24},~{q25},~{q26},~{q27},~{q28},~{q29},~{q30},~{q31},"
+    "~{nzcv},~{memory}"
+)
+
+X64_RSB_CALL_CONSTRAINTS = (
+    "={r12},={rbx},={r14},={rsi},*m,{r13},{rbp},{r12},{rbx},{r14},{rsi},"
+    "~{rax},~{rcx},~{rdx},~{rdi},~{r8},~{r9},~{r10},~{r11},~{r15},"
+    "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},"
+    "~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},"
+    "~{dirflag},~{fpsr},~{flags},~{memory}"
+)
+
+
+def emit_rsb_call(
+    b_lines: List[str],
+    tg: TempGen,
+    target: str,
+    p_ent: str,
+    cip: str,
+    cur_sp: str,
+    rcvr: str,
+    cm: str,
+) -> Tuple[str, str, str, str]:
+    """Emit a hardware-RSB-predicted indirect call into a callee's Entry-1 prologue
+    or quick-primitive stub, preserving the 6 pinned VM registers."""
+    res = tg.next("res")
+    osp = tg.next("osp")
+    ofp = tg.next("ofp")
+    otos = tg.next("otos")
+    om = tg.next("om")
+    if target == "x86_64":
+        b_lines.append(
+            f'  {res} = call {{ ptr, ptr, i64, i64 }} asm sideeffect "callq *$4", '
+            f'"{X64_RSB_CALL_CONSTRAINTS}"'
+            f"(ptr elementtype(ptr) {p_ent}, ptr %vm, ptr {cip}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm})"
+        )
+    else:
+        ent = tg.next("ent")
+        b_lines.append(f"  {ent} = load ptr, ptr {p_ent}, align 8")
+        b_lines.append(
+            f'  {res} = call {{ ptr, ptr, i64, i64 }} asm sideeffect "blr $4", '
+            f'"{A64_RSB_CALL_CONSTRAINTS}"'
+            f"(ptr {ent}, ptr %vm, ptr {cip}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm})"
+        )
+    b_lines.append(f"  {osp} = extractvalue {{ ptr, ptr, i64, i64 }} {res}, 0")
+    b_lines.append(f"  {ofp} = extractvalue {{ ptr, ptr, i64, i64 }} {res}, 1")
+    b_lines.append(f"  {otos} = extractvalue {{ ptr, ptr, i64, i64 }} {res}, 2")
+    b_lines.append(f"  {om} = extractvalue {{ ptr, ptr, i64, i64 }} {res}, 3")
+    return osp, ofp, otos, om
+
+
 def emit_send_pic(
     b_lines: List[str],
     tg: TempGen,
@@ -299,166 +356,56 @@ def emit_send_pic(
     nargs_arg: str,
     is_special: bool,
 ) -> None:
-    """Emit a 2-way Polymorphic Inline Cache (PIC) send stencil.
-    - x86_64: Direct RIP-relative 2-way PIC + hardware RSB `callq *pic+16(%rip)` into
-      callee's specialized Entry-1 prologue (or 3-insn quick-prim stub for 0-arg!).
-      ~8 instructions on Way-0 hot path, 100% hardware RSB predicted on return!
-    - aarch64: Pure LLVM IR `musttail` PIC dispatch (multi-ISA verification)."""
+    """Emit a 2-way Polymorphic Inline Cache (PIC) send stencil (x86_64 & aarch64).
+    Direct PC-relative 2-way PIC + hardware RSB call (`callq *pic+16(%rip)` on x86_64,
+    `blr x16` with shrink-wrapped `str/ldr x30, [sp, #-16]!` on AArch64) into
+    callee's specialized Entry-1 prologue (or 2-3 insn quick-prim stub for 0-arg!).
+    Way 1 + Miss are split into the method's cold tail via @__vm_hole_cold."""
     fixed_nargs: Optional[int] = int(nargs_arg) if nargs_arg.isdigit() else None
 
-    if target == "x86_64":
-        # For nargs == 0: pass rcvr in %r14 and leave cur_sp ABOVE rcvr (no memory flush!)
-        # For nargs >= 1: flush TOS to memory, load rcvr from cur_sp[nargs] into %r14!
-        na64_ld = ""
-        if fixed_nargs == 0:
-            if has_tos:
-                rcvr = cur_tos
-            else:
-                rcvr = tg.next("rcvr")
-                sp_pop = tg.next("sppop")
-                b_lines.append(f"  {rcvr} = load i64, ptr {cur_sp}, align 8")
-                b_lines.append(f"  {sp_pop} = getelementptr inbounds i64, ptr {cur_sp}, i64 1")
-                cur_sp = sp_pop
+    # For nargs == 0: pass rcvr in %tos and leave cur_sp ABOVE rcvr (no memory flush!)
+    # For nargs >= 1: flush TOS to memory, load rcvr from cur_sp[nargs] into %tos!
+    if fixed_nargs == 0:
+        if has_tos:
+            rcvr = cur_tos
         else:
-            if has_tos:
-                sp_fl = tg.next("spfl")
-                b_lines.append(f"  {sp_fl} = getelementptr inbounds i64, ptr {cur_sp}, i64 -1")
-                b_lines.append(f"  store i64 {cur_tos}, ptr {sp_fl}, align 8")
-                cur_sp = sp_fl
-            if fixed_nargs is not None:
-                pr = tg.next("pr")
-                rcvr = tg.next("rcvr")
-                b_lines.append(f"  {pr} = getelementptr inbounds i64, ptr {cur_sp}, i64 {fixed_nargs}")
-                b_lines.append(f"  {rcvr} = load i64, ptr {pr}, align 8")
-            else:
-                na64_ld = tg.next("na64")
-                pr = tg.next("pr")
-                rcvr = tg.next("rcvr")
-                b_lines.append(f"  {na64_ld} = zext i32 {nargs_arg} to i64")
-                b_lines.append(f"  {pr} = getelementptr inbounds i64, ptr {cur_sp}, i64 {na64_ld}")
-                b_lines.append(f"  {rcvr} = load i64, ptr {pr}, align 8")
-
-        # Compute Spur64 classTag (1/2/4 for immediates, header & 0x3FFFFF for pointers)
-        tag = tg.next("tag")
-        tag32 = tg.next("tag32")
-        is_imm = tg.next("isimm")
-        l_ptr = tg.label("pptr")
-        l_probe = tg.label("pprobe")
-        entry_blk = tg.label("pent")
-        b_lines.append(f"  br label %{entry_blk}")
-        b_lines.append(f"{entry_blk}:")
-        b_lines.append(f"  {tag} = and i64 {rcvr}, 7")
-        b_lines.append(f"  {tag32} = trunc i64 {tag} to i32")
-        b_lines.append(f"  {is_imm} = icmp ne i64 {tag}, 0")
-        b_lines.append(f"  br i1 {is_imm}, label %{l_probe}, label %{l_ptr}")
-        b_lines.append(f"{l_ptr}:")
-        rp = tg.next("rp")
-        rh = tg.next("rh")
-        rci = tg.next("rci")
-        b_lines.append(f"  {rp} = inttoptr i64 {rcvr} to ptr")
-        b_lines.append(f"  {rh} = load i32, ptr {rp}, align 4")
-        b_lines.append(f"  {rci} = and i32 {rh}, 4194303")
-        b_lines.append(f"  br label %{l_probe}")
-
-        # Way 0 probe (direct RIP-relative into adjacent RW PIC slab!)
-        # Way 1 + Miss are split into the method's cold tail via @__vm_hole_cold,
-        # so Way-0 `callq *pic0+16(%rip)` is the VERY LAST instruction of the hot
-        # stencil (trailing jmp __vm_hole_fallthrough trimmed -> hardware `retq`
-        # returns directly to the next bytecode with ZERO extra jump!).
-        b_lines.append(f"{l_probe}:")
-        rtag = tg.next("rtag")
-        c0 = tg.next("c0")
-        h0 = tg.next("h0")
-        l_hit0 = tg.label("phit0")
-        l_cold = tg.label("pcold")
-        b_lines.append(f"  {rtag} = phi i32 [ {tag32}, %{entry_blk} ], [ {rci}, %{l_ptr} ]")
-        b_lines.append(f"  {c0} = load i32, ptr @__vm_hole_pic0, align 4")
-        b_lines.append(f"  {h0} = icmp eq i32 {c0}, {rtag}")
-        b_lines.append(f"  br i1 {h0}, label %{l_hit0}, label %{l_cold}, !prof !0")
-
-        # Way 0 hit: hardware RSB `callq *pic0+16(%rip)` -> falls straight through!
-        b_lines.append(f"{l_hit0}:")
-        cip0 = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
-        p_cm0 = tg.next("pcm0")
-        cm0 = tg.next("cm0")
-        p_ent0 = tg.next("pent0")
-        res0 = tg.next("res0")
-        osp0 = tg.next("osp0")
-        ofp0 = tg.next("ofp0")
-        otos0 = tg.next("otos0")
-        om0 = tg.next("om0")
-        ft0 = tg.next("ft0")
-        b_lines.append(f"  {p_cm0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 8")
-        b_lines.append(f"  {cm0} = load i64, ptr {p_cm0}, align 8")
-        b_lines.append(f"  {p_ent0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 16")
-        b_lines.append(
-            f'  {res0} = call {{ ptr, ptr, i64, i64 }} asm sideeffect "callq *$4", '
-            f'"={{r12}},={{rbx}},={{r14}},={{rsi}},*m,{{r13}},{{rbp}},{{r12}},{{rbx}},{{r14}},{{rsi}},'
-            f'~{{rax}},~{{rcx}},~{{rdx}},~{{rdi}},~{{r8}},~{{r9}},~{{r10}},~{{r11}},~{{r15}},'
-            f'~{{xmm0}},~{{xmm1}},~{{xmm2}},~{{xmm3}},~{{xmm4}},~{{xmm5}},~{{xmm6}},~{{xmm7}},'
-            f'~{{xmm8}},~{{xmm9}},~{{xmm10}},~{{xmm11}},~{{xmm12}},~{{xmm13}},~{{xmm14}},~{{xmm15}},'
-            f'~{{dirflag}},~{{fpsr}},~{{flags}},~{{memory}}"'
-            f"(ptr elementtype(ptr) {p_ent0}, ptr %vm, ptr {cip0}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm0})"
-        )
-        b_lines.append(f"  {osp0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 0")
-        b_lines.append(f"  {ofp0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 1")
-        b_lines.append(f"  {otos0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 2")
-        b_lines.append(f"  {om0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 3")
-        b_lines.append(
-            f"  {ft0} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp0}, ptr {ofp0}, i64 {otos0}, i64 {om0})"
-        )
-        b_lines.append(f"  ret i64 {ft0}")
-
-        b_lines.append(f"{l_cold}:")
-        r_c = tg.next("rcold")
-        b_lines.append(
-            f"  {r_c} = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr %ip, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 %method)"
-        )
-        b_lines.append(f"  ret i64 {r_c}")
-        return
-
-    # --- AArch64 pure-LLVM musttail PIC path (multi-ISA verification) ---
-    # Flush TOS if State 1 (keeping rcvr in register when nargs == 0 && has_tos!)
-    rcvr_reg: Optional[str] = None
-    if has_tos:
-        if fixed_nargs == 0:
-            rcvr_reg = cur_tos
-        sp_fl = tg.next("spfl")
-        b_lines.append(f"  {sp_fl} = getelementptr inbounds i64, ptr {cur_sp}, i64 -1")
-        b_lines.append(f"  store i64 {cur_tos}, ptr {sp_fl}, align 8")
-        cur_sp = sp_fl
-
-    if rcvr_reg is not None:
-        rcvr = rcvr_reg
-    elif fixed_nargs is not None:
-        if fixed_nargs == 0:
             rcvr = tg.next("rcvr")
+            sp_pop = tg.next("sppop")
             b_lines.append(f"  {rcvr} = load i64, ptr {cur_sp}, align 8")
-        else:
+            b_lines.append(f"  {sp_pop} = getelementptr inbounds i64, ptr {cur_sp}, i64 1")
+            cur_sp = sp_pop
+    else:
+        if has_tos:
+            sp_fl = tg.next("spfl")
+            b_lines.append(f"  {sp_fl} = getelementptr inbounds i64, ptr {cur_sp}, i64 -1")
+            b_lines.append(f"  store i64 {cur_tos}, ptr {sp_fl}, align 8")
+            cur_sp = sp_fl
+        if fixed_nargs is not None:
             pr = tg.next("pr")
             rcvr = tg.next("rcvr")
             b_lines.append(f"  {pr} = getelementptr inbounds i64, ptr {cur_sp}, i64 {fixed_nargs}")
             b_lines.append(f"  {rcvr} = load i64, ptr {pr}, align 8")
-    else:
-        na64_ld = tg.next("na64")
-        pr = tg.next("pr")
-        rcvr = tg.next("rcvr")
-        b_lines.append(f"  {na64_ld} = zext i32 {nargs_arg} to i64")
-        b_lines.append(f"  {pr} = getelementptr inbounds i64, ptr {cur_sp}, i64 {na64_ld}")
-        b_lines.append(f"  {rcvr} = load i64, ptr {pr}, align 8")
+        else:
+            na64_ld = tg.next("na64")
+            pr = tg.next("pr")
+            rcvr = tg.next("rcvr")
+            b_lines.append(f"  {na64_ld} = zext i32 {nargs_arg} to i64")
+            b_lines.append(f"  {pr} = getelementptr inbounds i64, ptr {cur_sp}, i64 {na64_ld}")
+            b_lines.append(f"  {rcvr} = load i64, ptr {pr}, align 8")
 
+    # Compute Spur64 classTag (1/2/4 for immediates, header & 0x3FFFFF for pointers)
     tag = tg.next("tag")
+    tag32 = tg.next("tag32")
     is_imm = tg.next("isimm")
-    l_imm = tg.label("pimm")
     l_ptr = tg.label("pptr")
     l_probe = tg.label("pprobe")
+    entry_blk = tg.label("pent")
+    b_lines.append(f"  br label %{entry_blk}")
+    b_lines.append(f"{entry_blk}:")
     b_lines.append(f"  {tag} = and i64 {rcvr}, 7")
-    b_lines.append(f"  {is_imm} = icmp ne i64 {tag}, 0")
-    b_lines.append(f"  br i1 {is_imm}, label %{l_imm}, label %{l_ptr}")
-    b_lines.append(f"{l_imm}:")
-    tag32 = tg.next("tag32")
     b_lines.append(f"  {tag32} = trunc i64 {tag} to i32")
-    b_lines.append(f"  br label %{l_probe}")
+    b_lines.append(f"  {is_imm} = icmp ne i64 {tag}, 0")
+    b_lines.append(f"  br i1 {is_imm}, label %{l_probe}, label %{l_ptr}")
     b_lines.append(f"{l_ptr}:")
     rp = tg.next("rp")
     rh = tg.next("rh")
@@ -468,251 +415,40 @@ def emit_send_pic(
     b_lines.append(f"  {rci} = and i32 {rh}, 4194303")
     b_lines.append(f"  br label %{l_probe}")
 
+    # Way 0 probe (direct PC-relative into adjacent RW PIC slab!)
     b_lines.append(f"{l_probe}:")
     rtag = tg.next("rtag")
     c0 = tg.next("c0")
     h0 = tg.next("h0")
-    l_w1 = tg.label("pw1")
-    l_hit = tg.label("phit")
-    l_miss = tg.label("pmiss")
-    b_lines.append(f"  {rtag} = phi i32 [ {tag32}, %{l_imm} ], [ {rci}, %{l_ptr} ]")
+    l_hit0 = tg.label("phit0")
+    l_cold = tg.label("pcold")
+    b_lines.append(f"  {rtag} = phi i32 [ {tag32}, %{entry_blk} ], [ {rci}, %{l_ptr} ]")
     b_lines.append(f"  {c0} = load i32, ptr @__vm_hole_pic0, align 4")
     b_lines.append(f"  {h0} = icmp eq i32 {c0}, {rtag}")
-    b_lines.append(f"  br i1 {h0}, label %{l_hit}, label %{l_w1}, !prof !0")
+    b_lines.append(f"  br i1 {h0}, label %{l_hit0}, label %{l_cold}, !prof !0")
 
-    b_lines.append(f"{l_w1}:")
-    s1 = tg.next("s1")
-    c1 = tg.next("c1")
-    h1 = tg.next("h1")
-    b_lines.append(f"  {s1} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 32")
-    b_lines.append(f"  {c1} = load i32, ptr {s1}, align 4")
-    b_lines.append(f"  {h1} = icmp eq i32 {c1}, {rtag}")
-    b_lines.append(f"  br i1 {h1}, label %{l_hit}, label %{l_miss}, !prof !0")
-
-    b_lines.append(f"{l_miss}:")
-    caller_ip_m = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
-    if is_special:
-        sels = emit_load_vm_field(b_lines, tg, "i64", OFF_SPL_SELS)
-        sp_p = tg.next("splp")
-        sidx64 = emit_imm64_nonneg(b_lines, tg, target, "lit_off")
-        s16 = tg.next("s16")
-        soff = tg.next("soff")
-        sep = tg.next("sep")
-        sel = tg.next("sel")
-        b_lines.append(f"  {sp_p} = inttoptr i64 {sels} to ptr")
-        b_lines.append(f"  {s16} = shl i64 {sidx64}, 4")
-        b_lines.append(f"  {soff} = add i64 {s16}, 8")
-        b_lines.append(f"  {sep} = getelementptr inbounds i8, ptr {sp_p}, i64 {soff}")
-        b_lines.append(f"  {sel} = load i64, ptr {sep}, align 8")
-    else:
-        mp_m = tg.next("mpm")
-        loff64 = emit_imm64_nonneg(b_lines, tg, target, "lit_off")
-        lp = tg.next("lp")
-        sel = tg.next("sel")
-        b_lines.append(f"  {mp_m} = inttoptr i64 %method to ptr")
-        b_lines.append(f"  {lp} = getelementptr inbounds i8, ptr {mp_m}, i64 {loff64}")
-        b_lines.append(f"  {sel} = load i64, ptr {lp}, align 8")
-    p_s0 = tg.next("ps0")
-    rtag64 = tg.next("rt64")
-    p_s1 = tg.next("ps1")
-    acp = emit_load_vm_field(b_lines, tg, "ptr", OFF_ARGC_P)
-    b_lines.append(f"  {p_s0} = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR0}")
-    b_lines.append(f"  {rtag64} = zext i32 {rtag} to i64")
-    b_lines.append(f"  store i64 {rtag64}, ptr {p_s0}, align 8")
-    b_lines.append(f"  {p_s1} = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR1}")
-    b_lines.append(f"  store ptr @__vm_hole_pic0, ptr {p_s1}, align 8")
-    if fixed_nargs is not None:
-        b_lines.append(f"  store i64 {fixed_nargs}, ptr {acp}, align 8")
-    else:
-        b_lines.append(f"  store i64 {na64_ld}, ptr {acp}, align 8")
-    emit_indirect_tail_thunk(
-        b_lines, tg, cc_str, "@__vm_hole_thunk_pic_miss",
-        caller_ip_m, cur_sp, "%fp", sel, "%method",
-    )
-
-    b_lines.append(f"{l_hit}:")
-    slot = tg.next("slot")
-    p_meta = tg.next("pmeta")
-    meta = tg.next("meta")
-    nn = tg.next("nn")
-    b_lines.append(f"  {slot} = phi ptr [ @__vm_hole_pic0, %{l_probe} ], [ {s1}, %{l_w1} ]")
-    b_lines.append(f"  {p_meta} = getelementptr inbounds i8, ptr {slot}, i64 4")
-    b_lines.append(f"  {meta} = load i32, ptr {p_meta}, align 4")
-    b_lines.append(f"  {nn} = and i32 {meta}, 255")
-
-    l_activate = tg.label("pact")
-    if fixed_nargs == 0:
-        is_q = tg.next("isq")
-        l_quick = tg.label("pquick")
-        b_lines.append(f"  {is_q} = icmp eq i32 {nn}, 254")
-        b_lines.append(f"  br i1 {is_q}, label %{l_quick}, label %{l_activate}, !prof !1")
-
-        b_lines.append(f"{l_quick}:")
-        qp = tg.next("qp")
-        is_iv = tg.next("qiv")
-        l_qiv = tg.label("pqiv")
-        l_qc = tg.label("pqc")
-        l_qct = tg.label("pqct")
-        l_qcf = tg.label("pqcf")
-        l_qcn = tg.label("pqcn")
-        l_qcs = tg.label("pqcs")
-        l_qret = tg.label("pqret")
-        b_lines.append(f"  {qp} = lshr i32 {meta}, 16")
-        b_lines.append(f"  {is_iv} = icmp uge i32 {qp}, 264")
-        b_lines.append(f"  br i1 {is_iv}, label %{l_qiv}, label %{l_qc}, !prof !0")
-
-        b_lines.append(f"{l_qiv}:")
-        iv_i = tg.next("ivi")
-        iv_64 = tg.next("iv64")
-        iv_8 = tg.next("iv8")
-        iv_off = tg.next("ivoff")
-        qrp = tg.next("qrp")
-        qivp = tg.next("qivp")
-        qiv = tg.next("qivv")
-        b_lines.append(f"  {iv_i} = sub i32 {qp}, 264")
-        b_lines.append(f"  {iv_64} = zext i32 {iv_i} to i64")
-        b_lines.append(f"  {iv_8} = shl i64 {iv_64}, 3")
-        b_lines.append(f"  {iv_off} = add i64 {iv_8}, 8")
-        b_lines.append(f"  {qrp} = inttoptr i64 {rcvr} to ptr")
-        b_lines.append(f"  {qivp} = getelementptr inbounds i8, ptr {qrp}, i64 {iv_off}")
-        b_lines.append(f"  {qiv} = load i64, ptr {qivp}, align 8")
-        b_lines.append(f"  br label %{l_qret}")
-
-        b_lines.append(f"{l_qc}:")
-        is_self = tg.next("qself")
-        b_lines.append(f"  {is_self} = icmp eq i32 {qp}, 256")
-        b_lines.append(f"  br i1 {is_self}, label %{l_qret}, label %{l_qct}")
-
-        b_lines.append(f"{l_qct}:")
-        is_t = tg.next("qt")
-        qv_t = emit_load_vm_field(b_lines, tg, "i64", OFF_TRUE)
-        b_lines.append(f"  {is_t} = icmp eq i32 {qp}, 257")
-        b_lines.append(f"  br i1 {is_t}, label %{l_qret}, label %{l_qcf}")
-
-        b_lines.append(f"{l_qcf}:")
-        is_f = tg.next("qf")
-        qv_f = emit_load_vm_field(b_lines, tg, "i64", OFF_FALSE)
-        b_lines.append(f"  {is_f} = icmp eq i32 {qp}, 258")
-        b_lines.append(f"  br i1 {is_f}, label %{l_qret}, label %{l_qcn}")
-
-        b_lines.append(f"{l_qcn}:")
-        is_n = tg.next("qn")
-        qv_n = emit_load_vm_field(b_lines, tg, "i64", OFF_NIL)
-        b_lines.append(f"  {is_n} = icmp eq i32 {qp}, 259")
-        b_lines.append(f"  br i1 {is_n}, label %{l_qret}, label %{l_qcs}")
-
-        b_lines.append(f"{l_qcs}:")
-        qs0 = tg.next("qs0")
-        qs1 = tg.next("qs1")
-        qs2 = tg.next("qs2")
-        qv_s = tg.next("qvs")
-        b_lines.append(f"  {qs0} = sub i32 {qp}, 261")
-        b_lines.append(f"  {qs1} = sext i32 {qs0} to i64")
-        b_lines.append(f"  {qs2} = shl i64 {qs1}, 3")
-        b_lines.append(f"  {qv_s} = or i64 {qs2}, 1")
-        b_lines.append(f"  br label %{l_qret}")
-
-        b_lines.append(f"{l_qret}:")
-        qval = tg.next("qval")
-        sp_q = tg.next("spq")
-        b_lines.append(
-            f"  {qval} = phi i64 [ {qiv}, %{l_qiv} ], [ {rcvr}, %{l_qc} ], [ {qv_t}, %{l_qct} ], [ {qv_f}, %{l_qcf} ], [ {qv_n}, %{l_qcn} ], [ {qv_s}, %{l_qcs} ]"
-        )
-        b_lines.append(f"  {sp_q} = getelementptr inbounds i64, ptr {cur_sp}, i64 1")
-        emit_fallthrough(b_lines, tg, cc_str, sp_q, qval, True)
-    else:
-        b_lines.append(f"  br label %{l_activate}")
-
-    b_lines.append(f"{l_activate}:")
-    p_cm = tg.next("pcm")
-    cm = tg.next("cm")
-    p_ent = tg.next("pent")
-    ent = tg.next("ent")
-    nil_v = emit_load_vm_field(b_lines, tg, "i64", OFF_NIL)
-    caller_ip = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
-
-    sp1 = tg.next("sp1")
-    f40 = tg.next("f40")
-    f32 = tg.next("f32")
-    f24 = tg.next("f24")
-    f16 = tg.next("f16")
-    f8 = tg.next("f8")
-    b_lines.append(f"  {p_cm} = getelementptr inbounds i8, ptr {slot}, i64 8")
-    b_lines.append(f"  {cm} = load i64, ptr {p_cm}, align 8")
-    b_lines.append(f"  {p_ent} = getelementptr inbounds i8, ptr {slot}, i64 16")
-    b_lines.append(f"  {ent} = load ptr, ptr {p_ent}, align 8")
-    b_lines.append(f"  {sp1} = getelementptr inbounds i8, ptr {cur_sp}, i64 -48")
-    b_lines.append(f"  {f40} = getelementptr inbounds i8, ptr {sp1}, i64 40")
-    b_lines.append(f"  store ptr {caller_ip}, ptr {f40}, align 8")
-    b_lines.append(f"  {f32} = getelementptr inbounds i8, ptr {sp1}, i64 32")
-    b_lines.append(f"  store ptr %fp, ptr {f32}, align 8")
-    b_lines.append(f"  {f24} = getelementptr inbounds i8, ptr {sp1}, i64 24")
-    b_lines.append(f"  store i64 {cm}, ptr {f24}, align 8")
-    b_lines.append(f"  {f16} = getelementptr inbounds i8, ptr {sp1}, i64 16")
-    b_lines.append(f"  store i64 {nil_v}, ptr {f16}, align 8")
-    b_lines.append(f"  {f8} = getelementptr inbounds i8, ptr {sp1}, i64 8")
-    if fixed_nargs is not None:
-        fl_const = 1 | (fixed_nargs << 8)
-        b_lines.append(f"  store i64 {fl_const}, ptr {f8}, align 8")
-    else:
-        fl_sh = tg.next("flsh")
-        fl_or = tg.next("flor")
-        b_lines.append(f"  {fl_sh} = shl i64 {na64_ld}, 8")
-        b_lines.append(f"  {fl_or} = or i64 {fl_sh}, 1")
-        b_lines.append(f"  store i64 {fl_or}, ptr {f8}, align 8")
-    b_lines.append(f"  store i64 {rcvr}, ptr {sp1}, align 8")
-
-    has_nils = tg.next("hnils")
-    l_nloop = tg.label("pnloop")
-    l_anils = tg.label("panils")
-    b_lines.append(f"  {has_nils} = icmp ne i32 {nn}, 0")
-    b_lines.append(f"  br i1 {has_nils}, label %{l_nloop}, label %{l_anils}, !prof !1")
-    b_lines.append(f"{l_nloop}:")
-    ni = tg.next("ni")
-    sp_l = tg.next("spl")
-    sp_l1 = tg.next("spl1")
-    ni_dec = tg.next("nidec")
-    n_more = tg.next("nmore")
-    b_lines.append(f"  {ni} = phi i32 [ {nn}, %{l_activate} ], [ {ni_dec}, %{l_nloop} ]")
-    b_lines.append(f"  {sp_l} = phi ptr [ {sp1}, %{l_activate} ], [ {sp_l1}, %{l_nloop} ]")
-    b_lines.append(f"  {sp_l1} = getelementptr inbounds i64, ptr {sp_l}, i64 -1")
-    b_lines.append(f"  store i64 {nil_v}, ptr {sp_l1}, align 8")
-    b_lines.append(f"  {ni_dec} = add i32 {ni}, -1")
-    b_lines.append(f"  {n_more} = icmp ne i32 {ni_dec}, 0")
-    b_lines.append(f"  br i1 {n_more}, label %{l_nloop}, label %{l_anils}, !llvm.loop !2")
-
-    b_lines.append(f"{l_anils}:")
-    sp2 = tg.next("sp2")
-    b_lines.append(f"  {sp2} = phi ptr [ {sp1}, %{l_activate} ], [ {sp_l1}, %{l_nloop} ]")
-    lim_p = emit_load_vm_field(b_lines, tg, "ptr", OFF_STACK_LIM_P)
-    lim = tg.next("lim")
-    ovf = tg.next("ovf")
-    l_ovf = tg.label("povf")
-    l_go = tg.label("pgo")
-    b_lines.append(f"  {lim} = load volatile ptr, ptr {lim_p}, align 8")
-    b_lines.append(f"  {ovf} = icmp ult ptr {sp2}, {lim}")
-    b_lines.append(f"  br i1 {ovf}, label %{l_ovf}, label %{l_go}, !prof !1")
-
-    b_lines.append(f"{l_ovf}:")
-    cm_p = tg.next("cmp")
-    ipo32 = tg.next("ipo32")
-    ipo64 = tg.next("ipo64")
-    new_ip = tg.next("nip")
-    b_lines.append(f"  {cm_p} = inttoptr i64 {cm} to ptr")
-    b_lines.append(f"  {ipo32} = lshr i32 {meta}, 16")
-    b_lines.append(f"  {ipo64} = zext i32 {ipo32} to i64")
-    b_lines.append(f"  {new_ip} = getelementptr inbounds i8, ptr {cm_p}, i64 {ipo64}")
-    emit_indirect_tail_thunk(
-        b_lines, tg, cc_str, "@__vm_hole_thunk_overflow",
-        new_ip, sp2, f32, "0", cm,
-    )
-
-    b_lines.append(f"{l_go}:")
-    r_go = tg.next("rgo")
+    # Way 0 hit: hardware RSB call -> falls straight through!
+    b_lines.append(f"{l_hit0}:")
+    cip0 = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
+    p_cm0 = tg.next("pcm0")
+    cm0 = tg.next("cm0")
+    p_ent0 = tg.next("pent0")
+    ft0 = tg.next("ft0")
+    b_lines.append(f"  {p_cm0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 8")
+    b_lines.append(f"  {cm0} = load i64, ptr {p_cm0}, align 8")
+    b_lines.append(f"  {p_ent0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 16")
+    osp0, ofp0, otos0, om0 = emit_rsb_call(b_lines, tg, target, p_ent0, cip0, cur_sp, rcvr, cm0)
     b_lines.append(
-        f"  {r_go} = musttail call {cc_str}i64 {ent}(ptr %vm, ptr %ip, ptr {sp2}, ptr {f32}, i64 poison, i64 {cm})"
+        f"  {ft0} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp0}, ptr {ofp0}, i64 {otos0}, i64 {om0})"
     )
-    b_lines.append(f"  ret i64 {r_go}")
+    b_lines.append(f"  ret i64 {ft0}")
+
+    b_lines.append(f"{l_cold}:")
+    r_c = tg.next("rcold")
+    b_lines.append(
+        f"  {r_c} = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr %ip, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 %method)"
+    )
+    b_lines.append(f"  ret i64 {r_c}")
 
 
 def emit_prologue_stencil(
@@ -808,18 +544,11 @@ def emit_prologue_stencil(
     b_lines.append(f"  br i1 {ovf}, label %{l_ovf}, label %{l_go}, !prof !1")
 
     b_lines.append(f"{l_ovf}:")
-    if target == "x86_64":
-        r_ov = tg.next("rov")
-        b_lines.append(
-            f"  {r_ov} = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr poison, ptr {sp2}, ptr {f32}, i64 poison, i64 %method)"
-        )
-        b_lines.append(f"  ret i64 {r_ov}")
-    else:
-        new_ip = emit_cur_ip(b_lines, tg, target, "cur_ip_off")
-        emit_indirect_tail_thunk(
-            b_lines, tg, cc_str, "@__vm_hole_thunk_overflow",
-            new_ip, sp2, f32, "0", "%method",
-        )
+    r_ov = tg.next("rov")
+    b_lines.append(
+        f"  {r_ov} = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr poison, ptr {sp2}, ptr {f32}, i64 poison, i64 %method)"
+    )
+    b_lines.append(f"  ret i64 {r_ov}")
 
     b_lines.append(f"{l_go}:")
     r_go = tg.next("rgo")
@@ -853,19 +582,12 @@ def emit_send_pic_cold_stencil(
     fixed_nargs: Optional[int],
     is_special: bool,
 ) -> str:
-    """Cold companion for x86_64 send_pic_*: probes Way 1, else calls thunk_pic_miss.
+    """Cold companion for send_pic_* (x86_64 & aarch64): probes Way 1, else calls thunk_pic_miss.
     Entered with %sp already popped (na=0) or flushed (na>=1) and %tos = rcvr!"""
     tg = TempGen(f"picc_{stencil_name}_")
     b_lines: List[str] = [
         f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
     ]
-    if target != "x86_64":
-        # Unused on aarch64; emit trivial stub so enum IDs stay aligned across ISAs
-        r = tg.next("r")
-        b_lines.append(f"  {r} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)")
-        b_lines.append(f"  ret i64 {r}")
-        b_lines.append("}")
-        return "\n".join(b_lines)
 
     rcvr = "%tos"
     cur_sp = "%sp"
@@ -905,28 +627,11 @@ def emit_send_pic_cold_stencil(
     p_cm1 = tg.next("pcm1")
     cm1 = tg.next("cm1")
     p_ent1 = tg.next("pent1")
-    res1 = tg.next("res1")
-    osp1 = tg.next("osp1")
-    ofp1 = tg.next("ofp1")
-    otos1 = tg.next("otos1")
-    om1 = tg.next("om1")
     ft1 = tg.next("ft1")
     b_lines.append(f"  {p_cm1} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 40")
     b_lines.append(f"  {cm1} = load i64, ptr {p_cm1}, align 8")
     b_lines.append(f"  {p_ent1} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 48")
-    b_lines.append(
-        f'  {res1} = call {{ ptr, ptr, i64, i64 }} asm sideeffect "callq *$4", '
-        f'"={{r12}},={{rbx}},={{r14}},={{rsi}},*m,{{r13}},{{rbp}},{{r12}},{{rbx}},{{r14}},{{rsi}},'
-        f'~{{rax}},~{{rcx}},~{{rdx}},~{{rdi}},~{{r8}},~{{r9}},~{{r10}},~{{r11}},~{{r15}},'
-        f'~{{xmm0}},~{{xmm1}},~{{xmm2}},~{{xmm3}},~{{xmm4}},~{{xmm5}},~{{xmm6}},~{{xmm7}},'
-        f'~{{xmm8}},~{{xmm9}},~{{xmm10}},~{{xmm11}},~{{xmm12}},~{{xmm13}},~{{xmm14}},~{{xmm15}},'
-        f'~{{dirflag}},~{{fpsr}},~{{flags}},~{{memory}}"'
-        f"(ptr elementtype(ptr) {p_ent1}, ptr %vm, ptr {cip1}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm1})"
-    )
-    b_lines.append(f"  {osp1} = extractvalue {{ ptr, ptr, i64, i64 }} {res1}, 0")
-    b_lines.append(f"  {ofp1} = extractvalue {{ ptr, ptr, i64, i64 }} {res1}, 1")
-    b_lines.append(f"  {otos1} = extractvalue {{ ptr, ptr, i64, i64 }} {res1}, 2")
-    b_lines.append(f"  {om1} = extractvalue {{ ptr, ptr, i64, i64 }} {res1}, 3")
+    osp1, ofp1, otos1, om1 = emit_rsb_call(b_lines, tg, target, p_ent1, cip1, cur_sp, rcvr, cm1)
     b_lines.append(
         f"  {ft1} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp1}, ptr {ofp1}, i64 {otos1}, i64 {om1})"
     )
@@ -983,19 +688,13 @@ def emit_send_pic_cold_stencil(
 
 
 def emit_send_pic_0_smi_s1_stencil(cc_str: str, target: str) -> str:
-    """Ultra-lean 32-byte 0-arg PIC send when %tos (%r14) is statically guaranteed SmallInt (classTag == 1).
-    Zero tag-extraction, zero taken branch before `callq *pic0+16(%rip)`!
+    """Ultra-lean 0-arg PIC send when %tos is statically guaranteed SmallInt (classTag == 1).
+    Zero tag-extraction, zero taken branch before the hardware RSB call!
     Falls back to send_pic_0_cold if Way 0 is empty or holds another class."""
     tg = TempGen("picsmi_")
     b_lines: List[str] = [
         f"define dso_local {cc_str}i64 @stencil_send_pic_0_smi_s1(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
     ]
-    if target != "x86_64":
-        r = tg.next("r")
-        b_lines.append(f"  {r} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)")
-        b_lines.append(f"  ret i64 {r}")
-        b_lines.append("}")
-        return "\n".join(b_lines)
 
     c0 = tg.next("c0")
     h0 = tg.next("h0")
@@ -1010,28 +709,11 @@ def emit_send_pic_0_smi_s1_stencil(cc_str: str, target: str) -> str:
     p_cm0 = tg.next("pcm0")
     cm0 = tg.next("cm0")
     p_ent0 = tg.next("pent0")
-    res0 = tg.next("res0")
-    osp0 = tg.next("osp0")
-    ofp0 = tg.next("ofp0")
-    otos0 = tg.next("otos0")
-    om0 = tg.next("om0")
     ft0 = tg.next("ft0")
     b_lines.append(f"  {p_cm0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 8")
     b_lines.append(f"  {cm0} = load i64, ptr {p_cm0}, align 8")
     b_lines.append(f"  {p_ent0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 16")
-    b_lines.append(
-        f'  {res0} = call {{ ptr, ptr, i64, i64 }} asm sideeffect "callq *$4", '
-        f'"={{r12}},={{rbx}},={{r14}},={{rsi}},*m,{{r13}},{{rbp}},{{r12}},{{rbx}},{{r14}},{{rsi}},'
-        f'~{{rax}},~{{rcx}},~{{rdx}},~{{rdi}},~{{r8}},~{{r9}},~{{r10}},~{{r11}},~{{r15}},'
-        f'~{{xmm0}},~{{xmm1}},~{{xmm2}},~{{xmm3}},~{{xmm4}},~{{xmm5}},~{{xmm6}},~{{xmm7}},'
-        f'~{{xmm8}},~{{xmm9}},~{{xmm10}},~{{xmm11}},~{{xmm12}},~{{xmm13}},~{{xmm14}},~{{xmm15}},'
-        f'~{{dirflag}},~{{fpsr}},~{{flags}},~{{memory}}"'
-        f"(ptr elementtype(ptr) {p_ent0}, ptr %vm, ptr {cip0}, ptr %sp, ptr %fp, i64 %tos, i64 {cm0})"
-    )
-    b_lines.append(f"  {osp0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 0")
-    b_lines.append(f"  {ofp0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 1")
-    b_lines.append(f"  {otos0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 2")
-    b_lines.append(f"  {om0} = extractvalue {{ ptr, ptr, i64, i64 }} {res0}, 3")
+    osp0, ofp0, otos0, om0 = emit_rsb_call(b_lines, tg, target, p_ent0, cip0, "%sp", "%tos", cm0)
     b_lines.append(
         f"  {ft0} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp0}, ptr {ofp0}, i64 {otos0}, i64 {om0})"
     )
@@ -1212,19 +894,13 @@ def emit_return_slow_stencil(
     fixed_nargs: Optional[int],
     flush_tos: bool = False,
 ) -> str:
-    """Cold companion for x86_64 vm_return_method when %rsp == vm->jitBaseRsp.
+    """Cold companion for vm_return_method (x86_64 & aarch64) when sp == vm->jitBaseRsp.
     Entered with %tos = ret_val; when flush_tos=True (return_top_s1), pushes %tos
     onto %sp ONLY on the rare block/base slow path so the hot stencil stays branchless!"""
     tg = TempGen(f"rslow_{stencil_name}_")
     b_lines: List[str] = [
         f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
     ]
-    if target != "x86_64":
-        r = tg.next("r")
-        b_lines.append(f"  {r} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)")
-        b_lines.append(f"  ret i64 {r}")
-        b_lines.append("}")
-        return "\n".join(b_lines)
 
     flp = tg.next("flp")
     fl = tg.next("fl")
@@ -1909,17 +1585,20 @@ def lower_stencil(
                     ret_val = args[0]
                     is_method_ret = (name == "vm_return_method")
 
-                    # x86-64 Hardware RSB fast return (with cold ReturnMap/NLR/base path split to @__vm_hole_cold!):
-                    # Whenever %rsp != vm->jitBaseRsp, this frame is mathematically guaranteed
-                    # to be a non-block, non-base JIT method frame pushed by a JIT send_pic
-                    # `callq` whose exact resume_pc sits on top of %rsp!
-                    if is_method_ret and target == "x86_64":
+                    # Hardware RSB fast return (x86_64 & aarch64) with cold ReturnMap/NLR/base path
+                    # split to @__vm_hole_cold! Whenever sp != vm->jitBaseRsp, this frame is
+                    # mathematically guaranteed to be a non-block, non-base JIT method frame pushed
+                    # by a JIT send_pic `callq`/`blr` whose exact resume_pc is on the hardware RSB!
+                    if is_method_ret:
                         base_rsp = emit_load_vm_field(b_lines, tg, "i64", OFF_JIT_BASERSP)
                         cur_rsp = tg.next("crsp")
                         is_rsb = tg.next("isrsb")
                         l_rsb = tg.label("rrsb")
                         l_slow_chk = tg.label("rschk")
-                        b_lines.append(f'  {cur_rsp} = call i64 asm "movq %rsp, $0", "=r"()')
+                        if target == "x86_64":
+                            b_lines.append(f'  {cur_rsp} = call i64 asm "movq %rsp, $0", "=r"()')
+                        else:
+                            b_lines.append(f'  {cur_rsp} = call i64 asm "mov $0, sp", "=r"()')
                         b_lines.append(f"  {is_rsb} = icmp ne i64 {cur_rsp}, {base_rsp}")
                         b_lines.append(f"  br i1 {is_rsb}, label %{l_rsb}, label %{l_slow_chk}, !prof !0")
 
@@ -1950,10 +1629,16 @@ def lower_stencil(
                         nm_r = tg.next("nmr")
                         b_lines.append(f"  {cmp_r} = getelementptr inbounds i8, ptr {cfp_r}, i64 -8")
                         b_lines.append(f"  {nm_r} = load i64, ptr {cmp_r}, align 8")
-                        b_lines.append(
-                            f'  call void asm sideeffect "retq", "{{r13}},{{r12}},{{rbx}},{{r14}},{{rsi}},~{{memory}}"'
-                            f"(ptr %vm, ptr {nsp_r}, ptr {cfp_r}, i64 {ret_val}, i64 {nm_r})"
-                        )
+                        if target == "x86_64":
+                            b_lines.append(
+                                f'  call void asm sideeffect "retq", "{{r13}},{{r12}},{{rbx}},{{r14}},{{rsi}},~{{memory}}"'
+                                f"(ptr %vm, ptr {nsp_r}, ptr {cfp_r}, i64 {ret_val}, i64 {nm_r})"
+                            )
+                        else:
+                            b_lines.append(
+                                f'  call void asm sideeffect "ret", "{{x20}},{{x22}},{{x23}},{{x24}},{{x25}},~{{memory}}"'
+                                f"(ptr %vm, ptr {nsp_r}, ptr {cfp_r}, i64 {ret_val}, i64 {nm_r})"
+                            )
                         b_lines.append("  unreachable")
 
                         b_lines.append(f"{l_slow_chk}:")
@@ -2090,7 +1775,7 @@ def lower_stencil(
                     )
                     terminated = True
                 elif name == "vm_cold_generic":
-                    if split_cold_generic and target == "x86_64":
+                    if split_cold_generic:
                         assert has_tos == (in_tos == 1), f"{stencil_name}: split_cold_generic requires unmodified TOS state"
                         rc = tg.next("rcg")
                         tos_arg = cur_tos if has_tos else "poison"
@@ -2365,7 +2050,7 @@ def build_stencil_specs() -> List[dict]:
 
 def generate_pass2_ir(canonical_path: str, target: str) -> str:
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_path)
-    cc_str = "ghccc " if target == "x86_64" else ""
+    cc_str = "ghccc " if target == "x86_64" else "preserve_nonecc "
 
     parts: List[str] = [
         f"; Generated by src/llvmir/tools/lower_pass2.py --target {target}",

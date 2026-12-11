@@ -916,15 +916,21 @@ jobs:
 
   # Opt-in build-time Unified LLVM IR Instruction Representation (docs/LLVMIRInstructionRepresentation.md):
   # builds and verifies StackVM with Pass 1 (-DLLVM_IR_INTERP=ON) and Pass 2
-  # Copy-and-Patch JIT (-DLLVM_IR_JIT=ON), multi-ISA AArch64 stencil extraction
-  # from the exact same canonical.ll, zero runtime LLVM linkage, real Pharo
-  # SUnit execution, and the experiments/llvm-ir-prototype native + AArch64
-  # suite using the exact same upstream LLVM 23.1.7 distribution.
+  # Copy-and-Patch JIT (-DLLVM_IR_JIT=ON) natively on BOTH x86_64 and aarch64,
+  # cross-ISA stencil extraction from the exact same canonical.ll, zero runtime
+  # LLVM linkage, real Pharo SUnit execution, and the experiments/llvm-ir-prototype
+  # checks using the exact same upstream LLVM 23.1.7 distribution.
   llvm-ir:
-    name: Linux x86_64 (LLVM-IR JIT)
+    name: Linux ${{ matrix.arch }} (LLVM-IR JIT)
     needs: generate
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04,     cross_arch: aarch64 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, cross_arch: x86_64 }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -959,11 +965,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
-          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-x86_64-${{ hashFiles('scripts/fetch-llvm.sh') }}
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('scripts/fetch-llvm.sh') }}
 
       - name: Install upstream LLVM 23.1.7
         run: |
-          sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --prefix "$RUNNER_TEMP/llvm-$LLVM_VERSION" --arch x86_64
+          sh scripts/fetch-llvm.sh --version "$LLVM_VERSION" --prefix "$RUNNER_TEMP/llvm-$LLVM_VERSION" --arch "${{ matrix.arch }}"
           echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
           echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
@@ -989,7 +995,7 @@ jobs:
           grep -Fq "LLVMIR_OPT     = $llvm_bin/opt" "$RUNNER_TEMP/configure-llvmir.txt"
           grep -Fq "LLVMIR_LLC     = $llvm_bin/llc" "$RUNNER_TEMP/configure-llvmir.txt"
           grep -Fq "LLVMIR_OBJDUMP = $llvm_bin/llvm-objdump" "$RUNNER_TEMP/configure-llvmir.txt"
-          grep -Fq 'LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2) enabled' "$RUNNER_TEMP/configure-llvmir.txt"
+          grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, ${{ matrix.arch }}) enabled" "$RUNNER_TEMP/configure-llvmir.txt"
 
       - name: Check that CMake uses LLVM 23.1.7 clang and clang++
         run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir
@@ -997,7 +1003,7 @@ jobs:
       - name: Build StackVM (LLVM_IR_INTERP=ON, LLVM_IR_JIT=ON)
         run: cmake --build build-llvmir --parallel "$(nproc)"
 
-      - name: Verify zero runtime LLVM dependency and AArch64 cross-compiled stencils
+      - name: Verify zero runtime LLVM dependency and cross-ISA stencils (${{ matrix.cross_arch }})
         shell: bash
         run: |
           set -euo pipefail
@@ -1006,15 +1012,20 @@ jobs:
             echo "unexpected runtime LLVM linkage"
             exit 1
           fi
-          python3 -I src/llvmir/tools/lower_pass2.py build-llvmir/llvmir/canonical.ll --target aarch64 \
-            -o "$RUNNER_TEMP/stencils_aarch64.ll"
-          opt -O3 "$RUNNER_TEMP/stencils_aarch64.ll" -o "$RUNNER_TEMP/stencils_aarch64.bc"
-          llc -mtriple=aarch64-unknown-linux-gnu -relocation-model=pic -code-model=small -function-sections -O3 \
-            -filetype=obj "$RUNNER_TEMP/stencils_aarch64.bc" -o "$RUNNER_TEMP/stencils_aarch64.o"
-          python3 -I src/llvmir/tools/extract_stencils.py "$RUNNER_TEMP/stencils_aarch64.o" \
-            --arch aarch64 --objdump "$(command -v llvm-objdump)" \
-            -o "$RUNNER_TEMP/stencils_aarch64.h" | tee "$RUNNER_TEMP/aarch64-stencils.txt"
-          grep -Eq 'extract_stencils \[aarch64\]: [1-9][0-9]* stencils' "$RUNNER_TEMP/aarch64-stencils.txt"
+          cross="${{ matrix.cross_arch }}"
+          llc_extra=()
+          if [ "$cross" = "aarch64" ]; then
+            llc_extra=(-mattr=+reserve-x18)
+          fi
+          python3 -I src/llvmir/tools/lower_pass2.py build-llvmir/llvmir/canonical.ll --target "$cross" \
+            -o "$RUNNER_TEMP/stencils_${cross}.ll"
+          opt -O3 "$RUNNER_TEMP/stencils_${cross}.ll" -o "$RUNNER_TEMP/stencils_${cross}.bc"
+          llc -mtriple="${cross}-unknown-linux-gnu" -relocation-model=pic -code-model=small -function-sections -O3 \
+            "${llc_extra[@]}" -filetype=obj "$RUNNER_TEMP/stencils_${cross}.bc" -o "$RUNNER_TEMP/stencils_${cross}.o"
+          python3 -I src/llvmir/tools/extract_stencils.py "$RUNNER_TEMP/stencils_${cross}.o" \
+            --arch "$cross" --objdump "$(command -v llvm-objdump)" \
+            -o "$RUNNER_TEMP/stencils_${cross}.h" | tee "$RUNNER_TEMP/${cross}-stencils.txt"
+          grep -Eq "extract_stencils \[$cross\]: [1-9][0-9]* stencils" "$RUNNER_TEMP/${cross}-stencils.txt"
 
       - name: Test StackVM LLVM-IR Pass 2 JIT on VMMaker.image
         shell: bash
@@ -1080,12 +1091,16 @@ jobs:
             grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/pass1-bench.txt"
           )
 
-      - name: Run the LLVM-IR prototype native and AArch64 stencil checks
+      - name: Run the LLVM-IR prototype checks
         shell: bash
         run: |
           set -euo pipefail
-          make -C experiments/llvm-ir-prototype clean native aarch64-stencils
-          ./experiments/llvm-ir-prototype/build/proto_native
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            make -C experiments/llvm-ir-prototype clean native aarch64-stencils
+            ./experiments/llvm-ir-prototype/build/proto_native
+          else
+            make -C experiments/llvm-ir-prototype clean aarch64-stencils
+          fi
 
   macos:
     name: macOS ${{ matrix.arch }}

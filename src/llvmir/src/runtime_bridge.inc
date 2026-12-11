@@ -136,6 +136,7 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch1), 256);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitOutEntry), 264);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, blockCounters), 272);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseRsp), 280);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseLr), 288);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPicSlot), 32);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 64);
 LLVMIR_CHECK_IS(sizeof(LLVMIRRetMapEntry), 16);
