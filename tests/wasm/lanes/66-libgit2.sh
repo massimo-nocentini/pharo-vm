@@ -698,7 +698,9 @@ for dir in "$WASM_DIR/image/stock" "$WASM_DIR"/image/stock-*; do
 		ok "prepared $image" "$got (before: $before): web-libgit.st compiled it at the boot, in LibGit-Core, and again as an extension once OSWindow-Web was in; config_find_global_path: and globalConfigurationPath too" ;;
 	    *' config_free: LibGit-Core/'*" ext false modified $modified snapshot true marker false")
 		ok "prepared $image" "$got (before: $before): the image's own free function, left as it is; config_find_global_path: and globalConfigurationPath compiled at the boot, in LibGit-Core, and again as extensions once OSWindow-Web was in" ;;
-	    *) fail "prepared $image" "LGitConfig frees with '$(echo "$got" | cut -c 1-300)', not the config_free: of web-libgit.st as an extension of OSWindow-Web (nor one of LibGit-Core itself)" ;;
+	    *' config_free: GToolkit4Git/*GToolkit4Git ext true modified '"$modified"' snapshot false marker false')
+		ok "prepared $image" "$got (before: $before): the image's own free function (GToolkit4Git), left as it is; config_find_global_path: and globalConfigurationPath compiled at the boot, in LibGit-Core, and again as extensions once OSWindow-Web was in" ;;
+	    *) fail "prepared $image" "LGitConfig frees with '$(echo "$got" | cut -c 1-300)', not the config_free: of web-libgit.st as an extension of OSWindow-Web (nor one of LibGit-Core or GToolkit4Git itself)" ;;
 	esac; fi
     }
 done
