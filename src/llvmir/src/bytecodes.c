@@ -484,6 +484,57 @@ Oop bc_send_value_1(void) {
     return vm_send_closure_value(1, 1);
 }
 
+static inline __attribute__((always_inline)) int spur64_is_point_coord(Oop o) {
+    if (LIKELY(((UOop)o & (SPUR_SMI_TAG | SPUR_SFLOAT_TAG)) != 0ULL)) {
+        return 1;
+    }
+    return OOP_IS_PTR(o) && (vm_mem_ldw(o, 0) & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_FLOAT_IDX;
+}
+
+Oop bc_send_make_point(void) {
+    Oop y = vm_stack_peek(0);
+    Oop x = vm_stack_peek(1);
+    if (UNLIKELY(!spur64_is_point_coord(x) || !spur64_is_point_coord(y))) {
+        return vm_send_selector(vm_special_selector(11), 1, 1);
+    }
+    uint64_t phdr = vm_point_header();
+    if (UNLIKELY(phdr == 0ULL)) {
+        return vm_cold_generic();
+    }
+    Oop pt = vm_alloc_eden_try(24ULL, 0ULL);
+    if (UNLIKELY(pt == 0)) {
+        return vm_cold_generic();
+    }
+    vm_mem_stq(pt, 0, phdr);
+    vm_mem_stq(pt, 8, (uint64_t)x);
+    vm_mem_stq(pt, 16, (uint64_t)y);
+    vm_stack_drop(1);
+    vm_stack_replace_top(pt);
+    return vm_dispatch_next(1);
+}
+
+Oop bc_send_point_x(void) {
+    Oop r = vm_stack_peek(0);
+    uint64_t phdr = vm_point_header();
+    if (LIKELY(OOP_IS_PTR(r) && phdr != 0ULL
+               && (vm_mem_ldw(r, 0) & SPUR_CLASS_INDEX_MASK) == ((uint32_t)phdr & SPUR_CLASS_INDEX_MASK))) {
+        vm_stack_replace_top((Oop)vm_mem_ldq(r, 8));
+        return vm_dispatch_next(1);
+    }
+    return vm_send_selector(vm_special_selector(30), 0, 1);
+}
+
+Oop bc_send_point_y(void) {
+    Oop r = vm_stack_peek(0);
+    uint64_t phdr = vm_point_header();
+    if (LIKELY(OOP_IS_PTR(r) && phdr != 0ULL
+               && (vm_mem_ldw(r, 0) & SPUR_CLASS_INDEX_MASK) == ((uint32_t)phdr & SPUR_CLASS_INDEX_MASK))) {
+        vm_stack_replace_top((Oop)vm_mem_ldq(r, 16));
+        return vm_dispatch_next(1);
+    }
+    return vm_send_selector(vm_special_selector(31), 0, 1);
+}
+
 Oop bc_send_special(void) {
     uint32_t sp_idx = vm_imm_slot();
     return vm_send_selector(vm_special_selector(sp_idx), vm_special_nargs(sp_idx), 1);

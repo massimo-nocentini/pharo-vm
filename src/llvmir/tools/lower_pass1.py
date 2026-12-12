@@ -67,7 +67,7 @@ def build_opcode_table() -> Dict[int, Tuple[str, int]]:
     t[104] = ("bc_send_mul", 0)
     t[105] = ("bc_send_div", 0)
     t[106] = ("bc_send_mod", 0)
-    t[107] = ("bc_send_special", 107 - 96)
+    t[107] = ("bc_send_make_point", 0)
     t[108] = ("bc_send_bitshift", 0)
     t[109] = ("bc_send_intdiv", 0)
     t[110] = ("bc_send_bitand", 0)
@@ -75,13 +75,15 @@ def build_opcode_table() -> Dict[int, Tuple[str, int]]:
     t[112] = ("bc_send_at", 0)
     t[113] = ("bc_send_at_put", 0)
     t[114] = ("bc_send_size", 0)
-    for op in (115, 116, 117, 123, 124, 125, 126, 127):
+    for op in (115, 116, 117, 123, 124, 125):
         t[op] = ("bc_send_special", op - 96)
     t[118] = ("bc_send_identical", 0)
     t[119] = ("bc_send_class", 0)
     t[120] = ("bc_send_not_identical", 0)
     t[121] = ("bc_send_value_0", 0)
     t[122] = ("bc_send_value_1", 0)
+    t[126] = ("bc_send_point_x", 0)
+    t[127] = ("bc_send_point_y", 0)
 
     for i in range(16):
         t[128 + i] = ("bc_send_lit_0", i)
@@ -154,27 +156,33 @@ OFF_OUT_SP       = 200
 OFF_OUT_FP       = 208
 OFF_OUT_METHOD   = 216
 OFF_OUT_TOS      = 224
+OFF_POINT_HDR    = 232
+OFF_PRIM_MKPT    = 240
+OFF_PRIM_SIZE    = 248
+OFF_PRIM_NEW_ARG = 256
+OFF_PRIM_IDHASH  = 264
+OFF_PRIM_FCL_NOCS = 272
+OFF_AOT_FAST_FLAGS = 280
+OFF_ASSOC_CI     = 284
 # Pass 2 Copy-and-Patch JIT fields (only emitted when --jit is passed)
-OFF_RETMAP       = 232
-OFF_JIT_MTBL     = 240
-OFF_JIT_SCR0     = 248
-OFF_JIT_SCR1     = 256
-OFF_JIT_OUTENT   = 264
-OFF_BLK_CNTS     = 272
-OFF_JIT_BASERSP  = 280
-OFF_JIT_BASELR   = 288
-OFF_ARR_AT_CI    = 296
-OFF_BSTR_AT_CI   = 300
-OFF_BARR_AT_CI   = 304
-OFF_ARR_AP_CI    = 308
-OFF_BSTR_AP_CI   = 312
-OFF_BARR_AP_CI   = 316
-OFF_EQ_IDENT_TBL = 320
-OFF_BSYM_EQ_CI   = 328
-OFF_BARR_SZ_CI   = 332
-OFF_CHAR_EQ_ID   = 336
-OFF_PRIM_SIZE    = 344
-OFF_PRIM_NEW_ARG = 352
+OFF_RETMAP       = 288
+OFF_JIT_MTBL     = 296
+OFF_JIT_SCR0     = 304
+OFF_JIT_SCR1     = 312
+OFF_JIT_OUTENT   = 320
+OFF_BLK_CNTS     = 328
+OFF_JIT_BASERSP  = 336
+OFF_JIT_BASELR   = 344
+OFF_ARR_AT_CI    = 352
+OFF_BSTR_AT_CI   = 356
+OFF_BARR_AT_CI   = 360
+OFF_ARR_AP_CI    = 364
+OFF_BSTR_AP_CI   = 368
+OFF_BARR_AP_CI   = 372
+OFF_EQ_IDENT_TBL = 376
+OFF_BSYM_EQ_CI   = 384
+OFF_BARR_SZ_CI   = 388
+OFF_CHAR_EQ_ID   = 392
 
 TERMINATING_INTRINSICS = {
     "vm_dispatch_next",
@@ -773,6 +781,8 @@ def lower_handler(
                     b_lines.append(f"{l_done}:")
                     b_lines.append(f"  {dst} = phi i32 [ 0, %{prev_lbl} ], [ {need32}, %{l_chk} ]")
                     cur_exit_lbl = l_done
+                elif name == "vm_point_header":
+                    emit_load_vm_field(b_lines, tg, "i64", OFF_POINT_HDR, dst=dst)
                 elif name == "vm_alloc_eden_try":
                     bytes_v, head_v = args[0], args[1]
                     fsp = emit_load_vm_field(b_lines, tg, "ptr", OFF_FREE_START_P)
@@ -2499,11 +2509,31 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
     out.append("  ret i64 %ro")
     out.append("do_disp:")
     if jit:
-        # Check Pass 2 JIT entry in methodCache[+56] (same 64-byte cache line!)
+        # Check Pass 2 JIT / Pass 3 AOT entry in methodCache[+56] (same 64-byte cache line!)
         out.append("  %p_je = getelementptr inbounds i8, ptr %entry, i64 56")
         out.append("  %je = load ptr, ptr %p_je, align 8")
         out.append("  %has_je = icmp ne ptr %je, null")
-        out.append("  br i1 %has_je, label %go_jit, label %chk_tierup, !prof !0")
+        if aot:
+            out.append("  br i1 %has_je, label %go_jit_chk, label %chk_tierup, !prof !0")
+            out.append("go_jit_chk:")
+            # In hybrid JIT+AOT, w[13] < -1 encodes Pass 3 AOT: bit31=1, bits[12..30]=tierup cnt, bits[0..11]=aidx.
+            # Decrement cnt on each Pass-1 call and promote to Pass 2 JIT once hot (keeping AOT if Pass 2 declines).
+            out.append("  %p_ahc = getelementptr inbounds i8, ptr %entry, i64 52")
+            out.append("  %ahc = load i32, ptr %p_ahc, align 4")
+            out.append("  %is_aot_cnt = icmp slt i32 %ahc, -1")
+            out.append("  br i1 %is_aot_cnt, label %aot_tick, label %go_jit, !prof !1")
+            out.append("aot_tick:")
+            out.append("  %acnt = and i32 %ahc, 2147479552")
+            out.append("  %has_acnt = icmp ne i32 %acnt, 0")
+            out.append("  br i1 %has_acnt, label %aot_dec, label %go_jit, !prof !1")
+            out.append("aot_dec:")
+            out.append("  %ahc_new = sub i32 %ahc, 4096")
+            out.append("  store i32 %ahc_new, ptr %p_ahc, align 4")
+            out.append("  %acnt_new = and i32 %ahc_new, 2147479552")
+            out.append("  %aot_promote = icmp eq i32 %acnt_new, 0")
+            out.append("  br i1 %aot_promote, label %go_compile, label %go_jit, !prof !1")
+        else:
+            out.append("  br i1 %has_je, label %go_jit, label %chk_tierup, !prof !0")
         out.append("go_jit:")
         out.append("  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %nm)")
         out.append("  ret i64 %rj")
@@ -2646,9 +2676,9 @@ define internal ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %ip, ptr %sp, ptr %
   %p_rm = getelementptr inbounds i8, ptr %vm, i64 {OFF_RETMAP}
   %rm = load ptr, ptr %p_rm, align 8
   %cip_i = ptrtoint ptr %cip to i64
-  %cip_hi = lshr i64 %cip_i, 15
+  %cip_hi = lshr i64 %cip_i, 17
   %rh = xor i64 %cip_i, %cip_hi
-  %ix = and i64 %rh, 32767
+  %ix = and i64 %rh, 131071
   %bo = shl i64 %ix, 4
   %re = getelementptr inbounds i8, ptr %rm, i64 %bo
   %re_ip = load ptr, ptr %re, align 8
@@ -2721,8 +2751,15 @@ go_p1:
   ret i64 %r1
 }}
 
-define dso_local ghccc i64 @llvmir_jit_thunk_pic_miss(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %method) cold noinline nounwind {{
+define dso_local ghccc i64 @llvmir_jit_thunk_pic_miss_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %method) cold noinline nounwind {{
   %mode = call i32 @llvmir_rt_jit_pic_miss(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method, i64 %sel)
+  %m64 = zext i32 %mode to i64
+  %r = musttail call ghccc i64 @llvmir_jit_prim_fallback_slow_dispatch(ptr %vm, ptr poison, ptr poison, ptr poison, i64 %m64, i64 poison)
+  ret i64 %r
+}}
+
+define dso_local ghccc i64 @llvmir_jit_prim_fallback_slow_dispatch(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %mode64, i64 %method) cold noinline nounwind {{
+  %mode = trunc i64 %mode64 to i32
   %p_ip = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_IP}
   %nip = load ptr, ptr %p_ip, align 8
   %p_sp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}
@@ -2735,6 +2772,7 @@ define dso_local ghccc i64 @llvmir_jit_thunk_pic_miss(ptr %vm, ptr %ip, ptr %sp,
     i32 1, label %m_p1_s1
     i32 2, label %m_jit_s0
     i32 3, label %m_jit_s1
+    i32 5, label %m_jit_s1
   ]
 m_jit_s0:
   %p_je0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
@@ -2843,7 +2881,7 @@ chk_mtbl:
 go_jit:
   %p_mc = getelementptr inbounds i8, ptr %me, i64 8
   %mc_raw = load i64, ptr %p_mc, align 8
-  %mc_clr = and i64 %mc_raw, -2
+  %mc_clr = and i64 %mc_raw, -4
   %mc = inttoptr i64 %mc_clr to ptr
   %rj = musttail call ghccc i64 %mc(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %method)
   ret i64 %rj
@@ -2985,7 +3023,7 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
         "cb_jit:\n"
         "  %p_cbj = getelementptr inbounds i8, ptr %cb_me, i64 8\n"
         "  %cbj_raw = load i64, ptr %p_cbj, align 8\n"
-        "  %cbj_clr = and i64 %cbj_raw, -2\n"
+        "  %cbj_clr = and i64 %cbj_raw, -4\n"
         "  %cbj = inttoptr i64 %cbj_clr to ptr\n"
         "  %rcbj = musttail call ghccc i64 %cbj(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
         "  ret i64 %rcbj\n"
@@ -3087,64 +3125,8 @@ def emit_jit_rsb_stubs(arch: str, cc: str) -> str:
     for na in range(3):
         out.append(f"declare {cc} i64 @llvmir_jit_mega_miss_{na}(ptr, ptr, ptr, ptr, i64, i64) cold noinline nounwind")
 
-    # -------------------------------------------------------------------------
-    # Wrapped fallback _impls (reached ONLY after naked asm resets sp/x30!)
-    # Also serve directly as generic C-prim PIC trampolines for nargs=0..4!
-    # -------------------------------------------------------------------------
-    for na in range(5):
-        push_r = ""
-        sp_arg = "%sp"
-        if na == 0:
-            push_r = (
-                "  %sp_p0 = getelementptr inbounds i64, ptr %sp, i64 -1\n"
-                "  store i64 %rcvr, ptr %sp_p0, align 8\n"
-            )
-            sp_arg = "%sp_p0"
-        out.append(f"""
-define dso_local {cc} i64 @llvmir_jit_prim_fallback_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) cold noinline nounwind {{
-{push_r}  %mode = call i32 @llvmir_rt_jit_prim_fallback(ptr %vm, ptr %ip, ptr {sp_arg}, ptr %fp, i64 %callee_m, i32 {na})
-  %p_ip = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_IP}
-  %nip = load ptr, ptr %p_ip, align 8
-  %p_sp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_SP}
-  %nsp = load ptr, ptr %p_sp, align 8
-  %p_fp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_FP}
-  %nfp = load ptr, ptr %p_fp, align 8
-  %p_m = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}
-  %nm = load i64, ptr %p_m, align 8
-  switch i32 %mode, label %m_p1_s0 [
-    i32 1, label %m_p1_s1
-    i32 2, label %m_jit_s0
-    i32 3, label %m_jit_s1
-  ]
-m_jit_s0:
-  %p_je0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
-  %je0 = load ptr, ptr %p_je0, align 8
-  %rj0 = musttail call {cc} i64 %je0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
-  ret i64 %rj0
-m_jit_s1:
-  %p_je1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
-  %je1 = load ptr, ptr %p_je1, align 8
-  %p_t1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
-  %nt1 = load i64, ptr %p_t1, align 8
-  %rj1 = musttail call {cc} i64 %je1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt1, i64 %nm)
-  ret i64 %rj1
-m_p1_s1:
-  %p_t2 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
-  %nt2 = load i64, ptr %p_t2, align 8
-  %bc1 = load i8, ptr %nip, align 1
-  %bi1 = zext i8 %bc1 to i64
-  %sl1 = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi1
-  %fn1 = load ptr, ptr %sl1, align 8
-  %r1 = musttail call {cc} i64 %fn1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt2, i64 %nm)
-  ret i64 %r1
-m_p1_s0:
-  %bc0 = load i8, ptr %nip, align 1
-  %bi0 = zext i8 %bc0 to i64
-  %sl0 = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %bi0
-  %fn0 = load ptr, ptr %sl0, align 8
-  %r0 = musttail call {cc} i64 %fn0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
-  ret i64 %r0
-}}""")
+    # Note: llvmir_jit_prim_fallback_{0..4} are emitted as RSB-preserving asm wrappers
+    # calling llvmir_rt_jit_prim_fallback directly and sharing llvmir_jit_prim_fallback_slow_dispatch!
 
     # -------------------------------------------------------------------------
     # 0-arg Direct RSB PIC Primitive Stubs
@@ -4494,14 +4476,16 @@ slow:
 }}""")
 
     # -------------------------------------------------------------------------
-    # Direct Hardware-RSB FullBlockClosure Activation Stubs (0, 1, 2 args!)
-    # Called via send_pic_{0,1,2} hardware callq/blr -> pushes StackPage block
-    # frame and musttail-jumps straight into compiledBlock's JIT code, which
-    # returns directly to the caller via hardware RSB retq/ret!
+    # Direct Hardware-RSB FullBlockClosure Activation Stubs (0, 1, 2 args + NoCS)
+    # Checks numArgs, numSlots, jitMethodTable (bit 0 = is_block, bit 1 = zero_nils),
+    # unrolls nc=0/1/2, skips cb->header on nc=0 && zero_nils, and jumps directly
+    # into the compiled block; block's local return (93/94) returns via RSB retq/ret!
     # -------------------------------------------------------------------------
-    for na in range(3):
+    for na, is_nocs in ((0, False), (1, False), (2, False), (0, True)):
         exp_na_smi = (na << 3) | 1
         fl_val = (na << 8) | 16777217
+        fn_name = "llvmir_jit_pic_block_0_nocs" if is_nocs else f"llvmir_jit_pic_block_{na}"
+        slow_target = "@llvmir_jit_prim_fallback_0" if is_nocs else f"@llvmir_jit_pic_block_slow_{na}"
         if na == 0:
             push_r = (
                 "  %sp0 = getelementptr inbounds i64, ptr %sp, i64 -1\n"
@@ -4511,26 +4495,30 @@ slow:
         else:
             push_r = ""
             sp_frame_base = "%sp"
+        ovf_block = (
+            f"  %ro = musttail call {cc} i64 @llvmir_jit_prim_fallback_0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)\n"
+            f"  ret i64 %ro"
+            if is_nocs else
+            f"  %cb_ptr_o = inttoptr i64 %cb to ptr\n"
+            f"  %p_hdo = getelementptr inbounds i8, ptr %cb_ptr_o, i64 8\n"
+            f"  %hdo = load i64, ptr %p_hdo, align 8\n"
+            f"  %lbytes = and i64 %hdo, 262136\n"
+            f"  %ip_off = add i64 %lbytes, 16\n"
+            f"  %new_ip = getelementptr inbounds i8, ptr %cb_ptr_o, i64 %ip_off\n"
+            f"  %ro = musttail call {cc} i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)\n"
+            f"  ret i64 %ro"
+        )
 
         out.append(f"""
-define dso_local {cc} i64 @llvmir_jit_pic_block_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+define dso_local {cc} i64 @{fn_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
   %rptr = inttoptr i64 %rcvr to ptr
   %p_na = getelementptr inbounds i8, ptr %rptr, i64 24
   %c_na = load i64, ptr %p_na, align 8
   %ok_na = icmp eq i64 %c_na, {exp_na_smi}
-  br i1 %ok_na, label %chk_ns, label %slow, !prof !0
-chk_ns:
-  %p_ns = getelementptr inbounds i8, ptr %rptr, i64 7
-  %ns8 = load i8, ptr %p_ns, align 1
-  %ok_ns = icmp ne i8 %ns8, -1
-  br i1 %ok_ns, label %chk_cb, label %slow, !prof !0
-chk_cb:
+  br i1 %ok_na, label %chk_mtbl, label %slow, !prof !0
+chk_mtbl:
   %p_cb = getelementptr inbounds i8, ptr %rptr, i64 16
   %cb = load i64, ptr %p_cb, align 8
-  %cb_tag = and i64 %cb, 7
-  %cb_ptr_ok = icmp eq i64 %cb_tag, 0
-  br i1 %cb_ptr_ok, label %chk_mtbl, label %slow, !prof !0
-chk_mtbl:
   %p_mt = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MTBL}
   %mt = load ptr, ptr %p_mt, align 8
   %cb_sh = lshr i64 %cb, 4
@@ -4545,7 +4533,12 @@ chk_blkbit:
   %cbj_raw = load i64, ptr %p_cbj, align 8
   %is_blk_code = and i64 %cbj_raw, 1
   %ok_blk = icmp ne i64 %is_blk_code, 0
-  br i1 %ok_blk, label %chk_br, label %slow, !prof !0
+  br i1 %ok_blk, label %chk_ns, label %slow, !prof !0
+chk_ns:
+  %p_ns = getelementptr inbounds i8, ptr %rptr, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %ok_ns = icmp ne i8 %ns8, -1
+  br i1 %ok_ns, label %chk_br, label %slow, !prof !0
 chk_br:
   %p_br = getelementptr inbounds i8, ptr %rptr, i64 32
   %br = load i64, ptr %p_br, align 8
@@ -4561,11 +4554,6 @@ chk_brfwd:
 do_act:
   %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
   %nil = load i64, ptr %p_nil, align 8
-  %cb_ptr = inttoptr i64 %cb to ptr
-  %p_hd = getelementptr inbounds i8, ptr %cb_ptr, i64 8
-  %hd = load i64, ptr %p_hd, align 8
-  %ns64 = zext i8 %ns8 to i64
-  %nc = sub i64 %ns64, 4
 {push_r}  %sp1 = getelementptr inbounds i8, ptr {sp_frame_base}, i64 -48
   %f40 = getelementptr inbounds i8, ptr %sp1, i64 40
   store ptr %ip, ptr %f40, align 8
@@ -4578,11 +4566,43 @@ do_act:
   %f8 = getelementptr inbounds i8, ptr %sp1, i64 8
   store i64 {fl_val}, ptr %f8, align 8
   store i64 %br, ptr %sp1, align 8
-  %has_nc = icmp sgt i64 %nc, 0
-  br i1 %has_nc, label %copy_loop, label %after_copy, !prof !1
+  %is_nc0 = icmp eq i8 %ns8, 4
+  %has_zn = and i64 %cbj_raw, 2
+  %is_zn = icmp ne i64 %has_zn, 0
+  %ultra_fast = and i1 %is_nc0, %is_zn
+  br i1 %ultra_fast, label %after_nils, label %chk_nc, !prof !0
+chk_nc:
+  br i1 %is_nc0, label %after_copy, label %chk_nc1, !prof !0
+chk_nc1:
+  %is_nc1 = icmp eq i8 %ns8, 5
+  br i1 %is_nc1, label %do_nc1, label %chk_nc2, !prof !0
+do_nc1:
+  %p_c0a = getelementptr inbounds i8, ptr %rptr, i64 40
+  %c0a = load i64, ptr %p_c0a, align 8
+  %sp_c1a = getelementptr inbounds i8, ptr %sp1, i64 -8
+  store i64 %c0a, ptr %sp_c1a, align 8
+  br label %after_copy
+chk_nc2:
+  %is_nc2 = icmp eq i8 %ns8, 6
+  br i1 %is_nc2, label %do_nc2, label %copy_pre, !prof !0
+do_nc2:
+  %p_c0b = getelementptr inbounds i8, ptr %rptr, i64 40
+  %c0b = load i64, ptr %p_c0b, align 8
+  %p_c1b = getelementptr inbounds i8, ptr %rptr, i64 48
+  %c1b = load i64, ptr %p_c1b, align 8
+  %sp_c1b = getelementptr inbounds i8, ptr %sp1, i64 -8
+  store i64 %c0b, ptr %sp_c1b, align 8
+  %sp_c2b = getelementptr inbounds i8, ptr %sp1, i64 -16
+  store i64 %c1b, ptr %sp_c2b, align 8
+  br label %after_copy
+copy_pre:
+  %ns64_p = zext i8 %ns8 to i64
+  %nc_p = sub i64 %ns64_p, 4
+  %has_nc = icmp sgt i64 %nc_p, 0
+  br i1 %has_nc, label %copy_loop, label %after_copy, !prof !0
 copy_loop:
-  %ci = phi i64 [ 0, %do_act ], [ %ci_next, %copy_loop ]
-  %sp_c = phi ptr [ %sp1, %do_act ], [ %sp_c1, %copy_loop ]
+  %ci = phi i64 [ 0, %copy_pre ], [ %ci_next, %copy_loop ]
+  %sp_c = phi ptr [ %sp1, %copy_pre ], [ %sp_c1, %copy_loop ]
   %ci8 = shl i64 %ci, 3
   %coff = add i64 %ci8, 40
   %cp = getelementptr inbounds i8, ptr %rptr, i64 %coff
@@ -4590,46 +4610,51 @@ copy_loop:
   %sp_c1 = getelementptr inbounds i64, ptr %sp_c, i64 -1
   store i64 %cv, ptr %sp_c1, align 8
   %ci_next = add nuw nsw i64 %ci, 1
-  %c_done = icmp eq i64 %ci_next, %nc
+  %c_done = icmp eq i64 %ci_next, %nc_p
   br i1 %c_done, label %after_copy, label %copy_loop, !llvm.loop !2
 after_copy:
-  %sp2 = phi ptr [ %sp1, %do_act ], [ %sp_c1, %copy_loop ]
+  %sp2 = phi ptr [ %sp1, %chk_nc ], [ %sp_c1a, %do_nc1 ], [ %sp_c2b, %do_nc2 ], [ %sp1, %copy_pre ], [ %sp_c1, %copy_loop ]
+  br i1 %is_zn, label %after_nils, label %chk_nils, !prof !0
+chk_nils:
+  %cb_ptr = inttoptr i64 %cb to ptr
+  %p_hd = getelementptr inbounds i8, ptr %cb_ptr, i64 8
+  %hd = load i64, ptr %p_hd, align 8
   %nt0 = lshr i64 %hd, 21
   %nt = and i64 %nt0, 63
+  %ns64 = zext i8 %ns8 to i64
+  %nc = sub i64 %ns64, 4
   %ac_nc = add i64 {na}, %nc
   %has_nils = icmp ult i64 %ac_nc, %nt
   br i1 %has_nils, label %nil_loop, label %after_nils, !prof !1
 nil_loop:
-  %ni = phi i64 [ %ac_nc, %after_copy ], [ %ni_next, %nil_loop ]
-  %sp_n = phi ptr [ %sp2, %after_copy ], [ %sp_n1, %nil_loop ]
+  %ni = phi i64 [ %ac_nc, %chk_nils ], [ %ni_next, %nil_loop ]
+  %sp_n = phi ptr [ %sp2, %chk_nils ], [ %sp_n1, %nil_loop ]
   %sp_n1 = getelementptr inbounds i64, ptr %sp_n, i64 -1
   store i64 %nil, ptr %sp_n1, align 8
   %ni_next = add nuw nsw i64 %ni, 1
   %n_done = icmp eq i64 %ni_next, %nt
   br i1 %n_done, label %after_nils, label %nil_loop, !llvm.loop !2
 after_nils:
-  %sp3 = phi ptr [ %sp2, %after_copy ], [ %sp_n1, %nil_loop ]
+  %sp3 = phi ptr [ %sp1, %do_act ], [ %sp2, %after_copy ], [ %sp2, %chk_nils ], [ %sp_n1, %nil_loop ]
   %p_limp = getelementptr inbounds i8, ptr %vm, i64 {OFF_STACK_LIM_P}
   %limp = load ptr, ptr %p_limp, align 8
   %lim = load volatile ptr, ptr %limp, align 8
   %ovf = icmp ult ptr %sp3, %lim
   br i1 %ovf, label %do_ovf, label %go_jit, !prof !1
 do_ovf:
-  %lbytes = and i64 %hd, 262136
-  %ip_off = add i64 %lbytes, 16
-  %new_ip = getelementptr inbounds i8, ptr %cb_ptr, i64 %ip_off
-  %ro = musttail call {cc} i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp3, ptr %f32, i64 0, i64 %cb)
-  ret i64 %ro
+{ovf_block}
 go_jit:
-  %cbj_clr = and i64 %cbj_raw, -2
+  %cbj_clr = and i64 %cbj_raw, -4
   %cbj = inttoptr i64 %cbj_clr to ptr
   %rj = musttail call {cc} i64 %cbj(ptr %vm, ptr poison, ptr %sp3, ptr %f32, i64 0, i64 %cb)
   ret i64 %rj
 slow:
-  %rs = musttail call {cc} i64 @llvmir_jit_pic_block_slow_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)
+  %rs = musttail call {cc} i64 {slow_target}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)
   ret i64 %rs
-}}
-
+}}""")
+        if is_nocs:
+            continue
+        out.append(f"""
 define dso_local {cc} i64 @llvmir_jit_pic_block_slow_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) cold noinline nounwind {{
   %rptr = inttoptr i64 %rcvr to ptr
   %p_na = getelementptr inbounds i8, ptr %rptr, i64 24
@@ -4675,8 +4700,476 @@ do_act_p1:
   %ra = musttail call {cc} i64 @llvmir_activate_closure(ptr %vm, ptr %ip, ptr {sp_frame_base}, ptr %fp, i64 0, i64 %cm)
   ret i64 %ra
 to_fb:
-  %rfb = musttail call {cc} i64 @llvmir_jit_prim_fallback_{na}_impl(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m)
+{push_r.replace("%sp0", "%sp_fb0")}  %fb_mode = call i32 @llvmir_rt_jit_prim_fallback(ptr %vm, ptr %ip, ptr {sp_frame_base.replace("%sp0", "%sp_fb0")}, ptr %fp, i64 %callee_m, i32 {na | 256})
+  %fb_m64 = zext i32 %fb_mode to i64
+  %rfb = musttail call {cc} i64 @llvmir_jit_prim_fallback_slow_dispatch(ptr %vm, ptr poison, ptr poison, ptr poison, i64 %fb_m64, i64 poison)
   ret i64 %rfb
+}}""")
+
+    # -------------------------------------------------------------------------
+    # Additional Direct Hardware-RSB PIC Leaf Stubs (makePoint, truncated,
+    # integerAt/Put, perform:/perform:with:)
+    # -------------------------------------------------------------------------
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_make_point(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %y = load i64, ptr %sp, align 8
+  %xt = and i64 %rcvr, 5
+  %x_imm = icmp ne i64 %xt, 0
+  br i1 %x_imm, label %chk_y, label %chk_xbf, !prof !0
+chk_xbf:
+  %x0 = and i64 %rcvr, 7
+  %xp = icmp eq i64 %x0, 0
+  br i1 %xp, label %ld_xbf, label %slow, !prof !0
+ld_xbf:
+  %xptr = inttoptr i64 %rcvr to ptr
+  %xh = load i32, ptr %xptr, align 4
+  %xci = and i32 %xh, 4194303
+  %xbf = icmp eq i32 %xci, 34
+  br i1 %xbf, label %chk_y, label %slow, !prof !0
+chk_y:
+  %yt = and i64 %y, 5
+  %y_imm = icmp ne i64 %yt, 0
+  br i1 %y_imm, label %alloc, label %chk_ybf, !prof !0
+chk_ybf:
+  %y0 = and i64 %y, 7
+  %yp = icmp eq i64 %y0, 0
+  br i1 %yp, label %ld_ybf, label %slow, !prof !0
+ld_ybf:
+  %yptr = inttoptr i64 %y to ptr
+  %yh = load i32, ptr %yptr, align 4
+  %yci = and i32 %yh, 4194303
+  %ybf = icmp eq i32 %yci, 34
+  br i1 %ybf, label %alloc, label %slow, !prof !0
+alloc:
+  %p_ph = getelementptr inbounds i8, ptr %vm, i64 {OFF_POINT_HDR}
+  %phdr = load i64, ptr %p_ph, align 8
+  %ph_ok = icmp ne i64 %phdr, 0
+  br i1 %ph_ok, label %try_eden, label %slow, !prof !0
+try_eden:
+  %p_fsp = getelementptr inbounds i8, ptr %vm, i64 {OFF_FREE_START_P}
+  %fsp = load ptr, ptr %p_fsp, align 8
+  %p_stp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SCAV_THR_P}
+  %stp = load ptr, ptr %p_stp, align 8
+  %fs = load i64, ptr %fsp, align 8
+  %thr = load i64, ptr %stp, align 8
+  %nfs = add i64 %fs, 24
+  %fits = icmp ule i64 %nfs, %thr
+  br i1 %fits, label %do_alloc, label %slow, !prof !0
+do_alloc:
+  store i64 %nfs, ptr %fsp, align 8
+  %ptp = inttoptr i64 %fs to ptr
+  store i64 %phdr, ptr %ptp, align 8
+  %px = getelementptr inbounds i8, ptr %ptp, i64 8
+  store i64 %rcvr, ptr %px, align 8
+  %py = getelementptr inbounds i8, ptr %ptp, i64 16
+  store i64 %y, ptr %py, align 8
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%fs")}
+slow:
+{tail_fb(1)}
+}}
+
+define dso_local {cc} i64 @llvmir_jit_prim_truncated(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %tag = and i64 %rcvr, 7
+  %is_sf = icmp eq i64 %tag, 4
+  br i1 %is_sf, label %decode, label %slow, !prof !0
+decode:
+  %rot0 = lshr i64 %rcvr, 3
+  %nz = icmp ugt i64 %rot0, 1
+  %adj = add i64 %rot0, 8070450532247928832
+  %rot1 = select i1 %nz, i64 %adj, i64 %rot0
+  %lo = lshr i64 %rot1, 1
+  %hi = shl i64 %rot1, 63
+  %bits = or i64 %lo, %hi
+  %d = bitcast i64 %bits to double
+  %ge_min = fcmp oge double %d, -1.152921504606846976e+18
+  %le_max = fcmp olt double %d, 1.152921504606846976e+18
+  %in_rng = and i1 %ge_min, %le_max
+  br i1 %in_rng, label %done, label %slow, !prof !0
+done:
+  %iv = fptosi double %d to i64
+  %s0 = shl i64 %iv, 3
+  %res = or i64 %s0, 1
+{rsb_ret("%sp", "%res")}
+slow:
+{tail_fb(0)}
+}}
+
+define dso_local {cc} i64 @llvmir_jit_prim_int_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %ix = load i64, ptr %sp, align 8
+  %rtag = and i64 %rcvr, 7
+  %rptr_ok = icmp eq i64 %rtag, 0
+  %ix_smi = and i64 %ix, 1
+  %ix_ok = icmp ne i64 %ix_smi, 0
+  %ok0 = and i1 %rptr_ok, %ix_ok
+  br i1 %ok0, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %got_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %got_ns
+got_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %i_raw = ashr i64 %ix, 3
+  %i = add i64 %i_raw, -1
+  %is_l0 = icmp uge i32 %fmt, 10
+  %is_l1 = icmp ule i32 %fmt, 11
+  %is_long = and i1 %is_l0, %is_l1
+  br i1 %is_long, label %do_long, label %chk_byte, !prof !0
+do_long:
+  %ns2 = shl i64 %ns, 1
+  %f1 = and i32 %fmt, 1
+  %f1_64 = zext i32 %f1 to i64
+  %llen = sub i64 %ns2, %f1_64
+  %linb = icmp ult i64 %i, %llen
+  br i1 %linb, label %ld_long, label %slow, !prof !0
+ld_long:
+  %i4 = shl i64 %i, 2
+  %loff = add i64 %i4, 8
+  %lp = getelementptr inbounds i8, ptr %rp, i64 %loff
+  %lv32 = load i32, ptr %lp, align 4
+  %lv64 = sext i32 %lv32 to i64
+  br label %ret_smi
+chk_byte:
+  %is_b0 = icmp uge i32 %fmt, 16
+  %is_b1 = icmp ule i32 %fmt, 23
+  %is_byte = and i1 %is_b0, %is_b1
+  br i1 %is_byte, label %do_byte, label %slow, !prof !0
+do_byte:
+  %ns8x = shl i64 %ns, 3
+  %f7 = and i32 %fmt, 7
+  %f7_64 = zext i32 %f7 to i64
+  %blen = sub i64 %ns8x, %f7_64
+  %binb = icmp ult i64 %i, %blen
+  br i1 %binb, label %ld_byte, label %slow, !prof !0
+ld_byte:
+  %boff = add i64 %i, 8
+  %bp = getelementptr inbounds i8, ptr %rp, i64 %boff
+  %bv8 = load i8, ptr %bp, align 1
+  %bv64 = sext i8 %bv8 to i64
+  br label %ret_smi
+ret_smi:
+  %iv = phi i64 [ %lv64, %ld_long ], [ %bv64, %ld_byte ]
+  %s0 = shl i64 %iv, 3
+  %res = or i64 %s0, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp", "%res")}
+slow:
+{tail_fb(1)}
+}}
+
+define dso_local {cc} i64 @llvmir_jit_prim_int_at_put(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %val = load i64, ptr %sp, align 8
+  %p_ix = getelementptr inbounds i64, ptr %sp, i64 1
+  %ix = load i64, ptr %p_ix, align 8
+  %rtag = and i64 %rcvr, 7
+  %rptr_ok = icmp eq i64 %rtag, 0
+  %both_smi = and i64 %ix, %val
+  %smi_ok = and i64 %both_smi, 1
+  %s_ok = icmp ne i64 %smi_ok, 0
+  %ok0 = and i1 %rptr_ok, %s_ok
+  br i1 %ok0, label %ld_hdr, label %slow, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %imm = and i32 %hdr, 8388608
+  %mut = icmp eq i32 %imm, 0
+  br i1 %mut, label %ld_ns, label %slow, !prof !0
+ld_ns:
+  %fmt0 = lshr i32 %hdr, 24
+  %fmt = and i32 %fmt0, 31
+  %p_ns = getelementptr inbounds i8, ptr %rp, i64 7
+  %ns8 = load i8, ptr %p_ns, align 1
+  %is_ovf = icmp eq i8 %ns8, -1
+  br i1 %is_ovf, label %ovf_ns, label %sm_ns, !prof !1
+ovf_ns:
+  %p_ovf = getelementptr inbounds i8, ptr %rp, i64 -8
+  %raw_ovf = load i64, ptr %p_ovf, align 8
+  %ns_big = and i64 %raw_ovf, 72057594037927935
+  br label %got_ns
+sm_ns:
+  %ns_sm = zext i8 %ns8 to i64
+  br label %got_ns
+got_ns:
+  %ns = phi i64 [ %ns_big, %ovf_ns ], [ %ns_sm, %sm_ns ]
+  %i_raw = ashr i64 %ix, 3
+  %i = add i64 %i_raw, -1
+  %v = ashr i64 %val, 3
+  %is_l0 = icmp uge i32 %fmt, 10
+  %is_l1 = icmp ule i32 %fmt, 11
+  %is_long = and i1 %is_l0, %is_l1
+  br i1 %is_long, label %do_long, label %chk_byte, !prof !0
+do_long:
+  %vr31 = ashr i64 %v, 31
+  %vr31_1 = add i64 %vr31, 1
+  %vl_ok = icmp ule i64 %vr31_1, 1
+  %ns2 = shl i64 %ns, 1
+  %f1 = and i32 %fmt, 1
+  %f1_64 = zext i32 %f1 to i64
+  %llen = sub i64 %ns2, %f1_64
+  %linb = icmp ult i64 %i, %llen
+  %lok = and i1 %vl_ok, %linb
+  br i1 %lok, label %st_long, label %slow, !prof !0
+st_long:
+  %i4 = shl i64 %i, 2
+  %loff = add i64 %i4, 8
+  %lp = getelementptr inbounds i8, ptr %rp, i64 %loff
+  %v32 = trunc i64 %v to i32
+  store i32 %v32, ptr %lp, align 4
+  br label %ret_val
+chk_byte:
+  %is_b0 = icmp uge i32 %fmt, 16
+  %is_b1 = icmp ule i32 %fmt, 23
+  %is_byte = and i1 %is_b0, %is_b1
+  br i1 %is_byte, label %do_byte, label %slow, !prof !0
+do_byte:
+  %vr7 = ashr i64 %v, 7
+  %vr7_1 = add i64 %vr7, 1
+  %vb_ok = icmp ule i64 %vr7_1, 1
+  %ns8x = shl i64 %ns, 3
+  %f7 = and i32 %fmt, 7
+  %f7_64 = zext i32 %f7 to i64
+  %blen = sub i64 %ns8x, %f7_64
+  %binb = icmp ult i64 %i, %blen
+  %bok = and i1 %vb_ok, %binb
+  br i1 %bok, label %st_byte, label %slow, !prof !0
+st_byte:
+  %boff = add i64 %i, 8
+  %bp = getelementptr inbounds i8, ptr %rp, i64 %boff
+  %v8 = trunc i64 %v to i8
+  store i8 %v8, ptr %bp, align 1
+  br label %ret_val
+ret_val:
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 3
+{rsb_ret("%nsp", "%val")}
+slow:
+{tail_fb(2)}
+}}""")
+
+    for p_na in (0, 1):
+        call_na = p_na + 1
+        load_sel = (
+            "  %sel = load i64, ptr %sp, align 8\n"
+            if p_na == 0 else
+            "  %p_sel = getelementptr inbounds i64, ptr %sp, i64 1\n"
+            "  %sel = load i64, ptr %p_sel, align 8\n"
+        )
+        shift_arg = (
+            ""
+            if p_na == 0 else
+            "  %a1 = load i64, ptr %sp, align 8\n"
+            "  store i64 %a1, ptr %p_sel, align 8\n"
+        )
+        q_block = (
+            f"""chk_q:
+  %is_q = icmp ule i64 %pf, 519
+  br i1 %is_q, label %do_q, label %slow, !prof !0
+do_q:
+  %q_iv = icmp uge i64 %pf, 264
+  br i1 %q_iv, label %q_ldiv, label %q_const, !prof !0
+q_ldiv:
+  %q_isctx = icmp eq i64 %ctag, 36
+  %q_le266 = icmp ule i64 %pf, 266
+  %q_ctxbad = and i1 %q_isctx, %q_le266
+  br i1 %q_ctxbad, label %slow, label %q_ldiv_ok, !prof !1
+q_ldiv_ok:
+  %qi = sub nsw i64 %pf, 264
+  %qo = shl nuw nsw i64 %qi, 3
+  %qo8 = add nuw nsw i64 %qo, 8
+  %qrp = inttoptr i64 %rcvr to ptr
+  %qp = getelementptr inbounds i8, ptr %qrp, i64 %qo8
+  %qv = load i64, ptr %qp, align 8
+  br label %q_ret
+q_const:
+  %q256 = icmp eq i64 %pf, 256
+  %q257 = icmp eq i64 %pf, 257
+  %q258 = icmp eq i64 %pf, 258
+  %q259 = icmp eq i64 %pf, 259
+  %p_qt = getelementptr inbounds i8, ptr %vm, i64 {OFF_TRUE}
+  %qt = load i64, ptr %p_qt, align 8
+  %p_qf = getelementptr inbounds i8, ptr %vm, i64 {OFF_FALSE}
+  %qf = load i64, ptr %p_qf, align 8
+  %p_qn = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %qn = load i64, ptr %p_qn, align 8
+  %qs0 = sub nsw i64 %pf, 261
+  %qs1 = shl nsw i64 %qs0, 3
+  %qs = or i64 %qs1, 1
+  %qv3 = select i1 %q259, i64 %qn, i64 %qs
+  %qv2 = select i1 %q258, i64 %qf, i64 %qv3
+  %qv1 = select i1 %q257, i64 %qt, i64 %qv2
+  %qv0 = select i1 %q256, i64 %rcvr, i64 %qv1
+  br label %q_ret
+q_ret:
+  %qres = phi i64 [ %qv, %q_ldiv_ok ], [ %qv0, %q_const ]
+  %qnsp = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%qnsp", "%qres", "_q")}"""
+            if p_na == 0 else
+            "chk_q:\n  br label %slow"
+        )
+        out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_perform_{p_na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+{load_sel}  %st = and i64 %sel, 7
+  %s_ptr = icmp eq i64 %st, 0
+  br i1 %s_ptr, label %chk_sfwd, label %slow, !prof !0
+chk_sfwd:
+  %sp_p = inttoptr i64 %sel to ptr
+  %sh = load i32, ptr %sp_p, align 4
+  %sf = and i32 %sh, 4194295
+  %sfwd = icmp eq i32 %sf, 0
+  br i1 %sfwd, label %slow, label %get_ct, !prof !1
+get_ct:
+  %rt = and i64 %rcvr, 7
+  %r_imm = icmp ne i64 %rt, 0
+  br i1 %r_imm, label %have_ct, label %ld_ct
+ld_ct:
+  %rp = inttoptr i64 %rcvr to ptr
+  %rh = load i32, ptr %rp, align 4
+  %rci = and i32 %rh, 4194303
+  %rci64 = zext i32 %rci to i64
+  br label %have_ct
+have_ct:
+  %ctag = phi i64 [ %rt, %get_ct ], [ %rci64, %ld_ct ]
+  %ct_nz = icmp ne i64 %ctag, 0
+  %ct_nf = icmp ne i64 %ctag, 8
+  %ct_ok = and i1 %ct_nz, %ct_nf
+  br i1 %ct_ok, label %probe0, label %slow, !prof !0
+probe0:
+  %sel32 = trunc i64 %sel to i32
+  %ct32 = trunc i64 %ctag to i32
+  %ctsh = shl i32 %ct32, 3
+  %h = xor i32 %sel32, %ctsh
+  %p_mc = getelementptr inbounds i8, ptr %vm, i64 {OFF_MC}
+  %mc_base = load ptr, ptr %p_mc, align 8
+  %m0 = and i32 %h, 32760
+  %m64_0 = zext i32 %m0 to i64
+  %bo0 = shl i64 %m64_0, 3
+  %e0 = getelementptr inbounds i8, ptr %mc_base, i64 %bo0
+  %es0_p = getelementptr inbounds i8, ptr %e0, i64 8
+  %es0 = load i64, ptr %es0_p, align 8
+  %ec0_p = getelementptr inbounds i8, ptr %e0, i64 16
+  %ec0 = load i64, ptr %ec0_p, align 8
+  %ms0 = icmp eq i64 %es0, %sel
+  %mc0 = icmp eq i64 %ec0, %ctag
+  %hit0 = and i1 %ms0, %mc0
+  br i1 %hit0, label %hit, label %probe1, !prof !0
+probe1:
+  %h1 = lshr i32 %h, 1
+  %m1 = and i32 %h1, 32760
+  %m64_1 = zext i32 %m1 to i64
+  %bo1 = shl i64 %m64_1, 3
+  %e1 = getelementptr inbounds i8, ptr %mc_base, i64 %bo1
+  %es1_p = getelementptr inbounds i8, ptr %e1, i64 8
+  %es1 = load i64, ptr %es1_p, align 8
+  %ec1_p = getelementptr inbounds i8, ptr %e1, i64 16
+  %ec1 = load i64, ptr %ec1_p, align 8
+  %ms1 = icmp eq i64 %es1, %sel
+  %mc1 = icmp eq i64 %ec1, %ctag
+  %hit1 = and i1 %ms1, %mc1
+  br i1 %hit1, label %hit, label %probe2
+probe2:
+  %h2 = lshr i32 %h, 2
+  %m2 = and i32 %h2, 32760
+  %m64_2 = zext i32 %m2 to i64
+  %bo2 = shl i64 %m64_2, 3
+  %e2 = getelementptr inbounds i8, ptr %mc_base, i64 %bo2
+  %es2_p = getelementptr inbounds i8, ptr %e2, i64 8
+  %es2 = load i64, ptr %es2_p, align 8
+  %ec2_p = getelementptr inbounds i8, ptr %e2, i64 16
+  %ec2 = load i64, ptr %ec2_p, align 8
+  %ms2 = icmp eq i64 %es2, %sel
+  %mc2 = icmp eq i64 %ec2, %ctag
+  %hit2 = and i1 %ms2, %mc2
+  br i1 %hit2, label %hit, label %slow
+hit:
+  %ent = phi ptr [ %e0, %probe0 ], [ %e1, %probe1 ], [ %e2, %probe2 ]
+  %p_pf = getelementptr inbounds i8, ptr %ent, i64 32
+  %pf = load i64, ptr %p_pf, align 8
+  %is_pure = icmp eq i64 %pf, 0
+  br i1 %is_pure, label %do_pure, label %chk_q, !prof !0
+do_pure:
+  %p_jc = getelementptr inbounds i8, ptr %ent, i64 56
+  %jc = load ptr, ptr %p_jc, align 8
+  %has_jc = icmp ne ptr %jc, null
+  %p_hc = getelementptr inbounds i8, ptr %ent, i64 52
+  %hc = load i32, ptr %p_hc, align 4
+  %is_p2jit = icmp eq i32 %hc, 0
+  %p_nn = getelementptr inbounds i8, ptr %ent, i64 44
+  %nn32 = load i32, ptr %p_nn, align 4
+  %nn_ok = icmp ult i32 %nn32, 254
+  %p_fl = getelementptr inbounds i8, ptr %ent, i64 48
+  %fl32 = load i32, ptr %p_fl, align 4
+  %fl_na0 = lshr i32 %fl32, 8
+  %fl_na = and i32 %fl_na0, 255
+  %na_ok = icmp eq i32 %fl_na, {p_na}
+  %ok1 = and i1 %has_jc, %is_p2jit
+  %ok2 = and i1 %nn_ok, %na_ok
+  %ok_all = and i1 %ok1, %ok2
+  br i1 %ok_all, label %push_fr, label %slow, !prof !0
+push_fr:
+{shift_arg}  %p_cm = getelementptr inbounds i8, ptr %ent, i64 24
+  %nm = load i64, ptr %p_cm, align 8
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %fl64 = zext i32 %fl32 to i64
+  %sp_base = getelementptr inbounds i64, ptr %sp, i64 1
+  %sp1 = getelementptr inbounds i8, ptr %sp_base, i64 -48
+  %f40 = getelementptr inbounds i8, ptr %sp1, i64 40
+  store ptr %ip, ptr %f40, align 8
+  %f32 = getelementptr inbounds i8, ptr %sp1, i64 32
+  store ptr %fp, ptr %f32, align 8
+  %f24 = getelementptr inbounds i8, ptr %sp1, i64 24
+  store i64 %nm, ptr %f24, align 8
+  %f16 = getelementptr inbounds i8, ptr %sp1, i64 16
+  store i64 %nil, ptr %f16, align 8
+  %f8 = getelementptr inbounds i8, ptr %sp1, i64 8
+  store i64 %fl64, ptr %f8, align 8
+  store i64 %rcvr, ptr %sp1, align 8
+  %has_nils = icmp ne i32 %nn32, 0
+  br i1 %has_nils, label %nil_pre, label %chk_lim, !prof !1
+nil_pre:
+  %nn64 = zext i32 %nn32 to i64
+  br label %nil_loop
+nil_loop:
+  %ni = phi i64 [ 0, %nil_pre ], [ %ni_n, %nil_loop ]
+  %sp_n = phi ptr [ %sp1, %nil_pre ], [ %sp_n1, %nil_loop ]
+  %sp_n1 = getelementptr inbounds i64, ptr %sp_n, i64 -1
+  store i64 %nil, ptr %sp_n1, align 8
+  %ni_n = add nuw nsw i64 %ni, 1
+  %ndone = icmp eq i64 %ni_n, %nn64
+  br i1 %ndone, label %chk_lim, label %nil_loop, !llvm.loop !2
+chk_lim:
+  %sp2 = phi ptr [ %sp1, %push_fr ], [ %sp_n1, %nil_loop ]
+  %p_limp = getelementptr inbounds i8, ptr %vm, i64 {OFF_STACK_LIM_P}
+  %limp = load ptr, ptr %p_limp, align 8
+  %lim = load volatile ptr, ptr %limp, align 8
+  %ovf = icmp ult ptr %sp2, %lim
+  br i1 %ovf, label %do_ovf, label %go_jit, !prof !1
+do_ovf:
+  %p_io = getelementptr inbounds i8, ptr %ent, i64 40
+  %io32 = load i32, ptr %p_io, align 4
+  %io64 = zext i32 %io32 to i64
+  %nmp = inttoptr i64 %nm to ptr
+  %new_ip = getelementptr inbounds i8, ptr %nmp, i64 %io64
+  %ro = musttail call {cc} i64 @llvmir_thunk_overflow(ptr %vm, ptr %new_ip, ptr %sp2, ptr %f32, i64 0, i64 %nm)
+  ret i64 %ro
+go_jit:
+  %rj = musttail call {cc} i64 %jc(ptr %vm, ptr poison, ptr %sp2, ptr %f32, i64 0, i64 %nm)
+  ret i64 %rj
+{q_block}
+slow:
+{tail_fb(call_na)}
 }}""")
 
     # -------------------------------------------------------------------------
@@ -4794,10 +5287,19 @@ chk_blk:
   %is_pblk = icmp eq i64 %pf, %pblk
   %is_fcl = icmp eq i64 %ctag, 38
   %is_blk = and i1 %is_pblk, %is_fcl
-  br i1 %is_blk, label %go_blk, label %miss
+  br i1 %is_blk, label %go_blk, label %chk_blknocs
 go_blk:
   %rbl = musttail call {cc} i64 @llvmir_jit_pic_block_0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
-  ret i64 %rbl"""
+  ret i64 %rbl
+chk_blknocs:
+  %p_pbn = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL_NOCS}
+  %pbn = load i64, ptr %p_pbn, align 8
+  %is_pbn = icmp eq i64 %pf, %pbn
+  %is_bn = and i1 %is_pbn, %is_fcl
+  br i1 %is_bn, label %go_bn, label %miss
+go_bn:
+  %rbn = musttail call {cc} i64 @llvmir_jit_pic_block_0_nocs(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rbn"""
         else:
             push_r_miss = ""
             sp_miss_arg = "%sp"
@@ -4862,10 +5364,35 @@ chk_blk:
   %is_pblk = icmp eq i64 %pf, %pblk
   %is_fcl = icmp eq i64 %ctag, 38
   %is_blk = and i1 %is_pblk, %is_fcl
-  br i1 %is_blk, label %go_blk, label %miss
+  br i1 %is_blk, label %go_blk, label %chk_mkpt
 go_blk:
   %rbl = musttail call {cc} i64 @llvmir_jit_pic_block_1(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
-  ret i64 %rbl"""
+  ret i64 %rbl
+chk_mkpt:
+  %p_pmk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_MKPT}
+  %pmk = load i64, ptr %p_pmk, align 8
+  %is_mk = icmp eq i64 %pf, %pmk
+  br i1 %is_mk, label %go_mk, label %chk_iat
+go_mk:
+  %rmk = musttail call {cc} i64 @llvmir_jit_prim_make_point(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %rmk
+chk_iat:
+  %p_iio = getelementptr inbounds i8, ptr %ent, i64 40
+  %iio = load i32, ptr %p_iio, align 4
+  %iio64 = zext i32 %iio to i64
+  %icmp_ = inttoptr i64 %cm to ptr
+  %ibp0 = getelementptr inbounds i8, ptr %icmp_, i64 %iio64
+  %ib0 = load i8, ptr %ibp0, align 1
+  %is248 = icmp eq i8 %ib0, -8
+  br i1 %is248, label %chk_i165, label %miss
+chk_i165:
+  %ibp1 = getelementptr inbounds i8, ptr %ibp0, i64 1
+  %ib12 = load i16, ptr %ibp1, align 1
+  %is165 = icmp eq i16 %ib12, 165
+  br i1 %is165, label %go_iat, label %miss
+go_iat:
+  %riat = musttail call {cc} i64 @llvmir_jit_prim_int_at(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %riat"""
             else:
                 prim_dispatch = f"""chk_prim:
   %p_pfl = getelementptr inbounds i8, ptr %ent, i64 48
@@ -4896,10 +5423,27 @@ chk_blk:
   %is_pblk = icmp eq i64 %pf, %pblk
   %is_fcl = icmp eq i64 %ctag, 38
   %is_blk = and i1 %is_pblk, %is_fcl
-  br i1 %is_blk, label %go_blk, label %miss
+  br i1 %is_blk, label %go_blk, label %chk_iap
 go_blk:
   %rbl = musttail call {cc} i64 @llvmir_jit_pic_block_2(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
-  ret i64 %rbl"""
+  ret i64 %rbl
+chk_iap:
+  %p_iio = getelementptr inbounds i8, ptr %ent, i64 40
+  %iio = load i32, ptr %p_iio, align 4
+  %iio64 = zext i32 %iio to i64
+  %icmp_ = inttoptr i64 %cm to ptr
+  %ibp0 = getelementptr inbounds i8, ptr %icmp_, i64 %iio64
+  %ib0 = load i8, ptr %ibp0, align 1
+  %is248 = icmp eq i8 %ib0, -8
+  br i1 %is248, label %chk_i166, label %miss
+chk_i166:
+  %ibp1 = getelementptr inbounds i8, ptr %ibp0, i64 1
+  %ib12 = load i16, ptr %ibp1, align 1
+  %is166 = icmp eq i16 %ib12, 166
+  br i1 %is166, label %go_iap, label %miss
+go_iap:
+  %riap = musttail call {cc} i64 @llvmir_jit_prim_int_at_put(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %cm)
+  ret i64 %riap"""
 
         out.append(f"""
 define dso_local {cc} i64 @llvmir_jit_mega_send_{na}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %sel) nounwind "no-builtins" {{
@@ -4968,6 +5512,9 @@ do_pure:
   %p_jc = getelementptr inbounds i8, ptr %ent, i64 56
   %jc = load ptr, ptr %p_jc, align 8
   %has_jc = icmp ne ptr %jc, null
+  %p_hc = getelementptr inbounds i8, ptr %ent, i64 52
+  %hc = load i32, ptr %p_hc, align 4
+  %is_p2jit = icmp eq i32 %hc, 0
   %p_nn = getelementptr inbounds i8, ptr %ent, i64 44
   %nn32 = load i32, ptr %p_nn, align 4
   %nn_ok = icmp ult i32 %nn32, 254
@@ -4976,7 +5523,8 @@ do_pure:
   %fl_na0 = lshr i32 %fl32, 8
   %fl_na = and i32 %fl_na0, 255
   %na_ok = icmp eq i32 %fl_na, {na}
-  %ok12 = and i1 %has_jc, %nn_ok
+  %ok01 = and i1 %has_jc, %is_p2jit
+  %ok12 = and i1 %ok01, %nn_ok
   %ok_all = and i1 %ok12, %na_ok
   br i1 %ok_all, label %push_fr, label %miss, !prof !0
 push_fr:
@@ -5057,6 +5605,21 @@ def emit_aot_exec_helper(jit: bool) -> str:
     if jit:
         ret_disp = """  %r = musttail call ghccc i64 @llvmir_jit_resume_s1(ptr %vm, ptr %nip, ptr %nsp, ptr %cfp, i64 %ares, i64 %cm)
   ret i64 %r"""
+        bail_disp = f"""%p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
+  %je = load ptr, ptr %p_je, align 8
+  %has_je = icmp ne ptr %je, null
+  br i1 %has_je, label %bail_jit, label %bail_p1, !prof !1
+bail_jit:
+  store ptr null, ptr %p_je, align 8
+  %jr = musttail call ghccc i64 %je(ptr %vm, ptr %oip, ptr %osp, ptr %ofp, i64 0, i64 %om)
+  ret i64 %jr
+bail_p1:
+  %obc = load i8, ptr %oip, align 1
+  %oidx = zext i8 %obc to i64
+  %oslot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %oidx
+  %ofn = load ptr, ptr %oslot, align 8
+  %or = musttail call ghccc i64 %ofn(ptr %vm, ptr %oip, ptr %osp, ptr %ofp, i64 0, i64 %om)
+  ret i64 %or"""
     else:
         ret_disp = """  %bc = load i8, ptr %nip, align 1
   %idx = zext i8 %bc to i64
@@ -5064,6 +5627,12 @@ def emit_aot_exec_helper(jit: bool) -> str:
   %fn = load ptr, ptr %slot, align 8
   %r = musttail call ghccc i64 %fn(ptr %vm, ptr %nip, ptr %nsp, ptr %cfp, i64 %ares, i64 %cm)
   ret i64 %r"""
+        bail_disp = """%obc = load i8, ptr %oip, align 1
+  %oidx = zext i8 %obc to i64
+  %oslot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %oidx
+  %ofn = load ptr, ptr %oslot, align 8
+  %or = musttail call ghccc i64 %ofn(ptr %vm, ptr %oip, ptr %osp, ptr %ofp, i64 0, i64 %om)
+  ret i64 %or"""
     return f"""
 ; Pass 3 Offline Whole-Method AOT Entry-0 Runner (invokes ccc @aot_fn, pops frame on fast return,
 ; or reloads State 0 from LLVMIRHotState on tag-7 bailout).
@@ -5098,20 +5667,15 @@ bail:
   %ofp = load ptr, ptr %p_ofp, align 8
   %p_om = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}
   %om = load i64, ptr %p_om, align 8
-  %obc = load i8, ptr %oip, align 1
-  %oidx = zext i8 %obc to i64
-  %oslot = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s0, i64 0, i64 %oidx
-  %ofn = load ptr, ptr %oslot, align 8
-  %or = musttail call ghccc i64 %ofn(ptr %vm, ptr %oip, ptr %osp, ptr %ofp, i64 0, i64 %om)
-  ret i64 %or
+  {bail_disp}
 }}
 """
 
 
 def transform_shared_runtime_for_aot(ir: str, jit: bool) -> str:
     """Wire 1st-call AOT interception inside @llvmir_thunk_send_miss AND OSR inside @llvmir_thunk_events."""
-    off_aot = 360 if jit else 232
-    off_pc = 376 if jit else 248
+    off_aot = 400 if jit else 288
+    off_pc = 416 if jit else 304
     old_tail = """  %p_m = getelementptr inbounds i8, ptr %vm, i64 216
   %nm = load i64, ptr %p_m, align 8
   %bc = load i8, ptr %nip, align 1
@@ -5315,18 +5879,12 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
         # on the C stack (or in x30) during any C/GC/Pass1/arena-flush execution!
         wrapped_fns = list(JIT_EXPORTED_SHARED_FNS) + [
             "llvmir_jit_thunk_return_miss",
-            "llvmir_jit_thunk_pic_miss",
             "llvmir_jit_callee_tierup_stub",
             "llvmir_send_0",
             "llvmir_send_1",
             "llvmir_send_2",
             "llvmir_send_dyn",
             "llvmir_send_super",
-            "llvmir_jit_prim_fallback_0",
-            "llvmir_jit_prim_fallback_1",
-            "llvmir_jit_prim_fallback_2",
-            "llvmir_jit_prim_fallback_3",
-            "llvmir_jit_prim_fallback_4",
             "llvmir_jit_pic_block_slow_0",
             "llvmir_jit_pic_block_slow_1",
             "llvmir_jit_pic_block_slow_2",
@@ -5362,6 +5920,76 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
                 ])
                 if not is_darwin:
                     asm_lines.append(f".size {sfn}, .-{sfn}")
+
+            # RSB-preserving C-call wrappers for prim_fallback_{0..4} and thunk_pic_miss (AArch64):
+            # Preserve caller's hardware LR/sp stack when leaf prim succeeds (mode 4/5)!
+            for na in range(5):
+                sfn = f"{sym_prefix}llvmir_jit_prim_fallback_{na}"
+                asm_lines.append(".p2align 4")
+                asm_lines.append(f".globl {sfn}")
+                if not is_darwin:
+                    asm_lines.append(f".type {sfn},@function")
+                push0 = ["  str x24, [x22, #-8]!"] if na == 0 else []
+                asm_lines.extend([
+                    f"{sfn}:",
+                    "  stp x29, x30, [sp, #-16]!",
+                    *push0,
+                    "  mov x0, x20",
+                    "  mov x1, x21",
+                    "  mov x2, x22",
+                    "  mov x3, x23",
+                    "  mov x4, x25",
+                    f"  mov w5, #{na}",
+                    f"  bl {sym_prefix}llvmir_rt_jit_prim_fallback",
+                    "  cmp w0, #4",
+                    f"  b.ne {'L' if is_darwin else '.L'}fb_slow_{na}",
+                    f"  ldr x22, [x20, #{OFF_OUT_SP}]",
+                    f"  ldr x24, [x20, #{OFF_OUT_TOS}]",
+                    "  ldur x25, [x23, #-8]",
+                    "  ldp x29, x30, [sp], #16",
+                    "  ret",
+                    f"{'L' if is_darwin else '.L'}fb_slow_{na}:",
+                    f"  ldp x16, x30, [x20, #{OFF_JIT_BASERSP}]",
+                    "  mov sp, x16",
+                    "  mov x24, x0",
+                    f"  b {sym_prefix}llvmir_jit_prim_fallback_slow_dispatch",
+                ])
+                if not is_darwin:
+                    asm_lines.append(f".size {sfn}, .-{sfn}")
+
+            sfn_pm = f"{sym_prefix}llvmir_jit_thunk_pic_miss"
+            asm_lines.append(".p2align 4")
+            asm_lines.append(f".globl {sfn_pm}")
+            if not is_darwin:
+                asm_lines.append(f".type {sfn_pm},@function")
+            asm_lines.extend([
+                f"{sfn_pm}:",
+                "  stp x29, x30, [sp, #-16]!",
+                "  mov x0, x20",
+                "  mov x1, x21",
+                "  mov x2, x22",
+                "  mov x3, x23",
+                "  mov x4, x25",
+                "  mov x5, x24",
+                f"  bl {sym_prefix}llvmir_rt_jit_pic_miss",
+                "  cmp w0, #5",
+                f"  b.ne {'L' if is_darwin else '.L'}pm_slow",
+                f"  ldr x21, [x20, #{OFF_OUT_IP}]",
+                f"  ldr x22, [x20, #{OFF_OUT_SP}]",
+                f"  ldr x23, [x20, #{OFF_OUT_FP}]",
+                f"  ldr x25, [x20, #{OFF_OUT_METHOD}]",
+                f"  ldr x24, [x20, #{OFF_OUT_TOS}]",
+                f"  ldr x16, [x20, #{OFF_JIT_OUTENT}]",
+                "  ldp x29, x30, [sp], #16",
+                "  br x16",
+                f"{'L' if is_darwin else '.L'}pm_slow:",
+                f"  ldp x16, x30, [x20, #{OFF_JIT_BASERSP}]",
+                "  mov sp, x16",
+                "  mov x24, x0",
+                f"  b {sym_prefix}llvmir_jit_prim_fallback_slow_dispatch",
+            ])
+            if not is_darwin:
+                asm_lines.append(f".size {sfn_pm}, .-{sfn_pm}")
 
             # Ultra-fast 0-arg quick primitive stubs (256..295: ^self, consts, ^ivar0..31)
             # Called from send_pic_0 via hardware `blr x16`; restore caller %method (x25)
@@ -5407,6 +6035,85 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
                 ])
                 if not is_darwin:
                     asm_lines.append(f".size {sfn}, .-{sfn}")
+
+            # RSB-preserving C-call wrappers for prim_fallback_{0..4} and thunk_pic_miss (x86-64):
+            # Dynamically 16-byte align %rsp using C callee-saved %r15, preserving ALL enclosing
+            # hardware callq return addresses on leaf success (mode 4 = retq, mode 5 = jmp *jitOutEntry)!
+            plt_sfx = "" if is_darwin else "@PLT"
+            for na in range(5):
+                sfn = f"{sym_prefix}llvmir_jit_prim_fallback_{na}"
+                asm_lines.append(".p2align 4")
+                asm_lines.append(f".globl {sfn}")
+                if not is_darwin:
+                    asm_lines.append(f".type {sfn},@function")
+                sp_setup = (
+                    ["  movq %r14, -8(%r12)", "  leaq -8(%r12), %rdx"]
+                    if na == 0 else
+                    ["  movq %r12, %rdx"]
+                )
+                asm_lines.extend([
+                    f"{sfn}:",
+                    "  pushq %r15",
+                    "  movq %rsp, %r15",
+                    "  andq $-16, %rsp",
+                    *sp_setup,
+                    "  movq %r13, %rdi",
+                    "  movq %rsi, %r8",
+                    "  movq %rbp, %rsi",
+                    "  movq %rbx, %rcx",
+                    f"  movl ${na}, %r9d",
+                    f"  call {sym_prefix}llvmir_rt_jit_prim_fallback{plt_sfx}",
+                    "  cmpl $4, %eax",
+                    f"  jne {'L' if is_darwin else '.L'}fb_slow_{na}",
+                    f"  movq {OFF_OUT_SP}(%r13), %r12",
+                    f"  movq {OFF_OUT_TOS}(%r13), %r14",
+                    "  movq -8(%rbx), %rsi",
+                    "  movq %r15, %rsp",
+                    "  popq %r15",
+                    "  retq",
+                    f"{'L' if is_darwin else '.L'}fb_slow_{na}:",
+                    f"  movq {OFF_JIT_BASERSP}(%r13), %rsp",
+                    "  movl %eax, %r14d",
+                    f"  jmp {sym_prefix}llvmir_jit_prim_fallback_slow_dispatch",
+                ])
+                if not is_darwin:
+                    asm_lines.append(f".size {sfn}, .-{sfn}")
+
+            sfn_pm = f"{sym_prefix}llvmir_jit_thunk_pic_miss"
+            asm_lines.append(".p2align 4")
+            asm_lines.append(f".globl {sfn_pm}")
+            if not is_darwin:
+                asm_lines.append(f".type {sfn_pm},@function")
+            asm_lines.extend([
+                f"{sfn_pm}:",
+                "  pushq %r15",
+                "  movq %rsp, %r15",
+                "  andq $-16, %rsp",
+                "  movq %r13, %rdi",
+                "  movq %rsi, %r8",
+                "  movq %rbp, %rsi",
+                "  movq %r12, %rdx",
+                "  movq %rbx, %rcx",
+                "  movq %r14, %r9",
+                f"  call {sym_prefix}llvmir_rt_jit_pic_miss{plt_sfx}",
+                "  cmpl $5, %eax",
+                f"  jne {'L' if is_darwin else '.L'}pm_slow",
+                f"  movq {OFF_OUT_IP}(%r13), %rbp",
+                f"  movq {OFF_OUT_SP}(%r13), %r12",
+                f"  movq {OFF_OUT_FP}(%r13), %rbx",
+                f"  movq {OFF_OUT_METHOD}(%r13), %rsi",
+                f"  movq {OFF_OUT_TOS}(%r13), %r14",
+                f"  movq {OFF_JIT_OUTENT}(%r13), %rax",
+                "  movq %r15, %rsp",
+                "  popq %r15",
+                "  jmpq *%rax",
+                f"{'L' if is_darwin else '.L'}pm_slow:",
+                f"  movq {OFF_JIT_BASERSP}(%r13), %rsp",
+                "  movl %eax, %r14d",
+                f"  jmp {sym_prefix}llvmir_jit_prim_fallback_slow_dispatch",
+            ])
+            if not is_darwin:
+                asm_lines.append(f".size {sfn_pm}, .-{sfn_pm}")
 
             # Ultra-fast 0-arg quick primitive stubs (256..295: ^self, consts, ^ivar0..31)
             # Called from send_pic_0 via hardware `callq`; restore caller %method from -8(%rbx) and `retq`!

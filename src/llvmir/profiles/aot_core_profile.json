@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "description": "Curated core + benchmark + Collections/Strings/Kernel + GToolkit/Bloc hot methods for Pass 3 Offline Whole-Method AOT",
-  "method_count": 145,
+  "method_count": 161,
   "methods": [
     {
       "name": "Integer>>#benchmark",
@@ -397,6 +397,74 @@
       "id": "m003_Integer_gcd"
     },
     {
+      "name": "Number>>#to:do:",
+      "header_oop": "0x8000000010600019",
+      "num_args": 2,
+      "num_temps": 3,
+      "num_literals": 3,
+      "bc_start": 40,
+      "bc_len": 20,
+      "fnv1a_64": "0x068f37fbcc6c72df",
+      "bytecodes": [
+        76,
+        210,
+        66,
+        64,
+        100,
+        239,
+        12,
+        65,
+        66,
+        122,
+        216,
+        66,
+        81,
+        96,
+        210,
+        225,
+        255,
+        237,
+        239,
+        88
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Number>>#to:do:"
+      ],
+      "id": "m004_Number_to_do"
+    },
+    {
+      "name": "Number>>#asPoint",
+      "header_oop": "0x8000000000000011",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 2,
+      "bc_start": 32,
+      "bc_len": 4,
+      "fnv1a_64": "0x2c5ba5938569fd3f",
+      "bytecodes": [
+        76,
+        76,
+        107,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Number>>#asPoint"
+      ],
+      "id": "m005_Number_asPoint"
+    },
+    {
       "name": "Number>>#abs",
       "header_oop": "0x8000000000000021",
       "num_args": 0,
@@ -425,7 +493,7 @@
       "aliases": [
         "Number>>#abs"
       ],
-      "id": "m004_Number_abs"
+      "id": "m006_Number_abs"
     },
     {
       "name": "Number>>#negated",
@@ -451,7 +519,7 @@
       "aliases": [
         "Number>>#negated"
       ],
-      "id": "m005_Number_negated"
+      "id": "m007_Number_negated"
     },
     {
       "name": "Magnitude>>#max:",
@@ -481,7 +549,7 @@
       "aliases": [
         "Magnitude>>#max:"
       ],
-      "id": "m006_Magnitude_max"
+      "id": "m008_Magnitude_max"
     },
     {
       "name": "Magnitude>>#min:",
@@ -511,7 +579,7 @@
       "aliases": [
         "Magnitude>>#min:"
       ],
-      "id": "m007_Magnitude_min"
+      "id": "m009_Magnitude_min"
     },
     {
       "name": "Magnitude>>#min:max:",
@@ -539,7 +607,7 @@
       "aliases": [
         "Magnitude>>#min:max:"
       ],
-      "id": "m008_Magnitude_min_max"
+      "id": "m010_Magnitude_min_max"
     },
     {
       "name": "Magnitude>>#between:and:",
@@ -571,7 +639,7 @@
       "aliases": [
         "Magnitude>>#between:and:"
       ],
-      "id": "m009_Magnitude_between_and"
+      "id": "m011_Magnitude_between_and"
     },
     {
       "name": "SmallInteger>>#gcd:",
@@ -615,7 +683,7 @@
       "aliases": [
         "SmallInteger>>#gcd:"
       ],
-      "id": "m010_SmallInteger_gcd"
+      "id": "m012_SmallInteger_gcd"
     },
     {
       "name": "Float>>#abs",
@@ -647,7 +715,7 @@
       "aliases": [
         "Float>>#abs"
       ],
-      "id": "m011_Float_abs"
+      "id": "m013_Float_abs"
     },
     {
       "name": "Float>>#negated",
@@ -673,7 +741,7 @@
       "aliases": [
         "Float>>#negated"
       ],
-      "id": "m012_Float_negated"
+      "id": "m014_Float_negated"
     },
     {
       "name": "Object>>#=",
@@ -699,7 +767,7 @@
       "aliases": [
         "Object>>#="
       ],
-      "id": "m013_Object"
+      "id": "m015_Object"
     },
     {
       "name": "Object>>#~=",
@@ -727,7 +795,7 @@
       "aliases": [
         "Object>>#~="
       ],
-      "id": "m014_Object"
+      "id": "m016_Object"
     },
     {
       "name": "UndefinedObject>>#ifNil:",
@@ -752,7 +820,7 @@
       "aliases": [
         "UndefinedObject>>#ifNil:"
       ],
-      "id": "m015_UndefinedObject_ifNil"
+      "id": "m017_UndefinedObject_ifNil"
     },
     {
       "name": "UndefinedObject>>#ifNotNil:",
@@ -775,7 +843,7 @@
       "aliases": [
         "UndefinedObject>>#ifNotNil:"
       ],
-      "id": "m016_UndefinedObject_ifNotNil"
+      "id": "m018_UndefinedObject_ifNotNil"
     },
     {
       "name": "Character>>#<",
@@ -803,7 +871,7 @@
       "aliases": [
         "Character>>#<"
       ],
-      "id": "m017_Character"
+      "id": "m019_Character"
     },
     {
       "name": "Character>>#>",
@@ -831,7 +899,7 @@
       "aliases": [
         "Character>>#>"
       ],
-      "id": "m018_Character"
+      "id": "m020_Character"
     },
     {
       "name": "Character>>#isDigit",
@@ -863,7 +931,7 @@
         "Character>>#asLowercase",
         "Character>>#asUppercase"
       ],
-      "id": "m019_Character_isDigit"
+      "id": "m021_Character_isDigit"
     },
     {
       "name": "Character>>#isSeparator",
@@ -919,7 +987,7 @@
       "aliases": [
         "Character>>#isSeparator"
       ],
-      "id": "m020_Character_isSeparator"
+      "id": "m022_Character_isSeparator"
     },
     {
       "name": "Character>>#isAlphaNumeric",
@@ -949,7 +1017,7 @@
       "aliases": [
         "Character>>#isAlphaNumeric"
       ],
-      "id": "m021_Character_isAlphaNumeric"
+      "id": "m023_Character_isAlphaNumeric"
     },
     {
       "name": "Point>>#+",
@@ -992,7 +1060,7 @@
       "aliases": [
         "Point>>#+"
       ],
-      "id": "m022_Point"
+      "id": "m024_Point"
     },
     {
       "name": "Point>>#-",
@@ -1035,7 +1103,7 @@
       "aliases": [
         "Point>>#-"
       ],
-      "id": "m023_Point"
+      "id": "m025_Point"
     },
     {
       "name": "Point>>#*",
@@ -1078,7 +1146,7 @@
       "aliases": [
         "Point>>#*"
       ],
-      "id": "m024_Point"
+      "id": "m026_Point"
     },
     {
       "name": "Point>>#/",
@@ -1121,7 +1189,7 @@
       "aliases": [
         "Point>>#/"
       ],
-      "id": "m025_Point"
+      "id": "m027_Point"
     },
     {
       "name": "Point>>#=",
@@ -1164,7 +1232,7 @@
       "aliases": [
         "Point>>#="
       ],
-      "id": "m026_Point"
+      "id": "m028_Point"
     },
     {
       "name": "Point>>#<",
@@ -1198,7 +1266,7 @@
       "aliases": [
         "Point>>#<"
       ],
-      "id": "m027_Point"
+      "id": "m029_Point"
     },
     {
       "name": "Point>>#<=",
@@ -1232,7 +1300,7 @@
       "aliases": [
         "Point>>#<="
       ],
-      "id": "m028_Point"
+      "id": "m030_Point"
     },
     {
       "name": "Point>>#>",
@@ -1266,7 +1334,7 @@
       "aliases": [
         "Point>>#>"
       ],
-      "id": "m029_Point"
+      "id": "m031_Point"
     },
     {
       "name": "Point>>#>=",
@@ -1300,7 +1368,7 @@
       "aliases": [
         "Point>>#>="
       ],
-      "id": "m030_Point"
+      "id": "m032_Point"
     },
     {
       "name": "Point>>#max:",
@@ -1333,7 +1401,7 @@
         "Point>>#max:",
         "Point>>#min:"
       ],
-      "id": "m031_Point_max"
+      "id": "m033_Point_max"
     },
     {
       "name": "Point>>#abs",
@@ -1361,7 +1429,7 @@
       "aliases": [
         "Point>>#abs"
       ],
-      "id": "m032_Point_abs"
+      "id": "m034_Point_abs"
     },
     {
       "name": "Point>>#negated",
@@ -1391,7 +1459,7 @@
       "aliases": [
         "Point>>#negated"
       ],
-      "id": "m033_Point_negated"
+      "id": "m035_Point_negated"
     },
     {
       "name": "Point>>#rounded",
@@ -1426,7 +1494,7 @@
         "Point>>#rounded",
         "Point>>#truncated"
       ],
-      "id": "m034_Point_rounded"
+      "id": "m036_Point_rounded"
     },
     {
       "name": "Point>>#setX:setY:",
@@ -1454,10 +1522,10 @@
         "Point>>#setX:setY:",
         "Association>>#key:value:"
       ],
-      "id": "m035_Point_setX_setY"
+      "id": "m037_Point_setX_setY"
     },
     {
-      "name": "Point>>#extent:",
+      "name": "Point>>#corner:",
       "header_oop": "0x8000000008200021",
       "num_args": 1,
       "num_temps": 1,
@@ -1479,9 +1547,37 @@
         "gtoolkit"
       ],
       "aliases": [
+        "Point>>#corner:",
         "Point>>#extent:"
       ],
-      "id": "m036_Point_extent"
+      "id": "m038_Point_corner"
+    },
+    {
+      "name": "Point>>#asMargin",
+      "header_oop": "0x8000000000000021",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 4,
+      "bc_start": 48,
+      "bc_len": 4,
+      "fnv1a_64": "0x22b3d21be3a30899",
+      "bytecodes": [
+        16,
+        76,
+        145,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Point>>#asMargin",
+        "Number>>#asMargin"
+      ],
+      "id": "m039_Point_asMargin"
     },
     {
       "name": "Point>>#dotProduct:",
@@ -1513,7 +1609,7 @@
       "aliases": [
         "Point>>#dotProduct:"
       ],
-      "id": "m037_Point_dotProduct"
+      "id": "m040_Point_dotProduct"
     },
     {
       "name": "Point>>#hash",
@@ -1543,7 +1639,7 @@
       "aliases": [
         "Point>>#hash"
       ],
-      "id": "m038_Point_hash"
+      "id": "m041_Point_hash"
     },
     {
       "name": "Point>>#isZero",
@@ -1573,7 +1669,7 @@
       "aliases": [
         "Point>>#isZero"
       ],
-      "id": "m039_Point_isZero"
+      "id": "m042_Point_isZero"
     },
     {
       "name": "Point class>>#x:y:",
@@ -1603,7 +1699,7 @@
         "Rectangle class>>#origin:corner:",
         "Association class>>#key:value:"
       ],
-      "id": "m040_Point_class_x_y"
+      "id": "m043_Point_class_x_y"
     },
     {
       "name": "Rectangle>>#setPoint:point:",
@@ -1650,21 +1746,20 @@
       "aliases": [
         "Rectangle>>#setPoint:point:"
       ],
-      "id": "m041_Rectangle_setPoint_point"
+      "id": "m044_Rectangle_setPoint_point"
     },
     {
-      "name": "Number>>#asMargin",
-      "header_oop": "0x8000000000000021",
+      "name": "Rectangle>>#left",
+      "header_oop": "0x8000000000000011",
       "num_args": 0,
       "num_temps": 0,
-      "num_literals": 4,
-      "bc_start": 48,
-      "bc_len": 4,
-      "fnv1a_64": "0x22b3d21be3a30899",
+      "num_literals": 2,
+      "bc_start": 32,
+      "bc_len": 3,
+      "fnv1a_64": "0xf857dcaefce6b947",
       "bytecodes": [
-        16,
-        76,
-        145,
+        0,
+        126,
         92
       ],
       "sources": [
@@ -1674,9 +1769,84 @@
         "gtoolkit"
       ],
       "aliases": [
-        "Number>>#asMargin"
+        "Rectangle>>#left"
       ],
-      "id": "m042_Number_asMargin"
+      "id": "m045_Rectangle_left"
+    },
+    {
+      "name": "Rectangle>>#right",
+      "header_oop": "0x8000000000000011",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 2,
+      "bc_start": 32,
+      "bc_len": 3,
+      "fnv1a_64": "0xf102b1aef9204288",
+      "bytecodes": [
+        1,
+        126,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Rectangle>>#right"
+      ],
+      "id": "m046_Rectangle_right"
+    },
+    {
+      "name": "Rectangle>>#top",
+      "header_oop": "0x8000000000000011",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 2,
+      "bc_start": 32,
+      "bc_len": 3,
+      "fnv1a_64": "0xf854deaefce486d6",
+      "bytecodes": [
+        0,
+        127,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Rectangle>>#top"
+      ],
+      "id": "m047_Rectangle_top"
+    },
+    {
+      "name": "Rectangle>>#bottom",
+      "header_oop": "0x8000000000000011",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 2,
+      "bc_start": 32,
+      "bc_len": 3,
+      "fnv1a_64": "0xf105f7aef922ef51",
+      "bytecodes": [
+        1,
+        127,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Rectangle>>#bottom"
+      ],
+      "id": "m048_Rectangle_bottom"
     },
     {
       "name": "Margin class>>#fromNumber:",
@@ -1704,9 +1874,45 @@
         "gtoolkit"
       ],
       "aliases": [
-        "Margin class>>#fromNumber:"
+        "Margin class>>#fromNumber:",
+        "Margin class>>#fromPoint:"
       ],
-      "id": "m043_Margin_class_fromNumber"
+      "id": "m049_Margin_class_fromNumber"
+    },
+    {
+      "name": "Margin>>#fromPoint:",
+      "header_oop": "0x8000000008200019",
+      "num_args": 1,
+      "num_temps": 1,
+      "num_literals": 3,
+      "bc_start": 40,
+      "bc_len": 13,
+      "fnv1a_64": "0x25ac674e04ccaaa9",
+      "bytecodes": [
+        76,
+        64,
+        127,
+        64,
+        126,
+        64,
+        127,
+        64,
+        126,
+        234,
+        4,
+        216,
+        88
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Margin>>#fromPoint:"
+      ],
+      "id": "m050_Margin_fromPoint"
     },
     {
       "name": "Margin>>#expandRectangle:",
@@ -1752,7 +1958,96 @@
       "aliases": [
         "Margin>>#expandRectangle:"
       ],
-      "id": "m044_Margin_expandRectangle"
+      "id": "m051_Margin_expandRectangle"
+    },
+    {
+      "name": "Margin>>#insetRectangle:",
+      "header_oop": "0x8000000008a00049",
+      "num_args": 1,
+      "num_temps": 5,
+      "num_literals": 9,
+      "bc_start": 88,
+      "bc_len": 36,
+      "fnv1a_64": "0x5e3298aa8f528b66",
+      "bytecodes": [
+        64,
+        128,
+        76,
+        128,
+        96,
+        209,
+        2,
+        64,
+        129,
+        76,
+        129,
+        97,
+        146,
+        210,
+        64,
+        131,
+        76,
+        131,
+        96,
+        211,
+        3,
+        64,
+        132,
+        76,
+        132,
+        97,
+        146,
+        212,
+        21,
+        65,
+        66,
+        67,
+        68,
+        234,
+        52,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Margin>>#insetRectangle:"
+      ],
+      "id": "m052_Margin_insetRectangle"
+    },
+    {
+      "name": "Rectangle class>>#left:right:top:bottom:",
+      "header_oop": "0x8000000020800021",
+      "num_args": 4,
+      "num_temps": 4,
+      "num_literals": 4,
+      "bc_start": 48,
+      "bc_len": 9,
+      "fnv1a_64": "0x6e66bed76c4a310d",
+      "bytecodes": [
+        76,
+        128,
+        64,
+        65,
+        66,
+        67,
+        234,
+        12,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Rectangle class>>#left:right:top:bottom:"
+      ],
+      "id": "m053_Rectangle_class_left_right_top_bottom"
     },
     {
       "name": "Rectangle>>#width",
@@ -1780,7 +2075,7 @@
       "aliases": [
         "Rectangle>>#width"
       ],
-      "id": "m045_Rectangle_width"
+      "id": "m054_Rectangle_width"
     },
     {
       "name": "Rectangle>>#height",
@@ -1808,7 +2103,7 @@
       "aliases": [
         "Rectangle>>#height"
       ],
-      "id": "m046_Rectangle_height"
+      "id": "m055_Rectangle_height"
     },
     {
       "name": "Rectangle>>#extent",
@@ -1834,7 +2129,7 @@
       "aliases": [
         "Rectangle>>#extent"
       ],
-      "id": "m047_Rectangle_extent"
+      "id": "m056_Rectangle_extent"
     },
     {
       "name": "Rectangle>>#containsPoint:",
@@ -1866,7 +2161,7 @@
       "aliases": [
         "Rectangle>>#containsPoint:"
       ],
-      "id": "m048_Rectangle_containsPoint"
+      "id": "m057_Rectangle_containsPoint"
     },
     {
       "name": "Rectangle>>#intersects:",
@@ -1931,7 +2226,7 @@
       "aliases": [
         "Rectangle>>#intersects:"
       ],
-      "id": "m049_Rectangle_intersects"
+      "id": "m058_Rectangle_intersects"
     },
     {
       "name": "Rectangle>>#intersect:",
@@ -1959,7 +2254,7 @@
       "aliases": [
         "Rectangle>>#intersect:"
       ],
-      "id": "m050_Rectangle_intersect"
+      "id": "m059_Rectangle_intersect"
     },
     {
       "name": "Rectangle>>#merge:",
@@ -1992,7 +2287,7 @@
       "aliases": [
         "Rectangle>>#merge:"
       ],
-      "id": "m051_Rectangle_merge"
+      "id": "m060_Rectangle_merge"
     },
     {
       "name": "Rectangle>>#translateBy:",
@@ -2023,7 +2318,7 @@
       "aliases": [
         "Rectangle>>#translateBy:"
       ],
-      "id": "m052_Rectangle_translateBy"
+      "id": "m061_Rectangle_translateBy"
     },
     {
       "name": "Rectangle>>#insetBy:",
@@ -2051,7 +2346,7 @@
         "Rectangle>>#insetBy:",
         "Rectangle>>#expandBy:"
       ],
-      "id": "m053_Rectangle_insetBy"
+      "id": "m062_Rectangle_insetBy"
     },
     {
       "name": "Rectangle>>#=",
@@ -2094,7 +2389,7 @@
       "aliases": [
         "Rectangle>>#="
       ],
-      "id": "m054_Rectangle"
+      "id": "m063_Rectangle"
     },
     {
       "name": "Rectangle class>>#origin:extent:",
@@ -2136,7 +2431,7 @@
       "aliases": [
         "Rectangle class>>#origin:extent:"
       ],
-      "id": "m055_Rectangle_class_origin_extent"
+      "id": "m064_Rectangle_class_origin_extent"
     },
     {
       "name": "Association>>#value:",
@@ -2161,7 +2456,7 @@
       "aliases": [
         "Association>>#value:"
       ],
-      "id": "m056_Association_value"
+      "id": "m065_Association_value"
     },
     {
       "name": "Association>>#=",
@@ -2195,7 +2490,7 @@
       "aliases": [
         "Association>>#="
       ],
-      "id": "m057_Association"
+      "id": "m066_Association"
     },
     {
       "name": "HashedCollection>>#findElementOrNil:",
@@ -2234,7 +2529,7 @@
       "aliases": [
         "HashedCollection>>#findElementOrNil:"
       ],
-      "id": "m058_HashedCollection_findElementOrNil"
+      "id": "m067_HashedCollection_findElementOrNil"
     },
     {
       "name": "HashedCollection>>#fullCheck",
@@ -2274,7 +2569,7 @@
       "aliases": [
         "HashedCollection>>#fullCheck"
       ],
-      "id": "m059_HashedCollection_fullCheck"
+      "id": "m068_HashedCollection_fullCheck"
     },
     {
       "name": "HashedCollection>>#atNewIndex:put:",
@@ -2309,7 +2604,7 @@
       "aliases": [
         "HashedCollection>>#atNewIndex:put:"
       ],
-      "id": "m060_HashedCollection_atNewIndex_put"
+      "id": "m069_HashedCollection_atNewIndex_put"
     },
     {
       "name": "Dictionary>>#scanFor:",
@@ -2420,7 +2715,7 @@
       "aliases": [
         "Dictionary>>#scanFor:"
       ],
-      "id": "m061_Dictionary_scanFor"
+      "id": "m070_Dictionary_scanFor"
     },
     {
       "name": "Dictionary>>#at:",
@@ -2450,7 +2745,7 @@
       "aliases": [
         "Dictionary>>#at:"
       ],
-      "id": "m062_Dictionary_at"
+      "id": "m071_Dictionary_at"
     },
     {
       "name": "Dictionary>>#at:ifAbsent:",
@@ -2487,7 +2782,7 @@
       "aliases": [
         "Dictionary>>#at:ifAbsent:"
       ],
-      "id": "m063_Dictionary_at_ifAbsent"
+      "id": "m072_Dictionary_at_ifAbsent"
     },
     {
       "name": "Dictionary>>#at:ifPresent:",
@@ -2526,7 +2821,7 @@
       "aliases": [
         "Dictionary>>#at:ifPresent:"
       ],
-      "id": "m064_Dictionary_at_ifPresent"
+      "id": "m073_Dictionary_at_ifPresent"
     },
     {
       "name": "Dictionary>>#at:ifAbsentPut:",
@@ -2557,7 +2852,7 @@
       "aliases": [
         "Dictionary>>#at:ifAbsentPut:"
       ],
-      "id": "m065_Dictionary_at_ifAbsentPut"
+      "id": "m074_Dictionary_at_ifAbsentPut"
     },
     {
       "name": "Dictionary>>#at:put:",
@@ -2605,7 +2900,7 @@
       "aliases": [
         "Dictionary>>#at:put:"
       ],
-      "id": "m066_Dictionary_at_put"
+      "id": "m075_Dictionary_at_put"
     },
     {
       "name": "Dictionary>>#includesKey:",
@@ -2636,7 +2931,7 @@
         "Dictionary>>#includesKey:",
         "Set>>#includes:"
       ],
-      "id": "m067_Dictionary_includesKey"
+      "id": "m076_Dictionary_includesKey"
     },
     {
       "name": "Dictionary>>#associationsDo:",
@@ -2673,7 +2968,7 @@
       "aliases": [
         "Dictionary>>#associationsDo:"
       ],
-      "id": "m068_Dictionary_associationsDo"
+      "id": "m077_Dictionary_associationsDo"
     },
     {
       "name": "Dictionary>>#keysAndValuesDo:",
@@ -2702,7 +2997,101 @@
       "aliases": [
         "Dictionary>>#keysAndValuesDo:"
       ],
-      "id": "m069_Dictionary_keysAndValuesDo"
+      "id": "m078_Dictionary_keysAndValuesDo"
+    },
+    {
+      "name": "Dictionary>>#valuesDo:",
+      "header_oop": "0x8000000008800029",
+      "num_args": 1,
+      "num_temps": 4,
+      "num_literals": 5,
+      "bc_start": 56,
+      "bc_len": 45,
+      "fnv1a_64": "0xcc231e9fa87244ad",
+      "bytecodes": [
+        0,
+        80,
+        102,
+        192,
+        88,
+        79,
+        216,
+        1,
+        114,
+        209,
+        81,
+        245,
+        3,
+        67,
+        65,
+        100,
+        239,
+        25,
+        79,
+        210,
+        1,
+        67,
+        112,
+        210,
+        79,
+        66,
+        118,
+        193,
+        79,
+        179,
+        64,
+        66,
+        121,
+        122,
+        216,
+        67,
+        81,
+        96,
+        211,
+        225,
+        255,
+        237,
+        226,
+        216,
+        88
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Dictionary>>#valuesDo:"
+      ],
+      "id": "m079_Dictionary_valuesDo"
+    },
+    {
+      "name": "Dictionary>>#do:",
+      "header_oop": "0x8000000008200019",
+      "num_args": 1,
+      "num_temps": 1,
+      "num_literals": 3,
+      "bc_start": 40,
+      "bc_len": 4,
+      "fnv1a_64": "0xdcbbd773f42cd3e8",
+      "bytecodes": [
+        76,
+        64,
+        144,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Dictionary>>#do:",
+        "OrderedCollection>>#add:"
+      ],
+      "id": "m080_Dictionary_do"
     },
     {
       "name": "IdentityDictionary>>#scanFor:",
@@ -2813,7 +3202,7 @@
       "aliases": [
         "IdentityDictionary>>#scanFor:"
       ],
-      "id": "m070_IdentityDictionary_scanFor"
+      "id": "m081_IdentityDictionary_scanFor"
     },
     {
       "name": "Set>>#scanFor:",
@@ -2885,7 +3274,7 @@
       "aliases": [
         "Set>>#scanFor:"
       ],
-      "id": "m071_Set_scanFor"
+      "id": "m082_Set_scanFor"
     },
     {
       "name": "Set>>#add:",
@@ -2927,7 +3316,115 @@
       "aliases": [
         "Set>>#add:"
       ],
-      "id": "m072_Set_add"
+      "id": "m083_Set_add"
+    },
+    {
+      "name": "Set>>#do:",
+      "header_oop": "0x8000000008800031",
+      "num_args": 1,
+      "num_temps": 4,
+      "num_literals": 6,
+      "bc_start": 64,
+      "bc_len": 45,
+      "fnv1a_64": "0xee160b56062016b5",
+      "bytecodes": [
+        0,
+        80,
+        102,
+        192,
+        88,
+        79,
+        216,
+        1,
+        114,
+        209,
+        81,
+        245,
+        3,
+        67,
+        65,
+        100,
+        239,
+        25,
+        79,
+        210,
+        1,
+        67,
+        112,
+        245,
+        2,
+        83,
+        79,
+        118,
+        188,
+        216,
+        64,
+        66,
+        128,
+        122,
+        216,
+        67,
+        81,
+        96,
+        211,
+        225,
+        255,
+        237,
+        226,
+        216,
+        88
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Set>>#do:"
+      ],
+      "id": "m084_Set_do"
+    },
+    {
+      "name": "Collection>>#inject:into:",
+      "header_oop": "0x8000000010600019",
+      "num_args": 2,
+      "num_temps": 3,
+      "num_literals": 3,
+      "bc_start": 40,
+      "bc_len": 19,
+      "fnv1a_64": "0x28de8ef4ec4f3068",
+      "bytecodes": [
+        231,
+        1,
+        210,
+        64,
+        253,
+        0,
+        2,
+        76,
+        65,
+        66,
+        249,
+        0,
+        2,
+        123,
+        216,
+        251,
+        0,
+        2,
+        92
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "Collection>>#inject:into:"
+      ],
+      "id": "m085_Collection_inject_into"
     },
     {
       "name": "SequenceableCollection>>#atAllPut:",
@@ -2989,7 +3486,7 @@
       "aliases": [
         "SequenceableCollection>>#atAllPut:"
       ],
-      "id": "m073_SequenceableCollection_atAllPut"
+      "id": "m086_SequenceableCollection_atAllPut"
     },
     {
       "name": "SequenceableCollection>>#from:to:put:",
@@ -3068,7 +3565,7 @@
       "aliases": [
         "SequenceableCollection>>#from:to:put:"
       ],
-      "id": "m074_SequenceableCollection_from_to_put"
+      "id": "m087_SequenceableCollection_from_to_put"
     },
     {
       "name": "SequenceableCollection>>#do:",
@@ -3117,7 +3614,57 @@
       "aliases": [
         "SequenceableCollection>>#do:"
       ],
-      "id": "m075_SequenceableCollection_do"
+      "id": "m088_SequenceableCollection_do"
+    },
+    {
+      "name": "SequenceableCollection>>#withIndexDo:",
+      "header_oop": "0x8000000008600021",
+      "num_args": 1,
+      "num_temps": 3,
+      "num_literals": 4,
+      "bc_start": 48,
+      "bc_len": 28,
+      "fnv1a_64": "0x66732d39ddb978ea",
+      "bytecodes": [
+        76,
+        114,
+        209,
+        81,
+        245,
+        2,
+        66,
+        65,
+        100,
+        239,
+        15,
+        64,
+        76,
+        66,
+        112,
+        66,
+        160,
+        216,
+        66,
+        81,
+        96,
+        210,
+        225,
+        255,
+        237,
+        236,
+        216,
+        88
+      ],
+      "sources": [
+        "p12",
+        "p13",
+        "p15",
+        "gtoolkit"
+      ],
+      "aliases": [
+        "SequenceableCollection>>#withIndexDo:"
+      ],
+      "id": "m089_SequenceableCollection_withIndexDo"
     },
     {
       "name": "SequenceableCollection>>#collect:",
@@ -3176,7 +3723,7 @@
       "aliases": [
         "SequenceableCollection>>#collect:"
       ],
-      "id": "m076_SequenceableCollection_collect"
+      "id": "m090_SequenceableCollection_collect"
     },
     {
       "name": "SequenceableCollection>>#indexOf:startingAt:ifAbsent:",
@@ -3231,7 +3778,7 @@
       "aliases": [
         "SequenceableCollection>>#indexOf:startingAt:ifAbsent:"
       ],
-      "id": "m077_SequenceableCollection_indexOf_startingAt_ifAbse"
+      "id": "m091_SequenceableCollection_indexOf_startingAt_ifAbse"
     },
     {
       "name": "SequenceableCollection>>#includes:",
@@ -3259,7 +3806,7 @@
       "aliases": [
         "SequenceableCollection>>#includes:"
       ],
-      "id": "m078_SequenceableCollection_includes"
+      "id": "m092_SequenceableCollection_includes"
     },
     {
       "name": "SequenceableCollection>>#first",
@@ -3285,7 +3832,7 @@
       "aliases": [
         "SequenceableCollection>>#first"
       ],
-      "id": "m079_SequenceableCollection_first"
+      "id": "m093_SequenceableCollection_first"
     },
     {
       "name": "SequenceableCollection>>#last",
@@ -3312,7 +3859,7 @@
       "aliases": [
         "SequenceableCollection>>#last"
       ],
-      "id": "m080_SequenceableCollection_last"
+      "id": "m094_SequenceableCollection_last"
     },
     {
       "name": "SequenceableCollection>>#copyFrom:to:",
@@ -3351,7 +3898,7 @@
       "aliases": [
         "SequenceableCollection>>#copyFrom:to:"
       ],
-      "id": "m081_SequenceableCollection_copyFrom_to"
+      "id": "m095_SequenceableCollection_copyFrom_to"
     },
     {
       "name": "SequenceableCollection>>#=",
@@ -3394,7 +3941,7 @@
       "aliases": [
         "SequenceableCollection>>#="
       ],
-      "id": "m082_SequenceableCollection"
+      "id": "m096_SequenceableCollection"
     },
     {
       "name": "OrderedCollection>>#addLast:",
@@ -3435,33 +3982,7 @@
       "aliases": [
         "OrderedCollection>>#addLast:"
       ],
-      "id": "m083_OrderedCollection_addLast"
-    },
-    {
-      "name": "OrderedCollection>>#add:",
-      "header_oop": "0x8000000008200019",
-      "num_args": 1,
-      "num_temps": 1,
-      "num_literals": 3,
-      "bc_start": 40,
-      "bc_len": 4,
-      "fnv1a_64": "0xdcbbd773f42cd3e8",
-      "bytecodes": [
-        76,
-        64,
-        144,
-        92
-      ],
-      "sources": [
-        "p12",
-        "p13",
-        "p15",
-        "gtoolkit"
-      ],
-      "aliases": [
-        "OrderedCollection>>#add:"
-      ],
-      "id": "m084_OrderedCollection_add"
+      "id": "m097_OrderedCollection_addLast"
     },
     {
       "name": "OrderedCollection>>#at:",
@@ -3513,7 +4034,7 @@
       "aliases": [
         "OrderedCollection>>#at:"
       ],
-      "id": "m085_OrderedCollection_at"
+      "id": "m098_OrderedCollection_at"
     },
     {
       "name": "OrderedCollection>>#at:put:",
@@ -3566,7 +4087,7 @@
       "aliases": [
         "OrderedCollection>>#at:put:"
       ],
-      "id": "m086_OrderedCollection_at_put"
+      "id": "m099_OrderedCollection_at_put"
     },
     {
       "name": "OrderedCollection>>#size",
@@ -3594,7 +4115,7 @@
       "aliases": [
         "OrderedCollection>>#size"
       ],
-      "id": "m087_OrderedCollection_size"
+      "id": "m100_OrderedCollection_size"
     },
     {
       "name": "OrderedCollection>>#do:",
@@ -3642,7 +4163,7 @@
       "aliases": [
         "OrderedCollection>>#do:"
       ],
-      "id": "m088_OrderedCollection_do"
+      "id": "m101_OrderedCollection_do"
     },
     {
       "name": "OrderedCollection>>#resetTo:",
@@ -3671,7 +4192,7 @@
       "aliases": [
         "OrderedCollection>>#resetTo:"
       ],
-      "id": "m089_OrderedCollection_resetTo"
+      "id": "m102_OrderedCollection_resetTo"
     },
     {
       "name": "Interval>>#do:",
@@ -3722,7 +4243,7 @@
       "aliases": [
         "Interval>>#do:"
       ],
-      "id": "m090_Interval_do"
+      "id": "m103_Interval_do"
     },
     {
       "name": "Interval>>#size",
@@ -3778,7 +4299,7 @@
       "aliases": [
         "Interval>>#size"
       ],
-      "id": "m091_Interval_size"
+      "id": "m104_Interval_size"
     },
     {
       "name": "Interval>>#at:",
@@ -3819,7 +4340,7 @@
       "aliases": [
         "Interval>>#at:"
       ],
-      "id": "m092_Interval_at"
+      "id": "m105_Interval_at"
     },
     {
       "name": "String>>#=",
@@ -3863,7 +4384,7 @@
       "aliases": [
         "String>>#="
       ],
-      "id": "m093_String"
+      "id": "m106_String"
     },
     {
       "name": "String>>#beginsWith:",
@@ -3928,7 +4449,7 @@
       "aliases": [
         "String>>#beginsWith:"
       ],
-      "id": "m094_String_beginsWith"
+      "id": "m107_String_beginsWith"
     },
     {
       "name": "String>>#endsWith:",
@@ -3999,7 +4520,7 @@
       "aliases": [
         "String>>#endsWith:"
       ],
-      "id": "m095_String_endsWith"
+      "id": "m108_String_endsWith"
     },
     {
       "name": "String>>#findString:startingAt:caseSensitive:",
@@ -4079,7 +4600,7 @@
       "aliases": [
         "String>>#findString:startingAt:caseSensitive:"
       ],
-      "id": "m096_String_findString_startingAt_caseSensitive"
+      "id": "m109_String_findString_startingAt_caseSensitive"
     },
     {
       "name": "String>>#indexOf:startingAt:ifAbsent:",
@@ -4128,7 +4649,7 @@
       "aliases": [
         "String>>#indexOf:startingAt:ifAbsent:"
       ],
-      "id": "m097_String_indexOf_startingAt_ifAbsent"
+      "id": "m110_String_indexOf_startingAt_ifAbsent"
     },
     {
       "name": "PositionableStream>>#atEnd",
@@ -4154,7 +4675,7 @@
       "aliases": [
         "PositionableStream>>#atEnd"
       ],
-      "id": "m098_PositionableStream_atEnd"
+      "id": "m111_PositionableStream_atEnd"
     },
     {
       "name": "PositionableStream>>#peek",
@@ -4191,7 +4712,7 @@
       "aliases": [
         "PositionableStream>>#peek"
       ],
-      "id": "m099_PositionableStream_peek"
+      "id": "m112_PositionableStream_peek"
     },
     {
       "name": "PositionableStream>>#position:",
@@ -4226,7 +4747,7 @@
       "aliases": [
         "PositionableStream>>#position:"
       ],
-      "id": "m100_PositionableStream_position"
+      "id": "m113_PositionableStream_position"
     },
     {
       "name": "ReadStream>>#next",
@@ -4262,7 +4783,7 @@
       "aliases": [
         "ReadStream>>#next"
       ],
-      "id": "m101_ReadStream_next"
+      "id": "m114_ReadStream_next"
     },
     {
       "name": "WriteStream>>#nextPut:",
@@ -4301,7 +4822,7 @@
       "aliases": [
         "WriteStream>>#nextPut:"
       ],
-      "id": "m102_WriteStream_nextPut"
+      "id": "m115_WriteStream_nextPut"
     },
     {
       "name": "WriteStream>>#nextPutAll:",
@@ -4368,7 +4889,7 @@
       "aliases": [
         "WriteStream>>#nextPutAll:"
       ],
-      "id": "m103_WriteStream_nextPutAll"
+      "id": "m116_WriteStream_nextPutAll"
     },
     {
       "name": "WriteStream>>#contents",
@@ -4399,7 +4920,7 @@
       "aliases": [
         "WriteStream>>#contents"
       ],
-      "id": "m104_WriteStream_contents"
+      "id": "m117_WriteStream_contents"
     },
     {
       "name": "Rectangle>>#intersect:",
@@ -4423,7 +4944,7 @@
       "aliases": [
         "Rectangle>>#intersect:"
       ],
-      "id": "m105_Rectangle_intersect"
+      "id": "m118_Rectangle_intersect"
     },
     {
       "name": "Dictionary>>#scanFor:",
@@ -4532,7 +5053,7 @@
       "aliases": [
         "Dictionary>>#scanFor:"
       ],
-      "id": "m106_Dictionary_scanFor"
+      "id": "m119_Dictionary_scanFor"
     },
     {
       "name": "IdentityDictionary>>#scanFor:",
@@ -4641,7 +5162,7 @@
       "aliases": [
         "IdentityDictionary>>#scanFor:"
       ],
-      "id": "m107_IdentityDictionary_scanFor"
+      "id": "m120_IdentityDictionary_scanFor"
     },
     {
       "name": "BlBounds>>#left:top:right:bottom:",
@@ -4669,7 +5190,7 @@
       "aliases": [
         "BlBounds>>#left:top:right:bottom:"
       ],
-      "id": "m108_BlBounds_left_top_right_bottom"
+      "id": "m121_BlBounds_left_top_right_bottom"
     },
     {
       "name": "BlBounds>>#origin:extent:",
@@ -4707,7 +5228,7 @@
       "aliases": [
         "BlBounds>>#origin:extent:"
       ],
-      "id": "m109_BlBounds_origin_extent"
+      "id": "m122_BlBounds_origin_extent"
     },
     {
       "name": "BlBounds>>#origin:corner:",
@@ -4739,7 +5260,7 @@
       "aliases": [
         "BlBounds>>#origin:corner:"
       ],
-      "id": "m110_BlBounds_origin_corner"
+      "id": "m123_BlBounds_origin_corner"
     },
     {
       "name": "BlBounds>>#width",
@@ -4762,7 +5283,7 @@
       "aliases": [
         "BlBounds>>#width"
       ],
-      "id": "m111_BlBounds_width"
+      "id": "m124_BlBounds_width"
     },
     {
       "name": "BlBounds>>#height",
@@ -4785,7 +5306,7 @@
       "aliases": [
         "BlBounds>>#height"
       ],
-      "id": "m112_BlBounds_height"
+      "id": "m125_BlBounds_height"
     },
     {
       "name": "BlBounds>>#extent",
@@ -4812,7 +5333,7 @@
       "aliases": [
         "BlBounds>>#extent"
       ],
-      "id": "m113_BlBounds_extent"
+      "id": "m126_BlBounds_extent"
     },
     {
       "name": "BlBounds>>#origin",
@@ -4835,7 +5356,7 @@
       "aliases": [
         "BlBounds>>#origin"
       ],
-      "id": "m114_BlBounds_origin"
+      "id": "m127_BlBounds_origin"
     },
     {
       "name": "BlBounds>>#corner",
@@ -4858,7 +5379,7 @@
       "aliases": [
         "BlBounds>>#corner"
       ],
-      "id": "m115_BlBounds_corner"
+      "id": "m128_BlBounds_corner"
     },
     {
       "name": "BlBounds>>#translateBy:",
@@ -4885,7 +5406,7 @@
       "aliases": [
         "BlBounds>>#translateBy:"
       ],
-      "id": "m116_BlBounds_translateBy"
+      "id": "m129_BlBounds_translateBy"
     },
     {
       "name": "BlBounds>>#translateX:Y:",
@@ -4921,7 +5442,7 @@
       "aliases": [
         "BlBounds>>#translateX:Y:"
       ],
-      "id": "m117_BlBounds_translateX_Y"
+      "id": "m130_BlBounds_translateX_Y"
     },
     {
       "name": "BlBounds>>#expandBy:",
@@ -4967,7 +5488,7 @@
       "aliases": [
         "BlBounds>>#expandBy:"
       ],
-      "id": "m118_BlBounds_expandBy"
+      "id": "m131_BlBounds_expandBy"
     },
     {
       "name": "BlBounds>>#expandByNumber:",
@@ -5003,7 +5524,7 @@
       "aliases": [
         "BlBounds>>#expandByNumber:"
       ],
-      "id": "m119_BlBounds_expandByNumber"
+      "id": "m132_BlBounds_expandByNumber"
     },
     {
       "name": "BlBounds>>#expandByPoint:",
@@ -5043,7 +5564,7 @@
       "aliases": [
         "BlBounds>>#expandByPoint:"
       ],
-      "id": "m120_BlBounds_expandByPoint"
+      "id": "m133_BlBounds_expandByPoint"
     },
     {
       "name": "BlBounds>>#expandByMargin:",
@@ -5083,7 +5604,7 @@
       "aliases": [
         "BlBounds>>#expandByMargin:"
       ],
-      "id": "m121_BlBounds_expandByMargin"
+      "id": "m134_BlBounds_expandByMargin"
     },
     {
       "name": "BlBounds>>#merge:",
@@ -5180,7 +5701,7 @@
       "aliases": [
         "BlBounds>>#merge:"
       ],
-      "id": "m122_BlBounds_merge"
+      "id": "m135_BlBounds_merge"
     },
     {
       "name": "BlBounds>>#intersects:",
@@ -5240,7 +5761,7 @@
       "aliases": [
         "BlBounds>>#intersects:"
       ],
-      "id": "m123_BlBounds_intersects"
+      "id": "m136_BlBounds_intersects"
     },
     {
       "name": "BlBounds>>#containsPoint:",
@@ -5271,7 +5792,7 @@
       "aliases": [
         "BlBounds>>#containsPoint:"
       ],
-      "id": "m124_BlBounds_containsPoint"
+      "id": "m137_BlBounds_containsPoint"
     },
     {
       "name": "BlBounds>>#asRectangle",
@@ -5298,7 +5819,7 @@
       "aliases": [
         "BlBounds>>#asRectangle"
       ],
-      "id": "m125_BlBounds_asRectangle"
+      "id": "m138_BlBounds_asRectangle"
     },
     {
       "name": "BlBounds>>#bounds:",
@@ -5330,7 +5851,7 @@
       "aliases": [
         "BlBounds>>#bounds:"
       ],
-      "id": "m126_BlBounds_bounds"
+      "id": "m139_BlBounds_bounds"
     },
     {
       "name": "BlBounds>>#=",
@@ -5391,7 +5912,7 @@
       "aliases": [
         "BlBounds>>#="
       ],
-      "id": "m127_BlBounds"
+      "id": "m140_BlBounds"
     },
     {
       "name": "BlInsets>>#width",
@@ -5414,7 +5935,7 @@
       "aliases": [
         "BlInsets>>#width"
       ],
-      "id": "m128_BlInsets_width"
+      "id": "m141_BlInsets_width"
     },
     {
       "name": "BlInsets>>#height",
@@ -5437,7 +5958,7 @@
       "aliases": [
         "BlInsets>>#height"
       ],
-      "id": "m129_BlInsets_height"
+      "id": "m142_BlInsets_height"
     },
     {
       "name": "BlInsets>>#expand:",
@@ -5487,7 +6008,7 @@
       "aliases": [
         "BlInsets>>#expand:"
       ],
-      "id": "m130_BlInsets_expand"
+      "id": "m143_BlInsets_expand"
     },
     {
       "name": "BlInsets>>#inset:",
@@ -5537,7 +6058,7 @@
       "aliases": [
         "BlInsets>>#inset:"
       ],
-      "id": "m131_BlInsets_inset"
+      "id": "m144_BlInsets_inset"
     },
     {
       "name": "BlInsets>>#top:right:bottom:left:",
@@ -5597,7 +6118,7 @@
       "aliases": [
         "BlInsets>>#top:right:bottom:left:"
       ],
-      "id": "m132_BlInsets_top_right_bottom_left"
+      "id": "m145_BlInsets_top_right_bottom_left"
     },
     {
       "name": "BlMatrix2D>>#transformBounds:",
@@ -5710,7 +6231,7 @@
       "aliases": [
         "BlMatrix2D>>#transformBounds:"
       ],
-      "id": "m133_BlMatrix2D_transformBounds"
+      "id": "m146_BlMatrix2D_transformBounds"
     },
     {
       "name": "BlMatrix2D>>#transformX:Y:",
@@ -5753,7 +6274,7 @@
       "aliases": [
         "BlMatrix2D>>#transformX:Y:"
       ],
-      "id": "m134_BlMatrix2D_transformX_Y"
+      "id": "m147_BlMatrix2D_transformX_Y"
     },
     {
       "name": "BlMatrix2D>>#multiplyBy:",
@@ -5851,7 +6372,7 @@
       "aliases": [
         "BlMatrix2D>>#multiplyBy:"
       ],
-      "id": "m135_BlMatrix2D_multiplyBy"
+      "id": "m148_BlMatrix2D_multiplyBy"
     },
     {
       "name": "BlMatrix2D>>#isIdentity",
@@ -5908,7 +6429,7 @@
       "aliases": [
         "BlMatrix2D>>#isIdentity"
       ],
-      "id": "m136_BlMatrix2D_isIdentity"
+      "id": "m149_BlMatrix2D_isIdentity"
     },
     {
       "name": "BlMeasurementSpec>>#isExact",
@@ -5934,7 +6455,54 @@
         "BlMeasurementSpec>>#isUnspecified",
         "BlElement>>#position"
       ],
-      "id": "m137_BlMeasurementSpec_isExact"
+      "id": "m150_BlMeasurementSpec_isExact"
+    },
+    {
+      "name": "BlMeasurementSpec>>#=",
+      "header_oop": "0x8000000008200041",
+      "num_args": 1,
+      "num_temps": 1,
+      "num_literals": 8,
+      "bc_start": 80,
+      "bc_len": 28,
+      "fnv1a_64": "0xae057db7e5e66f94",
+      "bytecodes": [
+        76,
+        64,
+        118,
+        192,
+        89,
+        79,
+        216,
+        64,
+        76,
+        128,
+        145,
+        193,
+        79,
+        176,
+        90,
+        216,
+        64,
+        114,
+        0,
+        102,
+        196,
+        64,
+        130,
+        1,
+        102,
+        176,
+        78,
+        92
+      ],
+      "sources": [
+        "gtoolkit"
+      ],
+      "aliases": [
+        "BlMeasurementSpec>>#="
+      ],
+      "id": "m151_BlMeasurementSpec"
     },
     {
       "name": "BlChildrenArray>>#do:",
@@ -5958,7 +6526,7 @@
       "aliases": [
         "BlChildrenArray>>#do:"
       ],
-      "id": "m138_BlChildrenArray_do"
+      "id": "m152_BlChildrenArray_do"
     },
     {
       "name": "BlElement>>#childrenDo:",
@@ -5983,7 +6551,7 @@
       "aliases": [
         "BlElement>>#childrenDo:"
       ],
-      "id": "m139_BlElement_childrenDo"
+      "id": "m153_BlElement_childrenDo"
     },
     {
       "name": "BlElement>>#hasChildren",
@@ -6007,7 +6575,7 @@
       "aliases": [
         "BlElement>>#hasChildren"
       ],
-      "id": "m140_BlElement_hasChildren"
+      "id": "m154_BlElement_hasChildren"
     },
     {
       "name": "BlElement>>#isAttachedToSceneGraph",
@@ -6029,7 +6597,64 @@
       "aliases": [
         "BlElement>>#isAttachedToSceneGraph"
       ],
-      "id": "m141_BlElement_isAttachedToSceneGraph"
+      "id": "m155_BlElement_isAttachedToSceneGraph"
+    },
+    {
+      "name": "BlElement>>#styles",
+      "header_oop": "0x8000000000000031",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 6,
+      "bc_start": 64,
+      "bc_len": 8,
+      "fnv1a_64": "0x17cc960c5da1f653",
+      "bytecodes": [
+        76,
+        128,
+        33,
+        249,
+        2,
+        0,
+        163,
+        92
+      ],
+      "sources": [
+        "gtoolkit"
+      ],
+      "aliases": [
+        "BlElement>>#styles"
+      ],
+      "id": "m156_BlElement_styles"
+    },
+    {
+      "name": "BlElement>>#userData",
+      "header_oop": "0x8000000000000021",
+      "num_args": 0,
+      "num_temps": 0,
+      "num_literals": 4,
+      "bc_start": 48,
+      "bc_len": 11,
+      "fnv1a_64": "0xfbcc4b0b54dc4b14",
+      "bytecodes": [
+        12,
+        83,
+        79,
+        118,
+        196,
+        216,
+        16,
+        124,
+        243,
+        12,
+        92
+      ],
+      "sources": [
+        "gtoolkit"
+      ],
+      "aliases": [
+        "BlElement>>#userData"
+      ],
+      "id": "m157_BlElement_userData"
     },
     {
       "name": "BlElement>>#extent",
@@ -6056,7 +6681,7 @@
       "aliases": [
         "BlElement>>#extent"
       ],
-      "id": "m142_BlElement_extent"
+      "id": "m158_BlElement_extent"
     },
     {
       "name": "BlElement>>#width",
@@ -6079,7 +6704,7 @@
       "aliases": [
         "BlElement>>#width"
       ],
-      "id": "m143_BlElement_width"
+      "id": "m159_BlElement_width"
     },
     {
       "name": "BlElement>>#height",
@@ -6102,7 +6727,7 @@
       "aliases": [
         "BlElement>>#height"
       ],
-      "id": "m144_BlElement_height"
+      "id": "m160_BlElement_height"
     }
   ]
 }

@@ -55,6 +55,7 @@ typedef uint64_t UOop;
 #define SPUR_CLASS_ARRAY_IDX         51U
 #define SPUR_CLASS_BYTESTRING_IDX    52U
 
+#define SPUR_CLASS_POINT_SPL_IDX     12
 #define SPUR_SPECIAL_SELECTORS_IDX   23
 #define SPUR_MAX_QUICK_PRIM_INDEX    519
 
@@ -104,8 +105,8 @@ typedef uint64_t UOop;
  * ========================================================================= */
 #define LLVMIR_PIC_WAYS              4U
 #define LLVMIR_PIC_META_QUICK        254U
-#define LLVMIR_RETMAP_BITS           15U
-#define LLVMIR_RETMAP_SIZE           (1U << LLVMIR_RETMAP_BITS) /* 32768 entries = 512 KB */
+#define LLVMIR_RETMAP_BITS           17U
+#define LLVMIR_RETMAP_SIZE           (1U << LLVMIR_RETMAP_BITS) /* 131072 entries = 2 MB */
 #define LLVMIR_RETMAP_MASK           (LLVMIR_RETMAP_SIZE - 1U)
 #define LLVMIR_JIT_MTBL_BITS         14U
 #define LLVMIR_JIT_MTBL_SIZE         (1U << LLVMIR_JIT_MTBL_BITS) /* 16384 entries = 256 KB */
@@ -218,33 +219,40 @@ typedef struct LLVMIRHotState {
     char     *out_fp;               /* 208 */
     Oop       out_method;           /* 216 */
     Oop       out_tos;              /* 224 */
+    /* Shared hot inline-primitive / AOT verification state (all targets) */
+    uint64_t  pointHeader;          /* 232: (2ULL<<56)|(1ULL<<24)|pointClassIdx, or 0 if invalid */
+    int64_t   primMakePoint;        /* 240: &primitiveMakePoint */
+    int64_t   primSize;             /* 248: &primitiveSize */
+    int64_t   primNewWithArg;       /* 256: &primitiveNewWithArg */
+    int64_t   primIdHash;           /* 264: &primitiveIdentityHash */
+    int64_t   primFullClosureValueNoCS; /* 272: &primitiveFullClosureValueNoContextSwitch */
+    uint32_t  aotFastFlags;         /* 280: verified AOT fast-path bitmask (cleared on epoch bump) */
+    uint32_t  assocClassIdx;        /* 284: verified Association classIndex (0xFFFFFFFF if invalid) */
 #ifdef LLVM_IR_JIT
     /* Pass 2 Copy-and-Patch Baseline JIT runtime pointers & scratch */
-    LLVMIRRetMapEntry  *retMap;         /* 232 */
-    LLVMIRJitMtblEntry *jitMethodTable; /* 240 */
-    uint64_t            jitScratch0;    /* 248 */
-    void               *jitScratch1;    /* 256 */
-    void               *jitOutEntry;    /* 264 */
-    uint32_t           *blockCounters;  /* 272 */
-    uint64_t            jitBaseRsp;     /* 280: exact VM-CC base stack pointer (rsp/sp) for hardware RSB call/ret */
-    uint64_t            jitBaseLr;      /* 288: AArch64 saved x30 return address into trampoline (unused on x86-64) */
+    LLVMIRRetMapEntry  *retMap;         /* 288 */
+    LLVMIRJitMtblEntry *jitMethodTable; /* 296 */
+    uint64_t            jitScratch0;    /* 304 */
+    void               *jitScratch1;    /* 312 */
+    void               *jitOutEntry;    /* 320 */
+    uint32_t           *blockCounters;  /* 328 */
+    uint64_t            jitBaseRsp;     /* 336: exact VM-CC base stack pointer (rsp/sp) for hardware RSB call/ret */
+    uint64_t            jitBaseLr;      /* 344: AArch64 saved x30 return address into trampoline (unused on x86-64) */
     /* Reflectivity-safe ClassIndex fast-path cache (0xFFFFFFFFU when invalidated!) */
-    uint32_t            arrayAtClassIdx;        /* 296 */
-    uint32_t            byteStringAtClassIdx;   /* 300 */
-    uint32_t            byteArrayAtClassIdx;    /* 304 */
-    uint32_t            arrayAtPutClassIdx;     /* 308 */
-    uint32_t            byteStringAtPutClassIdx;/* 312 */
-    uint32_t            byteArrayAtPutClassIdx; /* 316 */
-    uint32_t           *eqIdentClasses;         /* 320: 256-entry direct-mapped #= -> == classTag table */
-    uint32_t            byteSymbolEqClassIdx;   /* 328: verified ByteSymbol>>= classTag (0xFFFFFFFF if invalid) */
-    uint32_t            byteArraySizeClassIdx;  /* 332: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
-    uint32_t            charEqIsIdent;          /* 336: 1 if Character>>= verified as prim 110 */
-    uint32_t            padFastCls;             /* 340 */
-    int64_t             primSize;               /* 344: &primitiveSize */
-    int64_t             primNewWithArg;         /* 352: &primitiveNewWithArg */
+    uint32_t            arrayAtClassIdx;        /* 352 */
+    uint32_t            byteStringAtClassIdx;   /* 356 */
+    uint32_t            byteArrayAtClassIdx;    /* 360 */
+    uint32_t            arrayAtPutClassIdx;     /* 364 */
+    uint32_t            byteStringAtPutClassIdx;/* 368 */
+    uint32_t            byteArrayAtPutClassIdx; /* 372 */
+    uint32_t           *eqIdentClasses;         /* 376: 256-entry direct-mapped #= -> == classTag table */
+    uint32_t            byteSymbolEqClassIdx;   /* 384: verified ByteSymbol>>= classTag (0xFFFFFFFF if invalid) */
+    uint32_t            byteArraySizeClassIdx;  /* 388: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
+    uint32_t            charEqIsIdent;          /* 392: 1 if Character>>= verified as prim 110 */
+    uint32_t            padFastCls;             /* 396 */
 #endif
 #ifdef LLVM_IR_AOT
-    /* Pass 3 Offline Whole-Method AOT runtime state (232/240/248 without JIT, 360/368/376 with JIT) */
+    /* Pass 3 Offline Whole-Method AOT runtime state (288/296/304 without JIT, 400/408/416 with JIT) */
     void               *aotOutEntry;
     uint64_t           *aotEpochPtr;
     uint32_t            aotOutPc;

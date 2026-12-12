@@ -62,6 +62,7 @@ extern uint32_t vm_special_nargs(uint32_t idx);
 extern uint32_t vm_needs_write_barrier(Oop rcvr, uint32_t header_lo, Oop val);
 extern uint64_t *vm_at_cache_entry(Oop rcvr, uint32_t is_put);
 extern Oop      vm_alloc_eden_try(uint64_t bytes, uint64_t headroom); /* 0 if scavenge needed */
+extern uint64_t vm_point_header(void);                                /* cached Spur64 Point header (0 if invalid) */
 
 /* Direct Spur64 memory accessors (compiled directly into typed loads/stores) */
 extern uint64_t vm_mem_ldq(Oop base, int64_t byte_off);

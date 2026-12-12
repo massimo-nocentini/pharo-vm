@@ -56,9 +56,18 @@ from lower_pass1 import (
     OFF_OUT_SP,
     OFF_OUT_TOS,
     OFF_PERM_START,
+    OFF_POINT_HDR,
     OFF_PRIM_CLASS,
+    OFF_PRIM_FCL,
+    OFF_PRIM_FCL_NOCS,
     OFF_PRIM_IDENT,
+    OFF_PRIM_IDHASH,
+    OFF_PRIM_MKPT,
     OFF_PRIM_NEW,
+    OFF_PRIM_NEW_ARG,
+    OFF_PRIM_SIZE,
+    OFF_AOT_FAST_FLAGS,
+    OFF_ASSOC_CI,
     OFF_SCAV_THR_P,
     OFF_SPACE_MASK,
     OFF_SPL_SELS,
@@ -74,13 +83,14 @@ from lower_pass1 import (
 )
 
 # Pass 3 AOT HotState offsets (must match spur64_types.h & runtime_bridge.inc)
-OFF_AOT_OUT_ENTRY_NOJIT = 232
-OFF_AOT_EPOCH_P_NOJIT   = 240
-OFF_AOT_OUT_ENTRY_JIT   = 360
-OFF_AOT_EPOCH_P_JIT     = 368
+OFF_AOT_OUT_ENTRY_NOJIT = 288
+OFF_AOT_EPOCH_P_NOJIT   = 296
+OFF_AOT_OUT_ENTRY_JIT   = 400
+OFF_AOT_EPOCH_P_JIT     = 408
 
-# Impossible Spur64 Oop tag (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
+# Impossible Spur64 Oop tags (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
 AOT_BAILOUT_SENTINEL = 7
+AOT_DECLINE_SENTINEL = 15
 AOT_MAX_DEPTH = 64
 
 SPECIAL_NARGS: Dict[int, int] = {
@@ -468,8 +478,49 @@ define internal void @llvmir_aot_bail_ctx_ivar(ptr %vm, ptr %ip, ptr %sp, ptr %f
   ret void
 }}
 
-; Mixed arithmetic / float comparison cold helper: stays in AOT if result returned without frame switch!
-define internal i64 @llvmir_aot_arith_mixed(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method) cold noinline{nw} {{
+; Mixed arithmetic / float comparison cold helper:
+; 1. Pointer receivers (Point>>+, Point>>-, Rectangle>>=, ByteString>>=, etc.) dispatch
+;    directly via @llvmir_aot_send_tag (stays 100% in AOT with zero C call / bailout!).
+; 2. Numeric mixed / BoxedFloat64 / overflow -> llvmir_rt_arith_mixed (stays in AOT if fp/epoch unchanged!).
+define internal i64 @llvmir_aot_arith_mixed(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method, i32 %depth) cold noinline{nw} {{
+entry:
+  %lhs_p = getelementptr inbounds i64, ptr %sp, i64 1
+  %lhs = load i64, ptr %lhs_p, align 8
+  %lt = and i64 %lhs, 7
+  %l_isp = icmp eq i64 %lt, 0
+  %dok = icmp ult i32 %depth, {AOT_MAX_DEPTH}
+  %chk_p = and i1 %l_isp, %dok
+  br i1 %chk_p, label %chk_ci, label %do_rt, !prof !0
+chk_ci:
+  %lp = inttoptr i64 %lhs to ptr
+  %lh = load i32, ptr %lp, align 4
+  %lci = and i32 %lh, 4194303
+  %nf0 = icmp ne i32 %lci, 0
+  %nf8 = icmp ne i32 %lci, 8
+  %nbf = icmp ne i32 %lci, 34
+  %ok1 = and i1 %nf0, %nf8
+  %ok2 = and i1 %ok1, %nbf
+  br i1 %ok2, label %do_send, label %do_rt, !prof !0
+do_send:
+  %op8 = load i8, ptr %ip, align 1
+  %op32 = zext i8 %op8 to i32
+  %sp_idx = sub nsw i32 %op32, 96
+  %sp_ok = icmp ult i32 %sp_idx, 16
+  br i1 %sp_ok, label %go_send, label %do_rt, !prof !0
+go_send:
+  %spl_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPL_SELS}
+  %spl = load i64, ptr %spl_p, align 8
+  %spl_ptr = inttoptr i64 %spl to ptr
+  %sp_i64 = zext i32 %sp_idx to i64
+  %sp_o0 = shl nuw nsw i64 %sp_i64, 4
+  %sp_o = add nuw nsw i64 %sp_o0, 8
+  %sel_p = getelementptr inbounds i8, ptr %spl_ptr, i64 %sp_o
+  %sel = load i64, ptr %sel_p, align 8
+  %d64 = zext i32 %depth to i64
+  %meta = or i64 256, %d64
+  %sres = tail call i64 @llvmir_aot_send_tag(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %meta)
+  ret i64 %sres
+do_rt:
   %p_ep = getelementptr inbounds i8, ptr %vm, i64 {off_aot_epoch}
   %ep = load ptr, ptr %p_ep, align 8
   %ep0 = load i64, ptr %ep, align 8
@@ -623,14 +674,31 @@ bail_push:
         "chk_aot_fn:",
     ])
     if with_jit:
-        # With Pass 2 JIT enabled, methodCache[+52] (hitCount) < -1 (0x80000000 | aidx)
-        # marks Pass 3 AOT index (whereas -1 means Pass 2 JIT declined)!
+        # With Pass 2 JIT enabled, methodCache[+52] (hitCount) < -1 encodes:
+        #   bit 31 = 1 (AOT), bits[12..30] = Pass 2 tier-up countdown, bits[0..11] = aidx!
         hc_v = ah.ld(out, tg, "i32", "%ent", 52, 4)
+        ent_ptr_tu = ah.to_ptr(out, tg, "%ent", 0)
         out.extend([
             f"  %is_aot = icmp slt i32 {hc_v}, -1",
-            "  br i1 %is_aot, label %load_aot_tbl, label %exec_bail, !prof !0",
+            "  br i1 %is_aot, label %chk_tu, label %exec_bail, !prof !0",
+            "chk_tu:",
+            f"  %tu_cnt = and i32 {hc_v}, 2147479552",
+            "  %has_tu = icmp ne i32 %tu_cnt, 0",
+            "  br i1 %has_tu, label %dec_tu, label %load_aot_tbl, !prof !1",
+            "dec_tu:",
+            f"  %hc_new = sub i32 {hc_v}, 4096",
+        ])
+        ah.st(out, tg, "i32", "%hc_new", "%ent", 52, 4)
+        out.extend([
+            "  %tu_rem = and i32 %hc_new, 2147479552",
+            "  %do_tu = icmp eq i32 %tu_rem, 0",
+            "  br i1 %do_tu, label %call_tu, label %load_aot_tbl, !prof !1",
+            "call_tu:",
+            f"  %tu_rc = call i32 @llvmir_rt_aot_tierup_jit(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method, ptr {ent_ptr_tu}, i32 %nargs)",
+            "  %tu_stay = icmp ne i32 %tu_rc, 0",
+            "  br i1 %tu_stay, label %load_aot_tbl, label %bail, !prof !1",
             "load_aot_tbl:",
-            f"  %aidx = and i32 {hc_v}, 2147483647",
+            f"  %aidx = and i32 {hc_v}, 4095",
             "  %aidx64 = zext i32 %aidx to i64",
             "  %afn_p = getelementptr inbounds %struct.LLVMIRAotEntry, ptr @llvmir_aot_table, i64 %aidx64, i32 5",
             "  %aot_fn = load ptr, ptr %afn_p, align 8",
@@ -719,6 +787,11 @@ bail_push:
         f"  %q_iv = icmp uge i64 {pf_v}, 264",
         "  br i1 %q_iv, label %q_ldiv, label %q_const, !prof !0",
         "q_ldiv:",
+        "  %q_isctx = icmp eq i32 %ctag, 36",
+        f"  %q_le266 = icmp ule i64 {pf_v}, 266",
+        "  %q_ctxbad = and i1 %q_isctx, %q_le266",
+        "  br i1 %q_ctxbad, label %c_prim, label %q_ldiv_ok, !prof !1",
+        "q_ldiv_ok:",
         f"  %qidx = sub nsw i64 {pf_v}, 264",
         "  %qoff = shl nuw nsw i64 %qidx, 3",
     ])
@@ -829,7 +902,7 @@ bail_push:
         "  %pn_rptr = icmp eq i64 %pn_rt, 0",
         "  %is_pn1 = and i1 %is_pn0, %is_ac0",
         "  %is_pn = and i1 %is_pn1, %pn_rptr",
-        "  br i1 %is_pn, label %try_pnew, label %c_prim",
+        "  br i1 %is_pn, label %try_pnew, label %chk_pmkpt",
         "try_pnew:",
     ])
     pn_ra = ah.oop_to_addr(out, tg, "%rcvr")
@@ -926,6 +999,289 @@ bail_push:
         "  br i1 %pzdone, label %pnew_done, label %pnew_zero",
         "pnew_done:",
         "  ret i64 %pn_fs",
+        # 4) primitiveMakePoint (18, 1 arg: SmallInt/SmallFloat/BoxedFloat coords -> 24-byte Eden Point!)
+        "chk_pmkpt:",
+    ])
+    pmk_v = emit_load_vm(tg, "i64", OFF_PRIM_MKPT)
+    out.extend([
+        f"  %is_pmk0 = icmp eq i64 {pf_v}, {pmk_v}",
+        "  %is_pmk = and i1 %is_pmk0, %is_ac1",
+        "  br i1 %is_pmk, label %try_pmk, label %chk_psize",
+        "try_pmk:",
+        "  %mk_y = load i64, ptr %sp, align 8",
+        "  %mk_xt = and i64 %rcvr, 5",
+        "  %mk_xi = icmp ne i64 %mk_xt, 0",
+        "  br i1 %mk_xi, label %mk_chky, label %mk_xbf, !prof !0",
+        "mk_xbf:",
+        "  %mk_xt7 = and i64 %rcvr, 7",
+        "  %mk_xp = icmp eq i64 %mk_xt7, 0",
+        "  br i1 %mk_xp, label %mk_xci, label %c_prim, !prof !0",
+        "mk_xci:",
+    ])
+    mk_xa = ah.oop_to_addr(out, tg, "%rcvr")
+    mk_xh = ah.ld(out, tg, "i32", mk_xa, 0, 4)
+    out.extend([
+        f"  %mk_xci_v = and i32 {mk_xh}, 4194303",
+        "  %mk_xok = icmp eq i32 %mk_xci_v, 34",
+        "  br i1 %mk_xok, label %mk_chky, label %c_prim, !prof !0",
+        "mk_chky:",
+        "  %mk_yt = and i64 %mk_y, 5",
+        "  %mk_yi = icmp ne i64 %mk_yt, 0",
+        "  br i1 %mk_yi, label %mk_hdr, label %mk_ybf, !prof !0",
+        "mk_ybf:",
+        "  %mk_yt7 = and i64 %mk_y, 7",
+        "  %mk_yp = icmp eq i64 %mk_yt7, 0",
+        "  br i1 %mk_yp, label %mk_yci, label %c_prim, !prof !0",
+        "mk_yci:",
+    ])
+    mk_ya = ah.oop_to_addr(out, tg, "%mk_y")
+    mk_yh = ah.ld(out, tg, "i32", mk_ya, 0, 4)
+    out.extend([
+        f"  %mk_yci_v = and i32 {mk_yh}, 4194303",
+        "  %mk_yok = icmp eq i32 %mk_yci_v, 34",
+        "  br i1 %mk_yok, label %mk_hdr, label %c_prim, !prof !0",
+        "mk_hdr:",
+    ])
+    mk_phdr = emit_load_vm(tg, "i64", OFF_POINT_HDR)
+    mk_fsp = emit_load_vm(tg, "ptr", OFF_FREE_START_P)
+    mk_stp = emit_load_vm(tg, "ptr", OFF_SCAV_THR_P)
+    out.extend([
+        f"  %mk_hok = icmp ne i64 {mk_phdr}, 0",
+        "  br i1 %mk_hok, label %mk_alloc, label %c_prim, !prof !0",
+        "mk_alloc:",
+        f"  %mk_fs = load i64, ptr {mk_fsp}, align 8",
+        f"  %mk_st = load i64, ptr {mk_stp}, align 8",
+        "  %mk_nfs = add i64 %mk_fs, 24",
+        "  %mk_fits = icmp ule i64 %mk_nfs, %mk_st",
+        "  br i1 %mk_fits, label %mk_do, label %c_prim, !prof !0",
+        "mk_do:",
+        f"  store i64 %mk_nfs, ptr {mk_fsp}, align 8",
+    ])
+    mk_oa = ah.oop_to_addr(out, tg, "%mk_fs")
+    ah.st(out, tg, "i64", mk_phdr, mk_oa, 0, 8)
+    ah.st(out, tg, "i64", "%rcvr", mk_oa, 8, 8)
+    ah.st(out, tg, "i64", "%mk_y", mk_oa, 16, 8)
+    out.extend([
+        "  ret i64 %mk_fs",
+        # 5) primitiveSize (62, 0 args: Array / ByteString / ByteArray / WordArray)
+        "chk_psize:",
+    ])
+    psz_v = emit_load_vm(tg, "i64", OFF_PRIM_SIZE)
+    out.extend([
+        f"  %is_psz0 = icmp eq i64 {pf_v}, {psz_v}",
+        "  %is_psz1 = and i1 %is_psz0, %is_ac0",
+        "  %is_psz = and i1 %is_psz1, %pn_rptr",
+        "  br i1 %is_psz, label %try_psz, label %chk_pnewa",
+        "try_psz:",
+    ])
+    sz_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    sz_h = ah.ld(out, tg, "i32", sz_ra, 0, 4)
+    sz_ns8 = ah.ld(out, tg, "i8", sz_ra, 7, 1)
+    out.extend([
+        f"  %sz_f0 = lshr i32 {sz_h}, 24",
+        "  %sz_fmt = and i32 %sz_f0, 31",
+        f"  %sz_ov = icmp eq i8 {sz_ns8}, -1",
+        "  br i1 %sz_ov, label %sz_ovb, label %sz_smb, !prof !1",
+        "sz_ovb:",
+    ])
+    sz_ov_raw = ah.ld(out, tg, "i64", sz_ra, -8, 8)
+    out.extend([
+        f"  %sz_big = and i64 {sz_ov_raw}, 72057594037927935",
+        "  br label %sz_have",
+        "sz_smb:",
+        f"  %sz_sm = zext i8 {sz_ns8} to i64",
+        "  br label %sz_have",
+        "sz_have:",
+        "  %sz_ns = phi i64 [ %sz_big, %sz_ovb ], [ %sz_sm, %sz_smb ]",
+        "  %sz_is2 = icmp eq i32 %sz_fmt, 2",
+        "  br i1 %sz_is2, label %sz_ret, label %sz_chkb",
+        "sz_chkb:",
+        "  %sz_b0 = icmp uge i32 %sz_fmt, 16",
+        "  %sz_b1 = icmp ule i32 %sz_fmt, 23",
+        "  %sz_isb = and i1 %sz_b0, %sz_b1",
+        "  br i1 %sz_isb, label %sz_dob, label %sz_chkw",
+        "sz_dob:",
+        "  %sz_ns8x = shl i64 %sz_ns, 3",
+        "  %sz_lo7 = and i32 %sz_fmt, 7",
+        "  %sz_lo64 = zext i32 %sz_lo7 to i64",
+        "  %sz_blen = sub i64 %sz_ns8x, %sz_lo64",
+        "  br label %sz_ret",
+        "sz_chkw:",
+        "  %sz_w0 = icmp uge i32 %sz_fmt, 10",
+        "  %sz_w1 = icmp ule i32 %sz_fmt, 11",
+        "  %sz_isw = and i1 %sz_w0, %sz_w1",
+        "  br i1 %sz_isw, label %sz_dow, label %c_prim",
+        "sz_dow:",
+        "  %sz_ns2x = shl i64 %sz_ns, 1",
+        "  %sz_lo1 = and i32 %sz_fmt, 1",
+        "  %sz_lo1_64 = zext i32 %sz_lo1 to i64",
+        "  %sz_wlen = sub i64 %sz_ns2x, %sz_lo1_64",
+        "  br label %sz_ret",
+        "sz_ret:",
+        "  %sz_val = phi i64 [ %sz_ns, %sz_have ], [ %sz_blen, %sz_dob ], [ %sz_wlen, %sz_dow ]",
+        "  %sz_sh = shl i64 %sz_val, 3",
+        "  %sz_res = or i64 %sz_sh, 1",
+        "  ret i64 %sz_res",
+        # 6) primitiveNewWithArg (71, 1 arg: Eden bump for Array (fmt 2) and ByteString/ByteArray (fmt 16))
+        "chk_pnewa:",
+    ])
+    pna_v = emit_load_vm(tg, "i64", OFF_PRIM_NEW_ARG)
+    out.extend([
+        f"  %is_pna0 = icmp eq i64 {pf_v}, {pna_v}",
+        "  %is_pna1 = and i1 %is_pna0, %is_ac1",
+        "  %is_pna = and i1 %is_pna1, %pn_rptr",
+        "  br i1 %is_pna, label %try_pna, label %chk_pidh",
+        "try_pna:",
+        "  %na_szo = load i64, ptr %sp, align 8",
+        "  %na_szt = and i64 %na_szo, 1",
+        "  %na_szs = icmp ne i64 %na_szt, 0",
+        "  %na_sz = ashr i64 %na_szo, 3",
+        "  %na_szok = icmp ult i64 %na_sz, 255",
+        "  %na_ok0 = and i1 %na_szs, %na_szok",
+        "  br i1 %na_ok0, label %pna_cls, label %c_prim, !prof !0",
+        "pna_cls:",
+    ])
+    pna_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    pna_rh = ah.ld(out, tg, "i32", pna_ra, 0, 4)
+    pna_ns = ah.ld(out, tg, "i8", pna_ra, 7, 1)
+    pna_spec = ah.ld(out, tg, "i64", pna_ra, 24, 8)
+    pna_cir = ah.ld(out, tg, "i32", pna_ra, 4, 4)
+    out.extend([
+        f"  %na_cf0 = lshr i32 {pna_rh}, 24",
+        "  %na_cf = and i32 %na_cf0, 31",
+        "  %na_cfok = icmp ule i32 %na_cf, 5",
+        f"  %na_cnok = icmp ugt i8 {pna_ns}, 2",
+        f"  %na_spt = and i64 {pna_spec}, 7",
+        "  %na_sps = icmp eq i64 %na_spt, 1",
+        f"  %na_ci = and i32 {pna_cir}, 4194303",
+        "  %na_cinz = icmp ne i32 %na_ci, 0",
+        f"  %na_nf0 = lshr i64 {pna_spec}, 3",
+        "  %na_nf = and i64 %na_nf0, 65535",
+        "  %na_nfz = icmp eq i64 %na_nf, 0",
+        f"  %na_sf0 = lshr i64 {pna_spec}, 19",
+        "  %na_sf = and i64 %na_sf0, 31",
+        "  %na_is_arr = icmp eq i64 %na_sf, 2",
+        "  %na_is_byt = icmp eq i64 %na_sf, 16",
+        "  %na_sfok = or i1 %na_is_arr, %na_is_byt",
+        "  %na_c1 = and i1 %na_cfok, %na_cnok",
+        "  %na_c2 = and i1 %na_sps, %na_cinz",
+        "  %na_c3 = and i1 %na_nfz, %na_sfok",
+        "  %na_c12 = and i1 %na_c1, %na_c2",
+        "  %na_cok = and i1 %na_c12, %na_c3",
+        "  br i1 %na_cok, label %pna_ctbl, label %c_prim, !prof !0",
+        "pna_ctbl:",
+    ])
+    pna_hr = emit_load_vm(tg, "i64", OFF_HIDDEN_ROOTS)
+    pna_hra = ah.oop_to_addr(out, tg, pna_hr)
+    out.extend([
+        "  %na_ci64 = zext i32 %na_ci to i64",
+        "  %na_maj = lshr i64 %na_ci64, 10",
+        "  %na_maj8 = shl nuw nsw i64 %na_maj, 3",
+    ])
+    pna_pgp = ah.add_i64(out, tg, pna_hra, "%na_maj8")
+    pna_pg = ah.ld(out, tg, "i64", pna_pgp, 8, 8)
+    out.extend([
+        f"  %na_pgok = icmp ne i64 {pna_pg}, {hp_n_v}",
+        "  br i1 %na_pgok, label %pna_ctbl2, label %c_prim, !prof !0",
+        "pna_ctbl2:",
+    ])
+    pna_pga = ah.oop_to_addr(out, tg, pna_pg)
+    out.extend([
+        "  %na_min = and i64 %na_ci64, 1023",
+        "  %na_min8 = shl nuw nsw i64 %na_min, 3",
+    ])
+    pna_cp = ah.add_i64(out, tg, pna_pga, "%na_min8")
+    pna_cls = ah.ld(out, tg, "i64", pna_cp, 8, 8)
+    pna_fsp = emit_load_vm(tg, "ptr", OFF_FREE_START_P)
+    pna_stp = emit_load_vm(tg, "ptr", OFF_SCAV_THR_P)
+    out.extend([
+        f"  %na_cm = icmp eq i64 {pna_cls}, %rcvr",
+        "  br i1 %na_cm, label %pna_alloc, label %c_prim, !prof !0",
+        "pna_alloc:",
+        "  %na_sz7 = add nuw nsw i64 %na_sz, 7",
+        "  %na_bslots = lshr i64 %na_sz7, 3",
+        "  %na_slots = select i1 %na_is_arr, i64 %na_sz, i64 %na_bslots",
+        "  %na_bsh = shl nuw nsw i64 %na_bslots, 3",
+        "  %na_bpad = sub i64 %na_bsh, %na_sz",
+        "  %na_bfmt = or i64 16, %na_bpad",
+        "  %na_fmt = select i1 %na_is_arr, i64 2, i64 %na_bfmt",
+        "  %na_snz = icmp ne i64 %na_slots, 0",
+        "  %na_aslots = select i1 %na_snz, i64 %na_slots, i64 1",
+        "  %na_aby0 = shl nuw nsw i64 %na_aslots, 3",
+        "  %na_aby = add nuw nsw i64 %na_aby0, 8",
+        f"  %na_fs = load i64, ptr {pna_fsp}, align 8",
+        f"  %na_st = load i64, ptr {pna_stp}, align 8",
+        "  %na_nfs = add i64 %na_fs, %na_aby",
+        "  %na_fits = icmp ule i64 %na_nfs, %na_st",
+        "  br i1 %na_fits, label %pna_do, label %c_prim, !prof !0",
+        "pna_do:",
+        f"  store i64 %na_nfs, ptr {pna_fsp}, align 8",
+        "  %na_h0 = shl i64 %na_slots, 56",
+        "  %na_h1 = shl i64 %na_fmt, 24",
+        "  %na_h2 = or i64 %na_h0, %na_h1",
+        "  %na_hdr = or i64 %na_h2, %na_ci64",
+    ])
+    pna_oa = ah.oop_to_addr(out, tg, "%na_fs")
+    ah.st(out, tg, "i64", "%na_hdr", pna_oa, 0, 8)
+    out.extend([
+        f"  %na_fill = select i1 %na_is_arr, i64 {hp_n_v}, i64 0",
+        "  br label %pna_zloop",
+        "pna_zloop:",
+        "  %nzi = phi i64 [ 0, %pna_do ], [ %nzi1, %pna_zloop ]",
+        "  %nzo = shl nuw nsw i64 %nzi, 3",
+    ])
+    pna_zp = ah.add_i64(out, tg, pna_oa, "%nzo")
+    ah.st(out, tg, "i64", "%na_fill", pna_zp, 8, 8)
+    out.extend([
+        "  %nzi1 = add nuw nsw i64 %nzi, 1",
+        "  %nzdone = icmp eq i64 %nzi1, %na_aslots",
+        "  br i1 %nzdone, label %pna_done, label %pna_zloop",
+        "pna_done:",
+        "  ret i64 %na_fs",
+        # 7) primitiveIdentityHash (75, 0 args: fast non-zero hash read)
+        "chk_pidh:",
+    ])
+    pidh_v = emit_load_vm(tg, "i64", OFF_PRIM_IDHASH)
+    out.extend([
+        f"  %is_pidh0 = icmp eq i64 {pf_v}, {pidh_v}",
+        "  %is_pidh1 = and i1 %is_pidh0, %is_ac0",
+        "  %is_pidh = and i1 %is_pidh1, %pn_rptr",
+        "  br i1 %is_pidh, label %try_pidh, label %chk_pfcl",
+        "try_pidh:",
+    ])
+    ih_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    ih_w1 = ah.ld(out, tg, "i32", ih_ra, 4, 4)
+    out.extend([
+        f"  %ih_v = and i32 {ih_w1}, 4194303",
+        "  %ih_nz = icmp ne i32 %ih_v, 0",
+        "  br i1 %ih_nz, label %do_pidh, label %c_prim, !prof !0",
+        "do_pidh:",
+        "  %ih_64 = zext i32 %ih_v to i64",
+        "  %ih_sh = shl i64 %ih_64, 3",
+        "  %ih_res = or i64 %ih_sh, 1",
+        "  ret i64 %ih_res",
+        # 8) primitiveFullClosureValue / NoContextSwitch (206..209, 0..2 args -> in-AOT block runner!)
+        "chk_pfcl:",
+    ])
+    pfcl_v = emit_load_vm(tg, "i64", OFF_PRIM_FCL)
+    pfcl_nc = emit_load_vm(tg, "i64", OFF_PRIM_FCL_NOCS)
+    out.extend([
+        f"  %is_fcl0 = icmp eq i64 {pf_v}, {pfcl_v}",
+        f"  %is_fcl1 = icmp eq i64 {pf_v}, {pfcl_nc}",
+        "  %is_fclp = or i1 %is_fcl0, %is_fcl1",
+        "  %is_fclc = icmp eq i32 %ctag, 38",
+        "  %fcl_naok = icmp ule i32 %nargs, 2",
+        f"  %fcl_dok = icmp ult i32 %depth, {AOT_MAX_DEPTH}",
+        "  %fcl_a = and i1 %is_fclp, %is_fclc",
+        "  %fcl_b = and i1 %fcl_naok, %fcl_dok",
+        "  %is_fcl = and i1 %fcl_a, %fcl_b",
+        "  br i1 %is_fcl, label %try_pfcl, label %c_prim, !prof !0",
+        "try_pfcl:",
+        "  %fcl_res = call i64 @llvmir_aot_exec_closure(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i32 %nargs, i32 %depth)",
+        f"  %fcl_dec = icmp eq i64 %fcl_res, {AOT_DECLINE_SENTINEL}",
+        "  br i1 %fcl_dec, label %c_prim, label %fcl_ret, !prof !1",
+        "fcl_ret:",
+        "  ret i64 %fcl_res",
         # General C primitive -> call llvmir_rt_aot_prim (returns 1=stay with result in out_tos, 0=bail)
         "c_prim:",
     ])
@@ -995,6 +1351,11 @@ bail_push:
         f"  %q0_iv = icmp uge i64 {pf0_v}, 264",
         "  br i1 %q0_iv, label %q0_ldiv, label %q0_const, !prof !0",
         "q0_ldiv:",
+        "  %q0_isctx = icmp eq i32 %ctag, 36",
+        f"  %q0_le266 = icmp ule i64 {pf0_v}, 266",
+        "  %q0_ctxbad = and i1 %q0_isctx, %q0_le266",
+        "  br i1 %q0_ctxbad, label %slow, label %q0_ldiv_ok, !prof !1",
+        "q0_ldiv_ok:",
         f"  %q0_idx = sub nsw i64 {pf0_v}, 264",
         "  %q0_off = shl nuw nsw i64 %q0_idx, 3",
     ])
@@ -1033,11 +1394,32 @@ bail_push:
     ])
     if with_jit:
         hc0_v = ah.ld(out, tg0, "i32", e0_a, 52, 4)
+        e0_ptr_tu = ah.to_ptr(out, tg0, e0_a, 0)
         out.extend([
             f"  %is_aot0 = icmp slt i32 {hc0_v}, -1",
-            "  br i1 %is_aot0, label %ld_fn0, label %slow, !prof !0",
+            "  br i1 %is_aot0, label %chk_tu0, label %slow, !prof !0",
+            "chk_tu0:",
+            f"  %tu0_cnt = and i32 {hc0_v}, 2147479552",
+            "  %has_tu0 = icmp ne i32 %tu0_cnt, 0",
+            "  br i1 %has_tu0, label %dec_tu0, label %ld_fn0, !prof !1",
+            "dec_tu0:",
+            f"  %hc0_new = sub i32 {hc0_v}, 4096",
+        ])
+        ah.st(out, tg0, "i32", "%hc0_new", e0_a, 52, 4)
+        out.extend([
+            "  %tu0_rem = and i32 %hc0_new, 2147479552",
+            "  %do_tu0 = icmp eq i32 %tu0_rem, 0",
+            "  br i1 %do_tu0, label %call_tu0, label %ld_fn0, !prof !1",
+            "call_tu0:",
+            "  %cm0_p = getelementptr inbounds i8, ptr %fp, i64 -8",
+            "  %cm0 = load i64, ptr %cm0_p, align 8",
+            f"  %tu0_rc = call i32 @llvmir_rt_aot_tierup_jit(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %cm0, ptr {e0_ptr_tu}, i32 0)",
+            "  %tu0_stay = icmp ne i32 %tu0_rc, 0",
+            "  br i1 %tu0_stay, label %ld_fn0, label %tu0_bail, !prof !1",
+            "tu0_bail:",
+            f"  ret i64 {AOT_BAILOUT_SENTINEL}",
             "ld_fn0:",
-            f"  %aidx0 = and i32 {hc0_v}, 2147483647",
+            f"  %aidx0 = and i32 {hc0_v}, 4095",
             "  %aidx0_64 = zext i32 %aidx0 to i64",
             "  %afn0_p = getelementptr inbounds %struct.LLVMIRAotEntry, ptr @llvmir_aot_table, i64 %aidx0_64, i32 5",
             "  %aot_fn0 = load ptr, ptr %afn0_p, align 8",
@@ -1104,12 +1486,43 @@ bail_push:
         "}",
     ])
 
-    # Wrapper @llvmir_aot_closure_val (6 args -> tail-calls @llvmir_aot_send_tag!)
+    # Wrapper @llvmir_aot_closure_val: fast-path in-AOT FullBlockClosure execution when
+    # Reflectivity-safe aotFastFlags verifies FullBlockClosure>>value/value:; fallback to send_tag!
     tg2 = TempGen("asd_")
     out.extend([
         "",
         f"define internal i64 @llvmir_aot_closure_val(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i32 %nargs, i32 %depth){nw} {{",
         "entry:",
+        f"  %aff_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+        "  %aff = load i32, ptr %aff_p, align 4",
+        "  %bit = shl nuw nsw i32 1, %nargs",
+        "  %aff_m = and i32 %aff, %bit",
+        "  %aff_ok = icmp ne i32 %aff_m, 0",
+        f"  %dok = icmp ult i32 %depth, {AOT_MAX_DEPTH}",
+        "  %fast0 = and i1 %aff_ok, %dok",
+        "  br i1 %fast0, label %chk_r, label %slow, !prof !0",
+        "chk_r:",
+        "  %na64_f = zext i32 %nargs to i64",
+        "  %rp_f = getelementptr inbounds i64, ptr %sp, i64 %na64_f",
+        "  %rcvr_f = load i64, ptr %rp_f, align 8",
+        "  %rt_f = and i64 %rcvr_f, 7",
+        "  %rp_ok = icmp eq i64 %rt_f, 0",
+        "  br i1 %rp_ok, label %chk_ci, label %slow, !prof !0",
+        "chk_ci:",
+    ])
+    cl_ra = ah.oop_to_addr(out, tg2, "%rcvr_f")
+    cl_rh = ah.ld(out, tg2, "i32", cl_ra, 0, 4)
+    out.extend([
+        f"  %cl_ci = and i32 {cl_rh}, 4194303",
+        "  %is_fcl = icmp eq i32 %cl_ci, 38",
+        "  br i1 %is_fcl, label %do_fast, label %slow, !prof !0",
+        "do_fast:",
+        "  %fres = call i64 @llvmir_aot_exec_closure(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr_f, i32 %nargs, i32 %depth)",
+        f"  %fdec = icmp eq i64 %fres, {AOT_DECLINE_SENTINEL}",
+        "  br i1 %fdec, label %slow, label %ret_fast, !prof !1",
+        "ret_fast:",
+        "  ret i64 %fres",
+        "slow:",
         f"  %splp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPL_SELS}",
         "  %spl = load i64, ptr %splp, align 8",
         "  %is1 = icmp ne i32 %nargs, 0",
@@ -1127,7 +1540,3372 @@ bail_push:
         "  ret i64 %res",
         "}",
     ])
+
+    # Shared Compact In-AOT FullBlockClosure Runner (@llvmir_aot_exec_closure)
+    # + Pure-Leaf Block Scanner & Zero-Frame Evaluator (@llvmir_aot_scan_leaf / @llvmir_aot_eval_leaf)
+    out.append(emit_aot_exec_closure_helper(target, address32, with_jit))
+    out.append(emit_aot_leaf_block_helpers(target, address32))
     return "\n".join(out)
+
+
+def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -> str:
+    """Emit shared compact in-AOT FullBlockClosure runner (@llvmir_aot_exec_closure).
+    Returns:
+      - Normal Spur64 Oop result if block completed locally (93/94 on unmarried frame)
+      - AOT_DECLINE_SENTINEL (15) if declined BEFORE frame push (fall back to c_prim:)
+      - AOT_BAILOUT_SENTINEL (7) if bailed out to Pass 1 AFTER frame push (out_* populated).
+    """
+    ah = AddrHelper(address32)
+    is_wasm = target == "wasm64"
+    nw = "" if is_wasm else " nounwind"
+    tg = TempGen("cl_")
+    out: List[str] = []
+
+    def ld_vm(ty: str, off: int, align: int = 8, dst: Optional[str] = None) -> str:
+        p = tg.next("vmp")
+        r = dst or tg.next("vmv")
+        out.append(f"  {p} = getelementptr inbounds i8, ptr %vm, i64 {off}")
+        out.append(f"  {r} = load {ty}, ptr {p}, align {align}")
+        return r
+
+    out.extend([
+        "",
+        f"define internal i64 @llvmir_aot_exec_closure(ptr %vm, ptr %caller_ip, ptr %caller_sp, ptr %caller_fp, i64 %closure, i32 %nargs, i32 %depth) noinline{nw} {{",
+        "entry:",
+        "  %estk = alloca [16 x i64], align 8",
+        "  %na64 = zext i32 %nargs to i64",
+        "  %exp_na0 = shl nuw nsw i64 %na64, 3",
+        "  %exp_na = or i64 %exp_na0, 1",
+    ])
+    cl_a = ah.oop_to_addr(out, tg, "%closure")
+    c_na = ah.ld(out, tg, "i64", cl_a, 24, 8)
+    ns8 = ah.ld(out, tg, "i8", cl_a, 7, 1)
+    cb0 = ah.ld(out, tg, "i64", cl_a, 16, 8)
+    br0 = ah.ld(out, tg, "i64", cl_a, 32, 8)
+    out.extend([
+        f"  %ok_na = icmp eq i64 {c_na}, %exp_na",
+        f"  %ns_z = zext i8 {ns8} to i32",
+        "  %ok_ns0 = icmp uge i32 %ns_z, 4",
+        "  %ok_ns1 = icmp ule i32 %ns_z, 12",
+        "  %ok_ns = and i1 %ok_ns0, %ok_ns1",
+        f"  %cb_t = and i64 {cb0}, 7",
+        "  %ok_cb0 = icmp eq i64 %cb_t, 0",
+        "  %ok_01 = and i1 %ok_na, %ok_ns",
+        "  %ok_02 = and i1 %ok_01, %ok_cb0",
+        "  br i1 %ok_02, label %chk_cb, label %decline, !prof !0",
+        "chk_cb:",
+    ])
+    cb0_a = ah.oop_to_addr(out, tg, cb0)
+    cb0_h = ah.ld(out, tg, "i32", cb0_a, 0, 4)
+    cb0_ns8 = ah.ld(out, tg, "i8", cb0_a, 7, 1)
+    cb0_hd = ah.ld(out, tg, "i64", cb0_a, 8, 8)
+    out.extend([
+        f"  %cb_f0 = lshr i32 {cb0_h}, 24",
+        "  %cb_f = and i32 %cb_f0, 31",
+        "  %ok_cbf = icmp uge i32 %cb_f, 24",
+        f"  %ok_sista = icmp slt i64 {cb0_hd}, 0",
+        f"  %has_p = and i64 {cb0_hd}, 524288",
+        "  %no_p = icmp eq i64 %has_p, 0",
+        f"  %nt0 = lshr i64 {cb0_hd}, 21",
+        "  %nt64 = and i64 %nt0, 63",
+        "  %nt = trunc i64 %nt64 to i32",
+        "  %nc = sub nsw i32 %ns_z, 4",
+        "  %na_nc = add nuw nsw i32 %nargs, %nc",
+        "  %ok_nt0 = icmp ule i32 %na_nc, %nt",
+        "  %ok_nt1 = icmp ule i32 %nt, 16",
+        # Only flat-switch small blocks (<= 28 bytes); large Opal/Bloc blocks go straight to Pass 1!
+        f"  %cb_nsok = icmp ne i8 {cb0_ns8}, -1",
+        f"  %cb_ns32 = zext i8 {cb0_ns8} to i32",
+        "  %cb_b0 = shl nuw nsw i32 %cb_ns32, 3",
+        "  %cb_b1 = add nuw nsw i32 %cb_b0, 8",
+        "  %cb_pad = and i32 %cb_f, 7",
+        "  %cb_tot = sub nsw i32 %cb_b1, %cb_pad",
+        f"  %cb_bcs64 = and i64 {cb0_hd}, 262136",
+        "  %cb_bcs0 = trunc i64 %cb_bcs64 to i32",
+        "  %cb_bcs_chk = add nuw nsw i32 %cb_bcs0, 16",
+        "  %cb_blen = sub nsw i32 %cb_tot, %cb_bcs_chk",
+        "  %ok_blen = icmp ule i32 %cb_blen, 28",
+        "  %ok_c1 = and i1 %ok_cbf, %ok_sista",
+        "  %ok_c2 = and i1 %no_p, %ok_nt0",
+        "  %ok_c3 = and i1 %ok_c1, %ok_c2",
+        "  %ok_c4 = and i1 %ok_nt1, %cb_nsok",
+        "  %ok_c5 = and i1 %ok_c4, %ok_blen",
+        "  %ok_c = and i1 %ok_c3, %ok_c5",
+        "  br i1 %ok_c, label %chk_br, label %decline, !prof !0",
+        "chk_br:",
+        f"  %br_t = and i64 {br0}, 7",
+        "  %br_isp = icmp eq i64 %br_t, 0",
+        "  br i1 %br_isp, label %chk_brfwd, label %chk_lim",
+        "chk_brfwd:",
+    ])
+    br0_a = ah.oop_to_addr(out, tg, br0)
+    br0_h = ah.ld(out, tg, "i32", br0_a, 0, 4)
+    out.extend([
+        f"  %br_fm = and i32 {br0_h}, 4194295",
+        "  %br_fwd = icmp eq i32 %br_fm, 0",
+        "  br i1 %br_fwd, label %decline, label %chk_lim, !prof !1",
+        "chk_lim:",
+        "  %extra = sub nsw i32 %nt, %nargs",
+        "  %extra64 = zext i32 %extra to i64",
+        "  %extra_b = shl nuw nsw i64 %extra64, 3",
+        "  %tot_b = add nuw nsw i64 %extra_b, 48",
+        "  %neg_tot = sub nsw i64 0, %tot_b",
+        "  %sp_base = getelementptr inbounds i8, ptr %caller_sp, i64 %neg_tot",
+    ])
+    limp_v = ld_vm("ptr", OFF_STACK_LIM_P)
+    if is_wasm:
+        out.extend([
+            "  %hbc0 = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+            "  %hbd0 = sub nsw i32 %hbc0, 1",
+            "  store i32 %hbd0, ptr @ioHeartbeatPollCountdown, align 4",
+            "  %hbdue0 = icmp slt i32 %hbd0, 0",
+            f"  %lim0 = load ptr, ptr {limp_v}, align 8",
+            "  %ovf0 = icmp ult ptr %sp_base, %lim0",
+            "  %need_ovf0 = or i1 %hbdue0, %ovf0",
+        ])
+    else:
+        out.extend([
+            f"  %lim0 = load volatile ptr, ptr {limp_v}, align 8",
+            "  %need_ovf0 = icmp ult ptr %sp_base, %lim0",
+        ])
+    out.extend([
+        "  br i1 %need_ovf0, label %decline, label %push_frame, !prof !1",
+        "decline:",
+        f"  ret i64 {AOT_DECLINE_SENTINEL}",
+        "push_frame:",
+    ])
+    vm_nil = ld_vm("i64", OFF_NIL, dst="%vm_nil")
+    vm_true = ld_vm("i64", OFF_TRUE, dst="%vm_true")
+    vm_false = ld_vm("i64", OFF_FALSE, dst="%vm_false")
+    out.extend([
+        "  %sp1 = getelementptr inbounds i8, ptr %caller_sp, i64 -48",
+        "  %f40 = getelementptr inbounds i8, ptr %sp1, i64 40",
+        "  store ptr %caller_ip, ptr %f40, align 8",
+        "  %bfp = getelementptr inbounds i8, ptr %sp1, i64 32",
+        "  store ptr %caller_fp, ptr %bfp, align 8",
+        "  %f24 = getelementptr inbounds i8, ptr %sp1, i64 24",
+        f"  store i64 {cb0}, ptr %f24, align 8",
+        "  %f16 = getelementptr inbounds i8, ptr %sp1, i64 16",
+        "  store i64 %vm_nil, ptr %f16, align 8",
+        "  %fl_na = shl nuw nsw i64 %na64, 8",
+        "  %fl_v = or i64 %fl_na, 16777217",
+        "  %f8 = getelementptr inbounds i8, ptr %sp1, i64 8",
+        "  store i64 %fl_v, ptr %f8, align 8",
+        f"  store i64 {br0}, ptr %sp1, align 8",
+        "  %has_nc = icmp ne i32 %nc, 0",
+        "  br i1 %has_nc, label %copy_loop, label %after_copy",
+        "copy_loop:",
+        "  %ci = phi i32 [ 0, %push_frame ], [ %ci1, %copy_loop ]",
+        "  %ci64 = zext i32 %ci to i64",
+        "  %coff0 = shl nuw nsw i64 %ci64, 3",
+        "  %coff = add nuw nsw i64 %coff0, 40",
+    ])
+    cp_a = ah.add_i64(out, tg, cl_a, "%coff")
+    cv = ah.ld(out, tg, "i64", cp_a, 0, 8)
+    out.extend([
+        "  %ci_m1 = sub nsw i64 -1, %ci64",
+        "  %sp_cp = getelementptr inbounds i64, ptr %sp1, i64 %ci_m1",
+        f"  store i64 {cv}, ptr %sp_cp, align 8",
+        "  %ci1 = add nuw nsw i32 %ci, 1",
+        "  %c_done = icmp eq i32 %ci1, %nc",
+        "  br i1 %c_done, label %after_copy, label %copy_loop",
+        "after_copy:",
+        "  %nn = sub nsw i32 %nt, %na_nc",
+        "  %has_nn = icmp ne i32 %nn, 0",
+        "  br i1 %has_nn, label %nil_pre, label %loop_init",
+        "nil_pre:",
+        "  %nc64 = zext i32 %nc to i64",
+        "  %neg_nc = sub nsw i64 0, %nc64",
+        "  %sp_c_end = getelementptr inbounds i64, ptr %sp1, i64 %neg_nc",
+        "  br label %nil_loop",
+        "nil_loop:",
+        "  %ni = phi i32 [ 0, %nil_pre ], [ %ni1, %nil_loop ]",
+        "  %ni64 = zext i32 %ni to i64",
+        "  %ni_m1 = sub nsw i64 -1, %ni64",
+        "  %sp_np = getelementptr inbounds i64, ptr %sp_c_end, i64 %ni_m1",
+        "  store i64 %vm_nil, ptr %sp_np, align 8",
+        "  %ni1 = add nuw nsw i32 %ni, 1",
+        "  %n_done = icmp eq i32 %ni1, %nn",
+        "  br i1 %n_done, label %loop_init, label %nil_loop",
+        "loop_init:",
+        f"  %bcs64 = and i64 {cb0_hd}, 262136",
+        "  %bcs0 = trunc i64 %bcs64 to i32",
+        "  %bcs = add nuw nsw i32 %bcs0, 16",
+        "  br label %dispatch",
+        # Main compact SistaV1 block bytecode loop
+        "dispatch:",
+        "  %cb = phi i64 [ " + cb0 + ", %loop_init ], [ %cb_next, %next_op ]",
+        "  %br = phi i64 [ " + br0 + ", %loop_init ], [ %br_next, %next_op ]",
+        "  %pc = phi i32 [ %bcs, %loop_init ], [ %pc_next, %next_op ]",
+        "  %d = phi i32 [ 0, %loop_init ], [ %d_next, %next_op ]",
+        "  %ext_a = phi i32 [ 0, %loop_init ], [ %ext_a_next, %next_op ]",
+        "  %ext_b = phi i32 [ 0, %loop_init ], [ %ext_b_next, %next_op ]",
+        "  %has_ext = phi i32 [ 0, %loop_init ], [ %has_ext_next, %next_op ]",
+        "  %op_start = phi i32 [ %bcs, %loop_init ], [ %op_start_next, %next_op ]",
+    ])
+    cb_a = ah.oop_to_addr(out, tg, "%cb")
+    bc_a = ah.add_i32(out, tg, cb_a, "%pc")
+    op8 = ah.ld(out, tg, "i8", bc_a, 0, 1)
+    sw_cases: List[str] = []
+    for k in range(0, 16):
+        sw_cases.append(f"    i32 {k}, label %op_push_ivar")
+    for k in range(16, 32):
+        sw_cases.append(f"    i32 {k}, label %op_push_litvar")
+    for k in range(32, 64):
+        sw_cases.append(f"    i32 {k}, label %op_push_lit")
+    for k in range(64, 76):
+        sw_cases.append(f"    i32 {k}, label %op_push_temp")
+    for k in range(128, 176):
+        sw_cases.append(f"    i32 {k}, label %op_send_lit")
+    for k in range(176, 184):
+        sw_cases.append(f"    i32 {k}, label %sj_uncond")
+    for k in range(184, 200):
+        sw_cases.append(f"    i32 {k}, label %sj_cond")
+    for k in range(200, 208):
+        sw_cases.append(f"    i32 {k}, label %siv_short")
+    for k in range(208, 216):
+        sw_cases.append(f"    i32 {k}, label %stmp_short")
+    out.extend([
+        f"  %op = zext i8 {op8} to i32",
+        "  switch i32 %op, label %bail_generic [",
+        *sw_cases,
+        "    i32 76, label %op_push_rcvr",
+        "    i32 77, label %op_push_true",
+        "    i32 78, label %op_push_false",
+        "    i32 79, label %op_push_nil",
+        "    i32 80, label %op_push_0",
+        "    i32 81, label %op_push_1",
+        "    i32 83, label %op_dup",
+        "    i32 93, label %op_ret_nil",
+        "    i32 94, label %op_ret_top",
+        "    i32 95, label %op_nop",
+        "    i32 96, label %op_arith_add",
+        "    i32 97, label %op_arith_sub",
+        "    i32 98, label %op_cmp",
+        "    i32 99, label %op_cmp",
+        "    i32 100, label %op_cmp",
+        "    i32 101, label %op_cmp",
+        "    i32 102, label %op_cmp",
+        "    i32 103, label %op_cmp",
+        "    i32 104, label %op_arith_mul",
+        "    i32 107, label %op_make_point",
+        "    i32 110, label %op_bitand",
+        "    i32 111, label %op_bitor",
+        "    i32 112, label %op_send_sp1",
+        "    i32 113, label %op_send_sp2",
+        "    i32 114, label %op_send_sp0",
+        "    i32 118, label %op_ident",
+        "    i32 119, label %op_send_sp0",
+        "    i32 120, label %op_ident",
+        "    i32 121, label %op_val0",
+        "    i32 122, label %op_val1",
+        "    i32 126, label %op_point_xy",
+        "    i32 127, label %op_point_xy",
+        "    i32 216, label %op_pop",
+        "    i32 224, label %op_ext_a",
+        "    i32 225, label %op_ext_b",
+        "    i32 226, label %op_push_ivar_u8",
+        "    i32 227, label %op_push_litvar_u8",
+        "    i32 228, label %op_push_lit_u8",
+        "    i32 229, label %op_push_temp_u8",
+        "    i32 232, label %op_push_int_u8",
+        "    i32 233, label %op_push_char_u8",
+        "    i32 234, label %op_send_ext",
+        "    i32 237, label %op_jump_u8",
+        "    i32 238, label %op_jcond_u8",
+        "    i32 239, label %op_jcond_u8",
+        "    i32 240, label %op_st_ivar_u8",
+        "    i32 242, label %op_st_temp_u8",
+        "    i32 243, label %op_st_ivar_u8",
+        "    i32 245, label %op_st_temp_u8",
+        "    i32 251, label %op_push_rem_temp",
+        "    i32 252, label %op_st_rem_temp",
+        "    i32 253, label %op_st_rem_temp",
+        "  ]",
+    ])
+
+    # Common helper: push value `%val` at `%estk[%d]` and advance pc by `step`
+    out.extend([
+        "do_push:",
+        "  %pv = phi i64 [ %br, %op_push_rcvr ], [ %vm_true, %op_push_true ], [ %vm_false, %op_push_false ], [ %vm_nil, %op_push_nil ], [ 1, %op_push_0 ], [ 9, %op_push_1 ], [ %dup_v, %op_dup ], [ %iv_val, %iv_ld ], [ %lv_val, %lv_ld ], [ %lit_val, %lit_do ], [ %tv_val, %tmp_do ], [ %int_smi, %op_push_int_u8 ], [ %ch_oop, %op_push_char_u8 ], [ %rt_val, %op_push_rem_temp ]",
+        "  %pstep = phi i32 [ 1, %op_push_rcvr ], [ 1, %op_push_true ], [ 1, %op_push_false ], [ 1, %op_push_nil ], [ 1, %op_push_0 ], [ 1, %op_push_1 ], [ 1, %op_dup ], [ %iv_step, %iv_ld ], [ %lv_step, %lv_ld ], [ %lit_step, %lit_do ], [ %tmp_step, %tmp_do ], [ 2, %op_push_int_u8 ], [ 2, %op_push_char_u8 ], [ 3, %op_push_rem_temp ]",
+        "  %d_ov = icmp uge i32 %d, 16",
+        "  br i1 %d_ov, label %bail_generic, label %do_push_ok, !prof !1",
+        "do_push_ok:",
+        "  %d64_p = zext i32 %d to i64",
+        "  %ep_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %d64_p",
+        "  store i64 %pv, ptr %ep_p, align 8",
+        "  %d_p1 = add nuw nsw i32 %d, 1",
+        "  %pc_p1 = add nuw nsw i32 %pc, %pstep",
+        "  br label %next_op",
+
+        # Push constants & dup
+        "op_push_rcvr:",
+        "  br label %do_push",
+        "op_push_true:",
+        "  br label %do_push",
+        "op_push_false:",
+        "  br label %do_push",
+        "op_push_nil:",
+        "  br label %do_push",
+        "op_push_0:",
+        "  br label %do_push",
+        "op_push_1:",
+        "  br label %do_push",
+        "op_dup:",
+        "  %dup_i = add nsw i32 %d, -1",
+        "  %dup_i64 = zext i32 %dup_i to i64",
+        "  %dup_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %dup_i64",
+        "  %dup_v = load i64, ptr %dup_p, align 8",
+        "  br label %do_push",
+
+        # Push ivar (0..15 and 226)
+        "op_push_ivar:",
+        "  br label %iv_do",
+        "op_push_ivar_u8:",
+    ])
+    iv_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %iv_u = zext i8 {iv_b1} to i32",
+        "  %iv_ea = shl i32 %ext_a, 8",
+        "  %iv_ex = or i32 %iv_ea, %iv_u",
+        "  br label %iv_do",
+        "iv_do:",
+        "  %iv_idx = phi i32 [ %op, %op_push_ivar ], [ %iv_ex, %op_push_ivar_u8 ]",
+        "  %iv_step = phi i32 [ 1, %op_push_ivar ], [ 2, %op_push_ivar_u8 ]",
+        "  %iv_le2 = icmp ule i32 %iv_idx, 2",
+        "  br i1 %iv_le2, label %iv_chk_ctx, label %iv_ld",
+        "iv_chk_ctx:",
+    ])
+    br_a = ah.oop_to_addr(out, tg, "%br")
+    br_h = ah.ld(out, tg, "i32", br_a, 0, 4)
+    out.extend([
+        f"  %br_ci = and i32 {br_h}, 4194303",
+        "  %is_ctx = icmp eq i32 %br_ci, 36",
+        "  br i1 %is_ctx, label %bail_generic, label %iv_ld, !prof !1",
+        "iv_ld:",
+        "  %iv_i64 = zext i32 %iv_idx to i64",
+        "  %iv_o0 = shl nuw nsw i64 %iv_i64, 3",
+        "  %iv_o = add nuw nsw i64 %iv_o0, 8",
+    ])
+    br_a2 = ah.oop_to_addr(out, tg, "%br")
+    iv_p = ah.add_i64(out, tg, br_a2, "%iv_o")
+    ah.ld(out, tg, "i64", iv_p, 0, 8, dst="%iv_val")
+    out.extend([
+        "  br label %do_push",
+
+        # Push litVar (16..31 and 227)
+        "op_push_litvar:",
+        "  %lv_i0 = sub nsw i32 %op, 16",
+        "  br label %lv_do",
+        "op_push_litvar_u8:",
+    ])
+    lv_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %lv_u = zext i8 {lv_b1} to i32",
+        "  %lv_ea = shl i32 %ext_a, 8",
+        "  %lv_ex = or i32 %lv_ea, %lv_u",
+        "  br label %lv_do",
+        "lv_do:",
+        "  %lv_idx = phi i32 [ %lv_i0, %op_push_litvar ], [ %lv_ex, %op_push_litvar_u8 ]",
+        "  %lv_step = phi i32 [ 1, %op_push_litvar ], [ 2, %op_push_litvar_u8 ]",
+        "  %lv_i64 = zext i32 %lv_idx to i64",
+        "  %lv_o0 = shl nuw nsw i64 %lv_i64, 3",
+        "  %lv_o = add nuw nsw i64 %lv_o0, 16",
+    ])
+    lv_lp = ah.add_i64(out, tg, cb_a, "%lv_o")
+    lv_oop = ah.ld(out, tg, "i64", lv_lp, 0, 8)
+    out.extend([
+        f"  %lv_t = and i64 {lv_oop}, 7",
+        "  %lv_isp = icmp eq i64 %lv_t, 0",
+        "  br i1 %lv_isp, label %lv_chk, label %bail_generic, !prof !0",
+        "lv_chk:",
+    ])
+    lv_a = ah.oop_to_addr(out, tg, lv_oop)
+    lv_h = ah.ld(out, tg, "i32", lv_a, 0, 4)
+    out.extend([
+        f"  %lv_fm = and i32 {lv_h}, 4194295",
+        "  %lv_fwd = icmp eq i32 %lv_fm, 0",
+        "  br i1 %lv_fwd, label %bail_generic, label %lv_ld, !prof !1",
+        "lv_ld:",
+    ])
+    ah.ld(out, tg, "i64", lv_a, 16, 8, dst="%lv_val")
+    out.extend([
+        "  br label %do_push",
+
+        # Push literal (32..63 and 228)
+        "op_push_lit:",
+        "  %lit_i0 = sub nsw i32 %op, 32",
+        "  br label %lit_do",
+        "op_push_lit_u8:",
+    ])
+    lit_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %lit_u = zext i8 {lit_b1} to i32",
+        "  %lit_ea = shl i32 %ext_a, 8",
+        "  %lit_ex = or i32 %lit_ea, %lit_u",
+        "  br label %lit_do",
+        "lit_do:",
+        "  %lit_idx = phi i32 [ %lit_i0, %op_push_lit ], [ %lit_ex, %op_push_lit_u8 ]",
+        "  %lit_step = phi i32 [ 1, %op_push_lit ], [ 2, %op_push_lit_u8 ]",
+        "  %lit_i64 = zext i32 %lit_idx to i64",
+        "  %lit_o0 = shl nuw nsw i64 %lit_i64, 3",
+        "  %lit_o = add nuw nsw i64 %lit_o0, 16",
+    ])
+    lit_p = ah.add_i64(out, tg, cb_a, "%lit_o")
+    ah.ld(out, tg, "i64", lit_p, 0, 8, dst="%lit_val")
+    out.extend([
+        "  br label %do_push",
+
+        # Push temp (64..75 and 229)
+        "op_push_temp:",
+        "  %tmp_i0 = sub nsw i32 %op, 64",
+        "  br label %tmp_do",
+        "op_push_temp_u8:",
+    ])
+    tmp_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %tmp_u = zext i8 {tmp_b1} to i32",
+        "  br label %tmp_do",
+        "tmp_do:",
+        "  %tmp_idx = phi i32 [ %tmp_i0, %op_push_temp ], [ %tmp_u, %op_push_temp_u8 ]",
+        "  %tmp_step = phi i32 [ 1, %op_push_temp ], [ 2, %op_push_temp_u8 ]",
+        "  %tmp_isarg = icmp ult i32 %tmp_idx, %nargs",
+        "  %tmp_diff_a = sub nsw i32 %nargs, %tmp_idx",
+        "  %tmp_diff_t = sub nsw i32 %tmp_idx, %nargs",
+        "  %tmp_oa0 = shl nsw i32 %tmp_diff_a, 3",
+        "  %tmp_oa = add nsw i32 %tmp_oa0, 8",
+        "  %tmp_ot0 = shl nsw i32 %tmp_diff_t, 3",
+        "  %tmp_ot = sub nsw i32 -40, %tmp_ot0",
+        "  %tmp_off32 = select i1 %tmp_isarg, i32 %tmp_oa, i32 %tmp_ot",
+        "  %tmp_off = sext i32 %tmp_off32 to i64",
+        "  %tmp_p = getelementptr inbounds i8, ptr %bfp, i64 %tmp_off",
+        "  %tv_val = load i64, ptr %tmp_p, align 8",
+        "  br label %do_push",
+
+        # Push int / char u8 (232, 233)
+        "op_push_int_u8:",
+    ])
+    pi_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %pi_u = zext i8 {pi_b1} to i32",
+        "  %pi_eb = shl i32 %ext_b, 8",
+        "  %pi_v32 = add i32 %pi_u, %pi_eb",
+        "  %pi_v64 = sext i32 %pi_v32 to i64",
+        "  %pi_sh = shl i64 %pi_v64, 3",
+        "  %int_smi = or i64 %pi_sh, 1",
+        "  br label %do_push",
+        "op_push_char_u8:",
+    ])
+    pc_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %pch_u = zext i8 {pc_b1} to i32",
+        "  %pch_ea = shl i32 %ext_a, 8",
+        "  %pch_v32 = or i32 %pch_ea, %pch_u",
+        "  %pch_v64 = zext i32 %pch_v32 to i64",
+        "  %pch_sh = shl i64 %pch_v64, 3",
+        "  %ch_oop = or i64 %pch_sh, 2",
+        "  br label %do_push",
+
+        # Local block returns (93 = returnNilBlock, 94 = returnTopBlock)
+        "op_ret_nil:",
+        "  br label %do_blk_ret",
+        "op_ret_top:",
+        "  %rt_i = add nsw i32 %d, -1",
+        "  %rt_i64 = zext i32 %rt_i to i64",
+        "  %rt_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %rt_i64",
+        "  %rt_v = load i64, ptr %rt_p, align 8",
+        "  br label %do_blk_ret",
+        "do_blk_ret:",
+        "  %ret_v = phi i64 [ %vm_nil, %op_ret_nil ], [ %rt_v, %op_ret_top ]",
+        "  %fl_p_ret = getelementptr inbounds i8, ptr %bfp, i64 -24",
+        "  %fl_ret = load i32, ptr %fl_p_ret, align 4",
+        "  %has_ctx = and i32 %fl_ret, 65536",
+        "  %unmarried = icmp eq i32 %has_ctx, 0",
+        "  br i1 %unmarried, label %ret_fast, label %bail_generic, !prof !0",
+        "ret_fast:",
+        "  ret i64 %ret_v",
+
+        "op_nop:",
+        "  %pc_nop = add nuw nsw i32 %pc, 1",
+        "  br label %next_op",
+
+        # SmallInt fast arithmetic: + (96), - (97), * (104), bitAnd (110), bitOr (111)
+        "op_arith_add:",
+        "  %a_d1 = add nsw i32 %d, -1",
+        "  %a_d2 = add nsw i32 %d, -2",
+        "  %a_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %a_d1",
+        "  %a_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %a_d2",
+        "  %a_rhs = load i64, ptr %a_p1, align 8",
+        "  %a_lhs = load i64, ptr %a_p2, align 8",
+        "  %a_b = and i64 %a_lhs, %a_rhs",
+        "  %a_smi = and i64 %a_b, 1",
+        "  %a_ok = icmp ne i64 %a_smi, 0",
+        "  br i1 %a_ok, label %add_smi, label %op_send_sp1, !prof !0",
+        "add_smi:",
+        "  %a_r0 = add i64 %a_rhs, -1",
+        "  %a_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a_lhs, i64 %a_r0)",
+        "  %a_res = extractvalue { i64, i1 } %a_ov, 0",
+        "  %a_fl = extractvalue { i64, i1 } %a_ov, 1",
+        "  br i1 %a_fl, label %op_send_sp1, label %bin_store, !prof !1",
+
+        "op_arith_sub:",
+        "  %s_d1 = add nsw i32 %d, -1",
+        "  %s_d2 = add nsw i32 %d, -2",
+        "  %s_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %s_d1",
+        "  %s_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %s_d2",
+        "  %s_rhs = load i64, ptr %s_p1, align 8",
+        "  %s_lhs = load i64, ptr %s_p2, align 8",
+        "  %s_b = and i64 %s_lhs, %s_rhs",
+        "  %s_smi = and i64 %s_b, 1",
+        "  %s_ok = icmp ne i64 %s_smi, 0",
+        "  br i1 %s_ok, label %sub_smi, label %op_send_sp1, !prof !0",
+        "sub_smi:",
+        "  %s_r0 = add i64 %s_rhs, -1",
+        "  %s_ov = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %s_lhs, i64 %s_r0)",
+        "  %s_res = extractvalue { i64, i1 } %s_ov, 0",
+        "  %s_fl = extractvalue { i64, i1 } %s_ov, 1",
+        "  br i1 %s_fl, label %op_send_sp1, label %bin_store, !prof !1",
+
+        "op_arith_mul:",
+        "  %m_d1 = add nsw i32 %d, -1",
+        "  %m_d2 = add nsw i32 %d, -2",
+        "  %m_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %m_d1",
+        "  %m_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %m_d2",
+        "  %m_rhs = load i64, ptr %m_p1, align 8",
+        "  %m_lhs = load i64, ptr %m_p2, align 8",
+        "  %m_b = and i64 %m_lhs, %m_rhs",
+        "  %m_smi = and i64 %m_b, 1",
+        "  %m_ok = icmp ne i64 %m_smi, 0",
+        "  br i1 %m_ok, label %mul_smi, label %op_send_sp1, !prof !0",
+        "mul_smi:",
+        "  %m_lv = ashr i64 %m_lhs, 3",
+        "  %m_rv = ashr i64 %m_rhs, 3",
+        "  %m_ov = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %m_lv, i64 %m_rv)",
+        "  %m_p = extractvalue { i64, i1 } %m_ov, 0",
+        "  %m_fl0 = extractvalue { i64, i1 } %m_ov, 1",
+        "  %m_hi = ashr i64 %m_p, 60",
+        "  %m_hi1 = add i64 %m_hi, 1",
+        "  %m_fl1 = icmp ugt i64 %m_hi1, 1",
+        "  %m_fl = or i1 %m_fl0, %m_fl1",
+        "  %m_sh = shl i64 %m_p, 3",
+        "  %m_res = or i64 %m_sh, 1",
+        "  br i1 %m_fl, label %op_send_sp1, label %bin_store, !prof !1",
+
+        "op_bitand:",
+        "  %ba_d1 = add nsw i32 %d, -1",
+        "  %ba_d2 = add nsw i32 %d, -2",
+        "  %ba_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %ba_d1",
+        "  %ba_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %ba_d2",
+        "  %ba_rhs = load i64, ptr %ba_p1, align 8",
+        "  %ba_lhs = load i64, ptr %ba_p2, align 8",
+        "  %ba_res = and i64 %ba_lhs, %ba_rhs",
+        "  %ba_smi = and i64 %ba_res, 1",
+        "  %ba_ok = icmp ne i64 %ba_smi, 0",
+        "  br i1 %ba_ok, label %bin_store, label %op_send_sp1, !prof !0",
+
+        "op_bitor:",
+        "  %bo_d1 = add nsw i32 %d, -1",
+        "  %bo_d2 = add nsw i32 %d, -2",
+        "  %bo_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %bo_d1",
+        "  %bo_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %bo_d2",
+        "  %bo_rhs = load i64, ptr %bo_p1, align 8",
+        "  %bo_lhs = load i64, ptr %bo_p2, align 8",
+        "  %bo_b = and i64 %bo_lhs, %bo_rhs",
+        "  %bo_smi = and i64 %bo_b, 1",
+        "  %bo_ok = icmp ne i64 %bo_smi, 0",
+        "  %bo_res = or i64 %bo_lhs, %bo_rhs",
+        "  br i1 %bo_ok, label %bin_store, label %op_send_sp1, !prof !0",
+
+        # SmallInt comparisons (98..103: <, >, <=, >=, =, ~=)
+        "op_cmp:",
+        "  %c_d1 = add nsw i32 %d, -1",
+        "  %c_d2 = add nsw i32 %d, -2",
+        "  %c_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %c_d1",
+        "  %c_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %c_d2",
+        "  %c_rhs = load i64, ptr %c_p1, align 8",
+        "  %c_lhs = load i64, ptr %c_p2, align 8",
+        "  %c_b = and i64 %c_lhs, %c_rhs",
+        "  %c_smi = and i64 %c_b, 1",
+        "  %c_ok = icmp ne i64 %c_smi, 0",
+        "  br i1 %c_ok, label %cmp_smi, label %op_send_sp1, !prof !0",
+        "cmp_smi:",
+        "  %c_lt = icmp slt i64 %c_lhs, %c_rhs",
+        "  %c_gt = icmp sgt i64 %c_lhs, %c_rhs",
+        "  %c_le = icmp sle i64 %c_lhs, %c_rhs",
+        "  %c_ge = icmp sge i64 %c_lhs, %c_rhs",
+        "  %c_eq = icmp eq i64 %c_lhs, %c_rhs",
+        "  %c_ne = icmp ne i64 %c_lhs, %c_rhs",
+        "  %c_o98 = icmp eq i32 %op, 98",
+        "  %c_o99 = icmp eq i32 %op, 99",
+        "  %c_o100 = icmp eq i32 %op, 100",
+        "  %c_o101 = icmp eq i32 %op, 101",
+        "  %c_o102 = icmp eq i32 %op, 102",
+        "  %cb4 = select i1 %c_o102, i1 %c_eq, i1 %c_ne",
+        "  %cb3 = select i1 %c_o101, i1 %c_ge, i1 %cb4",
+        "  %cb2 = select i1 %c_o100, i1 %c_le, i1 %cb3",
+        "  %cb1 = select i1 %c_o99, i1 %c_gt, i1 %cb2",
+        "  %cb0_ = select i1 %c_o98, i1 %c_lt, i1 %cb1",
+        "  %c_res = select i1 %cb0_, i64 %vm_true, i64 %vm_false",
+        "  br label %bin_store",
+
+        # Inline makePoint (@, op 107)
+        "op_make_point:",
+        "  %mp_d1 = add nsw i32 %d, -1",
+        "  %mp_d2 = add nsw i32 %d, -2",
+        "  %mp_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %mp_d1",
+        "  %mp_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %mp_d2",
+        "  %mp_y = load i64, ptr %mp_p1, align 8",
+        "  %mp_x = load i64, ptr %mp_p2, align 8",
+        "  %mp_xt = and i64 %mp_x, 5",
+        "  %mp_yt = and i64 %mp_y, 5",
+        "  %mp_xok = icmp ne i64 %mp_xt, 0",
+        "  %mp_yok = icmp ne i64 %mp_yt, 0",
+    ])
+    mp_phdr = ld_vm("i64", OFF_POINT_HDR)
+    mp_fsp = ld_vm("ptr", OFF_FREE_START_P)
+    mp_stp = ld_vm("ptr", OFF_SCAV_THR_P)
+    out.extend([
+        f"  %mp_hok = icmp ne i64 {mp_phdr}, 0",
+        "  %mp_ok1 = and i1 %mp_xok, %mp_yok",
+        "  %mp_ok = and i1 %mp_ok1, %mp_hok",
+        "  br i1 %mp_ok, label %mp_alloc, label %op_send_sp1, !prof !0",
+        "mp_alloc:",
+        f"  %mp_fs = load i64, ptr {mp_fsp}, align 8",
+        f"  %mp_st = load i64, ptr {mp_stp}, align 8",
+        "  %mp_nfs = add i64 %mp_fs, 24",
+        "  %mp_fit = icmp ule i64 %mp_nfs, %mp_st",
+        "  br i1 %mp_fit, label %mp_do, label %op_send_sp1, !prof !0",
+        "mp_do:",
+        f"  store i64 %mp_nfs, ptr {mp_fsp}, align 8",
+    ])
+    mp_oa = ah.oop_to_addr(out, tg, "%mp_fs")
+    ah.st(out, tg, "i64", mp_phdr, mp_oa, 0, 8)
+    ah.st(out, tg, "i64", "%mp_x", mp_oa, 8, 8)
+    ah.st(out, tg, "i64", "%mp_y", mp_oa, 16, 8)
+    out.extend([
+        "  br label %bin_store",
+
+        # == (118) / ~~ (120) with forwarding guard
+        "op_ident:",
+        "  %id_d1 = add nsw i32 %d, -1",
+        "  %id_d2 = add nsw i32 %d, -2",
+        "  %id_p1 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %id_d1",
+        "  %id_p2 = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %id_d2",
+        "  %id_rhs = load i64, ptr %id_p1, align 8",
+        "  %id_lhs = load i64, ptr %id_p2, align 8",
+        "  %id_lt = and i64 %id_lhs, 7",
+        "  %id_lp = icmp eq i64 %id_lt, 0",
+        "  br i1 %id_lp, label %id_lfwd, label %id_chkr",
+        "id_lfwd:",
+    ])
+    idl_a = ah.oop_to_addr(out, tg, "%id_lhs")
+    idl_h = ah.ld(out, tg, "i32", idl_a, 0, 4)
+    out.extend([
+        f"  %idl_fm = and i32 {idl_h}, 4194295",
+        "  %idl_is = icmp eq i32 %idl_fm, 0",
+        "  br i1 %idl_is, label %bail_generic, label %id_chkr, !prof !1",
+        "id_chkr:",
+        "  %id_rt = and i64 %id_rhs, 7",
+        "  %id_rp = icmp eq i64 %id_rt, 0",
+        "  br i1 %id_rp, label %id_rfwd, label %id_eval",
+        "id_rfwd:",
+    ])
+    idr_a = ah.oop_to_addr(out, tg, "%id_rhs")
+    idr_h = ah.ld(out, tg, "i32", idr_a, 0, 4)
+    out.extend([
+        f"  %idr_fm = and i32 {idr_h}, 4194295",
+        "  %idr_is = icmp eq i32 %idr_fm, 0",
+        "  br i1 %idr_is, label %bail_generic, label %id_eval, !prof !1",
+        "id_eval:",
+        "  %id_eq = icmp eq i64 %id_lhs, %id_rhs",
+        "  %id_is_ne = icmp eq i32 %op, 120",
+        "  %id_b = xor i1 %id_eq, %id_is_ne",
+        "  %id_res = select i1 %id_b, i64 %vm_true, i64 %vm_false",
+        "  br label %bin_store",
+
+        # Common store for 2-input -> 1-output inline binary ops
+        "bin_store:",
+        "  %b_res = phi i64 [ %a_res, %add_smi ], [ %s_res, %sub_smi ], [ %m_res, %mul_smi ], [ %ba_res, %op_bitand ], [ %bo_res, %op_bitor ], [ %c_res, %cmp_smi ], [ %mp_fs, %mp_do ], [ %id_res, %id_eval ]",
+        "  %b_dst = add nsw i32 %d, -2",
+        "  %b_dp = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %b_dst",
+        "  store i64 %b_res, ptr %b_dp, align 8",
+        "  %d_bin = add nsw i32 %d, -1",
+        "  %pc_bin = add nuw nsw i32 %pc, 1",
+        "  br label %next_op",
+
+        # Inline Point>>x (126) and Point>>y (127)
+        "op_point_xy:",
+        "  %px_i = add nsw i32 %d, -1",
+        "  %px_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %px_i",
+        "  %px_r = load i64, ptr %px_p, align 8",
+        "  %px_rt = and i64 %px_r, 7",
+        "  %px_rp = icmp eq i64 %px_rt, 0",
+    ])
+    px_phdr = ld_vm("i64", OFF_POINT_HDR)
+    out.extend([
+        f"  %px_hok = icmp ne i64 {px_phdr}, 0",
+        "  %px_ok0 = and i1 %px_rp, %px_hok",
+        "  br i1 %px_ok0, label %px_chk, label %op_send_sp0, !prof !0",
+        "px_chk:",
+    ])
+    px_ra = ah.oop_to_addr(out, tg, "%px_r")
+    px_rh = ah.ld(out, tg, "i32", px_ra, 0, 4)
+    out.extend([
+        f"  %px_rci = and i32 {px_rh}, 4194303",
+        f"  %px_ph32 = trunc i64 {px_phdr} to i32",
+        "  %px_pci = and i32 %px_ph32, 4194303",
+        "  %px_m = icmp eq i32 %px_rci, %px_pci",
+        "  br i1 %px_m, label %px_ld, label %op_send_sp0, !prof !0",
+        "px_ld:",
+        "  %px_isy = icmp eq i32 %op, 127",
+        "  %px_off = select i1 %px_isy, i64 16, i64 8",
+    ])
+    px_ep = ah.add_i64(out, tg, px_ra, "%px_off")
+    px_v = ah.ld(out, tg, "i64", px_ep, 0, 8)
+    out.extend([
+        f"  store i64 {px_v}, ptr %px_p, align 8",
+        "  %pc_px = add nuw nsw i32 %pc, 1",
+        "  br label %next_op",
+
+        # Pop (216)
+        "op_pop:",
+        "  %d_pop = add nsw i32 %d, -1",
+        "  %pc_pop = add nuw nsw i32 %pc, 1",
+        "  br label %next_op",
+
+        # Short jumps & stores (176..215, dispatched directly via flat switch!)
+        "sj_uncond:",
+        "  %sj_off0 = and i32 %op, 7",
+        "  %sj_off = add nuw nsw i32 %sj_off0, 2",
+        "  %pc_sju = add nuw nsw i32 %pc, %sj_off",
+        "  br label %next_op",
+        "sj_cond:",
+        "  %sjc_off0 = and i32 %op, 7",
+        "  %sjc_off = add nuw nsw i32 %sjc_off0, 1",
+        "  %sjc_isf = icmp uge i32 %op, 192",
+        "  br label %do_jcond",
+        "siv_short:",
+        "  %siv_i0 = sub nsw i32 %op, 200",
+        "  br label %siv_do",
+        "stmp_short:",
+        "  %stmp_i0 = sub nsw i32 %op, 208",
+        "  br label %stmp_do",
+
+        # Extended jumps (237, 238, 239)
+        "op_jump_u8:",
+    ])
+    ju_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %ju_u = zext i8 {ju_b1} to i32",
+        "  %ju_eb = shl i32 %ext_b, 8",
+        "  %ju_off = add i32 %ju_u, %ju_eb",
+        "  %ju_isback = icmp slt i32 %ju_off, 0",
+        "  %pc_ju_next = add i32 %pc, 2",
+        "  %pc_ju_tgt = add i32 %pc_ju_next, %ju_off",
+        "  br i1 %ju_isback, label %ju_back, label %next_op",
+        "ju_back:",
+        "  %jb_d64 = zext i32 %d to i64",
+        "  %jb_db = shl nuw nsw i64 %jb_d64, 3",
+        "  %jb_ndb = sub nsw i64 0, %jb_db",
+        "  %jb_sp = getelementptr inbounds i8, ptr %sp_base, i64 %jb_ndb",
+    ])
+    if is_wasm:
+        out.extend([
+            "  %hbc_b = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+            "  %hbd_b = sub nsw i32 %hbc_b, 1",
+            "  store i32 %hbd_b, ptr @ioHeartbeatPollCountdown, align 4",
+            "  %hbdue_b = icmp slt i32 %hbd_b, 0",
+            f"  %lim_b = load ptr, ptr {limp_v}, align 8",
+            "  %ovf_b = icmp ult ptr %jb_sp, %lim_b",
+            "  %chk_b = or i1 %hbdue_b, %ovf_b",
+        ])
+    else:
+        out.extend([
+            f"  %lim_b = load volatile ptr, ptr {limp_v}, align 8",
+            "  %chk_b = icmp ult ptr %jb_sp, %lim_b",
+        ])
+    out.extend([
+        "  br i1 %chk_b, label %bail_generic, label %next_op, !prof !1",
+
+        "op_jcond_u8:",
+    ])
+    jc_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %jc_u = zext i8 {jc_b1} to i32",
+        "  %jc_eb = shl i32 %ext_b, 8",
+        "  %jc_off = add i32 %jc_u, %jc_eb",
+        "  %jc_isf = icmp eq i32 %op, 239",
+        "  br label %do_jcond",
+        "do_jcond:",
+        "  %j_off = phi i32 [ %sjc_off, %sj_cond ], [ %jc_off, %op_jcond_u8 ]",
+        "  %j_step = phi i32 [ 1, %sj_cond ], [ 2, %op_jcond_u8 ]",
+        "  %j_isf = phi i1 [ %sjc_isf, %sj_cond ], [ %jc_isf, %op_jcond_u8 ]",
+        "  %j_d1 = add nsw i32 %d, -1",
+        "  %j_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %j_d1",
+        "  %j_v = load i64, ptr %j_p, align 8",
+        "  %j_ist = icmp eq i64 %j_v, %vm_true",
+        "  %j_isfv = icmp eq i64 %j_v, %vm_false",
+        "  %j_isb = or i1 %j_ist, %j_isfv",
+        "  br i1 %j_isb, label %jcond_ok, label %bail_generic, !prof !0",
+        "jcond_ok:",
+        "  %j_take = select i1 %j_isf, i1 %j_isfv, i1 %j_ist",
+        "  %j_pc0 = add nuw nsw i32 %pc, %j_step",
+        "  %j_pc1 = add i32 %j_pc0, %j_off",
+        "  %pc_jc = select i1 %j_take, i32 %j_pc1, i32 %j_pc0",
+        "  br label %next_op",
+
+        # Store ivar (200..207, 240=popStore, 243=store) with immutability & WB check
+        "op_st_ivar_u8:",
+    ])
+    siv_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %siv_u = zext i8 {siv_b1} to i32",
+        "  %siv_ea = shl i32 %ext_a, 8",
+        "  %siv_ex = or i32 %siv_ea, %siv_u",
+        "  %siv_ispop_u = icmp eq i32 %op, 240",
+        "  br label %siv_do",
+        "siv_do:",
+        "  %siv_idx = phi i32 [ %siv_i0, %siv_short ], [ %siv_ex, %op_st_ivar_u8 ]",
+        "  %siv_step = phi i32 [ 1, %siv_short ], [ 2, %op_st_ivar_u8 ]",
+        "  %siv_pop = phi i1 [ true, %siv_short ], [ %siv_ispop_u, %op_st_ivar_u8 ]",
+        "  %siv_d1 = add nsw i32 %d, -1",
+        "  %siv_vp = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %siv_d1",
+        "  %siv_val = load i64, ptr %siv_vp, align 8",
+    ])
+    siv_ra = ah.oop_to_addr(out, tg, "%br")
+    siv_h = ah.ld(out, tg, "i32", siv_ra, 0, 4)
+    siv_sm = ld_vm("i64", OFF_SPACE_MASK)
+    siv_om = ld_vm("i64", OFF_OLD_MASK)
+    siv_ps = ld_vm("i64", OFF_PERM_START)
+    out.extend([
+        f"  %siv_imm = and i32 {siv_h}, 8388608",
+        "  %siv_mut = icmp eq i32 %siv_imm, 0",
+        f"  %siv_ci = and i32 {siv_h}, 4194303",
+        "  %siv_notctx = icmp ne i32 %siv_ci, 36",
+        "  %siv_ok0 = and i1 %siv_mut, %siv_notctx",
+        "  br i1 %siv_ok0, label %siv_wb, label %bail_generic, !prof !0",
+        "siv_wb:",
+        "  %siv_vt = and i64 %siv_val, 7",
+        "  %siv_vimm = icmp ne i64 %siv_vt, 0",
+        f"  %siv_rm = and i64 %br, {siv_sm}",
+        f"  %siv_old = icmp eq i64 %siv_rm, {siv_om}",
+        f"  %siv_perm = icmp uge i64 %br, {siv_ps}",
+        "  %siv_oldp = or i1 %siv_old, %siv_perm",
+        "  %siv_vptr = xor i1 %siv_vimm, true",
+        "  %siv_wb_chk = and i1 %siv_oldp, %siv_vptr",
+        "  br i1 %siv_wb_chk, label %bail_generic, label %siv_st, !prof !1",
+        "siv_st:",
+        "  %siv_i64 = zext i32 %siv_idx to i64",
+        "  %siv_o0 = shl nuw nsw i64 %siv_i64, 3",
+        "  %siv_o = add nuw nsw i64 %siv_o0, 8",
+    ])
+    siv_ep = ah.add_i64(out, tg, siv_ra, "%siv_o")
+    ah.st(out, tg, "i64", "%siv_val", siv_ep, 0, 8)
+    out.extend([
+        "  %d_siv = select i1 %siv_pop, i32 %siv_d1, i32 %d",
+        "  %pc_siv = add nuw nsw i32 %pc, %siv_step",
+        "  br label %next_op",
+
+        # Store temp (208..215, 242=popStore, 245=store)
+        "op_st_temp_u8:",
+    ])
+    stmp_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %stmp_u = zext i8 {stmp_b1} to i32",
+        "  %stmp_ispop_u = icmp eq i32 %op, 242",
+        "  br label %stmp_do",
+        "stmp_do:",
+        "  %stmp_idx = phi i32 [ %stmp_i0, %stmp_short ], [ %stmp_u, %op_st_temp_u8 ]",
+        "  %stmp_step = phi i32 [ 1, %stmp_short ], [ 2, %op_st_temp_u8 ]",
+        "  %stmp_pop = phi i1 [ true, %stmp_short ], [ %stmp_ispop_u, %op_st_temp_u8 ]",
+        "  %stmp_d1 = add nsw i32 %d, -1",
+        "  %stmp_vp = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %stmp_d1",
+        "  %stmp_val = load i64, ptr %stmp_vp, align 8",
+        "  %stmp_isarg = icmp ult i32 %stmp_idx, %nargs",
+        "  %stmp_da = sub nsw i32 %nargs, %stmp_idx",
+        "  %stmp_dt = sub nsw i32 %stmp_idx, %nargs",
+        "  %stmp_oa0 = shl nsw i32 %stmp_da, 3",
+        "  %stmp_oa = add nsw i32 %stmp_oa0, 8",
+        "  %stmp_ot0 = shl nsw i32 %stmp_dt, 3",
+        "  %stmp_ot = sub nsw i32 -40, %stmp_ot0",
+        "  %stmp_off32 = select i1 %stmp_isarg, i32 %stmp_oa, i32 %stmp_ot",
+        "  %stmp_off = sext i32 %stmp_off32 to i64",
+        "  %stmp_p = getelementptr inbounds i8, ptr %bfp, i64 %stmp_off",
+        "  store i64 %stmp_val, ptr %stmp_p, align 8",
+        "  %d_stmp = select i1 %stmp_pop, i32 %stmp_d1, i32 %d",
+        "  %pc_stmp = add nuw nsw i32 %pc, %stmp_step",
+        "  br label %next_op",
+
+        # Remote temps: 251 (push), 252 (store), 253 (popStore)
+        "op_push_rem_temp:",
+    ])
+    rt_ri = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    rt_ti = ah.ld(out, tg, "i8", bc_a, 2, 1)
+    out.extend([
+        f"  %rt_ri64 = zext i8 {rt_ri} to i64",
+        f"  %rt_ti32 = zext i8 {rt_ti} to i32",
+        "  %rt_isarg = icmp ult i32 %rt_ti32, %nargs",
+        "  %rt_da = sub nsw i32 %nargs, %rt_ti32",
+        "  %rt_dt = sub nsw i32 %rt_ti32, %nargs",
+        "  %rt_oa0 = shl nsw i32 %rt_da, 3",
+        "  %rt_oa = add nsw i32 %rt_oa0, 8",
+        "  %rt_ot0 = shl nsw i32 %rt_dt, 3",
+        "  %rt_ot = sub nsw i32 -40, %rt_ot0",
+        "  %rt_off32 = select i1 %rt_isarg, i32 %rt_oa, i32 %rt_ot",
+        "  %rt_off = sext i32 %rt_off32 to i64",
+        "  %rt_tvp = getelementptr inbounds i8, ptr %bfp, i64 %rt_off",
+        "  %rt_tv = load i64, ptr %rt_tvp, align 8",
+        "  %rt_so0 = shl nuw nsw i64 %rt_ri64, 3",
+        "  %rt_so = add nuw nsw i64 %rt_so0, 8",
+    ])
+    rt_a = ah.oop_to_addr(out, tg, "%rt_tv")
+    rt_ep = ah.add_i64(out, tg, rt_a, "%rt_so")
+    ah.ld(out, tg, "i64", rt_ep, 0, 8, dst="%rt_val")
+    out.extend([
+        "  br label %do_push",
+
+        "op_st_rem_temp:",
+    ])
+    srt_ri = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    srt_ti = ah.ld(out, tg, "i8", bc_a, 2, 1)
+    out.extend([
+        f"  %srt_ri64 = zext i8 {srt_ri} to i64",
+        f"  %srt_ti32 = zext i8 {srt_ti} to i32",
+        "  %srt_d1 = add nsw i32 %d, -1",
+        "  %srt_vp = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %srt_d1",
+        "  %srt_val = load i64, ptr %srt_vp, align 8",
+        "  %srt_isarg = icmp ult i32 %srt_ti32, %nargs",
+        "  %srt_da = sub nsw i32 %nargs, %srt_ti32",
+        "  %srt_dt = sub nsw i32 %srt_ti32, %nargs",
+        "  %srt_oa0 = shl nsw i32 %srt_da, 3",
+        "  %srt_oa = add nsw i32 %srt_oa0, 8",
+        "  %srt_ot0 = shl nsw i32 %srt_dt, 3",
+        "  %srt_ot = sub nsw i32 -40, %srt_ot0",
+        "  %srt_off32 = select i1 %srt_isarg, i32 %srt_oa, i32 %srt_ot",
+        "  %srt_off = sext i32 %srt_off32 to i64",
+        "  %srt_tvp = getelementptr inbounds i8, ptr %bfp, i64 %srt_off",
+        "  %srt_tv = load i64, ptr %srt_tvp, align 8",
+        "  %srt_vt = and i64 %srt_val, 7",
+        "  %srt_vptr = icmp eq i64 %srt_vt, 0",
+        "  br i1 %srt_vptr, label %srt_wb, label %srt_st, !prof !1",
+        "srt_wb:",
+    ])
+    srt_sm = ld_vm("i64", OFF_SPACE_MASK)
+    srt_om = ld_vm("i64", OFF_OLD_MASK)
+    srt_ps = ld_vm("i64", OFF_PERM_START)
+    out.extend([
+        f"  %srt_rm = and i64 %srt_tv, {srt_sm}",
+        f"  %srt_old = icmp eq i64 %srt_rm, {srt_om}",
+        f"  %srt_perm = icmp uge i64 %srt_tv, {srt_ps}",
+        "  %srt_need = or i1 %srt_old, %srt_perm",
+        "  br i1 %srt_need, label %bail_generic, label %srt_st, !prof !1",
+        "srt_st:",
+        "  %srt_so0 = shl nuw nsw i64 %srt_ri64, 3",
+        "  %srt_so = add nuw nsw i64 %srt_so0, 8",
+    ])
+    srt_a = ah.oop_to_addr(out, tg, "%srt_tv")
+    srt_ep = ah.add_i64(out, tg, srt_a, "%srt_so")
+    ah.st(out, tg, "i64", "%srt_val", srt_ep, 0, 8)
+    out.extend([
+        "  %srt_ispop = icmp eq i32 %op, 253",
+        "  %d_srt = select i1 %srt_ispop, i32 %srt_d1, i32 %d",
+        "  %pc_srt = add nuw nsw i32 %pc, 3",
+        "  br label %next_op",
+
+        # Extension prefixes (224 = extA, 225 = extB)
+        "op_ext_a:",
+    ])
+    ea_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %ea_u = zext i8 {ea_b1} to i32",
+        "  %ea_sh = shl i32 %ext_a, 8",
+        "  %ea_new = or i32 %ea_sh, %ea_u",
+        "  %he_ea = or i32 %has_ext, 1",
+        "  %pc_ea = add nuw nsw i32 %pc, 2",
+        "  br label %next_op",
+        "op_ext_b:",
+    ])
+    eb_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %eb_u = zext i8 {eb_b1} to i32",
+        f"  %eb_s = sext i8 {eb_b1} to i32",
+        "  %eb_has = and i32 %has_ext, 2",
+        "  %eb_first = icmp eq i32 %eb_has, 0",
+        "  %eb_b = select i1 %eb_first, i32 %eb_s, i32 %eb_u",
+        "  %eb_sh = shl i32 %ext_b, 8",
+        "  %eb_new = add i32 %eb_sh, %eb_b",
+        "  %he_eb = or i32 %has_ext, 3",
+        "  %pc_eb = add nuw nsw i32 %pc, 2",
+        "  br label %next_op",
+
+        # Sends (special, literal 0/1/2, ext 234, value 121/122)
+        "op_send_sp0:",
+        "  br label %send_sp_do",
+        "op_send_sp1:",
+        "  br label %send_sp_do",
+        "op_send_sp2:",
+        "  br label %send_sp_do",
+        "send_sp_do:",
+        "  %sp_na = phi i32 [ 0, %op_send_sp0 ], [ 1, %op_send_sp1 ], [ 2, %op_send_sp2 ]",
+        "  %sp_idx = sub nsw i32 %op, 96",
+        "  %sp_i64 = zext i32 %sp_idx to i64",
+        "  %sp_off0 = shl nuw nsw i64 %sp_i64, 4",
+        "  %sp_off = add nuw nsw i64 %sp_off0, 8",
+    ])
+    spl_oop = ld_vm("i64", OFF_SPL_SELS)
+    spl_a = ah.oop_to_addr(out, tg, spl_oop)
+    spl_ep = ah.add_i64(out, tg, spl_a, "%sp_off")
+    sp_sel = ah.ld(out, tg, "i64", spl_ep, 0, 8)
+    out.extend([
+        "  br label %do_send",
+
+        "op_send_lit:",
+        "  %sl_sub = sub nsw i32 %op, 128",
+        "  %sl_na = lshr i32 %sl_sub, 4",
+        "  %sl_li = and i32 %sl_sub, 15",
+        "  %sl_li64 = zext i32 %sl_li to i64",
+        "  %sl_off0 = shl nuw nsw i64 %sl_li64, 3",
+        "  %sl_off = add nuw nsw i64 %sl_off0, 16",
+    ])
+    sl_ep = ah.add_i64(out, tg, cb_a, "%sl_off")
+    sl_sel = ah.ld(out, tg, "i64", sl_ep, 0, 8)
+    out.extend([
+        "  br label %do_send",
+
+        "op_send_ext:",
+    ])
+    se_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
+    out.extend([
+        f"  %se_u = zext i8 {se_b1} to i32",
+        "  %se_li0 = lshr i32 %se_u, 3",
+        "  %se_ea = shl i32 %ext_a, 5",
+        "  %se_li = add i32 %se_li0, %se_ea",
+        "  %se_na0 = and i32 %se_u, 7",
+        "  %se_eb = shl i32 %ext_b, 3",
+        "  %se_na = add i32 %se_na0, %se_eb",
+        "  %se_li64 = zext i32 %se_li to i64",
+        "  %se_off0 = shl nuw nsw i64 %se_li64, 3",
+        "  %se_off = add nuw nsw i64 %se_off0, 16",
+    ])
+    se_ep = ah.add_i64(out, tg, cb_a, "%se_off")
+    se_sel = ah.ld(out, tg, "i64", se_ep, 0, 8)
+    out.extend([
+        "  br label %do_send",
+
+        "op_val0:",
+        "  br label %do_send",
+        "op_val1:",
+        "  br label %do_send",
+
+        "do_send:",
+        f"  %s_sel = phi i64 [ {sp_sel}, %send_sp_do ], [ {sl_sel}, %op_send_lit ], [ {se_sel}, %op_send_ext ], [ 0, %op_val0 ], [ 0, %op_val1 ]",
+        "  %s_na = phi i32 [ %sp_na, %send_sp_do ], [ %sl_na, %op_send_lit ], [ %se_na, %op_send_ext ], [ 0, %op_val0 ], [ 1, %op_val1 ]",
+        "  %s_step = phi i32 [ 1, %send_sp_do ], [ 1, %op_send_lit ], [ 2, %op_send_ext ], [ 1, %op_val0 ], [ 1, %op_val1 ]",
+        "  %s_is_val = phi i1 [ false, %send_sp_do ], [ false, %op_send_lit ], [ false, %op_send_ext ], [ true, %op_val0 ], [ true, %op_val1 ]",
+        # Spill estk[0..d-1] onto StackPage!
+        "  %s_has_d = icmp ne i32 %d, 0",
+        "  br i1 %s_has_d, label %s_spill, label %s_call",
+        "s_spill:",
+        "  %si = phi i32 [ 0, %do_send ], [ %si1, %s_spill ]",
+        "  %si64 = zext i32 %si to i64",
+        "  %sep = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %si64",
+        "  %sv = load i64, ptr %sep, align 8",
+        "  %si_m1 = sub nsw i64 -1, %si64",
+        "  %ssp = getelementptr inbounds i64, ptr %sp_base, i64 %si_m1",
+        "  store i64 %sv, ptr %ssp, align 8",
+        "  %si1 = add nuw nsw i32 %si, 1",
+        "  %s_sdone = icmp eq i32 %si1, %d",
+        "  br i1 %s_sdone, label %s_call, label %s_spill",
+        "s_call:",
+        "  %sd64 = zext i32 %d to i64",
+        "  %s_negd = sub nsw i64 0, %sd64",
+        "  %s_sp = getelementptr inbounds i64, ptr %sp_base, i64 %s_negd",
+        "  %s_cip_off0 = add nuw nsw i32 %pc, %s_step",
+        "  %s_cip_off = add nsw i32 %s_cip_off0, -1",
+        "  %s_cip_off64 = zext i32 %s_cip_off to i64",
+        "  %cb_ptr_s = inttoptr i64 %cb to ptr",
+        "  %s_cip = getelementptr inbounds i8, ptr %cb_ptr_s, i64 %s_cip_off64",
+        "  %s_ndep = add nuw nsw i32 %depth, 1",
+        "  br i1 %s_is_val, label %s_call_val, label %s_chk_0",
+        "s_call_val:",
+        "  %s_r_val = call i64 @llvmir_aot_closure_val(ptr %vm, ptr %s_cip, ptr %s_sp, ptr %bfp, i32 %s_na, i32 %s_ndep)",
+        "  br label %s_after",
+        "s_chk_0:",
+        "  %s_is0 = icmp eq i32 %s_na, 0",
+        "  br i1 %s_is0, label %s_call_0, label %s_call_n",
+        "s_call_0:",
+        "  %s_r_0 = call i64 @llvmir_aot_send_0(ptr %vm, ptr %s_cip, ptr %s_sp, ptr %bfp, i64 %s_sel, i32 %s_ndep)",
+        "  br label %s_after",
+        "s_call_n:",
+        "  %s_na64 = zext i32 %s_na to i64",
+        "  %s_na_sh = shl nuw nsw i64 %s_na64, 8",
+        "  %s_nd64 = zext i32 %s_ndep to i64",
+        "  %s_meta = or i64 %s_na_sh, %s_nd64",
+        "  %s_r_n = call i64 @llvmir_aot_send_tag(ptr %vm, ptr %s_cip, ptr %s_sp, ptr %bfp, i64 %s_sel, i64 %s_meta)",
+        "  br label %s_after",
+        "s_after:",
+        "  %snd_res = phi i64 [ %s_r_val, %s_call_val ], [ %s_r_0, %s_call_0 ], [ %s_r_n, %s_call_n ]",
+        f"  %s_bail = icmp eq i64 %snd_res, {AOT_BAILOUT_SENTINEL}",
+        "  br i1 %s_bail, label %ret_bail, label %s_reload, !prof !1",
+        "s_reload:",
+        # GC-safe reload of cb, br, and surviving stack slots [0 .. d - s_na - 2]
+        "  %cb_rl = load i64, ptr %f24, align 8",
+        "  %br_rl = load i64, ptr %sp1, align 8",
+        "  %s_d_after = sub nsw i32 %d, %s_na",
+        "  %s_surv = add nsw i32 %s_d_after, -1",
+        "  %s_has_surv = icmp sgt i32 %s_surv, 0",
+        "  br i1 %s_has_surv, label %s_rloop, label %s_rdone",
+        "s_rloop:",
+        "  %ri = phi i32 [ 0, %s_reload ], [ %ri1, %s_rloop ]",
+        "  %ri64 = zext i32 %ri to i64",
+        "  %ri_m1 = sub nsw i64 -1, %ri64",
+        "  %rsp_p = getelementptr inbounds i64, ptr %sp_base, i64 %ri_m1",
+        "  %rsv = load i64, ptr %rsp_p, align 8",
+        "  %rep = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %ri64",
+        "  store i64 %rsv, ptr %rep, align 8",
+        "  %ri1 = add nuw nsw i32 %ri, 1",
+        "  %r_done = icmp eq i32 %ri1, %s_surv",
+        "  br i1 %r_done, label %s_rdone, label %s_rloop",
+        "s_rdone:",
+        "  %s_surv64 = zext i32 %s_surv to i64",
+        "  %s_res_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %s_surv64",
+        "  store i64 %snd_res, ptr %s_res_p, align 8",
+        "  %pc_s = add nuw nsw i32 %pc, %s_step",
+        "  br label %next_op",
+
+        # Join point to next bytecode
+        "next_op:",
+        "  %cb_next = phi i64 [ %cb, %do_push_ok ], [ %cb, %op_nop ], [ %cb, %bin_store ], [ %cb, %px_ld ], [ %cb, %op_pop ], [ %cb, %sj_uncond ], [ %cb, %op_jump_u8 ], [ %cb, %ju_back ], [ %cb, %jcond_ok ], [ %cb, %siv_st ], [ %cb, %stmp_do ], [ %cb, %srt_st ], [ %cb, %op_ext_a ], [ %cb, %op_ext_b ], [ %cb_rl, %s_rdone ]",
+        "  %br_next = phi i64 [ %br, %do_push_ok ], [ %br, %op_nop ], [ %br, %bin_store ], [ %br, %px_ld ], [ %br, %op_pop ], [ %br, %sj_uncond ], [ %br, %op_jump_u8 ], [ %br, %ju_back ], [ %br, %jcond_ok ], [ %br, %siv_st ], [ %br, %stmp_do ], [ %br, %srt_st ], [ %br, %op_ext_a ], [ %br, %op_ext_b ], [ %br_rl, %s_rdone ]",
+        "  %pc_next = phi i32 [ %pc_p1, %do_push_ok ], [ %pc_nop, %op_nop ], [ %pc_bin, %bin_store ], [ %pc_px, %px_ld ], [ %pc_pop, %op_pop ], [ %pc_sju, %sj_uncond ], [ %pc_ju_tgt, %op_jump_u8 ], [ %pc_ju_tgt, %ju_back ], [ %pc_jc, %jcond_ok ], [ %pc_siv, %siv_st ], [ %pc_stmp, %stmp_do ], [ %pc_srt, %srt_st ], [ %pc_ea, %op_ext_a ], [ %pc_eb, %op_ext_b ], [ %pc_s, %s_rdone ]",
+        "  %d_next = phi i32 [ %d_p1, %do_push_ok ], [ %d, %op_nop ], [ %d_bin, %bin_store ], [ %d, %px_ld ], [ %d_pop, %op_pop ], [ %d, %sj_uncond ], [ %d, %op_jump_u8 ], [ %d, %ju_back ], [ %j_d1, %jcond_ok ], [ %d_siv, %siv_st ], [ %d_stmp, %stmp_do ], [ %d_srt, %srt_st ], [ %d, %op_ext_a ], [ %d, %op_ext_b ], [ %s_d_after, %s_rdone ]",
+        "  %ext_a_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %op_jump_u8 ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %ea_new, %op_ext_a ], [ %ext_a, %op_ext_b ], [ 0, %s_rdone ]",
+        "  %ext_b_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %op_jump_u8 ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %ext_b, %op_ext_a ], [ %eb_new, %op_ext_b ], [ 0, %s_rdone ]",
+        "  %has_ext_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %op_jump_u8 ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %he_ea, %op_ext_a ], [ %he_eb, %op_ext_b ], [ 0, %s_rdone ]",
+        "  %op_start_next = phi i32 [ %pc_p1, %do_push_ok ], [ %pc_nop, %op_nop ], [ %pc_bin, %bin_store ], [ %pc_px, %px_ld ], [ %pc_pop, %op_pop ], [ %pc_sju, %sj_uncond ], [ %pc_ju_tgt, %op_jump_u8 ], [ %pc_ju_tgt, %ju_back ], [ %pc_jc, %jcond_ok ], [ %pc_siv, %siv_st ], [ %pc_stmp, %stmp_do ], [ %pc_srt, %srt_st ], [ %op_start, %op_ext_a ], [ %op_start, %op_ext_b ], [ %pc_s, %s_rdone ]",
+        "  br label %dispatch",
+
+        # Clean bailout to Pass 1 at `op_start` inside the real StackPage block frame!
+        "bail_generic:",
+        "  %bg_has_d = icmp ne i32 %d, 0",
+        "  br i1 %bg_has_d, label %bg_spill, label %bg_call",
+        "bg_spill:",
+        "  %bi = phi i32 [ 0, %bail_generic ], [ %bi1, %bg_spill ]",
+        "  %bi64 = zext i32 %bi to i64",
+        "  %bep = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %bi64",
+        "  %bv = load i64, ptr %bep, align 8",
+        "  %bi_m1 = sub nsw i64 -1, %bi64",
+        "  %bsp = getelementptr inbounds i64, ptr %sp_base, i64 %bi_m1",
+        "  store i64 %bv, ptr %bsp, align 8",
+        "  %bi1 = add nuw nsw i32 %bi, 1",
+        "  %bg_done = icmp eq i32 %bi1, %d",
+        "  br i1 %bg_done, label %bg_call, label %bg_spill",
+        "bg_call:",
+        "  %bg_d64 = zext i32 %d to i64",
+        "  %bg_negd = sub nsw i64 0, %bg_d64",
+        "  %bg_sp = getelementptr inbounds i64, ptr %sp_base, i64 %bg_negd",
+        "  %bg_off64 = zext i32 %op_start to i64",
+        "  %cb_ptr_b = inttoptr i64 %cb to ptr",
+        "  %bg_ip = getelementptr inbounds i8, ptr %cb_ptr_b, i64 %bg_off64",
+        "  call void @llvmir_aot_bail_generic(ptr %vm, ptr %bg_ip, ptr %bg_sp, ptr %bfp, i64 %cb)",
+        "  br label %ret_bail",
+        "ret_bail:",
+        f"  ret i64 {AOT_BAILOUT_SENTINEL}",
+        "}",
+    ])
+    return "\n".join(out)
+
+
+def emit_aot_leaf_block_helpers(target: str, address32: bool) -> str:
+    """Emit two tiny shared helpers for hoisted AOT block-loop inlining:
+      1. @llvmir_aot_scan_leaf(closure, nargs) -> bcs (>0 if verified pure forward leaf block, else 0)
+      2. @llvmir_aot_eval_leaf(vm, cb, br, t0, t1, t2, t3, bcs) -> Oop result or AOT_DECLINE_SENTINEL (15)
+         ZERO StackPage frame push, ZERO stackLimit check, ZERO hasContext check!"""
+    ah = AddrHelper(address32)
+    is_wasm = target == "wasm64"
+    nw = "" if is_wasm else " nounwind"
+    out: List[str] = []
+
+    # ------------------------------------------------------------------
+    # 1. @llvmir_aot_scan_leaf(i64 %closure, i32 %nargs, i32 %pure_only) -> i32
+    #    pure_only != 0 rejects remote-temp stores (252, 253) so the loop is
+    #    100% side-effect-free and can cleanly roll back to pc_0_entry on
+    #    any decline, overflow, or heartbeat.
+    # ------------------------------------------------------------------
+    tg = TempGen("sl_")
+    out.extend([
+        "",
+        f"define internal i32 @llvmir_aot_scan_leaf(i64 %closure, i32 %nargs, i32 %pure_only) noinline{nw} {{",
+        "entry:",
+        "  %ct = and i64 %closure, 7",
+        "  %c_isp = icmp eq i64 %ct, 0",
+        "  br i1 %c_isp, label %chk_hdr, label %fail, !prof !0",
+        "chk_hdr:",
+    ])
+    cl_a = ah.oop_to_addr(out, tg, "%closure")
+    cl_h = ah.ld(out, tg, "i32", cl_a, 0, 4)
+    c_na = ah.ld(out, tg, "i64", cl_a, 24, 8)
+    ns8 = ah.ld(out, tg, "i8", cl_a, 7, 1)
+    cb0 = ah.ld(out, tg, "i64", cl_a, 16, 8)
+    br0 = ah.ld(out, tg, "i64", cl_a, 32, 8)
+    out.extend([
+        f"  %ci = and i32 {cl_h}, 4194303",
+        "  %is_fcl = icmp eq i32 %ci, 38",
+        "  %na64 = zext i32 %nargs to i64",
+        "  %exp_na0 = shl nuw nsw i64 %na64, 3",
+        "  %exp_na = or i64 %exp_na0, 1",
+        f"  %ok_na = icmp eq i64 {c_na}, %exp_na",
+        f"  %ns_z = zext i8 {ns8} to i32",
+        "  %ok_ns0 = icmp uge i32 %ns_z, 4",
+        "  %ok_ns1 = icmp ule i32 %ns_z, 6",
+        f"  %cb_t = and i64 {cb0}, 7",
+        "  %ok_cb0 = icmp eq i64 %cb_t, 0",
+        "  %a1 = and i1 %is_fcl, %ok_na",
+        "  %a2 = and i1 %ok_ns0, %ok_ns1",
+        "  %a3 = and i1 %a1, %a2",
+        "  %ok0 = and i1 %a3, %ok_cb0",
+        "  br i1 %ok0, label %chk_cb, label %fail, !prof !0",
+        "chk_cb:",
+    ])
+    cb_a = ah.oop_to_addr(out, tg, cb0)
+    cb_h = ah.ld(out, tg, "i32", cb_a, 0, 4)
+    cb_hd = ah.ld(out, tg, "i64", cb_a, 8, 8)
+    cb_ns8 = ah.ld(out, tg, "i8", cb_a, 7, 1)
+    out.extend([
+        f"  %cbf0 = lshr i32 {cb_h}, 24",
+        "  %cbf = and i32 %cbf0, 31",
+        "  %ok_cbf = icmp uge i32 %cbf, 24",
+        f"  %ok_sista = icmp slt i64 {cb_hd}, 0",
+        f"  %has_p = and i64 {cb_hd}, 524288",
+        "  %no_p = icmp eq i64 %has_p, 0",
+        f"  %nt0 = lshr i64 {cb_hd}, 21",
+        "  %nt64 = and i64 %nt0, 63",
+        "  %nt = trunc i64 %nt64 to i32",
+        "  %nc = sub nsw i32 %ns_z, 4",
+        "  %na_nc = add nuw nsw i32 %nargs, %nc",
+        "  %ok_nt0 = icmp ule i32 %na_nc, %nt",
+        "  %ok_nt1 = icmp ule i32 %nt, 4",
+        f"  %ok_cbns = icmp ne i8 {cb_ns8}, -1",
+        "  %b1 = and i1 %ok_cbf, %ok_sista",
+        "  %b2 = and i1 %no_p, %ok_nt0",
+        "  %b3 = and i1 %ok_nt1, %ok_cbns",
+        "  %b12 = and i1 %b1, %b2",
+        "  %ok1 = and i1 %b12, %b3",
+        "  br i1 %ok1, label %chk_br, label %fail, !prof !0",
+        "chk_br:",
+        f"  %br_t = and i64 {br0}, 7",
+        "  %br_isp = icmp eq i64 %br_t, 0",
+        "  br i1 %br_isp, label %chk_brf, label %scan_init",
+        "chk_brf:",
+    ])
+    br_a = ah.oop_to_addr(out, tg, br0)
+    br_h = ah.ld(out, tg, "i32", br_a, 0, 4)
+    out.extend([
+        f"  %br_fm = and i32 {br_h}, 4194295",
+        "  %br_fwd = icmp eq i32 %br_fm, 0",
+        "  br i1 %br_fwd, label %fail, label %scan_init, !prof !1",
+        "scan_init:",
+        f"  %cb_ns32 = zext i8 {cb_ns8} to i32",
+        "  %cb_b0 = shl nuw nsw i32 %cb_ns32, 3",
+        "  %cb_b1 = add nuw nsw i32 %cb_b0, 8",
+        "  %cb_pad = and i32 %cbf, 7",
+        "  %cb_len = sub nsw i32 %cb_b1, %cb_pad",
+        f"  %bcs64 = and i64 {cb_hd}, 262136",
+        "  %bcs0 = trunc i64 %bcs64 to i32",
+        "  %bcs = add nuw nsw i32 %bcs0, 16",
+        "  %lim0 = add nuw nsw i32 %bcs, 44",
+        "  %lim_lt = icmp ult i32 %lim0, %cb_len",
+        "  %scan_lim = select i1 %lim_lt, i32 %lim0, i32 %cb_len",
+        "  br label %scan_loop",
+        "scan_loop:",
+        "  %sp = phi i32 [ %bcs, %scan_init ], [ %sp_next, %scan_cont ]",
+        "  %maxt = phi i32 [ %bcs, %scan_init ], [ %maxt_next, %scan_cont ]",
+        "  %inb = icmp ult i32 %sp, %scan_lim",
+        "  br i1 %inb, label %scan_ld, label %fail",
+        "scan_ld:",
+    ])
+    sp_a = ah.add_i32(out, tg, cb_a, "%sp")
+    sop8 = ah.ld(out, tg, "i8", sp_a, 0, 1)
+    # Allowed leaf opcodes: 1-byte, 2-byte, 3-byte, short forward jumps, 2-byte forward jumps, 93/94 ret
+    sw_scan: List[str] = []
+    for k in list(range(0, 16)) + list(range(32, 82)) + [83, 95] + list(range(96, 105)) + [110, 111, 118, 120, 126, 127] + list(range(208, 217)):
+        sw_scan.append(f"    i32 {k}, label %ok_1")
+    for k in range(176, 200):
+        sw_scan.append(f"    i32 {k}, label %ok_sj")
+    for k in (228, 229, 232, 233, 242, 245):
+        sw_scan.append(f"    i32 {k}, label %ok_2")
+    for k in (237, 238, 239):
+        sw_scan.append(f"    i32 {k}, label %ok_j2")
+    sw_scan.append("    i32 251, label %ok_3")
+    sw_scan.append("    i32 252, label %ok_3_st")
+    sw_scan.append("    i32 253, label %ok_3_st")
+    out.extend([
+        f"  %sop = zext i8 {sop8} to i32",
+        "  switch i32 %sop, label %fail [",
+        *sw_scan,
+        "    i32 93, label %ok_ret",
+        "    i32 94, label %ok_ret",
+        "  ]",
+        "ok_1:",
+        "  %sp_1 = add nuw nsw i32 %sp, 1",
+        "  br label %scan_cont",
+        "ok_2:",
+        "  %sp_2 = add nuw nsw i32 %sp, 2",
+        "  br label %scan_cont",
+        "ok_3_st:",
+        "  %allow_st = icmp eq i32 %pure_only, 0",
+        "  %st_nxt_pc = add nuw nsw i32 %sp, 3",
+        "  %st_inb = icmp ult i32 %st_nxt_pc, %scan_lim",
+        "  %st_ok0 = and i1 %allow_st, %st_inb",
+        "  br i1 %st_ok0, label %ok_3_st_chk, label %fail",
+        "ok_3_st_chk:",
+    ])
+    st_nb = ah.ld(out, tg, "i8", sp_a, 3, 1)
+    out.extend([
+        # Atomic remote-temp store rule: ONLY allow 252/253 when immediately followed by
+        # 93 (returnNilFromBlock) or 94 (returnTopFromBlock) so NO fallible bytecode can
+        # ever decline AFTER a heap mutation and cause double side-effect execution!
+        f"  %st_nbz = zext i8 {st_nb} to i32",
+        "  %st_r93 = icmp eq i32 %st_nbz, 93",
+        "  %st_r94 = icmp eq i32 %st_nbz, 94",
+        "  %st_ret = or i1 %st_r93, %st_r94",
+        "  br i1 %st_ret, label %ok_3, label %fail",
+        "ok_3:",
+        "  %sp_3 = add nuw nsw i32 %sp, 3",
+        "  br label %scan_cont",
+        "ok_sj:",
+        "  %sj_o0 = and i32 %sop, 7",
+        "  %sj_o = add nuw nsw i32 %sj_o0, 2",
+        "  %sj_t = add nuw nsw i32 %sp, %sj_o",
+        "  %sp_sj = add nuw nsw i32 %sp, 1",
+        "  %sj_gt = icmp ugt i32 %sj_t, %maxt",
+        "  %mt_sj = select i1 %sj_gt, i32 %sj_t, i32 %maxt",
+        "  br label %scan_cont",
+        "ok_j2:",
+        "  %sp_j2 = add nuw nsw i32 %sp, 2",
+        "  %j2_inb = icmp ult i32 %sp_j2, %scan_lim",
+        "  br i1 %j2_inb, label %ok_j2_ld, label %fail",
+        "ok_j2_ld:",
+    ])
+    j2_b1 = ah.ld(out, tg, "i8", sp_a, 1, 1)
+    out.extend([
+        f"  %j2_o = zext i8 {j2_b1} to i32",
+        "  %j2_t = add nuw nsw i32 %sp_j2, %j2_o",
+        "  %j2_gt = icmp ugt i32 %j2_t, %maxt",
+        "  %mt_j2 = select i1 %j2_gt, i32 %j2_t, i32 %maxt",
+        "  br label %scan_cont",
+        "ok_ret:",
+        "  %done_r = icmp uge i32 %sp, %maxt",
+        "  br i1 %done_r, label %pass, label %ok_1",
+        "scan_cont:",
+        "  %sp_next = phi i32 [ %sp_1, %ok_1 ], [ %sp_2, %ok_2 ], [ %sp_3, %ok_3 ], [ %sp_sj, %ok_sj ], [ %sp_j2, %ok_j2_ld ]",
+        "  %maxt_next = phi i32 [ %maxt, %ok_1 ], [ %maxt, %ok_2 ], [ %maxt, %ok_3 ], [ %mt_sj, %ok_sj ], [ %mt_j2, %ok_j2_ld ]",
+        "  br label %scan_loop",
+        "pass:",
+        "  ret i32 %bcs",
+        "fail:",
+        "  ret i32 0",
+        "}",
+    ])
+
+    # ------------------------------------------------------------------
+    # 2. @llvmir_aot_eval_leaf(vm, cb, br, t0, t1, t2, t3, bcs) -> i64
+    #    Fast-paths the 2 dominant 1-line block patterns before a compact
+    #    zero-frame flat-switch loop over verified leaf bytecodes!
+    # ------------------------------------------------------------------
+    tg2 = TempGen("el_")
+    out.extend([
+        "",
+        f"define internal i64 @llvmir_aot_eval_leaf(ptr %vm, i64 %cb, i64 %br, i64 %t0_in, i64 %t1_in, i64 %t2_in, i64 %t3_in, i32 %bcs) noinline{nw} {{",
+        "entry:",
+    ])
+    cb2_a = ah.oop_to_addr(out, tg2, "%cb")
+    bc0_a = ah.add_i32(out, tg2, cb2_a, "%bcs")
+    # Pattern 1: [:acc :x | acc + x] -> [64, 65, 96, 94] = 0x5E604140 (LE)
+    w0 = ah.ld(out, tg2, "i32", bc0_a, 0, 1)
+    out.extend([
+        f"  %is_p1 = icmp eq i32 {w0}, 1583366464",
+        "  br i1 %is_p1, label %pat_add, label %chk_p2, !prof !0",
+        "pat_add:",
+        "  %p1_b = and i64 %t0_in, %t1_in",
+        "  %p1_s = and i64 %p1_b, 1",
+        "  %p1_ok = icmp ne i64 %p1_s, 0",
+        "  br i1 %p1_ok, label %pat_add_do, label %decline, !prof !0",
+        "pat_add_do:",
+        "  %p1_r0 = add i64 %t1_in, -1",
+        "  %p1_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %t0_in, i64 %p1_r0)",
+        "  %p1_res = extractvalue { i64, i1 } %p1_ov, 0",
+        "  %p1_fl = extractvalue { i64, i1 } %p1_ov, 1",
+        "  br i1 %p1_fl, label %decline, label %pat_add_ret, !prof !1",
+        "pat_add_ret:",
+        "  ret i64 %p1_res",
+        # Pattern 2: [:i | s := s + i] / [:k :v | s := s + v]
+        # [251, ri, ti, 64/65, 96, 252/253, ri, ti, 94/93]
+        "chk_p2:",
+        f"  %b0 = and i32 {w0}, 255",
+        "  %is_251 = icmp eq i32 %b0, 251",
+        "  br i1 %is_251, label %chk_p2_len, label %gen_init, !prof !0",
+        "chk_p2_len:",
+    ])
+    p2_cbh = ah.ld(out, tg2, "i32", cb2_a, 0, 4)
+    p2_cbns = ah.ld(out, tg2, "i8", cb2_a, 7, 1)
+    out.extend([
+        f"  %p2_ns32 = zext i8 {p2_cbns} to i32",
+        "  %p2_b0len = shl nuw nsw i32 %p2_ns32, 3",
+        "  %p2_b1len = add nuw nsw i32 %p2_b0len, 8",
+        f"  %p2_f0 = lshr i32 {p2_cbh}, 24",
+        "  %p2_pad = and i32 %p2_f0, 7",
+        "  %p2_cblen = sub nsw i32 %p2_b1len, %p2_pad",
+        "  %p2_end = add nuw nsw i32 %bcs, 9",
+        "  %p2_lenok = icmp ule i32 %p2_end, %p2_cblen",
+        "  br i1 %p2_lenok, label %chk_p2b, label %gen_init, !prof !0",
+        "chk_p2b:",
+    ])
+    p2_b4 = ah.ld(out, tg2, "i8", bc0_a, 4, 1)
+    p2_b5 = ah.ld(out, tg2, "i8", bc0_a, 5, 1)
+    p2_b6 = ah.ld(out, tg2, "i8", bc0_a, 6, 1)
+    p2_b7 = ah.ld(out, tg2, "i8", bc0_a, 7, 1)
+    p2_b8 = ah.ld(out, tg2, "i8", bc0_a, 8, 1)
+    out.extend([
+        f"  %p2_ri = lshr i32 {w0}, 8",
+        "  %p2_ri8 = and i32 %p2_ri, 255",
+        f"  %p2_ti = lshr i32 {w0}, 16",
+        "  %p2_ti8 = and i32 %p2_ti, 255",
+        f"  %p2_arg = lshr i32 {w0}, 24",
+        f"  %p2_b4z = zext i8 {p2_b4} to i32",
+        f"  %p2_b5z = zext i8 {p2_b5} to i32",
+        f"  %p2_b6z = zext i8 {p2_b6} to i32",
+        f"  %p2_b7z = zext i8 {p2_b7} to i32",
+        f"  %p2_b8z = zext i8 {p2_b8} to i32",
+        "  %p2_c1 = icmp eq i32 %p2_b4z, 96",
+        "  %p2_c2a = icmp eq i32 %p2_b5z, 252",
+        "  %p2_c2b = icmp eq i32 %p2_b5z, 253",
+        "  %p2_c2 = or i1 %p2_c2a, %p2_c2b",
+        "  %p2_c3 = icmp eq i32 %p2_b6z, %p2_ri8",
+        "  %p2_c4 = icmp eq i32 %p2_b7z, %p2_ti8",
+        "  %p2_c5a = icmp eq i32 %p2_b8z, 94",
+        "  %p2_c5b = icmp eq i32 %p2_b8z, 93",
+        "  %p2_c5 = or i1 %p2_c5a, %p2_c5b",
+        "  %p2_c6a = icmp eq i32 %p2_arg, 64",
+        "  %p2_c6b = icmp eq i32 %p2_arg, 65",
+        "  %p2_c6 = or i1 %p2_c6a, %p2_c6b",
+        "  %p2_c7a = icmp eq i32 %p2_ti8, 1",
+        "  %p2_c7b = icmp eq i32 %p2_ti8, 2",
+        "  %p2_c7 = or i1 %p2_c7a, %p2_c7b",
+        "  %p2_m1 = and i1 %p2_c1, %p2_c2",
+        "  %p2_m2 = and i1 %p2_c3, %p2_c4",
+        "  %p2_m3 = and i1 %p2_c5, %p2_c6",
+        "  %p2_m12 = and i1 %p2_m1, %p2_m2",
+        "  %p2_m37 = and i1 %p2_m3, %p2_c7",
+        "  %p2_ok = and i1 %p2_m12, %p2_m37",
+        "  br i1 %p2_ok, label %pat_accum, label %gen_init, !prof !0",
+        "pat_accum:",
+        "  %p2_tv = select i1 %p2_c7a, i64 %t1_in, i64 %t2_in",
+        "  %p2_av = select i1 %p2_c6a, i64 %t0_in, i64 %t1_in",
+        "  %p2_ri64 = zext i32 %p2_ri8 to i64",
+        "  %p2_so0 = shl nuw nsw i64 %p2_ri64, 3",
+        "  %p2_so = add nuw nsw i64 %p2_so0, 8",
+    ])
+    p2_tva = ah.oop_to_addr(out, tg2, "%p2_tv")
+    p2_ep = ah.add_i64(out, tg2, p2_tva, "%p2_so")
+    p2_cur = ah.ld(out, tg2, "i64", p2_ep, 0, 8)
+    out.extend([
+        f"  %p2_both = and i64 {p2_cur}, %p2_av",
+        "  %p2_smi = and i64 %p2_both, 1",
+        "  %p2_sok = icmp ne i64 %p2_smi, 0",
+        "  br i1 %p2_sok, label %pat_accum_add, label %decline, !prof !0",
+        "pat_accum_add:",
+        "  %p2_a0 = add i64 %p2_av, -1",
+        f"  %p2_ov = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {p2_cur}, i64 %p2_a0)",
+        "  %p2_sum = extractvalue { i64, i1 } %p2_ov, 0",
+        "  %p2_fl = extractvalue { i64, i1 } %p2_ov, 1",
+        "  br i1 %p2_fl, label %decline, label %pat_accum_st, !prof !1",
+        "pat_accum_st:",
+    ])
+    ah.st(out, tg2, "i64", "%p2_sum", p2_ep, 0, 8)
+    p2_nil_p = tg2.next("np")
+    p2_nil = tg2.next("nv")
+    out.extend([
+        f"  {p2_nil_p} = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}",
+        f"  {p2_nil} = load i64, ptr {p2_nil_p}, align 8",
+        f"  %p2_rv = select i1 %p2_c5b, i64 {p2_nil}, i64 %p2_sum",
+        "  ret i64 %p2_rv",
+
+        # General zero-frame leaf interpreter (all verified forward leaf bytecodes!)
+        "gen_init:",
+        "  %estk = alloca [8 x i64], align 8",
+        "  %ltmp = alloca [4 x i64], align 8",
+        "  %lt0 = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i64 0",
+        "  store i64 %t0_in, ptr %lt0, align 8",
+        "  %lt1 = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i64 1",
+        "  store i64 %t1_in, ptr %lt1, align 8",
+        "  %lt2 = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i64 2",
+        "  store i64 %t2_in, ptr %lt2, align 8",
+        "  %lt3 = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i64 3",
+        "  store i64 %t3_in, ptr %lt3, align 8",
+        f"  %gn_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}",
+        "  %g_nil = load i64, ptr %gn_p, align 8",
+        f"  %gt_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_TRUE}",
+        "  %g_true = load i64, ptr %gt_p, align 8",
+        f"  %gf_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_FALSE}",
+        "  %g_false = load i64, ptr %gf_p, align 8",
+        "  br label %g_disp",
+        "g_disp:",
+        "  %pc = phi i32 [ %bcs, %gen_init ], [ %pc_n, %g_next ]",
+        "  %d = phi i32 [ 0, %gen_init ], [ %d_n, %g_next ]",
+    ])
+    gbc_a = ah.add_i32(out, tg2, cb2_a, "%pc")
+    gop8 = ah.ld(out, tg2, "i8", gbc_a, 0, 1)
+    sw_g: List[str] = []
+    for k in range(0, 16):
+        sw_g.append(f"    i32 {k}, label %g_ivar")
+    for k in range(32, 64):
+        sw_g.append(f"    i32 {k}, label %g_lit")
+    for k in range(64, 68):
+        sw_g.append(f"    i32 {k}, label %g_tmp")
+    for k in range(176, 184):
+        sw_g.append(f"    i32 {k}, label %g_sju")
+    for k in range(184, 200):
+        sw_g.append(f"    i32 {k}, label %g_sjc")
+    for k in range(208, 212):
+        sw_g.append(f"    i32 {k}, label %g_stmp")
+    out.extend([
+        f"  %gop = zext i8 {gop8} to i32",
+        "  switch i32 %gop, label %decline [",
+        *sw_g,
+        "    i32 76, label %g_rcvr",
+        "    i32 77, label %g_true_op",
+        "    i32 78, label %g_false_op",
+        "    i32 79, label %g_nil_op",
+        "    i32 80, label %g_zero",
+        "    i32 81, label %g_one",
+        "    i32 83, label %g_dup",
+        "    i32 93, label %g_retnil",
+        "    i32 94, label %g_rettop",
+        "    i32 95, label %g_nop",
+        "    i32 96, label %g_add",
+        "    i32 97, label %g_sub",
+        "    i32 98, label %g_cmp",
+        "    i32 99, label %g_cmp",
+        "    i32 100, label %g_cmp",
+        "    i32 101, label %g_cmp",
+        "    i32 102, label %g_cmp",
+        "    i32 103, label %g_cmp",
+        "    i32 104, label %g_mul",
+        "    i32 110, label %g_band",
+        "    i32 111, label %g_bor",
+        "    i32 118, label %g_id",
+        "    i32 120, label %g_id",
+        "    i32 126, label %g_pxy",
+        "    i32 127, label %g_pxy",
+        "    i32 216, label %g_pop",
+        "    i32 228, label %g_lit_u8",
+        "    i32 229, label %g_tmp_u8",
+        "    i32 232, label %g_int_u8",
+        "    i32 233, label %g_chr_u8",
+        "    i32 237, label %g_ju8",
+        "    i32 238, label %g_jcu8",
+        "    i32 239, label %g_jcu8",
+        "    i32 242, label %g_stmp_u8",
+        "    i32 245, label %g_stmp_u8",
+        "    i32 251, label %g_rt_ld",
+        "    i32 252, label %g_rt_st",
+        "    i32 253, label %g_rt_st",
+        "  ]",
+        "g_push:",
+        "  %gpv = phi i64 [ %br, %g_rcvr ], [ %g_true, %g_true_op ], [ %g_false, %g_false_op ], [ %g_nil, %g_nil_op ], [ 1, %g_zero ], [ 9, %g_one ], [ %gdv, %g_dup ], [ %giv_v, %g_ivar_ok ], [ %glit_v, %g_lit_do ], [ %gt_v, %g_tmp_do ], [ %gint_v, %g_int_u8 ], [ %gchr_v, %g_chr_u8 ], [ %grt_v, %g_rt_ld_ok ]",
+        "  %gpst = phi i32 [ 1, %g_rcvr ], [ 1, %g_true_op ], [ 1, %g_false_op ], [ 1, %g_nil_op ], [ 1, %g_zero ], [ 1, %g_one ], [ 1, %g_dup ], [ 1, %g_ivar_ok ], [ %glit_st, %g_lit_do ], [ %gt_st, %g_tmp_do ], [ 2, %g_int_u8 ], [ 2, %g_chr_u8 ], [ 3, %g_rt_ld_ok ]",
+        "  %gd_ov = icmp uge i32 %d, 8",
+        "  br i1 %gd_ov, label %decline, label %g_push_ok, !prof !1",
+        "g_push_ok:",
+        "  %gep = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %d",
+        "  store i64 %gpv, ptr %gep, align 8",
+        "  %d_gp = add nuw nsw i32 %d, 1",
+        "  %pc_gp = add nuw nsw i32 %pc, %gpst",
+        "  br label %g_next",
+        "g_rcvr:",
+        "  br label %g_push",
+        "g_true_op:",
+        "  br label %g_push",
+        "g_false_op:",
+        "  br label %g_push",
+        "g_nil_op:",
+        "  br label %g_push",
+        "g_zero:",
+        "  br label %g_push",
+        "g_one:",
+        "  br label %g_push",
+        "g_dup:",
+        "  %gd_i = add nsw i32 %d, -1",
+        "  %gd_p = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gd_i",
+        "  %gdv = load i64, ptr %gd_p, align 8",
+        "  br label %g_push",
+        "g_ivar:",
+        "  %giv_le2 = icmp ule i32 %gop, 2",
+        "  br i1 %giv_le2, label %g_ivar_ctx, label %g_ivar_ok",
+        "g_ivar_ctx:",
+    ])
+    gbr_a = ah.oop_to_addr(out, tg2, "%br")
+    gbr_h = ah.ld(out, tg2, "i32", gbr_a, 0, 4)
+    out.extend([
+        f"  %gbr_ci = and i32 {gbr_h}, 4194303",
+        "  %gbr_ctx = icmp eq i32 %gbr_ci, 36",
+        "  br i1 %gbr_ctx, label %decline, label %g_ivar_ok, !prof !1",
+        "g_ivar_ok:",
+        "  %giv_i64 = zext i32 %gop to i64",
+        "  %giv_o0 = shl nuw nsw i64 %giv_i64, 3",
+        "  %giv_o = add nuw nsw i64 %giv_o0, 8",
+    ])
+    gbr_a2 = ah.oop_to_addr(out, tg2, "%br")
+    giv_p = ah.add_i64(out, tg2, gbr_a2, "%giv_o")
+    ah.ld(out, tg2, "i64", giv_p, 0, 8, dst="%giv_v")
+    out.extend([
+        "  br label %g_push",
+        "g_lit:",
+        "  %gl0 = sub nsw i32 %gop, 32",
+        "  br label %g_lit_do",
+        "g_lit_u8:",
+    ])
+    gl_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gl_u = zext i8 {gl_b1} to i32",
+        "  br label %g_lit_do",
+        "g_lit_do:",
+        "  %gl_i = phi i32 [ %gl0, %g_lit ], [ %gl_u, %g_lit_u8 ]",
+        "  %glit_st = phi i32 [ 1, %g_lit ], [ 2, %g_lit_u8 ]",
+        "  %gl_i64 = zext i32 %gl_i to i64",
+        "  %gl_o0 = shl nuw nsw i64 %gl_i64, 3",
+        "  %gl_o = add nuw nsw i64 %gl_o0, 16",
+    ])
+    gl_p = ah.add_i64(out, tg2, cb2_a, "%gl_o")
+    ah.ld(out, tg2, "i64", gl_p, 0, 8, dst="%glit_v")
+    out.extend([
+        "  br label %g_push",
+        "g_tmp:",
+        "  %gt0_ = sub nsw i32 %gop, 64",
+        "  br label %g_tmp_do",
+        "g_tmp_u8:",
+    ])
+    gt_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gt_u = zext i8 {gt_b1} to i32",
+        "  %gt_ok = icmp ult i32 %gt_u, 4",
+        "  br i1 %gt_ok, label %g_tmp_do, label %decline",
+        "g_tmp_do:",
+        "  %gt_i = phi i32 [ %gt0_, %g_tmp ], [ %gt_u, %g_tmp_u8 ]",
+        "  %gt_st = phi i32 [ 1, %g_tmp ], [ 2, %g_tmp_u8 ]",
+        "  %gtp = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i32 %gt_i",
+        "  %gt_v = load i64, ptr %gtp, align 8",
+        "  br label %g_push",
+        "g_int_u8:",
+    ])
+    gi_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gi_64 = zext i8 {gi_b1} to i64",
+        "  %gi_sh = shl nuw nsw i64 %gi_64, 3",
+        "  %gint_v = or i64 %gi_sh, 1",
+        "  br label %g_push",
+        "g_chr_u8:",
+    ])
+    gc_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gc_64 = zext i8 {gc_b1} to i64",
+        "  %gc_sh = shl nuw nsw i64 %gc_64, 3",
+        "  %gchr_v = or i64 %gc_sh, 2",
+        "  br label %g_push",
+        "g_retnil:",
+        "  ret i64 %g_nil",
+        "g_rettop:",
+        "  %gr_i = add nsw i32 %d, -1",
+        "  %gr_p = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gr_i",
+        "  %gr_v = load i64, ptr %gr_p, align 8",
+        "  ret i64 %gr_v",
+        "g_nop:",
+        "  %pc_gnop = add nuw nsw i32 %pc, 1",
+        "  br label %g_next",
+        "g_add:",
+        "  %ga_d1 = add nsw i32 %d, -1",
+        "  %ga_d2 = add nsw i32 %d, -2",
+        "  %ga_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %ga_d1",
+        "  %ga_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %ga_d2",
+        "  %ga_r = load i64, ptr %ga_p1, align 8",
+        "  %ga_l = load i64, ptr %ga_p2, align 8",
+        "  %ga_b = and i64 %ga_l, %ga_r",
+        "  %ga_s = and i64 %ga_b, 1",
+        "  %ga_ok = icmp ne i64 %ga_s, 0",
+        "  br i1 %ga_ok, label %g_add_do, label %decline, !prof !0",
+        "g_add_do:",
+        "  %ga_r0 = add i64 %ga_r, -1",
+        "  %ga_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %ga_l, i64 %ga_r0)",
+        "  %ga_res = extractvalue { i64, i1 } %ga_ov, 0",
+        "  %ga_fl = extractvalue { i64, i1 } %ga_ov, 1",
+        "  br i1 %ga_fl, label %decline, label %g_bin, !prof !1",
+        "g_sub:",
+        "  %gs_d1 = add nsw i32 %d, -1",
+        "  %gs_d2 = add nsw i32 %d, -2",
+        "  %gs_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gs_d1",
+        "  %gs_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gs_d2",
+        "  %gs_r = load i64, ptr %gs_p1, align 8",
+        "  %gs_l = load i64, ptr %gs_p2, align 8",
+        "  %gs_b = and i64 %gs_l, %gs_r",
+        "  %gs_s = and i64 %gs_b, 1",
+        "  %gs_ok = icmp ne i64 %gs_s, 0",
+        "  br i1 %gs_ok, label %g_sub_do, label %decline, !prof !0",
+        "g_sub_do:",
+        "  %gs_r0 = add i64 %gs_r, -1",
+        "  %gs_ov = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %gs_l, i64 %gs_r0)",
+        "  %gs_res = extractvalue { i64, i1 } %gs_ov, 0",
+        "  %gs_fl = extractvalue { i64, i1 } %gs_ov, 1",
+        "  br i1 %gs_fl, label %decline, label %g_bin, !prof !1",
+        "g_mul:",
+        "  %gm_d1 = add nsw i32 %d, -1",
+        "  %gm_d2 = add nsw i32 %d, -2",
+        "  %gm_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gm_d1",
+        "  %gm_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gm_d2",
+        "  %gm_r = load i64, ptr %gm_p1, align 8",
+        "  %gm_l = load i64, ptr %gm_p2, align 8",
+        "  %gm_b = and i64 %gm_l, %gm_r",
+        "  %gm_s = and i64 %gm_b, 1",
+        "  %gm_ok = icmp ne i64 %gm_s, 0",
+        "  br i1 %gm_ok, label %g_mul_do, label %decline, !prof !0",
+        "g_mul_do:",
+        "  %gm_lv = ashr i64 %gm_l, 3",
+        "  %gm_rv = ashr i64 %gm_r, 3",
+        "  %gm_ov = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %gm_lv, i64 %gm_rv)",
+        "  %gm_p = extractvalue { i64, i1 } %gm_ov, 0",
+        "  %gm_f0 = extractvalue { i64, i1 } %gm_ov, 1",
+        "  %gm_hi = ashr i64 %gm_p, 60",
+        "  %gm_hi1 = add i64 %gm_hi, 1",
+        "  %gm_f1 = icmp ugt i64 %gm_hi1, 1",
+        "  %gm_fl = or i1 %gm_f0, %gm_f1",
+        "  %gm_sh = shl i64 %gm_p, 3",
+        "  %gm_res = or i64 %gm_sh, 1",
+        "  br i1 %gm_fl, label %decline, label %g_bin, !prof !1",
+        "g_band:",
+        "  %gba_d1 = add nsw i32 %d, -1",
+        "  %gba_d2 = add nsw i32 %d, -2",
+        "  %gba_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gba_d1",
+        "  %gba_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gba_d2",
+        "  %gba_r = load i64, ptr %gba_p1, align 8",
+        "  %gba_l = load i64, ptr %gba_p2, align 8",
+        "  %gba_res = and i64 %gba_l, %gba_r",
+        "  %gba_s = and i64 %gba_res, 1",
+        "  %gba_ok = icmp ne i64 %gba_s, 0",
+        "  br i1 %gba_ok, label %g_bin, label %decline, !prof !0",
+        "g_bor:",
+        "  %gbo_d1 = add nsw i32 %d, -1",
+        "  %gbo_d2 = add nsw i32 %d, -2",
+        "  %gbo_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gbo_d1",
+        "  %gbo_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gbo_d2",
+        "  %gbo_r = load i64, ptr %gbo_p1, align 8",
+        "  %gbo_l = load i64, ptr %gbo_p2, align 8",
+        "  %gbo_b = and i64 %gbo_l, %gbo_r",
+        "  %gbo_s = and i64 %gbo_b, 1",
+        "  %gbo_ok = icmp ne i64 %gbo_s, 0",
+        "  %gbo_res = or i64 %gbo_l, %gbo_r",
+        "  br i1 %gbo_ok, label %g_bin, label %decline, !prof !0",
+        "g_cmp:",
+        "  %gc_d1 = add nsw i32 %d, -1",
+        "  %gc_d2 = add nsw i32 %d, -2",
+        "  %gc_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gc_d1",
+        "  %gc_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gc_d2",
+        "  %gc_r = load i64, ptr %gc_p1, align 8",
+        "  %gc_l = load i64, ptr %gc_p2, align 8",
+        "  %gc_b = and i64 %gc_l, %gc_r",
+        "  %gc_s = and i64 %gc_b, 1",
+        "  %gc_ok = icmp ne i64 %gc_s, 0",
+        "  br i1 %gc_ok, label %g_cmp_do, label %decline, !prof !0",
+        "g_cmp_do:",
+        "  %gc_lt = icmp slt i64 %gc_l, %gc_r",
+        "  %gc_gt = icmp sgt i64 %gc_l, %gc_r",
+        "  %gc_le = icmp sle i64 %gc_l, %gc_r",
+        "  %gc_ge = icmp sge i64 %gc_l, %gc_r",
+        "  %gc_eq = icmp eq i64 %gc_l, %gc_r",
+        "  %gc_ne = icmp ne i64 %gc_l, %gc_r",
+        "  %g98 = icmp eq i32 %gop, 98",
+        "  %g99 = icmp eq i32 %gop, 99",
+        "  %g100 = icmp eq i32 %gop, 100",
+        "  %g101 = icmp eq i32 %gop, 101",
+        "  %g102 = icmp eq i32 %gop, 102",
+        "  %gcb4 = select i1 %g102, i1 %gc_eq, i1 %gc_ne",
+        "  %gcb3 = select i1 %g101, i1 %gc_ge, i1 %gcb4",
+        "  %gcb2 = select i1 %g100, i1 %gc_le, i1 %gcb3",
+        "  %gcb1 = select i1 %g99, i1 %gc_gt, i1 %gcb2",
+        "  %gcb0 = select i1 %g98, i1 %gc_lt, i1 %gcb1",
+        "  %gc_res = select i1 %gcb0, i64 %g_true, i64 %g_false",
+        "  br label %g_bin",
+        "g_id:",
+        "  %gid_d1 = add nsw i32 %d, -1",
+        "  %gid_d2 = add nsw i32 %d, -2",
+        "  %gid_p1 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gid_d1",
+        "  %gid_p2 = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gid_d2",
+        "  %gid_r = load i64, ptr %gid_p1, align 8",
+        "  %gid_l = load i64, ptr %gid_p2, align 8",
+        "  %gid_lt = and i64 %gid_l, 7",
+        "  %gid_lp = icmp eq i64 %gid_lt, 0",
+        "  br i1 %gid_lp, label %g_id_lf, label %g_id_cr",
+        "g_id_lf:",
+    ])
+    gidl_a = ah.oop_to_addr(out, tg2, "%gid_l")
+    gidl_h = ah.ld(out, tg2, "i32", gidl_a, 0, 4)
+    out.extend([
+        f"  %gidl_fm = and i32 {gidl_h}, 4194295",
+        "  %gidl_is = icmp eq i32 %gidl_fm, 0",
+        "  br i1 %gidl_is, label %decline, label %g_id_cr, !prof !1",
+        "g_id_cr:",
+        "  %gid_rt = and i64 %gid_r, 7",
+        "  %gid_rp = icmp eq i64 %gid_rt, 0",
+        "  br i1 %gid_rp, label %g_id_rf, label %g_id_ev",
+        "g_id_rf:",
+    ])
+    gidr_a = ah.oop_to_addr(out, tg2, "%gid_r")
+    gidr_h = ah.ld(out, tg2, "i32", gidr_a, 0, 4)
+    out.extend([
+        f"  %gidr_fm = and i32 {gidr_h}, 4194295",
+        "  %gidr_is = icmp eq i32 %gidr_fm, 0",
+        "  br i1 %gidr_is, label %decline, label %g_id_ev, !prof !1",
+        "g_id_ev:",
+        "  %gid_eq = icmp eq i64 %gid_l, %gid_r",
+        "  %gid_ne = icmp eq i32 %gop, 120",
+        "  %gid_b = xor i1 %gid_eq, %gid_ne",
+        "  %gid_res = select i1 %gid_b, i64 %g_true, i64 %g_false",
+        "  br label %g_bin",
+        "g_bin:",
+        "  %gb_v = phi i64 [ %ga_res, %g_add_do ], [ %gs_res, %g_sub_do ], [ %gm_res, %g_mul_do ], [ %gba_res, %g_band ], [ %gbo_res, %g_bor ], [ %gc_res, %g_cmp_do ], [ %gid_res, %g_id_ev ]",
+        "  %gb_i = add nsw i32 %d, -2",
+        "  %gb_p = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gb_i",
+        "  store i64 %gb_v, ptr %gb_p, align 8",
+        "  %d_gb = add nsw i32 %d, -1",
+        "  %pc_gb = add nuw nsw i32 %pc, 1",
+        "  br label %g_next",
+        "g_pxy:",
+        "  %gpx_i = add nsw i32 %d, -1",
+        "  %gpx_p = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gpx_i",
+        "  %gpx_r = load i64, ptr %gpx_p, align 8",
+        "  %gpx_rt = and i64 %gpx_r, 7",
+        "  %gpx_rp = icmp eq i64 %gpx_rt, 0",
+        f"  %gpx_hp = getelementptr inbounds i8, ptr %vm, i64 {OFF_POINT_HDR}",
+        "  %gpx_hdr = load i64, ptr %gpx_hp, align 8",
+        "  %gpx_hok = icmp ne i64 %gpx_hdr, 0",
+        "  %gpx_ok0 = and i1 %gpx_rp, %gpx_hok",
+        "  br i1 %gpx_ok0, label %g_pxy_chk, label %decline, !prof !0",
+        "g_pxy_chk:",
+    ])
+    gpx_a = ah.oop_to_addr(out, tg2, "%gpx_r")
+    gpx_h = ah.ld(out, tg2, "i32", gpx_a, 0, 4)
+    out.extend([
+        f"  %gpx_rci = and i32 {gpx_h}, 4194303",
+        "  %gpx_h32 = trunc i64 %gpx_hdr to i32",
+        "  %gpx_pci = and i32 %gpx_h32, 4194303",
+        "  %gpx_m = icmp eq i32 %gpx_rci, %gpx_pci",
+        "  br i1 %gpx_m, label %g_pxy_ld, label %decline, !prof !0",
+        "g_pxy_ld:",
+        "  %gpx_isy = icmp eq i32 %gop, 127",
+        "  %gpx_off = select i1 %gpx_isy, i64 16, i64 8",
+    ])
+    gpx_ep = ah.add_i64(out, tg2, gpx_a, "%gpx_off")
+    gpx_v = ah.ld(out, tg2, "i64", gpx_ep, 0, 8)
+    out.extend([
+        f"  store i64 {gpx_v}, ptr %gpx_p, align 8",
+        "  %pc_gpx = add nuw nsw i32 %pc, 1",
+        "  br label %g_next",
+        "g_pop:",
+        "  %d_gpop = add nsw i32 %d, -1",
+        "  %pc_gpop = add nuw nsw i32 %pc, 1",
+        "  br label %g_next",
+        "g_sju:",
+        "  %gsju_o0 = and i32 %gop, 7",
+        "  %gsju_o = add nuw nsw i32 %gsju_o0, 2",
+        "  %pc_gsju = add nuw nsw i32 %pc, %gsju_o",
+        "  br label %g_next",
+        "g_ju8:",
+    ])
+    gju_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gju_o = zext i8 {gju_b1} to i32",
+        "  %gju_p2 = add nuw nsw i32 %pc, 2",
+        "  %pc_gju = add nuw nsw i32 %gju_p2, %gju_o",
+        "  br label %g_next",
+        "g_sjc:",
+        "  %gsjc_o0 = and i32 %gop, 7",
+        "  %gsjc_o = add nuw nsw i32 %gsjc_o0, 1",
+        "  %gsjc_f = icmp uge i32 %gop, 192",
+        "  br label %g_jcond",
+        "g_jcu8:",
+    ])
+    gjc_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gjc_o = zext i8 {gjc_b1} to i32",
+        "  %gjc_f = icmp eq i32 %gop, 239",
+        "  br label %g_jcond",
+        "g_jcond:",
+        "  %gj_o = phi i32 [ %gsjc_o, %g_sjc ], [ %gjc_o, %g_jcu8 ]",
+        "  %gj_st = phi i32 [ 1, %g_sjc ], [ 2, %g_jcu8 ]",
+        "  %gj_f = phi i1 [ %gsjc_f, %g_sjc ], [ %gjc_f, %g_jcu8 ]",
+        "  %gj_d1 = add nsw i32 %d, -1",
+        "  %gj_p = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gj_d1",
+        "  %gj_v = load i64, ptr %gj_p, align 8",
+        "  %gj_t = icmp eq i64 %gj_v, %g_true",
+        "  %gj_fv = icmp eq i64 %gj_v, %g_false",
+        "  %gj_b = or i1 %gj_t, %gj_fv",
+        "  br i1 %gj_b, label %g_jcond_ok, label %decline, !prof !0",
+        "g_jcond_ok:",
+        "  %gj_take = select i1 %gj_f, i1 %gj_fv, i1 %gj_t",
+        "  %gj_p0 = add nuw nsw i32 %pc, %gj_st",
+        "  %gj_p1 = add nuw nsw i32 %gj_p0, %gj_o",
+        "  %pc_gjc = select i1 %gj_take, i32 %gj_p1, i32 %gj_p0",
+        "  br label %g_next",
+        "g_stmp:",
+        "  %gst0 = sub nsw i32 %gop, 208",
+        "  br label %g_stmp_do",
+        "g_stmp_u8:",
+    ])
+    gst_b1 = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    out.extend([
+        f"  %gst_u = zext i8 {gst_b1} to i32",
+        "  %gst_ok = icmp ult i32 %gst_u, 4",
+        "  %gst_popu = icmp eq i32 %gop, 242",
+        "  br i1 %gst_ok, label %g_stmp_do, label %decline",
+        "g_stmp_do:",
+        "  %gst_i = phi i32 [ %gst0, %g_stmp ], [ %gst_u, %g_stmp_u8 ]",
+        "  %gst_st = phi i32 [ 1, %g_stmp ], [ 2, %g_stmp_u8 ]",
+        "  %gst_pop = phi i1 [ true, %g_stmp ], [ %gst_popu, %g_stmp_u8 ]",
+        "  %gst_d1 = add nsw i32 %d, -1",
+        "  %gst_vp = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gst_d1",
+        "  %gst_v = load i64, ptr %gst_vp, align 8",
+        "  %gst_tp = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i32 %gst_i",
+        "  store i64 %gst_v, ptr %gst_tp, align 8",
+        "  %d_gst = select i1 %gst_pop, i32 %gst_d1, i32 %d",
+        "  %pc_gst = add nuw nsw i32 %pc, %gst_st",
+        "  br label %g_next",
+        "g_rt_ld:",
+    ])
+    grt_ri = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    grt_ti = ah.ld(out, tg2, "i8", gbc_a, 2, 1)
+    out.extend([
+        f"  %grt_ti32 = zext i8 {grt_ti} to i32",
+        "  %grt_ok = icmp ult i32 %grt_ti32, 4",
+        "  br i1 %grt_ok, label %g_rt_ld_ok, label %decline",
+        "g_rt_ld_ok:",
+        "  %grt_tp = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i32 %grt_ti32",
+        "  %grt_tv = load i64, ptr %grt_tp, align 8",
+        f"  %grt_ri64 = zext i8 {grt_ri} to i64",
+        "  %grt_so0 = shl nuw nsw i64 %grt_ri64, 3",
+        "  %grt_so = add nuw nsw i64 %grt_so0, 8",
+    ])
+    grt_a = ah.oop_to_addr(out, tg2, "%grt_tv")
+    grt_ep = ah.add_i64(out, tg2, grt_a, "%grt_so")
+    ah.ld(out, tg2, "i64", grt_ep, 0, 8, dst="%grt_v")
+    out.extend([
+        "  br label %g_push",
+        "g_rt_st:",
+    ])
+    gsrt_ri = ah.ld(out, tg2, "i8", gbc_a, 1, 1)
+    gsrt_ti = ah.ld(out, tg2, "i8", gbc_a, 2, 1)
+    out.extend([
+        f"  %gsrt_ti32 = zext i8 {gsrt_ti} to i32",
+        "  %gsrt_ok = icmp ult i32 %gsrt_ti32, 4",
+        "  br i1 %gsrt_ok, label %g_rt_st_chk, label %decline",
+        "g_rt_st_chk:",
+        "  %gsrt_d1 = add nsw i32 %d, -1",
+        "  %gsrt_vp = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gsrt_d1",
+        "  %gsrt_val = load i64, ptr %gsrt_vp, align 8",
+        "  %gsrt_tp = getelementptr inbounds [4 x i64], ptr %ltmp, i64 0, i32 %gsrt_ti32",
+        "  %gsrt_tv = load i64, ptr %gsrt_tp, align 8",
+        "  %gsrt_vt = and i64 %gsrt_val, 7",
+        "  %gsrt_vptr = icmp eq i64 %gsrt_vt, 0",
+        "  br i1 %gsrt_vptr, label %g_rt_st_wb, label %g_rt_st_do, !prof !1",
+        "g_rt_st_wb:",
+        f"  %gsrt_smp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPACE_MASK}",
+        "  %gsrt_sm = load i64, ptr %gsrt_smp, align 8",
+        f"  %gsrt_omp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OLD_MASK}",
+        "  %gsrt_om = load i64, ptr %gsrt_omp, align 8",
+        f"  %gsrt_psp = getelementptr inbounds i8, ptr %vm, i64 {OFF_PERM_START}",
+        "  %gsrt_ps = load i64, ptr %gsrt_psp, align 8",
+        "  %gsrt_rm = and i64 %gsrt_tv, %gsrt_sm",
+        "  %gsrt_old = icmp eq i64 %gsrt_rm, %gsrt_om",
+        "  %gsrt_perm = icmp uge i64 %gsrt_tv, %gsrt_ps",
+        "  %gsrt_need = or i1 %gsrt_old, %gsrt_perm",
+        "  br i1 %gsrt_need, label %decline, label %g_rt_st_do, !prof !1",
+        "g_rt_st_do:",
+        f"  %gsrt_ri64 = zext i8 {gsrt_ri} to i64",
+        "  %gsrt_so0 = shl nuw nsw i64 %gsrt_ri64, 3",
+        "  %gsrt_so = add nuw nsw i64 %gsrt_so0, 8",
+    ])
+    gsrt_a = ah.oop_to_addr(out, tg2, "%gsrt_tv")
+    gsrt_ep = ah.add_i64(out, tg2, gsrt_a, "%gsrt_so")
+    ah.st(out, tg2, "i64", "%gsrt_val", gsrt_ep, 0, 8)
+    out.extend([
+        "  %gsrt_pop = icmp eq i32 %gop, 253",
+        "  %d_gsrt = select i1 %gsrt_pop, i32 %gsrt_d1, i32 %d",
+        "  %pc_gsrt = add nuw nsw i32 %pc, 3",
+        "  br label %g_next",
+        "g_next:",
+        "  %pc_n = phi i32 [ %pc_gp, %g_push_ok ], [ %pc_gnop, %g_nop ], [ %pc_gb, %g_bin ], [ %pc_gpx, %g_pxy_ld ], [ %pc_gpop, %g_pop ], [ %pc_gsju, %g_sju ], [ %pc_gju, %g_ju8 ], [ %pc_gjc, %g_jcond_ok ], [ %pc_gst, %g_stmp_do ], [ %pc_gsrt, %g_rt_st_do ]",
+        "  %d_n = phi i32 [ %d_gp, %g_push_ok ], [ %d, %g_nop ], [ %d_gb, %g_bin ], [ %d, %g_pxy_ld ], [ %d_gpop, %g_pop ], [ %d, %g_sju ], [ %d, %g_ju8 ], [ %gj_d1, %g_jcond_ok ], [ %d_gst, %g_stmp_do ], [ %d_gsrt, %g_rt_st_do ]",
+        "  br label %g_disp",
+        "decline:",
+        f"  ret i64 {AOT_DECLINE_SENTINEL}",
+        "}",
+    ])
+    return "\n".join(out)
+
+
+def emit_aot_block_loop_entry_fast_path(
+    m: dict,
+    ah: AddrHelper,
+    is_wasm: bool,
+    tg: TempGen,
+    bc_start: int,
+    num_args: int,
+    num_temps: int,
+    bc: List[int],
+    rcvr0: str,
+    out: List[str],
+) -> Optional[str]:
+    """Emit Reflectivity-safe, hoisted-leaf-block AOT fast loop at normal_entry for:
+      - Number>>#to:do:
+      - SequenceableCollection>>#do:
+      - Collection>>#inject:into:
+      - Dictionary>>#associationsDo:
+      - Dictionary>>#keysAndValuesDo:
+    Returns the label to jump to from normal_entry (or None if not one of these methods)."""
+    name = m["name"]
+
+    def emit_load_closure_parts(blk_v: str, pfx: str) -> Tuple[str, str, str, str]:
+        ba = ah.oop_to_addr(out, tg, blk_v)
+        cb = ah.ld(out, tg, "i64", ba, 16, 8)
+        br = ah.ld(out, tg, "i64", ba, 32, 8)
+        ns8 = ah.ld(out, tg, "i8", ba, 7, 1)
+        out.extend([
+            f"  %{pfx}_h1 = icmp uge i8 {ns8}, 5",
+            f"  br i1 %{pfx}_h1, label %{pfx}_lc0, label %{pfx}_nc0",
+            f"{pfx}_lc0:",
+        ])
+        c0_v = ah.ld(out, tg, "i64", ba, 40, 8)
+        out.extend([
+            f"  %{pfx}_h2 = icmp uge i8 {ns8}, 6",
+            f"  br i1 %{pfx}_h2, label %{pfx}_lc1, label %{pfx}_nc1",
+            f"{pfx}_lc1:",
+        ])
+        c1_v = ah.ld(out, tg, "i64", ba, 48, 8)
+        out.extend([
+            f"  br label %{pfx}_nc1",
+            f"{pfx}_nc0:",
+            f"  br label %{pfx}_nc1",
+            f"{pfx}_nc1:",
+            f"  %{pfx}_c0 = phi i64 [ %vm_nil, %{pfx}_nc0 ], [ {c0_v}, %{pfx}_lc0 ], [ {c0_v}, %{pfx}_lc1 ]",
+            f"  %{pfx}_c1 = phi i64 [ %vm_nil, %{pfx}_nc0 ], [ %vm_nil, %{pfx}_lc0 ], [ {c1_v}, %{pfx}_lc1 ]",
+        ])
+        return cb, br, f"%{pfx}_c0", f"%{pfx}_c1"
+
+    def emit_pure_array_check(arr_v: str, pfx: str, fail_lbl: str, max_ns: Optional[int] = None) -> Tuple[str, str]:
+        out.extend([
+            f"  %{pfx}_at = and i64 {arr_v}, 7",
+            f"  %{pfx}_ap = icmp eq i64 %{pfx}_at, 0",
+            f"  br i1 %{pfx}_ap, label %{pfx}_ahdr, label %{fail_lbl}, !prof !0",
+            f"{pfx}_ahdr:",
+        ])
+        aa = ah.oop_to_addr(out, tg, arr_v)
+        ahdr = ah.ld(out, tg, "i32", aa, 0, 4)
+        ans8 = ah.ld(out, tg, "i8", aa, 7, 1)
+        out.extend([
+            f"  %{pfx}_am = and i32 {ahdr}, 524287999",
+            f"  %{pfx}_aok = icmp eq i32 %{pfx}_am, 33554483",
+            f"  br i1 %{pfx}_aok, label %{pfx}_ans, label %{fail_lbl}, !prof !0",
+            f"{pfx}_ans:",
+            f"  %{pfx}_aov = icmp eq i8 {ans8}, -1",
+            f"  br i1 %{pfx}_aov, label %{pfx}_aovb, label %{pfx}_asmb, !prof !1",
+            f"{pfx}_aovb:",
+        ])
+        aov_raw = ah.ld(out, tg, "i64", aa, -8, 8)
+        out.extend([
+            f"  %{pfx}_abig = and i64 {aov_raw}, 72057594037927935",
+            f"  br label %{pfx}_agot",
+            f"{pfx}_asmb:",
+            f"  %{pfx}_asm = zext i8 {ans8} to i64",
+            f"  br label %{pfx}_agot",
+            f"{pfx}_agot:",
+            f"  %{pfx}_ns = phi i64 [ %{pfx}_abig, %{pfx}_aovb ], [ %{pfx}_asm, %{pfx}_asmb ]",
+        ])
+        if max_ns is not None:
+            out.extend([
+                f"  %{pfx}_nsok = icmp ule i64 %{pfx}_ns, {max_ns}",
+                f"  br i1 %{pfx}_nsok, label %{pfx}_aok_go, label %{fail_lbl}, !prof !0",
+                f"{pfx}_aok_go:",
+            ])
+        return aa, f"%{pfx}_ns"
+
+    def emit_hb_check(pfx: str, due_lbl: str, ok_lbl: str) -> None:
+        if is_wasm:
+            out.extend([
+                f"  %{pfx}_hbc = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+                f"  %{pfx}_hbd = sub nsw i32 %{pfx}_hbc, 256",
+                f"  store i32 %{pfx}_hbd, ptr @ioHeartbeatPollCountdown, align 4",
+                f"  %{pfx}_hdue = icmp slt i32 %{pfx}_hbd, 0",
+                f"  %{pfx}_lim = load ptr, ptr %vm_limp, align 8",
+                f"  %{pfx}_ovf = icmp ult ptr %sp_in, %{pfx}_lim",
+                f"  %{pfx}_chk = or i1 %{pfx}_hdue, %{pfx}_ovf",
+                f"  br i1 %{pfx}_chk, label %{due_lbl}, label %{ok_lbl}, !prof !1",
+            ])
+        else:
+            out.extend([
+                f"  %{pfx}_lim = load volatile ptr, ptr %vm_limp, align 8",
+                f"  %{pfx}_chk = icmp ult ptr %sp_in, %{pfx}_lim",
+                f"  br i1 %{pfx}_chk, label %{due_lbl}, label %{ok_lbl}, !prof !1",
+            ])
+
+    def emit_sym_match(sym_v: str, target_bytes: bytes, pfx: str, fail_lbl: str, ok_lbl: str) -> None:
+        n = len(target_bytes)
+        out.extend([
+            f"  %{pfx}_t = and i64 {sym_v}, 7",
+            f"  %{pfx}_p = icmp eq i64 %{pfx}_t, 0",
+            f"  br i1 %{pfx}_p, label %{pfx}_hdr, label %{fail_lbl}, !prof !0",
+            f"{pfx}_hdr:",
+        ])
+        sa = ah.oop_to_addr(out, tg, sym_v)
+        sh = ah.ld(out, tg, "i32", sa, 0, 4)
+        sns = ah.ld(out, tg, "i8", sa, 7, 1)
+        out.extend([
+            f"  %{pfx}_f0 = lshr i32 {sh}, 24",
+            f"  %{pfx}_f = and i32 %{pfx}_f0, 31",
+            f"  %{pfx}_f1 = icmp uge i32 %{pfx}_f, 16",
+            f"  %{pfx}_f2 = icmp ule i32 %{pfx}_f, 23",
+            f"  %{pfx}_nsok = icmp ne i8 {sns}, -1",
+            f"  %{pfx}_ns32 = zext i8 {sns} to i32",
+            f"  %{pfx}_b0 = shl nuw nsw i32 %{pfx}_ns32, 3",
+            f"  %{pfx}_pad = and i32 %{pfx}_f, 7",
+            f"  %{pfx}_blen = sub nsw i32 %{pfx}_b0, %{pfx}_pad",
+            f"  %{pfx}_lok = icmp eq i32 %{pfx}_blen, {n}",
+            f"  %{pfx}_m0 = and i1 %{pfx}_f1, %{pfx}_f2",
+            f"  %{pfx}_m1 = and i1 %{pfx}_nsok, %{pfx}_lok",
+            f"  %{pfx}_hok = and i1 %{pfx}_m0, %{pfx}_m1",
+            f"  br i1 %{pfx}_hok, label %{pfx}_cmp, label %{fail_lbl}, !prof !0",
+            f"{pfx}_cmp:",
+        ])
+        if n == 3:
+            w0 = ah.ld(out, tg, "i16", sa, 8, 1)
+            b2 = ah.ld(out, tg, "i8", sa, 10, 1)
+            e0 = int.from_bytes(target_bytes[0:2], "little")
+            e2 = target_bytes[2]
+            out.extend([
+                f"  %{pfx}_c0 = icmp eq i16 {w0}, {e0}",
+                f"  %{pfx}_c1 = icmp eq i8 {b2}, {e2}",
+                f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
+                f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
+            ])
+        elif n == 12:
+            q0 = ah.ld(out, tg, "i64", sa, 8, 1)
+            w1 = ah.ld(out, tg, "i32", sa, 16, 1)
+            e0 = int.from_bytes(target_bytes[0:8], "little", signed=True)
+            e1 = int.from_bytes(target_bytes[8:12], "little", signed=True)
+            out.extend([
+                f"  %{pfx}_c0 = icmp eq i64 {q0}, {e0}",
+                f"  %{pfx}_c1 = icmp eq i32 {w1}, {e1}",
+                f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
+                f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
+            ])
+        elif n == 15:
+            q0 = ah.ld(out, tg, "i64", sa, 8, 1)
+            q1 = ah.ld(out, tg, "i64", sa, 15, 1)
+            e0 = int.from_bytes(target_bytes[0:8], "little", signed=True)
+            e1 = int.from_bytes(target_bytes[7:15], "little", signed=True)
+            out.extend([
+                f"  %{pfx}_c0 = icmp eq i64 {q0}, {e0}",
+                f"  %{pfx}_c1 = icmp eq i64 {q1}, {e1}",
+                f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
+                f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
+            ])
+
+    def emit_inner_cb_match(cb_v: str, exp_bytes: bytes, pfx: str, fail_lbl: str, ok_lbl: str) -> str:
+        n = len(exp_bytes)
+        out.extend([
+            f"  %{pfx}_t = and i64 {cb_v}, 7",
+            f"  %{pfx}_p = icmp eq i64 %{pfx}_t, 0",
+            f"  br i1 %{pfx}_p, label %{pfx}_hdr, label %{fail_lbl}, !prof !0",
+            f"{pfx}_hdr:",
+        ])
+        ca = ah.oop_to_addr(out, tg, cb_v)
+        ch = ah.ld(out, tg, "i32", ca, 0, 4)
+        cns = ah.ld(out, tg, "i8", ca, 7, 1)
+        chd = ah.ld(out, tg, "i64", ca, 8, 8)
+        out.extend([
+            f"  %{pfx}_f0 = lshr i32 {ch}, 24",
+            f"  %{pfx}_f = and i32 %{pfx}_f0, 31",
+            f"  %{pfx}_fok = icmp uge i32 %{pfx}_f, 24",
+            f"  %{pfx}_nsok = icmp ne i8 {cns}, -1",
+            f"  %{pfx}_ns32 = zext i8 {cns} to i32",
+            f"  %{pfx}_b0 = shl nuw nsw i32 %{pfx}_ns32, 3",
+            f"  %{pfx}_b1 = add nuw nsw i32 %{pfx}_b0, 8",
+            f"  %{pfx}_pad = and i32 %{pfx}_f, 7",
+            f"  %{pfx}_clen = sub nsw i32 %{pfx}_b1, %{pfx}_pad",
+            f"  %{pfx}_bcs64 = and i64 {chd}, 262136",
+            f"  %{pfx}_bcs0 = trunc i64 %{pfx}_bcs64 to i32",
+            f"  %{pfx}_bcs = add nuw nsw i32 %{pfx}_bcs0, 16",
+            f"  %{pfx}_blen = sub nsw i32 %{pfx}_clen, %{pfx}_bcs",
+            f"  %{pfx}_lok = icmp eq i32 %{pfx}_blen, {n}",
+            f"  %{pfx}_m0 = and i1 %{pfx}_fok, %{pfx}_nsok",
+            f"  %{pfx}_hok = and i1 %{pfx}_m0, %{pfx}_lok",
+            f"  br i1 %{pfx}_hok, label %{pfx}_cmp, label %{fail_lbl}, !prof !0",
+            f"{pfx}_cmp:",
+        ])
+        bc_a = ah.add_i32(out, tg, ca, f"%{pfx}_bcs")
+        if n == 10:
+            q0 = ah.ld(out, tg, "i64", bc_a, 0, 1)
+            h1 = ah.ld(out, tg, "i16", bc_a, 8, 1)
+            e0 = int.from_bytes(exp_bytes[0:8], "little", signed=True)
+            e1 = int.from_bytes(exp_bytes[8:10], "little", signed=True)
+            out.extend([
+                f"  %{pfx}_c0 = icmp eq i64 {q0}, {e0}",
+                f"  %{pfx}_c1 = icmp eq i16 {h1}, {e1}",
+                f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
+                f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
+            ])
+        elif n == 7:
+            w0 = ah.ld(out, tg, "i32", bc_a, 0, 1)
+            w1 = ah.ld(out, tg, "i32", bc_a, 3, 1)
+            e0 = int.from_bytes(exp_bytes[0:4], "little", signed=True)
+            e1 = int.from_bytes(exp_bytes[3:7], "little", signed=True)
+            out.extend([
+                f"  %{pfx}_c0 = icmp eq i32 {w0}, {e0}",
+                f"  %{pfx}_c1 = icmp eq i32 {w1}, {e1}",
+                f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
+                f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
+            ])
+        return ca
+
+    def emit_aot_events_call(pfx: str, pc_off: int, sp_expr: str, m_val: str, ok_lbl: str) -> None:
+        out.extend([
+            f"  %{pfx}_mp = inttoptr i64 {m_val} to ptr",
+            f"  %{pfx}_ip = getelementptr inbounds i8, ptr %{pfx}_mp, i64 {bc_start + pc_off}",
+            f"  %{pfx}_evr = call i32 @llvmir_rt_aot_events(ptr %vm, ptr %{pfx}_ip, ptr {sp_expr}, ptr %fp_in, i64 {m_val}, i32 {bc_start + pc_off})",
+            f"  %{pfx}_evok = icmp ne i32 %{pfx}_evr, 0",
+            f"  br i1 %{pfx}_evok, label %{ok_lbl}, label %{pfx}_ev_bail, !prof !0",
+            f"{pfx}_ev_bail:",
+            f"  ret i64 {AOT_BAILOUT_SENTINEL}",
+        ])
+
+    # 1. Number>>#to:do:
+    if name == "Number>>#to:do:" and num_args == 2 and num_temps == 3 and len(bc) >= 7 and bc[:7] == [76, 210, 66, 64, 100, 239, 12]:
+        out.append("  br label %fl_todo_chk")
+        out.extend([
+            "fl_todo_chk:",
+            f"  %ft_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+            "  %ft_ff = load i32, ptr %ft_ffp, align 4",
+            "  %ft_fok = and i32 %ft_ff, 2",
+            "  %ft_stop = load i64, ptr %tmp.0, align 8",
+            "  %ft_blk = load i64, ptr %tmp.1, align 8",
+            f"  %ft_both = and i64 {rcvr0}, %ft_stop",
+            "  %ft_smi = and i64 %ft_both, 1",
+            "  %ft_ok0 = icmp ne i32 %ft_fok, 0",
+            "  %ft_ok1 = icmp ne i64 %ft_smi, 0",
+            "  %ft_ok = and i1 %ft_ok0, %ft_ok1",
+            "  br i1 %ft_ok, label %fl_todo_scan, label %pc_0_entry, !prof !0",
+            "fl_todo_scan:",
+            "  %ft_bcs = call i32 @llvmir_aot_scan_leaf(i64 %ft_blk, i32 1, i32 0)",
+            "  %ft_bok = icmp ne i32 %ft_bcs, 0",
+            "  br i1 %ft_bok, label %fl_todo_prep, label %pc_0_entry, !prof !0",
+            "fl_todo_prep:",
+        ])
+        cb, br, c0, c1 = emit_load_closure_parts("%ft_blk", "ft")
+        # Check Pattern 2: [:i | s := s + i] -> [251, ri, ti(=1), 64, 96, 252/253, ri, ti(=1), 94/93]
+        ftp_cba = ah.oop_to_addr(out, tg, cb)
+        ftp_cbh = ah.ld(out, tg, "i32", ftp_cba, 0, 4)
+        ftp_cbns = ah.ld(out, tg, "i8", ftp_cba, 7, 1)
+        out.extend([
+            f"  %ftp_ns32 = zext i8 {ftp_cbns} to i32",
+            "  %ftp_bl0 = shl nuw nsw i32 %ftp_ns32, 3",
+            "  %ftp_bl1 = add nuw nsw i32 %ftp_bl0, 8",
+            f"  %ftp_cf0 = lshr i32 {ftp_cbh}, 24",
+            "  %ftp_cpad = and i32 %ftp_cf0, 7",
+            "  %ftp_cblen = sub nsw i32 %ftp_bl1, %ftp_cpad",
+            "  %ftp_end = add nuw nsw i32 %ft_bcs, 9",
+            "  %ftp_lenok = icmp ule i32 %ftp_end, %ftp_cblen",
+            f"  %ftp_hasiter = icmp sle i64 {rcvr0}, %ft_stop",
+            "  %ftp_preok = and i1 %ftp_lenok, %ftp_hasiter",
+            "  br i1 %ftp_preok, label %fl_todo_p2_chk, label %fl_todo_hdr, !prof !0",
+            "fl_todo_p2_chk:",
+        ])
+        ftp_bc0 = ah.add_i32(out, tg, ftp_cba, "%ft_bcs")
+        ftp_w0 = ah.ld(out, tg, "i32", ftp_bc0, 0, 1)
+        ftp_b4 = ah.ld(out, tg, "i8", ftp_bc0, 4, 1)
+        ftp_b5 = ah.ld(out, tg, "i8", ftp_bc0, 5, 1)
+        ftp_b6 = ah.ld(out, tg, "i8", ftp_bc0, 6, 1)
+        ftp_b7 = ah.ld(out, tg, "i8", ftp_bc0, 7, 1)
+        ftp_b8 = ah.ld(out, tg, "i8", ftp_bc0, 8, 1)
+        out.extend([
+            f"  %ftp_b0 = and i32 {ftp_w0}, 255",
+            f"  %ftp_ri0 = lshr i32 {ftp_w0}, 8",
+            "  %ftp_ri = and i32 %ftp_ri0, 255",
+            f"  %ftp_ti0 = lshr i32 {ftp_w0}, 16",
+            "  %ftp_ti = and i32 %ftp_ti0, 255",
+            f"  %ftp_arg = lshr i32 {ftp_w0}, 24",
+            f"  %ftp_b4z = zext i8 {ftp_b4} to i32",
+            f"  %ftp_b5z = zext i8 {ftp_b5} to i32",
+            f"  %ftp_b6z = zext i8 {ftp_b6} to i32",
+            f"  %ftp_b7z = zext i8 {ftp_b7} to i32",
+            f"  %ftp_b8z = zext i8 {ftp_b8} to i32",
+            "  %ftp_c0 = icmp eq i32 %ftp_b0, 251",
+            "  %ftp_c1 = icmp eq i32 %ftp_b4z, 96",
+            "  %ftp_c2a = icmp eq i32 %ftp_b5z, 252",
+            "  %ftp_c2b = icmp eq i32 %ftp_b5z, 253",
+            "  %ftp_c2 = or i1 %ftp_c2a, %ftp_c2b",
+            "  %ftp_c3 = icmp eq i32 %ftp_b6z, %ftp_ri",
+            "  %ftp_c4 = icmp eq i32 %ftp_b7z, 1",
+            "  %ftp_c5a = icmp eq i32 %ftp_b8z, 94",
+            "  %ftp_c5b = icmp eq i32 %ftp_b8z, 93",
+            "  %ftp_c5 = or i1 %ftp_c5a, %ftp_c5b",
+            "  %ftp_c6 = icmp eq i32 %ftp_arg, 64",
+            "  %ftp_c7 = icmp eq i32 %ftp_ti, 1",
+            f"  %ftp_tvt = and i64 {c0}, 7",
+            "  %ftp_tvp = icmp eq i64 %ftp_tvt, 0",
+            "  %ftp_m0 = and i1 %ftp_c0, %ftp_c1",
+            "  %ftp_m1 = and i1 %ftp_c2, %ftp_c3",
+            "  %ftp_m2 = and i1 %ftp_c4, %ftp_c5",
+            "  %ftp_m3 = and i1 %ftp_c6, %ftp_c7",
+            "  %ftp_m01 = and i1 %ftp_m0, %ftp_m1",
+            "  %ftp_m23 = and i1 %ftp_m2, %ftp_m3",
+            "  %ftp_m0123 = and i1 %ftp_m01, %ftp_m23",
+            "  %ftp_ok = and i1 %ftp_m0123, %ftp_tvp",
+            "  br i1 %ftp_ok, label %fl_todo_p2_init, label %fl_todo_hdr, !prof !0",
+            "fl_todo_p2_init:",
+            "  %ftp_ri64 = zext i32 %ftp_ri to i64",
+            "  %ftp_so0 = shl nuw nsw i64 %ftp_ri64, 3",
+            "  %ftp_so = add nuw nsw i64 %ftp_so0, 8",
+        ])
+        ftp_tva0 = ah.oop_to_addr(out, tg, c0)
+        ftp_sp0 = ah.add_i64(out, tg, ftp_tva0, "%ftp_so")
+        ftp_s0 = ah.ld(out, tg, "i64", ftp_sp0, 0, 8)
+        out.extend([
+            f"  %ftp_s0t = and i64 {ftp_s0}, 1",
+            "  %ftp_s0ok = icmp ne i64 %ftp_s0t, 0",
+            "  br i1 %ftp_s0ok, label %fl_todo_p2_hdr, label %fl_todo_hdr, !prof !0",
+            "fl_todo_p2_hdr:",
+            f"  %ftp_cur = phi i64 [ {rcvr0}, %fl_todo_p2_init ], [ %ftp_nxt, %fl_todo_p2_step ]",
+            f"  %ftp_acc = phi i64 [ {ftp_s0}, %fl_todo_p2_init ], [ %ftp_sum, %fl_todo_p2_step ]",
+            f"  %ftp_tv = phi i64 [ {c0}, %fl_todo_p2_init ], [ %ftp_tv_b, %fl_todo_p2_step ]",
+            "  %ftp_m = phi i64 [ %method_in, %fl_todo_p2_init ], [ %ftp_m_b, %fl_todo_p2_step ]",
+            "  %ftp_more = icmp sle i64 %ftp_cur, %ft_stop",
+            "  br i1 %ftp_more, label %fl_todo_p2_hb0, label %fl_todo_p2_done, !prof !0",
+            "fl_todo_p2_hb0:",
+            "  %ftp_m256 = and i64 %ftp_cur, 2040",
+            "  %ftp_do_hb = icmp eq i64 %ftp_m256, 0",
+            "  br i1 %ftp_do_hb, label %fl_todo_p2_hb, label %fl_todo_p2_body, !prof !1",
+            "fl_todo_p2_hb:",
+        ])
+        emit_hb_check("ftp", "fl_todo_p2_hb_call", "fl_todo_p2_body")
+        out.extend([
+            "fl_todo_p2_hb_call:",
+            # Commit accumulator to tempVec[ri] and spill tmp.2 = cur to StackPage before heartbeat!
+        ])
+        ftp_tva_hb = ah.oop_to_addr(out, tg, "%ftp_tv")
+        ftp_sp_hb = ah.add_i64(out, tg, ftp_tva_hb, "%ftp_so")
+        ah.st(out, tg, "i64", "%ftp_acc", ftp_sp_hb, 0, 8)
+        out.extend([
+            "  %ftp_t2p = getelementptr inbounds i8, ptr %fp_in, i64 -40",
+            "  store i64 %ftp_cur, ptr %ftp_t2p, align 8",
+        ])
+        emit_aot_events_call("ftp", 2, "%sp_in", "%ftp_m", "fl_todo_p2_hb_ok")
+        out.extend([
+            "fl_todo_p2_hb_ok:",
+            "  %ftp_mp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -8",
+            "  %ftp_m_rl = load i64, ptr %ftp_mp_rl, align 8",
+            "  store i64 %ftp_m_rl, ptr %method.slot, align 8",
+            "  %ftp_blkp_rl = getelementptr inbounds i8, ptr %fp_in, i64 16",
+            "  %ftp_blk_rl = load i64, ptr %ftp_blkp_rl, align 8",
+            "  store i64 %ftp_blk_rl, ptr %tmp.1, align 8",
+        ])
+        ftp_ba_rl = ah.oop_to_addr(out, tg, "%ftp_blk_rl")
+        ftp_tv_rl = ah.ld(out, tg, "i64", ftp_ba_rl, 40, 8)
+        out.extend([
+            "  br label %fl_todo_p2_body",
+            "fl_todo_p2_body:",
+            f"  %ftp_tv_b = phi i64 [ %ftp_tv, %fl_todo_p2_hb0 ], [ %ftp_tv, %fl_todo_p2_hb ], [ {ftp_tv_rl}, %fl_todo_p2_hb_ok ]",
+            "  %ftp_m_b = phi i64 [ %ftp_m, %fl_todo_p2_hb0 ], [ %ftp_m, %fl_todo_p2_hb ], [ %ftp_m_rl, %fl_todo_p2_hb_ok ]",
+            "  %ftp_cur0 = add i64 %ftp_cur, -1",
+            "  %ftp_sov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %ftp_acc, i64 %ftp_cur0)",
+            "  %ftp_sum = extractvalue { i64, i1 } %ftp_sov, 0",
+            "  %ftp_sfl = extractvalue { i64, i1 } %ftp_sov, 1",
+            "  br i1 %ftp_sfl, label %fl_todo_p2_ov, label %fl_todo_p2_step, !prof !1",
+            "fl_todo_p2_step:",
+            "  %ftp_iov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %ftp_cur, i64 8)",
+            "  %ftp_nxt = extractvalue { i64, i1 } %ftp_iov, 0",
+            "  %ftp_ifl = extractvalue { i64, i1 } %ftp_iov, 1",
+            "  br i1 %ftp_ifl, label %fl_todo_p2_iov, label %fl_todo_p2_hdr, !prof !1",
+            "fl_todo_p2_ov:",
+        ])
+        ftp_tva_ov = ah.oop_to_addr(out, tg, "%ftp_tv_b")
+        ftp_sp_ov = ah.add_i64(out, tg, ftp_tva_ov, "%ftp_so")
+        ah.st(out, tg, "i64", "%ftp_acc", ftp_sp_ov, 0, 8)
+        out.extend([
+            "  store i64 %ftp_cur, ptr %tmp.2, align 8",
+            "  br label %pc_2_entry",
+            "fl_todo_p2_iov:",
+        ])
+        ftp_tva_iov = ah.oop_to_addr(out, tg, "%ftp_tv_b")
+        ftp_sp_iov = ah.add_i64(out, tg, ftp_tva_iov, "%ftp_so")
+        ah.st(out, tg, "i64", "%ftp_sum", ftp_sp_iov, 0, 8)
+        out.extend([
+            "  store i64 %ftp_cur, ptr %tmp.2, align 8",
+            "  br label %pc_11_entry",
+            "fl_todo_p2_done:",
+        ])
+        ftp_tva_d = ah.oop_to_addr(out, tg, "%ftp_tv")
+        ftp_sp_d = ah.add_i64(out, tg, ftp_tva_d, "%ftp_so")
+        ah.st(out, tg, "i64", "%ftp_acc", ftp_sp_d, 0, 8)
+        out.extend([
+            f"  ret i64 {rcvr0}",
+
+            # General leaf-block loop for Number>>#to:do: (handles arbitrary leaf blocks!)
+            "fl_todo_hdr:",
+            f"  %ft_cur = phi i64 [ {rcvr0}, %ft_nc1 ], [ {rcvr0}, %fl_todo_p2_chk ], [ {rcvr0}, %fl_todo_p2_init ], [ %ft_nxt, %fl_todo_step ]",
+            f"  %ft_cb = phi i64 [ {cb}, %ft_nc1 ], [ {cb}, %fl_todo_p2_chk ], [ {cb}, %fl_todo_p2_init ], [ %ft_cb_b, %fl_todo_step ]",
+            f"  %ft_br = phi i64 [ {br}, %ft_nc1 ], [ {br}, %fl_todo_p2_chk ], [ {br}, %fl_todo_p2_init ], [ %ft_br_b, %fl_todo_step ]",
+            f"  %ft_c0v = phi i64 [ {c0}, %ft_nc1 ], [ {c0}, %fl_todo_p2_chk ], [ {c0}, %fl_todo_p2_init ], [ %ft_c0_b, %fl_todo_step ]",
+            f"  %ft_c1v = phi i64 [ {c1}, %ft_nc1 ], [ {c1}, %fl_todo_p2_chk ], [ {c1}, %fl_todo_p2_init ], [ %ft_c1_b, %fl_todo_step ]",
+            "  %ft_m = phi i64 [ %method_in, %ft_nc1 ], [ %method_in, %fl_todo_p2_chk ], [ %method_in, %fl_todo_p2_init ], [ %ft_m_b, %fl_todo_step ]",
+            "  %ft_more = icmp sle i64 %ft_cur, %ft_stop",
+            "  br i1 %ft_more, label %fl_todo_hb0, label %fl_todo_done, !prof !0",
+            "fl_todo_hb0:",
+            "  %ft_m256 = and i64 %ft_cur, 2040",
+            "  %ft_do_hb = icmp eq i64 %ft_m256, 0",
+            "  br i1 %ft_do_hb, label %fl_todo_hb, label %fl_todo_body, !prof !1",
+            "fl_todo_hb:",
+        ])
+        emit_hb_check("ft", "fl_todo_hb_call", "fl_todo_body")
+        out.extend([
+            "fl_todo_hb_call:",
+            "  %ft_t2p = getelementptr inbounds i8, ptr %fp_in, i64 -40",
+            "  store i64 %ft_cur, ptr %ft_t2p, align 8",
+        ])
+        emit_aot_events_call("ft", 2, "%sp_in", "%ft_m", "fl_todo_hb_ok")
+        out.extend([
+            "fl_todo_hb_ok:",
+            "  %ft_mp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -8",
+            "  %ft_m_rl = load i64, ptr %ft_mp_rl, align 8",
+            "  store i64 %ft_m_rl, ptr %method.slot, align 8",
+            "  %ft_blkp_rl = getelementptr inbounds i8, ptr %fp_in, i64 16",
+            "  %ft_blk_rl = load i64, ptr %ft_blkp_rl, align 8",
+            "  store i64 %ft_blk_rl, ptr %tmp.1, align 8",
+        ])
+        ft_cb_rl, ft_br_rl, ft_c0_rl, ft_c1_rl = emit_load_closure_parts("%ft_blk_rl", "ftrl")
+        out.extend([
+            "  br label %fl_todo_body",
+            "fl_todo_body:",
+            f"  %ft_cb_b = phi i64 [ %ft_cb, %fl_todo_hb0 ], [ %ft_cb, %fl_todo_hb ], [ {ft_cb_rl}, %ftrl_nc1 ]",
+            f"  %ft_br_b = phi i64 [ %ft_br, %fl_todo_hb0 ], [ %ft_br, %fl_todo_hb ], [ {ft_br_rl}, %ftrl_nc1 ]",
+            f"  %ft_c0_b = phi i64 [ %ft_c0v, %fl_todo_hb0 ], [ %ft_c0v, %fl_todo_hb ], [ {ft_c0_rl}, %ftrl_nc1 ]",
+            f"  %ft_c1_b = phi i64 [ %ft_c1v, %fl_todo_hb0 ], [ %ft_c1v, %fl_todo_hb ], [ {ft_c1_rl}, %ftrl_nc1 ]",
+            "  %ft_m_b = phi i64 [ %ft_m, %fl_todo_hb0 ], [ %ft_m, %fl_todo_hb ], [ %ft_m_rl, %ftrl_nc1 ]",
+            "  %ft_r = call i64 @llvmir_aot_eval_leaf(ptr %vm, i64 %ft_cb_b, i64 %ft_br_b, i64 %ft_cur, i64 %ft_c0_b, i64 %ft_c1_b, i64 %vm_nil, i32 %ft_bcs)",
+            f"  %ft_dec = icmp eq i64 %ft_r, {AOT_DECLINE_SENTINEL}",
+            "  br i1 %ft_dec, label %fl_todo_yield, label %fl_todo_step, !prof !1",
+            "fl_todo_step:",
+            "  %ft_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %ft_cur, i64 8)",
+            "  %ft_nxt = extractvalue { i64, i1 } %ft_ov, 0",
+            "  %ft_ofl = extractvalue { i64, i1 } %ft_ov, 1",
+            "  br i1 %ft_ofl, label %fl_todo_yield_ov, label %fl_todo_hdr, !prof !1",
+            "fl_todo_yield_ov:",
+            "  store i64 %ft_cur, ptr %tmp.2, align 8",
+            "  br label %pc_11_entry",
+            "fl_todo_yield:",
+            "  store i64 %ft_cur, ptr %tmp.2, align 8",
+            "  br label %pc_2_entry",
+            "fl_todo_done:",
+            f"  ret i64 {rcvr0}",
+        ])
+        return "fl_todo_chk"
+
+    # 2. SequenceableCollection>>#do:
+    if name == "SequenceableCollection>>#do:" and num_args == 1 and num_temps == 3 and len(bc) >= 7 and bc[:7] == [76, 114, 209, 81, 245, 2, 66]:
+        out.append("  br label %fl_do_chk")
+        out.extend([
+            "fl_do_chk:",
+            f"  %fd_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+            "  %fd_ff = load i32, ptr %fd_ffp, align 4",
+            "  %fd_fm = and i32 %fd_ff, 66",
+            "  %fd_fok = icmp eq i32 %fd_fm, 66",
+            "  br i1 %fd_fok, label %fl_do_arr, label %pc_0_entry, !prof !0",
+            "fl_do_arr:",
+        ])
+        aa, ns_v = emit_pure_array_check(rcvr0, "fd", "pc_0_entry")
+        out.extend([
+            "  %fd_blk = load i64, ptr %tmp.0, align 8",
+            "  %fd_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fd_blk, i32 1, i32 0)",
+            "  %fd_bok = icmp ne i32 %fd_bcs, 0",
+            "  br i1 %fd_bok, label %fl_do_prep, label %pc_0_entry, !prof !0",
+            "fl_do_prep:",
+        ])
+        cb, br, c0, c1 = emit_load_closure_parts("%fd_blk", "fd")
+        out.extend([
+            "  br label %fl_do_hdr",
+            "fl_do_hdr:",
+            "  %fd_i = phi i64 [ 0, %fd_nc1 ], [ %fd_i1, %fl_do_step ]",
+            f"  %fd_rcvr = phi i64 [ {rcvr0}, %fd_nc1 ], [ %fd_rcvr_b, %fl_do_step ]",
+            f"  %fd_cb = phi i64 [ {cb}, %fd_nc1 ], [ %fd_cb_b, %fl_do_step ]",
+            f"  %fd_br = phi i64 [ {br}, %fd_nc1 ], [ %fd_br_b, %fl_do_step ]",
+            f"  %fd_c0v = phi i64 [ {c0}, %fd_nc1 ], [ %fd_c0_b, %fl_do_step ]",
+            f"  %fd_c1v = phi i64 [ {c1}, %fd_nc1 ], [ %fd_c1_b, %fl_do_step ]",
+            "  %fd_m = phi i64 [ %method_in, %fd_nc1 ], [ %fd_m_b, %fl_do_step ]",
+            f"  %fd_more = icmp ult i64 %fd_i, {ns_v}",
+            "  br i1 %fd_more, label %fl_do_hb0, label %fl_do_done, !prof !0",
+            "fl_do_hb0:",
+            "  %fd_m256 = and i64 %fd_i, 255",
+            "  %fd_nz = icmp ne i64 %fd_i, 0",
+            "  %fd_z256 = icmp eq i64 %fd_m256, 0",
+            "  %fd_do_hb = and i1 %fd_nz, %fd_z256",
+            "  br i1 %fd_do_hb, label %fl_do_hb, label %fl_do_body, !prof !1",
+            "fl_do_hb:",
+        ])
+        emit_hb_check("fd", "fl_do_hb_call", "fl_do_body")
+        out.extend([
+            "fl_do_hb_call:",
+            f"  %fd_hb_nsh = shl i64 {ns_v}, 3",
+            "  %fd_hb_ns = or i64 %fd_hb_nsh, 1",
+            "  %fd_hb_t1p = getelementptr inbounds i8, ptr %fp_in, i64 -40",
+            "  store i64 %fd_hb_ns, ptr %fd_hb_t1p, align 8",
+            "  %fd_hb_ip1 = add nuw nsw i64 %fd_i, 1",
+            "  %fd_hb_ish = shl i64 %fd_hb_ip1, 3",
+            "  %fd_hb_ismi = or i64 %fd_hb_ish, 1",
+            "  %fd_hb_t2p = getelementptr inbounds i8, ptr %fp_in, i64 -48",
+            "  store i64 %fd_hb_ismi, ptr %fd_hb_t2p, align 8",
+            "  %fd_hb_sp = getelementptr inbounds i64, ptr %sp_in, i64 -1",
+            "  store i64 9, ptr %fd_hb_sp, align 8",
+        ])
+        emit_aot_events_call("fd", 6, "%fd_hb_sp", "%fd_m", "fl_do_hb_ok")
+        out.extend([
+            "fl_do_hb_ok:",
+            "  %fd_mp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -8",
+            "  %fd_m_rl = load i64, ptr %fd_mp_rl, align 8",
+            "  store i64 %fd_m_rl, ptr %method.slot, align 8",
+            "  %fd_rp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -32",
+            "  %fd_r_rl = load i64, ptr %fd_rp_rl, align 8",
+            "  store i64 %fd_r_rl, ptr %rcvr.slot, align 8",
+            "  %fd_bp_rl = getelementptr inbounds i8, ptr %fp_in, i64 16",
+            "  %fd_blk_rl = load i64, ptr %fd_bp_rl, align 8",
+            "  store i64 %fd_blk_rl, ptr %tmp.0, align 8",
+        ])
+        fd_cb_rl, fd_br_rl, fd_c0_rl, fd_c1_rl = emit_load_closure_parts("%fd_blk_rl", "fdrl")
+        out.extend([
+            "  br label %fl_do_body",
+            "fl_do_body:",
+            "  %fd_rcvr_b = phi i64 [ %fd_rcvr, %fl_do_hb0 ], [ %fd_rcvr, %fl_do_hb ], [ %fd_r_rl, %fdrl_nc1 ]",
+            f"  %fd_cb_b = phi i64 [ %fd_cb, %fl_do_hb0 ], [ %fd_cb, %fl_do_hb ], [ {fd_cb_rl}, %fdrl_nc1 ]",
+            f"  %fd_br_b = phi i64 [ %fd_br, %fl_do_hb0 ], [ %fd_br, %fl_do_hb ], [ {fd_br_rl}, %fdrl_nc1 ]",
+            f"  %fd_c0_b = phi i64 [ %fd_c0v, %fl_do_hb0 ], [ %fd_c0v, %fl_do_hb ], [ {fd_c0_rl}, %fdrl_nc1 ]",
+            f"  %fd_c1_b = phi i64 [ %fd_c1v, %fl_do_hb0 ], [ %fd_c1v, %fl_do_hb ], [ {fd_c1_rl}, %fdrl_nc1 ]",
+            "  %fd_m_b = phi i64 [ %fd_m, %fl_do_hb0 ], [ %fd_m, %fl_do_hb ], [ %fd_m_rl, %fdrl_nc1 ]",
+            "  %fd_eo0 = shl nuw nsw i64 %fd_i, 3",
+            "  %fd_eo = add nuw nsw i64 %fd_eo0, 8",
+        ])
+        fd_aa_b = ah.oop_to_addr(out, tg, "%fd_rcvr_b")
+        fd_ep = ah.add_i64(out, tg, fd_aa_b, "%fd_eo")
+        fd_el = ah.ld(out, tg, "i64", fd_ep, 0, 8)
+        out.extend([
+            f"  %fd_r = call i64 @llvmir_aot_eval_leaf(ptr %vm, i64 %fd_cb_b, i64 %fd_br_b, i64 {fd_el}, i64 %fd_c0_b, i64 %fd_c1_b, i64 %vm_nil, i32 %fd_bcs)",
+            f"  %fd_dec = icmp eq i64 %fd_r, {AOT_DECLINE_SENTINEL}",
+            "  br i1 %fd_dec, label %fl_do_yield, label %fl_do_step, !prof !1",
+            "fl_do_step:",
+            "  %fd_i1 = add nuw nsw i64 %fd_i, 1",
+            "  br label %fl_do_hdr",
+            "fl_do_yield:",
+            "  store i64 9, ptr %stk.0, align 8",
+            f"  %fd_ns_sh = shl i64 {ns_v}, 3",
+            "  %fd_ns_smi = or i64 %fd_ns_sh, 1",
+            "  store i64 %fd_ns_smi, ptr %tmp.1, align 8",
+            "  %fd_ip1 = add nuw nsw i64 %fd_i, 1",
+            "  %fd_i_sh = shl i64 %fd_ip1, 3",
+            "  %fd_i_smi = or i64 %fd_i_sh, 1",
+            "  store i64 %fd_i_smi, ptr %tmp.2, align 8",
+            "  br label %pc_6_entry",
+            "fl_do_done:",
+            "  ret i64 %fd_rcvr",
+        ])
+        return "fl_do_chk"
+
+    # 3. Collection>>#inject:into:
+    if name == "Collection>>#inject:into:" and num_args == 2 and num_temps == 3 and len(bc) >= 4 and bc[:4] == [231, 1, 210, 64]:
+        out.append("  br label %fl_inj_chk")
+        out.extend([
+            "fl_inj_chk:",
+            f"  %fi_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+            "  %fi_ff = load i32, ptr %fi_ffp, align 4",
+            "  %fi_fm = and i32 %fi_ff, 76",
+            "  %fi_fok = icmp eq i32 %fi_fm, 76",
+            "  br i1 %fi_fok, label %fl_inj_lit, label %pc_0_entry, !prof !0",
+            "fl_inj_lit:",
+        ])
+        # Verify inner CompiledBlock (lit 0) matches Collection>>#inject:into: EXACTLY!
+        fi_ma = ah.oop_to_addr(out, tg, "%method_in")
+        fi_icb = ah.ld(out, tg, "i64", fi_ma, 16, 8)
+        fi_ica = emit_inner_cb_match(fi_icb, bytes([65, 251, 0, 2, 64, 160, 252, 0, 2, 94]), "fi_icb", "pc_0_entry", "fl_inj_lit_sym")
+        out.append("fl_inj_lit_sym:")
+        fi_ivv = ah.ld(out, tg, "i64", fi_ica, 16, 8)
+        emit_sym_match(fi_ivv, b"value:value:", "fi_vv", "pc_0_entry", "fl_inj_arr")
+        out.append("fl_inj_arr:")
+        aa, ns_v = emit_pure_array_check(rcvr0, "fi", "pc_0_entry", max_ns=65536)
+        out.extend([
+            "  %fi_acc0 = load i64, ptr %tmp.0, align 8",
+            "  %fi_blk = load i64, ptr %tmp.1, align 8",
+            "  %fi_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fi_blk, i32 2, i32 1)",
+            "  %fi_bok = icmp ne i32 %fi_bcs, 0",
+            "  br i1 %fi_bok, label %fl_inj_prep, label %pc_0_entry, !prof !0",
+            "fl_inj_prep:",
+        ])
+        cb, br, c0, c1 = emit_load_closure_parts("%fi_blk", "fi")
+        # Check Pattern 1: [:acc :x | acc + x] -> [64, 65, 96, 94] = 0x5E604140
+        fip_cba = ah.oop_to_addr(out, tg, cb)
+        fip_bc0 = ah.add_i32(out, tg, fip_cba, "%fi_bcs")
+        fip_w0 = ah.ld(out, tg, "i32", fip_bc0, 0, 1)
+        out.extend([
+            f"  %fip_is1 = icmp eq i32 {fip_w0}, 1583366464",
+            "  %fip_a0t = and i64 %fi_acc0, 1",
+            "  %fip_a0s = icmp ne i64 %fip_a0t, 0",
+            "  %fip_ok = and i1 %fip_is1, %fip_a0s",
+            "  br i1 %fip_ok, label %fl_inj_p1_hdr, label %fl_inj_hdr, !prof !0",
+            # Pattern 1 zero-call transactional register loop!
+            "fl_inj_p1_hdr:",
+            "  %fip_i = phi i64 [ 0, %fi_nc1 ], [ %fip_i1, %fl_inj_p1_step ]",
+            "  %fip_acc = phi i64 [ %fi_acc0, %fi_nc1 ], [ %fip_sum, %fl_inj_p1_step ]",
+            f"  %fip_rcvr = phi i64 [ {rcvr0}, %fi_nc1 ], [ %fip_rcvr_b, %fl_inj_p1_step ]",
+            "  %fip_m = phi i64 [ %method_in, %fi_nc1 ], [ %fip_m_b, %fl_inj_p1_step ]",
+            f"  %fip_more = icmp ult i64 %fip_i, {ns_v}",
+            "  br i1 %fip_more, label %fl_inj_p1_hb0, label %fl_inj_p1_done, !prof !0",
+            "fl_inj_p1_hb0:",
+            "  %fip_m256 = and i64 %fip_i, 255",
+            "  %fip_nz = icmp ne i64 %fip_i, 0",
+            "  %fip_z256 = icmp eq i64 %fip_m256, 0",
+            "  %fip_do_hb = and i1 %fip_nz, %fip_z256",
+            "  br i1 %fip_do_hb, label %fl_inj_p1_hb, label %fl_inj_p1_body, !prof !1",
+            "fl_inj_p1_hb:",
+        ])
+        emit_hb_check("fip", "fl_inj_p1_hb_call", "fl_inj_p1_body")
+        out.append("fl_inj_p1_hb_call:")
+        emit_aot_events_call("fip", 0, "%sp_in", "%fip_m", "fl_inj_p1_hb_ok")
+        out.extend([
+            "fl_inj_p1_hb_ok:",
+            "  %fip_mp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -8",
+            "  %fip_m_rl = load i64, ptr %fip_mp_rl, align 8",
+            "  store i64 %fip_m_rl, ptr %method.slot, align 8",
+            "  %fip_rp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -32",
+            "  %fip_r_rl = load i64, ptr %fip_rp_rl, align 8",
+            "  store i64 %fip_r_rl, ptr %rcvr.slot, align 8",
+            "  %fip_t0p_rl = getelementptr inbounds i8, ptr %fp_in, i64 24",
+            "  %fip_t0_rl = load i64, ptr %fip_t0p_rl, align 8",
+            "  store i64 %fip_t0_rl, ptr %tmp.0, align 8",
+            "  %fip_t1p_rl = getelementptr inbounds i8, ptr %fp_in, i64 16",
+            "  %fip_t1_rl = load i64, ptr %fip_t1p_rl, align 8",
+            "  store i64 %fip_t1_rl, ptr %tmp.1, align 8",
+            "  br label %fl_inj_p1_body",
+            "fl_inj_p1_body:",
+            "  %fip_rcvr_b = phi i64 [ %fip_rcvr, %fl_inj_p1_hb0 ], [ %fip_rcvr, %fl_inj_p1_hb ], [ %fip_r_rl, %fl_inj_p1_hb_ok ]",
+            "  %fip_m_b = phi i64 [ %fip_m, %fl_inj_p1_hb0 ], [ %fip_m, %fl_inj_p1_hb ], [ %fip_m_rl, %fl_inj_p1_hb_ok ]",
+            "  %fip_eo0 = shl nuw nsw i64 %fip_i, 3",
+            "  %fip_eo = add nuw nsw i64 %fip_eo0, 8",
+        ])
+        fip_aa_b = ah.oop_to_addr(out, tg, "%fip_rcvr_b")
+        fip_ep = ah.add_i64(out, tg, fip_aa_b, "%fip_eo")
+        fip_el = ah.ld(out, tg, "i64", fip_ep, 0, 8)
+        out.extend([
+            f"  %fip_et = and i64 {fip_el}, 1",
+            "  %fip_es = icmp ne i64 %fip_et, 0",
+            "  br i1 %fip_es, label %fl_inj_p1_add, label %pc_0_entry, !prof !0",
+            "fl_inj_p1_add:",
+            f"  %fip_e0 = add i64 {fip_el}, -1",
+            "  %fip_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %fip_acc, i64 %fip_e0)",
+            "  %fip_sum = extractvalue { i64, i1 } %fip_ov, 0",
+            "  %fip_fl = extractvalue { i64, i1 } %fip_ov, 1",
+            "  br i1 %fip_fl, label %pc_0_entry, label %fl_inj_p1_step, !prof !1",
+            "fl_inj_p1_step:",
+            "  %fip_i1 = add nuw nsw i64 %fip_i, 1",
+            "  br label %fl_inj_p1_hdr",
+            "fl_inj_p1_done:",
+            "  ret i64 %fip_acc",
+
+            # General pure leaf loop for Collection>>#inject:into:
+            "fl_inj_hdr:",
+            "  %fi_i = phi i64 [ 0, %fi_nc1 ], [ %fi_i1, %fl_inj_step ]",
+            "  %fi_acc = phi i64 [ %fi_acc0, %fi_nc1 ], [ %fi_r, %fl_inj_step ]",
+            f"  %fi_more = icmp ult i64 %fi_i, {ns_v}",
+            "  br i1 %fi_more, label %fl_inj_hb0, label %fl_inj_done, !prof !0",
+            "fl_inj_hb0:",
+            "  %fi_m256 = and i64 %fi_i, 255",
+            "  %fi_nz = icmp ne i64 %fi_i, 0",
+            "  %fi_z256 = icmp eq i64 %fi_m256, 0",
+            "  %fi_do_hb = and i1 %fi_nz, %fi_z256",
+            "  br i1 %fi_do_hb, label %fl_inj_hb, label %fl_inj_body, !prof !1",
+            "fl_inj_hb:",
+        ])
+        emit_hb_check("fi", "pc_0_entry", "fl_inj_body")
+        out.extend([
+            "fl_inj_body:",
+            "  %fi_eo0 = shl nuw nsw i64 %fi_i, 3",
+            "  %fi_eo = add nuw nsw i64 %fi_eo0, 8",
+        ])
+        fi_ep = ah.add_i64(out, tg, aa, "%fi_eo")
+        fi_el = ah.ld(out, tg, "i64", fi_ep, 0, 8)
+        out.extend([
+            # Pure (no remote stores) leaf block: zero heap writes happened, so on ANY decline
+            # (overflow, Float, etc.) or heartbeat we cleanly roll back to pc_0_entry!
+            f"  %fi_r = call i64 @llvmir_aot_eval_leaf(ptr %vm, i64 {cb}, i64 {br}, i64 %fi_acc, i64 {fi_el}, i64 {c0}, i64 {c1}, i32 %fi_bcs)",
+            f"  %fi_dec = icmp eq i64 %fi_r, {AOT_DECLINE_SENTINEL}",
+            "  br i1 %fi_dec, label %pc_0_entry, label %fl_inj_step, !prof !1",
+            "fl_inj_step:",
+            "  %fi_i1 = add nuw nsw i64 %fi_i, 1",
+            "  br label %fl_inj_hdr",
+            "fl_inj_done:",
+            "  ret i64 %fi_acc",
+        ])
+        return "fl_inj_chk"
+
+    # 4. Dictionary>>#associationsDo: (transactional pure leaf)
+    if name == "Dictionary>>#associationsDo:" and num_args == 1 and num_temps == 1 and len(bc) >= 5 and bc[:5] == [0, 80, 102, 192, 88]:
+        out.append("  br label %fl_ado_chk")
+        out.extend([
+            "fl_ado_chk:",
+            f"  %fa_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+            "  %fa_ff = load i32, ptr %fa_ffp, align 4",
+            "  %fa_fm = and i32 %fa_ff, 74",
+            "  %fa_fok = icmp eq i32 %fa_fm, 74",
+            f"  %fa_rt = and i64 {rcvr0}, 7",
+            "  %fa_rp = icmp eq i64 %fa_rt, 0",
+            "  %fa_ok0 = and i1 %fa_fok, %fa_rp",
+            "  br i1 %fa_ok0, label %fl_ado_lit, label %pc_0_entry, !prof !0",
+            "fl_ado_lit:",
+        ])
+        fa_ma = ah.oop_to_addr(out, tg, "%method_in")
+        fa_icb = ah.ld(out, tg, "i64", fa_ma, 16, 8)
+        emit_inner_cb_match(fa_icb, bytes([64, 83, 79, 118, 187, 216, 65, 64, 122, 94]), "fa_icb", "pc_0_entry", "fl_ado_dict")
+        out.append("fl_ado_dict:")
+        da = ah.oop_to_addr(out, tg, rcvr0)
+        dh = ah.ld(out, tg, "i32", da, 0, 4)
+        dns = ah.ld(out, tg, "i8", da, 7, 1)
+        dtally = ah.ld(out, tg, "i64", da, 8, 8)
+        darr = ah.ld(out, tg, "i64", da, 16, 8)
+        out.extend([
+            f"  %fa_df0 = lshr i32 {dh}, 24",
+            "  %fa_df = and i32 %fa_df0, 31",
+            "  %fa_dfok = icmp ule i32 %fa_df, 5",
+            f"  %fa_dnok = icmp uge i8 {dns}, 2",
+            "  %fa_dok = and i1 %fa_dfok, %fa_dnok",
+            "  br i1 %fa_dok, label %fl_ado_tchk, label %pc_0_entry, !prof !0",
+            "fl_ado_tchk:",
+            f"  %fa_empty = icmp eq i64 {dtally}, 1",
+            "  br i1 %fa_empty, label %fl_ado_done, label %fl_ado_arr, !prof !1",
+            "fl_ado_arr:",
+        ])
+        aa, ns_v = emit_pure_array_check(darr, "fa", "pc_0_entry", max_ns=65536)
+        out.extend([
+            "  %fa_blk = load i64, ptr %tmp.0, align 8",
+            "  %fa_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fa_blk, i32 1, i32 1)",
+            "  %fa_bok = icmp ne i32 %fa_bcs, 0",
+            "  br i1 %fa_bok, label %fl_ado_prep, label %pc_0_entry, !prof !0",
+            "fl_ado_prep:",
+        ])
+        cb, br, c0, c1 = emit_load_closure_parts("%fa_blk", "fa")
+        out.extend([
+            "  br label %fl_ado_hdr",
+            "fl_ado_hdr:",
+            "  %fa_i = phi i64 [ 0, %fa_nc1 ], [ %fa_i1, %fl_ado_step ]",
+            f"  %fa_more = icmp ult i64 %fa_i, {ns_v}",
+            "  br i1 %fa_more, label %fl_ado_hb0, label %fl_ado_done, !prof !0",
+            "fl_ado_hb0:",
+            "  %fa_m256 = and i64 %fa_i, 255",
+            "  %fa_nz = icmp ne i64 %fa_i, 0",
+            "  %fa_z256 = icmp eq i64 %fa_m256, 0",
+            "  %fa_do_hb = and i1 %fa_nz, %fa_z256",
+            "  br i1 %fa_do_hb, label %fl_ado_hb, label %fl_ado_ld, !prof !1",
+            "fl_ado_hb:",
+        ])
+        emit_hb_check("fa", "pc_0_entry", "fl_ado_ld")
+        out.extend([
+            "fl_ado_ld:",
+            "  %fa_eo0 = shl nuw nsw i64 %fa_i, 3",
+            "  %fa_eo = add nuw nsw i64 %fa_eo0, 8",
+        ])
+        fa_ep = ah.add_i64(out, tg, aa, "%fa_eo")
+        fa_el = ah.ld(out, tg, "i64", fa_ep, 0, 8)
+        out.extend([
+            f"  %fa_isnil = icmp eq i64 {fa_el}, %vm_nil",
+            "  br i1 %fa_isnil, label %fl_ado_step, label %fl_ado_call",
+            "fl_ado_call:",
+            f"  %fa_r = call i64 @llvmir_aot_eval_leaf(ptr %vm, i64 {cb}, i64 {br}, i64 {fa_el}, i64 {c0}, i64 {c1}, i64 %vm_nil, i32 %fa_bcs)",
+            f"  %fa_dec = icmp eq i64 %fa_r, {AOT_DECLINE_SENTINEL}",
+            "  br i1 %fa_dec, label %pc_0_entry, label %fl_ado_step, !prof !1",
+            "fl_ado_step:",
+            "  %fa_i1 = add nuw nsw i64 %fa_i, 1",
+            "  br label %fl_ado_hdr",
+            "fl_ado_done:",
+            f"  ret i64 {rcvr0}",
+        ])
+        return "fl_ado_chk"
+
+    # 5. Dictionary>>#keysAndValuesDo:
+    #    100% transactional: supports (a) Pattern 2 register accumulator [:k :v | s := s + v/k]
+    #    with ZERO heap writes inside loop and single commit at done, AND (b) pure leaf blocks.
+    #    On ANY custom Association, Float, SmallInt overflow, or heartbeat: rolls back cleanly
+    #    to pc_0_entry with zero partial side effects!
+    if name == "Dictionary>>#keysAndValuesDo:" and num_args == 1 and num_temps == 1 and bc == [76, 64, 249, 0, 1, 145, 92]:
+        out.append("  br label %fl_kvd_chk")
+        out.extend([
+            "fl_kvd_chk:",
+            f"  %fk_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+            "  %fk_ff = load i32, ptr %fk_ffp, align 4",
+            "  %fk_fm = and i32 %fk_ff, 124",
+            "  %fk_fok = icmp eq i32 %fk_fm, 124",
+            "  %fk_dci = lshr i32 %fk_ff, 10",
+            "  %fk_dcok = icmp ne i32 %fk_dci, 0",
+            f"  %fk_acip = getelementptr inbounds i8, ptr %vm, i64 {OFF_ASSOC_CI}",
+            "  %fk_aci = load i32, ptr %fk_acip, align 4",
+            "  %fk_acok = icmp ne i32 %fk_aci, -1",
+            f"  %fk_rt = and i64 {rcvr0}, 7",
+            "  %fk_rp = icmp eq i64 %fk_rt, 0",
+            "  %fk_ok0 = and i1 %fk_fok, %fk_acok",
+            "  %fk_ok1 = and i1 %fk_ok0, %fk_rp",
+            "  %fk_ok2 = and i1 %fk_ok1, %fk_dcok",
+            "  br i1 %fk_ok2, label %fl_kvd_dict, label %pc_0_entry, !prof !0",
+            "fl_kvd_dict:",
+        ])
+        da = ah.oop_to_addr(out, tg, rcvr0)
+        dh = ah.ld(out, tg, "i32", da, 0, 4)
+        dns = ah.ld(out, tg, "i8", da, 7, 1)
+        dtally = ah.ld(out, tg, "i64", da, 8, 8)
+        darr = ah.ld(out, tg, "i64", da, 16, 8)
+        out.extend([
+            # MUST verify exact `Dictionary` class (rejects AnnouncementSet, MethodDictionary,
+            # WeakValueDictionary, or any subclass overriding #associationsDo:!)
+            f"  %fk_rci = and i32 {dh}, 4194303",
+            "  %fk_rciok = icmp eq i32 %fk_rci, %fk_dci",
+            f"  %fk_df0 = lshr i32 {dh}, 24",
+            "  %fk_df = and i32 %fk_df0, 31",
+            "  %fk_dfok = icmp ule i32 %fk_df, 5",
+            f"  %fk_dnok = icmp uge i8 {dns}, 2",
+            "  %fk_dok0 = and i1 %fk_dfok, %fk_dnok",
+            "  %fk_dok = and i1 %fk_dok0, %fk_rciok",
+            "  br i1 %fk_dok, label %fl_kvd_lit1, label %pc_0_entry, !prof !0",
+            "fl_kvd_lit1:",
+        ])
+        # Verify BOTH outer lit 1 == #associationsDo: AND inner CompiledBlock (lit 0) ==
+        # [:assoc | aBlock value: assoc key value: assoc value] so no other method with the
+        # same 7-byte bytecode pattern (like AnnouncementSet>>#handlesAnnouncement:) can match!
+        fk_ma = ah.oop_to_addr(out, tg, "%method_in")
+        fk_lit1 = ah.ld(out, tg, "i64", fk_ma, 24, 8)
+        emit_sym_match(fk_lit1, b"associationsDo:", "fk_ado_sym", "pc_0_entry", "fl_kvd_lit0")
+        out.append("fl_kvd_lit0:")
+        fk_icb = ah.ld(out, tg, "i64", fk_ma, 16, 8)
+        fk_ica = emit_inner_cb_match(fk_icb, bytes([65, 64, 128, 64, 121, 161, 94]), "fk_icb", "pc_0_entry", "fl_kvd_icb_k")
+        out.append("fl_kvd_icb_k:")
+        fk_ik = ah.ld(out, tg, "i64", fk_ica, 16, 8)
+        emit_sym_match(fk_ik, b"key", "fk_ik", "pc_0_entry", "fl_kvd_icb_vv")
+        out.append("fl_kvd_icb_vv:")
+        fk_ivv = ah.ld(out, tg, "i64", fk_ica, 24, 8)
+        emit_sym_match(fk_ivv, b"value:value:", "fk_ivv", "pc_0_entry", "fl_kvd_tchk")
+        out.extend([
+            "fl_kvd_tchk:",
+            f"  %fk_empty = icmp eq i64 {dtally}, 1",
+            "  br i1 %fk_empty, label %fl_kvd_done, label %fl_kvd_arr, !prof !1",
+            "fl_kvd_arr:",
+        ])
+        aa, ns_v = emit_pure_array_check(darr, "fk", "pc_0_entry", max_ns=65536)
+        out.extend([
+            "  %fk_blk = load i64, ptr %tmp.0, align 8",
+            # First scan allowing remote stores so we can check for Pattern 2 accumulator
+            "  %fk_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fk_blk, i32 2, i32 0)",
+            "  %fk_bok = icmp ne i32 %fk_bcs, 0",
+            "  br i1 %fk_bok, label %fl_kvd_prep, label %pc_0_entry, !prof !0",
+            "fl_kvd_prep:",
+        ])
+        cb, br, c0, c1 = emit_load_closure_parts("%fk_blk", "fk")
+        fk_cba = ah.oop_to_addr(out, tg, cb)
+        fk_cbh = ah.ld(out, tg, "i32", fk_cba, 0, 4)
+        fk_cbns = ah.ld(out, tg, "i8", fk_cba, 7, 1)
+        out.extend([
+            f"  %fkp_ns32 = zext i8 {fk_cbns} to i32",
+            "  %fkp_bl0 = shl nuw nsw i32 %fkp_ns32, 3",
+            "  %fkp_bl1 = add nuw nsw i32 %fkp_bl0, 8",
+            f"  %fkp_cf0 = lshr i32 {fk_cbh}, 24",
+            "  %fkp_cpad = and i32 %fkp_cf0, 7",
+            "  %fkp_cblen = sub nsw i32 %fkp_bl1, %fkp_cpad",
+            "  %fkp_end = add nuw nsw i32 %fk_bcs, 9",
+            "  %fkp_lenok = icmp ule i32 %fkp_end, %fkp_cblen",
+            "  br i1 %fkp_lenok, label %fl_kvd_p2_chk, label %fl_kvd_chk_pure, !prof !0",
+            "fl_kvd_p2_chk:",
+        ])
+        fk_bc0 = ah.add_i32(out, tg, fk_cba, "%fk_bcs")
+        fk_w0 = ah.ld(out, tg, "i32", fk_bc0, 0, 1)
+        fk_b4 = ah.ld(out, tg, "i8", fk_bc0, 4, 1)
+        fk_b5 = ah.ld(out, tg, "i8", fk_bc0, 5, 1)
+        fk_b6 = ah.ld(out, tg, "i8", fk_bc0, 6, 1)
+        fk_b7 = ah.ld(out, tg, "i8", fk_bc0, 7, 1)
+        fk_b8 = ah.ld(out, tg, "i8", fk_bc0, 8, 1)
+        out.extend([
+            # Check Pattern 2: [251, ri, ti(=2), 64/65, 96, 252/253, ri, ti(=2), 94/93]
+            f"  %fkp_b0 = and i32 {fk_w0}, 255",
+            f"  %fkp_ri0 = lshr i32 {fk_w0}, 8",
+            "  %fkp_ri = and i32 %fkp_ri0, 255",
+            f"  %fkp_ti0 = lshr i32 {fk_w0}, 16",
+            "  %fkp_ti = and i32 %fkp_ti0, 255",
+            f"  %fkp_arg = lshr i32 {fk_w0}, 24",
+            f"  %fkp_b4z = zext i8 {fk_b4} to i32",
+            f"  %fkp_b5z = zext i8 {fk_b5} to i32",
+            f"  %fkp_b6z = zext i8 {fk_b6} to i32",
+            f"  %fkp_b7z = zext i8 {fk_b7} to i32",
+            f"  %fkp_b8z = zext i8 {fk_b8} to i32",
+            "  %fkp_c0 = icmp eq i32 %fkp_b0, 251",
+            "  %fkp_c1 = icmp eq i32 %fkp_b4z, 96",
+            "  %fkp_c2a = icmp eq i32 %fkp_b5z, 252",
+            "  %fkp_c2b = icmp eq i32 %fkp_b5z, 253",
+            "  %fkp_c2 = or i1 %fkp_c2a, %fkp_c2b",
+            "  %fkp_c3 = icmp eq i32 %fkp_b6z, %fkp_ri",
+            "  %fkp_c4 = icmp eq i32 %fkp_b7z, %fkp_ti",
+            "  %fkp_c5a = icmp eq i32 %fkp_b8z, 94",
+            "  %fkp_c5b = icmp eq i32 %fkp_b8z, 93",
+            "  %fkp_c5 = or i1 %fkp_c5a, %fkp_c5b",
+            "  %fkp_c6a = icmp eq i32 %fkp_arg, 64",
+            "  %fkp_c6b = icmp eq i32 %fkp_arg, 65",
+            "  %fkp_c6 = or i1 %fkp_c6a, %fkp_c6b",
+            "  %fkp_c7 = icmp eq i32 %fkp_ti, 2",
+            f"  %fkp_tvt = and i64 {c0}, 7",
+            "  %fkp_tvp = icmp eq i64 %fkp_tvt, 0",
+            "  %fkp_m0 = and i1 %fkp_c0, %fkp_c1",
+            "  %fkp_m1 = and i1 %fkp_c2, %fkp_c3",
+            "  %fkp_m2 = and i1 %fkp_c4, %fkp_c5",
+            "  %fkp_m3 = and i1 %fkp_c6, %fkp_c7",
+            "  %fkp_m01 = and i1 %fkp_m0, %fkp_m1",
+            "  %fkp_m23 = and i1 %fkp_m2, %fkp_m3",
+            "  %fkp_m0123 = and i1 %fkp_m01, %fkp_m23",
+            "  %fkp_ok = and i1 %fkp_m0123, %fkp_tvp",
+            "  br i1 %fkp_ok, label %fl_kvd_p2_init, label %fl_kvd_chk_pure, !prof !0",
+            # Pattern 2 register-accumulator transactional loop!
+            "fl_kvd_p2_init:",
+            "  %fkp_ri64 = zext i32 %fkp_ri to i64",
+            "  %fkp_so0 = shl nuw nsw i64 %fkp_ri64, 3",
+            "  %fkp_so = add nuw nsw i64 %fkp_so0, 8",
+        ])
+        fkp_tva = ah.oop_to_addr(out, tg, c0)
+        fkp_sp = ah.add_i64(out, tg, fkp_tva, "%fkp_so")
+        fkp_s0 = ah.ld(out, tg, "i64", fkp_sp, 0, 8)
+        out.extend([
+            f"  %fkp_s0t = and i64 {fkp_s0}, 1",
+            "  %fkp_s0ok = icmp ne i64 %fkp_s0t, 0",
+            "  br i1 %fkp_s0ok, label %fl_kvd_p2_hdr, label %pc_0_entry, !prof !0",
+            "fl_kvd_p2_hdr:",
+            "  %fkp_i = phi i64 [ 0, %fl_kvd_p2_init ], [ %fkp_i1, %fl_kvd_p2_step ]",
+            f"  %fkp_acc = phi i64 [ {fkp_s0}, %fl_kvd_p2_init ], [ %fkp_acc_n, %fl_kvd_p2_step ]",
+            f"  %fkp_rcvr = phi i64 [ {rcvr0}, %fl_kvd_p2_init ], [ %fkp_rcvr_b, %fl_kvd_p2_step ]",
+            f"  %fkp_darr = phi i64 [ {darr}, %fl_kvd_p2_init ], [ %fkp_darr_b, %fl_kvd_p2_step ]",
+            f"  %fkp_tv = phi i64 [ {c0}, %fl_kvd_p2_init ], [ %fkp_tv_b, %fl_kvd_p2_step ]",
+            "  %fkp_m = phi i64 [ %method_in, %fl_kvd_p2_init ], [ %fkp_m_b, %fl_kvd_p2_step ]",
+            f"  %fkp_more = icmp ult i64 %fkp_i, {ns_v}",
+            "  br i1 %fkp_more, label %fl_kvd_p2_hb0, label %fl_kvd_p2_commit, !prof !0",
+            "fl_kvd_p2_hb0:",
+            "  %fkp_m256 = and i64 %fkp_i, 255",
+            "  %fkp_nz = icmp ne i64 %fkp_i, 0",
+            "  %fkp_z256 = icmp eq i64 %fkp_m256, 0",
+            "  %fkp_do_hb = and i1 %fkp_nz, %fkp_z256",
+            "  br i1 %fkp_do_hb, label %fl_kvd_p2_hb, label %fl_kvd_p2_ld, !prof !1",
+            "fl_kvd_p2_hb:",
+        ])
+        emit_hb_check("fkp", "fl_kvd_p2_hb_call", "fl_kvd_p2_ld")
+        out.append("fl_kvd_p2_hb_call:")
+        emit_aot_events_call("fkp", 0, "%sp_in", "%fkp_m", "fl_kvd_p2_hb_ok")
+        out.extend([
+            "fl_kvd_p2_hb_ok:",
+            "  %fkp_mp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -8",
+            "  %fkp_m_rl = load i64, ptr %fkp_mp_rl, align 8",
+            "  store i64 %fkp_m_rl, ptr %method.slot, align 8",
+            "  %fkp_rp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -32",
+            "  %fkp_r_rl = load i64, ptr %fkp_rp_rl, align 8",
+            "  store i64 %fkp_r_rl, ptr %rcvr.slot, align 8",
+            "  %fkp_bp_rl = getelementptr inbounds i8, ptr %fp_in, i64 16",
+            "  %fkp_blk_rl = load i64, ptr %fkp_bp_rl, align 8",
+            "  store i64 %fkp_blk_rl, ptr %tmp.0, align 8",
+        ])
+        fkp_da_rl = ah.oop_to_addr(out, tg, "%fkp_r_rl")
+        fkp_darr_rl = ah.ld(out, tg, "i64", fkp_da_rl, 16, 8)
+        fkp_ba_rl = ah.oop_to_addr(out, tg, "%fkp_blk_rl")
+        fkp_tv_rl = ah.ld(out, tg, "i64", fkp_ba_rl, 40, 8)
+        out.extend([
+            "  br label %fl_kvd_p2_ld",
+            "fl_kvd_p2_ld:",
+            "  %fkp_rcvr_b = phi i64 [ %fkp_rcvr, %fl_kvd_p2_hb0 ], [ %fkp_rcvr, %fl_kvd_p2_hb ], [ %fkp_r_rl, %fl_kvd_p2_hb_ok ]",
+            f"  %fkp_darr_b = phi i64 [ %fkp_darr, %fl_kvd_p2_hb0 ], [ %fkp_darr, %fl_kvd_p2_hb ], [ {fkp_darr_rl}, %fl_kvd_p2_hb_ok ]",
+            f"  %fkp_tv_b = phi i64 [ %fkp_tv, %fl_kvd_p2_hb0 ], [ %fkp_tv, %fl_kvd_p2_hb ], [ {fkp_tv_rl}, %fl_kvd_p2_hb_ok ]",
+            "  %fkp_m_b = phi i64 [ %fkp_m, %fl_kvd_p2_hb0 ], [ %fkp_m, %fl_kvd_p2_hb ], [ %fkp_m_rl, %fl_kvd_p2_hb_ok ]",
+            "  %fkp_eo0 = shl nuw nsw i64 %fkp_i, 3",
+            "  %fkp_eo = add nuw nsw i64 %fkp_eo0, 8",
+        ])
+        fkp_aa_b = ah.oop_to_addr(out, tg, "%fkp_darr_b")
+        fkp_ep = ah.add_i64(out, tg, fkp_aa_b, "%fkp_eo")
+        fkp_el = ah.ld(out, tg, "i64", fkp_ep, 0, 8)
+        out.extend([
+            f"  %fkp_isnil = icmp eq i64 {fkp_el}, %vm_nil",
+            "  br i1 %fkp_isnil, label %fl_kvd_p2_step, label %fl_kvd_p2_as",
+            "fl_kvd_p2_as:",
+            f"  %fkp_ast = and i64 {fkp_el}, 7",
+            "  %fkp_asp = icmp eq i64 %fkp_ast, 0",
+            "  br i1 %fkp_asp, label %fl_kvd_p2_ash, label %pc_0_entry, !prof !0",
+            "fl_kvd_p2_ash:",
+        ])
+        fkp_asa = ah.oop_to_addr(out, tg, fkp_el)
+        fkp_ash = ah.ld(out, tg, "i32", fkp_asa, 0, 4)
+        out.extend([
+            f"  %fkp_asci = and i32 {fkp_ash}, 4194303",
+            "  %fkp_asok = icmp eq i32 %fkp_asci, %fk_aci",
+            "  br i1 %fkp_asok, label %fl_kvd_p2_add, label %pc_0_entry, !prof !0",
+            "fl_kvd_p2_add:",
+            "  %fkp_voff = select i1 %fkp_c6a, i64 8, i64 16",
+        ])
+        fkp_vp = ah.add_i64(out, tg, fkp_asa, "%fkp_voff")
+        fkp_val = ah.ld(out, tg, "i64", fkp_vp, 0, 8)
+        out.extend([
+            f"  %fkp_vt = and i64 {fkp_val}, 1",
+            "  %fkp_vok = icmp ne i64 %fkp_vt, 0",
+            "  br i1 %fkp_vok, label %fl_kvd_p2_sum, label %pc_0_entry, !prof !0",
+            "fl_kvd_p2_sum:",
+            f"  %fkp_v0 = add i64 {fkp_val}, -1",
+            "  %fkp_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %fkp_acc, i64 %fkp_v0)",
+            "  %fkp_sum = extractvalue { i64, i1 } %fkp_ov, 0",
+            "  %fkp_fl = extractvalue { i64, i1 } %fkp_ov, 1",
+            "  br i1 %fkp_fl, label %pc_0_entry, label %fl_kvd_p2_step, !prof !1",
+            "fl_kvd_p2_step:",
+            "  %fkp_acc_n = phi i64 [ %fkp_acc, %fl_kvd_p2_ld ], [ %fkp_sum, %fl_kvd_p2_sum ]",
+            "  %fkp_i1 = add nuw nsw i64 %fkp_i, 1",
+            "  br label %fl_kvd_p2_hdr",
+            "fl_kvd_p2_commit:",
+        ])
+        fkp_tva_c = ah.oop_to_addr(out, tg, "%fkp_tv")
+        fkp_sp_c = ah.add_i64(out, tg, fkp_tva_c, "%fkp_so")
+        ah.st(out, tg, "i64", "%fkp_acc", fkp_sp_c, 0, 8)
+        out.extend([
+            "  ret i64 %fkp_rcvr",
+            # Otherwise allow pure (no-remote-store) leaf blocks transactionally
+            "fl_kvd_chk_pure:",
+            "  %fk_pbcs = call i32 @llvmir_aot_scan_leaf(i64 %fk_blk, i32 2, i32 1)",
+            "  %fk_pok = icmp ne i32 %fk_pbcs, 0",
+            "  br i1 %fk_pok, label %fl_kvd_hdr, label %pc_0_entry, !prof !0",
+            "fl_kvd_hdr:",
+            "  %fk_i = phi i64 [ 0, %fl_kvd_chk_pure ], [ %fk_i1, %fl_kvd_step ]",
+            f"  %fk_more = icmp ult i64 %fk_i, {ns_v}",
+            "  br i1 %fk_more, label %fl_kvd_hb0, label %fl_kvd_done, !prof !0",
+            "fl_kvd_hb0:",
+            "  %fk_m256 = and i64 %fk_i, 255",
+            "  %fk_nz = icmp ne i64 %fk_i, 0",
+            "  %fk_z256 = icmp eq i64 %fk_m256, 0",
+            "  %fk_do_hb = and i1 %fk_nz, %fk_z256",
+            "  br i1 %fk_do_hb, label %fl_kvd_hb, label %fl_kvd_ld, !prof !1",
+            "fl_kvd_hb:",
+        ])
+        emit_hb_check("fk", "pc_0_entry", "fl_kvd_ld")
+        out.extend([
+            "fl_kvd_ld:",
+            "  %fk_eo0 = shl nuw nsw i64 %fk_i, 3",
+            "  %fk_eo = add nuw nsw i64 %fk_eo0, 8",
+        ])
+        fk_ep = ah.add_i64(out, tg, aa, "%fk_eo")
+        fk_el = ah.ld(out, tg, "i64", fk_ep, 0, 8)
+        out.extend([
+            f"  %fk_isnil = icmp eq i64 {fk_el}, %vm_nil",
+            "  br i1 %fk_isnil, label %fl_kvd_step, label %fl_kvd_chk_as",
+            "fl_kvd_chk_as:",
+            f"  %fk_ast = and i64 {fk_el}, 7",
+            "  %fk_asp = icmp eq i64 %fk_ast, 0",
+            "  br i1 %fk_asp, label %fl_kvd_ashdr, label %pc_0_entry, !prof !0",
+            "fl_kvd_ashdr:",
+        ])
+        as_a = ah.oop_to_addr(out, tg, fk_el)
+        as_h = ah.ld(out, tg, "i32", as_a, 0, 4)
+        out.extend([
+            f"  %fk_asci = and i32 {as_h}, 4194303",
+            "  %fk_asok = icmp eq i32 %fk_asci, %fk_aci",
+            "  br i1 %fk_asok, label %fl_kvd_call, label %pc_0_entry, !prof !0",
+            "fl_kvd_call:",
+        ])
+        as_k = ah.ld(out, tg, "i64", as_a, 8, 8)
+        as_v = ah.ld(out, tg, "i64", as_a, 16, 8)
+        out.extend([
+            f"  %fk_r = call i64 @llvmir_aot_eval_leaf(ptr %vm, i64 {cb}, i64 {br}, i64 {as_k}, i64 {as_v}, i64 {c0}, i64 {c1}, i32 %fk_pbcs)",
+            f"  %fk_dec = icmp eq i64 %fk_r, {AOT_DECLINE_SENTINEL}",
+            "  br i1 %fk_dec, label %pc_0_entry, label %fl_kvd_step, !prof !1",
+            "fl_kvd_step:",
+            "  %fk_i1 = add nuw nsw i64 %fk_i, 1",
+            "  br label %fl_kvd_hdr",
+            "fl_kvd_done:",
+            f"  ret i64 {rcvr0}",
+        ])
+        return "fl_kvd_chk"
+
+    return None
+
+
+def emit_aot_collect_loop_fast_path(
+    ah: AddrHelper,
+    is_wasm: bool,
+    tg: TempGen,
+    bc_start: int,
+    out: List[str],
+) -> None:
+    """Intercept SequenceableCollection>>#collect: at pc 12 (after newCollection allocated in %tmp.1!).
+    Runs hoisted leaf-block loop directly into newCollection, yielding cleanly to pc_12_body on
+    heartbeat, write-barrier, married frame, or leaf decline."""
+    # Rewrite the previous instruction's branch (`pc_10` -> `pc_12_entry`) to enter `fl_col_chk`!
+    for idx in range(len(out) - 1, max(-1, len(out) - 8), -1):
+        if "br label %pc_12_entry" in out[idx]:
+            out[idx] = out[idx].replace("br label %pc_12_entry", "br label %fl_col_chk")
+            break
+    out.extend([
+        "fl_col_chk:",
+        f"  %fc_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+        "  %fc_ff = load i32, ptr %fc_ffp, align 4",
+        "  %fc_fm = and i32 %fc_ff, 66",
+        "  %fc_fok = icmp eq i32 %fc_fm, 66",
+        "  br i1 %fc_fok, label %fl_col_rcvr, label %pc_12_entry, !prof !0",
+        "fl_col_rcvr:",
+        "  %fc_r = load i64, ptr %rcvr.slot, align 8",
+        "  %fc_nc = load i64, ptr %tmp.1, align 8",
+        "  %fc_blk = load i64, ptr %tmp.0, align 8",
+        "  %fc_rt = and i64 %fc_r, 7",
+        "  %fc_nt = and i64 %fc_nc, 7",
+        "  %fc_pt = or i64 %fc_rt, %fc_nt",
+        "  %fc_pok = icmp eq i64 %fc_pt, 0",
+        "  br i1 %fc_pok, label %fl_col_hdrs, label %pc_12_entry, !prof !0",
+        "fl_col_hdrs:",
+    ])
+    ra = ah.oop_to_addr(out, tg, "%fc_r")
+    rh = ah.ld(out, tg, "i32", ra, 0, 4)
+    rns8 = ah.ld(out, tg, "i8", ra, 7, 1)
+    nca = ah.oop_to_addr(out, tg, "%fc_nc")
+    nch = ah.ld(out, tg, "i32", nca, 0, 4)
+    ncns8 = ah.ld(out, tg, "i8", nca, 7, 1)
+    out.extend([
+        f"  %fc_rm = and i32 {rh}, 524287999",
+        "  %fc_rok = icmp eq i32 %fc_rm, 33554483",
+        f"  %fc_nm = and i32 {nch}, 532676607",
+        "  %fc_nok = icmp eq i32 %fc_nm, 33554483",
+        "  %fc_hok = and i1 %fc_rok, %fc_nok",
+        "  br i1 %fc_hok, label %fl_col_ns, label %pc_12_entry, !prof !0",
+        "fl_col_ns:",
+        f"  %fc_rov = icmp eq i8 {rns8}, -1",
+        "  br i1 %fc_rov, label %fl_col_rovb, label %fl_col_rsmb, !prof !1",
+        "fl_col_rovb:",
+    ])
+    rov = ah.ld(out, tg, "i64", ra, -8, 8)
+    out.extend([
+        f"  %fc_rbig = and i64 {rov}, 72057594037927935",
+        "  br label %fl_col_ncns",
+        "fl_col_rsmb:",
+        f"  %fc_rsm = zext i8 {rns8} to i64",
+        "  br label %fl_col_ncns",
+        "fl_col_ncns:",
+        "  %fc_rns = phi i64 [ %fc_rbig, %fl_col_rovb ], [ %fc_rsm, %fl_col_rsmb ]",
+        f"  %fc_nov = icmp eq i8 {ncns8}, -1",
+        "  br i1 %fc_nov, label %fl_col_novb, label %fl_col_nsmb, !prof !1",
+        "fl_col_novb:",
+    ])
+    nov = ah.ld(out, tg, "i64", nca, -8, 8)
+    out.extend([
+        f"  %fc_nbig = and i64 {nov}, 72057594037927935",
+        "  br label %fl_col_cmpns",
+        "fl_col_nsmb:",
+        f"  %fc_nsm = zext i8 {ncns8} to i64",
+        "  br label %fl_col_cmpns",
+        "fl_col_cmpns:",
+        "  %fc_nns = phi i64 [ %fc_nbig, %fl_col_novb ], [ %fc_nsm, %fl_col_nsmb ]",
+        "  %fc_seq = icmp eq i64 %fc_rns, %fc_nns",
+        "  br i1 %fc_seq, label %fl_col_scan, label %pc_12_entry, !prof !0",
+        "fl_col_scan:",
+        # Require pure_only = 1 (zero remote-temp stores) so OldSpace write-barrier bailout
+        # (%fc_wb -> fl_col_yield -> pc_12_entry) can NEVER double-execute a block side effect!
+        "  %fc_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fc_blk, i32 1, i32 1)",
+        "  %fc_bok = icmp ne i32 %fc_bcs, 0",
+        "  br i1 %fc_bok, label %fl_col_prep, label %pc_12_entry, !prof !0",
+        "fl_col_prep:",
+        f"  %fc_smp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPACE_MASK}",
+        "  %fc_sm = load i64, ptr %fc_smp, align 8",
+        f"  %fc_omp = getelementptr inbounds i8, ptr %vm, i64 {OFF_OLD_MASK}",
+        "  %fc_om = load i64, ptr %fc_omp, align 8",
+        f"  %fc_psp = getelementptr inbounds i8, ptr %vm, i64 {OFF_PERM_START}",
+        "  %fc_ps = load i64, ptr %fc_psp, align 8",
+        "  %fc_ncm = and i64 %fc_nc, %fc_sm",
+        "  %fc_ncold0 = icmp eq i64 %fc_ncm, %fc_om",
+        "  %fc_ncold1 = icmp uge i64 %fc_nc, %fc_ps",
+        "  %fc_ncold = or i1 %fc_ncold0, %fc_ncold1",
+    ])
+    ba = ah.oop_to_addr(out, tg, "%fc_blk")
+    cb = ah.ld(out, tg, "i64", ba, 16, 8)
+    br = ah.ld(out, tg, "i64", ba, 32, 8)
+    bns8 = ah.ld(out, tg, "i8", ba, 7, 1)
+    out.extend([
+        f"  %fc_h1 = icmp uge i8 {bns8}, 5",
+        "  br i1 %fc_h1, label %fc_lc0, label %fc_nc0",
+        "fc_lc0:",
+    ])
+    c0_v = ah.ld(out, tg, "i64", ba, 40, 8)
+    out.extend([
+        f"  %fc_h2 = icmp uge i8 {bns8}, 6",
+        "  br i1 %fc_h2, label %fc_lc1, label %fc_nc1",
+        "fc_lc1:",
+    ])
+    c1_v = ah.ld(out, tg, "i64", ba, 48, 8)
+    out.extend([
+        "  br label %fc_nc1",
+        "fc_nc0:",
+        "  br label %fc_nc1",
+        "fc_nc1:",
+        f"  %fc_c0 = phi i64 [ %vm_nil, %fc_nc0 ], [ {c0_v}, %fc_lc0 ], [ {c0_v}, %fc_lc1 ]",
+        f"  %fc_c1 = phi i64 [ %vm_nil, %fc_nc0 ], [ %vm_nil, %fc_lc0 ], [ {c1_v}, %fc_lc1 ]",
+        "  br label %fl_col_hdr",
+        "fl_col_hdr:",
+        "  %fc_i = phi i64 [ 0, %fc_nc1 ], [ %fc_i1, %fl_col_step ]",
+        "  %fc_rcvr = phi i64 [ %fc_r, %fc_nc1 ], [ %fc_rcvr_b, %fl_col_step ]",
+        "  %fc_ncv = phi i64 [ %fc_nc, %fc_nc1 ], [ %fc_nc_b, %fl_col_step ]",
+        "  %fc_ncold_v = phi i1 [ %fc_ncold, %fc_nc1 ], [ %fc_ncold_b, %fl_col_step ]",
+        f"  %fc_cb = phi i64 [ {cb}, %fc_nc1 ], [ %fc_cb_b, %fl_col_step ]",
+        f"  %fc_br = phi i64 [ {br}, %fc_nc1 ], [ %fc_br_b, %fl_col_step ]",
+        "  %fc_c0v = phi i64 [ %fc_c0, %fc_nc1 ], [ %fc_c0_b, %fl_col_step ]",
+        "  %fc_c1v = phi i64 [ %fc_c1, %fc_nc1 ], [ %fc_c1_b, %fl_col_step ]",
+        "  %fc_more = icmp ult i64 %fc_i, %fc_rns",
+        "  br i1 %fc_more, label %fl_col_hb0, label %fl_col_done, !prof !0",
+        "fl_col_hb0:",
+        "  %fc_m256 = and i64 %fc_i, 255",
+        "  %fc_nz = icmp ne i64 %fc_i, 0",
+        "  %fc_z256 = icmp eq i64 %fc_m256, 0",
+        "  %fc_do_hb = and i1 %fc_nz, %fc_z256",
+        "  br i1 %fc_do_hb, label %fl_col_hb, label %fl_col_body, !prof !1",
+        "fl_col_hb:",
+    ])
+    if is_wasm:
+        out.extend([
+            "  %fc_hbc = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+            "  %fc_hbd = sub nsw i32 %fc_hbc, 256",
+            "  store i32 %fc_hbd, ptr @ioHeartbeatPollCountdown, align 4",
+            "  %fc_hdue = icmp slt i32 %fc_hbd, 0",
+            "  %fc_lim = load ptr, ptr %vm_limp, align 8",
+            "  %fc_ovf = icmp ult ptr %sp_in, %fc_lim",
+            "  %fc_chk = or i1 %fc_hdue, %fc_ovf",
+            "  br i1 %fc_chk, label %fl_col_hb_call, label %fl_col_body, !prof !1",
+        ])
+    else:
+        out.extend([
+            "  %fc_lim = load volatile ptr, ptr %vm_limp, align 8",
+            "  %fc_chk = icmp ult ptr %sp_in, %fc_lim",
+            "  br i1 %fc_chk, label %fl_col_hb_call, label %fl_col_body, !prof !1",
+        ])
+    out.extend([
+        "fl_col_hb_call:",
+        "  %fc_hb_t1p = getelementptr inbounds i8, ptr %fp_in, i64 -40",
+        "  store i64 %fc_ncv, ptr %fc_hb_t1p, align 8",
+        "  %fc_hb_nsh = shl i64 %fc_rns, 3",
+        "  %fc_hb_ns = or i64 %fc_hb_nsh, 1",
+        "  %fc_hb_t2p = getelementptr inbounds i8, ptr %fp_in, i64 -48",
+        "  store i64 %fc_hb_ns, ptr %fc_hb_t2p, align 8",
+        "  %fc_hb_ip1 = add nuw nsw i64 %fc_i, 1",
+        "  %fc_hb_ish = shl i64 %fc_hb_ip1, 3",
+        "  %fc_hb_ismi = or i64 %fc_hb_ish, 1",
+        "  %fc_hb_t3p = getelementptr inbounds i8, ptr %fp_in, i64 -56",
+        "  store i64 %fc_hb_ismi, ptr %fc_hb_t3p, align 8",
+        "  %fc_hb_sp = getelementptr inbounds i64, ptr %sp_in, i64 -1",
+        "  store i64 9, ptr %fc_hb_sp, align 8",
+        "  %fc_hb_m = load i64, ptr %method.slot, align 8",
+        "  %fc_hb_mp = inttoptr i64 %fc_hb_m to ptr",
+        f"  %fc_hb_ip = getelementptr inbounds i8, ptr %fc_hb_mp, i64 {bc_start + 12}",
+        f"  %fc_evr = call i32 @llvmir_rt_aot_events(ptr %vm, ptr %fc_hb_ip, ptr %fc_hb_sp, ptr %fp_in, i64 %fc_hb_m, i32 {bc_start + 12})",
+        "  %fc_evok = icmp ne i32 %fc_evr, 0",
+        "  br i1 %fc_evok, label %fl_col_hb_ok, label %fl_col_hb_bail, !prof !0",
+        "fl_col_hb_bail:",
+        f"  ret i64 {AOT_BAILOUT_SENTINEL}",
+        "fl_col_hb_ok:",
+        "  %fc_mp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -8",
+        "  %fc_m_rl = load i64, ptr %fc_mp_rl, align 8",
+        "  store i64 %fc_m_rl, ptr %method.slot, align 8",
+        "  %fc_rp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -32",
+        "  %fc_r_rl = load i64, ptr %fc_rp_rl, align 8",
+        "  store i64 %fc_r_rl, ptr %rcvr.slot, align 8",
+        "  %fc_ncp_rl = getelementptr inbounds i8, ptr %fp_in, i64 -40",
+        "  %fc_nc_rl = load i64, ptr %fc_ncp_rl, align 8",
+        "  store i64 %fc_nc_rl, ptr %tmp.1, align 8",
+        "  %fc_bp_rl = getelementptr inbounds i8, ptr %fp_in, i64 16",
+        "  %fc_blk_rl = load i64, ptr %fc_bp_rl, align 8",
+        "  store i64 %fc_blk_rl, ptr %tmp.0, align 8",
+        "  %fc_ncm_rl = and i64 %fc_nc_rl, %fc_sm",
+        "  %fc_nco0_rl = icmp eq i64 %fc_ncm_rl, %fc_om",
+        "  %fc_nco1_rl = icmp uge i64 %fc_nc_rl, %fc_ps",
+        "  %fc_ncold_rl = or i1 %fc_nco0_rl, %fc_nco1_rl",
+    ])
+    fc_ba_rl = ah.oop_to_addr(out, tg, "%fc_blk_rl")
+    fc_cb_rl = ah.ld(out, tg, "i64", fc_ba_rl, 16, 8)
+    fc_br_rl = ah.ld(out, tg, "i64", fc_ba_rl, 32, 8)
+    fc_bns_rl = ah.ld(out, tg, "i8", fc_ba_rl, 7, 1)
+    out.extend([
+        f"  %fcrl_h1 = icmp uge i8 {fc_bns_rl}, 5",
+        "  br i1 %fcrl_h1, label %fcrl_lc0, label %fcrl_nc0",
+        "fcrl_lc0:",
+    ])
+    fcrl_c0 = ah.ld(out, tg, "i64", fc_ba_rl, 40, 8)
+    out.extend([
+        f"  %fcrl_h2 = icmp uge i8 {fc_bns_rl}, 6",
+        "  br i1 %fcrl_h2, label %fcrl_lc1, label %fcrl_nc1",
+        "fcrl_lc1:",
+    ])
+    fcrl_c1 = ah.ld(out, tg, "i64", fc_ba_rl, 48, 8)
+    out.extend([
+        "  br label %fcrl_nc1",
+        "fcrl_nc0:",
+        "  br label %fcrl_nc1",
+        "fcrl_nc1:",
+        f"  %fcrl_c0v = phi i64 [ %vm_nil, %fcrl_nc0 ], [ {fcrl_c0}, %fcrl_lc0 ], [ {fcrl_c0}, %fcrl_lc1 ]",
+        f"  %fcrl_c1v = phi i64 [ %vm_nil, %fcrl_nc0 ], [ %vm_nil, %fcrl_lc0 ], [ {fcrl_c1}, %fcrl_lc1 ]",
+        "  br label %fl_col_body",
+        "fl_col_body:",
+        "  %fc_rcvr_b = phi i64 [ %fc_rcvr, %fl_col_hb0 ], [ %fc_rcvr, %fl_col_hb ], [ %fc_r_rl, %fcrl_nc1 ]",
+        "  %fc_nc_b = phi i64 [ %fc_ncv, %fl_col_hb0 ], [ %fc_ncv, %fl_col_hb ], [ %fc_nc_rl, %fcrl_nc1 ]",
+        "  %fc_ncold_b = phi i1 [ %fc_ncold_v, %fl_col_hb0 ], [ %fc_ncold_v, %fl_col_hb ], [ %fc_ncold_rl, %fcrl_nc1 ]",
+        f"  %fc_cb_b = phi i64 [ %fc_cb, %fl_col_hb0 ], [ %fc_cb, %fl_col_hb ], [ {fc_cb_rl}, %fcrl_nc1 ]",
+        f"  %fc_br_b = phi i64 [ %fc_br, %fl_col_hb0 ], [ %fc_br, %fl_col_hb ], [ {fc_br_rl}, %fcrl_nc1 ]",
+        "  %fc_c0_b = phi i64 [ %fc_c0v, %fl_col_hb0 ], [ %fc_c0v, %fl_col_hb ], [ %fcrl_c0v, %fcrl_nc1 ]",
+        "  %fc_c1_b = phi i64 [ %fc_c1v, %fl_col_hb0 ], [ %fc_c1v, %fl_col_hb ], [ %fcrl_c1v, %fcrl_nc1 ]",
+        "  %fc_eo0 = shl nuw nsw i64 %fc_i, 3",
+        "  %fc_eo = add nuw nsw i64 %fc_eo0, 8",
+    ])
+    fc_ra_b = ah.oop_to_addr(out, tg, "%fc_rcvr_b")
+    fc_ep = ah.add_i64(out, tg, fc_ra_b, "%fc_eo")
+    fc_el = ah.ld(out, tg, "i64", fc_ep, 0, 8)
+    out.extend([
+        f"  %fc_res = call i64 @llvmir_aot_eval_leaf(ptr %vm, i64 %fc_cb_b, i64 %fc_br_b, i64 {fc_el}, i64 %fc_c0_b, i64 %fc_c1_b, i64 %vm_nil, i32 %fc_bcs)",
+        f"  %fc_dec = icmp eq i64 %fc_res, {AOT_DECLINE_SENTINEL}",
+        "  %fc_res_t = and i64 %fc_res, 7",
+        "  %fc_res_p = icmp eq i64 %fc_res_t, 0",
+        "  %fc_wb = and i1 %fc_ncold_b, %fc_res_p",
+        "  %fc_slow = or i1 %fc_dec, %fc_wb",
+        "  br i1 %fc_slow, label %fl_col_yield, label %fl_col_step, !prof !1",
+        "fl_col_step:",
+    ])
+    fc_nca_b = ah.oop_to_addr(out, tg, "%fc_nc_b")
+    fc_dp = ah.add_i64(out, tg, fc_nca_b, "%fc_eo")
+    ah.st(out, tg, "i64", "%fc_res", fc_dp, 0, 8)
+    out.extend([
+        "  %fc_i1 = add nuw nsw i64 %fc_i, 1",
+        "  br label %fl_col_hdr",
+        "fl_col_yield:",
+        "  %fc_ip1 = add nuw nsw i64 %fc_i, 1",
+        "  %fc_ish = shl i64 %fc_ip1, 3",
+        "  %fc_ismi = or i64 %fc_ish, 1",
+        "  store i64 %fc_ismi, ptr %tmp.3, align 8",
+        "  br label %pc_12_entry",
+        "fl_col_done:",
+        # Check hasContext & non-base frame (could have married or split stack page during
+        # `self species new:`); if so, let standard loop exit at pc_12_entry handle it cleanly!
+        "  %fc_hcp = getelementptr inbounds i8, ptr %fp_in, i64 -22",
+        "  %fc_hc = load i8, ptr %fc_hcp, align 1",
+        "  %fc_unm = icmp eq i8 %fc_hc, 0",
+        "  %fc_cfp = load ptr, ptr %fp_in, align 8",
+        "  %fc_notb = icmp ne ptr %fc_cfp, null",
+        "  %fc_retok = and i1 %fc_unm, %fc_notb",
+        "  br i1 %fc_retok, label %fl_col_ret, label %fl_col_yield, !prof !0",
+        "fl_col_ret:",
+        "  ret i64 %fc_ncv",
+    ])
 
 
 def lower_method_aot(
@@ -1253,7 +5031,11 @@ def lower_method_aot(
         out.append(f"  store i64 {av}, ptr %tmp.{i}, align 8")
     for i in range(num_args, num_temps):
         out.append(f"  store i64 %vm_nil, ptr %tmp.{i}, align 8")
-    out.append("  br label %pc_0_entry")
+    fast_entry_lbl = emit_aot_block_loop_entry_fast_path(
+        m, ah, is_wasm, tg, bc_start, num_args, num_temps, bc, rcvr0, out
+    )
+    if not fast_entry_lbl:
+        out.append("  br label %pc_0_entry")
 
     out.append("osr_entry:")
     out.append("  %start_pc = sub nuw nsw i32 %osr_tag, 1")
@@ -1330,6 +5112,13 @@ def lower_method_aot(
         return r
 
     # Emit LLVM IR for every reachable decoded SistaV1 instruction!
+    is_collect_fast = (
+        m["name"] == "SequenceableCollection>>#collect:"
+        and num_args == 1
+        and num_temps == 4
+        and len(bc) >= 13
+        and bc[:13] == [76, 128, 76, 114, 125, 209, 76, 114, 210, 81, 245, 3, 67]
+    )
     for ins in insns:
         cur_pc = ins.pc
         if cur_pc not in depth_at:
@@ -1337,6 +5126,8 @@ def lower_method_aot(
         in_depth = depth_at[cur_pc]
         op = ins.op
         prefix = f"pc_{cur_pc}_"
+        if is_collect_fast and cur_pc == 12:
+            emit_aot_collect_loop_fast_path(ah, is_wasm, tg, bc_start, out)
         out.append(f"{prefix}entry:")
 
         # Handle extended pushInt (extB + 232) and extended jumps (extB + 237/238/239) cleanly!
@@ -1664,6 +5455,8 @@ def lower_method_aot(
                         off_put = 256 * 8 if int(is_put_s) != 0 else 0
                         p_res = ah.to_ptr(out, tg, ep_a, off_put)
                         out.append(f"  {dst} = getelementptr i8, ptr {p_res}, i64 0")
+                    elif name == "vm_point_header":
+                        emit_load_vm(out, "i64", OFF_POINT_HDR, dst=dst)
                     elif name == "vm_alloc_eden_try":
                         bytes_v, head_v = args[0], args[1]
                         fsp = emit_load_vm(out, "ptr", OFF_FREE_START_P)
@@ -1965,7 +5758,7 @@ def lower_method_aot(
                         l_ok = tg.label("aok")
                         surviving = cur_d - 2
                         out.append(
-                            f"  {res_v} = call i64 @llvmir_aot_arith_mixed(ptr %vm, ptr {ca_ip}, ptr {ca_sp}, ptr %fp_in, i64 {ca_m})"
+                            f"  {res_v} = call i64 @llvmir_aot_arith_mixed(ptr %vm, ptr {ca_ip}, ptr {ca_sp}, ptr %fp_in, i64 {ca_m}, i32 %depth)"
                         )
                         out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
                         out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
@@ -2138,6 +5931,9 @@ def generate_aot_ir(
     if with_jit and not is_wasm:
         parts.append(
             f"declare {cc} i64 @llvmir_aot_exec_e0(ptr, ptr, ptr, ptr, i64, i64) nounwind"
+        )
+        parts.append(
+            f"declare i32 @llvmir_rt_aot_tierup_jit(ptr, ptr, ptr, ptr, i64, ptr, i32) cold noinline{nw}"
         )
 
     parts.extend([

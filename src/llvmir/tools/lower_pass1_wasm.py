@@ -57,6 +57,7 @@ from lower_pass1 import (
     OFF_OUT_SP,
     OFF_OUT_TOS,
     OFF_PERM_START,
+    OFF_POINT_HDR,
     OFF_PRIM_AT,
     OFF_PRIM_ATPUT,
     OFF_PRIM_CLASS,
@@ -92,7 +93,7 @@ WASM64_TRIPLE = "wasm64-unknown-emscripten"
 GROUPED_FAMILIES: List[Tuple[str, str, List[int], str]] = [
     ("push_lit_var", "bc_push_lit_var", list(range(16, 32)), "mask15"),
     ("push_lit", "bc_push_lit", list(range(32, 64)), "mask31"),
-    ("send_special", "bc_send_special", [107, 115, 116, 117, 123, 124, 125, 126, 127], "sub96"),
+    ("send_special", "bc_send_special", [115, 116, 117, 123, 124, 125], "sub96"),
     ("send_lit_0", "bc_send_lit_0", list(range(128, 144)), "mask15"),
     ("send_lit_1", "bc_send_lit_1", list(range(144, 160)), "mask15"),
     ("send_lit_2", "bc_send_lit_2", list(range(160, 176)), "mask15"),
@@ -907,6 +908,8 @@ def emit_wasm_interpreter(
                         b_lines.append(f"{l_done}:")
                         b_lines.append(f"  {dst} = phi i32 [ 0, %{prev_lbl} ], [ {need32}, %{l_chk} ]")
                         cur_exit_lbl = l_done
+                    elif name == "vm_point_header":
+                        emit_load_vm(b_lines, tg, "i64", OFF_POINT_HDR, dst=dst)
                     elif name == "vm_alloc_eden_try":
                         bytes_v, head_v = args[0], args[1]
                         fsp = emit_load_vm(b_lines, tg, "ptr", OFF_FREE_START_P)
@@ -2549,13 +2552,13 @@ def emit_wasm_interpreter(
         cold_blocks.append(f"  call void @llvmir_rt_events(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %ev_m)")
         if aot:
             cold_blocks.extend([
-                "  %ev_aot_p = getelementptr inbounds i8, ptr %vm, i64 232",
+                "  %ev_aot_p = getelementptr inbounds i8, ptr %vm, i64 288",
                 "  %ev_aot_fn = load ptr, ptr %ev_aot_p, align 8",
                 "  %ev_has_aot = icmp ne ptr %ev_aot_fn, null",
                 "  br i1 %ev_has_aot, label %ev_call_aot, label %ev_rel_p1, !prof !1",
                 "ev_call_aot:",
                 "  store ptr null, ptr %ev_aot_p, align 8",
-                "  %ev_pc_p = getelementptr inbounds i8, ptr %vm, i64 248",
+                "  %ev_pc_p = getelementptr inbounds i8, ptr %vm, i64 304",
                 "  %ev_pc = load i32, ptr %ev_pc_p, align 4",
                 "  %ev_pc1 = add nuw nsw i32 %ev_pc, 1",
                 "  %ev_dpc = shl i32 %ev_pc1, 8",
@@ -2604,7 +2607,7 @@ def emit_wasm_interpreter(
         )
         if aot:
             cold_blocks.extend([
-                "  %sm_aot_p = getelementptr inbounds i8, ptr %vm, i64 232",
+                "  %sm_aot_p = getelementptr inbounds i8, ptr %vm, i64 288",
                 "  %sm_aot_fn = load ptr, ptr %sm_aot_p, align 8",
                 "  %sm_has_aot = icmp ne ptr %sm_aot_fn, null",
                 "  br i1 %sm_has_aot, label %sm_call_aot, label %sm_rel_p1, !prof !1",

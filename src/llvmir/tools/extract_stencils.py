@@ -551,6 +551,17 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
                 "stencil_fused_eq_jfalse_cold_s1",
                 "stencil_fused_eq_jtrue_cold_s0",
                 "stencil_fused_eq_jtrue_cold_s1",
+                "stencil_send_ne_cold_s0",
+                "stencil_send_ne_cold_s1",
+                "stencil_fused_ne_jfalse_cold_s0",
+                "stencil_fused_ne_jfalse_cold_s1",
+                "stencil_fused_ne_jtrue_cold_s0",
+                "stencil_fused_ne_jtrue_cold_s1",
+                "stencil_send_add_cold_s1",
+                "stencil_send_sub_cold_s1",
+                "stencil_send_mul_cold_s1",
+                "stencil_fused_add_temp_cold_s1",
+                "stencil_fused_sub_temp_cold_s1",
             )
         )
         is_ret_st = cur_name.startswith("stencil_return_")
@@ -656,15 +667,23 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
                         f"is not final instruction (size={sz})"
                     )
             else:
-                # Cold send_pic*_cold / send_{at,at_put,size}_cold_s*: must have a conditional branch
-                # strictly before str x30 bypassing [s_addr, l_addr] to the miss/fallback block!
+                # Cold send_pic*_cold / send_*_cold_s*: must have a conditional branch
+                # strictly before str x30 bypassing [s_addr, l_addr] to a miss/fallback block
+                # (placed either after l_addr or in an earlier exiting block before s_addr)!
                 has_miss_br = False
                 for addr, mnem, ops, _ in active_insns[:s_i]:
                     if is_cond_branch(mnem):
                         m = branch_tgt_re.search(ops)
-                        if m and int(m.group(1), 16) > l_addr:
-                            has_miss_br = True
-                            break
+                        if m:
+                            tgt = int(m.group(1), 16)
+                            if tgt > l_addr:
+                                has_miss_br = True
+                                break
+                            if tgt < s_addr and any(
+                                m2 in ("b", "br") for a2, m2, _, _ in active_insns if tgt <= a2 < s_addr
+                            ):
+                                has_miss_br = True
+                                break
                 if not has_miss_br:
                     raise ValueError(
                         f"RSB shrink-wrap violation in cold AArch64 stencil '{cur_name}': missing miss/fallback branch before str x30"

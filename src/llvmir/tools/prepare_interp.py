@@ -256,7 +256,15 @@ def main() -> None:
         fail(f"primitiveObjectAtPut found {tail.count(prim_obj_at_put)} times in tail")
     pi = tail.index(prim_obj_at_put)
     pj = tail.index("\n}\n", pi)
-    if jit_mode:
+    if jit_mode and aot_mode:
+        tail = (
+            tail[:pj]
+            + "\n\tif (_index == 1 && (llvmir_jit_maybe_seen((Oop)_thisReceiver) || llvmir_aot_is_seen_or_old((Oop)_thisReceiver))) llvmirRefillMethodCache();"
+            + "\n\tllvmir_jit_flush_method_on_write(_thisReceiver);"
+            + "\n\tllvmir_aot_flush_method(_thisReceiver);"
+            + tail[pj:]
+        )
+    elif jit_mode:
         tail = (
             tail[:pj]
             + "\n\tif (_index == 1 && llvmir_jit_maybe_seen((Oop)_thisReceiver)) llvmirRefillMethodCache();"
@@ -266,7 +274,7 @@ def main() -> None:
     elif aot_mode:
         tail = (
             tail[:pj]
-            + "\n\tif (_index == 1) llvmirRefillMethodCache();"
+            + "\n\tif (_index == 1 && llvmir_aot_is_seen_or_old((Oop)_thisReceiver)) llvmirRefillMethodCache();"
             + "\n\tllvmir_aot_flush_method(_thisReceiver);"
             + tail[pj:]
         )

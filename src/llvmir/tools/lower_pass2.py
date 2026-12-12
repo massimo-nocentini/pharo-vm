@@ -48,6 +48,7 @@ from lower_pass1 import (
     OFF_BARR_AP_CI,
     OFF_BARR_AT_CI,
     OFF_BARR_SZ_CI,
+    OFF_BLK_CNTS,
     OFF_BSTR_AP_CI,
     OFF_BSTR_AT_CI,
     OFF_BSYM_EQ_CI,
@@ -56,12 +57,19 @@ from lower_pass1 import (
     OFF_FALSE,
     OFF_FREE_START_P,
     OFF_HIDDEN_ROOTS,
+    OFF_JIT_BASERSP,
+    OFF_JIT_MTBL,
+    OFF_JIT_OUTENT,
+    OFF_JIT_SCR0,
+    OFF_JIT_SCR1,
     OFF_NEW_MASK,
     OFF_NEW_START,
     OFF_NIL,
     OFF_OLD_MASK,
     OFF_OUT_TOS,
     OFF_PERM_START,
+    OFF_POINT_HDR,
+    OFF_RETMAP,
     OFF_SCAV_THR_P,
     OFF_SPACE_MASK,
     OFF_SPL_SELS,
@@ -75,15 +83,6 @@ from lower_pass1 import (
     parse_canonical_ll,
     simulate_block_tos as _p1_simulate_block_tos,
 )
-
-# Pass 2 extra LLVMIRHotState offsets (checked via _Static_assert in runtime_bridge.inc)
-OFF_RETMAP      = 232
-OFF_JIT_MTBL    = 240
-OFF_JIT_SCR0    = 248
-OFF_JIT_SCR1    = 256
-OFF_JIT_OUTENT  = 264
-OFF_BLK_CNTS    = 272
-OFF_JIT_BASERSP = 280
 
 P2_TERMINATING_INTRINSICS = {
     "vm_dispatch_next",
@@ -226,6 +225,18 @@ def emit_imm32(
     else:
         b_lines.append(f"  {res} = load i32, ptr @__vm_hole_{name}, align 4")
     return res
+
+
+def emit_imm64_signed(b_lines: List[str], tg: TempGen, target: str, name: str) -> str:
+    if target == "x86_64":
+        v64 = tg.next("s64")
+        b_lines.append(f"  {v64} = ptrtoint ptr @__vm_imm_{name} to i64")
+        return v64
+    v32 = tg.next("s32")
+    v64 = tg.next("s64")
+    b_lines.append(f"  {v32} = load i32, ptr @__vm_hole_{name}, align 4")
+    b_lines.append(f"  {v64} = sext i32 {v32} to i64")
+    return v64
 
 
 def emit_imm64_nonneg(b_lines: List[str], tg: TempGen, target: str, name: str) -> str:
@@ -856,6 +867,165 @@ cold2:
 }}"""
 
 
+def emit_fast_mul_s1_stencil(stencil_name: str, cc_str: str) -> str:
+    """Ultra-lean SmallInt-only hot stencil for send_mul_s1 (splits SmallFloat/mixed/Point to HOLE_COLD!)."""
+    return f"""define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+  %r = load i64, ptr %sp, align 8
+  %both = and i64 %r, %tos
+  %is_smi = and i64 %both, 1
+  %ok_smi = icmp ne i64 %is_smi, 0
+  br i1 %ok_smi, label %smi, label %cold1, !prof !0
+smi:
+  %rv = ashr i64 %r, 3
+  %av = ashr i64 %tos, 3
+  %ov_res = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 %rv, i64 %av)
+  %p = extractvalue {{ i64, i1 }} %ov_res, 0
+  %ov = extractvalue {{ i64, i1 }} %ov_res, 1
+  %p_hi = ashr i64 %p, 60
+  %p_hi1 = add i64 %p_hi, 1
+  %out_smi = icmp ugt i64 %p_hi1, 1
+  %bad = or i1 %ov, %out_smi
+  br i1 %bad, label %cold2, label %done, !prof !1
+done:
+  %psh = shl i64 %p, 3
+  %res = or i64 %psh, 1
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 1
+  %rf = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %nsp, ptr %fp, i64 %res, i64 %method)
+  ret i64 %rf
+cold1:
+  %rc1 = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %rc1
+cold2:
+  %rc2 = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %rc2
+}}"""
+
+
+def emit_arith_cold_s1_stencil(stencil_name: str, cc_str: str, target: str, op_kind: str) -> str:
+    """Cold companion for send_{add,sub,mul}_fast_s1:
+    1. Handles SmallFloat64 x SmallFloat64 AND mixed SmallInt/SmallFloat64 inline (zero C call!).
+    2. Dispatches non-numeric pointer receivers (Point>>+, Point>>-, Point>>*, Fraction, etc.)
+       directly via hardware-RSB @llvmir_jit_mega_send_1 (zero C call, zero RSB wipe!).
+    3. SmallInt overflow / BoxedFloat64 / immediate non-numeric -> @__vm_hole_thunk_arith_mixed_s1."""
+    fop_map = {"add": ("fadd", 0), "sub": ("fsub", 1), "mul": ("fmul", 8)}
+    fop, sp_idx = fop_map[op_kind]
+    tg = TempGen(f"ac_{op_kind}_")
+    b_lines: List[str] = [
+        f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
+    ]
+    b_lines.append(f"""  %r = load i64, ptr %sp, align 8
+  %rt = and i64 %r, 7
+  %at = and i64 %tos, 7
+  %r_smi = icmp eq i64 %rt, 1
+  %a_smi = icmp eq i64 %at, 1
+  %both_smi = and i1 %r_smi, %a_smi
+  br i1 %both_smi, label %fb, label %chk_fp, !prof !1
+chk_fp:
+  %r_sf = icmp eq i64 %rt, 4
+  %a_sf = icmp eq i64 %at, 4
+  %r_num = or i1 %r_smi, %r_sf
+  %a_num = or i1 %a_smi, %a_sf
+  %both_num = and i1 %r_num, %a_num
+  br i1 %both_num, label %dec_r, label %chk_ptr, !prof !0
+dec_r:
+  br i1 %r_sf, label %dec_r_sf, label %dec_r_smi, !prof !0
+dec_r_sf:
+  %r_rot0 = lshr i64 %r, 3
+  %r_nz = icmp ugt i64 %r_rot0, 1
+  %r_adj = add i64 %r_rot0, 8070450532247928832
+  %r_rot1 = select i1 %r_nz, i64 %r_adj, i64 %r_rot0
+  %r_lo = lshr i64 %r_rot1, 1
+  %r_hi = shl i64 %r_rot1, 63
+  %r_bits = or i64 %r_lo, %r_hi
+  %xd_sf = bitcast i64 %r_bits to double
+  br label %dec_a
+dec_r_smi:
+  %r_iv = ashr i64 %r, 3
+  %xd_smi = sitofp i64 %r_iv to double
+  br label %dec_a
+dec_a:
+  %xd = phi double [ %xd_sf, %dec_r_sf ], [ %xd_smi, %dec_r_smi ]
+  br i1 %a_sf, label %dec_a_sf, label %dec_a_smi, !prof !0
+dec_a_sf:
+  %a_rot0 = lshr i64 %tos, 3
+  %a_nz = icmp ugt i64 %a_rot0, 1
+  %a_adj = add i64 %a_rot0, 8070450532247928832
+  %a_rot1 = select i1 %a_nz, i64 %a_adj, i64 %a_rot0
+  %a_lo = lshr i64 %a_rot1, 1
+  %a_hi = shl i64 %a_rot1, 63
+  %a_bits = or i64 %a_lo, %a_hi
+  %yd_sf = bitcast i64 %a_bits to double
+  br label %do_fp
+dec_a_smi:
+  %a_iv = ashr i64 %tos, 3
+  %yd_smi = sitofp i64 %a_iv to double
+  br label %do_fp
+do_fp:
+  %yd = phi double [ %yd_sf, %dec_a_sf ], [ %yd_smi, %dec_a_smi ]
+  %res_d = {fop} double %xd, %yd
+  %dbits = bitcast double %res_d to i64
+  %dlo = shl i64 %dbits, 1
+  %dhi = lshr i64 %dbits, 63
+  %drot = or i64 %dlo, %dhi
+  %disz = icmp ule i64 %drot, 1
+  br i1 %disz, label %enc_z, label %enc_nz, !prof !1
+enc_z:
+  %ez0 = shl i64 %drot, 3
+  %ez = or i64 %ez0, 4
+  br label %finish_sf
+enc_nz:
+  %drot2 = sub i64 %drot, 8070450532247928832
+  %dchk = add i64 %drot2, -2
+  %dfits = icmp ult i64 %dchk, 2305843009213693950
+  br i1 %dfits, label %enc_f, label %fb, !prof !0
+enc_f:
+  %ef0 = shl i64 %drot2, 3
+  %ef = or i64 %ef0, 4
+  br label %finish_sf
+finish_sf:
+  %sf_oop = phi i64 [ %ez, %enc_z ], [ %ef, %enc_f ]
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 1
+  %rft = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %nsp, ptr %fp, i64 %sf_oop, i64 %method)
+  ret i64 %rft
+chk_ptr:
+  %r_ptr = icmp eq i64 %rt, 0
+  br i1 %r_ptr, label %ld_hdr, label %fb, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 %r to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %ci = and i32 %hdr, 4194303
+  %nf0 = icmp ne i32 %ci, 0
+  %nf8 = icmp ne i32 %ci, 8
+  %ok_m = and i1 %nf0, %nf8
+  br i1 %ok_m, label %do_mega, label %fb, !prof !0
+do_mega:
+  %sp_c = getelementptr inbounds i64, ptr %sp, i64 -1
+  store i64 %tos, ptr %sp_c, align 8
+  %p_s0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR0}
+  %ci64 = zext i32 %ci to i64
+  store i64 %ci64, ptr %p_s0, align 8
+  %p_s1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR1}
+  store ptr null, ptr %p_s1, align 8
+  %p_spl = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPL_SELS}
+  %spls = load i64, ptr %p_spl, align 8
+  %splp = inttoptr i64 %spls to ptr
+  %p_sel = getelementptr inbounds i8, ptr %splp, i64 {8 + sp_idx * 16}
+  %sel = load i64, ptr %p_sel, align 8""")
+    cip = emit_cur_ip(b_lines, tg, target)
+    osp, ofp, otos, om = emit_rsb_call(
+        b_lines, tg, target, "@__vm_hole_thunk_mega_send_1", cip, "%sp_c", "%r", "%sel", indirect_reg=True
+    )
+    b_lines.append(
+        f"  %rmg = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp}, ptr {ofp}, i64 {otos}, i64 {om})"
+    )
+    b_lines.append("  ret i64 %rmg")
+    b_lines.append("fb:")
+    cip_fb = emit_cur_ip(b_lines, tg, target)
+    emit_indirect_tail_thunk(b_lines, tg, cc_str, "@__vm_hole_thunk_arith_mixed_s1", cip_fb, "%sp", "%fp", "%tos", "%method")
+    b_lines.append("}")
+    return "\n".join(b_lines)
+
+
 def emit_fast_at_s1_stencil(stencil_name: str, cc_str: str) -> str:
     """Ultra-lean Array-only hot stencil for send_at_s1 (keeps tinyBenchmarks Sieve loop tiny!).
     ByteString, ByteArray, and megamorphic RSB dispatch (Dictionary/OrderedCollection/etc.)
@@ -1403,12 +1573,13 @@ def emit_fused_temp_float_cold_stencil(
         fb_tos = "%tos"
 
     # Check both are SmallFloat64: (r & 7) == 4 && (a & 7) == 4
+    not_sf_lbl = "chk_ptr" if kind in ("add", "sub") else "fb"
     b_lines.append(f"""  %rt = and i64 {r_v}, 7
   %at = and i64 {a_v}, 7
   %r_sf = icmp eq i64 %rt, 4
   %a_sf = icmp eq i64 %at, 4
   %both_sf = and i1 %r_sf, %a_sf
-  br i1 %both_sf, label %decode, label %fb, !prof !0
+  br i1 %both_sf, label %decode, label %{not_sf_lbl}, !prof !0
 decode:
   %r_rot0 = lshr i64 {r_v}, 3
   %r_nz = icmp ugt i64 %r_rot0, 1
@@ -1461,6 +1632,42 @@ finish_sf:
                 f"  %rft = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sf_oop, i64 %method)"
             )
         b_lines.append("  ret i64 %rft")
+        if kind in ("add", "sub"):
+            sp_idx = 0 if kind == "add" else 1
+            b_lines.append(f"""chk_ptr:
+  %r_ptr = icmp eq i64 %rt, 0
+  br i1 %r_ptr, label %ld_hdr, label %fb, !prof !0
+ld_hdr:
+  %rp = inttoptr i64 {r_v} to ptr
+  %hdr = load i32, ptr %rp, align 4
+  %ci = and i32 %hdr, 4194303
+  %nf0 = icmp ne i32 %ci, 0
+  %nf8 = icmp ne i32 %ci, 8
+  %ok_m = and i1 %nf0, %nf8
+  br i1 %ok_m, label %do_mega, label %fb, !prof !0
+do_mega:
+  %sp_r = getelementptr inbounds i64, ptr %sp, i64 -1
+  store i64 {r_v}, ptr %sp_r, align 8
+  %sp_c = getelementptr inbounds i64, ptr %sp, i64 -2
+  store i64 {a_v}, ptr %sp_c, align 8
+  %p_s0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR0}
+  %ci64 = zext i32 %ci to i64
+  store i64 %ci64, ptr %p_s0, align 8
+  %p_s1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR1}
+  store ptr null, ptr %p_s1, align 8
+  %p_spl = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPL_SELS}
+  %spls = load i64, ptr %p_spl, align 8
+  %splp = inttoptr i64 %spls to ptr
+  %p_sel = getelementptr inbounds i8, ptr %splp, i64 {8 + sp_idx * 16}
+  %sel = load i64, ptr %p_sel, align 8""")
+            cip_m = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
+            osp, ofp, otos, om = emit_rsb_call(
+                b_lines, tg, target, "@__vm_hole_thunk_mega_send_1", cip_m, "%sp_c", r_v, "%sel", indirect_reg=True
+            )
+            b_lines.append(
+                f"  %rmg = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp}, ptr {ofp}, i64 {otos}, i64 {om})"
+            )
+            b_lines.append("  ret i64 %rmg")
     else:
         # le_jfalse -> jump if NOT (x <= y) = !(ole) = ugt; lt_jfalse -> jump if NOT (x < y) = !(olt) = uge
         fpred = "ugt" if kind == "le_jfalse" else "uge"
@@ -1480,9 +1687,9 @@ do_fall:
     return "\n".join(b_lines)
 
 
-def emit_fast_eq_stencil(stencil_name: str, cc_str: str, in_tos: int, mode: str) -> str:
-    """Ultra-lean SmallInt-only hot stencil for send_eq / fused_eq_jfalse / fused_eq_jtrue.
-    Splits SmallFloat64 + Reflectivity-safe Character/Object/ByteSymbol = to @__vm_hole_cold!"""
+def emit_fast_eq_stencil(stencil_name: str, cc_str: str, in_tos: int, mode: str, negate: bool = False) -> str:
+    """Ultra-lean SmallInt-only hot stencil for send_eq/ne and fused eq/ne + jfalse/jtrue.
+    Splits SmallFloat64 + Reflectivity-safe Character/Object/ByteSymbol/mega_send to @__vm_hole_cold!"""
     if in_tos == 1:
         load_args = "  %r = load i64, ptr %sp, align 8\n"
         a_v = "%tos"
@@ -1499,7 +1706,8 @@ def emit_fast_eq_stencil(stencil_name: str, cc_str: str, in_tos: int, mode: str)
         cold_tos = "poison"
 
     if mode == "push":
-        body = f"""  %eq = icmp eq i64 %r, {a_v}
+        cmp_p = "ne" if negate else "eq"
+        body = f"""  %eq = icmp {cmp_p} i64 %r, {a_v}
   %p_t = getelementptr inbounds i8, ptr %vm, i64 {OFF_TRUE}
   %tv = load i64, ptr %p_t, align 8
   %p_f = getelementptr inbounds i8, ptr %vm, i64 {OFF_FALSE}
@@ -1509,7 +1717,10 @@ def emit_fast_eq_stencil(stencil_name: str, cc_str: str, in_tos: int, mode: str)
   %rf = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %nsp, ptr %fp, i64 %bv, i64 %method)
   ret i64 %rf"""
     else:
-        pred = "ne" if mode == "jfalse" else "eq"
+        if negate:
+            pred = "eq" if mode == "jfalse" else "ne"
+        else:
+            pred = "ne" if mode == "jfalse" else "eq"
         body = f"""  %take = icmp {pred} i64 %r, {a_v}
   %nsp = getelementptr inbounds i64, ptr %sp, i64 {drop_n}
   br i1 %take, label %do_jmp, label %do_fall
@@ -1533,12 +1744,12 @@ cold:
 }}"""
 
 
-def emit_eq_cold_stencil(stencil_name: str, cc_str: str, target: str, in_tos: int, mode: str) -> str:
-    """Cold companion for send_eq / fused_eq_jfalse / fused_eq_jtrue:
-    1. SmallFloat64 == SmallFloat64
-    2. Character == Character (when Reflectivity-safe vm->charEqIsIdent != 0)
-    3. Verified eqIdentClasses[rtag & 255] == rtag (Object>>= / nil / true / false / AST nodes!)
-    4. Verified ByteSymbol == ByteSymbol (rtag == vm->byteSymbolEqClassIdx && atag == rtag)
+def emit_eq_cold_stencil(stencil_name: str, cc_str: str, target: str, in_tos: int, mode: str, negate: bool = False) -> str:
+    """Cold companion for send_eq/ne and fused eq/ne + jfalse/jtrue:
+    1. SmallFloat64 == / ~= SmallFloat64
+    2. Character == / ~= Character (Reflectivity-safe vm->charEqIsIdent bit 0 / bit 1)
+    3. For =: verified eqIdentClasses[rtag & 255] == rtag & ByteSymbol == ByteSymbol
+    4. Direct hardware-RSB mega_send_1 (#= or #~=) for all other non-Float pointer classes
     5. Otherwise -> @__vm_hole_thunk_arith_mixed_s{in_tos}"""
     tg = TempGen(f"eqc_{stencil_name}_")
     b_lines: List[str] = [
@@ -1559,9 +1770,14 @@ def emit_eq_cold_stencil(stencil_name: str, cc_str: str, target: str, in_tos: in
         th = "@__vm_hole_thunk_arith_mixed_s0"
         fb_tos = "0"
 
+    ch_mask = 2 if negate else 1
+    sf_pred = "une" if negate else "oeq"
+    id_pred = "ne" if negate else "eq"
+    sel_off = (8 + 7 * 16) if negate else (8 + 6 * 16)
+
     b_lines.append(f"""  %rt = and i64 %r, 7
   %at = and i64 {a_v}, 7
-  ; 1. Fast Character = Character (Reflectivity-safe vm->charEqIsIdent)
+  ; 1. Fast Character = / ~= Character (Reflectivity-safe vm->charEqIsIdent)
   %r_ch = icmp eq i64 %rt, 2
   %a_ch = icmp eq i64 %at, 2
   %both_ch = and i1 %r_ch, %a_ch
@@ -1569,7 +1785,8 @@ def emit_eq_cold_stencil(stencil_name: str, cc_str: str, target: str, in_tos: in
 chk_cheq:
   %p_ce = getelementptr inbounds i8, ptr %vm, i64 {OFF_CHAR_EQ_ID}
   %ce = load i32, ptr %p_ce, align 4
-  %ce_ok = icmp ne i32 %ce, 0
+  %ce_b = and i32 %ce, {ch_mask}
+  %ce_ok = icmp ne i32 %ce_b, 0
   br i1 %ce_ok, label %ret_ident, label %fb, !prof !0
 chk_sf:
   %r_sf = icmp eq i64 %rt, 4
@@ -1593,7 +1810,7 @@ do_sf:
   %a_hi = shl i64 %a_rot1, 63
   %a_bits = or i64 %a_lo, %a_hi
   %yd = bitcast i64 %a_bits to double
-  %sf_eq = fcmp oeq double %xd, %yd
+  %sf_eq = fcmp {sf_pred} double %xd, %yd
   br label %finish_bool
 chk_tbl:
   ; Extract rtag (1..7 for imm, header & 0x3FFFFF for ptr); reject forwarded r (rtag==0 || rtag==8)
@@ -1608,8 +1825,11 @@ ld_rci:
   %r_fwd = icmp eq i32 %rfwd_m, 0
   br i1 %r_fwd, label %fb, label %have_rtag, !prof !1
 have_rtag:
-  %rtag = phi i32 [ %rt32, %chk_tbl ], [ %rci, %ld_rci ]
-  ; Check Reflectivity-safe eqIdentClasses[rtag & 255] == rtag
+  %rtag = phi i32 [ %rt32, %chk_tbl ], [ %rci, %ld_rci ]""")
+    if negate:
+        b_lines.append("  br label %chk_mega")
+    else:
+        b_lines.append(f"""  ; Check Reflectivity-safe eqIdentClasses[rtag & 255] == rtag
   %p_et = getelementptr inbounds i8, ptr %vm, i64 {OFF_EQ_IDENT_TBL}
   %et = load ptr, ptr %p_et, align 8
   %eix32 = and i32 %rtag, 255
@@ -1639,8 +1859,8 @@ chk_a_bs:
   %ah2 = load i32, ptr %ap2, align 4
   %aci2 = and i32 %ah2, 4194303
   %a_is_bs = icmp eq i32 %aci2, %bs_ci
-  br i1 %a_is_bs, label %ret_ident, label %chk_mega
-chk_mega:
+  br i1 %a_is_bs, label %ret_ident, label %chk_mega""")
+    b_lines.append("""chk_mega:
   %r_is_p = icmp eq i64 %rt, 0
   %not_bf = icmp ne i32 %rtag, 34
   %go_mega = and i1 %r_is_p, %not_bf
@@ -1660,7 +1880,7 @@ do_mega:""")
   %p_spl = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPL_SELS}
   %spls = load i64, ptr %p_spl, align 8
   %splp = inttoptr i64 %spls to ptr
-  %p_sel = getelementptr inbounds i8, ptr %splp, i64 {8 + 6 * 16}
+  %p_sel = getelementptr inbounds i8, ptr %splp, i64 {sel_off}
   %sel = load i64, ptr %p_sel, align 8""")
     cip_m = emit_cur_ip(b_lines, tg, target)
     osp, ofp, otos, om = emit_rsb_call(
@@ -1694,7 +1914,6 @@ mg_mbb:""")
         if target == "x86_64":
             off_j = emit_imm64_nonneg(b_lines, tg, target, "cur_ip_off")
         else:
-            # Side-effect asm barrier prevents AArch64 CSE from hoisting adrp @__vm_hole_cur_ip_off across blr into x29!
             p_oj = tg.next("poj")
             oj32 = tg.next("oj32")
             off_j = tg.next("offj")
@@ -1709,7 +1928,7 @@ mg_mbb:""")
         emit_indirect_tail_thunk(b_lines, tg, cc_str, "@__vm_hole_thunk_generic_s1", cip_j, osp, ofp, otos, om)
 
     b_lines.append(f"""ret_ident:
-  %id_eq = icmp eq i64 %r, {a_v}
+  %id_eq = icmp {id_pred} i64 %r, {a_v}
   br label %finish_bool
 finish_bool:
   %eq_res = phi i1 [ %sf_eq, %do_sf ], [ %id_eq, %ret_ident ]
@@ -1745,6 +1964,84 @@ do_fall:
     emit_indirect_tail_thunk(b_lines, tg, cc_str, th, cip, "%sp", "%fp", fb_tos, "%method")
     b_lines.append("}")
     return "\n".join(b_lines)
+
+
+def emit_remote_temp_fp_stencils(cc_str: str, target: str) -> str:
+    """Specialized FP-offset + slot-offset remote temp stencils (eliminating runtime numArgs
+    branching and 10-byte movabsq immediates on every push/store/popStoreRemoteTemp!).
+    imm0 = signed FP offset to TempVector slot, imm1 = byte offset (8 + ri * 8) inside TempVector."""
+    parts: List[str] = []
+    for in_tos in (0, 1):
+        tg = TempGen(f"prtf_{in_tos}_")
+        b = [f"define dso_local {cc_str}i64 @stencil_push_remote_temp_fp_s{in_tos}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"]
+        fp_off = emit_imm64_signed(b, tg, target, "imm0")
+        el_off = emit_imm64_nonneg(b, tg, target, "imm1")
+        if in_tos == 1:
+            b.append("  %sp1 = getelementptr inbounds i64, ptr %sp, i64 -1")
+            b.append("  store i64 %tos, ptr %sp1, align 8")
+            out_sp = "%sp1"
+        else:
+            out_sp = "%sp"
+        b.append(f"  %tvp = getelementptr inbounds i8, ptr %fp, i64 {fp_off}")
+        b.append("  %tv = load i64, ptr %tvp, align 8")
+        b.append("  %tvo = inttoptr i64 %tv to ptr")
+        b.append(f"  %ep = getelementptr inbounds i8, ptr %tvo, i64 {el_off}")
+        b.append("  %val = load i64, ptr %ep, align 8")
+        b.append(f"  %rf = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr {out_sp}, ptr %fp, i64 %val, i64 %method)")
+        b.append("  ret i64 %rf")
+        b.append("}")
+        parts.append("\n".join(b))
+
+    for pop_flag, base_name in ((False, "store_remote_temp_fp"), (True, "pop_store_remote_temp_fp")):
+        for in_tos in (0, 1):
+            tg = TempGen(f"srtf_{base_name}_{in_tos}_")
+            b = [f"define dso_local {cc_str}i64 @stencil_{base_name}_s{in_tos}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"]
+            fp_off = emit_imm64_signed(b, tg, target, "imm0")
+            el_off = emit_imm64_nonneg(b, tg, target, "imm1")
+            if in_tos == 1:
+                val_v = "%tos"
+                out_sp = "%sp"
+                out_tos = "poison" if pop_flag else "%tos"
+                th = "@__vm_hole_thunk_generic_s1"
+                fb_tos = "%tos"
+            else:
+                b.append("  %val = load i64, ptr %sp, align 8")
+                val_v = "%val"
+                out_sp = "%sp_pop" if pop_flag else "%sp"
+                out_tos = "poison"
+                th = "@__vm_hole_thunk_generic_s0"
+                fb_tos = "0"
+            b.append(f"  %tvp = getelementptr inbounds i8, ptr %fp, i64 {fp_off}")
+            b.append("  %tv = load i64, ptr %tvp, align 8")
+            b.append("  %tvo = inttoptr i64 %tv to ptr")
+            b.append(f"  %vt = and i64 {val_v}, 7")
+            b.append("  %v_imm = icmp ne i64 %vt, 0")
+            b.append("  br i1 %v_imm, label %do_st, label %chk_wb, !prof !0")
+            b.append("chk_wb:")
+            b.append(f"  %p_sm = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPACE_MASK}")
+            b.append("  %sm = load i64, ptr %p_sm, align 8")
+            b.append(f"  %p_om = getelementptr inbounds i8, ptr %vm, i64 {OFF_OLD_MASK}")
+            b.append("  %om = load i64, ptr %p_om, align 8")
+            b.append(f"  %p_ps = getelementptr inbounds i8, ptr %vm, i64 {OFF_PERM_START}")
+            b.append("  %ps = load i64, ptr %p_ps, align 8")
+            b.append("  %tm = and i64 %tv, %sm")
+            b.append("  %is_old = icmp eq i64 %tm, %om")
+            b.append("  %is_perm = icmp uge i64 %tv, %ps")
+            b.append("  %slow_wb = or i1 %is_old, %is_perm")
+            b.append("  br i1 %slow_wb, label %fb, label %do_st, !prof !1")
+            b.append("do_st:")
+            b.append(f"  %ep = getelementptr inbounds i8, ptr %tvo, i64 {el_off}")
+            b.append(f"  store i64 {val_v}, ptr %ep, align 8")
+            if in_tos == 0 and pop_flag:
+                b.append("  %sp_pop = getelementptr inbounds i64, ptr %sp, i64 1")
+            b.append(f"  %rf = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr {out_sp}, ptr %fp, i64 {out_tos}, i64 %method)")
+            b.append("  ret i64 %rf")
+            b.append("fb:")
+            cip = emit_cur_ip(b, tg, target)
+            emit_indirect_tail_thunk(b, tg, cc_str, th, cip, "%sp", "%fp", fb_tos, "%method")
+            b.append("}")
+            parts.append("\n".join(b))
+    return "\n\n".join(parts)
 
 
 def emit_return_nlr_stencil(stencil_name: str, cc_str: str, target: str, val_kind: str, in_tos: int) -> str:
@@ -1883,9 +2180,9 @@ def emit_return_slow_stencil(
     b_lines.append(f"  {cmp_} = getelementptr inbounds i8, ptr {cfp}, i64 -8")
     b_lines.append(f"  {new_m} = load i64, ptr {cmp_}, align 8")
     b_lines.append(f"  {cip_i} = ptrtoint ptr {cip} to i64")
-    b_lines.append(f"  {cip_hi} = lshr i64 {cip_i}, 15")
+    b_lines.append(f"  {cip_hi} = lshr i64 {cip_i}, 17")
     b_lines.append(f"  {rh_} = xor i64 {cip_i}, {cip_hi}")
-    b_lines.append(f"  {rm_ix} = and i64 {rh_}, 32767")
+    b_lines.append(f"  {rm_ix} = and i64 {rh_}, 131071")
     b_lines.append(f"  {rm_bo} = shl i64 {rm_ix}, 4")
     b_lines.append(f"  {rm_e} = getelementptr inbounds i8, ptr {rm}, i64 {rm_bo}")
     b_lines.append(f"  {rm_ip} = load ptr, ptr {rm_e}, align 8")
@@ -2278,6 +2575,8 @@ def lower_stencil(
                     b_lines.append(f"{l_done}:")
                     b_lines.append(f"  {dst} = phi i32 [ 0, %{prev_lbl} ], [ 0, %{l_ptr} ], [ {need32}, %{l_chk} ]")
                     cur_exit_lbl = l_done
+                elif name == "vm_point_header":
+                    emit_load_vm_field(b_lines, tg, "i64", OFF_POINT_HDR, dst=dst)
                 elif name == "vm_alloc_eden_try":
                     bytes_v, head_v = args[0], args[1]
                     fsp = emit_load_vm_field(b_lines, tg, "ptr", OFF_FREE_START_P)
@@ -2773,6 +3072,7 @@ def build_stencil_specs() -> List[dict]:
     # --- Arithmetic, Comparisons & Special Primitives ---
     for key in (
         "send_add", "send_sub", "send_mul", "send_div", "send_mod",
+        "send_make_point", "send_point_x", "send_point_y",
         "send_bitshift", "send_intdiv", "send_bitand", "send_bitor",
         "send_lt", "send_gt", "send_le", "send_ge", "send_eq", "send_ne",
         "send_at", "send_at_put", "send_size",
@@ -2881,9 +3181,13 @@ def generate_pass2_ir(canonical_path: str, target: str) -> str:
     # Ultra-lean 0-arg PIC send for statically known SmallInt TOS
     parts.append(emit_send_pic_0_smi_s1_stencil(cc_str, target))
 
-    # Hot SmallInt-only split stencils for send_add_s1 / send_sub_s1
+    # Hot SmallInt-only split stencils + SmallFloat/mixed/RSB-mega cold companions for +, -, *
     parts.append(emit_fast_addsub_s1_stencil("send_add_fast_s1", cc_str, is_sub=False))
     parts.append(emit_fast_addsub_s1_stencil("send_sub_fast_s1", cc_str, is_sub=True))
+    parts.append(emit_fast_mul_s1_stencil("send_mul_fast_s1", cc_str))
+    parts.append(emit_arith_cold_s1_stencil("send_add_cold_s1", cc_str, target, "add"))
+    parts.append(emit_arith_cold_s1_stencil("send_sub_cold_s1", cc_str, target, "sub"))
+    parts.append(emit_arith_cold_s1_stencil("send_mul_cold_s1", cc_str, target, "mul"))
 
     # Hot pointer-Array split stencils + ByteString/ByteArray/mega_send cold companions!
     parts.append(emit_fast_at_s1_stencil("send_at_fast_s1", cc_str))
@@ -2917,14 +3221,23 @@ def generate_pass2_ir(canonical_path: str, target: str) -> str:
     parts.append(emit_fused_temp_float_cold_stencil("fused_lt_temp_jfalse_cold_s1", cc_str, target, "lt_jfalse"))
     parts.append(emit_fused_temp_float_cold_stencil("fused_add_temps_store_cold_s0", cc_str, target, "add_temps_store"))
 
-    # Fast split equality stencils (SmallInt hot + SmallFloat/Character/Object/ByteSymbol cold!)
+    # Fast split equality & inequality stencils (SmallInt hot + SmallFloat/Character/Object/ByteSymbol/mega cold!)
     for s in (0, 1):
-        parts.append(emit_fast_eq_stencil(f"send_eq_fast_s{s}", cc_str, s, "push"))
-        parts.append(emit_eq_cold_stencil(f"send_eq_cold_s{s}", cc_str, target, s, "push"))
-        parts.append(emit_fast_eq_stencil(f"fused_eq_jfalse_fast_s{s}", cc_str, s, "jfalse"))
-        parts.append(emit_eq_cold_stencil(f"fused_eq_jfalse_cold_s{s}", cc_str, target, s, "jfalse"))
-        parts.append(emit_fast_eq_stencil(f"fused_eq_jtrue_fast_s{s}", cc_str, s, "jtrue"))
-        parts.append(emit_eq_cold_stencil(f"fused_eq_jtrue_cold_s{s}", cc_str, target, s, "jtrue"))
+        parts.append(emit_fast_eq_stencil(f"send_eq_fast_s{s}", cc_str, s, "push", negate=False))
+        parts.append(emit_eq_cold_stencil(f"send_eq_cold_s{s}", cc_str, target, s, "push", negate=False))
+        parts.append(emit_fast_eq_stencil(f"fused_eq_jfalse_fast_s{s}", cc_str, s, "jfalse", negate=False))
+        parts.append(emit_eq_cold_stencil(f"fused_eq_jfalse_cold_s{s}", cc_str, target, s, "jfalse", negate=False))
+        parts.append(emit_fast_eq_stencil(f"fused_eq_jtrue_fast_s{s}", cc_str, s, "jtrue", negate=False))
+        parts.append(emit_eq_cold_stencil(f"fused_eq_jtrue_cold_s{s}", cc_str, target, s, "jtrue", negate=False))
+        parts.append(emit_fast_eq_stencil(f"send_ne_fast_s{s}", cc_str, s, "push", negate=True))
+        parts.append(emit_eq_cold_stencil(f"send_ne_cold_s{s}", cc_str, target, s, "push", negate=True))
+        parts.append(emit_fast_eq_stencil(f"fused_ne_jfalse_fast_s{s}", cc_str, s, "jfalse", negate=True))
+        parts.append(emit_eq_cold_stencil(f"fused_ne_jfalse_cold_s{s}", cc_str, target, s, "jfalse", negate=True))
+        parts.append(emit_fast_eq_stencil(f"fused_ne_jtrue_fast_s{s}", cc_str, s, "jtrue", negate=True))
+        parts.append(emit_eq_cold_stencil(f"fused_ne_jtrue_cold_s{s}", cc_str, target, s, "jtrue", negate=True))
+
+    # Specialized FP-offset + slot-offset remote temp stencils
+    parts.append(emit_remote_temp_fp_stencils(cc_str, target))
 
     parts.append("""
 !0 = !{!"branch_weights", i32 2000, i32 1}

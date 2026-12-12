@@ -394,8 +394,74 @@ Extended the **exact same canonical Spur64 SistaV1 instruction IR** (`src/llvmir
 
 ---
 
+## Phase 8: Pass 3 AOT Expansion (`#@` + Block-Loop Inlining), Hybrid Recursive Tier-Up & Pass 2 JIT Refinements
+
+Phase 8 closes the remaining performance gaps in Pass 3 AOT (both Native and WebAssembly), Hybrid Native `JIT+AOT`, and Pass 2 JIT while keeping the gzipped `pharo-web.wasm` delta strictly under the `<100 KB` (`102,400 B`) budget and preserving full dual-ISA (`x86_64` + `aarch64`) and live-image safety:
+
+### What Was Implemented
+1. **Canonical `Point` Bytecodes & In-AOT Hot Primitives (`spur64_types.h`, `vm_intrinsics.h`, `bytecodes.c`, `lower_pass1_wasm.py`, `lower_pass3_aot.py`)**:
+   - Added canonical `bc_send_make_point` (`op 107`, Eden bump-alloc via `vm_point_header()`), `bc_send_point_x` (`op 126`), and `bc_send_point_y` (`op 127`) shared across Pass 1 (Native + Wasm), Pass 2 JIT, and Pass 3 AOT.
+   - Inlined `primitiveMakePoint` (18), `primitiveSize` (62), `primitiveNewWithArg` (71, `Array`/`ByteString`/`ByteArray`), `primitiveIdentityHash` (75), and `primitiveFullClosureValue`/`NoContextSwitch` (207/209) directly in `@llvmir_aot_send_tag`, plus pointer-receiver dispatch in `@llvmir_aot_arith_mixed` (keeping `Point + Point`, `Point - Point`, `Rectangle =` inside AOT).
+   - Expanded `src/llvmir/profiles/aot_core_profile.json` from 145 to **161 curated AOT methods** (`Number>>to:do:`, `Point>>corner:/isPoint/asMargin`, `Rectangle>>left/right/top/bottom`, `Margin`, `Dictionary>>valuesDo:/do:`, `Set>>do:`, `Collection>>inject:into:`, `SequenceableCollection>>withIndexDo:`, `BlMeasurementSpec>>=`, `BlElement>>styles/userData`).
+2. **Reflectivity-Safe Block-Loop Inlining in Pass 3 AOT (`lower_pass3_aot.py`, `runtime_bridge.inc`)**:
+   - Added shared hoisted leaf-block verifier `@llvmir_aot_scan_leaf(closure, nargs, pure_only)` and zero-frame evaluator `@llvmir_aot_eval_leaf`, plus compact small-block runner `@llvmir_aot_exec_closure` (capped at `<= 28` bytecode bytes so large non-leaf Opal/Bloc blocks hand straight off to Pass 1 without double-work).
+   - Added Reflectivity-safe fast loops for all 6 hot collection/iteration idioms:
+     - `Number>>#to:do:` (with hoisted Pattern 2 register-accumulator for `[:i | s := s + i]`, plus general leaf loop; stays in fast loop across routine heartbeats via `@llvmir_rt_aot_events`, yields cleanly to `pc_2_entry`/`pc_11_entry` on decline or SmallInt overflow).
+     - `SequenceableCollection>>#do:` & `SequenceableCollection>>#collect:` (mutable `Array` + write-barrier + married/base-frame checks, heartbeat stay-in-loop via `@llvmir_rt_aot_events`, clean yield to `pc_6_entry`/`pc_12_entry`).
+     - `Collection>>#inject:into:` (100% transactional pure-leaf loop + hoisted Pattern 1 `[:acc :x | acc + x]` register loop; verifies exact inner `CompiledBlock` + `#value:value:`; zero heap writes so any overflow/Float/decline rolls back cleanly to `pc_0_entry`).
+     - `Dictionary>>#associationsDo:` & `Dictionary>>#keysAndValuesDo:` (100% transactional direct-`array` scan + hoisted Pattern 2 register-accumulator for `[:k :v | s := s + v/k]`; verifies exact `Dictionary` class via `aotFastFlags >> 10`, `Association` class via `assocClassIdx`, outer `#associationsDo:` literal, and exact inner `CompiledBlock` + `#key`/`#value:value:`, rejecting `MethodDictionary`, `WeakValueDictionary`, `AnnouncementSet`, and custom `Association` subclasses cleanly).
+   - Added eager per-epoch fixed-class verification (`llvmir_aot_refresh_fast_flags` with `O(1)` 3-slot `methodCache` re-check), null-Oop guards on read-only `MethodDictionary` lookups, and a GC-generation-checked NewSpace Bloom filter in `llvmir_aot_flush_method` / `primitiveObjectAtPut` so Opal compilation never triggers redundant `methodCache` scans.
+3. **Hybrid Native `JIT+AOT` Recursive Tier-Up & Pass 2 JIT Improvements (`runtime_bridge.inc`, `lower_pass1.py`, `lower_pass2.py`, `jit_pass2.inc`, `extract_stencils.py`)**:
+   - Hybrid `LLVM_IR_JIT=ON -DLLVM_IR_AOT=ON` now checks `llvmir_jit_lookup_code` first on cache fill and encodes a **32-call tier-up countdown** in `methodCache[+52]` (`0x80000000 | (32 << 12) | aidx`), calling `llvmir_rt_aot_tierup_jit` so hot recursive AOT callees (`30 benchFib`) seamlessly promote into Pass 2 JIT's hardware-RSB monomorphic PICs (`36 ms -> 9 ms`).
+   - Pass 2 JIT added `extA` (`op 224`) + marker primitives `198`/`199` (`ensure:`/`on:do:`, cutting `opal_compile` declined methods to `3`), `send_ne` + Reflectivity-safe `Character>>~=`, remote-temp FP stencils, canonical `Point` stencils (`107`/`126`/`127`), hardware-RSB `mega_send_1` routing for pointer-receiver cold arithmetic (`Point>>+`/`-`/`*`), direct hardware-RSB PIC leaf stubs (`prim 18, 551, 165, 166, 83`, `block_0_nocs` `209`), RSB-preserving `prim_fallback` (mode 4) & `pic_miss` (mode 5) asm wrappers on both x86-64 and AArch64 (Linux ELF + Darwin Mach-O local labels), and enlarged `retMap` (`2^17` entries = 2 MB).
+
+### WebAssembly Binary Size Impact (`pharo-web.wasm`, 161 AOT Methods, `MEMORY64=2` + `WASM_TUNE=NARROW`)
+
+| Build | Raw `.wasm` | Gzipped (level 6) | Gzipped (level 9) | Delta vs. Pass 1 (`budget = 102,400 B`) |
+|---|---:|---:|---:|---:|
+| `build-wasm-llvmir/web/pharo-web.wasm` (Pass 1) | 5,772,189 B | 2,021,489 B | 2,012,564 B | baseline |
+| **`build-wasm-llvmir-aot/web/pharo-web.wasm` (Pass 1 + Pass 3 AOT)** | **6,095,470 B** | **2,094,559 B** | **2,087,839 B** | **+73,070 B (+71.36 KiB) gz-6 / +75,275 B (+73.51 KiB) gz-9 (~29 KB under budget)** |
+
+### Head-to-Head Benchmarks (Phase 8, Pharo 13 & GToolkit, Linux x86-64, LLVM 23.1.7, Node 24)
+
+| Workload | Native Cogit | Native Pass 1 | **Native Pass 3 AOT** | **Native Pass 2 JIT** | **Native Hybrid JIT+AOT** | Wasm Pass 1 | **Wasm Pass 3 AOT** | Wasm AOT vs. Pass 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0 tinyBenchmarks` (bc/s) | 2,369M | 1,252M | **3,690M** | **3,821M** | **3,853M** | 651M | **1,862M** | **2.86×** |
+| `0 tinyBenchmarks` (sends/s) | 199.3M | 69.7M | 76.1M | **267.7M** | **267.9M** | 37.1M | **66.8M** | **1.80×** |
+| `30 benchFib` | 12 ms | 38 ms | 35 ms | **10 ms** | **9 ms** *(down from 36 ms)* | 69 ms | **41 ms** | **1.68×** |
+| `Point` (`500k p + (1@1)`) | 16 ms | 24 ms | 25 ms | **14 ms** *(down from 51 ms)* | **11 ms** | 59 ms | **46 ms** | **1.28×** |
+| `Rectangle` (`200k translateBy:+insetBy:`) | 50 ms | 118 ms | 107 ms | **64 ms** *(down from 126 ms)* | **63 ms** | 226 ms | **191 ms** | **1.18×** |
+| `Dictionary keysAndValuesDo:` (`200×1000`) | 7 ms | 17 ms | **<1 ms** | 8 ms | **7 ms** | 29 ms | **3 ms** | **9.67×** |
+| `block_value` (`100×2000 collect:+inject:into:`) | 6 ms | 12 ms | **3 ms** | **5 ms** *(beats Cogit)* | **5 ms** | 22 ms | **9 ms** | **2.44×** |
+| `Number>>to:do:` (`1M` block arg) | 6 ms | 20 ms | **<1 ms** | 8–14 ms | **<1 ms** | 39 ms | **5 ms** | **7.80×** |
+| `opal_compile` (`1,478` methods, 6 classes) | 312 ms | 944 ms | **911 ms** | **599 ms** | **626 ms** | 1,220 ms | 1,241 ms | 0.98× |
+| GToolkit `BlElement forceLayout` (`40×240` els) | 45 ms | 104 ms | 112 ms | **83 ms** | **83 ms** | 162 ms | 182 ms | 0.89× |
+
+*(Honest remaining gaps: `opal_compile` on Pass 2 JIT at `599 ms` vs. Cogit `312 ms` (`1.92×`, dominated by uniform ~1.8× larger copy-and-patch code footprint `3.7 MB` across 2,588 methods + `16,148` `terminateTo:` married-frame unwinds), and pure-AOT `BlElement forceLayout` at `182 ms` vs. `162 ms` Wasm Pass 1 due to frequent transitions between AOT helpers and non-AOT Bloc layout methods.)*
+
+### Phase 8 Verification Record
+- **Real Pharo 13 SUnit Suites (`6,441 / 6,441` passing across 7 packages: `Kernel-Tests`, `OpalCompiler-Tests`, `UnifiedFFI-Tests`, `Collections-Sequenceable-Tests`, `Collections-Unordered-Tests`, `Collections-Strings-Tests`, `Reflectivity-Tests`)**:
+  - `stack-llvm-jit` (Release): `6,441 / 6,441` (`0` fail, `0` err)
+  - `stack-llvm-jit-debug` (`DEBUGVM=1`): `6,441 / 6,441` (`0` fail, `0` err, `0` VM assertions)
+  - `stack-llvm-aot` (Release): `6,441 / 6,441` (`0` fail, `0` err)
+  - `stack-llvm-aot-debug` (`DEBUGVM=1`): `6,441 / 6,441` (`0` fail, `0` err, `0` VM assertions)
+  - `stack-llvm-jit-aot` (Hybrid Release): `6,441 / 6,441` (`0` fail, `0` err)
+  - `stack-llvm-jit-aot-debug` (Hybrid `DEBUGVM=1`): `6,441 / 6,441` (`0` fail, `0` err, `0` VM assertions)
+- **Pharo 15 SUnit (`Kernel-Tests` + `OpalCompiler-Tests`)**: `1,475 / 1,475` on `stack-llvm-jit` and `stack-llvm-aot`; `OCTargetCompilerTest` suite `4/4` on Hybrid (matches Cogit on order-dependent `testModifiedReturnFromClass`).
+- **4-Image Smoke (`Pharo 12`, `Pharo 13`, `Pharo 15`, `GToolkit`)**: all 4 boot and evaluate cleanly on Pass 3 AOT.
+- **Audit Hardening Fixes Verified Across All 9 VMs (`stack-llvm`, `stack-llvm-aot`, `stack-llvm-aot-debug`, `stack-llvm-jit`, `stack-llvm-jit-debug`, `stack-llvm-jit-aot`, `stack-llvm-jit-aot-debug`, `build-wasm-llvmir-aot`, Cogit)**:
+  - Atomic remote-temp store verification in `@llvmir_aot_scan_leaf` (`252`/`253` allowed only when immediately followed by `93`/`94`) and `pure_only=1` in `SequenceableCollection>>#collect:` (fixes double side-effect execution on mid-block decline and OldSpace write-barrier bailout).
+  - `Context` (`classIdx == 36`) guards in `@llvmir_aot_exec_closure` (`op_st_ivar_u8`), `@llvmir_aot_send_0`/`@llvmir_aot_send_tag` quick ivars `264..266`, `llvmir_jit_prim_perform_0`, and `llvmir_rt_jit_pic_miss`, plus `extA` `op 226` `idx > 2` guard.
+  - Explicit `bcs + 9 <= cb_len` bounds checks before Pattern 2 byte reads (`eval_leaf`, `to:do:`, `keysAndValuesDo:`), 0-iteration guard on `to:do:` Pattern 2, `numInstVars == 2` check in `llvmir_compute_point_header`, SistaV1/length bounds check on marker primitives `198/199`, and `llvmir_aot_is_seen_or_old` in Hybrid `primitiveObjectAtPut`.
+- **Official WebAssembly Test Lanes (`build-wasm-llvmir-aot`, `HOST_PHARO=stack-llvm-aot`)**:
+  - `10-types`: passed (`0` errors in `check-types.sh` with `emcc -m64`, `--fatal-warnings` verified, `0` signature mismatch stubs); `20-smoke`: `27/27` passed (`1` skipped: S22); `40-bench`: `8/8` passed (`1,841.7M bc/s`, `43.2M sends/s`, `26 benchFib = 9 ms`, `20×100k inject:into: = 162 ms`); `50-prim-audit`: passed (`699` rows, `0` `fpcast-emu`); `58-ffi`: `3/3` passed (`26/26` UFFI + busy callbacks); `60-vm-harness`: `35/35` passed; `77-interpreter`: `12/12` passed (`1 ms` slices, `pharo-web`, and native AOT agreement).
+- **Full Cross-ISA Verification (`x86_64` + `aarch64` × `linux`/`darwin` + `wasm64`)**:
+  - Pass 1 (`16/16` arch × OS × mode combinations), Pass 2 stencils (`515` stencils on both `x86_64` `39,375 B` and `aarch64` `40,812 B` with `0` RSB/`x18`/`x29` violations), and Pass 3 AOT (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin` standalone + `--with-jit`, and `wasm64` pure64 + `--address32`) all lower, `opt -O3`, and emit object files cleanly from the single `canonical.ll`.
+
+---
+
 ## Open Decisions for Next Iteration
 
-- **Authoring frontend**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. constrained C DSL (`src/llvmir/src/bytecodes.c`).
-- **Retiring hand-written `src/emscripten/fastinterp/`**: `WASM_LLVM_IR=ON` + `WASM_LLVM_IR_AOT=ON` are now the default WebAssembly build settings (beating `fastinterp` by up to **2.86–2.88×** on `tinyBenchmarks`, **2.90×** on sieve, **5.96×** on `indexOf:`, and **1.51×** on Bloc `BlBounds` geometry from the single canonical IR). Once real-browser Chromium/Firefox Playwright verification completes, `src/emscripten/fastinterp/` can be retired.
-- **Expanding Pass 3 AOT**: Inline `primitiveMakePoint` (`#@`) and block-loop inlining (`to:do:` / `do:` / `collect:`) to unlock further speedups on `Point`/`Rectangle`/`Dictionary` and Bloc `BlElement forceLayout` without exceeding the `<100 KB` gzipped `.wasm` budget.
+- **Authoring frontend (deferred Option 3)**: Slang/Smalltalk (preserves `StackInterpreterSimulator` and VMMaker tooling) vs. constrained C DSL (`src/llvmir/src/bytecodes.c`).
+- **Retiring hand-written `src/emscripten/fastinterp/`**: `WASM_LLVM_IR=ON` + `WASM_LLVM_IR_AOT=ON` are now the default WebAssembly build settings (beating `fastinterp` by up to **2.86–2.88×** on `tinyBenchmarks`, **2.90×** on sieve, **5.96×** on `indexOf:`, **9.67×** on `Dictionary keysAndValuesDo:`, and **7.80×** on `Number>>to:do:` from the single canonical IR). Once real-browser Chromium/Firefox Playwright verification completes, `src/emscripten/fastinterp/` can be retired.
+- **Closing the remaining `opal_compile` & Bloc layout gaps**: Pass 2 JIT `opal_compile` (`599 ms` vs. `312 ms` Cogit) is dominated by copy-and-patch code size (~1.4 KB/method vs. Cogit's ~0.8 KB/method) and `terminateTo:` married-frame unwinds; future work can add a Pass 2 compact cold-outline path or a Pass 3 AOT Bloc layout profile slice / `primitiveNew` inline in `@llvmir_aot_send_0`.
