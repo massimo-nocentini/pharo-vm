@@ -54,6 +54,12 @@ set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Choose the type of build.")
 # Attribute 1003 (Smalltalk vm architectureName)
 set(EMSCRIPTEN_SYSTEM_PROCESSOR "wasm64" CACHE STRING "CMAKE_SYSTEM_PROCESSOR of the Emscripten toolchain" FORCE)
 
+# Unified LLVM-IR Pass 1 (br_table + TOS=0/1) + Pass 3 Offline Whole-Method AOT
+# are enabled by default for WebAssembly builds (pass -DLLVM_IR_INTERP=OFF before
+# -C to fall back to WASM_FAST_INTERP or stock interp.c).
+set(LLVM_IR_INTERP ON CACHE BOOL "Use the build-time LLVM-IR Pass 1 threaded interpreter for StackVM")
+set(LLVM_IR_AOT ${LLVM_IR_INTERP} CACHE BOOL "Use the build-time LLVM-IR Pass 3 Offline Whole-Method AOT compiler")
+
 # Every object is compiled for 64-bit pointers once, and serves both links,
 # each with -sMEMORY64=2 (a 32-bit memory) or memory64 (WASM_NODE_MEMORY64,
 # WASM_WEB_MEMORY64; only the interpreter is compiled for one of them, by

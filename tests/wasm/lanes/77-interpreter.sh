@@ -51,7 +51,9 @@ for f in "$WASM_DIR/node/pharo" "$WASM_DIR/web/pharo-web.js" "$WASM_DIR/web/phar
 done
 timeout=${WASM_CHECK_TIMEOUT:-300}
 fast=$(sed -n 's/^WASM_FAST_INTERP:[A-Z]*=//p' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null)
-echo "77-interpreter: $WASM_DIR/node/pharo, WASM_FAST_INTERP=${fast:-?}, Pharo $(cat "$WASM_DIR/image/stock/pharo.version" 2>/dev/null)"
+llvm=$(sed -n 's/^LLVM_IR_INTERP:[A-Z]*=//p' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null)
+aot=$(sed -n 's/^LLVM_IR_AOT:[A-Z]*=//p' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null)
+echo "77-interpreter: $WASM_DIR/node/pharo, LLVM_IR_INTERP=${llvm:-?} LLVM_IR_AOT=${aot:-?} WASM_FAST_INTERP=${fast:-?}, Pharo $(cat "$WASM_DIR/image/stock/pharo.version" 2>/dev/null)"
 
 node_vm() { limit "$timeout" "$WASM_DIR/node/pharo" --headless Pharo.image --no-default-preferences st --quit "$ST/interp-$1.st"; }
 slices() ( PHARO_WASM_SLICE_MS=1; export PHARO_WASM_SLICE_MS; node_vm "$1" )

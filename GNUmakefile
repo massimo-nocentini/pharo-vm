@@ -93,8 +93,8 @@ WASM_NODE_MEMORY64 ?= 2
 # run when the user chooses it (pharo-web-stock: WASM_STOCK_INTERP), and the
 # narrowing of the addresses of the linked modules (NARROW or OFF)
 WASM_FAST_INTERP ?= ON
-WASM_LLVM_IR ?= OFF
-WASM_LLVM_IR_AOT ?= OFF
+WASM_LLVM_IR ?= ON
+WASM_LLVM_IR_AOT ?= $(WASM_LLVM_IR)
 WASM_STOCK_INTERP ?= ON
 WASM_TUNE ?= NARROW
 WASM_STACK_SIZE ?= 8MB

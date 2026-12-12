@@ -343,9 +343,26 @@ done
 step="the fast interpreter, with 32-bit memories, by default"
 wmake "$W/cmake/.configured"
 calls "emcmake" "configure cmake"
-for s in WASM_FAST_INTERP=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
+for s in WASM_FAST_INTERP=ON WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
     grep -qx "${s%%=*} = ${s#*=}" "$W/config.make" || { cat "$W/config.make"; fail "$step: config.make does not record $s"; }
+done
+for s in WASM_FAST_INTERP=ON LLVM_IR_INTERP=ON LLVM_IR_AOT=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
     grep -q -- " -D$s " "$log.configure" || { cat "$log.configure"; fail "$step: cmake was not given -D$s"; }
+done
+step="LLVM-IR is turned off (auto-disables AOT)"
+wmake "$W/cmake/.configured" WASM_LLVM_IR=OFF
+calls "emcmake" "configure cmake"
+for s in WASM_LLVM_IR=OFF WASM_LLVM_IR_AOT=OFF; do
+    grep -qx "${s%%=*} = ${s#*=}" "$W/config.make" || { cat "$W/config.make"; fail "$step: config.make does not record $s"; }
+done
+for s in LLVM_IR_INTERP=OFF LLVM_IR_AOT=OFF; do
+    grep -q -- " -D$s " "$log.configure" || { cat "$log.configure"; fail "$step: cmake was not given -D$s"; }
+done
+step="LLVM-IR and AOT are on again, by default"
+wmake "$W/cmake/.configured"
+calls "emcmake" "configure cmake"
+for s in WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON; do
+    grep -qx "${s%%=*} = ${s#*=}" "$W/config.make" || { cat "$W/config.make"; fail "$step: config.make does not record $s"; }
 done
 step="the FFI is turned off"
 wmake "$W/cmake/.configured" WASM_FFI=OFF

@@ -2924,11 +2924,11 @@ jobs:
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
             WASM_PANGO=ON WASM_POPPLER=ON
 
-      - name: Verify Phase 6 & 7 Unified LLVM-IR WebAssembly (WASM_LLVM_IR=ON and WASM_LLVM_IR_AOT=ON)
+      - name: Verify Phase 6 Pass 1 standalone (WASM_LLVM_IR_AOT=OFF) and Pass 3 AOT size budget
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
-          make wasm WASM_BUILDDIR=build-wasm-llvmir WASM_LLVM_IR=ON \
+          make wasm WASM_BUILDDIR=build-wasm-llvmir WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=OFF \
             WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
             WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
             WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF
@@ -2936,13 +2936,12 @@ jobs:
             HOST_PHARO="$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
             sh tests/wasm/lanes/77-interpreter.sh
           WASM_DIR="$PWD/build-wasm-llvmir" sh tests/wasm/lanes/40-bench.sh
-          make wasm WASM_BUILDDIR=build-wasm-llvmir-aot WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON \
+          make wasm WASM_BUILDDIR=build-wasm-llvmir-aot \
             WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
             WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
             WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF
-          WASM_DIR="$PWD/build-wasm-llvmir-aot" GEN="$PWD/build-wasm/host/generated/64" \
-            HOST_PHARO="$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
-            sh tests/wasm/lanes/77-interpreter.sh
+          grep -qx 'WASM_LLVM_IR = ON' build-wasm-llvmir-aot/config.make
+          grep -qx 'WASM_LLVM_IR_AOT = ON' build-wasm-llvmir-aot/config.make
           WASM_DIR="$PWD/build-wasm-llvmir-aot" sh tests/wasm/lanes/40-bench.sh
           gz_p1=$(gzip -c build-wasm-llvmir/web/pharo-web.wasm | wc -c)
           gz_p3=$(gzip -c build-wasm-llvmir-aot/web/pharo-web.wasm | wc -c)
