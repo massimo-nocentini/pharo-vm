@@ -875,7 +875,12 @@ def lower_handler(
                     b_lines.append(f"  {step} = add i64 {d64}, {args[1]}")
                     b_lines.append(f"  {ip_next} = getelementptr inbounds i8, ptr %ip, i64 {step}")
                     b_lines.append(f"  {lim} = load volatile ptr, ptr {lim_p}, align 8")
-                    b_lines.append(f"  {hit_ev} = icmp ult ptr {cur_sp}, {lim}")
+                    if has_tos:
+                        sp_chk = tg.next("spchk")
+                        b_lines.append(f"  {sp_chk} = getelementptr inbounds i64, ptr {cur_sp}, i64 -1")
+                        b_lines.append(f"  {hit_ev} = icmp ult ptr {sp_chk}, {lim}")
+                    else:
+                        b_lines.append(f"  {hit_ev} = icmp ult ptr {cur_sp}, {lim}")
                     b_lines.append(f"  br i1 {hit_ev}, label %{l_ev}, label %{l_go}, !prof !1")
                     b_lines.append(f"{l_ev}:")
                     if has_tos:
@@ -2095,6 +2100,8 @@ at_have_ns:
 do_at_arr:
   ; Install atCache if opcode == 112 (cannot collide with 2-byte bc_send_ext/super_ext
   ; because 112 & 7 == 0 whereas ac == 1 here requires b & 7 == 1).
+  ; Pass 2 shared send thunks rely on this invariant too: %ip is always the exact
+  ; address of the send bytecode's last byte (stored as frame caller_ip & RetMap key).
   %cur_op1 = load i8, ptr %ip, align 1
   %is112_a = icmp eq i8 %cur_op1, 112
   br i1 %is112_a, label %inst_at_arr, label %ld_at_arr
@@ -4980,11 +4987,8 @@ do_q:
   %q_iv = icmp uge i64 %pf, 264
   br i1 %q_iv, label %q_ldiv, label %q_const, !prof !0
 q_ldiv:
-  %q_isctx = icmp eq i64 %ctag, 36
-  %q_le266 = icmp ule i64 %pf, 266
-  %q_ctxbad = and i1 %q_isctx, %q_le266
-  br i1 %q_ctxbad, label %slow, label %q_ldiv_ok, !prof !1
-q_ldiv_ok:
+  ; Matches StackInterpreter>>executeQuickPrimitive & Cogit>>genQuickReturnInstVar
+  ; (Opal never emits quick-return ivar primitives 264..266 for Context slots 0..2).
   %qi = sub nsw i64 %pf, 264
   %qo = shl nuw nsw i64 %qi, 3
   %qo8 = add nuw nsw i64 %qo, 8
@@ -5012,7 +5016,7 @@ q_const:
   %qv0 = select i1 %q256, i64 %rcvr, i64 %qv1
   br label %q_ret
 q_ret:
-  %qres = phi i64 [ %qv, %q_ldiv_ok ], [ %qv0, %q_const ]
+  %qres = phi i64 [ %qv, %q_ldiv ], [ %qv0, %q_const ]
   %qnsp = getelementptr inbounds i64, ptr %sp, i64 2
 {rsb_ret("%qnsp", "%qres", "_q")}"""
             if p_na == 0 else

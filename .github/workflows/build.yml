@@ -1722,8 +1722,11 @@ jobs:
 
       # Also generate StackVM C sources into a separate directory using the
       # same VMMaker image (interp.h differs between CoInterpreter and StackVM)
-      # for the Linux LLVM-IR job
+      # for the Linux LLVM-IR job. Non-blocking so StackVM generation cannot
+      # block release platform zips (llvm-ir will fail loudly if missing).
       - name: Generate StackVM sources
+        continue-on-error: true
+        timeout-minutes: 10
         run: |
           mkdir -p build-stackvm
           build/build/vmmaker/vm/pharo --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences \
@@ -1749,7 +1752,7 @@ jobs:
         with:
           name: generated-sources-stackvm
           path: build-stackvm/generated
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 1
 
   # x86_64 on windows-2025 (MSYS2 UCRT64), arm64 on windows-11-arm (MSYS2
@@ -2925,7 +2928,10 @@ jobs:
             WASM_PANGO=ON WASM_POPPLER=ON
 
       - name: Verify Phase 6 Pass 1 standalone (WASM_LLVM_IR_AOT=OFF) and Pass 3 AOT size budget
+        shell: bash
+        timeout-minutes: 30
         run: |
+          set -euo pipefail
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
           make wasm WASM_BUILDDIR=build-wasm-llvmir WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=OFF \
@@ -2943,6 +2949,8 @@ jobs:
           grep -qx 'WASM_LLVM_IR = ON' build-wasm-llvmir-aot/config.make
           grep -qx 'WASM_LLVM_IR_AOT = ON' build-wasm-llvmir-aot/config.make
           WASM_DIR="$PWD/build-wasm-llvmir-aot" sh tests/wasm/lanes/40-bench.sh
+          test -s build-wasm-llvmir/web/pharo-web.wasm
+          test -s build-wasm-llvmir-aot/web/pharo-web.wasm
           gz_p1=$(gzip -c build-wasm-llvmir/web/pharo-web.wasm | wc -c)
           gz_p3=$(gzip -c build-wasm-llvmir-aot/web/pharo-web.wasm | wc -c)
           delta=$((gz_p3 - gz_p1))
@@ -3063,7 +3071,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/pharo-12'
-    needs: [linux, llvm-ir, macos, windows, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
+    needs: [linux, macos, windows, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

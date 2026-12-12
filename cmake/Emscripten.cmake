@@ -270,6 +270,22 @@ if(LLVM_IR_INTERP)
         set(LLVMIR_AOT_WASM_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.o")
         message(STATUS "LLVM_IR_AOT=ON (Emscripten): build-time Pass 3 Offline Whole-Method AOT enabled (profile=${LLVM_IR_AOT_PROFILE})")
     endif()
+    set(_llvmir_wasm_opt_flag -O3)
+    if(CMAKE_BUILD_TYPE MATCHES "Debug")
+        set(_llvmir_wasm_opt_flag -O2)
+    endif()
+    # Configure-time stamp capturing all variant/toolchain knobs so toggling WASM_LLVM_IR_AOT,
+    # MEMORY64, SJLJ, or compiler in-place regenerates all custom outputs under Unix Makefiles.
+    set(_llvmir_wasm_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_wasm_config.stamp.tmp")
+    set(LLVMIR_WASM_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_wasm_config.stamp")
+    file(WRITE "${_llvmir_wasm_cfg_tmp}"
+        "INTERP=${LLVM_IR_INTERP}\nAOT=${LLVM_IR_AOT}\nAOT_FLAG=${_llvmir_wasm_aot_flag}\n"
+        "AOT_PROFILE=${LLVM_IR_AOT_PROFILE}\nADDR_FLAG=${_llvmir_wasm_addr_flag}\n"
+        "WEB_M64=${WASM_WEB_MEMORY64}\nNODE_M64=${WASM_NODE_MEMORY64}\n"
+        "SJLJ=${PHARO_WASM_SJLJ_FLAGS}\nOPT=${_llvmir_wasm_opt_flag}\n"
+        "CC=${CMAKE_C_COMPILER}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
+    )
+    configure_file("${_llvmir_wasm_cfg_tmp}" "${LLVMIR_WASM_CONFIG_STAMP}" COPYONLY)
     message(STATUS "LLVM_IR_INTERP=ON (Emscripten): build-time canonical LLVM IR Pass 1 WebAssembly br_table interpreter enabled")
     add_custom_command(
         OUTPUT "${LLVMIR_INTERP_C}"
@@ -278,6 +294,7 @@ if(LLVM_IR_INTERP)
                 "${VMSOURCEFILES}" "${LLVMIR_INTERP_C}" "${LLVMIR_ROOT}/src"
         COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_INTERP_C}"
         DEPENDS "${VMSOURCEFILES}"
+                "${LLVMIR_WASM_CONFIG_STAMP}"
                 "${LLVMIR_ROOT}/tools/prepare_interp.py"
                 "${LLVMIR_ROOT}/src/runtime_bridge.inc"
                 "${LLVMIR_ROOT}/include/spur64_types.h"
@@ -289,7 +306,8 @@ if(LLVM_IR_INTERP)
                 -I "${LLVMIR_ROOT}/include"
                 "${LLVMIR_ROOT}/src/bytecodes.c"
                 -o "${LLVMIR_CANONICAL_LL}"
-        DEPENDS "${LLVMIR_ROOT}/src/bytecodes.c"
+        DEPENDS "${LLVMIR_WASM_CONFIG_STAMP}"
+                "${LLVMIR_ROOT}/src/bytecodes.c"
                 "${LLVMIR_ROOT}/include/spur64_types.h"
                 "${LLVMIR_ROOT}/include/vm_intrinsics.h"
         COMMENT "LLVM-IR Wasm Phase 1: compiling canonical Spur64 SistaV1 instruction IR"
@@ -300,19 +318,17 @@ if(LLVM_IR_INTERP)
                 ${_llvmir_wasm_addr_flag} ${_llvmir_wasm_aot_flag}
                 "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
+                "${LLVMIR_WASM_CONFIG_STAMP}"
                 "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
                 "${LLVMIR_ROOT}/tools/lower_pass1.py"
         COMMENT "LLVM-IR Wasm Pass 1: lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
         VERBATIM)
-    set(_llvmir_wasm_opt_flag -O3)
-    if(CMAKE_BUILD_TYPE MATCHES "Debug")
-        set(_llvmir_wasm_opt_flag -O2)
-    endif()
     add_custom_command(
         OUTPUT "${LLVMIR_PASS1_WASM_OBJ}"
         COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                 -c "${LLVMIR_PASS1_WASM_LL}" -o "${LLVMIR_PASS1_WASM_OBJ}"
         DEPENDS "${LLVMIR_PASS1_WASM_LL}"
+                "${LLVMIR_WASM_CONFIG_STAMP}"
         COMMENT "LLVM-IR Wasm Pass 1: compiling WebAssembly threaded interpreter object"
         VERBATIM)
     set_source_files_properties("${LLVMIR_PASS1_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
@@ -325,6 +341,7 @@ if(LLVM_IR_INTERP)
                     --target wasm64 --os emscripten ${_llvmir_wasm_addr_flag}
                     -o "${LLVMIR_AOT_WASM_LL}"
             DEPENDS "${LLVMIR_CANONICAL_LL}"
+                    "${LLVMIR_WASM_CONFIG_STAMP}"
                     "${LLVM_IR_AOT_PROFILE}"
                     "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
                     "${LLVMIR_ROOT}/tools/lower_pass1.py"
@@ -335,6 +352,7 @@ if(LLVM_IR_INTERP)
             COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                     -c "${LLVMIR_AOT_WASM_LL}" -o "${LLVMIR_AOT_WASM_OBJ}"
             DEPENDS "${LLVMIR_AOT_WASM_LL}"
+                    "${LLVMIR_WASM_CONFIG_STAMP}"
             COMMENT "LLVM-IR Wasm Pass 3: compiling WebAssembly Whole-Method AOT object"
             VERBATIM)
         set_source_files_properties("${LLVMIR_AOT_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
@@ -350,6 +368,7 @@ if(LLVM_IR_INTERP)
                     --address32 ${_llvmir_wasm_aot_flag}
                     "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_WEB_LL}"
             DEPENDS "${LLVMIR_CANONICAL_LL}"
+                    "${LLVMIR_WASM_CONFIG_STAMP}"
                     "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
                     "${LLVMIR_ROOT}/tools/lower_pass1.py"
             COMMENT "LLVM-IR Wasm Pass 1 (web --address32): lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
@@ -359,6 +378,7 @@ if(LLVM_IR_INTERP)
             COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                     -c "${LLVMIR_PASS1_WASM_WEB_LL}" -o "${LLVMIR_PASS1_WASM_WEB_OBJ}"
             DEPENDS "${LLVMIR_PASS1_WASM_WEB_LL}"
+                    "${LLVMIR_WASM_CONFIG_STAMP}"
             COMMENT "LLVM-IR Wasm Pass 1 (web --address32): compiling WebAssembly threaded interpreter object"
             VERBATIM)
         set_source_files_properties("${LLVMIR_PASS1_WASM_WEB_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
@@ -373,6 +393,7 @@ if(LLVM_IR_INTERP)
                         --target wasm64 --os emscripten --address32
                         -o "${LLVMIR_AOT_WASM_WEB_LL}"
                 DEPENDS "${LLVMIR_CANONICAL_LL}"
+                        "${LLVMIR_WASM_CONFIG_STAMP}"
                         "${LLVM_IR_AOT_PROFILE}"
                         "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
                         "${LLVMIR_ROOT}/tools/lower_pass1.py"
@@ -383,6 +404,7 @@ if(LLVM_IR_INTERP)
                 COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                         -c "${LLVMIR_AOT_WASM_WEB_LL}" -o "${LLVMIR_AOT_WASM_WEB_OBJ}"
                 DEPENDS "${LLVMIR_AOT_WASM_WEB_LL}"
+                        "${LLVMIR_WASM_CONFIG_STAMP}"
                 COMMENT "LLVM-IR Wasm Pass 3 (web --address32): compiling WebAssembly Whole-Method AOT object"
                 VERBATIM)
             set_source_files_properties("${LLVMIR_AOT_WASM_WEB_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)

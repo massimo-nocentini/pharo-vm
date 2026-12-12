@@ -336,8 +336,10 @@ calls "emcmake" "configure cmake"
 step="the generated interpreter, in a memory64 node VM"
 wmake "$W/cmake/.configured" WASM_FAST_INTERP=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1
 calls "emcmake" "configure cmake"
-for s in WASM_FAST_INTERP=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
+for s in WASM_FAST_INTERP=OFF WASM_LLVM_IR=OFF WASM_LLVM_IR_AOT=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
     grep -qx "${s%%=*} = ${s#*=}" "$W/config.make" || { cat "$W/config.make"; fail "$step: config.make does not record $s"; }
+done
+for s in WASM_FAST_INTERP=OFF LLVM_IR_INTERP=OFF LLVM_IR_AOT=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
     grep -q -- " -D$s " "$log.configure" || { cat "$log.configure"; fail "$step: cmake was not given -D$s"; }
 done
 step="the fast interpreter, with 32-bit memories, by default"

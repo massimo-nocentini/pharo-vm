@@ -451,6 +451,8 @@ llvmir_jit_print_stats(void)
     }
 }
 
+static int g_jit_arena_disabled = 0;
+
 static inline int
 llvmir_jit_begin_code_write(void *p_start, size_t p_len)
 {
@@ -463,20 +465,24 @@ llvmir_jit_begin_code_write(void *p_start, size_t p_len)
 #endif
 }
 
-static inline void
+static inline int
 llvmir_jit_end_code_write(void *p_start, size_t p_len, void *code_ptr, size_t code_len)
 {
 #if defined(__APPLE__) && defined(LLVMIR_JIT_AARCH64)
     (void)p_start; (void)p_len;
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(code_ptr, code_len);
+    return 1;
 #else
-    mprotect(p_start, p_len, PROT_READ | PROT_EXEC);
+    if (mprotect(p_start, p_len, PROT_READ | PROT_EXEC) != 0) {
+        return 0;
+    }
 #ifdef LLVMIR_JIT_AARCH64
     __builtin___clear_cache((char *)code_ptr, (char *)code_ptr + code_len);
 #else
     (void)code_ptr; (void)code_len;
 #endif
+    return 1;
 #endif
 }
 
@@ -729,12 +735,19 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     memset(g_jit_blk_cnts, 0, sizeof(g_jit_blk_cnts));
     memset(g_jit_seen_bloom, 0, sizeof(g_jit_seen_bloom));
     for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
-    /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache) */
+    /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache).
+     * When !bump_aot_epoch (arena exhaustion / GC flush), preserve static AOT entries
+     * (bit31 set in w[13] -> e[7] points to static llvmir_aot_e0_*, not the JIT arena!). */
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheMethod]) {
             llvmir_jit_mark_seen((Oop)GIV(methodCache)[i + MethodCacheMethod]);
         }
         if (GIV(methodCache)[i + 7]) {
+#ifdef LLVM_IR_AOT
+            if (!bump_aot_epoch && (((uint32_t *)&GIV(methodCache)[i])[13] & 0x80000000U) != 0U) {
+                continue;
+            }
+#endif
             GIV(methodCache)[i + 7] = 0;
             ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
         }
@@ -848,14 +861,21 @@ static void
 llvmir_jit_flush_method_on_write(sqInt methodOop)
 {
 #ifdef LLVM_IR_AOT
-    /* Always bump AOT epoch on CompiledCode write (1 ns, zero scan) so an active
-     * AOT frame that survived fullGC (which clears g_jit_seen_bloom) still bails! */
+    /* Always bump AOT epoch AND clear fast flags on CompiledCode write (zero scan)
+     * so an active AOT frame or an inner CompiledBlock (e.g. Dictionary>>associationsDo:
+     * literal 0, which never enters methodCache/g_jit_seen_bloom) never uses stale AOT state! */
     g_aot_epoch++;
+    llvmir_aot_clear_fast_flags();
 #endif
     /* Brand-new CompiledMethod/CompiledBlock being constructed by OpalCompiler has
      * never entered methodCache or JIT; skip O(N) scan & fast-class wipe in 2 ns!
      * Once seen, invalidate fast-class caches unconditionally (even if g_jit_num_methods == 0). */
-    if (!llvmir_jit_maybe_seen((Oop)methodOop)) return;
+    if (!llvmir_jit_maybe_seen((Oop)methodOop)) {
+#ifdef LLVM_IR_AOT
+        g_aot_stat_invals++;
+#endif
+        return;
+    }
     llvmir_jit_flush_method_impl(methodOop, 1);
 }
 
@@ -1095,6 +1115,10 @@ llvmir_stencil_return(uint8_t op, uint32_t na, uint8_t s)
 static inline int
 llvmir_stencil_guarantees_smi_tos(uint16_t st)
 {
+    /* ONLY stencils that NEVER reach code_end with a non-SmallInt TOS (no float/send
+     * cold fallthrough, and is_send == 0). FUSED_ADD_TEMP_S1 / FUSED_SUB_TEMP_S1 are
+     * intentionally excluded because their cold companion can fall through with a Float
+     * or arbitrary #+/#- result. */
     switch (st) {
     case ST_STENCIL_PUSH_ZERO_S0:
     case ST_STENCIL_PUSH_ZERO_S1:
@@ -1110,8 +1134,6 @@ llvmir_stencil_guarantees_smi_tos(uint16_t st)
     case ST_STENCIL_FUSED_SUB_TWO_S1:
     case ST_STENCIL_FUSED_ADD_IMM_S0:
     case ST_STENCIL_FUSED_ADD_IMM_S1:
-    case ST_STENCIL_FUSED_ADD_TEMP_S1:
-    case ST_STENCIL_FUSED_SUB_TEMP_S1:
         return 1;
     default:
         return 0;
@@ -1367,7 +1389,10 @@ llvmir_resolve_branch_target(
 {
     if (hole == HOLE_TARGET)      return code_dst + pc_to_code_off[ins->target_pc];
     if (hole == HOLE_FALLTHROUGH) return code_dst + ins->code_end;
-    if (hole == HOLE_COLD)        return code_dst + ins->cold_off;
+    if (hole == HOLE_COLD) {
+        if (ins->cold_stencil_id == 0xFFFFU) return NULL;
+        return code_dst + ins->cold_off;
+    }
     return NULL;
 }
 
@@ -2352,6 +2377,7 @@ llvmir_jit_compile_method(Oop m)
     LLVMIRJitMethod *existing = llvmir_jit_find_method(m);
     if (existing) return existing;
 
+    if (g_jit_arena_disabled) return NULL;
     llvmir_jit_init_arena();
     if (!g_jit_code_base) return NULL;
 
@@ -2669,7 +2695,7 @@ llvmir_jit_compile_method(Oop m)
     if (g_jit_num_methods >= LLVMIR_JIT_MAX_METHODS
         || g_jit_code_used + code_aligned > LLVMIR_JIT_CODE_BYTES
         || g_jit_data_used + est_data > LLVMIR_JIT_DATA_BYTES) {
-        llvmir_jit_flush_all();
+        llvmir_jit_flush_all_impl(0);
         if (code_aligned > LLVMIR_JIT_CODE_BYTES || est_data > LLVMIR_JIT_DATA_BYTES) {
             g_jit_stat_declined++; return NULL;
         }
@@ -2728,13 +2754,18 @@ llvmir_jit_compile_method(Oop m)
         pro_ins.imm0     = (int32_t)(1U | (num_args << 8));
         pro_ins.imm1     = (int32_t)num_nils;
         pro_ins.code_end = skip_push_rcvr ? insns[1].code_off : insns[0].code_off;
+        pro_ins.cold_stencil_id = ST_STENCIL_JIT_PROLOGUE_COLD;
         pro_ins.cold_off = pro_cold_off;
         if (!llvmir_patch_stencil(jit_entry, code_dst, pro_sd, &pro_ins, bc_start,
                                   pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)
             || !llvmir_patch_stencil(code_dst + pro_cold_off, code_dst, pro_cold_sd, &pro_ins, bc_start,
                                      pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
-            llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code);
-            g_jit_data_used = saved_data_used;
+            if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
+                g_jit_arena_disabled = 1;
+                llvmir_jit_flush_all_impl(0);
+            } else {
+                g_jit_data_used = saved_data_used;
+            }
             g_jit_stat_declined++; return NULL;
         }
     }
@@ -2748,16 +2779,24 @@ llvmir_jit_compile_method(Oop m)
         }
         if (!llvmir_patch_stencil(code_dst + ins->code_off, code_dst, sd, ins, bc_start,
                                   pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
-            llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code);
-            g_jit_data_used = saved_data_used;
+            if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
+                g_jit_arena_disabled = 1;
+                llvmir_jit_flush_all_impl(0);
+            } else {
+                g_jit_data_used = saved_data_used;
+            }
             g_jit_stat_declined++; return NULL;
         }
         if (ins->cold_stencil_id != 0xFFFFU) {
             const LLVMIRStencilDesc *csd = &llvmir_stencils[ins->cold_stencil_id];
             if (!llvmir_patch_stencil(code_dst + ins->cold_off, code_dst, csd, ins, bc_start,
                                       pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
-                llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code);
-                g_jit_data_used = saved_data_used;
+                if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
+                    g_jit_arena_disabled = 1;
+                    llvmir_jit_flush_all_impl(0);
+                } else {
+                    g_jit_data_used = saved_data_used;
+                }
                 g_jit_stat_declined++; return NULL;
             }
         }
@@ -2774,7 +2813,12 @@ llvmir_jit_compile_method(Oop m)
     }
 
     /* Re-seal code page(s) RX immediately & flush I-cache on AArch64 (strict W^X!) */
-    llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code);
+    if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
+        g_jit_arena_disabled = 1;
+        llvmir_jit_flush_all_impl(0);
+        g_jit_stat_declined++;
+        return NULL;
+    }
     g_jit_code_used += code_aligned;
 
     /* Populate PC map (OSR + ReturnMap send resume points) */
@@ -3166,6 +3210,7 @@ llvmir_rt_jit_prim_fallback(LLVMIRHotState *st, char *arg_caller_ip, char *arg_s
     if (pf != NULL) {
         char *savedFP = arg_fp;
         char *savedSP = arg_sp + (uintptr_t)arg_nargs * 8;
+        void *savedCallerFP = *(void **)savedFP;
         uint64_t fg = g_jit_stat_flushes;
         uint64_t ss = g_jit_stat_scav_scans;
         pf();
@@ -3174,10 +3219,10 @@ llvmir_rt_jit_prim_fallback(LLVMIRHotState *st, char *arg_caller_ip, char *arg_s
             || llvmirAfterPrimitive(savedFP, savedSP)) {
             llvmir_write_out_state(st, 1);
             if (GIV(framePointer) == savedFP && GIV(stackPointer) == savedSP && GIV(instructionPointer) == arg_caller_ip) {
-                if (!no_rsb && g_jit_stat_flushes == fg && g_jit_stat_scav_scans == ss) {
+                if (!no_rsb && g_jit_stat_flushes == fg && g_jit_stat_scav_scans == ss
+                    && *(void **)savedFP == savedCallerFP && savedCallerFP != NULL) {
                     /* RSB-preserving leaf return: caller's hardware return address is
-                     * still live & valid (zero flush/scavenge). Pop result to out_tos
-                     * and return mode 4 -> wrapper executes `retq`/`ret`! */
+                     * still live & valid (zero flush/scavenge, savedFP not divorced to base). */
                     st->out_tos = *(Oop *)savedSP;
                     st->out_sp  = savedSP + 8;
                     return 4;
@@ -3456,11 +3501,13 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
             }
         }
         {
+            void *savedCallerFP = *(void **)arg_fp;
             uint64_t fg = g_jit_stat_flushes;
             uint64_t ss = g_jit_stat_scav_scans;
             llvmir_rt_call_prim(st, arg_caller_ip, arg_sp, arg_fp, arg_method, mc_hit, nargs);
             if (st->jitOutEntry) {
-                if (st->out_fp == arg_fp && g_jit_stat_flushes == fg && g_jit_stat_scav_scans == ss) {
+                if (st->out_fp == arg_fp && g_jit_stat_flushes == fg && g_jit_stat_scav_scans == ss
+                    && *(void **)arg_fp == savedCallerFP && savedCallerFP != NULL) {
                     return 5;
                 }
                 return 3;
@@ -3477,6 +3524,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
     if (__builtin_expect(g_jit_prof_enabled, 0)) {
         llvmir_jit_prof_record_pic_cat(LLVMIR_PCAT_MC_MISS);
     }
+    void *savedCallerFP2 = *(void **)arg_fp;
     uint64_t fg2 = g_jit_stat_flushes;
     uint64_t ss2 = g_jit_stat_scav_scans;
     GIV(framePointer)       = arg_fp;
@@ -3496,7 +3544,8 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
         /* A leaf primitive succeeded in interpretGeneric -> resume caller in JIT! */
         llvmir_jit_try_retmap_after_prim(st, arg_caller_ip);
         if (st->jitOutEntry) {
-            if (g_jit_stat_flushes == fg2 && g_jit_stat_scav_scans == ss2) {
+            if (g_jit_stat_flushes == fg2 && g_jit_stat_scav_scans == ss2
+                && *(void **)arg_fp == savedCallerFP2 && savedCallerFP2 != NULL) {
                 return 5;
             }
             return 3;

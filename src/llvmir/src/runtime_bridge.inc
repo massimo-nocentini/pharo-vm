@@ -321,6 +321,10 @@ llvmir_aot_init_htab(void)
         g_aot_htab[i] = -1;
     }
     uint32_t n = llvmir_aot_table_count;
+    assert(n <= 512U && "AOT table count exceeds 512 (half of 1024-slot g_aot_htab)");
+    if (n > LLVMIR_AOT_HTAB_SIZE - 1U) {
+        n = LLVMIR_AOT_HTAB_SIZE - 1U;
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t slot = (uint32_t)(llvmir_aot_table[i].hash & LLVMIR_AOT_HTAB_MASK);
         for (uint32_t step = 0; step < LLVMIR_AOT_HTAB_SIZE; step++) {
@@ -456,9 +460,13 @@ static void
 llvmir_aot_flush_method(sqInt methodOop)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
-    /* Fast skip ONLY for brand-new NewSpace CompiledMethods being populated by OpalCompiler
-     * via at:put:/objectAt:put: that have NEVER been entered into methodCache or AOT since the
-     * last scavenge! OldSpace/PermSpace mutations ALWAYS flush unconditionally (100% GC-sound). */
+    /* Always bump g_aot_epoch and clear fast flags (even for NewSpace CompiledCode writes!)
+     * so an active AOT frame whose NewSpace method survived a scavenge into PastSpace
+     * (after flushMethodCacheFrom:to: zeroed its methodCache entry) still bails cleanly!
+     * Use the NewSpace Bloom filter ONLY to skip the O(MethodCacheSize) methodCache scan. */
+    g_aot_epoch++;
+    llvmir_aot_clear_fast_flags();
+    g_aot_stat_invals++;
     usqInt mu = (usqInt)methodOop;
     if (mu >= GIV(memoryMap)->newSpaceStart && mu < GIV(memoryMap)->newSpaceEnd) {
         if (GIV(statScavenges) == g_aot_bloom_scav && !llvmir_aot_maybe_seen((Oop)methodOop)) {
@@ -468,9 +476,6 @@ llvmir_aot_flush_method(sqInt methodOop)
             llvmir_aot_sync_bloom_gc();
         }
     }
-    g_aot_epoch++;
-    llvmir_aot_clear_fast_flags();
-    g_aot_stat_invals++;
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
             GIV(methodCache)[i + 7] = 0;
@@ -515,9 +520,11 @@ llvmir_aot_check_first_call(LLVMIRHotState *st, char *caller_fp)
 
 /* Check if the active frame can OSR-enter Pass 3 AOT at its current bytecode PC
  * (used on back-edge events and WebAssembly 20ms slice resume!).
- * Married frames and base frames are safe here because vm_return_method checks
- * (hasContext == 0 && callerFP != NULL) before doing a fast direct return and
- * otherwise delegates cleanly to llvmir_rt_return (commonReturn). */
+ * Married frames and base frames are safe here because lower_pass3_aot.py routes
+ * any start_pc not in osr_pcs straight to osr_miss (returning AOT_BAILOUT_SENTINEL=7),
+ * seeds may_be_married from all osr_pcs, and checks (hasContext == 0 && callerFP != NULL)
+ * in vm_return_method before fast-returning (otherwise calling llvmir_rt_return and
+ * returning 7 so callers only pop unmarried, non-base frames). */
 static void
 llvmir_aot_check_osr(LLVMIRHotState *st)
 {
@@ -875,6 +882,7 @@ llvmir_aot_refresh_fast_flags(void)
     if (!GIV(specialObjectsOop) || !GIV(nilObj)) return;
     Oop spls = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8U + SpecialSelectors * 8U));
     if (!OOP_IS_PTR(spls)) return;
+    llvmir_aot_clear_fast_flags();
     g_aot_fast_flags_epoch = g_aot_epoch;
 
     Oop sel_at    = *(Oop *)((char *)(uintptr_t)spls + 8U + 16U * 16U);
@@ -1041,10 +1049,45 @@ llvmir_aot_record_fast_class(sqIntptr_t *e, usqInt m)
                 static const uint8_t exp_ado[15] = {
                     0, 80, 102, 192, 88, 79, 216, 1, 64, 249, 0, 1, 123, 216, 88
                 };
+                static const uint8_t exp_ado_cb[10] = {
+                    64, 83, 79, 118, 187, 216, 65, 64, 122, 94
+                };
                 if (memcmp((const uint8_t *)(uintptr_t)m + bcs, exp_ado, 15) == 0) {
-                    g_aot_dict_ci = cls;
-                    g_aot_fast_flags = (g_aot_fast_flags & 0x3FFU) | 16U | (cls << 10);
-                    g_aot_mc_slot_ado = (uint32_t)(e - GIV(methodCache));
+                    /* Also verify literal 0 (the inner CompiledBlock pushed by `249 0 1`)
+                     * so redefining associationsDo: with a modified inner block or block-level
+                     * Reflectivity MetaLink never triggers the inlined fast loop! */
+                    uint64_t m_hd = *(uint64_t *)((char *)(uintptr_t)m + 8U);
+                    uint32_t m_nlits = (uint32_t)((m_hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+                    if (m_nlits >= 1U) {
+                        Oop cb = *(Oop *)((char *)(uintptr_t)m + 16U);
+                        while (OOP_IS_PTR(cb)
+                               && ((*(uint32_t *)(uintptr_t)cb) & SPUR_CLASS_INDEX_MASK) == SPUR_FWD_PUN) {
+                            cb = *(Oop *)((char *)(uintptr_t)cb + 8U);
+                        }
+                        if (OOP_IS_PTR(cb)) {
+                            uint32_t cfmt = (uint32_t)(((*(uint32_t *)(uintptr_t)cb) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK);
+                            if (cfmt >= SPUR_FMT_FIRST_METHOD) {
+                                uint64_t chd = *(uint64_t *)((char *)(uintptr_t)cb + 8U);
+                                uint32_t cnlits = (uint32_t)((chd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+                                uint32_t cnargs = (uint32_t)((chd >> SPUR_METHOD_ARG_SHIFT) & 15ULL);
+                                uint32_t cntemps = (uint32_t)((chd >> SPUR_METHOD_TEMP_SHIFT) & 63ULL);
+                                uint32_t cbcs = (uint32_t)(chd & 0x3FFF8ULL) + 16U;
+                                uint64_t cns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)cb + 7);
+                                if (cns == 255ULL) cns = (*(uint64_t *)((char *)(uintptr_t)cb - 8)) & 0x00FFFFFFFFFFFFFFULL;
+                                uint64_t cbytes = 8ULL + cns * 8ULL - (uint64_t)(cfmt & 7U);
+                                /* CompiledBlock: signFlag=1 (SistaV1), hasPrim=0, 1 arg, 2 temps, 2 lits, 10 exact bytecodes */
+                                if ((chd >> 63) == 1ULL
+                                    && (chd & SPUR_METHOD_HAS_PRIM_FLAG) == 0ULL
+                                    && cnlits == 2U && cnargs == 1U && cntemps == 2U
+                                    && cbytes == (uint64_t)cbcs + 10ULL
+                                    && memcmp((const uint8_t *)(uintptr_t)cb + cbcs, exp_ado_cb, 10) == 0) {
+                                    g_aot_dict_ci = cls;
+                                    g_aot_fast_flags = (g_aot_fast_flags & 0x3FFU) | 16U | (cls << 10);
+                                    g_aot_mc_slot_ado = (uint32_t)(e - GIV(methodCache));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1104,6 +1147,7 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
         } else {
             int32_t aidx = llvmir_aot_lookup_index((Oop)m);
             if (aidx >= 0) {
+                assert(aidx < 4096 && "AOT index overflows 12-bit methodCache[+52] field");
                 e[7] = (sqIntptr_t)llvmir_aot_table[aidx].jit_e0;
                 /* bit31=1, bits[12..30]=32 tier-up countdown, bits[0..11]=aidx */
                 w[13] = 0x80000000U | (32U << 12) | ((uint32_t)aidx & 0xFFFU);
@@ -1180,6 +1224,14 @@ llvmir_sync_hot_state(LLVMIRHotState *st)
     st->oldSpaceMask      = GIV(memoryMap)->oldSpaceMask;
     st->newSpaceMask      = GIV(memoryMap)->newSpaceMask;
     st->newSpaceStart     = GIV(memoryMap)->newSpaceStart;
+    /* Perm space is allocated lazily at fixed SPUR_PERM_SPACE_START; never replace with
+     * UINT64_MAX when permSpaceStart==0 or lazy perm allocation would miss write barriers. */
+    assert(GIV(memoryMap)->permSpaceStart == 0
+           || GIV(memoryMap)->permSpaceStart == SPUR_PERM_SPACE_START);
+#ifdef __EMSCRIPTEN__
+    /* Ties the --address32 inline write-barrier shortcut to memoryEmscripten.c. */
+    assert(GIV(memoryMap)->permSpaceStart == 0);
+#endif
     st->permSpaceStart    = SPUR_PERM_SPACE_START;
     st->primFullClosureValue = (int64_t)(intptr_t)primitiveFullClosureValue;
     st->primClass         = (int64_t)(intptr_t)primitiveClass;
@@ -2091,6 +2143,7 @@ interpret(void)
             uint32_t fl = *(uint32_t *)(start_fp - 24);
             uint32_t na = (fl >> 8) & 255U;
             char *cfp = *(char **)start_fp;
+            assert(cfp != NULL && *(uint8_t *)(start_fp - 22) == 0U);
             char *cip = *(char **)(start_fp + 8);
             char *nsp = start_fp + 16 + (uintptr_t)na * 8U;
             *(Oop *)nsp = (Oop)ares;

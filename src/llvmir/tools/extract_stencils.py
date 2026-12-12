@@ -353,8 +353,10 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                     trimmed = True
         elif allow_trim and e_machine == EM_AARCH64 and rels:
             rel_offs = {r.offset for r in rels}
-            # Case 1: trailing `<condbr> __vm_hole_fallthrough; b __vm_hole_cold`
-            # -> invert `<condbr>` to target HOLE_COLD and trim trailing 4 bytes if nothing targets last 4 bytes.
+            # Case 1: trailing `<condbr19> __vm_hole_fallthrough; b __vm_hole_cold`
+            # -> invert `<condbr19>` to target HOLE_COLD and trim trailing 4 bytes if nothing targets last 4 bytes.
+            # NOTE: never redirect RELOC_A64_TSTBR14 (TBZ/TBNZ, ±32 KB range) to HOLE_COLD, because
+            # hot method bodies can be up to 64 KB before the cold tail.
             if (
                 len(rels) >= 2
                 and len(code) >= 8
@@ -362,7 +364,7 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                 and rels[-1].kind == "RELOC_A64_JUMP26"
                 and rels[-1].offset == len(code) - 4
                 and rels[-2].hole == "HOLE_FALLTHROUGH"
-                and rels[-2].kind in ("RELOC_A64_CONDBR19", "RELOC_A64_TSTBR14")
+                and rels[-2].kind == "RELOC_A64_CONDBR19"
                 and rels[-2].offset == len(code) - 8
             ):
                 cold_b_off = len(code) - 4
@@ -385,8 +387,8 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                     trimmed = True
             # Case 2: trailing `b __vm_hole_fallthrough; b __vm_hole_cold`
             # -> redirect earlier internal conditional branches targeting the final `b __vm_hole_cold`
-            #    directly to HOLE_COLD (RELOC_A64_CONDBR19 / RELOC_A64_TSTBR14) ONLY when no
-            #    unconditional `b`/`bl` targets it, and trim BOTH trailing 4-byte `b`s!
+            #    directly to HOLE_COLD (RELOC_A64_CONDBR19, ±1 MB range) ONLY when no TBZ/TBNZ
+            #    (±32 KB TSTBR14) or unconditional `b`/`bl` targets it, and trim BOTH trailing 4-byte `b`s!
             elif (
                 len(rels) >= 2
                 and len(code) >= 8
@@ -406,7 +408,7 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                     w = struct.unpack_from("<I", code, p)[0]
                     kind, tgt = _a64_branch_info(w, p)
                     if tgt == cold_b_off:
-                        if kind in ("BCOND", "CBZ", "TBZ"):
+                        if kind in ("BCOND", "CBZ"):
                             redirectable.append((p, kind))
                         else:
                             blocked = True
@@ -415,12 +417,8 @@ def parse_elf64(path: str) -> Tuple[int, List[Stencil]]:
                     new_rels = list(rels[:-2])
                     for p, kind in redirectable:
                         w = struct.unpack_from("<I", code, p)[0]
-                        if kind in ("BCOND", "CBZ"):
-                            struct.pack_into("<I", code, p, w & 0xFF00001F)
-                            new_rels.append(Reloc(p, "RELOC_A64_CONDBR19", "HOLE_COLD", 0))
-                        else:  # TBZ
-                            struct.pack_into("<I", code, p, w & 0xFFF8001F)
-                            new_rels.append(Reloc(p, "RELOC_A64_TSTBR14", "HOLE_COLD", 0))
+                        struct.pack_into("<I", code, p, w & 0xFF00001F)
+                        new_rels.append(Reloc(p, "RELOC_A64_CONDBR19", "HOLE_COLD", 0))
                     new_rels.sort(key=lambda r: r.offset)
                     code = code[: len(code) - 8]
                     rels = new_rels

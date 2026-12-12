@@ -313,7 +313,7 @@ def emit_jump_target(
 
 
 A64_RSB_CALL_CONSTRAINTS = (
-    "={x22},={x23},={x24},={x25},{x16},{x20},{x21},{x22},{x23},{x24},{x25},"
+    "={x22},={x23},={x24},={x25},={x16},={x21},{x16},{x20},{x21},{x22},{x23},{x24},{x25},"
     "~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},"
     "~{x12},~{x13},~{x14},~{x15},~{x17},~{x19},~{x26},~{x27},~{x28},"
     "~{q0},~{q1},~{q2},~{q3},~{q4},~{q5},~{q6},~{q7},~{q8},~{q9},~{q10},~{q11},"
@@ -323,7 +323,7 @@ A64_RSB_CALL_CONSTRAINTS = (
 )
 
 X64_RSB_CALL_CONSTRAINTS = (
-    "={r12},={rbx},={r14},={rsi},*m,{r13},{rbp},{r12},{rbx},{r14},{rsi},"
+    "={r12},={rbx},={r14},={rsi},={rbp},*m,{r13},{rbp},{r12},{rbx},{r14},{rsi},"
     "~{rax},~{rcx},~{rdx},~{rdi},~{r8},~{r9},~{r10},~{r11},~{r15},"
     "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},"
     "~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},"
@@ -332,7 +332,7 @@ X64_RSB_CALL_CONSTRAINTS = (
 
 
 X64_RSB_CALL_REG_CONSTRAINTS = (
-    "={r12},={rbx},={r14},={rsi},={rax},{rax},{r13},{rbp},{r12},{rbx},{r14},{rsi},"
+    "={r12},={rbx},={r14},={rsi},={rax},={rbp},{rax},{r13},{rbp},{r12},{rbx},{r14},{rsi},"
     "~{rcx},~{rdx},~{rdi},~{r8},~{r9},~{r10},~{r11},~{r15},"
     "~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},"
     "~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},"
@@ -360,30 +360,30 @@ def emit_rsb_call(
     om = tg.next("om")
     if target == "x86_64" and not indirect_reg:
         b_lines.append(
-            f'  {res} = call {{ ptr, ptr, i64, i64 }} asm sideeffect "callq *$4", '
+            f'  {res} = call {{ ptr, ptr, i64, i64, ptr }} asm sideeffect "callq *$5", '
             f'"{X64_RSB_CALL_CONSTRAINTS}"'
             f"(ptr elementtype(ptr) {p_ent}, ptr %vm, ptr {cip}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm})"
         )
-        rty = "{ ptr, ptr, i64, i64 }"
+        rty = "{ ptr, ptr, i64, i64, ptr }"
     elif target == "x86_64":
         ent = tg.next("ent")
         b_lines.append(f"  {ent} = load ptr, ptr {p_ent}, align 8")
         b_lines.append(
-            f'  {res} = call {{ ptr, ptr, i64, i64, i64 }} asm sideeffect "callq *$5", '
+            f'  {res} = call {{ ptr, ptr, i64, i64, i64, ptr }} asm sideeffect "callq *$6", '
             f'"{X64_RSB_CALL_REG_CONSTRAINTS}"'
             f"(ptr {ent}, ptr %vm, ptr {cip}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm})"
         )
-        rty = "{ ptr, ptr, i64, i64, i64 }"
+        rty = "{ ptr, ptr, i64, i64, i64, ptr }"
     else:
         ent = tg.next("ent")
         b_lines.append(f"  {ent} = load ptr, ptr {p_ent}, align 8")
         b_lines.append(
-            f'  {res} = call {{ ptr, ptr, i64, i64 }} asm sideeffect '
-            f'"str x30, [sp, #-16]!\\0A\\09blr $4\\0A\\09ldr x30, [sp], #16", '
+            f'  {res} = call {{ ptr, ptr, i64, i64, ptr, ptr }} asm sideeffect '
+            f'"str x30, [sp, #-16]!\\0A\\09blr $6\\0A\\09ldr x30, [sp], #16", '
             f'"{A64_RSB_CALL_CONSTRAINTS}"'
             f"(ptr {ent}, ptr %vm, ptr {cip}, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 {cm})"
         )
-        rty = "{ ptr, ptr, i64, i64 }"
+        rty = "{ ptr, ptr, i64, i64, ptr, ptr }"
     b_lines.append(f"  {osp} = extractvalue {rty} {res}, 0")
     b_lines.append(f"  {ofp} = extractvalue {rty} {res}, 1")
     b_lines.append(f"  {otos} = extractvalue {rty} {res}, 2")
@@ -805,12 +805,26 @@ def emit_send_pic_0_smi_s1_stencil(cc_str: str, target: str) -> str:
         f"define dso_local {cc_str}i64 @stencil_send_pic_0_smi_s1(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
     ]
 
+    tos32 = tg.next("t32")
+    smi_b = tg.next("smib")
+    not_smi = tg.next("nsmi")
     c0 = tg.next("c0")
+    c0_m1 = tg.next("c0m1")
+    miss_m = tg.next("missm")
     h0 = tg.next("h0")
     l_hit0 = tg.label("hit0")
     l_cold = tg.label("cold")
+    # Belt-and-braces SmallInt tag + PIC way-0 == 1 check combined into ONE branch:
+    # ((tos & 1) ^ 1) | (pic0.class_tag - 1) == 0  <=>  (tos is SMI) && (pic0.class_tag == 1).
+    # Uses CBNZ/B.NE (CONDBR19 ±1 MB, never ±32 KB TBZ) on AArch64 so Case 2 trims cleanly
+    # and keeps `ldr x30` as the final instruction for ReturnMap!
+    b_lines.append(f"  {tos32} = trunc i64 %tos to i32")
+    b_lines.append(f"  {smi_b} = and i32 {tos32}, 1")
+    b_lines.append(f"  {not_smi} = xor i32 {smi_b}, 1")
     b_lines.append(f"  {c0} = load i32, ptr @__vm_hole_pic0, align 4")
-    b_lines.append(f"  {h0} = icmp eq i32 {c0}, 1")
+    b_lines.append(f"  {c0_m1} = sub i32 {c0}, 1")
+    b_lines.append(f"  {miss_m} = or i32 {c0_m1}, {not_smi}")
+    b_lines.append(f"  {h0} = icmp eq i32 {miss_m}, 0")
     b_lines.append(f"  br i1 {h0}, label %{l_hit0}, label %{l_cold}, !prof !0")
 
     b_lines.append(f"{l_hit0}:")
@@ -2805,7 +2819,15 @@ def lower_stencil(
 
                     b_lines.append(f"{l_rsb}:")
                     cfp_r = tg.next("cfpr")
+                    cfp_ok = tg.next("cfpok")
+                    l_rsb_ok = tg.label("rrsb_ok")
                     b_lines.append(f"  {cfp_r} = load ptr, ptr %fp, align 8")
+                    # Guard against base frames created in-place by C primitives that divorce
+                    # caller frames while returning via RSB Mode 4/5: cfp == NULL always routes
+                    # through emit_return_slow_stencil -> thunk_caller_return (which resets rsp/x30).
+                    b_lines.append(f"  {cfp_ok} = icmp ne ptr {cfp_r}, null")
+                    b_lines.append(f"  br i1 {cfp_ok}, label %{l_rsb_ok}, label %{l_slow_chk}, !prof !0")
+                    b_lines.append(f"{l_rsb_ok}:")
                     if fixed_nargs is not None:
                         nsp_r = tg.next("nspr")
                         b_lines.append(f"  {nsp_r} = getelementptr inbounds i8, ptr %fp, i64 {fixed_nargs * 8 + 24}")

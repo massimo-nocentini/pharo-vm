@@ -364,8 +364,12 @@ def compute_stack_depths(
             d_out = (d - k + 1) if n_arr > 127 else (d + 1)
             succs = [ins.next_pc]
         elif op in (234, 235):
+            if ins.has_ext_b and ins.ext_b < 0:
+                raise ValueError(f"Negative extB ({ins.ext_b}) on ext send op {op} at pc {cur}")
+            if op == 235 and ins.has_ext_b and ins.ext_b >= 64:
+                raise ValueError(f"Unsupported directedSuperclassSend (extB={ins.ext_b}) at pc {cur}")
             b = ins.raw_bytes[-1]
-            na = (b & 7) + ((ins.ext_a & 31) * 8 if ins.has_ext_a else 0)
+            na = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
             d_out = d - na
             succs = [ins.next_pc]
         elif op in (243, 245, 252):
@@ -748,7 +752,7 @@ bail_push:
     if is_wasm:
         out.extend([
             "  %hbc = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-            "  %hbd = sub nsw i32 %hbc, 1",
+            "  %hbd = sub i32 %hbc, 1",
             "  store i32 %hbd, ptr @ioHeartbeatPollCountdown, align 4",
             "  %hbdue = icmp slt i32 %hbd, 0",
             f"  %lim = load ptr, ptr {limp_v}, align 8",
@@ -787,7 +791,12 @@ bail_push:
         f"  %q_iv = icmp uge i64 {pf_v}, 264",
         "  br i1 %q_iv, label %q_ldiv, label %q_const, !prof !0",
         "q_ldiv:",
-        "  %q_isctx = icmp eq i32 %ctag, 36",
+    ])
+    qra = ah.oop_to_addr(out, tg, "%rcvr")
+    q_hdr = ah.ld(out, tg, "i32", qra, 0, 4)
+    out.extend([
+        f"  %q_rci = and i32 {q_hdr}, 4194303",
+        "  %q_isctx = icmp eq i32 %q_rci, 36",
         f"  %q_le266 = icmp ule i64 {pf_v}, 266",
         "  %q_ctxbad = and i1 %q_isctx, %q_le266",
         "  br i1 %q_ctxbad, label %c_prim, label %q_ldiv_ok, !prof !1",
@@ -795,7 +804,6 @@ bail_push:
         f"  %qidx = sub nsw i64 {pf_v}, 264",
         "  %qoff = shl nuw nsw i64 %qidx, 3",
     ])
-    qra = ah.oop_to_addr(out, tg, "%rcvr")
     qp0 = ah.add_i64(out, tg, qra, "%qoff")
     qval = ah.ld(out, tg, "i64", qp0, 8, 8)
     out.extend([
@@ -1452,7 +1460,7 @@ bail_push:
     if is_wasm:
         out.extend([
             "  %hbc0 = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-            "  %hbd0 = sub nsw i32 %hbc0, 1",
+            "  %hbd0 = sub i32 %hbc0, 1",
             "  store i32 %hbd0, ptr @ioHeartbeatPollCountdown, align 4",
             "  %hbdue0 = icmp slt i32 %hbd0, 0",
             f"  %lim0 = load ptr, ptr {limp0_v}, align 8",
@@ -1656,7 +1664,7 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
     if is_wasm:
         out.extend([
             "  %hbc0 = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-            "  %hbd0 = sub nsw i32 %hbc0, 1",
+            "  %hbd0 = sub i32 %hbc0, 1",
             "  store i32 %hbd0, ptr @ioHeartbeatPollCountdown, align 4",
             "  %hbdue0 = icmp slt i32 %hbd0, 0",
             f"  %lim0 = load ptr, ptr {limp_v}, align 8",
@@ -1739,7 +1747,7 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
         "  %pc = phi i32 [ %bcs, %loop_init ], [ %pc_next, %next_op ]",
         "  %d = phi i32 [ 0, %loop_init ], [ %d_next, %next_op ]",
         "  %ext_a = phi i32 [ 0, %loop_init ], [ %ext_a_next, %next_op ]",
-        "  %ext_b = phi i32 [ 0, %loop_init ], [ %ext_b_next, %next_op ]",
+        "  %ext_b = phi i64 [ 0, %loop_init ], [ %ext_b_next, %next_op ]",
         "  %has_ext = phi i32 [ 0, %loop_init ], [ %has_ext_next, %next_op ]",
         "  %op_start = phi i32 [ %bcs, %loop_init ], [ %op_start_next, %next_op ]",
     ])
@@ -1988,10 +1996,9 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
     ])
     pi_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
     out.extend([
-        f"  %pi_u = zext i8 {pi_b1} to i32",
-        "  %pi_eb = shl i32 %ext_b, 8",
-        "  %pi_v32 = add i32 %pi_u, %pi_eb",
-        "  %pi_v64 = sext i32 %pi_v32 to i64",
+        f"  %pi_u = zext i8 {pi_b1} to i64",
+        "  %pi_eb = shl i64 %ext_b, 8",
+        "  %pi_v64 = add i64 %pi_u, %pi_eb",
         "  %pi_sh = shl i64 %pi_v64, 3",
         "  %int_smi = or i64 %pi_sh, 1",
         "  br label %do_push",
@@ -2011,13 +2018,16 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
         "op_ret_nil:",
         "  br label %do_blk_ret",
         "op_ret_top:",
+        "  %rt_empty = icmp eq i32 %d, 0",
+        "  br i1 %rt_empty, label %bail_generic, label %op_ret_top_ok, !prof !1",
+        "op_ret_top_ok:",
         "  %rt_i = add nsw i32 %d, -1",
         "  %rt_i64 = zext i32 %rt_i to i64",
         "  %rt_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i64 %rt_i64",
         "  %rt_v = load i64, ptr %rt_p, align 8",
         "  br label %do_blk_ret",
         "do_blk_ret:",
-        "  %ret_v = phi i64 [ %vm_nil, %op_ret_nil ], [ %rt_v, %op_ret_top ]",
+        "  %ret_v = phi i64 [ %vm_nil, %op_ret_nil ], [ %rt_v, %op_ret_top_ok ]",
         "  %fl_p_ret = getelementptr inbounds i8, ptr %bfp, i64 -24",
         "  %fl_ret = load i32, ptr %fl_p_ret, align 4",
         "  %has_ctx = and i32 %fl_ret, 65536",
@@ -2294,11 +2304,17 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
 
         # Extended jumps (237, 238, 239)
         "op_jump_u8:",
+        "  %ju_lo = icmp sge i64 %ext_b, -8388608",
+        "  %ju_hi = icmp sle i64 %ext_b, 8388607",
+        "  %ju_rng = and i1 %ju_lo, %ju_hi",
+        "  br i1 %ju_rng, label %ju_do, label %bail_generic, !prof !0",
+        "ju_do:",
     ])
     ju_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
     out.extend([
         f"  %ju_u = zext i8 {ju_b1} to i32",
-        "  %ju_eb = shl i32 %ext_b, 8",
+        "  %ju_eb32 = trunc i64 %ext_b to i32",
+        "  %ju_eb = shl i32 %ju_eb32, 8",
         "  %ju_off = add i32 %ju_u, %ju_eb",
         "  %ju_isback = icmp slt i32 %ju_off, 0",
         "  %pc_ju_next = add i32 %pc, 2",
@@ -2313,7 +2329,7 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
     if is_wasm:
         out.extend([
             "  %hbc_b = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-            "  %hbd_b = sub nsw i32 %hbc_b, 1",
+            "  %hbd_b = sub i32 %hbc_b, 1",
             "  store i32 %hbd_b, ptr @ioHeartbeatPollCountdown, align 4",
             "  %hbdue_b = icmp slt i32 %hbd_b, 0",
             f"  %lim_b = load ptr, ptr {limp_v}, align 8",
@@ -2329,18 +2345,24 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
         "  br i1 %chk_b, label %bail_generic, label %next_op, !prof !1",
 
         "op_jcond_u8:",
+        "  %jc_lo = icmp sge i64 %ext_b, -8388608",
+        "  %jc_hi = icmp sle i64 %ext_b, 8388607",
+        "  %jc_rng = and i1 %jc_lo, %jc_hi",
+        "  br i1 %jc_rng, label %jc_do, label %bail_generic, !prof !0",
+        "jc_do:",
     ])
     jc_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
     out.extend([
         f"  %jc_u = zext i8 {jc_b1} to i32",
-        "  %jc_eb = shl i32 %ext_b, 8",
+        "  %jc_eb32 = trunc i64 %ext_b to i32",
+        "  %jc_eb = shl i32 %jc_eb32, 8",
         "  %jc_off = add i32 %jc_u, %jc_eb",
         "  %jc_isf = icmp eq i32 %op, 239",
         "  br label %do_jcond",
         "do_jcond:",
-        "  %j_off = phi i32 [ %sjc_off, %sj_cond ], [ %jc_off, %op_jcond_u8 ]",
-        "  %j_step = phi i32 [ 1, %sj_cond ], [ 2, %op_jcond_u8 ]",
-        "  %j_isf = phi i1 [ %sjc_isf, %sj_cond ], [ %jc_isf, %op_jcond_u8 ]",
+        "  %j_off = phi i32 [ %sjc_off, %sj_cond ], [ %jc_off, %jc_do ]",
+        "  %j_step = phi i32 [ 1, %sj_cond ], [ 2, %jc_do ]",
+        "  %j_isf = phi i1 [ %sjc_isf, %sj_cond ], [ %jc_isf, %jc_do ]",
         "  %j_d1 = add nsw i32 %d, -1",
         "  %j_p = getelementptr inbounds [16 x i64], ptr %estk, i64 0, i32 %j_d1",
         "  %j_v = load i64, ptr %j_p, align 8",
@@ -2528,13 +2550,13 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
     ])
     eb_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
     out.extend([
-        f"  %eb_u = zext i8 {eb_b1} to i32",
-        f"  %eb_s = sext i8 {eb_b1} to i32",
+        f"  %eb_u = zext i8 {eb_b1} to i64",
+        f"  %eb_s = sext i8 {eb_b1} to i64",
         "  %eb_has = and i32 %has_ext, 2",
         "  %eb_first = icmp eq i32 %eb_has, 0",
-        "  %eb_b = select i1 %eb_first, i32 %eb_s, i32 %eb_u",
-        "  %eb_sh = shl i32 %ext_b, 8",
-        "  %eb_new = add i32 %eb_sh, %eb_b",
+        "  %eb_b = select i1 %eb_first, i64 %eb_s, i64 %eb_u",
+        "  %eb_sh = shl i64 %ext_b, 8",
+        "  %eb_new = add i64 %eb_sh, %eb_b",
         "  %he_eb = or i32 %has_ext, 3",
         "  %pc_eb = add nuw nsw i32 %pc, 2",
         "  br label %next_op",
@@ -2574,6 +2596,9 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
         "  br label %do_send",
 
         "op_send_ext:",
+        "  %se_eb_ok = icmp ule i64 %ext_b, 31",
+        "  br i1 %se_eb_ok, label %se_do, label %bail_generic, !prof !0",
+        "se_do:",
     ])
     se_b1 = ah.ld(out, tg, "i8", bc_a, 1, 1)
     out.extend([
@@ -2582,7 +2607,8 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
         "  %se_ea = shl i32 %ext_a, 5",
         "  %se_li = add i32 %se_li0, %se_ea",
         "  %se_na0 = and i32 %se_u, 7",
-        "  %se_eb = shl i32 %ext_b, 3",
+        "  %se_eb32 = trunc i64 %ext_b to i32",
+        "  %se_eb = shl i32 %se_eb32, 3",
         "  %se_na = add i32 %se_na0, %se_eb",
         "  %se_li64 = zext i32 %se_li to i64",
         "  %se_off0 = shl nuw nsw i64 %se_li64, 3",
@@ -2599,10 +2625,10 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
         "  br label %do_send",
 
         "do_send:",
-        f"  %s_sel = phi i64 [ {sp_sel}, %send_sp_do ], [ {sl_sel}, %op_send_lit ], [ {se_sel}, %op_send_ext ], [ 0, %op_val0 ], [ 0, %op_val1 ]",
-        "  %s_na = phi i32 [ %sp_na, %send_sp_do ], [ %sl_na, %op_send_lit ], [ %se_na, %op_send_ext ], [ 0, %op_val0 ], [ 1, %op_val1 ]",
-        "  %s_step = phi i32 [ 1, %send_sp_do ], [ 1, %op_send_lit ], [ 2, %op_send_ext ], [ 1, %op_val0 ], [ 1, %op_val1 ]",
-        "  %s_is_val = phi i1 [ false, %send_sp_do ], [ false, %op_send_lit ], [ false, %op_send_ext ], [ true, %op_val0 ], [ true, %op_val1 ]",
+        f"  %s_sel = phi i64 [ {sp_sel}, %send_sp_do ], [ {sl_sel}, %op_send_lit ], [ {se_sel}, %se_do ], [ 0, %op_val0 ], [ 0, %op_val1 ]",
+        "  %s_na = phi i32 [ %sp_na, %send_sp_do ], [ %sl_na, %op_send_lit ], [ %se_na, %se_do ], [ 0, %op_val0 ], [ 1, %op_val1 ]",
+        "  %s_step = phi i32 [ 1, %send_sp_do ], [ 1, %op_send_lit ], [ 2, %se_do ], [ 1, %op_val0 ], [ 1, %op_val1 ]",
+        "  %s_is_val = phi i1 [ false, %send_sp_do ], [ false, %op_send_lit ], [ false, %se_do ], [ true, %op_val0 ], [ true, %op_val1 ]",
         # Spill estk[0..d-1] onto StackPage!
         "  %s_has_d = icmp ne i32 %d, 0",
         "  br i1 %s_has_d, label %s_spill, label %s_call",
@@ -2676,14 +2702,14 @@ def emit_aot_exec_closure_helper(target: str, address32: bool, with_jit: bool) -
 
         # Join point to next bytecode
         "next_op:",
-        "  %cb_next = phi i64 [ %cb, %do_push_ok ], [ %cb, %op_nop ], [ %cb, %bin_store ], [ %cb, %px_ld ], [ %cb, %op_pop ], [ %cb, %sj_uncond ], [ %cb, %op_jump_u8 ], [ %cb, %ju_back ], [ %cb, %jcond_ok ], [ %cb, %siv_st ], [ %cb, %stmp_do ], [ %cb, %srt_st ], [ %cb, %op_ext_a ], [ %cb, %op_ext_b ], [ %cb_rl, %s_rdone ]",
-        "  %br_next = phi i64 [ %br, %do_push_ok ], [ %br, %op_nop ], [ %br, %bin_store ], [ %br, %px_ld ], [ %br, %op_pop ], [ %br, %sj_uncond ], [ %br, %op_jump_u8 ], [ %br, %ju_back ], [ %br, %jcond_ok ], [ %br, %siv_st ], [ %br, %stmp_do ], [ %br, %srt_st ], [ %br, %op_ext_a ], [ %br, %op_ext_b ], [ %br_rl, %s_rdone ]",
-        "  %pc_next = phi i32 [ %pc_p1, %do_push_ok ], [ %pc_nop, %op_nop ], [ %pc_bin, %bin_store ], [ %pc_px, %px_ld ], [ %pc_pop, %op_pop ], [ %pc_sju, %sj_uncond ], [ %pc_ju_tgt, %op_jump_u8 ], [ %pc_ju_tgt, %ju_back ], [ %pc_jc, %jcond_ok ], [ %pc_siv, %siv_st ], [ %pc_stmp, %stmp_do ], [ %pc_srt, %srt_st ], [ %pc_ea, %op_ext_a ], [ %pc_eb, %op_ext_b ], [ %pc_s, %s_rdone ]",
-        "  %d_next = phi i32 [ %d_p1, %do_push_ok ], [ %d, %op_nop ], [ %d_bin, %bin_store ], [ %d, %px_ld ], [ %d_pop, %op_pop ], [ %d, %sj_uncond ], [ %d, %op_jump_u8 ], [ %d, %ju_back ], [ %j_d1, %jcond_ok ], [ %d_siv, %siv_st ], [ %d_stmp, %stmp_do ], [ %d_srt, %srt_st ], [ %d, %op_ext_a ], [ %d, %op_ext_b ], [ %s_d_after, %s_rdone ]",
-        "  %ext_a_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %op_jump_u8 ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %ea_new, %op_ext_a ], [ %ext_a, %op_ext_b ], [ 0, %s_rdone ]",
-        "  %ext_b_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %op_jump_u8 ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %ext_b, %op_ext_a ], [ %eb_new, %op_ext_b ], [ 0, %s_rdone ]",
-        "  %has_ext_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %op_jump_u8 ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %he_ea, %op_ext_a ], [ %he_eb, %op_ext_b ], [ 0, %s_rdone ]",
-        "  %op_start_next = phi i32 [ %pc_p1, %do_push_ok ], [ %pc_nop, %op_nop ], [ %pc_bin, %bin_store ], [ %pc_px, %px_ld ], [ %pc_pop, %op_pop ], [ %pc_sju, %sj_uncond ], [ %pc_ju_tgt, %op_jump_u8 ], [ %pc_ju_tgt, %ju_back ], [ %pc_jc, %jcond_ok ], [ %pc_siv, %siv_st ], [ %pc_stmp, %stmp_do ], [ %pc_srt, %srt_st ], [ %op_start, %op_ext_a ], [ %op_start, %op_ext_b ], [ %pc_s, %s_rdone ]",
+        "  %cb_next = phi i64 [ %cb, %do_push_ok ], [ %cb, %op_nop ], [ %cb, %bin_store ], [ %cb, %px_ld ], [ %cb, %op_pop ], [ %cb, %sj_uncond ], [ %cb, %ju_do ], [ %cb, %ju_back ], [ %cb, %jcond_ok ], [ %cb, %siv_st ], [ %cb, %stmp_do ], [ %cb, %srt_st ], [ %cb, %op_ext_a ], [ %cb, %op_ext_b ], [ %cb_rl, %s_rdone ]",
+        "  %br_next = phi i64 [ %br, %do_push_ok ], [ %br, %op_nop ], [ %br, %bin_store ], [ %br, %px_ld ], [ %br, %op_pop ], [ %br, %sj_uncond ], [ %br, %ju_do ], [ %br, %ju_back ], [ %br, %jcond_ok ], [ %br, %siv_st ], [ %br, %stmp_do ], [ %br, %srt_st ], [ %br, %op_ext_a ], [ %br, %op_ext_b ], [ %br_rl, %s_rdone ]",
+        "  %pc_next = phi i32 [ %pc_p1, %do_push_ok ], [ %pc_nop, %op_nop ], [ %pc_bin, %bin_store ], [ %pc_px, %px_ld ], [ %pc_pop, %op_pop ], [ %pc_sju, %sj_uncond ], [ %pc_ju_tgt, %ju_do ], [ %pc_ju_tgt, %ju_back ], [ %pc_jc, %jcond_ok ], [ %pc_siv, %siv_st ], [ %pc_stmp, %stmp_do ], [ %pc_srt, %srt_st ], [ %pc_ea, %op_ext_a ], [ %pc_eb, %op_ext_b ], [ %pc_s, %s_rdone ]",
+        "  %d_next = phi i32 [ %d_p1, %do_push_ok ], [ %d, %op_nop ], [ %d_bin, %bin_store ], [ %d, %px_ld ], [ %d_pop, %op_pop ], [ %d, %sj_uncond ], [ %d, %ju_do ], [ %d, %ju_back ], [ %j_d1, %jcond_ok ], [ %d_siv, %siv_st ], [ %d_stmp, %stmp_do ], [ %d_srt, %srt_st ], [ %d, %op_ext_a ], [ %d, %op_ext_b ], [ %s_d_after, %s_rdone ]",
+        "  %ext_a_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %ju_do ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %ea_new, %op_ext_a ], [ %ext_a, %op_ext_b ], [ 0, %s_rdone ]",
+        "  %ext_b_next = phi i64 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %ju_do ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %ext_b, %op_ext_a ], [ %eb_new, %op_ext_b ], [ 0, %s_rdone ]",
+        "  %has_ext_next = phi i32 [ 0, %do_push_ok ], [ 0, %op_nop ], [ 0, %bin_store ], [ 0, %px_ld ], [ 0, %op_pop ], [ 0, %sj_uncond ], [ 0, %ju_do ], [ 0, %ju_back ], [ 0, %jcond_ok ], [ 0, %siv_st ], [ 0, %stmp_do ], [ 0, %srt_st ], [ %he_ea, %op_ext_a ], [ %he_eb, %op_ext_b ], [ 0, %s_rdone ]",
+        "  %op_start_next = phi i32 [ %pc_p1, %do_push_ok ], [ %pc_nop, %op_nop ], [ %pc_bin, %bin_store ], [ %pc_px, %px_ld ], [ %pc_pop, %op_pop ], [ %pc_sju, %sj_uncond ], [ %pc_ju_tgt, %ju_do ], [ %pc_ju_tgt, %ju_back ], [ %pc_jc, %jcond_ok ], [ %pc_siv, %siv_st ], [ %pc_stmp, %stmp_do ], [ %pc_srt, %srt_st ], [ %op_start, %op_ext_a ], [ %op_start, %op_ext_b ], [ %pc_s, %s_rdone ]",
         "  br label %dispatch",
 
         # Clean bailout to Pass 1 at `op_start` inside the real StackPage block frame!
@@ -2863,13 +2889,15 @@ def emit_aot_leaf_block_helpers(target: str, address32: bool) -> str:
     ])
     st_nb = ah.ld(out, tg, "i8", sp_a, 3, 1)
     out.extend([
-        # Atomic remote-temp store rule: ONLY allow 252/253 when immediately followed by
-        # 93 (returnNilFromBlock) or 94 (returnTopFromBlock) so NO fallible bytecode can
-        # ever decline AFTER a heap mutation and cause double side-effect execution!
+        # Atomic remote-temp store rule: ONLY allow 252 (store) before 93 or 94, and
+        # 253 (popStore) ONLY before 93 (returnNil), so NO fallible bytecode can ever
+        # decline AFTER a heap mutation and (253, 94) can never pop an empty estk!
         f"  %st_nbz = zext i8 {st_nb} to i32",
         "  %st_r93 = icmp eq i32 %st_nbz, 93",
         "  %st_r94 = icmp eq i32 %st_nbz, 94",
-        "  %st_ret = or i1 %st_r93, %st_r94",
+        "  %st_is252 = icmp eq i32 %sop, 252",
+        "  %st_252_94 = and i1 %st_is252, %st_r94",
+        "  %st_ret = or i1 %st_r93, %st_252_94",
         "  br i1 %st_ret, label %ok_3, label %fail",
         "ok_3:",
         "  %sp_3 = add nuw nsw i32 %sp, 3",
@@ -3217,6 +3245,9 @@ def emit_aot_leaf_block_helpers(target: str, address32: bool) -> str:
         "g_retnil:",
         "  ret i64 %g_nil",
         "g_rettop:",
+        "  %gr_empty = icmp eq i32 %d, 0",
+        "  br i1 %gr_empty, label %decline, label %g_rettop_ok, !prof !1",
+        "g_rettop_ok:",
         "  %gr_i = add nsw i32 %d, -1",
         "  %gr_p = getelementptr inbounds [8 x i64], ptr %estk, i64 0, i32 %gr_i",
         "  %gr_v = load i64, ptr %gr_p, align 8",
@@ -3641,7 +3672,7 @@ def emit_aot_block_loop_entry_fast_path(
         if is_wasm:
             out.extend([
                 f"  %{pfx}_hbc = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-                f"  %{pfx}_hbd = sub nsw i32 %{pfx}_hbc, 256",
+                f"  %{pfx}_hbd = sub i32 %{pfx}_hbc, 256",
                 f"  store i32 %{pfx}_hbd, ptr @ioHeartbeatPollCountdown, align 4",
                 f"  %{pfx}_hdue = icmp slt i32 %{pfx}_hbd, 0",
                 f"  %{pfx}_lim = load ptr, ptr %vm_limp, align 8",
@@ -4778,7 +4809,7 @@ def emit_aot_collect_loop_fast_path(
     if is_wasm:
         out.extend([
             "  %fc_hbc = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-            "  %fc_hbd = sub nsw i32 %fc_hbc, 256",
+            "  %fc_hbd = sub i32 %fc_hbc, 256",
             "  store i32 %fc_hbd, ptr @ioHeartbeatPollCountdown, align 4",
             "  %fc_hdue = icmp slt i32 %fc_hbd, 0",
             "  %fc_lim = load ptr, ptr %vm_limp, align 8",
@@ -4961,7 +4992,14 @@ def lower_method_aot(
         has_send_or_ev = any(
             (
                 (mr := CALL_RET_RE.match(raw))
-                and mr.group(3) in ("vm_send_selector", "vm_send_super", "vm_send_closure_value", "vm_branch_back_rel")
+                and mr.group(3) in (
+                    "vm_send_selector",
+                    "vm_send_super",
+                    "vm_send_closure_value",
+                    "vm_branch_back_rel",
+                    "vm_cold_arith_mixed",
+                    "vm_cold_float_box",
+                )
             )
             for b in cf_i.blocks
             for raw in b.lines
@@ -5160,7 +5198,7 @@ def lower_method_aot(
                     chk = tg.next("evchk")
                     out.extend([
                         f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-                        f"  {hbd} = sub nsw i32 {hbc}, 1",
+                        f"  {hbd} = sub i32 {hbc}, 1",
                         f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
                         f"  {hbdue} = icmp slt i32 {hbd}, 0",
                         f"  {lim} = load ptr, ptr %vm_limp, align 8",
@@ -5317,8 +5355,8 @@ def lower_method_aot(
                         out.append(f"  {mv} = load i64, ptr %method.slot, align 8")
                         ma = ah.oop_to_addr(out, tg, mv)
                         if op in (234, 235) and ins.has_ext_a:
-                            # SistaV1 extA + extSend / extSendSuper: litIdx = (b >> 3) + (extA // 32) * 32
-                            lit_c = (ins.raw_bytes[-1] >> 3) + ((ins.ext_a >> 5) << 5)
+                            # SistaV1 extA + extSend / extSendSuper: litIdx = (b >> 3) + (extA << 5)
+                            lit_c = (ins.raw_bytes[-1] >> 3) + (ins.ext_a << 5)
                             ah.ld(out, tg, "i64", ma, 16 + lit_c * 8, 8, dst=dst)
                         elif args[0].isdigit():
                             ah.ld(out, tg, "i64", ma, 16 + int(args[0]) * 8, 8, dst=dst)
@@ -5348,8 +5386,8 @@ def lower_method_aot(
                     elif name == "vm_stack_peek_dyn":
                         assert flushed_d is not None
                         fsp_a = ah.add_const(out, tg, sp_base_a, -flushed_d * 8)
-                        if op == 235 and ins.has_ext_a:
-                            na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_a & 31) << 3)
+                        if op == 235 and ins.has_ext_b:
+                            na_c = (ins.raw_bytes[-1] & 7) + (ins.ext_b << 3)
                             ah.ld(out, tg, "i64", fsp_a, na_c * 8, 8, dst=dst)
                         else:
                             k64 = tg.next("pk64")
@@ -5527,7 +5565,7 @@ def lower_method_aot(
                             chk = tg.next("evchk")
                             out.extend([
                                 f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-                                f"  {hbd} = sub nsw i32 {hbc}, 1",
+                                f"  {hbd} = sub i32 {hbc}, 1",
                                 f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
                                 f"  {hbdue} = icmp slt i32 {hbd}, 0",
                                 f"  {lim} = load ptr, ptr %vm_limp, align 8",
@@ -5617,7 +5655,7 @@ def lower_method_aot(
                         elif 160 <= op <= 175:
                             na_c = 2
                         elif op == 234:
-                            na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_a & 31) * 8 if ins.has_ext_a else 0)
+                            na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
                         else:
                             na_c = int(nargs_s)
                         surviving = cur_d - na_c - 1
@@ -5652,7 +5690,7 @@ def lower_method_aot(
                         terminated = True
                     elif name == "vm_send_super":
                         sel_v, sup_tag_v, nargs_s, _blen_s = args[0], args[1], args[2], args[3]
-                        na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_a & 31) * 8 if ins.has_ext_a else 0)
+                        na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
                         surviving = cur_d - na_c - 1
                         emit_spill_temps(out)
                         sd_sp = emit_spill_stack(out, cur_d)
@@ -5912,15 +5950,51 @@ def generate_aot_ir(
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_ll)
     profile = json.load(open(profile_json, "r", encoding="utf-8"))
     methods = profile["methods"]
+    if len(methods) > 512:
+        raise ValueError(
+            f"AOT profile has {len(methods)} methods (limit is 512 for 1024-slot g_aot_htab and 12-bit aidx)"
+        )
     is_wasm = target == "wasm64"
     nw = "" if is_wasm else " nounwind"
     hdr_key = ("wasm64", "emscripten") if is_wasm else (target, target_os)
     cc = "ghccc" if target == "x86_64" else "preserve_nonecc"
 
+    # Prefer target datalayout/triple from canonical.ll when it matches the requested target
+    # (prevents datalayout drift across emsdk/LLVM upgrades while still supporting cross-ISA).
+    target_hdr = TARGET_HEADERS[hdr_key]
+    can_dl = None
+    can_tr = None
+    with open(canonical_ll, "r", encoding="utf-8") as cf:
+        for ln in cf:
+            if ln.startswith("target datalayout = "):
+                can_dl = ln.strip()
+            elif ln.startswith("target triple = "):
+                can_tr = ln.strip()
+            elif ln.startswith("define "):
+                break
+    if can_dl and can_tr:
+        tr_low = can_tr.lower()
+        tr_matches = (
+            (is_wasm and "wasm64" in tr_low)
+            or (
+                not is_wasm
+                and (
+                    (target == "x86_64" and "x86_64" in tr_low)
+                    or (target == "aarch64" and ("aarch64" in tr_low or "arm64" in tr_low))
+                )
+                and (
+                    (target_os == "linux" and "linux" in tr_low)
+                    or (target_os == "darwin" and ("apple" in tr_low or "darwin" in tr_low))
+                )
+            )
+        )
+        if tr_matches:
+            target_hdr = f"{can_dl}\n{can_tr}"
+
     parts: List[str] = [
         f"; Generated by src/llvmir/tools/lower_pass3_aot.py from {os.path.basename(canonical_ll)}",
         f"; Pass 3: Offline Whole-Method AOT ({target}/{target_os}, address32={address32}, with_jit={with_jit}, methods={len(methods)})",
-        TARGET_HEADERS[hdr_key],
+        target_hdr,
         "",
         "%struct.LLVMIRAotEntry = type { i64, i64, i32, i32, ptr, ptr, ptr }",
         "",

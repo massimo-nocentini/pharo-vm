@@ -416,8 +416,12 @@ def decode_and_validate_sistav1(bc: List[int], num_temps: int) -> Tuple[bool, st
                 d_out = d + 1
             succs = [nxt]
         elif op in (234, 235):
+            if int(heb_s) and ext_b < 0:
+                return False, f"negative extB ({ext_b}) on ext send {op}"
+            if op == 235 and int(heb_s) and ext_b >= 64:
+                return False, f"directedSuperclassSend (extB={ext_b}) unsupported"
             b = rargs[0]
-            na = (b & 7) + ((ext_a & 31) * 8 if int(hea_s) else 0)
+            na = (b & 7) + ((ext_b << 3) if int(heb_s) else 0)
             if d < na + 1:
                 return False, f"underflow ext send {op}"
             d_out = d - na

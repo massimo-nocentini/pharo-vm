@@ -74,7 +74,7 @@ file(MAKE_DIRECTORY "${LLVMIR_BUILD_DIR}")
 # Locate required build-time LLVM tools (zero LLVM dependency at runtime!)
 # Prefer the active toolchain / PATH first and always pair opt & llc from the
 # exact same LLVM installation as clang (avoiding version mismatches like Clang 23 + opt-18).
-set(_llvm_fallback_paths
+set(_llvm_upstream_paths
     /opt/homebrew/opt/llvm/bin
     /usr/local/opt/llvm/bin
     /usr/local/bin
@@ -85,20 +85,58 @@ set(_llvm_fallback_paths
     /usr/lib/llvm-19/bin
     /usr/lib/llvm-18/bin
     /usr/lib/llvm-17/bin
+)
+set(_llvm_fallback_paths
+    ${_llvm_upstream_paths}
     /usr/bin
 )
 
-find_program(LLVMIR_PYTHON3 NAMES python3 python REQUIRED)
+find_program(LLVMIR_PYTHON3 NAMES python3 python)
+if(NOT LLVMIR_PYTHON3)
+    message(FATAL_ERROR "LLVM_IR_INTERP=ON requires python3")
+endif()
 
-if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
-    set(LLVMIR_CLANG "${CMAKE_C_COMPILER}" CACHE FILEPATH "Clang executable for canonical LLVM IR emission")
-else()
-    find_program(LLVMIR_CLANG
-        NAMES clang clang-23 clang-22 clang-21 clang-20 clang-19 clang-18 clang-17
-        PATHS ${_llvm_fallback_paths}
-        NAMES_PER_DIR
-        REQUIRED
-    )
+if(NOT LLVMIR_CLANG)
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        set(LLVMIR_CLANG "${CMAKE_C_COMPILER}" CACHE FILEPATH "Clang executable for canonical LLVM IR emission" FORCE)
+    else()
+        # 1. Prefer upstream clang on PATH first (e.g. scripts/fetch-llvm.sh or ~/.local/opt/llvm/bin),
+        #    skipping AppleClang (/usr/bin/clang on macOS) so Homebrew/upstream LLVM wins automatically.
+        unset(_llvmir_path_clang CACHE)
+        find_program(_llvmir_path_clang
+            NAMES clang clang-23 clang-22 clang-21 clang-20 clang-19 clang-18 clang-17
+        )
+        set(_llvmir_rejected_apple_clang "")
+        if(_llvmir_path_clang)
+            execute_process(
+                COMMAND "${_llvmir_path_clang}" --version
+                OUTPUT_VARIABLE _path_clang_ver
+                ERROR_QUIET
+            )
+            if(_path_clang_ver MATCHES "Apple clang")
+                set(_llvmir_rejected_apple_clang "${_llvmir_path_clang}")
+            else()
+                set(LLVMIR_CLANG "${_llvmir_path_clang}" CACHE FILEPATH "Clang executable for canonical LLVM IR emission" FORCE)
+            endif()
+        endif()
+        unset(_llvmir_path_clang CACHE)
+        # 2. Fall back to upstream/Homebrew/versioned LLVM prefixes (excluding /usr/bin).
+        if(NOT LLVMIR_CLANG)
+            find_program(LLVMIR_CLANG
+                NAMES clang-23 clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang
+                PATHS ${_llvm_upstream_paths}
+                NAMES_PER_DIR
+                NO_DEFAULT_PATH
+            )
+        endif()
+        # 3. If only AppleClang was found, propagate it (uncached) so the clear error below fires.
+        if(NOT LLVMIR_CLANG AND _llvmir_rejected_apple_clang)
+            set(LLVMIR_CLANG "${_llvmir_rejected_apple_clang}")
+        endif()
+    endif()
+endif()
+if(NOT LLVMIR_CLANG)
+    message(FATAL_ERROR "LLVM_IR_INTERP=ON requires clang (upstream LLVM 23.1.7 recommended)")
 endif()
 
 get_filename_component(_clang_dir "${LLVMIR_CLANG}" DIRECTORY)
@@ -109,6 +147,11 @@ execute_process(
     OUTPUT_VARIABLE _clang_ver_out
     ERROR_QUIET
 )
+if(_clang_ver_out MATCHES "Apple clang")
+    message(FATAL_ERROR
+        "LLVM_IR_INTERP=ON requires upstream LLVM clang+opt+llc (got AppleClang at ${LLVMIR_CLANG}). "
+        "Install Homebrew LLVM (`brew install llvm`) and pass -DLLVMIR_CLANG=/opt/homebrew/opt/llvm/bin/clang.")
+endif()
 string(REGEX MATCH "version ([0-9]+)" _ "${_clang_ver_out}")
 set(_clang_major "${CMAKE_MATCH_1}")
 
@@ -140,8 +183,10 @@ if(NOT LLVMIR_OPT)
         NAMES ${_llvm_opt_names} opt-23 opt-22 opt-21 opt-20 opt-19 opt-18 opt
         PATHS ${_llvm_fallback_paths}
         NAMES_PER_DIR
-        REQUIRED
     )
+endif()
+if(NOT LLVMIR_OPT)
+    message(FATAL_ERROR "LLVM_IR_INTERP=ON requires LLVM opt matching ${LLVMIR_CLANG}")
 endif()
 
 find_program(LLVMIR_LLC
@@ -155,8 +200,10 @@ if(NOT LLVMIR_LLC)
         NAMES ${_llvm_llc_names} llc-23 llc-22 llc-21 llc-20 llc-19 llc-18 llc
         PATHS ${_llvm_fallback_paths}
         NAMES_PER_DIR
-        REQUIRED
     )
+endif()
+if(NOT LLVMIR_LLC)
+    message(FATAL_ERROR "LLVM_IR_INTERP=ON requires LLVM llc matching ${LLVMIR_CLANG}")
 endif()
 
 find_program(LLVMIR_OBJDUMP
@@ -225,6 +272,18 @@ if(LLVM_IR_AOT)
     set(LLVMIR_AOT_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.o")
 endif()
 
+# Configure-time stamp capturing all variant/toolchain knobs so toggling LLVM_IR_JIT,
+# LLVM_IR_AOT, profile, or LLVM toolchain in-place regenerates all custom outputs under Make.
+set(_llvmir_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_config.stamp.tmp")
+set(LLVMIR_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_config.stamp")
+file(WRITE "${_llvmir_cfg_tmp}"
+    "ARCH=${LLVMIR_ARCH}\nOS=${LLVMIR_OS}\nTRIPLE=${LLVMIR_TRIPLE}\n"
+    "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
+    "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
+    "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
+)
+configure_file("${_llvmir_cfg_tmp}" "${LLVMIR_CONFIG_STAMP}" COPYONLY)
+
 # Step 1: Rewrite generated interp.c -> interp_llvmir.c (interpretGeneric + caches + bridge)
 add_custom_command(
     OUTPUT "${LLVMIR_INTERP_C}"
@@ -233,6 +292,7 @@ add_custom_command(
             "${LLVMIR_ORIG_INTERP}" "${LLVMIR_INTERP_C}" "${LLVMIR_ROOT}/src"
     COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_INTERP_C}"
     DEPENDS "${LLVMIR_ORIG_INTERP}"
+            "${LLVMIR_CONFIG_STAMP}"
             "${LLVMIR_ROOT}/tools/prepare_interp.py"
             "${LLVMIR_ROOT}/src/runtime_bridge.inc"
             "${LLVMIR_ROOT}/include/spur64_types.h"
@@ -252,7 +312,8 @@ add_custom_command(
             -I "${LLVMIR_ROOT}/include"
             "${LLVMIR_ROOT}/src/bytecodes.c"
             -o "${LLVMIR_CANONICAL_LL}"
-    DEPENDS "${LLVMIR_ROOT}/src/bytecodes.c"
+    DEPENDS "${LLVMIR_CONFIG_STAMP}"
+            "${LLVMIR_ROOT}/src/bytecodes.c"
             "${LLVMIR_ROOT}/include/spur64_types.h"
             "${LLVMIR_ROOT}/include/vm_intrinsics.h"
     COMMENT "LLVM-IR Phase 1: compiling canonical Spur64 SistaV1 instruction IR"
@@ -267,6 +328,7 @@ add_custom_command(
             ${_llvmir_jit_flag} ${_llvmir_aot_flag}
             "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_LL}"
     DEPENDS "${LLVMIR_CANONICAL_LL}"
+            "${LLVMIR_CONFIG_STAMP}"
             "${LLVMIR_ROOT}/tools/lower_pass1.py"
     COMMENT "LLVM-IR Pass 1: lowering canonical IR to ${LLVMIR_ARCH} musttail threaded interpreter"
     VERBATIM
@@ -278,6 +340,7 @@ add_custom_command(
     COMMAND "${LLVMIR_OPT}" -O3 "${LLVMIR_PASS1_LL}" -o "${LLVMIR_PASS1_BC}"
     COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj "${LLVMIR_PASS1_BC}" -o "${LLVMIR_PASS1_OBJ}"
     DEPENDS "${LLVMIR_PASS1_LL}"
+            "${LLVMIR_CONFIG_STAMP}"
     COMMENT "LLVM-IR Pass 1: compiling native ${LLVMIR_ARCH} threaded interpreter object"
     VERBATIM
 )
@@ -289,6 +352,7 @@ if(LLVM_IR_JIT)
         COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/lower_pass2.py"
                 "${LLVMIR_CANONICAL_LL}" --target "${LLVMIR_ARCH}" -o "${LLVMIR_STENCILS_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
+                "${LLVMIR_CONFIG_STAMP}"
                 "${LLVMIR_ROOT}/tools/lower_pass2.py"
                 "${LLVMIR_ROOT}/tools/lower_pass1.py"
         COMMENT "LLVM-IR Pass 2: lowering canonical IR to ${LLVMIR_ARCH} Copy-and-Patch stencils"
@@ -305,6 +369,7 @@ if(LLVM_IR_JIT)
                 -code-model=small -function-sections -O3 ${_llvmir_stencil_llc_extra} -filetype=obj
                 "${LLVMIR_STENCILS_BC}" -o "${LLVMIR_STENCILS_OBJ}"
         DEPENDS "${LLVMIR_STENCILS_LL}"
+                "${LLVMIR_CONFIG_STAMP}"
         COMMENT "LLVM-IR Pass 2: compiling ${LLVMIR_ARCH} Copy-and-Patch stencil ELF object"
         VERBATIM
     )
@@ -313,6 +378,7 @@ if(LLVM_IR_JIT)
         COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/extract_stencils.py"
                 "${LLVMIR_STENCILS_OBJ}" --arch "${LLVMIR_ARCH}" --objdump "${LLVMIR_OBJDUMP}" -o "${LLVMIR_STENCILS_H}"
         DEPENDS "${LLVMIR_STENCILS_OBJ}"
+                "${LLVMIR_CONFIG_STAMP}"
                 "${LLVMIR_ROOT}/tools/extract_stencils.py"
         COMMENT "LLVM-IR Pass 2: extracting ${LLVMIR_ARCH} Copy-and-Patch stencils header"
         VERBATIM
@@ -331,6 +397,7 @@ if(LLVM_IR_AOT)
                 ${_llvmir_aot_with_jit_flag}
                 -o "${LLVMIR_AOT_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
+                "${LLVMIR_CONFIG_STAMP}"
                 "${LLVM_IR_AOT_PROFILE}"
                 "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
                 "${LLVMIR_ROOT}/tools/lower_pass1.py"
@@ -343,6 +410,7 @@ if(LLVM_IR_AOT)
         COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj
                 "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
         DEPENDS "${LLVMIR_AOT_LL}"
+                "${LLVMIR_CONFIG_STAMP}"
         COMMENT "LLVM-IR Pass 3: compiling native ${LLVMIR_ARCH} Whole-Method AOT object"
         VERBATIM
     )
