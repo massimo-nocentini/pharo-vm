@@ -100,6 +100,7 @@ extern void llvmir_jit_prim_eq(void);
 extern void llvmir_jit_prim_ne(void);
 extern void llvmir_jit_prim_basic_new_arg(void);
 extern void llvmir_jit_prim_as_char(void);
+extern void llvmir_jit_prim_smi_as_char(void);
 extern void llvmir_jit_prim_identical(void);
 extern void llvmir_jit_prim_not_identical(void);
 extern void llvmir_jit_prim_at(void);
@@ -200,6 +201,9 @@ static uint32_t  g_jit_data_used = 0;
 static uint32_t  g_jit_num_methods = 0;
 static uint8_t   g_jit_has_newspace_refs = 0;
 static uint8_t   g_jit_stats_registered = 0;
+static uint8_t   g_jit_perf_map_enabled = 0;
+static FILE     *g_jit_perf_map_file = NULL;
+static pid_t     g_jit_perf_map_pid = 0;
 
 static LLVMIRJitMethod    g_jit_methods[LLVMIR_JIT_MAX_METHODS];
 static int32_t            g_jit_mhash[LLVMIR_JIT_MHASH_SIZE];
@@ -211,6 +215,8 @@ static uint64_t g_jit_stat_declined = 0;
 static uint64_t g_jit_stat_compile_ns = 0;
 static uint64_t g_jit_stat_compile_ns_max = 0;
 static uint64_t g_jit_stat_code_bytes = 0;
+static uint64_t g_jit_stat_hot_bytes = 0;
+static uint64_t g_jit_stat_cold_bytes = 0;
 static uint64_t g_jit_stat_flushes = 0;
 static uint64_t g_jit_stat_scav_scans = 0;
 static uint64_t g_jit_stat_pic_misses = 0;
@@ -362,6 +368,165 @@ llvmir_cmp_u32(const void *a, const void *b)
 }
 
 static void
+llvmir_jit_perf_map_close(void)
+{
+    if (g_jit_perf_map_file) {
+        fclose(g_jit_perf_map_file);
+        g_jit_perf_map_file = NULL;
+        g_jit_perf_map_pid = 0;
+    }
+}
+
+static void
+llvmir_perf_sanitize(char *s)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20U || c == 0x7FU || c == '\n' || c == '\r' || c == '\t') {
+            *s = '_';
+        }
+    }
+}
+
+static int
+llvmir_copy_spur_bytes_safe(Oop sym, char *dst, size_t cap)
+{
+    if (!OOP_IS_PTR(sym) || cap < 2U) return 0;
+    uint32_t h = *(uint32_t *)(uintptr_t)sym;
+    if ((h & 0x3FFFF7U) == 0U) return 0; /* forwarder or free */
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 16U || fmt > 23U) return 0;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)sym + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)sym - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    uint64_t blen = ns * 8ULL - (uint64_t)(fmt & 7U);
+    if (blen == 0ULL) return 0;
+    if (blen >= cap) blen = cap - 1U;
+    memcpy(dst, (const char *)(uintptr_t)sym + 8, (size_t)blen);
+    dst[blen] = '\0';
+    llvmir_perf_sanitize(dst);
+    return 1;
+}
+
+static void
+llvmir_jit_perf_map_write_method(Oop m, int is_block, const void *alloc_base, uint32_t code_size)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (__builtin_expect(!g_jit_perf_map_enabled, 1)) return;
+    if (!alloc_base || code_size == 0U) return;
+
+    pid_t pid = getpid();
+    if (!g_jit_perf_map_file || g_jit_perf_map_pid != pid) {
+        if (g_jit_perf_map_file) {
+            fclose(g_jit_perf_map_file);
+            g_jit_perf_map_file = NULL;
+        }
+        char path[64];
+        snprintf(path, sizeof(path), "/tmp/perf-%lld.map", (long long)pid);
+        g_jit_perf_map_file = fopen(path, "a");
+        if (!g_jit_perf_map_file) return;
+        g_jit_perf_map_pid = pid;
+    }
+
+    /* Walk outerCode literals (up to 8 levels) if this is a CompiledBlock */
+    Oop home_m = m;
+    if (is_block) {
+        for (int depth = 0; depth < 8; depth++) {
+            if (!OOP_IS_PTR(home_m)) break;
+            uint32_t h = *(uint32_t *)(uintptr_t)home_m;
+            if ((h & 0x3FFFF7U) == 0U) break;
+            uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+            if (fmt < SPUR_FMT_FIRST_METHOD) break;
+            uint64_t hd = *(uint64_t *)((char *)(uintptr_t)home_m + 8);
+            uint32_t nlits = (uint32_t)((hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+            if (nlits == 0U) break;
+            Oop last_lit = *(Oop *)((char *)(uintptr_t)home_m + 16U + (size_t)(nlits - 1U) * 8U);
+            if (!OOP_IS_PTR(last_lit)) break;
+            uint32_t lh = *(uint32_t *)(uintptr_t)last_lit;
+            if ((lh & 0x3FFFF7U) == 0U) break;
+            uint32_t lfmt = (lh >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+            if (lfmt < SPUR_FMT_FIRST_METHOD) break;
+            home_m = last_lit;
+        }
+    }
+
+    char cls_buf[96] = "";
+    char sel_buf[96] = "";
+    int have_cls = 0, have_sel = 0;
+
+    if (OOP_IS_PTR(home_m)) {
+        uint32_t hh = *(uint32_t *)(uintptr_t)home_m;
+        uint32_t hfmt = (hh >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+        if ((hh & 0x3FFFF7U) != 0U && hfmt >= SPUR_FMT_FIRST_METHOD) {
+            uint64_t hhd = *(uint64_t *)((char *)(uintptr_t)home_m + 8);
+            uint32_t nlits = (uint32_t)((hhd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+            if (nlits >= 2U) {
+                /* Selector via VM's maybeSelectorOfMethod (handles ByteSymbol & AdditionalMethodState) */
+                Oop sel_oop = (Oop)maybeSelectorOfMethod((sqInt)home_m);
+                if (sel_oop != 0 && sel_oop != (Oop)GIV(nilObj)) {
+                    have_sel = llvmir_copy_spur_bytes_safe(sel_oop, sel_buf, sizeof(sel_buf));
+                }
+                /* Class via VM's safeMethodClassOf (follows forwarders) + classNameIndex/thisClassIndex */
+                Oop cls_oop = (Oop)safeMethodClassOf((sqInt)home_m);
+                if (OOP_IS_PTR(cls_oop) && cls_oop != (Oop)GIV(nilObj)) {
+                    uint32_t ch = *(uint32_t *)(uintptr_t)cls_oop;
+                    uint32_t cfmt = (ch >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+                    if ((ch & 0x3FFFF7U) != 0U && cfmt <= 5U) {
+                        uint64_t cns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)cls_oop + 7);
+                        if (cns == 255ULL) {
+                            cns = (*(uint64_t *)((char *)(uintptr_t)cls_oop - 8)) & 0x00FFFFFFFFFFFFFFULL;
+                        }
+                        int is_meta = 0;
+                        if (cns == (uint64_t)GIV(metaclassNumSlots) && (uint64_t)GIV(thisClassIndex) < cns) {
+                            Oop tc = *(Oop *)((char *)(uintptr_t)cls_oop + 8U + (size_t)GIV(thisClassIndex) * 8U);
+                            if (OOP_IS_PTR(tc) && tc != (Oop)GIV(nilObj)) {
+                                uint32_t th = *(uint32_t *)(uintptr_t)tc;
+                                uint32_t tfmt = (th >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+                                if ((th & 0x3FFFF7U) != 0U && tfmt <= 5U) {
+                                    cls_oop = tc;
+                                    cns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)cls_oop + 7);
+                                    if (cns == 255ULL) {
+                                        cns = (*(uint64_t *)((char *)(uintptr_t)cls_oop - 8)) & 0x00FFFFFFFFFFFFFFULL;
+                                    }
+                                    is_meta = 1;
+                                }
+                            }
+                        }
+                        if ((uint64_t)GIV(classNameIndex) < cns) {
+                            Oop name_oop = *(Oop *)((char *)(uintptr_t)cls_oop + 8U + (size_t)GIV(classNameIndex) * 8U);
+                            if (llvmir_copy_spur_bytes_safe(name_oop, cls_buf, sizeof(cls_buf) - 8U)) {
+                                if (is_meta) strcat(cls_buf, " class");
+                                have_cls = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    char label[256];
+    if (have_cls && have_sel) {
+        if (is_block) {
+            snprintf(label, sizeof(label), "Pharo:%s>>#%s[block@0x%llx]",
+                     cls_buf, sel_buf, (unsigned long long)m);
+        } else {
+            snprintf(label, sizeof(label), "Pharo:%s>>#%s", cls_buf, sel_buf);
+        }
+    } else if (have_sel) {
+        snprintf(label, sizeof(label), "Pharo:?>>#%s@0x%llx", sel_buf, (unsigned long long)m);
+    } else {
+        snprintf(label, sizeof(label), "Pharo:%s@0x%llx",
+                 is_block ? "CompiledBlock" : "CompiledMethod", (unsigned long long)m);
+    }
+    fprintf(g_jit_perf_map_file, "%llx %x %s [llvmir-jit g%llu]\n",
+            (unsigned long long)(uintptr_t)alloc_base, (unsigned int)code_size,
+            label, (unsigned long long)g_jit_stat_flushes);
+    fflush(g_jit_perf_map_file);
+}
+
+static void
 llvmir_jit_print_stats(void)
 {
     if (!g_jit_stat_compiles && !g_jit_stat_declined) return;
@@ -375,12 +540,14 @@ llvmir_jit_print_stats(void)
         p95_us = (double)g_jit_lat_samples[(g_jit_lat_count * 95) / 100] / 1000.0;
     }
     fprintf(stderr,
-        "[LLVM-IR Pass 2 JIT] compiled=%llu declined=%llu code_bytes=%llu "
+        "[LLVM-IR Pass 2 JIT] compiled=%llu declined=%llu code_bytes=%llu (hot=%llu cold=%llu) "
         "latency(us): mean=%.2f median=%.2f p95=%.2f max=%.2f "
         "pic_misses=%llu osr=%llu flushes=%llu scav_scans=%llu\n",
         (unsigned long long)g_jit_stat_compiles,
         (unsigned long long)g_jit_stat_declined,
         (unsigned long long)g_jit_stat_code_bytes,
+        (unsigned long long)g_jit_stat_hot_bytes,
+        (unsigned long long)g_jit_stat_cold_bytes,
         mean_us, med_us, p95_us, (double)g_jit_stat_compile_ns_max / 1000.0,
         (unsigned long long)g_jit_stat_pic_misses,
         (unsigned long long)g_jit_stat_osr_entries,
@@ -612,6 +779,11 @@ llvmir_jit_init_arena(void)
             if (env[0] == '2') g_jit_prof_enabled = 1;
             atexit(llvmir_jit_print_stats);
         }
+        const char *pm = getenv("LLVMIR_PERF_MAP");
+        if (pm && pm[0] == '1') {
+            g_jit_perf_map_enabled = 1;
+            atexit(llvmir_jit_perf_map_close);
+        }
     }
 }
 
@@ -721,6 +893,7 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     }
     if (bump_aot_epoch) {
         g_aot_epoch++;
+        g_aot_newspace_matched = 0U;
         llvmir_aot_clear_fast_flags();
         g_aot_stat_invals++;
     }
@@ -739,6 +912,7 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     memset(g_jit_mtbl, 0, sizeof(g_jit_mtbl));
     memset(g_jit_blk_cnts, 0, sizeof(g_jit_blk_cnts));
     memset(g_jit_seen_bloom, 0, sizeof(g_jit_seen_bloom));
+    llvmir_jit_ns_seen_clear();
     for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
     /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache).
      * When !bump_aot_epoch (arena exhaustion / GC flush), preserve static AOT entries
@@ -777,7 +951,7 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     if (always_inval_fc) {
         llvmir_jit_invalidate_fast_classes();
-    llvmir_clean_closure_invalidate(0);
+        llvmir_clean_closure_invalidate(0);
     }
 #ifdef LLVM_IR_AOT
     g_aot_epoch++;
@@ -854,30 +1028,90 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     }
     if (found && !always_inval_fc) {
         llvmir_jit_invalidate_fast_classes();
-    llvmir_clean_closure_invalidate(0);
+        llvmir_clean_closure_invalidate(0);
     }
 }
 
 static void
 llvmir_jit_flush_method(sqInt methodOop)
 {
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    int seen = llvmir_jit_maybe_seen((Oop)methodOop);
+    if (!seen) {
+        int in_ns = llvmir_oop_in_newspace((Oop)methodOop);
+        if (!in_ns) {
+            /* An OldSpace method may back CleanBlockClosure (prim 207) verified via RO lookup
+             * after a FullGC wiped g_jit_seen_bloom; invalidate clean-closure cache cheaply! */
+            llvmir_clean_closure_invalidate(0);
+        }
+#ifdef LLVM_IR_AOT
+        if (in_ns) {
+            if (g_aot_newspace_matched && GIV(statFullGCs) != g_aot_newspace_fgc) {
+                g_aot_newspace_matched = 0U;
+            }
+            if (!g_aot_newspace_matched) {
+                return;
+            }
+            /* NewSpace method cannot be cached in OldSpace-only g_aot_fast_flags:
+             * advance fast-flags epoch alongside g_aot_epoch so valid flags aren't rescanned. */
+            if (g_aot_fast_flags_epoch == g_aot_epoch) {
+                g_aot_epoch++;
+                g_aot_fast_flags_epoch = g_aot_epoch;
+            } else {
+                g_aot_epoch++;
+            }
+            g_aot_stat_invals++;
+            return;
+        }
+        g_aot_epoch++;
+        llvmir_aot_clear_fast_flags();
+        g_aot_stat_invals++;
+#endif
+        return;
+    }
     llvmir_jit_flush_method_impl(methodOop, 1);
 }
 
 static void
 llvmir_jit_flush_method_on_write(sqInt methodOop)
 {
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    int seen = llvmir_jit_maybe_seen((Oop)methodOop);
+    int in_ns = llvmir_oop_in_newspace((Oop)methodOop);
+    if (!seen && !in_ns) {
+        llvmir_clean_closure_invalidate(0);
+    }
 #ifdef LLVM_IR_AOT
-    /* Always bump AOT epoch AND clear fast flags on CompiledCode write (zero scan)
-     * so an active AOT frame or an inner CompiledBlock (e.g. Dictionary>>associationsDo:
-     * literal 0, which never enters methodCache/g_jit_seen_bloom) never uses stale AOT state! */
-    g_aot_epoch++;
-    llvmir_aot_clear_fast_flags();
+    /* Brand-new NewSpace CompiledMethod/CompiledBlock being constructed by OpalCompiler:
+     * if unseen by JIT/methodCache AND no NewSpace method has matched AOT since the last
+     * FullGC/invalidation, skip bumping g_aot_epoch & wiping g_aot_fast_flags in 2 ns!
+     * (AOT RO lookup rejects NewSpace methods, and any OldSpace literalAt:put: writing a
+     * NewSpace block into an OldSpace AOT method triggers this hook on the OldSpace method.) */
+    if (in_ns) {
+        if (g_aot_newspace_matched && GIV(statFullGCs) != g_aot_newspace_fgc) {
+            g_aot_newspace_matched = 0U;
+        }
+        if (!seen && !g_aot_newspace_matched) {
+            return;
+        }
+        if (!seen) {
+            if (g_aot_fast_flags_epoch == g_aot_epoch) {
+                g_aot_epoch++;
+                g_aot_fast_flags_epoch = g_aot_epoch;
+            } else {
+                g_aot_epoch++;
+            }
+            g_aot_stat_invals++;
+            return;
+        }
+    } else {
+        /* OldSpace CompiledCode write: always bump AOT epoch & clear fast flags so active
+         * AOT frames or inner CompiledBlocks never run stale! */
+        g_aot_epoch++;
+        llvmir_aot_clear_fast_flags();
+    }
 #endif
-    /* Brand-new CompiledMethod/CompiledBlock being constructed by OpalCompiler has
-     * never entered methodCache or JIT; skip O(N) scan & fast-class wipe in 2 ns!
-     * Once seen, invalidate fast-class caches unconditionally (even if g_jit_num_methods == 0). */
-    if (!llvmir_jit_maybe_seen((Oop)methodOop)) {
+    if (!seen) {
 #ifdef LLVM_IR_AOT
         g_aot_stat_invals++;
 #endif
@@ -916,6 +1150,15 @@ static void
 llvmir_jit_on_scavenge(void)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    /* Clear NewSpace exact seen-set and re-mark any surviving/tenured methodCache entries
+     * so unseen NewSpace writes during OpalCompiler have 0.000% false positives while
+     * keeping llvmir_jit_flush_method / flush_method_on_write 100% sound! */
+    llvmir_jit_ns_seen_clear();
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheMethod]) {
+            llvmir_jit_mark_seen((Oop)GIV(methodCache)[i + MethodCacheMethod]);
+        }
+    }
     if (!g_jit_has_newspace_refs) return;
     g_jit_stat_scav_scans++;
     usqInt ns_start = GIV(memoryMap)->newSpaceStart;
@@ -2679,6 +2922,7 @@ llvmir_jit_compile_method(Oop m)
     }
 
     /* Lay out cold tail immediately after hot body (offsets relative to jm->code) */
+    uint32_t hot_body_bytes = total_code;
     uint32_t pro_cold_off = total_code;
     total_code += pro_cold_size;
     for (uint32_t i = skip_push_rcvr ? 1U : 0U; i < n_insns; i++) {
@@ -2687,6 +2931,7 @@ llvmir_jit_compile_method(Oop m)
             total_code += llvmir_stencils[insns[i].cold_stencil_id].size;
         }
     }
+    uint32_t total_cold = total_code - hot_body_bytes;
 
     /* Verify every jump target maps to a compiled instruction start & code size fits uint16_t */
     if (total_code > 65535U) { g_jit_stat_declined++; return NULL; }
@@ -2697,6 +2942,7 @@ llvmir_jit_compile_method(Oop m)
     }
 
     uint32_t total_alloc_code = skip_push_rcvr ? total_code : (pro_pre_pad + pro_size + total_code);
+    uint32_t hot_alloc_bytes  = skip_push_rcvr ? hot_body_bytes : (pro_pre_pad + pro_size + hot_body_bytes);
 
     /* Check arena space; if full, reset arena cleanly (zero live JIT frames on C stack!) */
 #ifdef LLVMIR_JIT_AARCH64
@@ -2763,6 +3009,7 @@ llvmir_jit_compile_method(Oop m)
         llvmir_emit_x64_nops(alloc_base, pro_pre_pad);
     }
 
+    int patch_ok = 1;
     /* Emit & patch Entry-1 specialized callee prologue + its cold overflow tail */
     {
         LLVMIRJitInsn pro_ins;
@@ -2777,18 +3024,12 @@ llvmir_jit_compile_method(Oop m)
                                   pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)
             || !llvmir_patch_stencil(code_dst + pro_cold_off, code_dst, pro_cold_sd, &pro_ins, bc_start,
                                      pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
-            if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
-                g_jit_arena_disabled = 1;
-                llvmir_jit_flush_all_impl(0);
-            } else {
-                g_jit_data_used = saved_data_used;
-            }
-            g_jit_stat_declined++; return NULL;
+            patch_ok = 0;
         }
     }
 
     /* Pass 3: Copy hot body stencils + cold companion stencils & patch all relocations */
-    for (uint32_t i = skip_push_rcvr ? 1U : 0U; i < n_insns; i++) {
+    for (uint32_t i = skip_push_rcvr ? 1U : 0U; patch_ok && i < n_insns; i++) {
         const LLVMIRJitInsn *ins = &insns[i];
         const LLVMIRStencilDesc *sd = &llvmir_stencils[ins->stencil_id];
         if (ins->pre_pad > 0U) {
@@ -2796,31 +3037,31 @@ llvmir_jit_compile_method(Oop m)
         }
         if (!llvmir_patch_stencil(code_dst + ins->code_off, code_dst, sd, ins, bc_start,
                                   pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
-            if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
-                g_jit_arena_disabled = 1;
-                llvmir_jit_flush_all_impl(0);
-            } else {
-                g_jit_data_used = saved_data_used;
-            }
-            g_jit_stat_declined++; return NULL;
+            patch_ok = 0;
+            break;
         }
         if (ins->cold_stencil_id != 0xFFFFU) {
             const LLVMIRStencilDesc *csd = &llvmir_stencils[ins->cold_stencil_id];
             if (!llvmir_patch_stencil(code_dst + ins->cold_off, code_dst, csd, ins, bc_start,
                                       pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
-                if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
-                    g_jit_arena_disabled = 1;
-                    llvmir_jit_flush_all_impl(0);
-                } else {
-                    g_jit_data_used = saved_data_used;
-                }
-                g_jit_stat_declined++; return NULL;
+                patch_ok = 0;
+                break;
             }
         }
         if (ins->need_post_flush) {
             const LLVMIRStencilDesc *fsd = &llvmir_stencils[flush_st_id];
             memcpy(code_dst + ins->code_end, fsd->code, fsd->size);
         }
+    }
+
+    if (!patch_ok) {
+        if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
+            g_jit_arena_disabled = 1;
+            llvmir_jit_flush_all_impl(0);
+        } else {
+            g_jit_data_used = saved_data_used;
+        }
+        g_jit_stat_declined++; return NULL;
     }
 
     /* Compact u32_pool tail immediately so unused slack is reclaimed in RW data slab */
@@ -2920,9 +3161,14 @@ llvmir_jit_compile_method(Oop m)
     g_jit_stat_compiles++;
     g_jit_stat_compile_ns += dt_ns;
     if (dt_ns > g_jit_stat_compile_ns_max) g_jit_stat_compile_ns_max = dt_ns;
+    g_jit_stat_hot_bytes  += hot_alloc_bytes;
+    g_jit_stat_cold_bytes += total_cold;
     g_jit_stat_code_bytes += total_alloc_code;
     if (g_jit_lat_count < LLVMIR_JIT_LAT_SAMPLES) {
         g_jit_lat_samples[g_jit_lat_count++] = (dt_ns > UINT32_MAX) ? UINT32_MAX : (uint32_t)dt_ns;
+    }
+    if (__builtin_expect(g_jit_perf_map_enabled, 0)) {
+        llvmir_jit_perf_map_write_method(m, is_block, alloc_base, total_alloc_code);
     }
 
     return jm;
@@ -3116,6 +3362,7 @@ llvmir_jit_select_prim_stub(Oop callee_m, sqIntptr_t pf, uint32_t rtag, uint32_t
         if (pf == (sqIntptr_t)primitiveIdentityHash
             || pf == (sqIntptr_t)primitiveBehaviorHash)     return (void *)&llvmir_jit_prim_id_hash;
         if (pf == (sqIntptr_t)primitiveSize)                return (void *)&llvmir_jit_prim_size;
+        if (pf == (sqIntptr_t)primitiveAsCharacter)         return (void *)&llvmir_jit_prim_smi_as_char;
     } else if (nargs == 1U) {
         if (pf == (sqIntptr_t)primitiveMakePoint)           return (void *)&llvmir_jit_prim_make_point;
         if (pf == (sqIntptr_t)primitiveIntegerAt)           return (void *)&llvmir_jit_prim_int_at;
@@ -3363,6 +3610,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                 g_jit_mtbl[mt_ix].method = callee_m;
                 g_jit_mtbl[mt_ix].code = aot_e0;
                 if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+                llvmir_jit_mark_seen(callee_m);
                 if (pic && g_jit_stat_flushes == flush_gen) {
                     LLVMIRPicSlot *dst = llvmir_jit_pick_pic_slot(pic, rtag);
                     dst->class_tag     = rtag;
@@ -3433,6 +3681,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                     }
                 }
                 if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+                llvmir_jit_mark_seen(callee_m);
             }
 
             /* Push real StackPage frame & activate */
@@ -3493,6 +3742,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                 dst->callee_method = callee_m;
                 dst->target_entry  = llvmir_jit_quick_stubs[pf - 256];
                 if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+                llvmir_jit_mark_seen(callee_m);
             }
 
             Oop rcvr = *(Oop *)arg_sp;
@@ -3534,6 +3784,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                 dst->callee_method = callee_m;
                 dst->target_entry  = pstub;
                 if (llvmir_oop_in_newspace(callee_m)) g_jit_has_newspace_refs = 1U;
+                llvmir_jit_mark_seen(callee_m);
             }
         }
         {

@@ -3805,6 +3805,23 @@ slow:
 {tail_fb(1)}
 }}""")
 
+    # 13b. primitiveAsCharacter (prim 170: SmallInteger>>asCharacter 0-arg)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_smi_as_char(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %rt = and i64 %rcvr, 1
+  %r_smi = icmp ne i64 %rt, 0
+  br i1 %r_smi, label %chk_rng, label %slow, !prof !0
+chk_rng:
+  %code = ashr i64 %rcvr, 3
+  %ok = icmp ule i64 %code, 1073741823
+  br i1 %ok, label %fast, label %slow, !prof !0
+fast:
+  %res = xor i64 %rcvr, 3
+{rsb_ret("%sp", "%res")}
+slow:
+{tail_fb(0)}
+}}""")
+
     # 14. primitiveIdentical (prim 110) & primitiveNotIdentical (prim 169)
     for pname, pred in (("identical", "eq"), ("not_identical", "ne")):
         out.append(f"""

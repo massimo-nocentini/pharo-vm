@@ -988,6 +988,113 @@ def build_targeted_cases() -> List[FuzzCase]:
         ^ out asArray
     """, iters=12)
 
+    # --- Milestone 1 targeted edge cases ---
+    add("t61_m1_newspace_aot_method_mutate_and_scavenge", "milestone1", """
+        | orig copy res1 res2 garbage m1 v1 v2 v3 litIdx cls sel |
+        orig := Integer >> #gcd:.
+        copy := orig copy.
+        res1 := copy valueWithReceiver: 48 arguments: #(18).
+        "Force a scavenge while NewSpace copy is live, then re-execute"
+        garbage := OrderedCollection new.
+        1 to: 500 do: [ :i | garbage add: (ByteArray new: 128) ].
+        Smalltalk garbageCollectMost.
+        res2 := copy valueWithReceiver: 84 arguments: #(30).
+        "Install a fresh NewSpace method under a selector, warm it in methodCache/JIT/PIC,
+         mutate a literal, scavenge, and verify the updated result via normal sends."
+        cls := Object newAnonymousSubclass.
+        sel := #m1TmpMutateCheck.
+        m1 := cls compiler source: 'm1TmpMutateCheck ^ 111 + 222'; compile.
+        [
+            | inst |
+            cls addSelectorSilently: sel withMethod: m1.
+            inst := cls new.
+            v1 := 0.
+            25 timesRepeat: [ v1 := inst perform: sel ].
+            litIdx := (1 to: m1 numLiterals) detect: [ :i | (m1 literalAt: i) = 111 ] ifNone: [ 0 ].
+            litIdx > 0 ifTrue: [ m1 literalAt: litIdx put: 333 ].
+            Smalltalk garbageCollectMost.
+            v2 := 0.
+            25 timesRepeat: [ v2 := inst perform: sel ].
+            v3 := m1 valueWithReceiver: inst arguments: #().
+        ] ensure: [
+            cls removeSelectorSilently: sel.
+        ].
+        ^ { res1. res2. v1. v2. v3 }
+    """, iters=10)
+    add("t62_m1_mixed_arith_eq_and_non_numeric_edges", "milestone1", """
+        | out p53 p53f e1 e2 |
+        out := OrderedCollection new.
+        out add: ($a = $a); add: ($a = $b); add: ($a = 97); add: (97 = $a).
+        out add: ($a ~= $a); add: ($a ~= $b); add: ($a ~= 97); add: (97 ~= $a).
+        out add: (1 = nil); add: (nil = 1); add: (1 = #a); add: (#a = 1).
+        out add: (1 ~= nil); add: (nil ~= 1); add: (1 ~= #a); add: (#a ~= 1).
+        out add: (1.0 = nil); add: (1.0 = #a); add: (1.0 = $a); add: (1.0 ~= nil).
+        p53 := 1 bitShift: 53.
+        p53f := p53 asFloat.
+        out add: (p53 = p53f); add: (p53f = p53).
+        out add: ((p53 + 1) = p53f); add: (p53f = (p53 + 1)).
+        out add: ((p53 - 1) = p53f); add: (p53f = (p53 - 1)).
+        out add: ((p53 + 1) > p53f); add: (p53f < (p53 + 1)).
+        out add: ((p53 + 1) >= p53f); add: ((p53 + 1) <= p53f).
+        e1 := [ $a < 3 ] on: Error do: [ :ex | ex class name ].
+        e2 := [ $a + 1 ] on: Error do: [ :ex | ex class name ].
+        out add: e1; add: e2.
+        ^ out asArray
+    """, iters=20)
+    add("t63_m1_primitive_size_edge_formats", "milestone1", """
+        | out ctx wa cm |
+        out := OrderedCollection new.
+        ctx := thisContext.
+        wa := WeakArray new: 5.
+        cm := Object >> #yourself.
+        out add: (ctx size >= 0).
+        out add: (wa size); add: (wa basicSize).
+        out add: (cm size); add: (cm basicSize).
+        out add: ((Array new: 0) size); add: ((Array new: 7) size).
+        out add: ((ByteString new: 0) size); add: ((ByteString new: 11) size).
+        out add: ((ByteArray new: 13) size); add: ((WordArray new: 4) size).
+        out add: ((ByteSymbol intern: 'helloWorld') size).
+        out add: ((WideString new: 3) size).
+        ^ out asArray
+    """, iters=20)
+    add("t64_m1_smallint_zero_arg_as_character", "milestone1", """
+        | out sum e1 e2 |
+        out := OrderedCollection new.
+        out add: (0 asCharacter) asciiValue.
+        out add: (65 asCharacter) asciiValue.
+        out add: (16r1F600 asCharacter) codePoint.
+        out add: ((Character value: 90) asciiValue).
+        sum := 0.
+        0 to: 127 do: [ :i | sum := sum + i asCharacter asciiValue ].
+        out add: sum.
+        e1 := [ -1 asCharacter ] on: Error do: [ :ex | ex class name ].
+        e2 := [ 16r40000000 asCharacter ] on: Error do: [ :ex | ex class name ].
+        out add: e1; add: e2.
+        ^ out asArray
+    """, iters=20)
+    add("t65_m1_fullgc_clean_closure_redefine_invalidate", "milestone1", """
+        | cls owner orig repl blk before after restored |
+        cls := Smalltalk at: #CleanBlockClosure ifAbsent: [ FullBlockClosure ].
+        blk := [ 42 ].
+        before := 0.
+        25 timesRepeat: [ before := blk value ].
+        "FullGC wipes g_jit_seen_bloom; then replace #value directly in methodDict and flush old method.
+         Do NOT evaluate any other block (e.g. ensure:) while #value is replaced."
+        Smalltalk garbageCollect.
+        orig := cls lookupSelector: #value.
+        orig == nil ifTrue: [ ^ { before. before. before } ].
+        owner := orig methodClass.
+        repl := owner compiler source: 'value ^ 9999'; compile.
+        owner methodDict at: #value put: repl.
+        orig flushCache.
+        after := blk value.
+        owner methodDict at: #value put: orig.
+        repl flushCache.
+        orig flushCache.
+        restored := blk value.
+        ^ { before. after. restored }
+    """, iters=4)
+
     return cases
 
 

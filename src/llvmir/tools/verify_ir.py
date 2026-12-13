@@ -276,7 +276,7 @@ def parse_ir_text(text: str) -> IRModule:
                     cur_fn.block_order.append(cur_blk)
                     cur_fn.blocks[cur_blk] = []
                 continue
-            cur_fn.blocks[cur_blk].append((lineno, s))
+            cur_fn.blocks[cur_blk].append((lineno, re.sub(r",\s*!dbg\s+!\d+$", "", s)))
 
     return mod
 
@@ -1203,7 +1203,7 @@ def _is_periodic_safepoint_gate(
 ) -> bool:
     """True iff `blk` is a bounded periodic stride-256 fast-loop gate (`and ..., 255`)
     branching to a verified direct safepoint block."""
-    insns = [x for _, x in fn.blocks[blk]]
+    insns = [re.sub(r",\s*!dbg\s+!\d+$", "", x) for _, x in fn.blocks[blk]]
     has_mask256 = any(
         "and i64 " in x and (x.endswith(", 255") or x.endswith(", 2040"))
         for x in insns
@@ -2074,6 +2074,37 @@ def run_self_test() -> int:
     expect_pass("p3_x64_clean", verify_pass3_aot(parse_ir_text(p3_x64), "x86_64", None)[0])
     expect_pass("p3_a64_clean", verify_pass3_aot(parse_ir_text(p3_a64), "aarch64", None)[0])
     expect_pass("p3_wasm_clean", verify_pass3_aot(parse_ir_text(p3_w), "wasm64", None)[0])
+    # Verify --debug-info (!dbg on define & periodic safepoint gate) passes and still catches bugs
+    p3_x64_dbg = p3_x64.replace(
+        "define internal i64 @llvmir_aot_fn_m000(",
+        "define internal i64 @llvmir_aot_fn_m000(",
+    ).replace(
+        "noinline nounwind {",
+        "noinline nounwind !dbg !7 {",
+        1,
+    ).replace(
+        "%lim = load volatile ptr, ptr %vm_limp, align 8",
+        "%lim = load volatile ptr, ptr %vm_limp, align 8, !dbg !8",
+    )
+    expect_pass("p3_x64_debug_info_clean", verify_pass3_aot(parse_ir_text(p3_x64_dbg), "x86_64", None)[0])
+    expect_fail(
+        "p3_x64_debug_info_non_volatile_limp",
+        verify_pass3_aot(
+            parse_ir_text(p3_x64_dbg.replace("load volatile ptr, ptr %vm_limp, align 8, !dbg !8", "load ptr, ptr %vm_limp, align 8, !dbg !8")),
+            "x86_64",
+            None,
+        )[0],
+        "non-volatile load of %vm_limp",
+    )
+    _dbg_fn = IRFunc(name="t", cc="", header="", line_no=1, blocks={
+        "b255": [(1, "%m = and i64 %i, 255, !dbg !42")],
+        "b2040": [(2, "%m = and i64 %i, 2040, !dbg !99")],
+        "b511": [(3, "%m = and i64 %i, 511, !dbg !42")],
+    }, block_order=["b255", "b2040", "b511"])
+    _dbg_succs = {"b255": ["sp"], "b2040": ["sp"], "b511": ["sp"]}
+    assert _is_periodic_safepoint_gate(_dbg_fn, "b255", _dbg_succs, {"sp"})
+    assert _is_periodic_safepoint_gate(_dbg_fn, "b2040", _dbg_succs, {"sp"})
+    assert not _is_periodic_safepoint_gate(_dbg_fn, "b511", _dbg_succs, {"sp"})
     expect_fail(
         "p3_wasm_nounwind",
         verify_pass3_aot(parse_ir_text(p3_w.replace("noinline {", "noinline nounwind {", 1)), "wasm64", None)[0],

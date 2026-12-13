@@ -64,9 +64,12 @@ from lower_pass1 import (
     OFF_PRIM_CLASS,
     OFF_PRIM_FCL,
     OFF_PRIM_IDENT,
+    OFF_PRIM_IDHASH,
     OFF_PRIM_NEW,
+    OFF_PRIM_NEW_ARG,
     OFF_PRIM_SAT,
     OFF_PRIM_SATPUT,
+    OFF_PRIM_SIZE,
     OFF_SCAV_THR_P,
     OFF_SPACE_MASK,
     OFF_SPL_SELS,
@@ -389,6 +392,10 @@ def emit_wasm_interpreter(
         "cold_events",
         [("ev_ip", ATY), ("ev_sp", ATY), ("ev_fpb", ATY), ("ev_m", "i64")],
     )
+    m_cold_aot_enter = MergeTarget(
+        "cold_aot_enter",
+        [("ae_fn", "ptr"), ("ae_sp", "ptr"), ("ae_fp", "ptr"), ("ae_m", "i64"), ("ae_dpc", "i32"), ("ae_mc", "ptr")],
+    )
     m_cold_return = MergeTarget(
         "cold_return",
         [
@@ -693,6 +700,40 @@ def emit_wasm_interpreter(
                     b_lines.append(f"  {bp} = inttoptr i64 {oop_v} to ptr")
                     b_lines.append(f"  {ep} = getelementptr i8, ptr {bp}, i64 {off_v}")
                     return ep
+
+            # Special superinstruction: pushOne (op 81) + add (op 96) in State 1
+            # (fuses `i + 1` in loops, eliminating one br_table dispatch just like fastinterp!)
+            if tag == "op81" and in_tos == 1 and lbl == entry_lbl:
+                p1_nb = addr_ld(b_lines, tg, "i8", "%ip", 1, 1)
+                p1_is96 = tg.next("p1is96")
+                p1_t1 = tg.next("p1t1")
+                p1_smi = tg.next("p1smi")
+                p1_go = tg.next("p1go")
+                p1_lfast = tg.label("p1_add")
+                p1_lslow = tg.label("p1_norm")
+                b_lines.extend([
+                    f"  {p1_is96} = icmp eq i8 {p1_nb}, 96",
+                    f"  {p1_t1} = and i64 %tos, 1",
+                    f"  {p1_smi} = icmp ne i64 {p1_t1}, 0",
+                    f"  {p1_go} = and i1 {p1_is96}, {p1_smi}",
+                    f"  br i1 {p1_go}, label %{p1_lfast}, label %{p1_lslow}",
+                    f"{p1_lfast}:",
+                ])
+                p1_ov = tg.next("p1ov")
+                p1_res = tg.next("p1res")
+                p1_ovb = tg.next("p1ovb")
+                p1_lok = tg.label("p1_ok")
+                b_lines.extend([
+                    f"  {p1_ov} = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 %tos, i64 8)",
+                    f"  {p1_res} = extractvalue {{ i64, i1 }} {p1_ov}, 0",
+                    f"  {p1_ovb} = extractvalue {{ i64, i1 }} {p1_ov}, 1",
+                    f"  br i1 {p1_ovb}, label %{p1_lslow}, label %{p1_lok}, !prof !1",
+                    f"{p1_lok}:",
+                ])
+                p1_nip = addr_add_const(b_lines, tg, "%ip", 2)
+                emit_fetch_dispatch(b_lines, tg, p1_lok, p1_nip, "%sp", "%fpb", p1_res, "%method", 1)
+                b_lines.append(f"{p1_lslow}:")
+                cur_exit_lbl = p1_lslow
 
             terminated = False
             for raw in b.lines:
@@ -1561,6 +1602,99 @@ def emit_wasm_interpreter(
         rb_nm = addr_ld(shared_blocks, tg_top, "i64", rb_nfpb, FP_BIAS - 8, 8)
         emit_fetch_dispatch(shared_blocks, tg_top, "rb_fast", rb_nip, rb_nsp, rb_nfpb, "%rb_val", rb_nm, 1)
 
+    # 2b. Mixed arithmetic / comparison fast send dispatch (non-numeric -> hot_send, numeric -> C)
+    if m_cold_arith_s1.emit_header(shared_blocks):
+        as1_sp1 = addr_add_const(shared_blocks, tg_top, "%as1_sp", -8)
+        addr_st(shared_blocks, tg_top, "i64", "%as1_tos", as1_sp1, 0, 8)
+        m_cold_arith_s0.branch_from(
+            shared_blocks, "cold_arith_s1",
+            as0_ip="%as1_ip", as0_sp=as1_sp1, as0_fpb="%as1_fpb", as0_m="%as1_m",
+        )
+
+    if m_cold_arith_s0.emit_header(shared_blocks):
+        as0_r = addr_ld(shared_blocks, tg_top, "i64", "%as0_sp", 8, 8)
+        as0_a = addr_ld(shared_blocks, tg_top, "i64", "%as0_sp", 0, 8)
+        shared_blocks.extend([
+            f"  %as0_rt = and i64 {as0_r}, 7",
+            "  %as0_r_p = icmp eq i64 %as0_rt, 0",
+            "  br i1 %as0_r_p, label %as0_r_ptr, label %as0_r_imm",
+            "as0_r_ptr:",
+        ])
+        as0_ra = oop_to_addr(shared_blocks, tg_top, as0_r)
+        as0_rh = addr_ld(shared_blocks, tg_top, "i32", as0_ra, 0, 4)
+        shared_blocks.extend([
+            f"  %as0_rci = and i32 {as0_rh}, 4194303",
+            "  %as0_r_nf0 = icmp ne i32 %as0_rci, 0",
+            "  %as0_r_nf8 = icmp ne i32 %as0_rci, 8",
+            "  %as0_r_nbf = icmp ne i32 %as0_rci, 34",
+            "  %as0_r_nf = and i1 %as0_r_nf0, %as0_r_nf8",
+            "  %as0_r_send = and i1 %as0_r_nf, %as0_r_nbf",
+            "  br i1 %as0_r_send, label %as0_chk_op, label %as0_r_ptr_num, !prof !0",
+            "as0_r_ptr_num:",
+            "  %as0_r_isbf = icmp eq i32 %as0_rci, 34",
+            "  br i1 %as0_r_isbf, label %as0_chk_a, label %as0_do_c, !prof !0",
+            "as0_r_imm:",
+            "  %as0_r_num0 = icmp eq i64 %as0_rt, 1",
+            "  %as0_r_num1 = icmp eq i64 %as0_rt, 4",
+            "  %as0_r_num = or i1 %as0_r_num0, %as0_r_num1",
+            "  br i1 %as0_r_num, label %as0_chk_a, label %as0_chk_op, !prof !0",
+            "as0_chk_a:",
+            f"  %as0_at = and i64 {as0_a}, 7",
+            "  %as0_a_p = icmp eq i64 %as0_at, 0",
+            "  br i1 %as0_a_p, label %as0_a_ptr, label %as0_a_imm",
+            "as0_a_ptr:",
+        ])
+        as0_aa = oop_to_addr(shared_blocks, tg_top, as0_a)
+        as0_ah = addr_ld(shared_blocks, tg_top, "i32", as0_aa, 0, 4)
+        shared_blocks.extend([
+            f"  %as0_aci = and i32 {as0_ah}, 4194303",
+            "  %as0_a_nf0 = icmp ne i32 %as0_aci, 0",
+            "  %as0_a_nf8 = icmp ne i32 %as0_aci, 8",
+            "  %as0_a_nbf = icmp ne i32 %as0_aci, 34",
+            "  %as0_a_nf = and i1 %as0_a_nf0, %as0_a_nf8",
+            "  %as0_a_send = and i1 %as0_a_nf, %as0_a_nbf",
+            "  br i1 %as0_a_send, label %as0_chk_op, label %as0_do_c, !prof !0",
+            "as0_a_imm:",
+            "  %as0_a_num0 = icmp eq i64 %as0_at, 1",
+            "  %as0_a_num1 = icmp eq i64 %as0_at, 4",
+            "  %as0_a_num = or i1 %as0_a_num0, %as0_a_num1",
+            "  br i1 %as0_a_num, label %as0_do_c, label %as0_chk_op, !prof !0",
+            "as0_chk_op:",
+        ])
+        as0_op8 = addr_ld(shared_blocks, tg_top, "i8", "%as0_ip", 0, 1)
+        shared_blocks.extend([
+            f"  %as0_op = zext i8 {as0_op8} to i32",
+            "  %as0_sidx = sub i32 %as0_op, 96",
+            "  %as0_opok = icmp ult i32 %as0_sidx, 16",
+            "  br i1 %as0_opok, label %as0_do_send, label %as0_do_c, !prof !0",
+            "as0_do_send:",
+        ])
+        as0_spla = emit_load_vm_addr(shared_blocks, tg_top, OFF_SPL_SELS)
+        shared_blocks.extend([
+            "  %as0_so0 = shl nuw nsw i32 %as0_sidx, 4",
+            "  %as0_so = add nuw nsw i32 %as0_so0, 8",
+        ])
+        as0_selp = addr_add_i32(shared_blocks, tg_top, as0_spla, "%as0_so")
+        as0_sel = addr_ld(shared_blocks, tg_top, "i64", as0_selp, 0, 8)
+        m_send.branch_from(
+            shared_blocks, "as0_do_send",
+            sd_ip="%as0_ip", sd_sp="%as0_sp", sd_fpb="%as0_fpb", sd_m="%as0_m",
+            sd_sel=as0_sel, sd_nargs="1",
+        )
+        shared_blocks.append("as0_do_c:")
+        as0_pip = addr_to_ptr(shared_blocks, tg_top, "%as0_ip", 0)
+        as0_psp = addr_to_ptr(shared_blocks, tg_top, "%as0_sp", 0)
+        as0_pfp = addr_to_ptr(shared_blocks, tg_top, "%as0_fpb", FP_BIAS)
+        shared_blocks.extend([
+            f"  %as0_is1 = call i32 @llvmir_rt_arith_mixed(ptr %vm, ptr {as0_pip}, ptr {as0_psp}, ptr {as0_pfp}, i64 %as0_m)",
+            "  %as0_c = icmp ne i32 %as0_is1, 0",
+            "  br i1 %as0_c, label %as0_ret_s1, label %as0_ret_s0",
+            "as0_ret_s1:",
+        ])
+        emit_reload_and_dispatch(shared_blocks, tg_top, "as0_ret_s1", 1)
+        shared_blocks.append("as0_ret_s0:")
+        emit_reload_and_dispatch(shared_blocks, tg_top, "as0_ret_s0", 0)
+
     # 3. Hot Send (extract receiver & classTag -> hot_send_tag -> 3-probe methodCache)
     if m_send.emit_header(shared_blocks):
         shared_blocks.append("  %sd_na8 = shl nuw nsw i32 %sd_nargs, 3")
@@ -1714,29 +1848,21 @@ def emit_wasm_interpreter(
         )
         shared_blocks.append("st_act_disp:")
         if aot:
-            st_aot_fn = addr_ld(shared_blocks, tg_top, "ptr", "%st_e", 56, 8)
+            st_acnt = addr_ld(shared_blocks, tg_top, "i32", "%st_e", 52, 4)
             shared_blocks.extend([
-                f"  %st_has_aot = icmp ne ptr {st_aot_fn}, null",
+                f"  %st_has_aot = icmp slt i32 {st_acnt}, 0",
                 "  br i1 %st_has_aot, label %st_call_aot, label %st_act_p1, !prof !1",
                 "st_call_aot:",
             ])
+            st_aot_fn = addr_ld(shared_blocks, tg_top, "ptr", "%st_e", 56, 8)
             st_aot_sp = addr_to_ptr(shared_blocks, tg_top, "%st_sp2", 0)
             st_aot_fp = addr_to_ptr(shared_blocks, tg_top, st_nfpb, FP_BIAS)
-            shared_blocks.extend([
-                f"  %st_ares = call i64 {st_aot_fn}(ptr %vm, ptr {st_aot_sp}, ptr {st_aot_fp}, i64 {st_nm}, i32 0)",
-                "  %st_abail = icmp eq i64 %st_ares, 7",
-                "  br i1 %st_abail, label %st_aot_bail, label %st_aot_ok, !prof !1",
-                "st_aot_ok:",
-                "  %st_ana1 = add nuw nsw i32 %st_nargs, 1",
-                "  %st_ana8 = shl nuw nsw i32 %st_ana1, 3",
-            ])
-            st_arsp = addr_add_i32(shared_blocks, tg_top, "%st_sp", "%st_ana8")
-            st_arcip = addr_ld_addr(shared_blocks, tg_top, st_nfpb, FP_BIAS + 8)
-            st_arnip = addr_add_const(shared_blocks, tg_top, st_arcip, 1)
-            st_arm = addr_ld(shared_blocks, tg_top, "i64", "%st_fpb", FP_BIAS - 8, 8)
-            emit_fetch_dispatch(shared_blocks, tg_top, "st_aot_ok", st_arnip, st_arsp, "%st_fpb", "%st_ares", st_arm, 1)
-            shared_blocks.append("st_aot_bail:")
-            emit_reload_and_dispatch(shared_blocks, tg_top, "st_aot_bail", 0)
+            st_aot_mc = addr_to_ptr(shared_blocks, tg_top, "%st_e", 0)
+            m_cold_aot_enter.branch_from(
+                shared_blocks, "st_call_aot",
+                ae_fn=st_aot_fn, ae_sp=st_aot_sp, ae_fp=st_aot_fp,
+                ae_m=st_nm, ae_dpc="0", ae_mc=st_aot_mc,
+            )
             shared_blocks.append("st_act_p1:")
             emit_fetch_dispatch(shared_blocks, tg_top, "st_act_p1", st_nip, "%st_sp2", st_nfpb, "0", st_nm, 0)
         else:
@@ -2144,7 +2270,7 @@ def emit_wasm_interpreter(
             "  %hp_isac2 = icmp eq i32 %st_nargs, 2",
             "  %hp_ap0 = and i1 %hp_anyap, %hp_isac2",
             "  %hp_ap1 = and i1 %hp_ap0, %hp_r_ptr",
-            "  br i1 %hp_ap1, label %hp_try_ap, label %st_call_prim_f",
+            "  br i1 %hp_ap1, label %hp_try_ap, label %hp_chk_size",
             "hp_try_ap:",
         ])
         hp_apix = addr_ld(shared_blocks, tg_top, "i64", "%st_sp", 8, 8)
@@ -2319,6 +2445,219 @@ def emit_wasm_interpreter(
         shared_blocks.extend([
             f"  %hp_113f = icmp eq i8 {hp_op6}, 113",
             "  br i1 %hp_113f, label %hp_to_gen, label %st_call_prim_f",
+            # 7. primitiveSize (62, 0 args: pure indexable Array fmt 2, ByteString/ByteArray fmt 16..23, 32-bit fmt 10..11)
+            "hp_chk_size:",
+            f"  %hp_szp = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_SIZE}",
+            "  %hp_szfn = load i64, ptr %hp_szp, align 8",
+            f"  %hp_issz0 = icmp eq i64 {st_pf}, %hp_szfn",
+            "  %hp_issz1 = and i1 %hp_issz0, %hp_isac0",
+            "  %hp_issz = and i1 %hp_issz1, %hp_r_ptr",
+            "  br i1 %hp_issz, label %hp_try_sz, label %hp_chk_idh",
+            "hp_try_sz:",
+        ])
+        hp_sra = oop_to_addr(shared_blocks, tg_top, "%st_rcvr")
+        hp_shdr = addr_ld(shared_blocks, tg_top, "i32", hp_sra, 0, 4)
+        hp_sns8 = addr_ld(shared_blocks, tg_top, "i8", hp_sra, 7, 1)
+        shared_blocks.extend([
+            f"  %hp_sf0 = lshr i32 {hp_shdr}, 24",
+            "  %hp_sfmt = and i32 %hp_sf0, 31",
+            f"  %hp_sov = icmp eq i8 {hp_sns8}, -1",
+            "  br i1 %hp_sov, label %hp_sz_ovb, label %hp_sz_smb, !prof !1",
+            "hp_sz_ovb:",
+        ])
+        hp_sra_m8 = addr_add_const(shared_blocks, tg_top, hp_sra, -8)
+        hp_sov_raw = addr_ld(shared_blocks, tg_top, "i64", hp_sra_m8, 0, 8)
+        shared_blocks.extend([
+            f"  %hp_sbig = and i64 {hp_sov_raw}, 72057594037927935",
+            "  br label %hp_sz_have",
+            "hp_sz_smb:",
+            f"  %hp_ssm = zext i8 {hp_sns8} to i64",
+            "  br label %hp_sz_have",
+            "hp_sz_have:",
+            "  %hp_sns = phi i64 [ %hp_sbig, %hp_sz_ovb ], [ %hp_ssm, %hp_sz_smb ]",
+            "  %hp_sis2 = icmp eq i32 %hp_sfmt, 2",
+            "  br i1 %hp_sis2, label %hp_sz_ret, label %hp_sz_chkb",
+            "hp_sz_chkb:",
+            "  %hp_sb0 = icmp uge i32 %hp_sfmt, 16",
+            "  %hp_sb1 = icmp ule i32 %hp_sfmt, 23",
+            "  %hp_sisb = and i1 %hp_sb0, %hp_sb1",
+            "  br i1 %hp_sisb, label %hp_sz_dob, label %hp_sz_chkw",
+            "hp_sz_dob:",
+            "  %hp_sns8x = shl i64 %hp_sns, 3",
+            "  %hp_slo7 = and i32 %hp_sfmt, 7",
+            "  %hp_slo64 = zext i32 %hp_slo7 to i64",
+            "  %hp_sblen = sub i64 %hp_sns8x, %hp_slo64",
+            "  br label %hp_sz_ret",
+            "hp_sz_chkw:",
+            "  %hp_sw0 = icmp uge i32 %hp_sfmt, 10",
+            "  %hp_sw1 = icmp ule i32 %hp_sfmt, 11",
+            "  %hp_sisw = and i1 %hp_sw0, %hp_sw1",
+            "  br i1 %hp_sisw, label %hp_sz_dow, label %st_call_prim_f",
+            "hp_sz_dow:",
+            "  %hp_sns2x = shl i64 %hp_sns, 1",
+            "  %hp_slo1 = and i32 %hp_sfmt, 1",
+            "  %hp_slo1_64 = zext i32 %hp_slo1 to i64",
+            "  %hp_swlen = sub i64 %hp_sns2x, %hp_slo1_64",
+            "  br label %hp_sz_ret",
+            "hp_sz_ret:",
+            "  %hp_sval = phi i64 [ %hp_sns, %hp_sz_have ], [ %hp_sblen, %hp_sz_dob ], [ %hp_swlen, %hp_sz_dow ]",
+            "  %hp_ssh = shl i64 %hp_sval, 3",
+            "  %hp_sres = or i64 %hp_ssh, 1",
+        ])
+        hp_sz_sp = addr_add_const(shared_blocks, tg_top, "%st_sp", 8)
+        hp_sz_ip = addr_add_const(shared_blocks, tg_top, "%st_ip", 1)
+        emit_fetch_dispatch(shared_blocks, tg_top, "hp_sz_ret", hp_sz_ip, hp_sz_sp, "%st_fpb", "%hp_sres", "%st_m", 1)
+        # 8. primitiveIdentityHash (75, 0 args: pointer receiver with non-zero 22-bit hash)
+        shared_blocks.extend([
+            "hp_chk_idh:",
+            f"  %hp_idhp = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_IDHASH}",
+            "  %hp_idhfn = load i64, ptr %hp_idhp, align 8",
+            f"  %hp_isidh0 = icmp eq i64 {st_pf}, %hp_idhfn",
+            "  %hp_isidh1 = and i1 %hp_isidh0, %hp_isac0",
+            "  %hp_isidh = and i1 %hp_isidh1, %hp_r_ptr",
+            "  br i1 %hp_isidh, label %hp_try_idh, label %hp_chk_newa",
+            "hp_try_idh:",
+        ])
+        hp_ihra = oop_to_addr(shared_blocks, tg_top, "%st_rcvr")
+        hp_ihhi = addr_ld(shared_blocks, tg_top, "i32", hp_ihra, 4, 4)
+        shared_blocks.extend([
+            f"  %hp_ihv = and i32 {hp_ihhi}, 4194303",
+            "  %hp_ihnz = icmp ne i32 %hp_ihv, 0",
+            "  br i1 %hp_ihnz, label %hp_idh_ok, label %st_call_prim_f, !prof !0",
+            "hp_idh_ok:",
+            "  %hp_ih64 = zext i32 %hp_ihv to i64",
+            "  %hp_ihsh = shl nuw nsw i64 %hp_ih64, 3",
+            "  %hp_ihres = or i64 %hp_ihsh, 1",
+        ])
+        hp_ih_sp = addr_add_const(shared_blocks, tg_top, "%st_sp", 8)
+        hp_ih_ip = addr_add_const(shared_blocks, tg_top, "%st_ip", 1)
+        emit_fetch_dispatch(shared_blocks, tg_top, "hp_idh_ok", hp_ih_ip, hp_ih_sp, "%st_fpb", "%hp_ihres", "%st_m", 1)
+        # 9. primitiveNewWithArg (71, 1 arg: Eden bump for Array fmt 2 & ByteString/ByteArray fmt 16)
+        shared_blocks.extend([
+            "hp_chk_newa:",
+            f"  %hp_nap = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_NEW_ARG}",
+            "  %hp_nafn = load i64, ptr %hp_nap, align 8",
+            f"  %hp_isna0 = icmp eq i64 {st_pf}, %hp_nafn",
+            "  %hp_isna1 = and i1 %hp_isna0, %hp_isac1",
+            "  %hp_isna = and i1 %hp_isna1, %hp_r_ptr",
+            "  br i1 %hp_isna, label %hp_try_newa, label %st_call_prim_f",
+            "hp_try_newa:",
+        ])
+        hp_naszo = addr_ld(shared_blocks, tg_top, "i64", "%st_sp", 0, 8)
+        shared_blocks.extend([
+            f"  %hp_naszt = and i64 {hp_naszo}, 1",
+            "  %hp_naszs = icmp ne i64 %hp_naszt, 0",
+            f"  %hp_nasz = ashr i64 {hp_naszo}, 3",
+            "  %hp_naszok = icmp ult i64 %hp_nasz, 255",
+            "  %hp_naok0 = and i1 %hp_naszs, %hp_naszok",
+            "  br i1 %hp_naok0, label %hp_na_cls, label %st_call_prim_f, !prof !0",
+            "hp_na_cls:",
+        ])
+        hp_nara = oop_to_addr(shared_blocks, tg_top, "%st_rcvr")
+        hp_narh = addr_ld(shared_blocks, tg_top, "i32", hp_nara, 0, 4)
+        hp_nans = addr_ld(shared_blocks, tg_top, "i8", hp_nara, 7, 1)
+        hp_naspec = addr_ld(shared_blocks, tg_top, "i64", hp_nara, 24, 8)
+        hp_nacir = addr_ld(shared_blocks, tg_top, "i32", hp_nara, 4, 4)
+        shared_blocks.extend([
+            f"  %hp_nacf0 = lshr i32 {hp_narh}, 24",
+            "  %hp_nacf = and i32 %hp_nacf0, 31",
+            "  %hp_nacfok = icmp ule i32 %hp_nacf, 5",
+            f"  %hp_nacnok = icmp ugt i8 {hp_nans}, 2",
+            f"  %hp_naspt = and i64 {hp_naspec}, 7",
+            "  %hp_nasps = icmp eq i64 %hp_naspt, 1",
+            f"  %hp_naci = and i32 {hp_nacir}, 4194303",
+            "  %hp_nacinz = icmp ne i32 %hp_naci, 0",
+            f"  %hp_nanf0 = lshr i64 {hp_naspec}, 3",
+            "  %hp_nanf = and i64 %hp_nanf0, 65535",
+            "  %hp_nanfz = icmp eq i64 %hp_nanf, 0",
+            f"  %hp_nasf0 = lshr i64 {hp_naspec}, 19",
+            "  %hp_nasf = and i64 %hp_nasf0, 31",
+            "  %hp_nais_arr = icmp eq i64 %hp_nasf, 2",
+            "  %hp_nais_byt = icmp eq i64 %hp_nasf, 16",
+            "  %hp_nasfok = or i1 %hp_nais_arr, %hp_nais_byt",
+            "  %hp_nac1 = and i1 %hp_nacfok, %hp_nacnok",
+            "  %hp_nac2 = and i1 %hp_nasps, %hp_nacinz",
+            "  %hp_nac3 = and i1 %hp_nanfz, %hp_nasfok",
+            "  %hp_nac12 = and i1 %hp_nac1, %hp_nac2",
+            "  %hp_nacok = and i1 %hp_nac12, %hp_nac3",
+            "  br i1 %hp_nacok, label %hp_na_ctbl, label %st_call_prim_f, !prof !0",
+            "hp_na_ctbl:",
+        ])
+        hp_nahr = emit_load_vm(shared_blocks, tg_top, "i64", OFF_HIDDEN_ROOTS)
+        hp_nahra = oop_to_addr(shared_blocks, tg_top, hp_nahr)
+        shared_blocks.extend([
+            "  %hp_naci64 = zext i32 %hp_naci to i64",
+            "  %hp_namaj = lshr i32 %hp_naci, 10",
+            "  %hp_namaj8 = shl nuw nsw i32 %hp_namaj, 3",
+        ])
+        hp_napgp = addr_add_i32(shared_blocks, tg_top, hp_nahra, "%hp_namaj8")
+        hp_napg = addr_ld(shared_blocks, tg_top, "i64", hp_napgp, 8, 8)
+        shared_blocks.extend([
+            f"  %hp_napgok = icmp ne i64 {hp_napg}, %vm_nil",
+            "  br i1 %hp_napgok, label %hp_na_ctbl2, label %st_call_prim_f, !prof !0",
+            "hp_na_ctbl2:",
+        ])
+        hp_napga = oop_to_addr(shared_blocks, tg_top, hp_napg)
+        shared_blocks.extend([
+            "  %hp_namin = and i32 %hp_naci, 1023",
+            "  %hp_namin8 = shl nuw nsw i32 %hp_namin, 3",
+        ])
+        hp_nacp = addr_add_i32(shared_blocks, tg_top, hp_napga, "%hp_namin8")
+        hp_nacls = addr_ld(shared_blocks, tg_top, "i64", hp_nacp, 8, 8)
+        hp_nafsp = emit_load_vm(shared_blocks, tg_top, "ptr", OFF_FREE_START_P)
+        hp_nastp = emit_load_vm(shared_blocks, tg_top, "ptr", OFF_SCAV_THR_P)
+        shared_blocks.extend([
+            f"  %hp_nacm = icmp eq i64 {hp_nacls}, %st_rcvr",
+            "  br i1 %hp_nacm, label %hp_na_alloc, label %st_call_prim_f, !prof !0",
+            "hp_na_alloc:",
+            "  %hp_nasz7 = add nuw nsw i64 %hp_nasz, 7",
+            "  %hp_nabslots = lshr i64 %hp_nasz7, 3",
+            "  %hp_naslots = select i1 %hp_nais_arr, i64 %hp_nasz, i64 %hp_nabslots",
+            "  %hp_nabsh = shl nuw nsw i64 %hp_nabslots, 3",
+            "  %hp_nabpad = sub i64 %hp_nabsh, %hp_nasz",
+            "  %hp_nabfmt = or i64 16, %hp_nabpad",
+            "  %hp_nafmt = select i1 %hp_nais_arr, i64 2, i64 %hp_nabfmt",
+            "  %hp_nasnz = icmp ne i64 %hp_naslots, 0",
+            "  %hp_naaslots = select i1 %hp_nasnz, i64 %hp_naslots, i64 1",
+            "  %hp_naaby0 = shl nuw nsw i64 %hp_naaslots, 3",
+            "  %hp_naaby = add nuw nsw i64 %hp_naaby0, 8",
+            f"  %hp_nafs = load i64, ptr {hp_nafsp}, align 8",
+            f"  %hp_nast = load i64, ptr {hp_nastp}, align 8",
+            "  %hp_nanfs = add i64 %hp_nafs, %hp_naaby",
+            "  %hp_nafits = icmp ule i64 %hp_nanfs, %hp_nast",
+            "  br i1 %hp_nafits, label %hp_na_do, label %st_call_prim_f, !prof !0",
+            "hp_na_do:",
+            f"  store i64 %hp_nanfs, ptr {hp_nafsp}, align 8",
+            "  %hp_nah0 = shl i64 %hp_naslots, 56",
+            "  %hp_nah1 = shl i64 %hp_nafmt, 24",
+            "  %hp_nah2 = or i64 %hp_nah0, %hp_nah1",
+            "  %hp_nahdr = or i64 %hp_nah2, %hp_naci64",
+        ])
+        hp_naoa = oop_to_addr(shared_blocks, tg_top, "%hp_nafs")
+        addr_st(shared_blocks, tg_top, "i64", "%hp_nahdr", hp_naoa, 0, 8)
+        shared_blocks.extend([
+            "  %hp_nafill = select i1 %hp_nais_arr, i64 %vm_nil, i64 0",
+            "  br label %hp_na_zloop",
+            "hp_na_zloop:",
+            "  %hp_nzi = phi i64 [ 0, %hp_na_do ], [ %hp_nzi1, %hp_na_zloop ]",
+            "  %hp_nzo = shl nuw nsw i64 %hp_nzi, 3",
+        ])
+        if address32:
+            shared_blocks.append("  %hp_nzo32 = trunc i64 %hp_nzo to i32")
+            hp_nazp = addr_add_i32(shared_blocks, tg_top, hp_naoa, "%hp_nzo32")
+        else:
+            hp_nazp = addr_add_i64(shared_blocks, tg_top, hp_naoa, "%hp_nzo")
+        addr_st(shared_blocks, tg_top, "i64", "%hp_nafill", hp_nazp, 8, 8)
+        shared_blocks.extend([
+            "  %hp_nzi1 = add nuw nsw i64 %hp_nzi, 1",
+            "  %hp_nzdone = icmp eq i64 %hp_nzi1, %hp_naaslots",
+            "  br i1 %hp_nzdone, label %hp_na_done, label %hp_na_zloop",
+            "hp_na_done:",
+        ])
+        hp_na_sp = addr_add_const(shared_blocks, tg_top, "%st_sp", 16)
+        hp_na_ip = addr_add_const(shared_blocks, tg_top, "%st_ip", 1)
+        emit_fetch_dispatch(shared_blocks, tg_top, "hp_na_done", hp_na_ip, hp_na_sp, "%st_fpb", "%hp_nafs", "%st_m", 1)
+        shared_blocks.extend([
             "hp_to_gen:",
         ])
         m_cold_gen_s0.branch_from(
@@ -2534,26 +2873,6 @@ def emit_wasm_interpreter(
         cold_blocks.append(f"  call void @llvmir_rt_generic(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %gs0_m)")
         emit_reload_and_dispatch(cold_blocks, tg_top, "cold_generic_s0", 0)
 
-    if m_cold_arith_s1.emit_header(cold_blocks):
-        as1_sp1 = addr_add_const(cold_blocks, tg_top, "%as1_sp", -8)
-        addr_st(cold_blocks, tg_top, "i64", "%as1_tos", as1_sp1, 0, 8)
-        m_cold_arith_s0.branch_from(
-            cold_blocks, "cold_arith_s1",
-            as0_ip="%as1_ip", as0_sp=as1_sp1, as0_fpb="%as1_fpb", as0_m="%as1_m",
-        )
-
-    if m_cold_arith_s0.emit_header(cold_blocks):
-        pip, psp, pfp = cold_ptrs(cold_blocks, "%as0_ip", "%as0_sp", "%as0_fpb")
-        cold_blocks.extend([
-            f"  %as0_is1 = call i32 @llvmir_rt_arith_mixed(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %as0_m)",
-            "  %as0_c = icmp ne i32 %as0_is1, 0",
-            "  br i1 %as0_c, label %as0_ret_s1, label %as0_ret_s0",
-            "as0_ret_s1:",
-        ])
-        emit_reload_and_dispatch(cold_blocks, tg_top, "as0_ret_s1", 1)
-        cold_blocks.append("as0_ret_s0:")
-        emit_reload_and_dispatch(cold_blocks, tg_top, "as0_ret_s0", 0)
-
     if m_cold_fbox.emit_header(cold_blocks):
         pip, psp, pfp = cold_ptrs(cold_blocks, "%fb_ip", "%fb_sp", "%fb_fpb")
         cold_blocks.append(f"  call void @llvmir_rt_float_box(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %fb_m, double %fb_val)")
@@ -2600,26 +2919,12 @@ def emit_wasm_interpreter(
                 "  %ev_ofp = load ptr, ptr %ev_ofp_p, align 8",
                 f"  %ev_om_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}",
                 "  %ev_om = load i64, ptr %ev_om_p, align 8",
-                "  %ev_ares = call i64 %ev_aot_fn(ptr %vm, ptr %ev_osp, ptr %ev_ofp, i64 %ev_om, i32 %ev_dpc)",
-                "  %ev_abail = icmp eq i64 %ev_ares, 7",
-                "  br i1 %ev_abail, label %ev_rel_p1, label %ev_aot_ok, !prof !1",
-                "ev_aot_ok:",
             ])
-            ev_ofp_a = ptr_to_addr(cold_blocks, tg_top, "%ev_ofp")
-            ev_fl = addr_ld(cold_blocks, tg_top, "i32", ev_ofp_a, -24, 4)
-            cold_blocks.extend([
-                f"  %ev_sh = lshr i32 {ev_fl}, 8",
-                "  %ev_na = and i32 %ev_sh, 255",
-                "  %ev_na8 = shl nuw nsw i32 %ev_na, 3",
-                "  %ev_spoff = add nuw nsw i32 %ev_na8, 24",
-            ])
-            ev_nsp = addr_add_i32(cold_blocks, tg_top, ev_ofp_a, "%ev_spoff")
-            ev_cfp = addr_ld_addr(cold_blocks, tg_top, ev_ofp_a, 0)
-            ev_cip = addr_ld_addr(cold_blocks, tg_top, ev_ofp_a, 8)
-            ev_nip = addr_add_const(cold_blocks, tg_top, ev_cip, 1)
-            ev_cfpb = addr_add_const(cold_blocks, tg_top, ev_cfp, -FP_BIAS)
-            ev_cm = addr_ld(cold_blocks, tg_top, "i64", ev_cfpb, FP_BIAS - 8, 8)
-            emit_fetch_dispatch(cold_blocks, tg_top, "ev_aot_ok", ev_nip, ev_nsp, ev_cfpb, "%ev_ares", ev_cm, 1)
+            m_cold_aot_enter.branch_from(
+                cold_blocks, "ev_call_aot",
+                ae_fn="%ev_aot_fn", ae_sp="%ev_osp", ae_fp="%ev_ofp",
+                ae_m="%ev_om", ae_dpc="%ev_dpc", ae_mc="null",
+            )
             cold_blocks.append("ev_rel_p1:")
             emit_reload_and_dispatch(cold_blocks, tg_top, "ev_rel_p1", 0)
         else:
@@ -2651,30 +2956,27 @@ def emit_wasm_interpreter(
                 "  %sm_ofp = load ptr, ptr %sm_ofp_p, align 8",
                 f"  %sm_om_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_METHOD}",
                 "  %sm_om = load i64, ptr %sm_om_p, align 8",
-                "  %sm_ares = call i64 %sm_aot_fn(ptr %vm, ptr %sm_osp, ptr %sm_ofp, i64 %sm_om, i32 0)",
-                "  %sm_abail = icmp eq i64 %sm_ares, 7",
-                "  br i1 %sm_abail, label %sm_rel_p1, label %sm_aot_ok, !prof !1",
-                "sm_aot_ok:",
             ])
-            sm_ofp_a = ptr_to_addr(cold_blocks, tg_top, "%sm_ofp")
-            sm_fl = addr_ld(cold_blocks, tg_top, "i32", sm_ofp_a, -24, 4)
-            cold_blocks.extend([
-                f"  %sm_sh = lshr i32 {sm_fl}, 8",
-                "  %sm_na = and i32 %sm_sh, 255",
-                "  %sm_na8 = shl nuw nsw i32 %sm_na, 3",
-                "  %sm_spoff = add nuw nsw i32 %sm_na8, 24",
-            ])
-            sm_nsp = addr_add_i32(cold_blocks, tg_top, sm_ofp_a, "%sm_spoff")
-            sm_cfp = addr_ld_addr(cold_blocks, tg_top, sm_ofp_a, 0)
-            sm_cip = addr_ld_addr(cold_blocks, tg_top, sm_ofp_a, 8)
-            sm_nip = addr_add_const(cold_blocks, tg_top, sm_cip, 1)
-            sm_cfpb = addr_add_const(cold_blocks, tg_top, sm_cfp, -FP_BIAS)
-            sm_cm = addr_ld(cold_blocks, tg_top, "i64", sm_cfpb, FP_BIAS - 8, 8)
-            emit_fetch_dispatch(cold_blocks, tg_top, "sm_aot_ok", sm_nip, sm_nsp, sm_cfpb, "%sm_ares", sm_cm, 1)
+            m_cold_aot_enter.branch_from(
+                cold_blocks, "sm_call_aot",
+                ae_fn="%sm_aot_fn", ae_sp="%sm_osp", ae_fp="%sm_ofp",
+                ae_m="%sm_om", ae_dpc="0", ae_mc="null",
+            )
             cold_blocks.append("sm_rel_p1:")
             emit_reload_and_dispatch(cold_blocks, tg_top, "sm_rel_p1", 0)
         else:
             emit_reload_and_dispatch(cold_blocks, tg_top, "cold_send_miss", 0)
+
+    if aot and m_cold_aot_enter.emit_header(cold_blocks):
+        cold_blocks.extend([
+            "  %ae_ok = call i32 @llvmir_rt_wasm_aot_enter(ptr %vm, ptr %ae_fn, ptr %ae_sp, ptr %ae_fp, i64 %ae_m, i32 %ae_dpc, ptr %ae_mc)",
+            "  %ae_is1 = icmp ne i32 %ae_ok, 0",
+            "  br i1 %ae_is1, label %ae_ret_s1, label %ae_ret_s0, !prof !0",
+            "ae_ret_s1:",
+        ])
+        emit_reload_and_dispatch(cold_blocks, tg_top, "ae_ret_s1", 1)
+        cold_blocks.append("ae_ret_s0:")
+        emit_reload_and_dispatch(cold_blocks, tg_top, "ae_ret_s0", 0)
 
     if m_cold_call_prim.emit_header(cold_blocks):
         pip, psp, pfp = cold_ptrs(cold_blocks, "%cp_ip", "%cp_sp", "%cp_fpb")
@@ -2758,6 +3060,13 @@ def emit_wasm_interpreter(
     module_out.extend([
         "",
         "; Note: @llvmir_trampoline_run exits via longjmp/Emscripten SJLJ (never mark nounwind/noreturn).",
+    ])
+    if aot:
+        module_out.extend([
+            "declare i32 @llvmir_rt_wasm_aot_enter(ptr, ptr, ptr, ptr, i64, i32, ptr) cold noinline",
+            "",
+        ])
+    module_out.extend([
         "define i64 @llvmir_trampoline_run(ptr %vm, ptr %ip0, ptr %sp0, ptr %fp0, i64 %tos0, i64 %method0) {",
     ])
     module_out.extend(entry_lines)

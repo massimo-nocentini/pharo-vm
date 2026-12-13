@@ -36,6 +36,7 @@ set(WASM_NODE_MEMORY64 "2" CACHE STRING "Memory of the node VM: 2 (32-bit memory
 option(WASM_FAST_INTERP "The fast interpreter of src/emscripten/fastinterp in front of the generated one (needs python3)" ON)
 option(WASM_STOCK_INTERP "With WASM_FAST_INTERP, also a web VM with the generated (upstream) interpreter: pharo-web-stock, which the pages load when the user chooses it" ON)
 option(WASM_SIMD128 "Compile LLVM-IR Stage 3 SIMD primitive kernels with WebAssembly SIMD128 (-msimd128)" ON)
+option(WASM_LLVM_IR_NAMES "Keep WebAssembly function name section (--profiling-funcs) in pharo-web.wasm for DevTools profiling" OFF)
 set(WASM_TUNE "NARROW" CACHE STRING "Tune the modules that have a 32-bit memory after the link: NARROW (32-bit address arithmetic, packaging/emscripten/tools/wasm-narrow.mjs) or OFF")
 set(WASM_STACK_SIZE "8MB" CACHE STRING "Size of the C stack")
 set(WASM_INITIAL_MEMORY "32MB" CACHE STRING "Initial size of the memory; it must hold the stack and the data")
@@ -238,7 +239,11 @@ if(LLVM_IR_INTERP OR WASM_FAST_INTERP)
     execute_process(COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I -c "import sys; sys.exit(sys.version_info < (3, 6))"
         RESULT_VARIABLE PHARO_WASM_PYTHON3_STATUS OUTPUT_QUIET ERROR_QUIET)
     if(NOT PHARO_WASM_PYTHON3_STATUS STREQUAL "0")
-        if(LLVM_IR_INTERP)
+        if(LLVM_IR_DEBUG_INFO)
+    message(FATAL_ERROR "LLVM_IR_DEBUG_INFO=ON is native-only (use -DWASM_LLVM_IR_NAMES=ON for WebAssembly DevTools function names)")
+endif()
+
+if(LLVM_IR_INTERP)
             message(FATAL_ERROR "LLVM_IR_INTERP=ON needs python3 (3.6 or later), and ${PHARO_WASM_FAST_INTERP_PYTHON} is none: "
                 "give it in the environment as EMSDK_PYTHON, or to CMake as PHARO_WASM_PYTHON3, or set LLVM_IR_INTERP=OFF")
         else()
@@ -706,6 +711,9 @@ list(APPEND PHARO_WASM_WEB_LINK_FLAGS
     -sEXPORT_NAME=createPharoVM
     -sEXIT_RUNTIME=0
     -sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAP32,HEAPU32,UTF8ToString,stringToUTF8,lengthBytesUTF8)
+if(WASM_LLVM_IR_NAMES)
+    list(APPEND PHARO_WASM_WEB_LINK_FLAGS --profiling-funcs)
+endif()
 if(PHARO_WASM_HAS_PANGO)
     list(APPEND PHARO_WASM_WEB_LINK_FLAGS "--embed-file=${PHARO_WASM_FONTS_DIR}@/usr/share/fonts/pharo")
 endif()

@@ -84,6 +84,8 @@ option(LLVM_IR_JIT
 								"Use the build-time LLVM-IR Pass 2 Copy-and-Patch JIT for StackVM"		OFF)
 option(LLVM_IR_AOT
 								"Use the build-time LLVM-IR Pass 3 Offline Whole-Method AOT compiler"	OFF)
+option(LLVM_IR_DEBUG_INFO
+								"Emit lightweight DWARF subprogram metadata for native Pass 3 AOT functions" OFF)
 set(LLVM_IR_AOT_PROFILE			"${CMAKE_CURRENT_SOURCE_DIR}/src/llvmir/profiles/aot_core_profile.json"
 								CACHE FILEPATH "Curated method profile JSON for Pass 3 Offline Whole-Method AOT")
 option(LLVM_IR_PGO_GEN

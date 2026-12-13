@@ -375,11 +375,21 @@ endif()
 
 # Configure-time stamp capturing all variant/toolchain knobs so toggling LLVM_IR_JIT,
 # LLVM_IR_AOT, PGO, profile, or LLVM toolchain in-place regenerates all custom outputs under Make.
+set(_llvmir_aot_debug_flag)
+if(LLVM_IR_DEBUG_INFO)
+    if(NOT LLVM_IR_AOT)
+        message(STATUS "LLVM_IR_DEBUG_INFO=ON: ignored because LLVM_IR_AOT=OFF")
+    else()
+        set(_llvmir_aot_debug_flag "--debug-info")
+        message(STATUS "LLVM_IR_DEBUG_INFO=ON: emitting DWARF subprogram metadata for Pass 3 AOT functions")
+    endif()
+endif()
+
 set(_llvmir_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_config.stamp.tmp")
 set(LLVMIR_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_config.stamp")
 file(WRITE "${_llvmir_cfg_tmp}"
     "ARCH=${LLVMIR_ARCH}\nOS=${LLVMIR_OS}\nTRIPLE=${LLVMIR_TRIPLE}\n"
-    "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
+    "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_DEBUG=${LLVM_IR_DEBUG_INFO}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
     "PGO_GEN=${LLVM_IR_PGO_GEN}\nPGO_USE=${_llvmir_pgo_use_abs}\nPGO_SHA256=${_llvmir_pgo_sha256}\n"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
     "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
@@ -582,6 +592,7 @@ if(LLVM_IR_AOT)
                 "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
                 --target "${LLVMIR_ARCH}" --os "${LLVMIR_OS}"
                 ${_llvmir_aot_with_jit_flag}
+                ${_llvmir_aot_debug_flag}
                 -o "${LLVMIR_AOT_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
                 "${LLVMIR_CONFIG_STAMP}"

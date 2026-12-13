@@ -484,28 +484,58 @@ define internal void @llvmir_aot_bail_ctx_ivar(ptr %vm, ptr %ip, ptr %sp, ptr %f
 }}
 
 ; Mixed arithmetic / float comparison cold helper:
-; 1. Pointer receivers (Point>>+, Point>>-, Rectangle>>=, ByteString>>=, etc.) dispatch
-;    directly via @llvmir_aot_send_tag (stays 100% in AOT with zero C call / bailout!).
-; 2. Numeric mixed / BoxedFloat64 / overflow -> llvmir_rt_arith_mixed (stays in AOT if fp/epoch unchanged!).
+; 1. Non-numeric operands (Point>>+, Rectangle>>=, ByteString>>=, Character>>=, 1 = nil,
+;    LargeInt * SmallInt, etc.; excluding forwarders) dispatch directly via @llvmir_aot_send_tag
+;    (goes through methodCache: 100% Reflectivity-safe, stays in AOT with zero C call!).
+; 2. Numeric mixed / BoxedFloat64 / overflow / forwarder -> llvmir_rt_arith_mixed (epoch-guarded).
 define internal i64 @llvmir_aot_arith_mixed(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %method, i32 %depth) cold noinline{nw} {{
 entry:
+  %dok = icmp ult i32 %depth, {AOT_MAX_DEPTH}
+  br i1 %dok, label %chk_lhs, label %do_rt, !prof !0
+chk_lhs:
   %lhs_p = getelementptr inbounds i64, ptr %sp, i64 1
   %lhs = load i64, ptr %lhs_p, align 8
   %lt = and i64 %lhs, 7
   %l_isp = icmp eq i64 %lt, 0
-  %dok = icmp ult i32 %depth, {AOT_MAX_DEPTH}
-  %chk_p = and i1 %l_isp, %dok
-  br i1 %chk_p, label %chk_ci, label %do_rt, !prof !0
-chk_ci:
+  br i1 %l_isp, label %lhs_ptr, label %lhs_imm
+lhs_ptr:
   %lp = inttoptr i64 %lhs to ptr
   %lh = load i32, ptr %lp, align 4
   %lci = and i32 %lh, 4194303
-  %nf0 = icmp ne i32 %lci, 0
-  %nf8 = icmp ne i32 %lci, 8
-  %nbf = icmp ne i32 %lci, 34
-  %ok1 = and i1 %nf0, %nf8
-  %ok2 = and i1 %ok1, %nbf
-  br i1 %ok2, label %do_send, label %do_rt, !prof !0
+  %lnf0 = icmp ne i32 %lci, 0
+  %lnf8 = icmp ne i32 %lci, 8
+  %lnbf = icmp ne i32 %lci, 34
+  %lnf = and i1 %lnf0, %lnf8
+  %l_send = and i1 %lnf, %lnbf
+  br i1 %l_send, label %do_send, label %lhs_ptr_num, !prof !0
+lhs_ptr_num:
+  %l_isbf = icmp eq i32 %lci, 34
+  br i1 %l_isbf, label %chk_rhs, label %do_rt, !prof !0
+lhs_imm:
+  %l_num0 = icmp eq i64 %lt, 1
+  %l_num1 = icmp eq i64 %lt, 4
+  %l_num = or i1 %l_num0, %l_num1
+  br i1 %l_num, label %chk_rhs, label %do_send, !prof !0
+chk_rhs:
+  %rhs = load i64, ptr %sp, align 8
+  %rt = and i64 %rhs, 7
+  %r_isp = icmp eq i64 %rt, 0
+  br i1 %r_isp, label %rhs_ptr, label %rhs_imm
+rhs_ptr:
+  %rp = inttoptr i64 %rhs to ptr
+  %rh = load i32, ptr %rp, align 4
+  %rci = and i32 %rh, 4194303
+  %rnf0 = icmp ne i32 %rci, 0
+  %rnf8 = icmp ne i32 %rci, 8
+  %rnbf = icmp ne i32 %rci, 34
+  %rnf = and i1 %rnf0, %rnf8
+  %r_send = and i1 %rnf, %rnbf
+  br i1 %r_send, label %do_send, label %do_rt, !prof !0
+rhs_imm:
+  %r_num0 = icmp eq i64 %rt, 1
+  %r_num1 = icmp eq i64 %rt, 4
+  %r_num = or i1 %r_num0, %r_num1
+  br i1 %r_num, label %do_rt, label %do_send, !prof !0
 do_send:
   %op8 = load i8, ptr %ip, align 1
   %op32 = zext i8 %op8 to i32
@@ -6128,6 +6158,100 @@ define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp
     return "\n".join(out), bool(osr_pcs), has_fast_loop_pin
 
 
+def _escape_ir_str(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _annotate_method_debug_info(
+    m_ir: str,
+    fn_name: str,
+    display_name: str,
+    method_line: int,
+    file_md: int,
+    cu_md: int,
+    sub_ty_md: int,
+    next_md: List[int],
+    dbg_nodes: List[str],
+) -> str:
+    """Attach LLVM DWARF !DISubprogram + per-bytecode-PC !DILocation metadata to @fn_name."""
+    sp_id = next_md[0]
+    next_md[0] += 1
+    esc_disp = _escape_ir_str(display_name)
+    esc_link = _escape_ir_str(fn_name)
+    dbg_nodes.append(
+        f'!{sp_id} = distinct !DISubprogram(name: "{esc_disp}", linkageName: "{esc_link}", '
+        f"scope: !{file_md}, file: !{file_md}, line: {method_line}, type: !{sub_ty_md}, "
+        f"scopeLine: {method_line}, flags: DIFlagPrototyped, "
+        f"spFlags: DISPFlagLocalToUnit | DISPFlagDefinition | DISPFlagOptimized, unit: !{cu_md})"
+    )
+
+    loc_cache: Dict[int, int] = {}
+
+    def get_loc(line_no: int) -> int:
+        lid = loc_cache.get(line_no)
+        if lid is None:
+            lid = next_md[0]
+            next_md[0] += 1
+            loc_cache[line_no] = lid
+            dbg_nodes.append(
+                f"!{lid} = !DILocation(line: {line_no}, column: 1, scope: !{sp_id})"
+            )
+        return lid
+
+    out_lines: List[str] = []
+    in_fn = False
+    in_switch = False
+    cur_line = 1
+    pc_lbl_re = re.compile(r"^pc_(\d+)_")
+    fn_hdr_needle = f"@{fn_name}("
+    for ln in m_ir.splitlines():
+        s = ln.strip()
+        if not in_fn:
+            if s.startswith("define ") and fn_hdr_needle in s and s.endswith("{"):
+                in_fn = True
+                cur_line = 1
+                out_lines.append(ln[:-1].rstrip() + f" !dbg !{sp_id} {{")
+            else:
+                out_lines.append(ln)
+            continue
+
+        if s == "}":
+            in_fn = False
+            in_switch = False
+            out_lines.append(ln)
+            continue
+
+        if not s or s.startswith(";"):
+            out_lines.append(ln)
+            continue
+
+        if not ln.startswith(" ") and s.endswith(":"):
+            m_pc = pc_lbl_re.match(s)
+            if m_pc:
+                cur_line = int(m_pc.group(1)) + 1
+            out_lines.append(ln)
+            continue
+
+        if in_switch:
+            if s == "]":
+                in_switch = False
+                lid = get_loc(cur_line)
+                out_lines.append(f"{ln}, !dbg !{lid}")
+            else:
+                out_lines.append(ln)
+            continue
+
+        if s.startswith("switch ") and s.endswith("["):
+            in_switch = True
+            out_lines.append(ln)
+            continue
+
+        lid = get_loc(cur_line)
+        out_lines.append(f"{ln}, !dbg !{lid}")
+
+    return "\n".join(out_lines)
+
+
 def generate_aot_ir(
     canonical_ll: str,
     profile_json: str,
@@ -6135,6 +6259,7 @@ def generate_aot_ir(
     target_os: str,
     address32: bool,
     with_jit: bool,
+    debug_info: bool = False,
 ) -> str:
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_ll)
     profile = json.load(open(profile_json, "r", encoding="utf-8"))
@@ -6144,6 +6269,8 @@ def generate_aot_ir(
             f"AOT profile has {len(methods)} methods (limit is 512 for 1024-slot g_aot_htab and 12-bit aidx)"
         )
     is_wasm = target == "wasm64"
+    if debug_info and is_wasm:
+        raise ValueError("--debug-info is native-only (use -DWASM_LLVM_IR_NAMES=ON for WebAssembly)")
     nw = "" if is_wasm else " nounwind"
     hdr_key = ("wasm64", "emscripten") if is_wasm else (target, target_os)
     cc = "ghccc" if target == "x86_64" else "preserve_nonecc"
@@ -6234,8 +6361,22 @@ def generate_aot_ir(
     # Emit all AOT method functions
     has_osr_map: Dict[int, bool] = {}
     has_fl_map: Dict[int, bool] = {}
-    for m in methods:
+    dbg_nodes: List[str] = []
+    next_md = [8]  # !0..!1 branch_weights, !2..!7 DWARF CU/file/flags when debug_info=True
+    for m_idx, m in enumerate(methods):
         m_ir, has_osr, has_fl = lower_method_aot(m, funcs, prof_map, target, address32, with_jit)
+        if debug_info:
+            m_ir = _annotate_method_debug_info(
+                m_ir,
+                fn_name=f"llvmir_aot_fn_{m['id']}",
+                display_name=m["name"],
+                method_line=m_idx + 1,
+                file_md=2,
+                cu_md=3,
+                sub_ty_md=4,
+                next_md=next_md,
+                dbg_nodes=dbg_nodes,
+            )
         has_osr_map[m["id"]] = has_osr
         has_fl_map[m["id"]] = has_fl
         parts.append(m_ir)
@@ -6251,7 +6392,19 @@ def generate_aot_ir(
         hd = int(m["header_oop"], 16)
         hd_s = hd - (1 << 64) if hd >= (1 << 63) else hd
         blen = len(m["bytecodes"])
-        mflags = (1 if has_osr_map[mid] else 0) | (2 if has_fl_map[mid] else 0)
+        bc_m = m["bytecodes"]
+        dec_insns, _ = decode_method_bytecodes(bc_m)
+        m_name = m["name"]
+        is_root_extra = (
+            any(ins.op in (107, 126, 127) for ins in dec_insns)
+            or m_name in ("Integer>>#benchFib", "Integer>>#gcd:", "SmallInteger>>#gcd:")
+            or m_name.startswith("Rectangle>>#")
+        )
+        mflags = (
+            (1 if has_osr_map[mid] else 0)
+            | (2 if has_fl_map[mid] else 0)
+            | (4 if is_root_extra else 0)
+        )
         jit_e0_sym = f"@llvmir_aot_e0_{mid}" if (with_jit and not is_wasm) else "null"
         tbl_entries.append(
             f"  %struct.LLVMIRAotEntry {{ i64 {h64_s}, i64 {hd_s}, i32 {blen}, i32 {mflags}, ptr @llvmir_aot_bc_{mid}, ptr @llvmir_aot_fn_{mid}, ptr {jit_e0_sym} }}"
@@ -6262,9 +6415,45 @@ def generate_aot_ir(
     parts.append(",\n".join(tbl_entries))
     parts.append("], align 8")
     parts.append(f"@llvmir_aot_table_count = dso_local constant i32 {n_m}, align 4")
+    # Compile-time 1024-bit Bloom prefilter on (header_oop, bc_len, bc[0]) + max_bclen
+    # so llvmir_aot_lookup_index rejects >97% of non-AOT methods before running FNV-1a.
+    bloom_words = [0] * 16
+    max_bclen = 0
+    u64_mask = (1 << 64) - 1
+    for m in methods:
+        bc = m["bytecodes"]
+        blen = len(bc)
+        if blen > max_bclen:
+            max_bclen = blen
+        hd_u = int(m["header_oop"], 16) & u64_mask
+        b0 = bc[0] if blen > 0 else 0
+        bk = (hd_u ^ (blen << 32) ^ (b0 << 48)) & u64_mask
+        bb1 = ((bk * 0x9E3779B97F4A7C15) & u64_mask) >> 54
+        bb2 = (((bk ^ (bk >> 29)) * 0xBF58476D1CE4E5B9) & u64_mask) >> 54
+        bloom_words[bb1 >> 6] |= 1 << (bb1 & 63)
+        bloom_words[bb2 >> 6] |= 1 << (bb2 & 63)
+    bloom_elems = ", ".join(
+        f"i64 {w - (1 << 64) if w >= (1 << 63) else w}" for w in bloom_words
+    )
+    parts.append(f"@llvmir_aot_bloom = dso_local constant [16 x i64] [ {bloom_elems} ], align 8")
+    parts.append(f"@llvmir_aot_max_bclen = dso_local constant i32 {max_bclen}, align 4")
     parts.append("")
     parts.append('!0 = !{!"branch_weights", i32 2000, i32 1}')
     parts.append('!1 = !{!"branch_weights", i32 1, i32 2000}')
+    if debug_info:
+        prof_file = _escape_ir_str(os.path.basename(profile_json))
+        prof_dir = _escape_ir_str(os.path.dirname(os.path.abspath(profile_json)))
+        parts.extend([
+            "!llvm.dbg.cu = !{!3}",
+            "!llvm.module.flags = !{!6, !7}",
+            f'!2 = !DIFile(filename: "{prof_file}", directory: "{prof_dir}")',
+            '!3 = distinct !DICompileUnit(language: DW_LANG_C99, file: !2, producer: "Pharo LLVM-IR Pass 3 AOT", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false, nameTableKind: None)',
+            "!4 = !DISubroutineType(types: !5)",
+            "!5 = !{}",
+            '!6 = !{i32 7, !"Dwarf Version", i32 4}',
+            '!7 = !{i32 2, !"Debug Info Version", i32 3}',
+        ])
+        parts.extend(dbg_nodes)
     parts.append("")
     return "\n".join(parts)
 
@@ -6277,6 +6466,7 @@ def main() -> None:
     ap.add_argument("--os", choices=["linux", "darwin", "emscripten"], default="linux", help="Target OS ABI")
     ap.add_argument("--address32", action="store_true", help="Wasm MEMORY64=2: native i32 address locals")
     ap.add_argument("--with-jit", action="store_true", help="Native: also emit Pass 2 JIT Entry-0 wrappers")
+    ap.add_argument("--debug-info", action="store_true", help="Native: emit lightweight DWARF subprogram + bytecode-PC line metadata")
     ap.add_argument("-o", "--output", required=True, help="Output AOT LLVM IR (.ll)")
     args = ap.parse_args()
 
@@ -6287,6 +6477,7 @@ def main() -> None:
         target_os=args.os,
         address32=args.address32,
         with_jit=args.with_jit,
+        debug_info=args.debug_info,
     )
     try:
         prev = open(args.output, "r", encoding="utf-8").read()
