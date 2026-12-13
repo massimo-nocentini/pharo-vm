@@ -148,25 +148,26 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIdHash), 264);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primFullClosureValueNoCS), 272);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotFastFlags), 280);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, assocClassIdx), 284);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, cleanClosureClassIdx), 288);
 #ifdef LLVM_IR_JIT
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, retMap), 288);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitMethodTable), 296);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch0), 304);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch1), 312);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitOutEntry), 320);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, blockCounters), 328);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseRsp), 336);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseLr), 344);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtClassIdx), 352);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtClassIdx), 356);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtClassIdx), 360);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtPutClassIdx), 364);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtPutClassIdx), 368);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtPutClassIdx), 372);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, eqIdentClasses), 376);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteSymbolEqClassIdx), 384);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArraySizeClassIdx), 388);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, charEqIsIdent), 392);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, retMap), 296);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitMethodTable), 304);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch0), 312);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitScratch1), 320);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitOutEntry), 328);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, blockCounters), 336);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseRsp), 344);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitBaseLr), 352);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtClassIdx), 360);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtClassIdx), 364);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtClassIdx), 368);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtPutClassIdx), 372);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtPutClassIdx), 376);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtPutClassIdx), 380);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, eqIdentClasses), 384);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteSymbolEqClassIdx), 392);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArraySizeClassIdx), 396);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, charEqIsIdent), 400);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPicSlot), 32);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 128);
 LLVMIR_CHECK_IS(sizeof(LLVMIRRetMapEntry), 16);
@@ -177,13 +178,13 @@ LLVMIR_CHECK_IS(sizeof(LLVMIRAotEntry), 48);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, aot_fn), 32);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, jit_e0), 40);
 #ifdef LLVM_IR_JIT
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 400);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 408);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 416);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 408);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 416);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 424);
 #else
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 288);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 296);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 304);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 296);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 304);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 312);
 #endif
 #endif
 
@@ -203,8 +204,35 @@ extern int64_t llvmir_trampoline_run(
 
 static __attribute__((noinline)) sqInt interpretGeneric(sqInt hotEntry, sqInt hotArg);
 
+/* Reflectivity-safe CleanBlockClosure classIndex cache (Pharo 14 & Pharo 15):
+ * CleanBlockClosure shares FullBlockClosure's 4-slot layout (format 196612) and
+ * primitiveFullClosureValue (prim 207) for #value / #value: / #value:value:, but
+ * has its own Spur64 classIndex (!= 38). Verified via read-only MethodDictionary
+ * lookup and cleared on every flushMethodCache / become:. */
+static uint32_t g_clean_closure_cand_ci = 0U;
+static uint32_t g_clean_closure_ci      = 0U;
+static uint32_t g_clean_closure_v2_ok   = 0U;
+static uint64_t g_clean_closure_epoch   = 1ULL;
+static uint64_t g_clean_closure_ver_ep  = 0ULL;
+static uint32_t g_clean_mc_slot_vv      = 0xFFFFFFFFU;
+
+static inline void
+llvmir_clean_closure_invalidate(int clear_cand)
+{
+    g_clean_closure_epoch++;
+    g_clean_closure_ci    = 0U;
+    g_clean_closure_v2_ok = 0U;
+    if (clear_cand) {
+        g_clean_closure_cand_ci = 0U;
+        g_clean_mc_slot_vv      = 0xFFFFFFFFU;
+    }
+}
+
+static void llvmir_refresh_clean_closure_ci(LLVMIRHotState *st);
+
 #ifdef LLVM_IR_AOT
 /* Exported from aot_pass3.o (generated by lower_pass3_aot.py from canonical.ll) */
+typedef int64_t (*LLVMIRAotFn)(LLVMIRHotState *, char *, char *, Oop, uint32_t);
 extern const LLVMIRAotEntry llvmir_aot_table[];
 extern const uint32_t       llvmir_aot_table_count;
 #ifdef __EMSCRIPTEN__
@@ -227,6 +255,7 @@ static uint32_t g_aot_arr_ops_mask = 0U;
 static uint32_t g_aot_mc_slot_vv   = 0xFFFFFFFFU;
 static uint32_t g_aot_mc_slot_ado  = 0xFFFFFFFFU;
 static uint32_t g_aot_mc_slot_akey = 0xFFFFFFFFU;
+static uint32_t g_aot_mc_slot_ispt = 0xFFFFFFFFU;
 static uint64_t g_aot_seen_bloom[1024] __attribute__((aligned(64)));
 static sqInt    g_aot_bloom_scav = -1;
 static sqInt    g_aot_bloom_fgc  = -1;
@@ -295,7 +324,7 @@ llvmir_aot_print_stats(void)
     fprintf(stderr,
         "[LLVM-IR Pass 3 AOT] table=%u matches=%llu first_calls=%llu osr=%llu "
         "prim_stay=%llu prim_bail=%llu(sw=%llu fail=%llu ep=%llu ip=%llu) "
-        "miss_stay=%llu miss_bail=%llu invals=%llu\n",
+        "miss_stay=%llu miss_bail=%llu invals=%llu fast_flags=0x%x clean_ci=%u\n",
         llvmir_aot_table_count,
         (unsigned long long)g_aot_stat_matches,
         (unsigned long long)g_aot_stat_first_calls,
@@ -308,7 +337,9 @@ llvmir_aot_print_stats(void)
         (unsigned long long)g_aot_stat_prim_bail_ip,
         (unsigned long long)g_aot_stat_miss_stays,
         (unsigned long long)g_aot_stat_miss_bails,
-        (unsigned long long)g_aot_stat_invals);
+        (unsigned long long)g_aot_stat_invals,
+        (unsigned int)g_aot_fast_flags,
+        (unsigned int)g_clean_closure_ci);
     fflush(stderr);
 }
 
@@ -428,6 +459,7 @@ llvmir_aot_invalidate_all(void)
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     g_aot_epoch++;
     llvmir_aot_clear_fast_flags();
+    llvmir_clean_closure_invalidate(0);
     g_aot_stat_invals++;
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + 7]) {
@@ -466,6 +498,7 @@ llvmir_aot_flush_method(sqInt methodOop)
      * Use the NewSpace Bloom filter ONLY to skip the O(MethodCacheSize) methodCache scan. */
     g_aot_epoch++;
     llvmir_aot_clear_fast_flags();
+    llvmir_clean_closure_invalidate(0);
     g_aot_stat_invals++;
     usqInt mu = (usqInt)methodOop;
     if (mu >= GIV(memoryMap)->newSpaceStart && mu < GIV(memoryMap)->newSpaceEnd) {
@@ -493,6 +526,7 @@ llvmir_aot_flush_selector(void)
 {
     g_aot_epoch++;
     llvmir_aot_clear_fast_flags();
+    llvmir_clean_closure_invalidate(0);
     g_aot_stat_invals++;
 }
 
@@ -590,6 +624,9 @@ static uint64_t           g_jit_prof_exec_method = 0;
 static uint64_t           g_jit_prof_call_prim = 0;
 static uint64_t           g_jit_prof_call_prim_quick = 0;
 static uint64_t           g_jit_prof_return_miss = 0;
+static uint64_t           g_jit_prof_rm_no_jm    = 0;
+static uint64_t           g_jit_prof_rm_no_pc    = 0;
+static uint64_t           g_jit_prof_rm_healed   = 0;
 
 static void  llvmir_jit_prof_record_prim(Oop sel, Oop callee_m, sqIntptr_t pf, uint32_t nargs, int from_pic);
 static void  llvmir_jit_prof_record_pic_cat(int cat);
@@ -766,7 +803,6 @@ llvmir_compute_point_header(void)
     return (2ULL << SPUR_NUM_SLOTS_SHIFT) | ((uint64_t)fmt << SPUR_FORMAT_SHIFT) | (uint64_t)ci;
 }
 
-#ifdef LLVM_IR_AOT
 static inline int
 llvmir_aot_sym_eq(Oop sym, const char *s, size_t n)
 {
@@ -856,6 +892,113 @@ llvmir_aot_method_prim_idx(Oop m)
     return (uint32_t)bc[1] | ((uint32_t)bc[2] << 8);
 }
 
+static int
+llvmir_class_is_full_closure_layout(uint32_t class_idx)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (class_idx == 0U || class_idx == SPUR_CLASS_FULL_CLOSURE_IDX || class_idx >= 0x400000U) return 0;
+    Oop cls = (Oop)classOrNilAtIndex((sqInt)class_idx);
+    if (cls == 0 || !OOP_IS_PTR(cls) || cls == (Oop)GIV(nilObj)) return 0;
+    uint32_t ch = *(uint32_t *)(uintptr_t)cls;
+    if ((ch & 0x3FFFF7U) == 0U) return 0;
+    uint32_t cfmt = (ch >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (cfmt > 5U) return 0;
+    uint8_t cns = *(uint8_t *)((char *)(uintptr_t)cls + 7);
+    if (cns < 3U) return 0;
+    Oop fmt_oop = *(Oop *)((char *)(uintptr_t)cls + 8U + InstanceSpecificationIndex * 8U);
+    if (!OOP_IS_SMI(fmt_oop)) return 0;
+    /* Exact match to FullBlockClosure: instSpec == 3 (indexable pointers) && instSize == 4 -> 196612 */
+    int64_t fmt_val = fmt_oop >> 3;
+    return ((fmt_val >> 16) == 3 && (fmt_val & 0xFFFF) == 4);
+}
+
+static void
+llvmir_refresh_clean_closure_ci(LLVMIRHotState *st)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (g_clean_closure_ver_ep == g_clean_closure_epoch) {
+        if (st) st->cleanClosureClassIdx = g_clean_closure_ci;
+        return;
+    }
+    if (!GIV(specialObjectsOop) || !GIV(nilObj)) {
+        if (st) st->cleanClosureClassIdx = 0U;
+        return;
+    }
+    Oop spls = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8U + SpecialSelectors * 8U));
+    if (!OOP_IS_PTR(spls)) {
+        if (st) st->cleanClosureClassIdx = 0U;
+        return;
+    }
+    g_clean_closure_ver_ep = g_clean_closure_epoch;
+    g_clean_closure_ci     = 0U;
+    g_clean_closure_v2_ok  = 0U;
+    uint32_t cand = g_clean_closure_cand_ci;
+    if (cand != 0U && llvmir_class_is_full_closure_layout(cand)) {
+        Oop sel_v0 = *(Oop *)((char *)(uintptr_t)spls + 8U + 25U * 16U);
+        Oop sel_v1 = *(Oop *)((char *)(uintptr_t)spls + 8U + 26U * 16U);
+        if (llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(cand, sel_v0)) == 207U
+            && llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(cand, sel_v1)) == 207U) {
+            g_clean_closure_ci = cand;
+            /* Check #value:value: if selector symbol is cached in methodCache */
+            uint32_t vv_slot = g_clean_mc_slot_vv;
+#ifdef LLVM_IR_AOT
+            if (vv_slot >= (uint32_t)MethodCacheSize) vv_slot = g_aot_mc_slot_vv;
+#endif
+            if (vv_slot < (uint32_t)MethodCacheSize) {
+                Oop sel_vv = (Oop)GIV(methodCache)[vv_slot + MethodCacheSelector];
+                if (sel_vv != 0 && llvmir_aot_sym_eq(sel_vv, "value:value:", 12)
+                    && llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(cand, sel_vv)) == 207U) {
+                    g_clean_closure_v2_ok = 1U;
+                }
+            }
+        }
+    }
+    if (cand != 0U && g_clean_closure_ci == 0U) {
+        /* Candidate failed verification (e.g., ConstantBlockClosure or user subclass):
+         * clear candidate so a subsequent real CleanBlockClosure can still be discovered! */
+        g_clean_closure_cand_ci = 0U;
+    }
+    if (st) st->cleanClosureClassIdx = g_clean_closure_ci;
+}
+
+static void
+llvmir_clean_closure_on_mc_fill(sqIntptr_t *e, usqInt m)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqIntptr_t pf = e[MethodCachePrimFunction];
+    if (pf != (sqIntptr_t)primitiveFullClosureValue) return;
+    if (OOP_IS_PTR((Oop)m)
+        && m >= GIV(memoryMap)->newSpaceStart
+        && m < GIV(memoryMap)->newSpaceEnd) {
+        return;
+    }
+    uint32_t cls = (uint32_t)e[MethodCacheClass];
+    if (cls == 0U || cls == SPUR_CLASS_FULL_CLOSURE_IDX || cls >= 0x400000U) return;
+    if (g_clean_closure_cand_ci == 0U) {
+        if (!llvmir_class_is_full_closure_layout(cls)) return;
+        g_clean_closure_cand_ci = cls;
+        g_clean_closure_ver_ep = 0ULL;
+    }
+    if (cls != g_clean_closure_cand_ci) return;
+    uint32_t *w = (uint32_t *)e;
+    uint32_t na = (w[12] >> 8) & 255U;
+    Oop sel = (Oop)e[MethodCacheSelector];
+    if (na == 2U && llvmir_aot_sym_eq(sel, "value:value:", 12)) {
+        g_clean_mc_slot_vv = (uint32_t)(e - GIV(methodCache));
+        if (g_clean_closure_ci == cls && !g_clean_closure_v2_ok) {
+            g_clean_closure_v2_ok = 1U;
+#ifdef LLVM_IR_AOT
+            g_aot_fast_flags |= 128U;
+#endif
+        }
+    }
+    if (g_clean_closure_ver_ep != g_clean_closure_epoch) {
+        llvmir_refresh_clean_closure_ci(NULL);
+    }
+}
+
+#ifdef LLVM_IR_AOT
+
 static inline int
 llvmir_aot_class_name_eq(Oop cls, const char *name, size_t n)
 {
@@ -928,17 +1071,42 @@ llvmir_aot_refresh_fast_flags(void)
             }
         }
     }
-    /* Re-populate non-special-selector flags in O(1) using the 3 cached methodCache slots
-     * (never linearly scan all 4,096 entries during OpalCompiler flushes!). */
-    uint32_t slots[3] = { g_aot_mc_slot_vv, g_aot_mc_slot_ado, g_aot_mc_slot_akey };
-    for (int k = 0; k < 3; k++) {
+    /* Re-populate non-special-selector flags in O(1) using the 4 cached methodCache slots
+     * (only falling back to a single methodCache scan if a probe collision evicted one of them!). */
+    uint32_t slots[4] = { g_aot_mc_slot_vv, g_aot_mc_slot_ado, g_aot_mc_slot_akey, g_aot_mc_slot_ispt };
+    static const uint32_t slot_bits[4] = { 4U, 16U, 32U, 256U };
+    int need_rescan = 0;
+    for (int k = 0; k < 4; k++) {
         uint32_t idx = slots[k];
         if (idx < (uint32_t)MethodCacheSize) {
             sqIntptr_t *e = &GIV(methodCache)[idx];
             if (e[MethodCacheSelector] != 0) {
                 llvmir_aot_record_fast_class(e, (usqInt)e[MethodCacheMethod]);
             }
+            if ((g_aot_fast_flags & slot_bits[k]) == 0U) {
+                need_rescan = 1;
+            }
         }
+    }
+    if (need_rescan) {
+        for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+            sqIntptr_t *e = &GIV(methodCache)[i];
+            if (e[MethodCacheSelector] == 0) continue;
+            sqIntptr_t pf = e[MethodCachePrimFunction];
+            if (pf == 264 || pf == 257 || pf == 0 || pf == (sqIntptr_t)primitiveFullClosureValue) {
+                llvmir_aot_record_fast_class(e, (usqInt)e[MethodCacheMethod]);
+            }
+        }
+        /* Clear any cached slot whose entry was genuinely flushed/evicted so subsequent
+         * OpalCompiler flushes stay O(1) instead of rescanning methodCache! */
+        if ((g_aot_fast_flags & 4U) == 0U)   g_aot_mc_slot_vv   = 0xFFFFFFFFU;
+        if ((g_aot_fast_flags & 16U) == 0U)  g_aot_mc_slot_ado  = 0xFFFFFFFFU;
+        if ((g_aot_fast_flags & 32U) == 0U)  g_aot_mc_slot_akey = 0xFFFFFFFFU;
+        if ((g_aot_fast_flags & 256U) == 0U) g_aot_mc_slot_ispt = 0xFFFFFFFFU;
+    }
+    llvmir_refresh_clean_closure_ci(NULL);
+    if (g_clean_closure_ci != 0U && g_clean_closure_v2_ok) {
+        g_aot_fast_flags |= 128U;
     }
 }
 
@@ -970,6 +1138,11 @@ llvmir_aot_record_fast_class(sqIntptr_t *e, usqInt m)
         else if (na == 2U && llvmir_aot_sym_eq(sel, "value:value:", 12)) {
             g_aot_fast_flags |= 4U;
             g_aot_mc_slot_vv = (uint32_t)(e - GIV(methodCache));
+            if (g_clean_closure_ci != 0U && !g_clean_closure_v2_ok
+                && llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(g_clean_closure_ci, sel)) == 207U) {
+                g_clean_closure_v2_ok = 1U;
+                g_aot_fast_flags |= 128U;
+            }
         }
         return;
     }
@@ -1008,6 +1181,20 @@ llvmir_aot_record_fast_class(sqIntptr_t *e, usqInt m)
                 if (memcmp((const uint8_t *)(uintptr_t)m + bcs, exp_do, 27) == 0) {
                     g_aot_fast_flags |= 8U;
                 }
+            }
+        }
+        return;
+    }
+    if (pf == 257 && llvmir_aot_sym_eq(sel, "isPoint", 7)) {
+        uint64_t phdr = llvmir_compute_point_header();
+        uint32_t pt_ci = (uint32_t)phdr & SPUR_CLASS_INDEX_MASK;
+        if (phdr != 0ULL && cls == pt_ci) {
+            Oop sel_x = *(Oop *)((char *)(uintptr_t)spls + 8U + 30U * 16U);
+            Oop sel_y = *(Oop *)((char *)(uintptr_t)spls + 8U + 31U * 16U);
+            if (llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(pt_ci, sel_x)) == 264U
+                && llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(pt_ci, sel_y)) == 265U) {
+                g_aot_fast_flags |= 256U;
+                g_aot_mc_slot_ispt = (uint32_t)(e - GIV(methodCache));
             }
         }
         return;
@@ -1188,12 +1375,14 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
     llvmir_jit_mark_seen((Oop)m);
     llvmir_jit_record_fast_class(e, (usqInt)m);
 #endif
+    llvmir_clean_closure_on_mc_fill(e, (usqInt)m);
 }
 
 static __attribute__((noinline)) void
 llvmirRefillMethodCache(void)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    llvmir_clean_closure_invalidate(1);
     sqInt i;
     for (i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheSelector] && GIV(methodCache)[i + MethodCacheMethod]) {
@@ -1255,6 +1444,7 @@ llvmir_sync_hot_state(LLVMIRHotState *st)
     st->aotFastFlags      = 0U;
     st->assocClassIdx     = 0xFFFFFFFFU;
 #endif
+    llvmir_refresh_clean_closure_ci(st);
 #ifdef LLVM_IR_JIT
     st->retMap                 = g_jit_ret_map;
     st->jitMethodTable         = g_jit_mtbl;
@@ -1293,6 +1483,7 @@ llvmir_write_out_state(LLVMIRHotState *st, int ip_delta)
     st->aotFastFlags        = g_aot_fast_flags;
     st->assocClassIdx       = g_aot_assoc_ci;
 #endif
+    llvmir_refresh_clean_closure_ci(st);
 #endif
     st->out_ip     = GIV(instructionPointer) + ip_delta;
     st->out_sp     = GIV(stackPointer);
@@ -1627,6 +1818,74 @@ fallback_send: {
         goto fallback_generic;
     }
     Oop sel = *(Oop *)((char *)(uintptr_t)st->specialSelectorsOop + 8 + (size_t)(op - 96U) * 16U);
+#ifdef LLVM_IR_AOT
+    /* Direct Pass 3 AOT dispatch for non-SMI arithmetic/comparison methods (e.g. Point>>#+, #-):
+     * avoids interpretGeneric + Pass 1 bytecode overhead on every call! */
+    if (class_tag != 0U) {
+        uint32_t h = LLVMIR_MCHASH((uint32_t)sel, class_tag);
+        sqIntptr_t *mc_hit = NULL;
+        for (int p = 0; p < 3; p++) {
+            uint32_t off = (h >> p) & MethodCacheMask;
+            sqIntptr_t *e = &GIV(methodCache)[off];
+            if ((Oop)e[MethodCacheSelector] == sel && (uint32_t)e[MethodCacheClass] == class_tag) {
+                mc_hit = e;
+                break;
+            }
+        }
+        if (mc_hit && mc_hit[MethodCachePrimFunction] == 0 && mc_hit[7] != 0) {
+            uint32_t *w = (uint32_t *)mc_hit;
+            uint32_t nn = w[11];
+            uint32_t mc_na = (w[12] >> 8) & 255U;
+            if (nn < 254U && mc_na == 1U) {
+                LLVMIRAotFn fn = NULL;
+#ifdef LLVM_IR_JIT
+                if ((w[13] & 0x80000000U) != 0U) {
+                    uint32_t aidx = w[13] & 0xFFFU;
+                    if (aidx < llvmir_aot_table_count) {
+                        fn = (LLVMIRAotFn)llvmir_aot_table[aidx].aot_fn;
+                    }
+                }
+#else
+                fn = (LLVMIRAotFn)mc_hit[7];
+#endif
+                if (fn != NULL && arg_sp - 48 - (uintptr_t)nn * 8U >= GIV(stackLimit)) {
+                    Oop callee_m = (Oop)mc_hit[MethodCacheMethod];
+                    Oop nil_v = (Oop)GIV(nilObj);
+                    char *sp1 = arg_sp - 48;
+                    *(char **)(sp1 + 40) = arg_ip;
+                    *(char **)(sp1 + 32) = arg_fp;
+                    *(Oop   *)(sp1 + 24) = callee_m;
+                    *(Oop   *)(sp1 + 16) = nil_v;
+                    *(uint64_t *)(sp1 + 8) = (uint64_t)(1U | (1U << 8));
+                    *(Oop   *)(sp1 +  0) = r;
+                    char *sp2 = sp1;
+                    for (uint32_t k = 0; k < nn; k++) {
+                        sp2 -= 8;
+                        *(Oop *)sp2 = nil_v;
+                    }
+                    char *new_fp = sp1 + 32;
+                    if (g_aot_fast_flags_epoch != g_aot_epoch) {
+                        llvmir_aot_refresh_fast_flags();
+                    }
+                    st->aotFastFlags = g_aot_fast_flags;
+                    st->assocClassIdx = g_aot_assoc_ci;
+                    st->cleanClosureClassIdx = g_clean_closure_ci;
+                    int64_t ares = fn(st, sp2, new_fp, callee_m, 0);
+                    if (ares != 7) {
+                        st->out_ip     = arg_ip + 1;
+                        st->out_sp     = arg_sp + 16;
+                        st->out_fp     = arg_fp;
+                        st->out_method = arg_method;
+                        st->out_tos    = (Oop)ares;
+                        return 1;
+                    }
+                    /* Bailout: callee wrote its out_* state; let Pass 1 continue! */
+                    return 0;
+                }
+            }
+        }
+    }
+#endif
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
     GIV(stackPointer)       = arg_sp;
@@ -1814,6 +2073,7 @@ llvmir_rt_aot_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *
             llvmir_aot_refresh_fast_flags();
             st->aotFastFlags = g_aot_fast_flags;
             st->assocClassIdx = g_aot_assoc_ci;
+            llvmir_refresh_clean_closure_ci(st);
         }
 #else
         st->specialSelectorsOop = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8 + SpecialSelectors * 8));
@@ -1821,6 +2081,7 @@ llvmir_rt_aot_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *
         llvmir_aot_refresh_fast_flags();
         st->aotFastFlags = g_aot_fast_flags;
         st->assocClassIdx = g_aot_assoc_ci;
+        st->cleanClosureClassIdx = g_clean_closure_ci;
 #endif
         return 1;
     }
@@ -1920,7 +2181,6 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
  *   1 = inline primitive OR newly-cached AOT callee succeeded without epoch invalidation
  *       (result in st->out_tos, caller stays in AOT!)
  *   0 = bail out to Pass 1 with st->out_* set (may also set st->aotOutEntry for 1st-call AOT!) */
-typedef int64_t (*LLVMIRAotFn)(LLVMIRHotState *, char *, char *, Oop, uint32_t);
 
 int32_t
 llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method,
@@ -1957,6 +2217,7 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
             llvmir_aot_refresh_fast_flags();
             st->aotFastFlags = g_aot_fast_flags;
             st->assocClassIdx = g_aot_assoc_ci;
+            llvmir_refresh_clean_closure_ci(st);
         }
 #else
         st->specialSelectorsOop = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8 + SpecialSelectors * 8));
@@ -1964,6 +2225,7 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
         llvmir_aot_refresh_fast_flags();
         st->aotFastFlags = g_aot_fast_flags;
         st->assocClassIdx = g_aot_assoc_ci;
+        st->cleanClosureClassIdx = g_clean_closure_ci;
 #endif
         st->out_tos = *(Oop *)savedSP;
         g_aot_stat_miss_stays++;

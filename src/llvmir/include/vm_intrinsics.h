@@ -81,8 +81,10 @@ extern Oop vm_branch_if_true(Oop cond, int32_t delta, uint32_t byte_len);
 extern Oop vm_branch_if_false(Oop cond, int32_t delta, uint32_t byte_len);
 extern Oop vm_cmp_branch_or_push(uint32_t cond_bool, uint32_t byte_len);
 
-/* Fast pushOne + add fusion peek (returns 1 iff in TOS=1 state and next byte is 96) */
-extern uint32_t vm_try_fuse_push_one_add(void);
+/* Fast Pass 1 peephole intrinsics (folded to 0 in Pass 2 static stitcher) */
+extern uint32_t vm_try_fuse_push_one_add(void); /* returns 96 (+) or 97 (-) iff State 1 & next byte matches */
+extern uint32_t vm_peek_next_op(void);          /* unsigned byte at ip[1] in Pass 1; 0 in Pass 2 */
+extern uint32_t vm_has_tos(void);               /* 1 iff TOS is cached in register (State 1), else 0 */
 
 /* Message sends & closure activation (flush stack, dispatch via methodCache) */
 extern Oop vm_send_selector(Oop selector, uint32_t nargs, uint32_t byte_len);

@@ -164,25 +164,26 @@ OFF_PRIM_IDHASH  = 264
 OFF_PRIM_FCL_NOCS = 272
 OFF_AOT_FAST_FLAGS = 280
 OFF_ASSOC_CI     = 284
+OFF_CLEAN_CL_CI  = 288
 # Pass 2 Copy-and-Patch JIT fields (only emitted when --jit is passed)
-OFF_RETMAP       = 288
-OFF_JIT_MTBL     = 296
-OFF_JIT_SCR0     = 304
-OFF_JIT_SCR1     = 312
-OFF_JIT_OUTENT   = 320
-OFF_BLK_CNTS     = 328
-OFF_JIT_BASERSP  = 336
-OFF_JIT_BASELR   = 344
-OFF_ARR_AT_CI    = 352
-OFF_BSTR_AT_CI   = 356
-OFF_BARR_AT_CI   = 360
-OFF_ARR_AP_CI    = 364
-OFF_BSTR_AP_CI   = 368
-OFF_BARR_AP_CI   = 372
-OFF_EQ_IDENT_TBL = 376
-OFF_BSYM_EQ_CI   = 384
-OFF_BARR_SZ_CI   = 388
-OFF_CHAR_EQ_ID   = 392
+OFF_RETMAP       = 296
+OFF_JIT_MTBL     = 304
+OFF_JIT_SCR0     = 312
+OFF_JIT_SCR1     = 320
+OFF_JIT_OUTENT   = 328
+OFF_BLK_CNTS     = 336
+OFF_JIT_BASERSP  = 344
+OFF_JIT_BASELR   = 352
+OFF_ARR_AT_CI    = 360
+OFF_BSTR_AT_CI   = 364
+OFF_BARR_AT_CI   = 368
+OFF_ARR_AP_CI    = 372
+OFF_BSTR_AP_CI   = 376
+OFF_BARR_AP_CI   = 380
+OFF_EQ_IDENT_TBL = 384
+OFF_BSYM_EQ_CI   = 392
+OFF_BARR_SZ_CI   = 396
+OFF_CHAR_EQ_ID   = 400
 
 TERMINATING_INTRINSICS = {
     "vm_dispatch_next",
@@ -834,13 +835,27 @@ def lower_handler(
                     if has_tos:
                         p1 = tg.next("fip")
                         nb = tg.next("fnb")
-                        eq = tg.next("feq")
+                        eq96 = tg.next("feq96")
+                        eq97 = tg.next("feq97")
+                        hit = tg.next("fhit")
+                        nb32 = tg.next("fnb32")
                         b_lines.append(f"  {p1} = getelementptr inbounds i8, ptr %ip, i64 1")
                         b_lines.append(f"  {nb} = load i8, ptr {p1}, align 1")
-                        b_lines.append(f"  {eq} = icmp eq i8 {nb}, 96")
-                        b_lines.append(f"  {dst} = zext i1 {eq} to i32")
+                        b_lines.append(f"  {eq96} = icmp eq i8 {nb}, 96")
+                        b_lines.append(f"  {eq97} = icmp eq i8 {nb}, 97")
+                        b_lines.append(f"  {hit} = or i1 {eq96}, {eq97}")
+                        b_lines.append(f"  {nb32} = zext i8 {nb} to i32")
+                        b_lines.append(f"  {dst} = select i1 {hit}, i32 {nb32}, i32 0")
                     else:
                         b_lines.append(f"  {dst} = add i32 0, 0")
+                elif name == "vm_peek_next_op":
+                    p1 = tg.next("pip")
+                    nb = tg.next("pnb")
+                    b_lines.append(f"  {p1} = getelementptr inbounds i8, ptr %ip, i64 1")
+                    b_lines.append(f"  {nb} = load i8, ptr {p1}, align 1")
+                    b_lines.append(f"  {dst} = zext i8 {nb} to i32")
+                elif name == "vm_has_tos":
+                    b_lines.append(f"  {dst} = add i32 {1 if has_tos else 0}, 0")
 
                 # ----- Terminating intrinsics -----
                 elif name == "vm_dispatch_next":
@@ -941,15 +956,20 @@ def lower_handler(
                     terminated = True
                 elif name == "vm_cmp_branch_or_push":
                     cond32 = args[0]
+                    blen_s = args[1]
+                    cmp_ip = "%ip"
+                    if blen_s != "1":
+                        cmp_ip = tg.next("cmpip")
+                        b_lines.append(f"  {cmp_ip} = getelementptr inbounds i8, ptr %ip, i64 {int(blen_s) - 1}")
                     is_t = tg.next("cmpt")
                     l_t = tg.label("ct")
                     l_f = tg.label("cf")
                     b_lines.append(f"  {is_t} = icmp ne i32 {cond32}, 0")
                     b_lines.append(f"  br i1 {is_t}, label %{l_t}, label %{l_f}")
                     b_lines.append(f"{l_t}:")
-                    emit_tail_call(b_lines, tg, "@llvmir_cmp_true", "%ip", cur_sp, "%fp", "poison", "%method")
+                    emit_tail_call(b_lines, tg, "@llvmir_cmp_true", cmp_ip, cur_sp, "%fp", "poison", "%method")
                     b_lines.append(f"{l_f}:")
-                    emit_tail_call(b_lines, tg, "@llvmir_cmp_false", "%ip", cur_sp, "%fp", "poison", "%method")
+                    emit_tail_call(b_lines, tg, "@llvmir_cmp_false", cmp_ip, cur_sp, "%fp", "poison", "%method")
                     terminated = True
                 elif name == "vm_send_selector":
                     sel_v, nargs_s, blen_s = args[0], args[1], args[2]
@@ -1777,8 +1797,11 @@ fail_send:
   %sel_off = select i1 %is1, i64 424, i64 408
   %selp = getelementptr inbounds i8, ptr %splp, i64 %sel_off
   %sel = load i64, ptr %selp, align 8
+  %fs_h = load i32, ptr %rptr, align 4
+  %fs_ci = and i32 %fs_h, 4194303
+  %fs_ci64 = zext i32 %fs_ci to i64
   %p_ct = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
-  store i64 38, ptr %p_ct, align 8
+  store i64 %fs_ci64, ptr %p_ct, align 8
   %rs = musttail call ghccc i64 @llvmir_thunk_send_miss(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %sel, i64 %method)
   ret i64 %rs
 }}
@@ -1792,7 +1815,11 @@ chk_cls:
   %rp = inttoptr i64 %rcvr to ptr
   %h = load i32, ptr %rp, align 4
   %ci = and i32 %h, 4194303
-  %is_fcl = icmp eq i32 %ci, 38
+  %is_fcl0 = icmp eq i32 %ci, 38
+  %p_ccl = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}
+  %ccl = load i32, ptr %p_ccl, align 4
+  %is_ccl = icmp eq i32 %ci, %ccl
+  %is_fcl = or i1 %is_fcl0, %is_ccl
   br i1 %is_fcl, label %go_fcl, label %send_val, !prof !0
 go_fcl:
   %p_acp = getelementptr inbounds i8, ptr %vm, i64 {OFF_ARGC_P}
@@ -1820,7 +1847,11 @@ chk_cls:
   %rp = inttoptr i64 %rcvr to ptr
   %h = load i32, ptr %rp, align 4
   %ci = and i32 %h, 4194303
-  %is_fcl = icmp eq i32 %ci, 38
+  %is_fcl0 = icmp eq i32 %ci, 38
+  %p_ccl = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}
+  %ccl = load i32, ptr %p_ccl, align 4
+  %is_ccl = icmp eq i32 %ci, %ccl
+  %is_fcl = or i1 %is_fcl0, %is_ccl
   br i1 %is_fcl, label %go_fcl, label %send_val, !prof !0
 go_fcl:
   %p_acp = getelementptr inbounds i8, ptr %vm, i64 {OFF_ARGC_P}
@@ -1869,7 +1900,12 @@ have_rtag:
   %p_fcl = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
   %fcl = load i64, ptr %p_fcl, align 8
   %is_fcl_p = icmp eq i64 %pf, %fcl
-  %is_fcl_c = icmp eq i64 %rtag, 38
+  %is_fcl_c0 = icmp eq i64 %rtag, 38
+  %p_ccl = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}
+  %ccl32 = load i32, ptr %p_ccl, align 4
+  %ccl64 = zext i32 %ccl32 to i64
+  %is_ccl_c = icmp eq i64 %rtag, %ccl64
+  %is_fcl_c = or i1 %is_fcl_c0, %is_ccl_c
   %is_fcl = and i1 %is_fcl_p, %is_fcl_c
   br i1 %is_fcl, label %do_fcl, label %chk_class
 do_fcl:
@@ -2697,6 +2733,15 @@ go_jit:
   %rj = musttail call ghccc i64 %rpc(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
   ret i64 %rj
 go_p1:
+  %bc = load i8, ptr %ip, align 1
+  %bi = zext i8 %bc to i64
+  %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi
+  %fn = load ptr, ptr %sl, align 8
+  %r1 = musttail call ghccc i64 %fn(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  ret i64 %r1
+}}
+
+define dso_local ghccc i64 @llvmir_jit_resume_p1_s1(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
   %bc = load i8, ptr %ip, align 1
   %bi = zext i8 %bc to i64
   %sl = getelementptr inbounds [256 x ptr], ptr @vm_dispatch_s1, i64 0, i64 %bi
@@ -5289,7 +5334,12 @@ chk_blk:
   %p_pblk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
   %pblk = load i64, ptr %p_pblk, align 8
   %is_pblk = icmp eq i64 %pf, %pblk
-  %is_fcl = icmp eq i64 %ctag, 38
+  %is_fcl0 = icmp eq i64 %ctag, 38
+  %p_ccl = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}
+  %ccl32 = load i32, ptr %p_ccl, align 4
+  %ccl64 = zext i32 %ccl32 to i64
+  %is_ccl = icmp eq i64 %ctag, %ccl64
+  %is_fcl = or i1 %is_fcl0, %is_ccl
   %is_blk = and i1 %is_pblk, %is_fcl
   br i1 %is_blk, label %go_blk, label %chk_blknocs
 go_blk:
@@ -5366,7 +5416,12 @@ chk_blk:
   %p_pblk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
   %pblk = load i64, ptr %p_pblk, align 8
   %is_pblk = icmp eq i64 %pf, %pblk
-  %is_fcl = icmp eq i64 %ctag, 38
+  %is_fcl0 = icmp eq i64 %ctag, 38
+  %p_ccl = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}
+  %ccl32 = load i32, ptr %p_ccl, align 4
+  %ccl64 = zext i32 %ccl32 to i64
+  %is_ccl = icmp eq i64 %ctag, %ccl64
+  %is_fcl = or i1 %is_fcl0, %is_ccl
   %is_blk = and i1 %is_pblk, %is_fcl
   br i1 %is_blk, label %go_blk, label %chk_mkpt
 go_blk:
@@ -5425,7 +5480,12 @@ chk_blk:
   %p_pblk = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}
   %pblk = load i64, ptr %p_pblk, align 8
   %is_pblk = icmp eq i64 %pf, %pblk
-  %is_fcl = icmp eq i64 %ctag, 38
+  %is_fcl0 = icmp eq i64 %ctag, 38
+  %p_ccl = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}
+  %ccl32 = load i32, ptr %p_ccl, align 4
+  %ccl64 = zext i32 %ccl32 to i64
+  %is_ccl = icmp eq i64 %ctag, %ccl64
+  %is_fcl = or i1 %is_fcl0, %is_ccl
   %is_blk = and i1 %is_pblk, %is_fcl
   br i1 %is_blk, label %go_blk, label %chk_iap
 go_blk:
@@ -5678,8 +5738,8 @@ bail:
 
 def transform_shared_runtime_for_aot(ir: str, jit: bool) -> str:
     """Wire 1st-call AOT interception inside @llvmir_thunk_send_miss AND OSR inside @llvmir_thunk_events."""
-    off_aot = 400 if jit else 288
-    off_pc = 416 if jit else 304
+    off_aot = 408 if jit else 296
+    off_pc = 424 if jit else 312
     old_tail = """  %p_m = getelementptr inbounds i8, ptr %vm, i64 216
   %nm = load i64, ptr %p_m, align 8
   %bc = load i8, ptr %nip, align 1
@@ -5753,6 +5813,7 @@ def generate_pass1_ir(
 
     parts: List[str] = [
         f"; Generated by src/llvmir/tools/lower_pass1.py (Pass 1: native {arch}/{target_os} {cc} + musttail + TOS=0/1)",
+        'source_filename = "llvmir_pass1.ll"',
         f'target datalayout = "{datalayout}"',
         f'target triple = "{triple}"',
         "",
@@ -5883,6 +5944,7 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
         # on the C stack (or in x30) during any C/GC/Pass1/arena-flush execution!
         wrapped_fns = list(JIT_EXPORTED_SHARED_FNS) + [
             "llvmir_jit_thunk_return_miss",
+            "llvmir_jit_resume_p1_s1",
             "llvmir_jit_callee_tierup_stub",
             "llvmir_send_0",
             "llvmir_send_1",

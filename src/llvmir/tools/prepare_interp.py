@@ -315,7 +315,7 @@ def main() -> None:
         btxt = rewrite_in(
             btxt,
             "if (_theBecomeEffectsFlags != 0) {",
-            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_jit_flush_all();",
+            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_jit_flush_all();",
             1,
             "JIT postBecomeAction hook",
         )
@@ -405,7 +405,7 @@ def main() -> None:
         btxt = rewrite_in(
             btxt,
             "if (_theBecomeEffectsFlags != 0) {",
-            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_aot_invalidate_all();",
+            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_aot_invalidate_all();",
             1,
             "AOT postBecomeAction hook",
         )
@@ -463,6 +463,51 @@ def main() -> None:
             "AOT voidVMStateForSnapshot hook",
         )
         tail = tail[:vi] + vtxt + tail[vj:]
+    else:
+        # Pure Pass 1 (Native or WebAssembly): keep CleanBlockClosure classIndex cache Reflectivity-safe!
+        tail = hook_flush_method_cache(tail, "llvmir_clean_closure_invalidate(0);", "")
+        tail = rewrite_in(
+            tail,
+            "/* end flushMethodCacheForMethod: */",
+            "llvmir_clean_closure_invalidate(0);\n\t/* end flushMethodCacheForMethod: */",
+            1,
+            "Pass1 flushMethodCacheForMethod hook",
+        )
+        sel_fn = "\nprimitiveFlushCacheBySelector(void)\n{"
+        if tail.count(sel_fn) != 1:
+            fail("primitiveFlushCacheBySelector not found")
+        si = tail.index(sel_fn)
+        sj = tail.index("\n}\n", si)
+        tail = tail[:sj] + "\n\tllvmir_clean_closure_invalidate(0);" + tail[sj:]
+        become_fn = "\npostBecomeAction(sqInt _theBecomeEffectsFlags)\n{"
+        if tail.count(become_fn) != 1:
+            fail("postBecomeAction not found")
+        bi = tail.index(become_fn)
+        bj = tail.index("\n}\n", bi)
+        btxt = tail[bi:bj]
+        btxt = rewrite_in(
+            btxt,
+            "if (_theBecomeEffectsFlags != 0) {",
+            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);",
+            1,
+            "Pass1 postBecomeAction hook",
+        )
+        tail = tail[:bi] + btxt + tail[bj:]
+        void_fn = "\nvoidVMStateForSnapshotFlushingExternalPrimitivesIf("
+        if tail.count(void_fn) != 1:
+            fail("voidVMStateForSnapshotFlushingExternalPrimitivesIf not found")
+        vi = tail.index(void_fn)
+        vj = tail.index("\n}\n", vi)
+        vtxt = tail[vi:vj]
+        vtxt = rewrite_in(
+            vtxt,
+            "_activeContext = divorceAllFrames();",
+            "_activeContext = divorceAllFrames();\n\tllvmir_clean_closure_invalidate(1);",
+            1,
+            "Pass1 voidVMStateForSnapshot hook",
+        )
+        tail = tail[:vi] + vtxt + tail[vj:]
+
 
     # 3. Include runtime_bridge.inc immediately before interpretGeneric()
     bridge_inc = f'#include "{bridge_dir}/runtime_bridge.inc"\n'

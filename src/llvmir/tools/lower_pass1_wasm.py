@@ -43,6 +43,7 @@ from lower_pass1 import (
     CALL_VOID_RE,
     CanonicalFunc,
     OFF_AC,
+    OFF_CLEAN_CL_CI,
     OFF_FALSE,
     OFF_FREE_START_P,
     OFF_HIDDEN_ROOTS,
@@ -953,11 +954,22 @@ def emit_wasm_interpreter(
                     elif name == "vm_try_fuse_push_one_add":
                         if has_tos:
                             nb = addr_ld(b_lines, tg, "i8", "%ip", 1, 1)
-                            eq = tg.next("feq")
-                            b_lines.append(f"  {eq} = icmp eq i8 {nb}, 96")
-                            b_lines.append(f"  {dst} = zext i1 {eq} to i32")
+                            eq96 = tg.next("feq96")
+                            eq97 = tg.next("feq97")
+                            hit = tg.next("fhit")
+                            nb32 = tg.next("fnb32")
+                            b_lines.append(f"  {eq96} = icmp eq i8 {nb}, 96")
+                            b_lines.append(f"  {eq97} = icmp eq i8 {nb}, 97")
+                            b_lines.append(f"  {hit} = or i1 {eq96}, {eq97}")
+                            b_lines.append(f"  {nb32} = zext i8 {nb} to i32")
+                            b_lines.append(f"  {dst} = select i1 {hit}, i32 {nb32}, i32 0")
                         else:
                             b_lines.append(f"  {dst} = add i32 0, 0")
+                    elif name == "vm_peek_next_op":
+                        nb = addr_ld(b_lines, tg, "i8", "%ip", 1, 1)
+                        b_lines.append(f"  {dst} = zext i8 {nb} to i32")
+                    elif name == "vm_has_tos":
+                        b_lines.append(f"  {dst} = add i32 {1 if has_tos else 0}, 0")
 
                     # ----- Terminating intrinsics -----
                     elif name == "vm_dispatch_next":
@@ -1072,6 +1084,8 @@ def emit_wasm_interpreter(
                         terminated = True
                     elif name == "vm_cmp_branch_or_push":
                         cond32 = args[0]
+                        blen_i = int(args[1])
+                        cmp_ip = addr_add_const(b_lines, tg, "%ip", blen_i - 1) if blen_i != 1 else "%ip"
                         is_t = tg.next("cmpt")
                         l_t = tg.label("ct")
                         l_f = tg.label("cf")
@@ -1079,11 +1093,11 @@ def emit_wasm_interpreter(
                         b_lines.append(f"  br i1 {is_t}, label %{l_t}, label %{l_f}")
                         b_lines.append(f"{l_t}:")
                         m_cmp_true.branch_from(
-                            b_lines, l_t, ct_ip="%ip", ct_sp=cur_sp, ct_fpb="%fpb", ct_m="%method", ct_tos=cur_tos
+                            b_lines, l_t, ct_ip=cmp_ip, ct_sp=cur_sp, ct_fpb="%fpb", ct_m="%method", ct_tos=cur_tos
                         )
                         b_lines.append(f"{l_f}:")
                         m_cmp_false.branch_from(
-                            b_lines, l_f, cf_ip="%ip", cf_sp=cur_sp, cf_fpb="%fpb", cf_m="%method", cf_tos=cur_tos
+                            b_lines, l_f, cf_ip=cmp_ip, cf_sp=cur_sp, cf_fpb="%fpb", cf_m="%method", cf_tos=cur_tos
                         )
                         cur_exit_lbl = l_f
                         terminated = True
@@ -1135,9 +1149,17 @@ def emit_wasm_interpreter(
                         ra = oop_to_addr(b_lines, tg, rcvr)
                         rh = addr_ld(b_lines, tg, "i32", ra, 0, 4)
                         rci = tg.next("clrci")
+                        is_fcl0 = tg.next("clisfcl0")
+                        p_ccl = tg.next("clpccl")
+                        ccl = tg.next("clccl")
+                        is_ccl = tg.next("clisccl")
                         is_fcl = tg.next("clisfcl")
                         b_lines.append(f"  {rci} = and i32 {rh}, 4194303")
-                        b_lines.append(f"  {is_fcl} = icmp eq i32 {rci}, 38")
+                        b_lines.append(f"  {is_fcl0} = icmp eq i32 {rci}, 38")
+                        b_lines.append(f"  {p_ccl} = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}")
+                        b_lines.append(f"  {ccl} = load i32, ptr {p_ccl}, align 4")
+                        b_lines.append(f"  {is_ccl} = icmp eq i32 {rci}, {ccl}")
+                        b_lines.append(f"  {is_fcl} = or i1 {is_fcl0}, {is_ccl}")
                         b_lines.append(f"  br i1 {is_fcl}, label %{l_go}, label %{l_sd}, !prof !0")
                         b_lines.append(f"{l_go}:")
                         m_closure.branch_from(
@@ -1777,7 +1799,12 @@ def emit_wasm_interpreter(
             f"  %hp_fclp = getelementptr inbounds i8, ptr %vm, i64 {OFF_PRIM_FCL}",
             "  %hp_fcl = load i64, ptr %hp_fclp, align 8",
             f"  %hp_isfcl0 = icmp eq i64 {st_pf}, %hp_fcl",
-            "  %hp_isfcl1 = icmp eq i64 %hp_rtag, 38",
+            "  %hp_isfcl1a = icmp eq i64 %hp_rtag, 38",
+            f"  %hp_cclp = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}",
+            "  %hp_ccl32 = load i32, ptr %hp_cclp, align 4",
+            "  %hp_ccl64 = zext i32 %hp_ccl32 to i64",
+            "  %hp_isfcl1b = icmp eq i64 %hp_rtag, %hp_ccl64",
+            "  %hp_isfcl1 = or i1 %hp_isfcl1a, %hp_isfcl1b",
             "  %hp_isfcl = and i1 %hp_isfcl0, %hp_isfcl1",
             "  br i1 %hp_isfcl, label %hp_do_fcl, label %hp_chk_cls",
             "hp_do_fcl:",
@@ -2455,10 +2482,13 @@ def emit_wasm_interpreter(
         ])
         cl_selp = addr_add_i32(shared_blocks, tg_top, cl_spla, "%cl_soff")
         cl_sel = addr_ld(shared_blocks, tg_top, "i64", cl_selp, 0, 8)
+        cl_fa = oop_to_addr(shared_blocks, tg_top, "%cl_rcvr")
+        cl_fh = addr_ld(shared_blocks, tg_top, "i32", cl_fa, 0, 4)
+        shared_blocks.append(f"  %cl_fci = and i32 {cl_fh}, 4194303")
         m_cold_send_miss.branch_from(
             shared_blocks, "cl_fail_send",
             sm_ip="%cl_ip", sm_sp="%cl_sp", sm_fpb="%cl_fpb", sm_m="%cl_m",
-            sm_sel=cl_sel, sm_tag="38", sm_nargs="%cl_nargs",
+            sm_sel=cl_sel, sm_tag="%cl_fci", sm_nargs="%cl_nargs",
         )
 
     # -----------------------------------------------------------------
@@ -2554,13 +2584,13 @@ def emit_wasm_interpreter(
         cold_blocks.append(f"  call void @llvmir_rt_events(ptr %vm, ptr {pip}, ptr {psp}, ptr {pfp}, i64 %ev_m)")
         if aot:
             cold_blocks.extend([
-                "  %ev_aot_p = getelementptr inbounds i8, ptr %vm, i64 288",
+                "  %ev_aot_p = getelementptr inbounds i8, ptr %vm, i64 296",
                 "  %ev_aot_fn = load ptr, ptr %ev_aot_p, align 8",
                 "  %ev_has_aot = icmp ne ptr %ev_aot_fn, null",
                 "  br i1 %ev_has_aot, label %ev_call_aot, label %ev_rel_p1, !prof !1",
                 "ev_call_aot:",
                 "  store ptr null, ptr %ev_aot_p, align 8",
-                "  %ev_pc_p = getelementptr inbounds i8, ptr %vm, i64 304",
+                "  %ev_pc_p = getelementptr inbounds i8, ptr %vm, i64 312",
                 "  %ev_pc = load i32, ptr %ev_pc_p, align 4",
                 "  %ev_pc1 = add nuw nsw i32 %ev_pc, 1",
                 "  %ev_dpc = shl i32 %ev_pc1, 8",
@@ -2609,7 +2639,7 @@ def emit_wasm_interpreter(
         )
         if aot:
             cold_blocks.extend([
-                "  %sm_aot_p = getelementptr inbounds i8, ptr %vm, i64 288",
+                "  %sm_aot_p = getelementptr inbounds i8, ptr %vm, i64 296",
                 "  %sm_aot_fn = load ptr, ptr %sm_aot_p, align 8",
                 "  %sm_has_aot = icmp ne ptr %sm_aot_fn, null",
                 "  br i1 %sm_has_aot, label %sm_call_aot, label %sm_rel_p1, !prof !1",

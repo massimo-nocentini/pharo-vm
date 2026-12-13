@@ -228,31 +228,33 @@ typedef struct LLVMIRHotState {
     int64_t   primFullClosureValueNoCS; /* 272: &primitiveFullClosureValueNoContextSwitch */
     uint32_t  aotFastFlags;         /* 280: verified AOT fast-path bitmask (cleared on epoch bump) */
     uint32_t  assocClassIdx;        /* 284: verified Association classIndex (0xFFFFFFFF if invalid) */
+    uint32_t  cleanClosureClassIdx; /* 288: verified CleanBlockClosure classIndex (0 if none/invalid) */
+    uint32_t  padCleanClosure;      /* 292 */
 #ifdef LLVM_IR_JIT
     /* Pass 2 Copy-and-Patch Baseline JIT runtime pointers & scratch */
-    LLVMIRRetMapEntry  *retMap;         /* 288 */
-    LLVMIRJitMtblEntry *jitMethodTable; /* 296 */
-    uint64_t            jitScratch0;    /* 304 */
-    void               *jitScratch1;    /* 312 */
-    void               *jitOutEntry;    /* 320 */
-    uint32_t           *blockCounters;  /* 328 */
-    uint64_t            jitBaseRsp;     /* 336: exact VM-CC base stack pointer (rsp/sp) for hardware RSB call/ret */
-    uint64_t            jitBaseLr;      /* 344: AArch64 saved x30 return address into trampoline (unused on x86-64) */
+    LLVMIRRetMapEntry  *retMap;         /* 296 */
+    LLVMIRJitMtblEntry *jitMethodTable; /* 304 */
+    uint64_t            jitScratch0;    /* 312 */
+    void               *jitScratch1;    /* 320 */
+    void               *jitOutEntry;    /* 328 */
+    uint32_t           *blockCounters;  /* 336 */
+    uint64_t            jitBaseRsp;     /* 344: exact VM-CC base stack pointer (rsp/sp) for hardware RSB call/ret */
+    uint64_t            jitBaseLr;      /* 352: AArch64 saved x30 return address into trampoline (unused on x86-64) */
     /* Reflectivity-safe ClassIndex fast-path cache (0xFFFFFFFFU when invalidated!) */
-    uint32_t            arrayAtClassIdx;        /* 352 */
-    uint32_t            byteStringAtClassIdx;   /* 356 */
-    uint32_t            byteArrayAtClassIdx;    /* 360 */
-    uint32_t            arrayAtPutClassIdx;     /* 364 */
-    uint32_t            byteStringAtPutClassIdx;/* 368 */
-    uint32_t            byteArrayAtPutClassIdx; /* 372 */
-    uint32_t           *eqIdentClasses;         /* 376: 256-entry direct-mapped #= -> == classTag table */
-    uint32_t            byteSymbolEqClassIdx;   /* 384: verified ByteSymbol>>= classTag (0xFFFFFFFF if invalid) */
-    uint32_t            byteArraySizeClassIdx;  /* 388: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
-    uint32_t            charEqIsIdent;          /* 392: 1 if Character>>= verified as prim 110 */
-    uint32_t            padFastCls;             /* 396 */
+    uint32_t            arrayAtClassIdx;        /* 360 */
+    uint32_t            byteStringAtClassIdx;   /* 364 */
+    uint32_t            byteArrayAtClassIdx;    /* 368 */
+    uint32_t            arrayAtPutClassIdx;     /* 372 */
+    uint32_t            byteStringAtPutClassIdx;/* 376 */
+    uint32_t            byteArrayAtPutClassIdx; /* 380 */
+    uint32_t           *eqIdentClasses;         /* 384: 256-entry direct-mapped #= -> == classTag table */
+    uint32_t            byteSymbolEqClassIdx;   /* 392: verified ByteSymbol>>= classTag (0xFFFFFFFF if invalid) */
+    uint32_t            byteArraySizeClassIdx;  /* 396: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
+    uint32_t            charEqIsIdent;          /* 400: 1 if Character>>= verified as prim 110 */
+    uint32_t            padFastCls;             /* 404 */
 #endif
 #ifdef LLVM_IR_AOT
-    /* Pass 3 Offline Whole-Method AOT runtime state (288/296/304 without JIT, 400/408/416 with JIT) */
+    /* Pass 3 Offline Whole-Method AOT runtime state (296/304/312 without JIT, 408/416/424 with JIT) */
     void               *aotOutEntry;
     uint64_t           *aotEpochPtr;
     uint32_t            aotOutPc;

@@ -58,6 +58,7 @@ extern void llvmir_thunk_events(void);
 extern void llvmir_thunk_return(void);
 extern void llvmir_thunk_caller_return(void);
 extern void llvmir_jit_thunk_return_miss(void);
+extern void llvmir_jit_resume_p1_s1(void);
 extern void llvmir_jit_thunk_pic_miss(void);
 extern void llvmir_jit_callee_tierup_stub(void);
 extern void llvmir_send_0(void);
@@ -395,12 +396,15 @@ llvmir_jit_print_stats(void)
         (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_C_PRIM],
         (unsigned long long)g_jit_prof_pic_cat[LLVMIR_PCAT_MC_MISS]);
     fprintf(stderr,
-        "  [PROF] rt_calls: send_miss=%llu exec_method=%llu call_prim=%llu (quick=%llu) return_miss=%llu\n",
+        "  [PROF] rt_calls: send_miss=%llu exec_method=%llu call_prim=%llu (quick=%llu) return_miss=%llu (no_jm=%llu no_pc=%llu healed=%llu)\n",
         (unsigned long long)g_jit_prof_send_miss,
         (unsigned long long)g_jit_prof_exec_method,
         (unsigned long long)g_jit_prof_call_prim,
         (unsigned long long)g_jit_prof_call_prim_quick,
-        (unsigned long long)g_jit_prof_return_miss);
+        (unsigned long long)g_jit_prof_return_miss,
+        (unsigned long long)g_jit_prof_rm_no_jm,
+        (unsigned long long)g_jit_prof_rm_no_pc,
+        (unsigned long long)g_jit_prof_rm_healed);
     if (g_jit_prof_prim_cnt > 0) {
         qsort(g_jit_prof_prims, g_jit_prof_prim_cnt, sizeof(LLVMIRProfPrimEntry), llvmir_cmp_prof_prim);
         fprintf(stderr, "  [PROF] Top 25 (selector, primIdx, nargs) hitting pic_miss / call_prim:\n");
@@ -707,6 +711,7 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     llvmir_jit_invalidate_fast_classes();
+    llvmir_clean_closure_invalidate(0);
 #ifdef LLVM_IR_AOT
     if (!g_jit_code_base) {
         if (bump_aot_epoch) {
@@ -772,6 +777,7 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     if (always_inval_fc) {
         llvmir_jit_invalidate_fast_classes();
+    llvmir_clean_closure_invalidate(0);
     }
 #ifdef LLVM_IR_AOT
     g_aot_epoch++;
@@ -848,6 +854,7 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     }
     if (found && !always_inval_fc) {
         llvmir_jit_invalidate_fast_classes();
+    llvmir_clean_closure_invalidate(0);
     }
 }
 
@@ -884,6 +891,7 @@ llvmir_jit_flush_selector(sqInt selectorOop)
 {
     (void)selectorOop;
     llvmir_jit_invalidate_fast_classes();
+    llvmir_clean_closure_invalidate(0);
 #ifdef LLVM_IR_AOT
     g_aot_epoch++;
     llvmir_aot_clear_fast_flags();
@@ -1192,158 +1200,11 @@ typedef struct {
     uint32_t cold_off;       /* offset in cold tail from code_dst */
 } LLVMIRJitInsn;
 
-static uint16_t
-llvmir_cold_companion(uint16_t stencil_id, uint8_t in_tos)
+static inline uint16_t
+llvmir_cold_companion(uint16_t stencil_id)
 {
-    switch (stencil_id) {
-    case ST_STENCIL_SEND_PIC_0_S0:
-    case ST_STENCIL_SEND_PIC_0_S1:
-    case ST_STENCIL_SEND_PIC_0_SMI_S1:     return ST_STENCIL_SEND_PIC_0_COLD;
-    case ST_STENCIL_SEND_PIC_1_S0:
-    case ST_STENCIL_SEND_PIC_1_S1:         return ST_STENCIL_SEND_PIC_1_COLD;
-    case ST_STENCIL_SEND_PIC_2_S0:
-    case ST_STENCIL_SEND_PIC_2_S1:         return ST_STENCIL_SEND_PIC_2_COLD;
-    case ST_STENCIL_SEND_PIC_N_S0:
-    case ST_STENCIL_SEND_PIC_N_S1:         return ST_STENCIL_SEND_PIC_N_COLD;
-    case ST_STENCIL_SEND_PIC_SPECIAL_0_S0:
-    case ST_STENCIL_SEND_PIC_SPECIAL_0_S1: return ST_STENCIL_SEND_PIC_SPECIAL_0_COLD;
-    case ST_STENCIL_SEND_PIC_SPECIAL_1_S0:
-    case ST_STENCIL_SEND_PIC_SPECIAL_1_S1: return ST_STENCIL_SEND_PIC_SPECIAL_1_COLD;
-    case ST_STENCIL_SEND_PIC_SPECIAL_2_S0:
-    case ST_STENCIL_SEND_PIC_SPECIAL_2_S1: return ST_STENCIL_SEND_PIC_SPECIAL_2_COLD;
-    case ST_STENCIL_SEND_ADD_FAST_S1:      return ST_STENCIL_SEND_ADD_COLD_S1;
-    case ST_STENCIL_SEND_SUB_FAST_S1:      return ST_STENCIL_SEND_SUB_COLD_S1;
-    case ST_STENCIL_SEND_MUL_FAST_S1:      return ST_STENCIL_SEND_MUL_COLD_S1;
-    case ST_STENCIL_SEND_AT_FAST_S1:       return ST_STENCIL_SEND_AT_COLD_S1;
-    case ST_STENCIL_SEND_AT_PUT_FAST_S1:   return ST_STENCIL_SEND_AT_PUT_COLD_S1;
-    case ST_STENCIL_SEND_AT_PUT_POP_FAST_S1:
-        return ST_STENCIL_SEND_AT_PUT_POP_COLD_S1;
-    case ST_STENCIL_SEND_SIZE_FAST_S0:     return ST_STENCIL_SEND_SIZE_COLD_S0;
-    case ST_STENCIL_SEND_SIZE_FAST_S1:     return ST_STENCIL_SEND_SIZE_COLD_S1;
-    case ST_STENCIL_RETURN_RCVR_NA0_S0:
-    case ST_STENCIL_RETURN_RCVR_NA0_S1:
-    case ST_STENCIL_RETURN_TRUE_NA0_S0:
-    case ST_STENCIL_RETURN_TRUE_NA0_S1:
-    case ST_STENCIL_RETURN_FALSE_NA0_S0:
-    case ST_STENCIL_RETURN_FALSE_NA0_S1:
-    case ST_STENCIL_RETURN_NIL_NA0_S0:
-    case ST_STENCIL_RETURN_NIL_NA0_S1:
-    case ST_STENCIL_RETURN_TOP_NA0_S0:
-        return ST_STENCIL_JIT_RETURN_SLOW_NA0;
-    case ST_STENCIL_RETURN_TOP_NA0_S1:
-        return ST_STENCIL_JIT_RETURN_SLOW_S1_NA0;
-    case ST_STENCIL_RETURN_RCVR_NA1_S0:
-    case ST_STENCIL_RETURN_RCVR_NA1_S1:
-    case ST_STENCIL_RETURN_TRUE_NA1_S0:
-    case ST_STENCIL_RETURN_TRUE_NA1_S1:
-    case ST_STENCIL_RETURN_FALSE_NA1_S0:
-    case ST_STENCIL_RETURN_FALSE_NA1_S1:
-    case ST_STENCIL_RETURN_NIL_NA1_S0:
-    case ST_STENCIL_RETURN_NIL_NA1_S1:
-    case ST_STENCIL_RETURN_TOP_NA1_S0:
-        return ST_STENCIL_JIT_RETURN_SLOW_NA1;
-    case ST_STENCIL_RETURN_TOP_NA1_S1:
-        return ST_STENCIL_JIT_RETURN_SLOW_S1_NA1;
-    case ST_STENCIL_RETURN_RCVR_NA2_S0:
-    case ST_STENCIL_RETURN_RCVR_NA2_S1:
-    case ST_STENCIL_RETURN_TRUE_NA2_S0:
-    case ST_STENCIL_RETURN_TRUE_NA2_S1:
-    case ST_STENCIL_RETURN_FALSE_NA2_S0:
-    case ST_STENCIL_RETURN_FALSE_NA2_S1:
-    case ST_STENCIL_RETURN_NIL_NA2_S0:
-    case ST_STENCIL_RETURN_NIL_NA2_S1:
-    case ST_STENCIL_RETURN_TOP_NA2_S0:
-        return ST_STENCIL_JIT_RETURN_SLOW_NA2;
-    case ST_STENCIL_RETURN_TOP_NA2_S1:
-        return ST_STENCIL_JIT_RETURN_SLOW_S1_NA2;
-    case ST_STENCIL_RETURN_RCVR_NAN_S0:
-    case ST_STENCIL_RETURN_RCVR_NAN_S1:
-    case ST_STENCIL_RETURN_TRUE_NAN_S0:
-    case ST_STENCIL_RETURN_TRUE_NAN_S1:
-    case ST_STENCIL_RETURN_FALSE_NAN_S0:
-    case ST_STENCIL_RETURN_FALSE_NAN_S1:
-    case ST_STENCIL_RETURN_NIL_NAN_S0:
-    case ST_STENCIL_RETURN_NIL_NAN_S1:
-    case ST_STENCIL_RETURN_TOP_NAN_S0:
-        return ST_STENCIL_JIT_RETURN_SLOW_NAN;
-    case ST_STENCIL_RETURN_TOP_NAN_S1:
-        return ST_STENCIL_JIT_RETURN_SLOW_S1_NAN;
-    case ST_STENCIL_RETURN_NIL_BLOCK_NA0_S0:
-    case ST_STENCIL_RETURN_NIL_BLOCK_NA0_S1:
-    case ST_STENCIL_RETURN_TOP_BLOCK_NA0_S0:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NA0;
-    case ST_STENCIL_RETURN_TOP_BLOCK_NA0_S1:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NA0;
-    case ST_STENCIL_RETURN_NIL_BLOCK_NA1_S0:
-    case ST_STENCIL_RETURN_NIL_BLOCK_NA1_S1:
-    case ST_STENCIL_RETURN_TOP_BLOCK_NA1_S0:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NA1;
-    case ST_STENCIL_RETURN_TOP_BLOCK_NA1_S1:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NA1;
-    case ST_STENCIL_RETURN_NIL_BLOCK_NA2_S0:
-    case ST_STENCIL_RETURN_NIL_BLOCK_NA2_S1:
-    case ST_STENCIL_RETURN_TOP_BLOCK_NA2_S0:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NA2;
-    case ST_STENCIL_RETURN_TOP_BLOCK_NA2_S1:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NA2;
-    case ST_STENCIL_RETURN_NIL_BLOCK_NAN_S0:
-    case ST_STENCIL_RETURN_NIL_BLOCK_NAN_S1:
-    case ST_STENCIL_RETURN_TOP_BLOCK_NAN_S0:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_NAN;
-    case ST_STENCIL_RETURN_TOP_BLOCK_NAN_S1:
-        return ST_STENCIL_JIT_RETURN_BLOCK_SLOW_S1_NAN;
-    case ST_STENCIL_FUSED_ADD_TEMP_S1:
-        return ST_STENCIL_FUSED_ADD_TEMP_COLD_S1;
-    case ST_STENCIL_FUSED_SUB_TEMP_S1:
-        return ST_STENCIL_FUSED_SUB_TEMP_COLD_S1;
-    case ST_STENCIL_FUSED_LE_TEMP_JFALSE_S1:
-        return ST_STENCIL_FUSED_LE_TEMP_JFALSE_COLD_S1;
-    case ST_STENCIL_FUSED_LT_TEMP_JFALSE_S1:
-        return ST_STENCIL_FUSED_LT_TEMP_JFALSE_COLD_S1;
-    case ST_STENCIL_FUSED_ADD_TEMPS_STORE_S0:
-        return ST_STENCIL_FUSED_ADD_TEMPS_STORE_COLD_S0;
-    case ST_STENCIL_SEND_EQ_FAST_S0:
-        return ST_STENCIL_SEND_EQ_COLD_S0;
-    case ST_STENCIL_SEND_EQ_FAST_S1:
-        return ST_STENCIL_SEND_EQ_COLD_S1;
-    case ST_STENCIL_FUSED_EQ_JFALSE_FAST_S0:
-        return ST_STENCIL_FUSED_EQ_JFALSE_COLD_S0;
-    case ST_STENCIL_FUSED_EQ_JFALSE_FAST_S1:
-        return ST_STENCIL_FUSED_EQ_JFALSE_COLD_S1;
-    case ST_STENCIL_FUSED_EQ_JTRUE_FAST_S0:
-        return ST_STENCIL_FUSED_EQ_JTRUE_COLD_S0;
-    case ST_STENCIL_FUSED_EQ_JTRUE_FAST_S1:
-        return ST_STENCIL_FUSED_EQ_JTRUE_COLD_S1;
-    case ST_STENCIL_SEND_NE_FAST_S0:
-        return ST_STENCIL_SEND_NE_COLD_S0;
-    case ST_STENCIL_SEND_NE_FAST_S1:
-        return ST_STENCIL_SEND_NE_COLD_S1;
-    case ST_STENCIL_FUSED_NE_JFALSE_FAST_S0:
-        return ST_STENCIL_FUSED_NE_JFALSE_COLD_S0;
-    case ST_STENCIL_FUSED_NE_JFALSE_FAST_S1:
-        return ST_STENCIL_FUSED_NE_JFALSE_COLD_S1;
-    case ST_STENCIL_FUSED_NE_JTRUE_FAST_S0:
-        return ST_STENCIL_FUSED_NE_JTRUE_COLD_S0;
-    case ST_STENCIL_FUSED_NE_JTRUE_FAST_S1:
-        return ST_STENCIL_FUSED_NE_JTRUE_COLD_S1;
-    case ST_STENCIL_FUSED_ADD_ONE_S0:
-    case ST_STENCIL_FUSED_ADD_ONE_S1:
-    case ST_STENCIL_FUSED_SUB_ONE_S0:
-    case ST_STENCIL_FUSED_SUB_ONE_S1:
-    case ST_STENCIL_FUSED_SUB_TWO_S0:
-    case ST_STENCIL_FUSED_SUB_TWO_S1:
-    case ST_STENCIL_FUSED_ADD_IMM_S0:
-    case ST_STENCIL_FUSED_ADD_IMM_S1:
-    case ST_STENCIL_FUSED_LT_IMM_JFALSE_S0:
-    case ST_STENCIL_FUSED_LT_IMM_JFALSE_S1:
-    case ST_STENCIL_FUSED_LE_IMM_JFALSE_S0:
-    case ST_STENCIL_FUSED_LE_IMM_JFALSE_S1:
-    case ST_STENCIL_FUSED_ADD1_TEMP_STORE_S0:
-    case ST_STENCIL_FUSED_SUB1_TEMP_STORE_S0:
-        return in_tos ? ST_STENCIL_JIT_COLD_FALLBACK_S1 : ST_STENCIL_JIT_COLD_FALLBACK_S0;
-    default:
-        return 0xFFFFU;
-    }
+    if (stencil_id >= ST_COUNT) return 0xFFFFU;
+    return llvmir_stencils[stencil_id].cold_companion;
 }
 
 static void
@@ -1673,6 +1534,143 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
     /* ---------------------------------------------------------------------
      * 1. Hot Superinstruction Fusion (never merges across a jump target!)
      * --------------------------------------------------------------------- */
+
+    /* 1.0a Dead pushNil + pop elision (0 bytes!), pushNil + ==/~~ + cond jump,
+     *      and push{Rcvr,True,False,Nil} + returnTop / returnTopBlock elisions! */
+    if (op == 79U && pc + 1U < bc_len && !is_target[pc + 1U]) {
+        uint8_t op2 = bc[pc + 1U];
+        if (op2 == 216U) {
+            ins->byte_len = 2U;
+            ins->out_tos = in_tos;
+            ins->stencil_id = in_tos ? ST_STENCIL_EXT_NOP_S1 : ST_STENCIL_EXT_NOP_S0;
+            return 1;
+        }
+        if (op2 == 94U) {
+            ins->byte_len = 2U;
+            ins->is_return = 1U;
+            ins->out_tos = 0U;
+            ins->stencil_id = llvmir_stencil_return(93U, num_args, in_tos);
+            return 1;
+        }
+        if ((op2 == 118U || op2 == 120U) && pc + 2U < bc_len && !is_target[pc + 2U]) {
+            uint32_t jlen = 0; int32_t jdelta = 0;
+            int jkind = llvmir_decode_cond_jump(bc, bc_len, pc + 2U, &jlen, &jdelta);
+            if (jkind != 0) {
+                int32_t tgt = (int32_t)(pc + 2U + jlen) + jdelta;
+                if (tgt >= 0 && (uint32_t)tgt < bc_len) {
+                    int want_jtrue = ((op2 == 118U) == (jkind == 2));
+                    ins->byte_len = (uint16_t)(2U + jlen);
+                    ins->target_pc = (uint16_t)tgt;
+                    ins->has_target = 1U;
+                    ins->out_tos = 0U;
+                    ins->stencil_id = want_jtrue
+                        ? (in_tos ? ST_STENCIL_FUSED_IS_NIL_JTRUE_S1 : ST_STENCIL_FUSED_IS_NIL_JTRUE_S0)
+                        : (in_tos ? ST_STENCIL_FUSED_IS_NIL_JFALSE_S1 : ST_STENCIL_FUSED_IS_NIL_JFALSE_S0);
+                    return 1;
+                }
+            }
+        }
+    }
+    if (op == 83U && pc + 3U < bc_len && !is_target[pc + 1U] && !is_target[pc + 2U] && !is_target[pc + 3U]
+        && bc[pc + 1U] == 79U && (bc[pc + 2U] == 118U || bc[pc + 2U] == 120U)) {
+        uint32_t jlen = 0; int32_t jdelta = 0;
+        int jkind = llvmir_decode_cond_jump(bc, bc_len, pc + 3U, &jlen, &jdelta);
+        if (jkind != 0) {
+            int32_t tgt = (int32_t)(pc + 3U + jlen) + jdelta;
+            if (tgt >= 0 && (uint32_t)tgt < bc_len) {
+                int want_jtrue = ((bc[pc + 2U] == 118U) == (jkind == 2));
+                ins->byte_len = (uint16_t)(3U + jlen);
+                ins->target_pc = (uint16_t)tgt;
+                ins->has_target = 1U;
+                ins->out_tos = 0U;
+                ins->stencil_id = want_jtrue
+                    ? (in_tos ? ST_STENCIL_FUSED_DUP_IS_NIL_JTRUE_S1 : ST_STENCIL_FUSED_DUP_IS_NIL_JTRUE_S0)
+                    : (in_tos ? ST_STENCIL_FUSED_DUP_IS_NIL_JFALSE_S1 : ST_STENCIL_FUSED_DUP_IS_NIL_JFALSE_S0);
+                return 1;
+            }
+        }
+    }
+    if (op >= 76U && op <= 79U && pc + 1U < bc_len && !is_target[pc + 1U] && bc[pc + 1U] == 92U) {
+        uint8_t ret_op = (uint8_t)(88U + (op - 76U));
+        ins->byte_len = 2U;
+        ins->is_return = 1U;
+        ins->out_tos = 0U;
+        ins->stencil_id = is_block
+            ? llvmir_stencil_return_nlr(ret_op, in_tos)
+            : llvmir_stencil_return(ret_op, num_args, in_tos);
+        return 1;
+    }
+
+    /* 1.0b Fused pushIvar + returnTop (method return, State 0) */
+    if (in_tos == 0U && !is_block && op <= 15U && pc + 1U < bc_len && !is_target[pc + 1U] && bc[pc + 1U] == 92U) {
+        ins->byte_len = 2U;
+        ins->is_return = 1U;
+        ins->out_tos = 0U;
+        ins->imm0 = (int32_t)(SPUR_BASE_HEADER_SIZE + (int64_t)op * 8);
+        if (num_args == 0U)      ins->stencil_id = ST_STENCIL_FUSED_PUSH_IVAR_RET_TOP_NA0_S0;
+        else if (num_args == 1U) ins->stencil_id = ST_STENCIL_FUSED_PUSH_IVAR_RET_TOP_NA1_S0;
+        else if (num_args == 2U) ins->stencil_id = ST_STENCIL_FUSED_PUSH_IVAR_RET_TOP_NA2_S0;
+        else                     ins->stencil_id = ST_STENCIL_FUSED_PUSH_IVAR_RET_TOP_NAN_S0;
+        return 1;
+    }
+
+    /* 1.0c Fused pushRcvr + send_0 (skip PC 0 so Entry-1 skip_push_rcvr keeps %r14 live!) */
+    if (op == 76U && (pc > 0U || is_target[0]) && pc + 1U < bc_len && !is_target[pc + 1U]) {
+        uint8_t op2 = bc[pc + 1U];
+        if (op2 >= 128U && op2 <= 143U) {
+            ins->byte_len = 2U; ins->out_tos = 1U; ins->is_send = 1U; ins->uses_pic = 1U;
+            ins->lit_off = 16U + (uint32_t)(op2 - 128U) * 8U;
+            ins->stencil_id = in_tos ? ST_STENCIL_FUSED_PUSH_RCVR_SEND_PIC_0_S1 : ST_STENCIL_FUSED_PUSH_RCVR_SEND_PIC_0_S0;
+            return 1;
+        }
+        if (op2 == 234U && pc + 2U < bc_len && (bc[pc + 2U] & 7U) == 0U) {
+            uint32_t lidx = (uint32_t)(bc[pc + 2U] >> 3);
+            if (lidx < num_lits) {
+                ins->byte_len = 3U; ins->out_tos = 1U; ins->is_send = 1U; ins->uses_pic = 1U;
+                ins->lit_off = 16U + lidx * 8U;
+                ins->stencil_id = in_tos ? ST_STENCIL_FUSED_PUSH_RCVR_SEND_PIC_0_S1 : ST_STENCIL_FUSED_PUSH_RCVR_SEND_PIC_0_S0;
+                return 1;
+            }
+        }
+    }
+
+    /* 1.0d Fused pushTemp + returnTop (State 0, !is_block) & pushTemp + send_0 (State 0/1) */
+    if ((op >= 64U && op <= 75U) || (op == 229U && pc + 1U < bc_len)) {
+        uint32_t tlen = (op == 229U) ? 2U : 1U;
+        uint32_t tidx = (op == 229U) ? (uint32_t)bc[pc + 1U] : (uint32_t)(op - 64U);
+        uint32_t p2 = pc + tlen;
+        if (p2 < bc_len && !is_target[p2]) {
+            uint8_t op2 = bc[p2];
+            if (in_tos == 0U && !is_block && op2 == 92U) {
+                ins->byte_len = (uint16_t)(tlen + 1U);
+                ins->is_return = 1U;
+                ins->out_tos = 0U;
+                ins->imm0 = llvmir_temp_fp_off(tidx, num_args);
+                if (num_args == 0U)      ins->stencil_id = ST_STENCIL_FUSED_PUSH_TEMP_RET_TOP_NA0_S0;
+                else if (num_args == 1U) ins->stencil_id = ST_STENCIL_FUSED_PUSH_TEMP_RET_TOP_NA1_S0;
+                else if (num_args == 2U) ins->stencil_id = ST_STENCIL_FUSED_PUSH_TEMP_RET_TOP_NA2_S0;
+                else                     ins->stencil_id = ST_STENCIL_FUSED_PUSH_TEMP_RET_TOP_NAN_S0;
+                return 1;
+            }
+            if (op2 >= 128U && op2 <= 143U) {
+                ins->byte_len = (uint16_t)(tlen + 1U); ins->out_tos = 1U; ins->is_send = 1U; ins->uses_pic = 1U;
+                ins->imm0 = llvmir_temp_fp_off(tidx, num_args);
+                ins->lit_off = 16U + (uint32_t)(op2 - 128U) * 8U;
+                ins->stencil_id = in_tos ? ST_STENCIL_FUSED_PUSH_TEMP_SEND_PIC_0_S1 : ST_STENCIL_FUSED_PUSH_TEMP_SEND_PIC_0_S0;
+                return 1;
+            }
+            if (op2 == 234U && p2 + 1U < bc_len && (bc[p2 + 1U] & 7U) == 0U) {
+                uint32_t lidx = (uint32_t)(bc[p2 + 1U] >> 3);
+                if (lidx < num_lits) {
+                    ins->byte_len = (uint16_t)(tlen + 2U); ins->out_tos = 1U; ins->is_send = 1U; ins->uses_pic = 1U;
+                    ins->imm0 = llvmir_temp_fp_off(tidx, num_args);
+                    ins->lit_off = 16U + lidx * 8U;
+                    ins->stencil_id = in_tos ? ST_STENCIL_FUSED_PUSH_TEMP_SEND_PIC_0_S1 : ST_STENCIL_FUSED_PUSH_TEMP_SEND_PIC_0_S0;
+                    return 1;
+                }
+            }
+        }
+    }
 
     /* 1.0 State-0 temp update fusion (`dst := src +/- 1`, `a := a + b`) */
     if (in_tos == 0U && ((op >= 64U && op <= 75U) || (op == 229U && pc + 1U < bc_len))) {
@@ -2134,6 +2132,12 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
             ins->stencil_id = in_tos ? ST_STENCIL_PUSH_SMI_IMM_S1 : ST_STENCIL_PUSH_SMI_IMM_S0;
             return 1;
         }
+        if (pc + 3U < bc_len && (bc[pc + 2U] == 234U || bc[pc + 2U] == 235U)) {
+            /* Rare extB + send/superSend: cold-fallback this single op instead of declining the whole method! */
+            ins->byte_len = 4; ins->out_tos = 0; ins->is_cold_fallback = 1;
+            ins->stencil_id = in_tos ? ST_STENCIL_JIT_COLD_FALLBACK_S1 : ST_STENCIL_JIT_COLD_FALLBACK_S0;
+            return 1;
+        }
         return 0; /* Multi-extB or rare extended op: let Pass 1 run this method */
 
     case 226: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_IVAR_U8_S1 : ST_STENCIL_PUSH_IVAR_U8_S0; return 1;
@@ -2377,6 +2381,17 @@ llvmir_jit_compile_method(Oop m)
     LLVMIRJitMethod *existing = llvmir_jit_find_method(m);
     if (existing) return existing;
 
+#ifdef LLVM_IR_AOT
+    /* Keep fast-loop Pass 3 AOT methods (flags bit 1: to:do:, do:, inject:into:,
+     * associationsDo:, keysAndValuesDo:, collect:) pinned on AOT in Hybrid mode! */
+    {
+        int32_t aidx = llvmir_aot_lookup_index(m);
+        if (aidx >= 0 && (llvmir_aot_table[aidx].flags & 2U) != 0U) {
+            return NULL;
+        }
+    }
+#endif
+
     if (g_jit_arena_disabled) return NULL;
     llvmir_jit_init_arena();
     if (!g_jit_code_base) return NULL;
@@ -2441,7 +2456,7 @@ llvmir_jit_compile_method(Oop m)
                 pc += 4U;
                 continue;
             }
-            if (op2 == 232U) {
+            if (op2 == 232U || op2 == 234U || op2 == 235U) {
                 pc += 4U;
                 continue;
             }
@@ -2556,7 +2571,9 @@ llvmir_jit_compile_method(Oop m)
     uint32_t num_nils = (num_temps > num_args) ? (num_temps - num_args) : 0U;
     uint16_t pro_st_id = llvmir_stencil_prologue(num_args, num_nils);
     const LLVMIRStencilDesc *pro_sd = &llvmir_stencils[pro_st_id];
-    const LLVMIRStencilDesc *pro_cold_sd = &llvmir_stencils[ST_STENCIL_JIT_PROLOGUE_COLD];
+    uint16_t pro_cold_id = pro_sd->cold_companion;
+    if (pro_cold_id >= ST_COUNT) { g_jit_stat_declined++; return NULL; }
+    const LLVMIRStencilDesc *pro_cold_sd = &llvmir_stencils[pro_cold_id];
     uint32_t pro_size = pro_sd->size;
     uint32_t pro_cold_size = pro_cold_sd->size;
 
@@ -2638,7 +2655,7 @@ llvmir_jit_compile_method(Oop m)
         if (ins->uses_pic) {
             ins->pic_idx = num_pics++;
         }
-        ins->cold_stencil_id = llvmir_cold_companion(ins->stencil_id, ins->in_tos);
+        ins->cold_stencil_id = llvmir_cold_companion(ins->stencil_id);
 
         const LLVMIRStencilDesc *sd = &llvmir_stencils[ins->stencil_id];
         /* Intel Skylake/Cascade Lake 32-byte JCC erratum mitigation: emit minimal
@@ -2754,7 +2771,7 @@ llvmir_jit_compile_method(Oop m)
         pro_ins.imm0     = (int32_t)(1U | (num_args << 8));
         pro_ins.imm1     = (int32_t)num_nils;
         pro_ins.code_end = skip_push_rcvr ? insns[1].code_off : insns[0].code_off;
-        pro_ins.cold_stencil_id = ST_STENCIL_JIT_PROLOGUE_COLD;
+        pro_ins.cold_stencil_id = pro_cold_id;
         pro_ins.cold_off = pro_cold_off;
         if (!llvmir_patch_stencil(jit_entry, code_dst, pro_sd, &pro_ins, bc_start,
                                   pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)
@@ -2967,18 +2984,31 @@ llvmir_rt_jit_return_miss(LLVMIRHotState *st, char *arg_next_ip, Oop arg_caller_
     (void)st;
     if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_return_miss++;
     LLVMIRJitMethod *jm = llvmir_jit_find_method(arg_caller_method);
-    if (!jm) return NULL;
     char *cip = arg_next_ip - 1;
+    if (!jm) {
+        if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_rm_no_jm++;
+        /* Negative-cache OldSpace non-JIT callers in ReturnMap so subsequent returns
+         * jump straight to Pass 1 without a C call! Overwritten when method JIT-compiles. */
+        if (!llvmir_oop_in_newspace(arg_caller_method)) {
+            llvmir_retmap_put(cip, (void *)&llvmir_jit_resume_p1_s1);
+        }
+        return NULL;
+    }
     intptr_t diff = (intptr_t)cip - (intptr_t)arg_caller_method;
-    if (diff < 0 || diff > 65535) return NULL;
+    if (diff < 0 || diff > 65535) {
+        if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_rm_no_pc++;
+        return NULL;
+    }
     uint16_t want = (uint16_t)diff;
     for (uint16_t k = 0; k < jm->num_pcs; k++) {
         if (jm->pcs[k].is_send && jm->pcs[k].bc_off == want) {
             void *rpc = jm->code + jm->pcs[k].code_off;
             llvmir_retmap_put(cip, rpc);
+            if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_rm_healed++;
             return rpc;
         }
     }
+    if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_rm_no_pc++;
     return NULL;
 }
 
@@ -3020,7 +3050,7 @@ llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip)
     } else {
         rpc = llvmir_rt_jit_return_miss(st, caller_ip + 1, st->out_method);
     }
-    if (rpc) {
+    if (rpc && rpc != (void *)&llvmir_jit_resume_p1_s1) {
         st->out_tos     = *(Oop *)st->out_sp;
         st->out_sp     += 8;
         st->jitOutEntry = rpc;
@@ -3063,13 +3093,16 @@ llvmir_jit_select_prim_stub(Oop callee_m, sqIntptr_t pf, uint32_t rtag, uint32_t
     if (pf <= MaxQuickPrimitiveIndex) return NULL;
     uint32_t prim_idx = llvmir_extract_prim_index(callee_m, pf);
 
-    /* Direct hardware-RSB FullBlockClosure activation (value, value:, value:value:, valueNoContextSwitch) */
-    if (pf == (sqIntptr_t)primitiveFullClosureValue && rtag == SPUR_CLASS_FULL_CLOSURE_IDX) {
+    /* Direct hardware-RSB FullBlockClosure / CleanBlockClosure activation (value, value:, value:value:, valueNoContextSwitch) */
+    if (pf == (sqIntptr_t)primitiveFullClosureValue
+        && (rtag == SPUR_CLASS_FULL_CLOSURE_IDX || (g_clean_closure_ci != 0U && rtag == g_clean_closure_ci))) {
         if (nargs == 0U) return (void *)&llvmir_jit_pic_block_0;
         if (nargs == 1U) return (void *)&llvmir_jit_pic_block_1;
         if (nargs == 2U) return (void *)&llvmir_jit_pic_block_2;
     }
-    if (pf == (sqIntptr_t)primitiveFullClosureValueNoContextSwitch && rtag == SPUR_CLASS_FULL_CLOSURE_IDX && nargs == 0U) {
+    if (pf == (sqIntptr_t)primitiveFullClosureValueNoContextSwitch
+        && (rtag == SPUR_CLASS_FULL_CLOSURE_IDX || (g_clean_closure_ci != 0U && rtag == g_clean_closure_ci))
+        && nargs == 0U) {
         return (void *)&llvmir_jit_pic_block_0_nocs;
     }
 
@@ -3313,13 +3346,16 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
              * tierup_stub + pcMap-bsearch trampoline on every tiny call).
              * If Pass 2 JIT declines the method, keep Pass 3 AOT active! */
             void *aot_e0 = (((int32_t *)w)[13] < -1) ? (void *)mc_hit[7] : NULL;
-            if (aot_e0) {
+            if (aot_e0 && ((w[13] & 0x7FFFF000U) != 0U)) {
                 LLVMIRJitMethod *jm_up = llvmir_jit_compile_method(callee_m);
                 if (g_jit_stat_flushes != flush_gen) llvmir_sync_hot_state(st);
                 if (jm_up && jm_up->code) {
                     mc_hit[7] = (sqIntptr_t)jm_up->code;
                     w[13] = 0U;
                     aot_e0 = NULL;
+                } else {
+                    /* Pinned or declined AOT method: zero countdown so subsequent misses don't re-probe! */
+                    w[13] = 0x80000000U | (w[13] & 0xFFFU);
                 }
             }
             if (aot_e0) {
@@ -3477,7 +3513,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
             void *rpc = (g_jit_ret_map[rix].caller_ip == arg_caller_ip)
                 ? g_jit_ret_map[rix].resume_pc
                 : llvmir_rt_jit_return_miss(st, arg_caller_ip + 1, arg_method);
-            if (rpc) {
+            if (rpc && rpc != (void *)&llvmir_jit_resume_p1_s1) {
                 st->jitOutEntry = rpc;
                 return 5;
             }

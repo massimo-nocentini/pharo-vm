@@ -2206,11 +2206,13 @@ def emit_return_slow_stencil(
     b_lines.append(f"{l_rmhit}:")
     res_p = tg.next("resp")
     res_pc = tg.next("respc")
+    hit_ip = tg.next("hip")
     r_ret = tg.next("rret")
     b_lines.append(f"  {res_p} = getelementptr inbounds i8, ptr {rm_e}, i64 8")
     b_lines.append(f"  {res_pc} = load ptr, ptr {res_p}, align 8")
+    b_lines.append(f"  {hit_ip} = getelementptr inbounds i8, ptr {cip}, i64 1")
     b_lines.append(
-        f"  {r_ret} = musttail call {cc_str}i64 {res_pc}(ptr %vm, ptr {cip}, ptr {new_sp}, ptr {cfp}, i64 %tos, i64 {new_m})"
+        f"  {r_ret} = musttail call {cc_str}i64 {res_pc}(ptr %vm, ptr {hit_ip}, ptr {new_sp}, ptr {cfp}, i64 %tos, i64 {new_m})"
     )
     b_lines.append(f"  ret i64 {r_ret}")
 
@@ -2638,9 +2640,11 @@ def lower_stencil(
                     b_lines.append(f"  {ep} = getelementptr inbounds i8, ptr {bp}, i64 {args[1]}")
                     b_lines.append(f"  {bv} = load i8, ptr {ep}, align 1")
                     b_lines.append(f"  {dst} = zext i8 {bv} to i32")
-                elif name == "vm_try_fuse_push_one_add":
+                elif name in ("vm_try_fuse_push_one_add", "vm_peek_next_op"):
                     # Already statically fused in Pass 2 stitcher; fold to 0 so opt -O3 removes it!
                     b_lines.append(f"  {dst} = add i32 0, 0")
+                elif name == "vm_has_tos":
+                    b_lines.append(f"  {dst} = add i32 {1 if has_tos else 0}, 0")
 
                 # ----- Terminating intrinsics -----
                 elif name == "vm_dispatch_next":
@@ -3147,6 +3151,21 @@ def build_stencil_specs() -> List[dict]:
     add("fused_add1_temp_store", "bc_fused_add1_temp_store", states=(0,), split_cold_generic=True)
     add("fused_sub1_temp_store", "bc_fused_sub1_temp_store", states=(0,), split_cold_generic=True)
     add("fused_add_temps_store", "bc_fused_add_temps_store", states=(0,), split_cold_generic=True)
+
+    # Fused nil-identity + conditional branch & `ifNil:`/`ifNotNil:` (OpalCompiler hot idioms!)
+    add("fused_is_nil_jfalse", "bc_fused_is_nil_jfalse", split_cold_generic=True)
+    add("fused_is_nil_jtrue", "bc_fused_is_nil_jtrue", split_cold_generic=True)
+    add("fused_dup_is_nil_jfalse", "bc_fused_dup_is_nil_jfalse", split_cold_generic=True)
+    add("fused_dup_is_nil_jtrue", "bc_fused_dup_is_nil_jtrue", split_cold_generic=True)
+
+    # Fused pushIvar/pushTemp + returnTop (method return, State 0)
+    for na_tag, na_val in (("na0", 0), ("na1", 1), ("na2", 2), ("nan", None)):
+        add(f"fused_push_ivar_ret_top_{na_tag}", "bc_fused_push_ivar_ret_top", states=(0,), fixed_nargs=na_val)
+        add(f"fused_push_temp_ret_top_{na_tag}", "bc_fused_push_temp_ret_top", states=(0,), fixed_nargs=na_val)
+
+    # Fused pushRcvr/pushTemp + 0-arg PIC send (OpalCompiler #1 & #2 dynamic pairs!)
+    add("fused_push_rcvr_send_pic_0", "bc_fused_push_rcvr_send_pic_0")
+    add("fused_push_temp_send_pic_0", "bc_fused_push_temp_send_pic_0")
 
     return specs
 

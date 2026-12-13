@@ -86,6 +86,10 @@ option(LLVM_IR_AOT
 								"Use the build-time LLVM-IR Pass 3 Offline Whole-Method AOT compiler"	OFF)
 set(LLVM_IR_AOT_PROFILE			"${CMAKE_CURRENT_SOURCE_DIR}/src/llvmir/profiles/aot_core_profile.json"
 								CACHE FILEPATH "Curated method profile JSON for Pass 3 Offline Whole-Method AOT")
+option(LLVM_IR_PGO_GEN
+								"Instrument native LLVM-IR Pass 1 & Pass 3 objects for build-time PGO profile generation" OFF)
+set(LLVM_IR_PGO_USE				""
+								CACHE FILEPATH "Merged LLVM .profdata file for build-time PGO optimization of Pass 1 & Pass 3")
 option(FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS
 								"Use inline memory accessors instead of macros"						ON)
 option(PHARO_VM_IN_WORKER_THREAD
@@ -566,6 +570,9 @@ set(VM_SOURCES
 
 add_executable(${VM_EXECUTABLE_NAME} ${VM_FRONTEND_APPLICATION_TYPE} ${VM_FRONTEND_SOURCES})
 addLibraryWithRPATH(${VM_LIBRARY_NAME} ${VM_SOURCES})
+if(LLVMIR_PGO_LINK_OPTIONS)
+    target_link_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_PGO_LINK_OPTIONS})
+endif()
 
 if (${FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS})
 	target_compile_definitions(${VM_LIBRARY_NAME} PRIVATE USE_INLINE_MEMORY_ACCESSORS=1) 

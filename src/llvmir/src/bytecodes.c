@@ -66,6 +66,23 @@ Oop bc_push_false(void) {
 }
 
 Oop bc_push_nil(void) {
+    uint32_t nb = vm_peek_next_op();
+    if (nb == 216U) {
+        /* Dead pushNil; pop -> skip both! */
+        return vm_dispatch_next(2);
+    }
+    if (nb == 118U && vm_has_tos()) {
+        /* Fused pushNil; == (+ cmp_branch_or_push!) */
+        Oop r = vm_stack_peek(0);
+        if (r == vm_nil()) {
+            vm_stack_drop(1);
+            return vm_cmp_branch_or_push(1U, 2);
+        }
+        if (LIKELY(!spur64_is_forwarded(r))) {
+            vm_stack_drop(1);
+            return vm_cmp_branch_or_push(0U, 2);
+        }
+    }
     vm_stack_push(vm_nil());
     return vm_dispatch_next(1);
 }
@@ -76,12 +93,14 @@ Oop bc_push_zero(void) {
 }
 
 Oop bc_push_one(void) {
-    /* Fused pushOne + add superinstruction when TOS is cached and next byte is 96 (+) */
-    if (vm_try_fuse_push_one_add()) {
+    /* Fused pushOne + add/sub superinstruction when TOS is cached and next byte is 96 (+) or 97 (-) */
+    uint32_t fop = vm_try_fuse_push_one_add();
+    if (fop != 0U) {
         Oop v = vm_stack_peek(0);
         if (LIKELY((v & 1) != 0)) {
             Oop res;
-            if (LIKELY(!__builtin_add_overflow(v, (Oop)8, &res))) {
+            Oop delta = (fop == 96U) ? (Oop)8 : (Oop)-8;
+            if (LIKELY(!__builtin_add_overflow(v, delta, &res))) {
                 vm_stack_replace_top(res);
                 return vm_dispatch_next(2);
             }
@@ -1113,4 +1132,73 @@ Oop bc_fused_add_temps_store(void) {
         }
     }
     return vm_cold_generic();
+}
+
+/* Fused nil-identity + conditional branch (`pushNil; ==/~~; jumpFalse/True`) */
+Oop bc_fused_is_nil_jfalse(void) {
+    Oop r = vm_stack_peek(0);
+    Oop nil_v = vm_nil();
+    if (r != nil_v && UNLIKELY(spur64_is_forwarded(r))) {
+        return vm_cold_generic();
+    }
+    vm_stack_drop(1);
+    return vm_branch_cond_i1((uint32_t)(r != nil_v));
+}
+
+Oop bc_fused_is_nil_jtrue(void) {
+    Oop r = vm_stack_peek(0);
+    Oop nil_v = vm_nil();
+    if (r != nil_v && UNLIKELY(spur64_is_forwarded(r))) {
+        return vm_cold_generic();
+    }
+    vm_stack_drop(1);
+    return vm_branch_cond_i1((uint32_t)(r == nil_v));
+}
+
+/* Fused `ifNil:` / `ifNotNil:` (`dup; pushNil; ==/~~; jumpFalse/True`, leaves r on stack) */
+Oop bc_fused_dup_is_nil_jfalse(void) {
+    Oop r = vm_stack_peek(0);
+    Oop nil_v = vm_nil();
+    if (r != nil_v && UNLIKELY(spur64_is_forwarded(r))) {
+        return vm_cold_generic();
+    }
+    vm_stack_flush();
+    return vm_branch_cond_i1((uint32_t)(r != nil_v));
+}
+
+Oop bc_fused_dup_is_nil_jtrue(void) {
+    Oop r = vm_stack_peek(0);
+    Oop nil_v = vm_nil();
+    if (r != nil_v && UNLIKELY(spur64_is_forwarded(r))) {
+        return vm_cold_generic();
+    }
+    vm_stack_flush();
+    return vm_branch_cond_i1((uint32_t)(r == nil_v));
+}
+
+/* Fused pushIvar/pushTemp + returnTop (method return, State 0) */
+Oop bc_fused_push_ivar_ret_top(void) {
+    int64_t byte_off = vm_imm_i32();
+    Oop rcvr = vm_get_receiver();
+    if (byte_off <= 24 && UNLIKELY((vm_mem_ldw(rcvr, 0) & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_CONTEXT_IDX)) {
+        return vm_cold_generic();
+    }
+    Oop v = (Oop)vm_mem_ldq(rcvr, byte_off);
+    return vm_return_method(v);
+}
+
+Oop bc_fused_push_temp_ret_top(void) {
+    Oop v = vm_get_temp_fp_off(vm_imm_i32());
+    return vm_return_method(v);
+}
+
+/* Fused pushRcvr/pushTemp + 0-arg PIC send (OpalCompiler #1 & #2 dynamic pairs!) */
+Oop bc_fused_push_rcvr_send_pic_0(void) {
+    vm_stack_push(vm_get_receiver());
+    return vm_send_pic(0);
+}
+
+Oop bc_fused_push_temp_send_pic_0(void) {
+    vm_stack_push(vm_get_temp_fp_off(vm_imm_i32()));
+    return vm_send_pic(0);
 }

@@ -14,6 +14,14 @@ if(LLVM_IR_AOT AND NOT LLVM_IR_INTERP)
     message(FATAL_ERROR "LLVM_IR_AOT=ON requires LLVM_IR_INTERP=ON (Pass 3 builds on top of Pass 1)")
 endif()
 
+if(LLVM_IR_PGO_GEN AND LLVM_IR_PGO_USE)
+    message(FATAL_ERROR "LLVM_IR_PGO_GEN=ON and LLVM_IR_PGO_USE are mutually exclusive")
+endif()
+
+if((LLVM_IR_PGO_GEN OR LLVM_IR_PGO_USE) AND NOT LLVM_IR_INTERP)
+    message(FATAL_ERROR "LLVM_IR_PGO_GEN / LLVM_IR_PGO_USE require LLVM_IR_INTERP=ON")
+endif()
+
 if(NOT LLVM_IR_INTERP)
     return()
 endif()
@@ -21,6 +29,9 @@ endif()
 if(EMSCRIPTEN)
     if(LLVM_IR_JIT)
         message(FATAL_ERROR "LLVM_IR_JIT=ON is not supported on Emscripten (WebAssembly has no W^X runtime code generation); use LLVM_IR_INTERP=ON alone")
+    endif()
+    if(LLVM_IR_PGO_GEN OR LLVM_IR_PGO_USE)
+        message(FATAL_ERROR "LLVM_IR_PGO_GEN / LLVM_IR_PGO_USE are native-only (not supported on Emscripten)")
     endif()
     # Emscripten Pass 1 WebAssembly lowering is wired directly inside cmake/Emscripten.cmake
     # before pharo_wasm_primitive_table wraps interp_llvmir.c.
@@ -272,13 +283,95 @@ if(LLVM_IR_AOT)
     set(LLVMIR_AOT_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.o")
 endif()
 
+# Optional build-time PGO for native Pass 1 & Pass 3 LLVM IR objects (default OFF).
+# Zero runtime libLLVM dependency; PGO_USE links zero profile runtime into the final VM.
+set(_llvmir_opt_pgo_flags -O3)
+set(_llvmir_pgo_extra_deps)
+set(_llvmir_pgo_sha256 "none")
+set(_llvmir_pgo_use_abs "")
+set(LLVMIR_PGO_LINK_OPTIONS)
+if(LLVM_IR_PGO_GEN)
+    message(STATUS "LLVM_IR_PGO_GEN=ON: instrumenting native Pass 1/3 LLVM IR for profile generation (--disable-vp)")
+    set(_llvmir_opt_pgo_flags
+        "-passes=default<O3>"
+        "--pgo-kind=pgo-instr-gen-pipeline"
+        "--disable-vp"
+    )
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        set(LLVMIR_PGO_LINK_OPTIONS -fprofile-generate)
+    else()
+        execute_process(
+            COMMAND "${LLVMIR_CLANG}" --print-runtime-dir
+            OUTPUT_VARIABLE _llvmir_rt_dir
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(APPLE)
+            set(_llvmir_pgo_rt "${_llvmir_rt_dir}/libclang_rt.profile_osx.a")
+        else()
+            set(_llvmir_pgo_rt "${_llvmir_rt_dir}/libclang_rt.profile.a")
+        endif()
+        if(NOT EXISTS "${_llvmir_pgo_rt}")
+            message(FATAL_ERROR "LLVM_IR_PGO_GEN=ON: could not locate LLVM profile runtime at ${_llvmir_pgo_rt}")
+        endif()
+        set(LLVMIR_PGO_LINK_OPTIONS "-Wl,-u,__llvm_profile_runtime" "${_llvmir_pgo_rt}")
+    endif()
+elseif(LLVM_IR_PGO_USE)
+    get_filename_component(_llvmir_pgo_use_abs "${LLVM_IR_PGO_USE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    if(NOT EXISTS "${_llvmir_pgo_use_abs}")
+        message(FATAL_ERROR "LLVM_IR_PGO_USE: profile data file not found: ${_llvmir_pgo_use_abs}")
+    endif()
+    # If scripts/generate-llvmir-pgo.sh wrote a sidecar .meta file, validate ARCH/JIT/AOT match
+    if(EXISTS "${_llvmir_pgo_use_abs}.meta")
+        file(STRINGS "${_llvmir_pgo_use_abs}.meta" _llvmir_pgo_meta_lines)
+        set(_pgo_meta_arch "")
+        set(_pgo_meta_jit "")
+        set(_pgo_meta_aot "")
+        foreach(_ml IN LISTS _llvmir_pgo_meta_lines)
+            if(_ml MATCHES "^ARCH=(.+)$")
+                set(_pgo_meta_arch "${CMAKE_MATCH_1}")
+            elseif(_ml MATCHES "^JIT=(.+)$")
+                set(_pgo_meta_jit "${CMAKE_MATCH_1}")
+            elseif(_ml MATCHES "^AOT=(.+)$")
+                set(_pgo_meta_aot "${CMAKE_MATCH_1}")
+            endif()
+        endforeach()
+        if(_pgo_meta_arch AND NOT _pgo_meta_arch STREQUAL "${LLVMIR_ARCH}")
+            message(FATAL_ERROR "LLVM_IR_PGO_USE: profile arch '${_pgo_meta_arch}' != build arch '${LLVMIR_ARCH}'")
+        endif()
+        set(_cur_jit_str "OFF")
+        if(LLVM_IR_JIT)
+            set(_cur_jit_str "ON")
+        endif()
+        set(_cur_aot_str "OFF")
+        if(LLVM_IR_AOT)
+            set(_cur_aot_str "ON")
+        endif()
+        if((_pgo_meta_jit AND NOT _pgo_meta_jit STREQUAL "${_cur_jit_str}")
+           OR (_pgo_meta_aot AND NOT _pgo_meta_aot STREQUAL "${_cur_aot_str}"))
+            message(WARNING
+                "LLVM_IR_PGO_USE: profile was trained with JIT=${_pgo_meta_jit} AOT=${_pgo_meta_aot}, "
+                "current build has JIT=${_cur_jit_str} AOT=${_cur_aot_str}; some IR functions may miss profile counters")
+        endif()
+    endif()
+    file(SHA256 "${_llvmir_pgo_use_abs}" _llvmir_pgo_sha256)
+    message(STATUS "LLVM_IR_PGO_USE=${_llvmir_pgo_use_abs} (sha256=${_llvmir_pgo_sha256})")
+    set(_llvmir_opt_pgo_flags
+        "-passes=default<O3>"
+        "--pgo-kind=pgo-instr-use-pipeline"
+        "--profile-file=${_llvmir_pgo_use_abs}"
+        "--disable-vp"
+    )
+    list(APPEND _llvmir_pgo_extra_deps "${_llvmir_pgo_use_abs}")
+endif()
+
 # Configure-time stamp capturing all variant/toolchain knobs so toggling LLVM_IR_JIT,
-# LLVM_IR_AOT, profile, or LLVM toolchain in-place regenerates all custom outputs under Make.
+# LLVM_IR_AOT, PGO, profile, or LLVM toolchain in-place regenerates all custom outputs under Make.
 set(_llvmir_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_config.stamp.tmp")
 set(LLVMIR_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_config.stamp")
 file(WRITE "${_llvmir_cfg_tmp}"
     "ARCH=${LLVMIR_ARCH}\nOS=${LLVMIR_OS}\nTRIPLE=${LLVMIR_TRIPLE}\n"
     "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
+    "PGO_GEN=${LLVM_IR_PGO_GEN}\nPGO_USE=${_llvmir_pgo_use_abs}\nPGO_SHA256=${_llvmir_pgo_sha256}\n"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
     "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
 )
@@ -334,16 +427,19 @@ add_custom_command(
     VERBATIM
 )
 
+
 # Step 4: Optimize & codegen interp_pass1.o (zero LLVM dependency at runtime!)
 add_custom_command(
     OUTPUT "${LLVMIR_PASS1_OBJ}"
-    COMMAND "${LLVMIR_OPT}" -O3 "${LLVMIR_PASS1_LL}" -o "${LLVMIR_PASS1_BC}"
+    COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} "${LLVMIR_PASS1_LL}" -o "${LLVMIR_PASS1_BC}"
     COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj "${LLVMIR_PASS1_BC}" -o "${LLVMIR_PASS1_OBJ}"
     DEPENDS "${LLVMIR_PASS1_LL}"
             "${LLVMIR_CONFIG_STAMP}"
+            ${_llvmir_pgo_extra_deps}
     COMMENT "LLVM-IR Pass 1: compiling native ${LLVMIR_ARCH} threaded interpreter object"
     VERBATIM
 )
+
 
 if(LLVM_IR_JIT)
     # Step 5 (Pass 2): Lower the EXACT SAME canonical.ll -> Copy-and-Patch stencils_${LLVMIR_ARCH}.h
@@ -406,11 +502,12 @@ if(LLVM_IR_AOT)
     )
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_OBJ}"
-        COMMAND "${LLVMIR_OPT}" -O3 "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
+        COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
         COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj
                 "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
         DEPENDS "${LLVMIR_AOT_LL}"
                 "${LLVMIR_CONFIG_STAMP}"
+                ${_llvmir_pgo_extra_deps}
         COMMENT "LLVM-IR Pass 3: compiling native ${LLVMIR_ARCH} Whole-Method AOT object"
         VERBATIM
     )

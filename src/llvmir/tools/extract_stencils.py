@@ -140,6 +140,76 @@ def is_cold_companion_stencil(name: str) -> bool:
     )
 
 
+def resolve_cold_companion_name(name: str) -> Optional[str]:
+    """Single source of truth mapping a stencil with HOLE_COLD to its cold companion stencil."""
+    if is_cold_companion_stencil(name):
+        return None
+    if name.startswith("stencil_jit_prologue_"):
+        return "stencil_jit_prologue_cold"
+    m = re.match(r"^stencil_send_pic_(special_[012]|[012n])_(?:s[01]|smi_s1)$", name)
+    if m:
+        return f"stencil_send_pic_{m.group(1)}_cold"
+    if name in (
+        "stencil_fused_push_rcvr_send_pic_0_s0",
+        "stencil_fused_push_rcvr_send_pic_0_s1",
+        "stencil_fused_push_temp_send_pic_0_s0",
+        "stencil_fused_push_temp_send_pic_0_s1",
+    ):
+        return "stencil_send_pic_0_cold"
+    m = re.match(r"^stencil_fused_push_(?:ivar|temp)_ret_top_(na[012n])_s0$", name)
+    if m:
+        return f"stencil_jit_return_slow_{m.group(1)}"
+    m = re.match(r"^(stencil_(?:send|fused)_.+)_fast_(s[01])$", name)
+    if m:
+        return f"{m.group(1)}_cold_{m.group(2)}"
+    m = re.match(r"^stencil_return_(rcvr|true|false|nil|top)_(na[012n])_(s[01])$", name)
+    if m:
+        kind, na, sk = m.group(1), m.group(2), m.group(3)
+        if kind == "top" and sk == "s1":
+            return f"stencil_jit_return_slow_s1_{na}"
+        return f"stencil_jit_return_slow_{na}"
+    m = re.match(r"^stencil_return_(nil|top)_block_(na[012n])_(s[01])$", name)
+    if m:
+        kind, na, sk = m.group(1), m.group(2), m.group(3)
+        if kind == "top" and sk == "s1":
+            return f"stencil_jit_return_block_slow_s1_{na}"
+        return f"stencil_jit_return_block_slow_{na}"
+    if name in (
+        "stencil_fused_add_temp_s1",
+        "stencil_fused_sub_temp_s1",
+        "stencil_fused_le_temp_jfalse_s1",
+        "stencil_fused_lt_temp_jfalse_s1",
+        "stencil_fused_add_temps_store_s0",
+    ):
+        return name[:-3] + "_cold_" + name[-2:]
+    if name in (
+        "stencil_fused_add_one_s0",
+        "stencil_fused_add_one_s1",
+        "stencil_fused_sub_one_s0",
+        "stencil_fused_sub_one_s1",
+        "stencil_fused_sub_two_s0",
+        "stencil_fused_sub_two_s1",
+        "stencil_fused_add_imm_s0",
+        "stencil_fused_add_imm_s1",
+        "stencil_fused_lt_imm_jfalse_s0",
+        "stencil_fused_lt_imm_jfalse_s1",
+        "stencil_fused_le_imm_jfalse_s0",
+        "stencil_fused_le_imm_jfalse_s1",
+        "stencil_fused_add1_temp_store_s0",
+        "stencil_fused_sub1_temp_store_s0",
+        "stencil_fused_is_nil_jfalse_s0",
+        "stencil_fused_is_nil_jfalse_s1",
+        "stencil_fused_is_nil_jtrue_s0",
+        "stencil_fused_is_nil_jtrue_s1",
+        "stencil_fused_dup_is_nil_jfalse_s0",
+        "stencil_fused_dup_is_nil_jfalse_s1",
+        "stencil_fused_dup_is_nil_jtrue_s0",
+        "stencil_fused_dup_is_nil_jtrue_s1",
+    ):
+        return "stencil_jit_cold_fallback_" + name[-2:]
+    return None
+
+
 @dataclass
 class Reloc:
     offset: int
@@ -537,6 +607,8 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
         sz = len(st.code)
         is_pic = (
             cur_name.startswith("stencil_send_pic")
+            or cur_name.startswith("stencil_fused_push_rcvr_send_pic")
+            or cur_name.startswith("stencil_fused_push_temp_send_pic")
             or cur_name in (
                 "stencil_send_at_cold_s1",
                 "stencil_send_at_put_cold_s1",
@@ -562,7 +634,7 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
                 "stencil_fused_sub_temp_cold_s1",
             )
         )
-        is_ret_st = cur_name.startswith("stencil_return_")
+        is_ret_st = cur_name.startswith("stencil_return_") or "_ret_top" in cur_name
 
         str_x30_idxs: List[int] = []
         ldr_x30_idxs: List[int] = []
@@ -763,6 +835,7 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
         "    uint16_t                  num_relocs;",
         "    const LLVMIRStencilReloc *relocs;",
         "    uint32_t                  jcc_bad_mask;",
+        "    uint16_t                  cold_companion;",
         "} LLVMIRStencilDesc;",
         "#endif",
         "",
@@ -785,11 +858,21 @@ def emit_header(e_machine: int, stencils: List[Stencil], arch: str) -> str:
     out.append(f"    ST_{arch.upper()}_COUNT = {len(stencils)}")
     out.append("};")
     out.append("")
+    name_to_idx = {st.name: idx for idx, st in enumerate(stencils)}
     out.append(f"static const LLVMIRStencilDesc llvmir_{arch}_stencils[{len(stencils)}] = {{")
     for st in stencils:
         rptr = f"llvmir_{arch}_{st.name}_relocs" if st.relocs else "NULL"
+        comp_name = resolve_cold_companion_name(st.name)
+        if comp_name is not None:
+            if comp_name not in name_to_idx:
+                raise ValueError(
+                    f"Cold companion '{comp_name}' for stencil '{st.name}' not found in extracted ELF object"
+                )
+            comp_expr = f"ST_{arch.upper()}_{comp_name.upper()}"
+        else:
+            comp_expr = "0xFFFFU"
         out.append(
-            f'    {{ "{st.name}", llvmir_{arch}_{st.name}_code, {len(st.code)}, {len(st.relocs)}, {rptr}, 0x{st.jcc_bad_mask:08x}U }},'
+            f'    {{ "{st.name}", llvmir_{arch}_{st.name}_code, {len(st.code)}, {len(st.relocs)}, {rptr}, 0x{st.jcc_bad_mask:08x}U, {comp_expr} }},'
         )
     out.append("};")
     out.append("")

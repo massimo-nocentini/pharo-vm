@@ -68,6 +68,7 @@ from lower_pass1 import (
     OFF_PRIM_SIZE,
     OFF_AOT_FAST_FLAGS,
     OFF_ASSOC_CI,
+    OFF_CLEAN_CL_CI,
     OFF_SCAV_THR_P,
     OFF_SPACE_MASK,
     OFF_SPL_SELS,
@@ -83,10 +84,10 @@ from lower_pass1 import (
 )
 
 # Pass 3 AOT HotState offsets (must match spur64_types.h & runtime_bridge.inc)
-OFF_AOT_OUT_ENTRY_NOJIT = 288
-OFF_AOT_EPOCH_P_NOJIT   = 296
-OFF_AOT_OUT_ENTRY_JIT   = 400
-OFF_AOT_EPOCH_P_JIT     = 408
+OFF_AOT_OUT_ENTRY_NOJIT = 296
+OFF_AOT_EPOCH_P_NOJIT   = 304
+OFF_AOT_OUT_ENTRY_JIT   = 408
+OFF_AOT_EPOCH_P_JIT     = 416
 
 # Impossible Spur64 Oop tags (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
 AOT_BAILOUT_SENTINEL = 7
@@ -1277,7 +1278,11 @@ bail_push:
         f"  %is_fcl0 = icmp eq i64 {pf_v}, {pfcl_v}",
         f"  %is_fcl1 = icmp eq i64 {pf_v}, {pfcl_nc}",
         "  %is_fclp = or i1 %is_fcl0, %is_fcl1",
-        "  %is_fclc = icmp eq i32 %ctag, 38",
+        "  %is_fclc0 = icmp eq i32 %ctag, 38",
+        f"  %fcl_cclp = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}",
+        "  %fcl_ccl = load i32, ptr %fcl_cclp, align 4",
+        "  %is_fclc1 = icmp eq i32 %ctag, %fcl_ccl",
+        "  %is_fclc = or i1 %is_fclc0, %is_fclc1",
         "  %fcl_naok = icmp ule i32 %nargs, 2",
         f"  %fcl_dok = icmp ult i32 %depth, {AOT_MAX_DEPTH}",
         "  %fcl_a = and i1 %is_fclp, %is_fclc",
@@ -1522,7 +1527,11 @@ bail_push:
     cl_rh = ah.ld(out, tg2, "i32", cl_ra, 0, 4)
     out.extend([
         f"  %cl_ci = and i32 {cl_rh}, 4194303",
-        "  %is_fcl = icmp eq i32 %cl_ci, 38",
+        "  %is_fcl0 = icmp eq i32 %cl_ci, 38",
+        f"  %cl_cclp = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}",
+        "  %cl_ccl = load i32, ptr %cl_cclp, align 4",
+        "  %is_ccl = icmp eq i32 %cl_ci, %cl_ccl",
+        "  %is_fcl = or i1 %is_fcl0, %is_ccl",
         "  br i1 %is_fcl, label %do_fast, label %slow, !prof !0",
         "do_fast:",
         "  %fres = call i64 @llvmir_aot_exec_closure(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr_f, i32 %nargs, i32 %depth)",
@@ -2754,7 +2763,7 @@ def emit_aot_leaf_block_helpers(target: str, address32: bool) -> str:
     out: List[str] = []
 
     # ------------------------------------------------------------------
-    # 1. @llvmir_aot_scan_leaf(i64 %closure, i32 %nargs, i32 %pure_only) -> i32
+    # 1. @llvmir_aot_scan_leaf(ptr %vm, i64 %closure, i32 %nargs, i32 %pure_only) -> i32
     #    pure_only != 0 rejects remote-temp stores (252, 253) so the loop is
     #    100% side-effect-free and can cleanly roll back to pc_0_entry on
     #    any decline, overflow, or heartbeat.
@@ -2762,7 +2771,7 @@ def emit_aot_leaf_block_helpers(target: str, address32: bool) -> str:
     tg = TempGen("sl_")
     out.extend([
         "",
-        f"define internal i32 @llvmir_aot_scan_leaf(i64 %closure, i32 %nargs, i32 %pure_only) noinline{nw} {{",
+        f"define internal i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %closure, i32 %nargs, i32 %pure_only) noinline{nw} {{",
         "entry:",
         "  %ct = and i64 %closure, 7",
         "  %c_isp = icmp eq i64 %ct, 0",
@@ -2777,7 +2786,22 @@ def emit_aot_leaf_block_helpers(target: str, address32: bool) -> str:
     br0 = ah.ld(out, tg, "i64", cl_a, 32, 8)
     out.extend([
         f"  %ci = and i32 {cl_h}, 4194303",
-        "  %is_fcl = icmp eq i32 %ci, 38",
+        "  %is_fcl0 = icmp eq i32 %ci, 38",
+        f"  %sl_cclp = getelementptr inbounds i8, ptr %vm, i64 {OFF_CLEAN_CL_CI}",
+        "  %sl_ccl = load i32, ptr %sl_cclp, align 4",
+        "  %sl_isccl = icmp eq i32 %ci, %sl_ccl",
+        "  %sl_lt2 = icmp ult i32 %nargs, 2",
+        f"  %sl_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+        "  %sl_ff = load i32, ptr %sl_ffp, align 4",
+        "  %sl_f38m = and i32 %sl_ff, 4",
+        "  %sl_f38v2 = icmp ne i32 %sl_f38m, 0",
+        "  %sl_f38na = or i1 %sl_lt2, %sl_f38v2",
+        "  %sl_f38ok = and i1 %is_fcl0, %sl_f38na",
+        "  %sl_v2m = and i32 %sl_ff, 128",
+        "  %sl_v2ok = icmp ne i32 %sl_v2m, 0",
+        "  %sl_naok = or i1 %sl_lt2, %sl_v2ok",
+        "  %sl_cclok = and i1 %sl_isccl, %sl_naok",
+        "  %is_fcl = or i1 %sl_f38ok, %sl_cclok",
         "  %na64 = zext i32 %nargs to i64",
         "  %exp_na0 = shl nuw nsw i64 %na64, 3",
         "  %exp_na = or i64 %exp_na0, 1",
@@ -3726,6 +3750,17 @@ def emit_aot_block_loop_entry_fast_path(
                 f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
                 f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
             ])
+        elif n == 7:
+            w0 = ah.ld(out, tg, "i32", sa, 8, 1)
+            w1 = ah.ld(out, tg, "i32", sa, 11, 1)
+            e0 = int.from_bytes(target_bytes[0:4], "little", signed=True)
+            e1 = int.from_bytes(target_bytes[3:7], "little", signed=True)
+            out.extend([
+                f"  %{pfx}_c0 = icmp eq i32 {w0}, {e0}",
+                f"  %{pfx}_c1 = icmp eq i32 {w1}, {e1}",
+                f"  %{pfx}_ok = and i1 %{pfx}_c0, %{pfx}_c1",
+                f"  br i1 %{pfx}_ok, label %{ok_lbl}, label %{fail_lbl}, !prof !0",
+            ])
         elif n == 12:
             q0 = ah.ld(out, tg, "i64", sa, 8, 1)
             w1 = ah.ld(out, tg, "i32", sa, 16, 1)
@@ -3834,7 +3869,7 @@ def emit_aot_block_loop_entry_fast_path(
             "  %ft_ok = and i1 %ft_ok0, %ft_ok1",
             "  br i1 %ft_ok, label %fl_todo_scan, label %pc_0_entry, !prof !0",
             "fl_todo_scan:",
-            "  %ft_bcs = call i32 @llvmir_aot_scan_leaf(i64 %ft_blk, i32 1, i32 0)",
+            "  %ft_bcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %ft_blk, i32 1, i32 0)",
             "  %ft_bok = icmp ne i32 %ft_bcs, 0",
             "  br i1 %ft_bok, label %fl_todo_prep, label %pc_0_entry, !prof !0",
             "fl_todo_prep:",
@@ -4063,7 +4098,7 @@ def emit_aot_block_loop_entry_fast_path(
         aa, ns_v = emit_pure_array_check(rcvr0, "fd", "pc_0_entry")
         out.extend([
             "  %fd_blk = load i64, ptr %tmp.0, align 8",
-            "  %fd_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fd_blk, i32 1, i32 0)",
+            "  %fd_bcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %fd_blk, i32 1, i32 0)",
             "  %fd_bok = icmp ne i32 %fd_bcs, 0",
             "  br i1 %fd_bok, label %fl_do_prep, label %pc_0_entry, !prof !0",
             "fl_do_prep:",
@@ -4162,8 +4197,8 @@ def emit_aot_block_loop_entry_fast_path(
             "fl_inj_chk:",
             f"  %fi_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
             "  %fi_ff = load i32, ptr %fi_ffp, align 4",
-            "  %fi_fm = and i32 %fi_ff, 76",
-            "  %fi_fok = icmp eq i32 %fi_fm, 76",
+            "  %fi_fm = and i32 %fi_ff, 72",
+            "  %fi_fok = icmp eq i32 %fi_fm, 72",
             "  br i1 %fi_fok, label %fl_inj_lit, label %pc_0_entry, !prof !0",
             "fl_inj_lit:",
         ])
@@ -4175,32 +4210,58 @@ def emit_aot_block_loop_entry_fast_path(
         fi_ivv = ah.ld(out, tg, "i64", fi_ica, 16, 8)
         emit_sym_match(fi_ivv, b"value:value:", "fi_vv", "pc_0_entry", "fl_inj_arr")
         out.append("fl_inj_arr:")
-        aa, ns_v = emit_pure_array_check(rcvr0, "fi", "pc_0_entry", max_ns=65536)
+        aa, ns_v = emit_pure_array_check(rcvr0, "fi", "pc_0_entry")
         out.extend([
             "  %fi_acc0 = load i64, ptr %tmp.0, align 8",
             "  %fi_blk = load i64, ptr %tmp.1, align 8",
-            "  %fi_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fi_blk, i32 2, i32 1)",
+            "  %fi_bcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %fi_blk, i32 2, i32 1)",
             "  %fi_bok = icmp ne i32 %fi_bcs, 0",
             "  br i1 %fi_bok, label %fl_inj_prep, label %pc_0_entry, !prof !0",
             "fl_inj_prep:",
         ])
         cb, br, c0, c1 = emit_load_closure_parts("%fi_blk", "fi")
-        # Check Pattern 1: [:acc :x | acc + x] -> [64, 65, 96, 94] = 0x5E604140
+        # Bounds-check CompiledBlock length >= bcs + 4 before reading 4-byte pattern word!
         fip_cba = ah.oop_to_addr(out, tg, cb)
+        fip_cbh = ah.ld(out, tg, "i32", fip_cba, 0, 4)
+        fip_cbns = ah.ld(out, tg, "i8", fip_cba, 7, 1)
+        out.extend([
+            f"  %fip_ns32 = zext i8 {fip_cbns} to i32",
+            "  %fip_bl0 = shl nuw nsw i32 %fip_ns32, 3",
+            "  %fip_bl1 = add nuw nsw i32 %fip_bl0, 8",
+            f"  %fip_cf0 = lshr i32 {fip_cbh}, 24",
+            "  %fip_cpad = and i32 %fip_cf0, 7",
+            "  %fip_cblen = sub nsw i32 %fip_bl1, %fip_cpad",
+            "  %fip_end = add nuw nsw i32 %fi_bcs, 4",
+            "  %fip_lenok = icmp ule i32 %fip_end, %fip_cblen",
+            "  %fip_a0t = and i64 %fi_acc0, 1",
+            "  %fip_a0s = icmp ne i64 %fip_a0t, 0",
+            "  %fip_preok = and i1 %fip_lenok, %fip_a0s",
+            "  br i1 %fip_preok, label %fl_inj_p1_chk, label %fl_inj_chk_gen, !prof !0",
+            "fl_inj_p1_chk:",
+        ])
+        # Check Pattern 1 binary SmallInt ops:
+        #   [:acc :x | acc + x] = 1583366464, [:acc :x | x + acc] = 1583366209 (add)
+        #   [:acc :x | acc - x] = 1583432000                                   (sub)
+        #   [:acc :x | acc * x] = 1583890752, [:acc :x | x * acc] = 1583890497 (mul)
         fip_bc0 = ah.add_i32(out, tg, fip_cba, "%fi_bcs")
         fip_w0 = ah.ld(out, tg, "i32", fip_bc0, 0, 1)
         out.extend([
-            f"  %fip_is1 = icmp eq i32 {fip_w0}, 1583366464",
-            "  %fip_a0t = and i64 %fi_acc0, 1",
-            "  %fip_a0s = icmp ne i64 %fip_a0t, 0",
-            "  %fip_ok = and i1 %fip_is1, %fip_a0s",
-            "  br i1 %fip_ok, label %fl_inj_p1_hdr, label %fl_inj_hdr, !prof !0",
-            # Pattern 1 zero-call transactional register loop!
+            f"  %fip_add0 = icmp eq i32 {fip_w0}, 1583366464",
+            f"  %fip_add1 = icmp eq i32 {fip_w0}, 1583366209",
+            "  %fip_is_add = or i1 %fip_add0, %fip_add1",
+            f"  %fip_is_sub = icmp eq i32 {fip_w0}, 1583432000",
+            f"  %fip_mul0 = icmp eq i32 {fip_w0}, 1583890752",
+            f"  %fip_mul1 = icmp eq i32 {fip_w0}, 1583890497",
+            "  %fip_is_mul = or i1 %fip_mul0, %fip_mul1",
+            "  %fip_as = or i1 %fip_is_add, %fip_is_sub",
+            "  %fip_ok = or i1 %fip_as, %fip_is_mul",
+            "  br i1 %fip_ok, label %fl_inj_p1_hdr, label %fl_inj_chk_gen, !prof !0",
+            # Pattern 1 zero-call transactional register loop (uncapped length, in-place heartbeat)!
             "fl_inj_p1_hdr:",
-            "  %fip_i = phi i64 [ 0, %fi_nc1 ], [ %fip_i1, %fl_inj_p1_step ]",
-            "  %fip_acc = phi i64 [ %fi_acc0, %fi_nc1 ], [ %fip_sum, %fl_inj_p1_step ]",
-            f"  %fip_rcvr = phi i64 [ {rcvr0}, %fi_nc1 ], [ %fip_rcvr_b, %fl_inj_p1_step ]",
-            "  %fip_m = phi i64 [ %method_in, %fi_nc1 ], [ %fip_m_b, %fl_inj_p1_step ]",
+            "  %fip_i = phi i64 [ 0, %fl_inj_p1_chk ], [ %fip_i1, %fl_inj_p1_step ]",
+            "  %fip_acc = phi i64 [ %fi_acc0, %fl_inj_p1_chk ], [ %fip_sum, %fl_inj_p1_step ]",
+            f"  %fip_rcvr = phi i64 [ {rcvr0}, %fl_inj_p1_chk ], [ %fip_rcvr_b, %fl_inj_p1_step ]",
+            "  %fip_m = phi i64 [ %method_in, %fl_inj_p1_chk ], [ %fip_m_b, %fl_inj_p1_step ]",
             f"  %fip_more = icmp ult i64 %fip_i, {ns_v}",
             "  br i1 %fip_more, label %fl_inj_p1_hb0, label %fl_inj_p1_done, !prof !0",
             "fl_inj_p1_hb0:",
@@ -4244,9 +4305,29 @@ def emit_aot_block_loop_entry_fast_path(
             "  br i1 %fip_es, label %fl_inj_p1_add, label %pc_0_entry, !prof !0",
             "fl_inj_p1_add:",
             f"  %fip_e0 = add i64 {fip_el}, -1",
-            "  %fip_ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %fip_acc, i64 %fip_e0)",
-            "  %fip_sum = extractvalue { i64, i1 } %fip_ov, 0",
-            "  %fip_fl = extractvalue { i64, i1 } %fip_ov, 1",
+            "  br i1 %fip_is_add, label %fl_inj_p1_do_add, label %fl_inj_p1_chk_sub, !prof !0",
+            "fl_inj_p1_do_add:",
+            "  %fip_ova = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %fip_acc, i64 %fip_e0)",
+            "  %fip_sa = extractvalue { i64, i1 } %fip_ova, 0",
+            "  %fip_fa = extractvalue { i64, i1 } %fip_ova, 1",
+            "  br label %fl_inj_p1_ovf",
+            "fl_inj_p1_chk_sub:",
+            "  br i1 %fip_is_sub, label %fl_inj_p1_do_sub, label %fl_inj_p1_do_mul, !prof !0",
+            "fl_inj_p1_do_sub:",
+            "  %fip_ovs = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %fip_acc, i64 %fip_e0)",
+            "  %fip_ss = extractvalue { i64, i1 } %fip_ovs, 0",
+            "  %fip_fs = extractvalue { i64, i1 } %fip_ovs, 1",
+            "  br label %fl_inj_p1_ovf",
+            "fl_inj_p1_do_mul:",
+            "  %fip_araw = ashr i64 %fip_acc, 3",
+            "  %fip_ovm = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %fip_araw, i64 %fip_e0)",
+            "  %fip_pm = extractvalue { i64, i1 } %fip_ovm, 0",
+            "  %fip_sm = or i64 %fip_pm, 1",
+            "  %fip_fm = extractvalue { i64, i1 } %fip_ovm, 1",
+            "  br label %fl_inj_p1_ovf",
+            "fl_inj_p1_ovf:",
+            "  %fip_sum = phi i64 [ %fip_sa, %fl_inj_p1_do_add ], [ %fip_ss, %fl_inj_p1_do_sub ], [ %fip_sm, %fl_inj_p1_do_mul ]",
+            "  %fip_fl = phi i1 [ %fip_fa, %fl_inj_p1_do_add ], [ %fip_fs, %fl_inj_p1_do_sub ], [ %fip_fm, %fl_inj_p1_do_mul ]",
             "  br i1 %fip_fl, label %pc_0_entry, label %fl_inj_p1_step, !prof !1",
             "fl_inj_p1_step:",
             "  %fip_i1 = add nuw nsw i64 %fip_i, 1",
@@ -4254,10 +4335,15 @@ def emit_aot_block_loop_entry_fast_path(
             "fl_inj_p1_done:",
             "  ret i64 %fip_acc",
 
+            # Liveness guard ONLY for the rollback general pure leaf loop (restarts from i=0 on heartbeat)
+            "fl_inj_chk_gen:",
+            f"  %fi_nsok = icmp ule i64 {ns_v}, 65536",
+            "  br i1 %fi_nsok, label %fl_inj_hdr, label %pc_0_entry, !prof !0",
+
             # General pure leaf loop for Collection>>#inject:into:
             "fl_inj_hdr:",
-            "  %fi_i = phi i64 [ 0, %fi_nc1 ], [ %fi_i1, %fl_inj_step ]",
-            "  %fi_acc = phi i64 [ %fi_acc0, %fi_nc1 ], [ %fi_r, %fl_inj_step ]",
+            "  %fi_i = phi i64 [ 0, %fl_inj_chk_gen ], [ %fi_i1, %fl_inj_step ]",
+            "  %fi_acc = phi i64 [ %fi_acc0, %fl_inj_chk_gen ], [ %fi_r, %fl_inj_step ]",
             f"  %fi_more = icmp ult i64 %fi_i, {ns_v}",
             "  br i1 %fi_more, label %fl_inj_hb0, label %fl_inj_done, !prof !0",
             "fl_inj_hb0:",
@@ -4329,7 +4415,7 @@ def emit_aot_block_loop_entry_fast_path(
         aa, ns_v = emit_pure_array_check(darr, "fa", "pc_0_entry", max_ns=65536)
         out.extend([
             "  %fa_blk = load i64, ptr %tmp.0, align 8",
-            "  %fa_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fa_blk, i32 1, i32 1)",
+            "  %fa_bcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %fa_blk, i32 1, i32 1)",
             "  %fa_bok = icmp ne i32 %fa_bcs, 0",
             "  br i1 %fa_bok, label %fl_ado_prep, label %pc_0_entry, !prof !0",
             "fl_ado_prep:",
@@ -4383,8 +4469,8 @@ def emit_aot_block_loop_entry_fast_path(
             "fl_kvd_chk:",
             f"  %fk_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
             "  %fk_ff = load i32, ptr %fk_ffp, align 4",
-            "  %fk_fm = and i32 %fk_ff, 124",
-            "  %fk_fok = icmp eq i32 %fk_fm, 124",
+            "  %fk_fm = and i32 %fk_ff, 120",
+            "  %fk_fok = icmp eq i32 %fk_fm, 120",
             "  %fk_dci = lshr i32 %fk_ff, 10",
             "  %fk_dcok = icmp ne i32 %fk_dci, 0",
             f"  %fk_acip = getelementptr inbounds i8, ptr %vm, i64 {OFF_ASSOC_CI}",
@@ -4442,7 +4528,7 @@ def emit_aot_block_loop_entry_fast_path(
         out.extend([
             "  %fk_blk = load i64, ptr %tmp.0, align 8",
             # First scan allowing remote stores so we can check for Pattern 2 accumulator
-            "  %fk_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fk_blk, i32 2, i32 0)",
+            "  %fk_bcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %fk_blk, i32 2, i32 0)",
             "  %fk_bok = icmp ne i32 %fk_bcs, 0",
             "  br i1 %fk_bok, label %fl_kvd_prep, label %pc_0_entry, !prof !0",
             "fl_kvd_prep:",
@@ -4613,7 +4699,7 @@ def emit_aot_block_loop_entry_fast_path(
             "  ret i64 %fkp_rcvr",
             # Otherwise allow pure (no-remote-store) leaf blocks transactionally
             "fl_kvd_chk_pure:",
-            "  %fk_pbcs = call i32 @llvmir_aot_scan_leaf(i64 %fk_blk, i32 2, i32 1)",
+            "  %fk_pbcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %fk_blk, i32 2, i32 1)",
             "  %fk_pok = icmp ne i32 %fk_pbcs, 0",
             "  br i1 %fk_pok, label %fl_kvd_hdr, label %pc_0_entry, !prof !0",
             "fl_kvd_hdr:",
@@ -4666,6 +4752,103 @@ def emit_aot_block_loop_entry_fast_path(
             f"  ret i64 {rcvr0}",
         ])
         return "fl_kvd_chk"
+
+    # 6. Point>>#+ and Point>>#- (zero-send SmallInt fast path + Eden 24-byte bump allocation!)
+    if (
+        name in ("Point>>#+", "Point>>#-")
+        and num_args == 1
+        and num_temps == 1
+        and len(bc) == 21
+        and bc[:7] == [64, 128, 239, 10, 0, 64, 126]
+        and bc[8:11] == [1, 64, 127]
+        and bc[12:] == [107, 92, 79, 216, 64, 76, 33, 162, 92]
+        and bc[7] == bc[11]
+        and bc[7] in (96, 97)
+    ):
+        ov_intr = "@llvm.sadd.with.overflow.i64" if bc[7] == 96 else "@llvm.ssub.with.overflow.i64"
+        out.append("  br label %fl_pt_chk")
+        out.extend([
+            "fl_pt_chk:",
+            f"  %fp_ffp = getelementptr inbounds i8, ptr %vm, i64 {OFF_AOT_FAST_FLAGS}",
+            "  %fp_ff = load i32, ptr %fp_ffp, align 4",
+            "  %fp_fm = and i32 %fp_ff, 256",
+            "  %fp_fok = icmp ne i32 %fp_fm, 0",
+            f"  %fp_php = getelementptr inbounds i8, ptr %vm, i64 {OFF_POINT_HDR}",
+            "  %fp_ph = load i64, ptr %fp_php, align 8",
+            "  %fp_phok = icmp ne i64 %fp_ph, 0",
+            "  %fp_ok0 = and i1 %fp_fok, %fp_phok",
+            "  br i1 %fp_ok0, label %fl_pt_lit, label %pc_0_entry, !prof !0",
+            "fl_pt_lit:",
+        ])
+        fp_ma = ah.oop_to_addr(out, tg, "%method_in")
+        fp_l0 = ah.ld(out, tg, "i64", fp_ma, 16, 8)
+        emit_sym_match(fp_l0, b"isPoint", "fp_isp", "pc_0_entry", "fl_pt_args")
+        out.extend([
+            "fl_pt_args:",
+            "  %fp_arg = load i64, ptr %tmp.0, align 8",
+            f"  %fp_rt = and i64 {rcvr0}, 7",
+            "  %fp_at = and i64 %fp_arg, 7",
+            "  %fp_bt = or i64 %fp_rt, %fp_at",
+            "  %fp_bp = icmp eq i64 %fp_bt, 0",
+            "  br i1 %fp_bp, label %fl_pt_cls, label %pc_0_entry, !prof !0",
+            "fl_pt_cls:",
+        ])
+        fp_ra = ah.oop_to_addr(out, tg, rcvr0)
+        fp_aa = ah.oop_to_addr(out, tg, "%fp_arg")
+        fp_rh = ah.ld(out, tg, "i32", fp_ra, 0, 4)
+        fp_ah = ah.ld(out, tg, "i32", fp_aa, 0, 4)
+        out.extend([
+            "  %fp_ph32 = trunc i64 %fp_ph to i32",
+            "  %fp_ptci = and i32 %fp_ph32, 4194303",
+            f"  %fp_rci = and i32 {fp_rh}, 4194303",
+            f"  %fp_aci = and i32 {fp_ah}, 4194303",
+            "  %fp_rok = icmp eq i32 %fp_rci, %fp_ptci",
+            "  %fp_aok = icmp eq i32 %fp_aci, %fp_ptci",
+            "  %fp_cok = and i1 %fp_rok, %fp_aok",
+            "  br i1 %fp_cok, label %fl_pt_math, label %pc_0_entry, !prof !0",
+            "fl_pt_math:",
+        ])
+        fp_rx = ah.ld(out, tg, "i64", fp_ra, 8, 8)
+        fp_ry = ah.ld(out, tg, "i64", fp_ra, 16, 8)
+        fp_ax = ah.ld(out, tg, "i64", fp_aa, 8, 8)
+        fp_ay = ah.ld(out, tg, "i64", fp_aa, 16, 8)
+        out.extend([
+            f"  %fp_t0 = and i64 {fp_rx}, {fp_ry}",
+            f"  %fp_t1 = and i64 {fp_ax}, {fp_ay}",
+            "  %fp_t2 = and i64 %fp_t0, %fp_t1",
+            "  %fp_t3 = and i64 %fp_t2, 1",
+            "  %fp_smi = icmp ne i64 %fp_t3, 0",
+            "  br i1 %fp_smi, label %fl_pt_op, label %pc_0_entry, !prof !0",
+            "fl_pt_op:",
+            f"  %fp_ax0 = add i64 {fp_ax}, -1",
+            f"  %fp_ay0 = add i64 {fp_ay}, -1",
+            f"  %fp_xov = call {{ i64, i1 }} {ov_intr}(i64 {fp_rx}, i64 %fp_ax0)",
+            "  %fp_nx = extractvalue { i64, i1 } %fp_xov, 0",
+            "  %fp_xf = extractvalue { i64, i1 } %fp_xov, 1",
+            f"  %fp_yov = call {{ i64, i1 }} {ov_intr}(i64 {fp_ry}, i64 %fp_ay0)",
+            "  %fp_ny = extractvalue { i64, i1 } %fp_yov, 0",
+            "  %fp_yf = extractvalue { i64, i1 } %fp_yov, 1",
+            "  %fp_ovf = or i1 %fp_xf, %fp_yf",
+            "  br i1 %fp_ovf, label %pc_0_entry, label %fl_pt_alloc, !prof !1",
+            "fl_pt_alloc:",
+            f"  %fp_fsp_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_FREE_START_P}",
+            "  %fp_fsp = load ptr, ptr %fp_fsp_p, align 8",
+            "  %fp_fs = load i64, ptr %fp_fsp, align 8",
+            "  %fp_nfs = add nuw i64 %fp_fs, 24",
+            f"  %fp_stp_p = getelementptr inbounds i8, ptr %vm, i64 {OFF_SCAV_THR_P}",
+            "  %fp_stp = load ptr, ptr %fp_stp_p, align 8",
+            "  %fp_st = load i64, ptr %fp_stp, align 8",
+            "  %fp_edok = icmp ule i64 %fp_nfs, %fp_st",
+            "  br i1 %fp_edok, label %fl_pt_store, label %pc_0_entry, !prof !0",
+            "fl_pt_store:",
+            "  store i64 %fp_nfs, ptr %fp_fsp, align 8",
+        ])
+        fp_na = ah.oop_to_addr(out, tg, "%fp_fs")
+        ah.st(out, tg, "i64", "%fp_ph", fp_na, 0, 8)
+        ah.st(out, tg, "i64", "%fp_nx", fp_na, 8, 8)
+        ah.st(out, tg, "i64", "%fp_ny", fp_na, 16, 8)
+        out.append("  ret i64 %fp_fs")
+        return "fl_pt_chk"
 
     return None
 
@@ -4748,7 +4931,7 @@ def emit_aot_collect_loop_fast_path(
         "fl_col_scan:",
         # Require pure_only = 1 (zero remote-temp stores) so OldSpace write-barrier bailout
         # (%fc_wb -> fl_col_yield -> pc_12_entry) can NEVER double-execute a block side effect!
-        "  %fc_bcs = call i32 @llvmir_aot_scan_leaf(i64 %fc_blk, i32 1, i32 1)",
+        "  %fc_bcs = call i32 @llvmir_aot_scan_leaf(ptr %vm, i64 %fc_blk, i32 1, i32 1)",
         "  %fc_bok = icmp ne i32 %fc_bcs, 0",
         "  br i1 %fc_bok, label %fl_col_prep, label %pc_12_entry, !prof !0",
         "fl_col_prep:",
@@ -5241,6 +5424,10 @@ def lower_method_aot(
         # Special-case `bc_push_one` (op 81): its canonical IR contains a Pass-1-only
         # `if (vm_try_fuse_push_one_add())` branch that peeks TOS; in Pass 3 AOT, LLVM -O3
         # fuses `pushOne + add` automatically across SSA, so emit the non-fused push directly.
+        if op == 79:
+            out.append(f"  store i64 %vm_nil, ptr %stk.{in_depth}, align 8")
+            out.append(f"  br label %pc_{ins.next_pc}_entry")
+            continue
         if op == 81:
             out.append(f"  store i64 9, ptr %stk.{in_depth}, align 8")
             out.append(f"  br label %pc_{ins.next_pc}_entry")
@@ -5342,7 +5529,7 @@ def lower_method_aot(
                         if bval >= 128:
                             bval -= 256
                         out.append(f"  {dst} = add i32 {bval}, 0")
-                    elif name == "vm_try_fuse_push_one_add":
+                    elif name in ("vm_try_fuse_push_one_add", "vm_peek_next_op", "vm_has_tos"):
                         out.append(f"  {dst} = add i32 0, 0")
                     elif name == "vm_read_method_header":
                         out.append(f"  {dst} = add i64 {header_oop}, 0")
@@ -5723,6 +5910,7 @@ def lower_method_aot(
                         terminated = True
                     elif name == "vm_send_closure_value":
                         na_c = int(args[0])
+                        assert na_c in (0, 1), f"llvmir_aot_closure_val only supports nargs in (0, 1), got {na_c}"
                         surviving = cur_d - na_c - 1
                         emit_spill_temps(out)
                         sd_sp = emit_spill_stack(out, cur_d)
@@ -5936,7 +6124,8 @@ define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp
   ret i64 %r
 }}""")
 
-    return "\n".join(out), bool(osr_pcs)
+    has_fast_loop_pin = fast_entry_lbl in ("fl_inj_chk", "fl_ado_chk", "fl_kvd_chk")
+    return "\n".join(out), bool(osr_pcs), has_fast_loop_pin
 
 
 def generate_aot_ir(
@@ -5994,6 +6183,7 @@ def generate_aot_ir(
     parts: List[str] = [
         f"; Generated by src/llvmir/tools/lower_pass3_aot.py from {os.path.basename(canonical_ll)}",
         f"; Pass 3: Offline Whole-Method AOT ({target}/{target_os}, address32={address32}, with_jit={with_jit}, methods={len(methods)})",
+        'source_filename = "llvmir_pass3_aot.ll"',
         target_hdr,
         "",
         "%struct.LLVMIRAotEntry = type { i64, i64, i32, i32, ptr, ptr, ptr }",
@@ -6043,9 +6233,11 @@ def generate_aot_ir(
 
     # Emit all AOT method functions
     has_osr_map: Dict[int, bool] = {}
+    has_fl_map: Dict[int, bool] = {}
     for m in methods:
-        m_ir, has_osr = lower_method_aot(m, funcs, prof_map, target, address32, with_jit)
+        m_ir, has_osr, has_fl = lower_method_aot(m, funcs, prof_map, target, address32, with_jit)
         has_osr_map[m["id"]] = has_osr
+        has_fl_map[m["id"]] = has_fl
         parts.append(m_ir)
         parts.append("")
 
@@ -6059,7 +6251,7 @@ def generate_aot_ir(
         hd = int(m["header_oop"], 16)
         hd_s = hd - (1 << 64) if hd >= (1 << 63) else hd
         blen = len(m["bytecodes"])
-        mflags = 1 if has_osr_map[mid] else 0
+        mflags = (1 if has_osr_map[mid] else 0) | (2 if has_fl_map[mid] else 0)
         jit_e0_sym = f"@llvmir_aot_e0_{mid}" if (with_jit and not is_wasm) else "null"
         tbl_entries.append(
             f"  %struct.LLVMIRAotEntry {{ i64 {h64_s}, i64 {hd_s}, i32 {blen}, i32 {mflags}, ptr @llvmir_aot_bc_{mid}, ptr @llvmir_aot_fn_{mid}, ptr {jit_e0_sym} }}"
