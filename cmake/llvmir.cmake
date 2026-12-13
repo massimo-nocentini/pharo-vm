@@ -247,10 +247,13 @@ set(LLVMIR_ORIG_INTERP "${VMSOURCEFILES}")
 set(LLVMIR_INTERP_C    "${LLVMIR_BUILD_DIR}/interp_llvmir.c")
 set(LLVMIR_CANONICAL_LL "${LLVMIR_BUILD_DIR}/canonical.ll")
 set(LLVMIR_PASS1_LL    "${LLVMIR_BUILD_DIR}/interp_pass1.ll")
+set(LLVMIR_PASS1_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_pass1.stamp")
 set(LLVMIR_PASS1_BC    "${LLVMIR_BUILD_DIR}/interp_pass1.bc")
 set(LLVMIR_PASS1_OBJ   "${LLVMIR_BUILD_DIR}/interp_pass1.o")
 set(LLVMIR_SIMD_LL     "${LLVMIR_BUILD_DIR}/simd_prims_${LLVMIR_ARCH}.ll")
 set(LLVMIR_SIMD_OBJ    "${LLVMIR_BUILD_DIR}/simd_prims_${LLVMIR_ARCH}.o")
+set(LLVMIR_SIMD_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_simd_prims_${LLVMIR_ARCH}.stamp")
+set(LLVMIR_VERIFY_STAMPS "${LLVMIR_PASS1_VERIFY_STAMP}" "${LLVMIR_SIMD_VERIFY_STAMP}")
 
 set(_llvmir_jit_flag)
 set(_llvmir_aot_flag)
@@ -267,6 +270,8 @@ if(LLVM_IR_JIT)
     set(LLVMIR_STENCILS_BC  "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.bc")
     set(LLVMIR_STENCILS_OBJ "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.o")
     set(LLVMIR_STENCILS_H   "${LLVMIR_BUILD_DIR}/stencils_${LLVMIR_ARCH}.h")
+    set(LLVMIR_STENCILS_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_stencils_${LLVMIR_ARCH}.stamp")
+    list(APPEND LLVMIR_VERIFY_STAMPS "${LLVMIR_STENCILS_VERIFY_STAMP}")
     list(APPEND _llvmir_extra_interp_deps
         "${LLVMIR_ROOT}/src/jit_pass2.inc"
         "${LLVMIR_STENCILS_H}"
@@ -281,6 +286,8 @@ if(LLVM_IR_AOT)
     set(_llvmir_aot_flag "--aot")
     list(APPEND _llvmir_interp_defs "LLVM_IR_AOT=1")
     set(LLVMIR_AOT_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.ll")
+    set(LLVMIR_AOT_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_aot_pass3_${LLVMIR_ARCH}.stamp")
+    list(APPEND LLVMIR_VERIFY_STAMPS "${LLVMIR_AOT_VERIFY_STAMP}")
     set(LLVMIR_AOT_BC  "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.bc")
     set(LLVMIR_AOT_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.o")
 endif()
@@ -430,6 +437,21 @@ add_custom_command(
     VERBATIM
 )
 
+# Step 3b: Verify Pass 1 native LLVM IR invariants before compiling object
+add_custom_command(
+    OUTPUT "${LLVMIR_PASS1_VERIFY_STAMP}"
+    COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+            --mode pass1-native --arch "${LLVMIR_ARCH}"
+            --canonical "${LLVMIR_CANONICAL_LL}"
+            --stamp "${LLVMIR_PASS1_VERIFY_STAMP}"
+            "${LLVMIR_PASS1_LL}"
+    DEPENDS "${LLVMIR_PASS1_LL}"
+            "${LLVMIR_CANONICAL_LL}"
+            "${LLVMIR_CONFIG_STAMP}"
+            "${LLVMIR_ROOT}/tools/verify_ir.py"
+    COMMENT "LLVM-IR Verify: checking Pass 1 native (${LLVMIR_ARCH}) IR invariants"
+    VERBATIM
+)
 
 # Step 4: Optimize & codegen interp_pass1.o (zero LLVM dependency at runtime!)
 add_custom_command(
@@ -469,6 +491,26 @@ add_custom_command(
     DEPENDS "${LLVMIR_SIMD_LL}"
             "${LLVMIR_CONFIG_STAMP}"
     COMMENT "LLVM-IR Stage 3: compiling native ${LLVMIR_ARCH} SIMD primitives object"
+    VERBATIM
+)
+set(_llvmir_simd_verify_obj_args)
+if(LLVMIR_OBJDUMP)
+    set(_llvmir_simd_verify_obj_args --obj "${LLVMIR_SIMD_OBJ}" --objdump "${LLVMIR_OBJDUMP}")
+else()
+    message(WARNING "LLVMIR_OBJDUMP not found; Stage 3 SIMD verification will check IR only (disassembly check skipped)")
+endif()
+add_custom_command(
+    OUTPUT "${LLVMIR_SIMD_VERIFY_STAMP}"
+    COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+            --mode simd-prims --target "${LLVMIR_ARCH}"
+            ${_llvmir_simd_verify_obj_args}
+            --stamp "${LLVMIR_SIMD_VERIFY_STAMP}"
+            "${LLVMIR_SIMD_LL}"
+    DEPENDS "${LLVMIR_SIMD_LL}"
+            "${LLVMIR_SIMD_OBJ}"
+            "${LLVMIR_CONFIG_STAMP}"
+            "${LLVMIR_ROOT}/tools/verify_ir.py"
+    COMMENT "LLVM-IR Verify: checking Stage 3 SIMD primitives (${LLVMIR_ARCH}) IR & disassembly"
     VERBATIM
 )
 set_source_files_properties("${LLVMIR_SIMD_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
@@ -512,6 +554,22 @@ if(LLVM_IR_JIT)
         COMMENT "LLVM-IR Pass 2: extracting ${LLVMIR_ARCH} Copy-and-Patch stencils header"
         VERBATIM
     )
+    add_custom_command(
+        OUTPUT "${LLVMIR_STENCILS_VERIFY_STAMP}"
+        COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                --mode pass2-stencils --arch "${LLVMIR_ARCH}"
+                --header "${LLVMIR_STENCILS_H}"
+                --jit-inc "${LLVMIR_ROOT}/src/jit_pass2.inc"
+                --stamp "${LLVMIR_STENCILS_VERIFY_STAMP}"
+                "${LLVMIR_STENCILS_LL}"
+        DEPENDS "${LLVMIR_STENCILS_LL}"
+                "${LLVMIR_STENCILS_H}"
+                "${LLVMIR_ROOT}/src/jit_pass2.inc"
+                "${LLVMIR_CONFIG_STAMP}"
+                "${LLVMIR_ROOT}/tools/verify_ir.py"
+        COMMENT "LLVM-IR Verify: checking Pass 2 (${LLVMIR_ARCH}) stencil IR & header invariants"
+        VERBATIM
+    )
 
     include_directories("${LLVMIR_BUILD_DIR}")
 endif()
@@ -531,6 +589,20 @@ if(LLVM_IR_AOT)
                 "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
                 "${LLVMIR_ROOT}/tools/lower_pass1.py"
         COMMENT "LLVM-IR Pass 3: lowering canonical IR + profile to native ${LLVMIR_ARCH} Whole-Method AOT IR"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${LLVMIR_AOT_VERIFY_STAMP}"
+        COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                --mode pass3-aot --target "${LLVMIR_ARCH}"
+                --canonical "${LLVMIR_CANONICAL_LL}"
+                --stamp "${LLVMIR_AOT_VERIFY_STAMP}"
+                "${LLVMIR_AOT_LL}"
+        DEPENDS "${LLVMIR_AOT_LL}"
+                "${LLVMIR_CANONICAL_LL}"
+                "${LLVMIR_CONFIG_STAMP}"
+                "${LLVMIR_ROOT}/tools/verify_ir.py"
+        COMMENT "LLVM-IR Verify: checking Pass 3 AOT (${LLVMIR_ARCH}) IR invariants"
         VERBATIM
     )
     add_custom_command(

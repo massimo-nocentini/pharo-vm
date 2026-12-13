@@ -570,6 +570,10 @@ set(VM_SOURCES
 
 add_executable(${VM_EXECUTABLE_NAME} ${VM_FRONTEND_APPLICATION_TYPE} ${VM_FRONTEND_SOURCES})
 addLibraryWithRPATH(${VM_LIBRARY_NAME} ${VM_SOURCES})
+if(LLVMIR_VERIFY_STAMPS)
+    add_custom_target(llvmir_verify DEPENDS ${LLVMIR_VERIFY_STAMPS})
+    add_dependencies(${VM_LIBRARY_NAME} llvmir_verify)
+endif()
 if(LLVMIR_PGO_LINK_OPTIONS)
     target_link_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_PGO_LINK_OPTIONS})
 endif()

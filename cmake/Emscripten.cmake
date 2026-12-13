@@ -256,9 +256,12 @@ if(LLVM_IR_INTERP)
     set(LLVMIR_INTERP_C      "${LLVMIR_BUILD_DIR}/interp_llvmir.c")
     set(LLVMIR_CANONICAL_LL  "${LLVMIR_BUILD_DIR}/canonical.ll")
     set(LLVMIR_PASS1_WASM_LL "${LLVMIR_BUILD_DIR}/interp_pass1_wasm.ll")
+    set(LLVMIR_PASS1_WASM_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_pass1_wasm.stamp")
     set(LLVMIR_PASS1_WASM_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm.o")
     set(LLVMIR_SIMD_WASM_LL  "${LLVMIR_BUILD_DIR}/simd_prims_wasm.ll")
+    set(LLVMIR_SIMD_WASM_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_simd_prims_wasm.stamp")
     set(LLVMIR_SIMD_WASM_OBJ "${LLVMIR_BUILD_DIR}/simd_prims_wasm.o")
+    set(LLVMIR_VERIFY_STAMPS "${LLVMIR_PASS1_WASM_VERIFY_STAMP}" "${LLVMIR_SIMD_WASM_VERIFY_STAMP}")
     set(_llvmir_wasm_simd_enabled "${WASM_SIMD128}")
     if(_llvmir_wasm_simd_enabled AND WASM_SJLJ STREQUAL "wasm-legacy")
         message(STATUS "LLVM-IR Wasm Stage 3: disabling WASM_SIMD128 under WASM_SJLJ=wasm-legacy for older engine compatibility")
@@ -272,8 +275,12 @@ if(LLVM_IR_INTERP)
         set(_llvmir_wasm_simd_verify_flag "--no-simd")
     endif()
     get_filename_component(_emcc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+    find_program(_llvmir_wasm_objdump NAMES llvm-objdump HINTS "${_emcc_dir}/../bin" "${_emcc_dir}" NO_DEFAULT_PATH)
+    set(_llvmir_wasm_simd_obj_verify_args)
     if(_llvmir_wasm_objdump AND _llvmir_wasm_simd_enabled)
+        set(_llvmir_wasm_simd_obj_verify_args --obj "${LLVMIR_SIMD_WASM_OBJ}" --objdump "${_llvmir_wasm_objdump}")
     endif()
+    set(LLVMIR_WASM_WEB_VERIFY_STAMPS "")
     set(_llvmir_wasm_addr_flag)
     if(WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
         set(_llvmir_wasm_addr_flag "--address32")
@@ -285,6 +292,8 @@ if(LLVM_IR_INTERP)
         endif()
         set(_llvmir_wasm_aot_flag "--aot")
         set(LLVMIR_AOT_WASM_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.ll")
+        set(LLVMIR_AOT_WASM_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_aot_pass3_wasm.stamp")
+        list(APPEND LLVMIR_VERIFY_STAMPS "${LLVMIR_AOT_WASM_VERIFY_STAMP}")
         set(LLVMIR_AOT_WASM_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.o")
         message(STATUS "LLVM_IR_AOT=ON (Emscripten): build-time Pass 3 Offline Whole-Method AOT enabled (profile=${LLVM_IR_AOT_PROFILE})")
     endif()
@@ -344,6 +353,19 @@ if(LLVM_IR_INTERP)
         COMMENT "LLVM-IR Wasm Pass 1: lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
         VERBATIM)
     add_custom_command(
+        OUTPUT "${LLVMIR_PASS1_WASM_VERIFY_STAMP}"
+        COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                --mode pass1-wasm
+                --canonical "${LLVMIR_CANONICAL_LL}"
+                --stamp "${LLVMIR_PASS1_WASM_VERIFY_STAMP}"
+                "${LLVMIR_PASS1_WASM_LL}"
+        DEPENDS "${LLVMIR_PASS1_WASM_LL}"
+                "${LLVMIR_CANONICAL_LL}"
+                "${LLVMIR_WASM_CONFIG_STAMP}"
+                "${LLVMIR_ROOT}/tools/verify_ir.py"
+        COMMENT "LLVM-IR Wasm Verify: checking Pass 1 WebAssembly IR invariants"
+        VERBATIM)
+    add_custom_command(
         OUTPUT "${LLVMIR_PASS1_WASM_OBJ}"
         COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                 -c "${LLVMIR_PASS1_WASM_LL}" -o "${LLVMIR_PASS1_WASM_OBJ}"
@@ -370,6 +392,19 @@ if(LLVM_IR_INTERP)
                 "${LLVMIR_WASM_CONFIG_STAMP}"
         COMMENT "LLVM-IR Wasm Stage 3: compiling WebAssembly SIMD primitives object"
         VERBATIM)
+    add_custom_command(
+        OUTPUT "${LLVMIR_SIMD_WASM_VERIFY_STAMP}"
+        COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                --mode simd-prims --target wasm64 ${_llvmir_wasm_simd_verify_flag}
+                ${_llvmir_wasm_simd_obj_verify_args}
+                --stamp "${LLVMIR_SIMD_WASM_VERIFY_STAMP}"
+                "${LLVMIR_SIMD_WASM_LL}"
+        DEPENDS "${LLVMIR_SIMD_WASM_LL}"
+                "${LLVMIR_SIMD_WASM_OBJ}"
+                "${LLVMIR_WASM_CONFIG_STAMP}"
+                "${LLVMIR_ROOT}/tools/verify_ir.py"
+        COMMENT "LLVM-IR Wasm Verify: checking Stage 3 SIMD primitives IR & disassembly invariants"
+        VERBATIM)
     set_source_files_properties("${LLVMIR_SIMD_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     set(PHARO_WASM_LLVMIR_OBJ "${LLVMIR_PASS1_WASM_OBJ}" "${LLVMIR_SIMD_WASM_OBJ}")
     if(LLVM_IR_AOT)
@@ -387,6 +422,19 @@ if(LLVM_IR_INTERP)
             COMMENT "LLVM-IR Wasm Pass 3: lowering canonical IR + profile to WebAssembly Whole-Method AOT IR"
             VERBATIM)
         add_custom_command(
+            OUTPUT "${LLVMIR_AOT_WASM_VERIFY_STAMP}"
+            COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                    --mode pass3-aot --target wasm64
+                    --canonical "${LLVMIR_CANONICAL_LL}"
+                    --stamp "${LLVMIR_AOT_WASM_VERIFY_STAMP}"
+                    "${LLVMIR_AOT_WASM_LL}"
+            DEPENDS "${LLVMIR_AOT_WASM_LL}"
+                    "${LLVMIR_CANONICAL_LL}"
+                    "${LLVMIR_WASM_CONFIG_STAMP}"
+                    "${LLVMIR_ROOT}/tools/verify_ir.py"
+            COMMENT "LLVM-IR Wasm Verify: checking Pass 3 WebAssembly AOT IR invariants"
+            VERBATIM)
+        add_custom_command(
             OUTPUT "${LLVMIR_AOT_WASM_OBJ}"
             COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                     -c "${LLVMIR_AOT_WASM_LL}" -o "${LLVMIR_AOT_WASM_OBJ}"
@@ -400,6 +448,8 @@ if(LLVM_IR_INTERP)
     if(WASM_WEB_MEMORY64 STREQUAL "2" AND NOT WASM_NODE_MEMORY64 STREQUAL "2")
         # Mixed mode (web 32-bit memory, node memory64): give pharo-web its own --address32 object(s)
         set(LLVMIR_PASS1_WASM_WEB_LL  "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.ll")
+        set(LLVMIR_PASS1_WASM_WEB_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_pass1_wasm_a32.stamp")
+        list(APPEND LLVMIR_WASM_WEB_VERIFY_STAMPS "${LLVMIR_PASS1_WASM_WEB_VERIFY_STAMP}")
         set(LLVMIR_PASS1_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.o")
         add_custom_command(
             OUTPUT "${LLVMIR_PASS1_WASM_WEB_LL}"
@@ -413,6 +463,19 @@ if(LLVM_IR_INTERP)
             COMMENT "LLVM-IR Wasm Pass 1 (web --address32): lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
             VERBATIM)
         add_custom_command(
+            OUTPUT "${LLVMIR_PASS1_WASM_WEB_VERIFY_STAMP}"
+            COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                    --mode pass1-wasm
+                    --canonical "${LLVMIR_CANONICAL_LL}"
+                    --stamp "${LLVMIR_PASS1_WASM_WEB_VERIFY_STAMP}"
+                    "${LLVMIR_PASS1_WASM_WEB_LL}"
+            DEPENDS "${LLVMIR_PASS1_WASM_WEB_LL}"
+                    "${LLVMIR_CANONICAL_LL}"
+                    "${LLVMIR_WASM_CONFIG_STAMP}"
+                    "${LLVMIR_ROOT}/tools/verify_ir.py"
+            COMMENT "LLVM-IR Wasm Verify (web --address32): checking Pass 1 WebAssembly IR invariants"
+            VERBATIM)
+        add_custom_command(
             OUTPUT "${LLVMIR_PASS1_WASM_WEB_OBJ}"
             COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
                     -c "${LLVMIR_PASS1_WASM_WEB_LL}" -o "${LLVMIR_PASS1_WASM_WEB_OBJ}"
@@ -424,6 +487,8 @@ if(LLVM_IR_INTERP)
         set(PHARO_WASM_LLVMIR_WEB_OBJ "${LLVMIR_PASS1_WASM_WEB_OBJ}")
         if(LLVM_IR_AOT)
             set(LLVMIR_AOT_WASM_WEB_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm_a32.ll")
+            set(LLVMIR_AOT_WASM_WEB_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_aot_pass3_wasm_a32.stamp")
+            list(APPEND LLVMIR_WASM_WEB_VERIFY_STAMPS "${LLVMIR_AOT_WASM_WEB_VERIFY_STAMP}")
             set(LLVMIR_AOT_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm_a32.o")
             add_custom_command(
                 OUTPUT "${LLVMIR_AOT_WASM_WEB_LL}"
@@ -437,6 +502,19 @@ if(LLVM_IR_INTERP)
                         "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
                         "${LLVMIR_ROOT}/tools/lower_pass1.py"
                 COMMENT "LLVM-IR Wasm Pass 3 (web --address32): lowering canonical IR + profile to WebAssembly Whole-Method AOT IR"
+                VERBATIM)
+            add_custom_command(
+                OUTPUT "${LLVMIR_AOT_WASM_WEB_VERIFY_STAMP}"
+                COMMAND "${PHARO_WASM_FAST_INTERP_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
+                        --mode pass3-aot --target wasm64
+                        --canonical "${LLVMIR_CANONICAL_LL}"
+                        --stamp "${LLVMIR_AOT_WASM_WEB_VERIFY_STAMP}"
+                        "${LLVMIR_AOT_WASM_WEB_LL}"
+                DEPENDS "${LLVMIR_AOT_WASM_WEB_LL}"
+                        "${LLVMIR_CANONICAL_LL}"
+                        "${LLVMIR_WASM_CONFIG_STAMP}"
+                        "${LLVMIR_ROOT}/tools/verify_ir.py"
+                COMMENT "LLVM-IR Wasm Verify (web --address32): checking Pass 3 WebAssembly AOT IR invariants"
                 VERBATIM)
             add_custom_command(
                 OUTPUT "${LLVMIR_AOT_WASM_WEB_OBJ}"
@@ -688,6 +766,10 @@ macro(add_third_party_dependencies_per_platform)
     target_link_libraries(${VM_EXECUTABLE_NAME} ${PHARO_WASM_BUILTIN_PLUGINS})
 
     add_executable(pharo-web ${VM_FRONTEND_SOURCES})
+    if(LLVMIR_WASM_WEB_VERIFY_STAMPS)
+        add_custom_target(llvmir_verify_web DEPENDS ${LLVMIR_WASM_WEB_VERIFY_STAMPS})
+        add_dependencies(pharo-web llvmir_verify_web)
+    endif()
     if(PHARO_WASM_LLVMIR_WEB_OBJ)
         # Mixed mode: link --address32 Pass 1 object before libPharoVMCore.a so pharo-web uses 32-bit locals
         target_sources(pharo-web PRIVATE ${PHARO_WASM_LLVMIR_WEB_OBJ})
