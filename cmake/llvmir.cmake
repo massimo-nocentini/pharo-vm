@@ -393,6 +393,7 @@ file(WRITE "${_llvmir_cfg_tmp}"
     "PGO_GEN=${LLVM_IR_PGO_GEN}\nPGO_USE=${_llvmir_pgo_use_abs}\nPGO_SHA256=${_llvmir_pgo_sha256}\n"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
     "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
+    "CANON_FLAGS=-ffreestanding -fno-stack-protector -ffp-contract=off\n"
 )
 configure_file("${_llvmir_cfg_tmp}" "${LLVMIR_CONFIG_STAMP}" COPYONLY)
 
@@ -415,13 +416,24 @@ add_custom_command(
 )
 
 # Step 2: Compile Single-Source-of-Truth Spur64 SistaV1 bytecodes -> canonical.ll
-set(_llvmir_clang_extra -ffreestanding)
-if(APPLE AND CMAKE_OSX_SYSROOT)
-    list(APPEND _llvmir_clang_extra -isysroot "${CMAKE_OSX_SYSROOT}")
+set(_llvmir_clang_extra -ffreestanding -fno-stack-protector)
+if(APPLE)
+    set(_llvmir_osx_sdk "")
+    if(CMAKE_OSX_SYSROOT AND IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
+        set(_llvmir_osx_sdk "${CMAKE_OSX_SYSROOT}")
+    elseif(_CMAKE_OSX_SYSROOT_PATH AND IS_DIRECTORY "${_CMAKE_OSX_SYSROOT_PATH}")
+        set(_llvmir_osx_sdk "${_CMAKE_OSX_SYSROOT_PATH}")
+    elseif(OSX_SDK_PATH AND IS_DIRECTORY "${OSX_SDK_PATH}")
+        set(_llvmir_osx_sdk "${OSX_SDK_PATH}")
+    endif()
+    if(_llvmir_osx_sdk)
+        list(APPEND _llvmir_clang_extra -isysroot "${_llvmir_osx_sdk}")
+    endif()
 endif()
 add_custom_command(
     OUTPUT "${LLVMIR_CANONICAL_LL}"
-    COMMAND "${LLVMIR_CLANG}" -O2 ${_llvmir_clang_extra} -fno-inline-functions -emit-llvm -S
+    COMMAND "${LLVMIR_CLANG}" --target=${LLVMIR_TRIPLE} -O2 ${_llvmir_clang_extra}
+            -ffp-contract=off -fno-inline-functions -emit-llvm -S
             -I "${LLVMIR_ROOT}/include"
             "${LLVMIR_ROOT}/src/bytecodes.c"
             -o "${LLVMIR_CANONICAL_LL}"

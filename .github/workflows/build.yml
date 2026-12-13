@@ -1241,6 +1241,180 @@ jobs:
             make -C experiments/llvm-ir-prototype clean aarch64-stencils
           fi
 
+  # Apple Silicon (arm64) LLVM-IR Pass 1 + Pass 2 Copy-and-Patch JIT + Pass 3 AOT + SIMD CI job.
+  # Non-blocking for release (same as Linux llvm-ir): proves Homebrew upstream LLVM selection
+  # (rejecting AppleClang), Mach-O Pass 1/Pass 3/SIMD codegen & verification, MAP_JIT W^X execution,
+  # zero runtime libLLVM/Homebrew linkage, differential fuzzing, and tinyBenchmarks on macOS arm64.
+  llvm-ir-macos:
+    name: macOS arm64 (LLVM-IR JIT+AOT)
+    needs: generate
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the release tags
+        run: |
+          git fetch --no-tags --force https://github.com/pharo-project/pharo-vm.git '+refs/tags/v*:refs/tags/v*'
+          git describe --tags --match 'v[0-9]*'
+
+      - name: Check the architecture of the runner
+        run: test "$(uname -m)" = "arm64"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: generated-sources
+          path: build
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: generated-sources-stackvm
+          path: build-stackvm/generated
+
+      - name: Install Homebrew upstream LLVM
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          brew install llvm
+          llvm_bin="$(brew --prefix llvm)/bin"
+          "$llvm_bin/clang" --version | tee "$RUNNER_TEMP/brew-llvm-version.txt"
+          if grep -q "Apple clang" "$RUNNER_TEMP/brew-llvm-version.txt"; then
+            echo "ERROR: expected upstream Homebrew LLVM, got Apple clang"
+            exit 1
+          fi
+          ver_major=$(sed -nE 's/.*version ([0-9]+)\..*/\1/p' "$RUNNER_TEMP/brew-llvm-version.txt" | head -n 1)
+          test -n "$ver_major" && test "$ver_major" -ge 19
+          test -x "$llvm_bin/opt"
+          test -x "$llvm_bin/llc"
+          test -x "$llvm_bin/llvm-objdump"
+          echo "BREW_LLVM_BIN=$llvm_bin" >> "$GITHUB_ENV"
+
+      - name: Verify cmake/llvmir.cmake rejects AppleClang and picks Homebrew LLVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f build-stackvm/generated/64/vm/src/interp.c
+          test -f build-stackvm/generated/64/vm/include/interp.h
+          if cmake -S . -B "$RUNNER_TEMP/bad-appleclang" \
+              -DFLAVOUR=StackVM \
+              -DLLVM_IR_INTERP=ON \
+              -DLLVMIR_CLANG=/usr/bin/clang \
+              -DGENERATE_SOURCES=OFF \
+              -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+              -DBUILD_WITH_GRAPHVIZ=OFF \
+              -DBUILD_BUNDLE=OFF \
+              -DFEATURE_LIB_CAIRO=OFF \
+              -DFEATURE_LIB_FREETYPE2=OFF \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_SYSROOT=macosx 2>&1 | tee "$RUNNER_TEMP/appleclang-reject.txt"; then
+            echo "ERROR: cmake/llvmir.cmake failed to reject AppleClang (/usr/bin/clang)"
+            exit 1
+          fi
+          grep -Fq "requires upstream LLVM" "$RUNNER_TEMP/appleclang-reject.txt"
+
+      - name: Configure and build Stock StackVM and Hybrid LLVM-IR JIT+AOT (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ncpu="$(sysctl -n hw.ncpu)"
+          for spec in "build-llvmir-stock:OFF:OFF:OFF" "build-llvmir-hybrid:ON:ON:ON"; do
+            IFS=: read -r bdir f_interp f_jit f_aot <<< "$spec"
+            cmake -S . -B "$bdir" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DFLAVOUR=StackVM \
+              -DLLVM_IR_INTERP="$f_interp" \
+              -DLLVM_IR_JIT="$f_jit" \
+              -DLLVM_IR_AOT="$f_aot" \
+              -DGENERATE_SOURCES=OFF \
+              -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+              -DBUILD_WITH_GRAPHVIZ=OFF \
+              -DBUILD_BUNDLE=OFF \
+              -DFEATURE_LIB_CAIRO=OFF \
+              -DFEATURE_LIB_FREETYPE2=OFF \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_SYSROOT=macosx 2>&1 | tee "$RUNNER_TEMP/configure-${bdir}.txt"
+            sh scripts/check-clang.sh "$bdir"
+            if [ "$f_interp" = "ON" ]; then
+              grep -Fq "LLVMIR_CLANG   = $BREW_LLVM_BIN/clang" "$RUNNER_TEMP/configure-${bdir}.txt"
+              grep -Fq "LLVMIR_OPT     = $BREW_LLVM_BIN/opt" "$RUNNER_TEMP/configure-${bdir}.txt"
+              grep -Fq "LLVMIR_LLC     = $BREW_LLVM_BIN/llc" "$RUNNER_TEMP/configure-${bdir}.txt"
+              grep -Fq "LLVMIR_OBJDUMP = $BREW_LLVM_BIN/llvm-objdump" "$RUNNER_TEMP/configure-${bdir}.txt"
+              grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, aarch64) enabled" "$RUNNER_TEMP/configure-${bdir}.txt"
+              grep -Fq "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, aarch64) enabled" "$RUNNER_TEMP/configure-${bdir}.txt"
+            fi
+            cmake --build "$bdir" --target Pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$ncpu"
+            bin="$bdir/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo"
+            core="$bdir/build/vm/Debug/Pharo.app/Contents/MacOS/Plugins/libPharoVMCore.dylib"
+            test -x "$bin"
+            test -f "$core"
+            otool -L "$bin" "$core" | tee "$RUNNER_TEMP/otool-${bdir}.txt"
+            if grep -iE 'libLLVM|libclang|/opt/homebrew' "$RUNNER_TEMP/otool-${bdir}.txt"; then
+              echo "ERROR: unexpected runtime LLVM or Homebrew linkage in $bdir"
+              exit 1
+            fi
+            if otool -l "$bin" "$core" | grep -A 2 'cmd LC_RPATH' | grep -q '/opt/homebrew'; then
+              echo "ERROR: unexpected /opt/homebrew LC_RPATH in $bdir"
+              exit 1
+            fi
+          done
+
+      - name: Verify LLVM-IR invariants on macOS arm64 (--self-test & --mutate-real)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I src/llvmir/tools/verify_ir.py --self-test
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-native --arch aarch64 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            build-llvmir-hybrid/llvmir/interp_pass1.ll
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass2-stencils --arch aarch64 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --header build-llvmir-hybrid/llvmir/stencils_aarch64.h \
+            --jit-inc src/llvmir/src/jit_pass2.inc \
+            build-llvmir-hybrid/llvmir/stencils_aarch64.ll
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass3-aot --target aarch64 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            build-llvmir-hybrid/llvmir/aot_pass3_aarch64.ll
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode simd-prims --target aarch64 \
+            --obj build-llvmir-hybrid/llvmir/simd_prims_aarch64.o \
+            --objdump "$BREW_LLVM_BIN/llvm-objdump" \
+            build-llvmir-hybrid/llvmir/simd_prims_aarch64.ll
+
+      - name: Run tinyBenchmarks and cross-tier differential fuzzer on macOS arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-macos"
+          stock_vm="$PWD/build-llvmir-stock/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo"
+          hybrid_vm="$PWD/build-llvmir-hybrid/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo"
+          img="$RUNNER_TEMP/vmmaker-macos/VMMaker.image"
+          (
+            cd "$RUNNER_TEMP/vmmaker-macos"
+            "$hybrid_vm" --headless --version
+            "$hybrid_vm" --headless "$img" --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/macos-eval.txt"
+            grep -qx 7 "$RUNNER_TEMP/macos-eval.txt"
+            LLVMIR_JIT_STATS=1 LLVMIR_AOT_STATS=1 "$hybrid_vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/macos-bench.txt"
+            grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/macos-bench.txt"
+            grep -Eq '\[LLVM-IR Pass 2 JIT\] compiled=[1-9][0-9]*' "$RUNNER_TEMP/macos-bench.txt"
+            grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/macos-bench.txt"
+          )
+          python3 -I src/llvmir/tools/sim_c_diff.py \
+            --clang "$BREW_LLVM_BIN/clang" \
+            --vm "$stock_vm" \
+            --image "$img"
+          python3 -I src/llvmir/tools/diff_fuzz.py \
+            --seed 1337 --cases 40 --iters 25 --timeout 360 \
+            --image "$img" \
+            --vm "stack-stock=$stock_vm:ref" \
+            --vm "hybrid-jit-aot=$hybrid_vm:jit,aot"
+
   macos:
     name: macOS ${{ matrix.arch }}
     needs: generate

@@ -111,11 +111,11 @@ TARGET_HEADERS = {
         'target triple = "x86_64-apple-macos11.0"'
     ),
     ("aarch64", "linux"): (
-        'target datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"\n'
+        'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"\n'
         'target triple = "aarch64-unknown-linux-gnu"'
     ),
     ("aarch64", "darwin"): (
-        'target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"\n'
+        'target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"\n'
         'target triple = "arm64-apple-macos11.0"'
     ),
     ("wasm64", "emscripten"): (
@@ -6300,7 +6300,7 @@ def generate_aot_ir(
                 )
                 and (
                     (target_os == "linux" and "linux" in tr_low)
-                    or (target_os == "darwin" and ("apple" in tr_low or "darwin" in tr_low))
+                    or (target_os == "darwin" and ("apple" in tr_low or "darwin" in tr_low or "macos" in tr_low))
                 )
             )
         )

@@ -1825,6 +1825,38 @@ def verify_simd_prims_ll(
     return errors, stats
 
 
+def _verify_simd_prims_disasm(dis: str, target: str) -> Tuple[List[str], Dict[str, int]]:
+    errors: List[str] = []
+    stats: Dict[str, int] = {}
+    if target == "x86_64":
+        for req in ("pcmpeqb", "pmovmskb", "addps", "mulps", "addpd", "paddd", "cmpeqps"):
+            if not re.search(rf"\b{req}\b", dis):
+                errors.append(f"x86-64 SSE2 object missing expected vector instruction `{req}`")
+        bad = sorted(set(m.strip() for m in SIMD_FORBIDDEN_X64_INSNS.findall(dis)))
+        if bad:
+            errors.append(f"x86-64 baseline SSE2 object contains forbidden non-SSE2 instructions: {', '.join(bad)}")
+        stats["sse2_verified"] = 1
+    elif target == "aarch64":
+        # Accept both ELF NEON syntax (`cmeq v0.16b`) and Darwin Mach-O Apple NEON syntax (`cmeq.16b v0`)
+        for label, pat in (
+            ("cmeq.16b", r"\bcmeq(?:\.16b\s+v\d+|\s+v\d+\.16b)\b"),
+            ("fadd.4s",  r"\bfadd(?:\.4s\s+v\d+|\s+v\d+\.4s)\b"),
+            ("fmul.4s",  r"\bfmul(?:\.4s\s+v\d+|\s+v\d+\.4s)\b"),
+            ("fadd.2d",  r"\bfadd(?:\.2d\s+v\d+|\s+v\d+\.2d)\b"),
+            ("fcvtl",    r"\bfcvtl\b"),
+            ("add.4s",   r"\badd(?:\.4s\s+v\d+|\s+v\d+\.4s)\b"),
+        ):
+            if not re.search(pat, dis):
+                errors.append(f"AArch64 NEON object missing expected vector instruction `{label}`")
+        stats["neon_verified"] = 1
+    elif target == "wasm64":
+        for req in ("i8x16.eq", "v128.any_true", "f32x4.add", "f32x4.mul", "f32x4.eq", "f64x2.add", "i32x4.add"):
+            if req not in dis:
+                errors.append(f"Wasm SIMD128 object missing expected vector instruction `{req}`")
+        stats["wasm_simd128_verified"] = 1
+    return errors, stats
+
+
 def verify_simd_prims_obj(
     obj_path: str, target: str, objdump_path: str, expect_simd: bool = True
 ) -> Tuple[List[str], Dict[str, int]]:
@@ -1842,33 +1874,7 @@ def verify_simd_prims_obj(
     if proc.returncode != 0:
         errors.append(f"llvm-objdump failed on {obj_path}: {proc.stderr.strip()}")
         return errors, stats
-    dis = proc.stdout
-    if target == "x86_64":
-        for req in ("pcmpeqb", "pmovmskb", "addps", "mulps", "addpd", "paddd", "cmpeqps"):
-            if not re.search(rf"\b{req}\b", dis):
-                errors.append(f"x86-64 SSE2 object missing expected vector instruction `{req}`")
-        bad = sorted(set(m.strip() for m in SIMD_FORBIDDEN_X64_INSNS.findall(dis)))
-        if bad:
-            errors.append(f"x86-64 baseline SSE2 object contains forbidden non-SSE2 instructions: {', '.join(bad)}")
-        stats["sse2_verified"] = 1
-    elif target == "aarch64":
-        for label, pat in (
-            ("cmeq.16b", r"\bcmeq\s+v\d+\.16b\b"),
-            ("fadd.4s",  r"\bfadd\s+v\d+\.4s\b"),
-            ("fmul.4s",  r"\bfmul\s+v\d+\.4s\b"),
-            ("fadd.2d",  r"\bfadd\s+v\d+\.2d\b"),
-            ("fcvtl",    r"\bfcvtl\b"),
-            ("add.4s",   r"\badd\s+v\d+\.4s\b"),
-        ):
-            if not re.search(pat, dis):
-                errors.append(f"AArch64 NEON object missing expected vector instruction `{label}`")
-        stats["neon_verified"] = 1
-    elif target == "wasm64":
-        for req in ("i8x16.eq", "v128.any_true", "f32x4.add", "f32x4.mul", "f32x4.eq", "f64x2.add", "i32x4.add"):
-            if req not in dis:
-                errors.append(f"Wasm SIMD128 object missing expected vector instruction `{req}`")
-        stats["wasm_simd128_verified"] = 1
-    return errors, stats
+    return _verify_simd_prims_disasm(proc.stdout, target)
 
 
 def run_self_test() -> int:
@@ -2239,6 +2245,15 @@ def run_self_test() -> int:
     expect_pass(
         "simd_no_vectors_allowed_when_off",
         verify_simd_prims_ll(parse_ir_text(simd_good_ll.replace("<16 x i8>", "i8")), "x86_64", False)[0],
+    )
+    a64_elf_dis = "cmeq v0.16b, v0.16b, v1.16b\nfadd v0.4s, v0.4s, v1.4s\nfmul v0.4s, v0.4s, v1.4s\nfadd v0.2d, v0.2d, v1.2d\nfcvtl v0.2d, v0.2s\nadd v0.4s, v0.4s, v1.4s\n"
+    a64_macho_dis = "cmeq.16b\tv0, v0, v1\nfadd.4s\tv0, v0, v1\nfmul.4s\tv0, v0, v1\nfadd.2d\tv0, v0, v1\nfcvtl\tv0, v0\nadd.4s\tv0, v0, v1\n"
+    expect_pass("simd_a64_elf_disasm", _verify_simd_prims_disasm(a64_elf_dis, "aarch64")[0])
+    expect_pass("simd_a64_macho_disasm", _verify_simd_prims_disasm(a64_macho_dis, "aarch64")[0])
+    expect_fail(
+        "simd_a64_macho_missing_fadd4s",
+        _verify_simd_prims_disasm(a64_macho_dis.replace("fadd.4s", "fsub.4s"), "aarch64")[0],
+        "missing expected vector instruction `fadd.4s`",
     )
 
     print(f"verify_ir --self-test: {passed} passed, {failed} failed")
