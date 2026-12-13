@@ -88,12 +88,12 @@ WASM_DEBUG ?= 0
 WASM_SJLJ ?= wasm
 WASM_WEB_MEMORY64 ?= 2
 WASM_NODE_MEMORY64 ?= 2
-# the fast interpreter (src/emscripten/fastinterp) or the generated one, with
-# the fast one also a web VM of the generated (upstream) one, which the pages
-# run when the user chooses it (pharo-web-stock: WASM_STOCK_INTERP), and the
-# narrowing of the addresses of the linked modules (NARROW or OFF)
-WASM_FAST_INTERP ?= ON
-WASM_LLVM_IR ?= $(if $(filter OFF,$(WASM_FAST_INTERP)),OFF,ON)
+# the unified LLVM-IR interpreter (WASM_LLVM_IR, with Pass 3 AOT by default) or
+# the generated one; with WASM_LLVM_IR=ON, also a web VM of the generated
+# (upstream) one, which the pages run when the user chooses it (pharo-web-stock:
+# WASM_STOCK_INTERP), and the narrowing of the addresses of the linked modules
+# (NARROW or OFF)
+WASM_LLVM_IR ?= ON
 WASM_LLVM_IR_AOT ?= $(WASM_LLVM_IR)
 WASM_STOCK_INTERP ?= ON
 WASM_TUNE ?= NARROW
@@ -261,6 +261,14 @@ ifneq ($(filter $(WASM_GOALS) $(W)/%,$(WASM_REQUESTED)),)
 ifneq ($(filter-out OFF off Off 0 NO no No FALSE false False,$(WASM_SDL2)),)
 $(error WASM_SDL2 ($(WASM_SDL2)) is gone: the WebAssembly VM has no SDL2 any more, nor the site its page sdl.html (the world page draws the world through OSWebDriver). Drop WASM_SDL2)
 endif
+# WASM_FAST_INTERP is gone: the hand-written fast interpreter
+# (src/emscripten/fastinterp) has been retired in favor of the unified LLVM-IR
+# interpreter (WASM_LLVM_IR=ON by default).  Refuse any non-empty value (both ON
+# and OFF, since OFF previously meant the stock generated interpreter); cmake is
+# given -UWASM_FAST_INTERP so older build trees drop the stale cache entry.
+ifneq ($(WASM_FAST_INTERP),)
+$(error WASM_FAST_INTERP ($(WASM_FAST_INTERP)) is gone: src/emscripten/fastinterp was retired in favor of the unified LLVM-IR interpreter (WASM_LLVM_IR=ON by default). Drop WASM_FAST_INTERP (or pass WASM_LLVM_IR=OFF for the stock generated interpreter))
+endif
 endif
 
 # What an offline build is given must exist
@@ -396,7 +404,6 @@ WASM_CMAKE_FLAGS = \
   -DWASM_SJLJ=$(WASM_SJLJ) \
   -DWASM_WEB_MEMORY64=$(WASM_WEB_MEMORY64) \
   -DWASM_NODE_MEMORY64=$(WASM_NODE_MEMORY64) \
-  -DWASM_FAST_INTERP=$(WASM_FAST_INTERP) \
   -DLLVM_IR_INTERP=$(WASM_LLVM_IR) \
   -DLLVM_IR_AOT=$(WASM_LLVM_IR_AOT) \
   -DWASM_STOCK_INTERP=$(WASM_STOCK_INTERP) \
@@ -416,6 +423,7 @@ WASM_CMAKE_FLAGS = \
   -DWASM_PANGO=$(WASM_PANGO) \
   -DWASM_POPPLER=$(WASM_POPPLER) \
   -UWASM_SDL2 \
+  -UWASM_FAST_INTERP \
   "-DWASM_IMAGE_ZIP=$(IMAGE_ZIP)" \
   "-DWASM_IMAGE_ID=$(WASM_IMAGE_ID)" \
   "-DWASM_WORLD_DEFAULT=$(WASM_WORLD_DEFAULT)" \
@@ -458,7 +466,6 @@ $(W)/config.make: FORCE | $(W)/.make-wasm
 	  echo "WASM_SJLJ = $(WASM_SJLJ)"; \
 	  echo "WASM_WEB_MEMORY64 = $(WASM_WEB_MEMORY64)"; \
 	  echo "WASM_NODE_MEMORY64 = $(WASM_NODE_MEMORY64)"; \
-	  echo "WASM_FAST_INTERP = $(WASM_FAST_INTERP)"; \
 	  echo "WASM_LLVM_IR = $(WASM_LLVM_IR)"; \
 	  echo "WASM_LLVM_IR_AOT = $(WASM_LLVM_IR_AOT)"; \
 	  echo "WASM_STOCK_INTERP = $(WASM_STOCK_INTERP)"; \
@@ -587,7 +594,7 @@ wasm-check: wasm
 # WASM_LIBGIT2=ON has, and pango.spec.mjs Pango (WASM_PANGO), with Poppler
 # and an image of the site with their bindings, the batteries image (it
 # skips itself without them), and interpreter.spec.mjs the upstream
-# interpreter's module (WASM_STOCK_INTERP with WASM_FAST_INTERP, the default:
+# interpreter's module (WASM_STOCK_INTERP with WASM_LLVM_IR, the default:
 # manifest.stockModule).
 # web/manifest.json says what the build has.
 wasm-check-browser: wasm
@@ -631,7 +638,7 @@ wasm-check-browser: wasm
 	  echo "$(NODE) $(SRCDIR)/tests/wasm/interpreter.spec.mjs $(W)/web"; \
 	  $(NODE) $(SRCDIR)/tests/wasm/interpreter.spec.mjs $(W)/web; \
 	else \
-	  echo "skip interpreter.spec.mjs: $(W)/web/manifest.json has no stockModule (WASM_FAST_INTERP=OFF or WASM_STOCK_INTERP=OFF)"; \
+	  echo "skip interpreter.spec.mjs: $(W)/web/manifest.json has no stockModule (WASM_LLVM_IR=OFF or WASM_STOCK_INTERP=OFF)"; \
 	fi
 	@if grep -q '"libpango-1.0.so.0"' $(W)/web/manifest.json; then \
 	  echo "$(NODE) $(SRCDIR)/tests/wasm/pango.spec.mjs $(W)/web"; \

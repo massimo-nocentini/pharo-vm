@@ -1155,7 +1155,7 @@ details > summary { cursor: pointer; font-weight: 600; font-size: 13.5px; margin
       <label class="choice"><input type="radio" name="interpreter" id="interpreter-fast" value="fast" aria-describedby="interpreter-about" checked><span>Fast: this site's interpreter</span></label>
       <label class="choice"><input type="radio" name="interpreter" id="interpreter-stock" value="stock" aria-describedby="interpreter-about"><span>Upstream: the interpreter that VMMaker generates, as the native VMs have it</span></label>
     </fieldset>
-    <p class="about" id="interpreter-about">The fast interpreter runs Pharo about 1.2 to 1.9 times as fast, depending on the browser. The upstream one is there to compare them, or to tell whether a problem comes from the fast one. Both run the same images: an image saved with one opens with the other. A change holds for the VMs that start after it (Restart). This browser keeps your choice; a link can choose for its own page only, with ?vm=stock or ?vm=fast.</p>
+    <p class="about" id="interpreter-about">The fast interpreter runs Pharo about 1.1 to 2 times as fast on typical code, and up to about 4 times as fast on tight loops. The upstream one is there to compare them, or to tell whether a problem comes from the fast one. Both run the same images: an image saved with one opens with the other. A change holds for the VMs that start after it (Restart). This browser keeps your choice; a link can choose for its own page only, with ?vm=stock or ?vm=fast.</p>
     </div>
     <div class="actions">
       <button class="btn" id="settings-cancel" type="button">Cancel</button>

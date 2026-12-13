@@ -38,7 +38,7 @@ runs="default liftoff"
 if test -f "$WASM_DIR/web/pharo-web-stock.js" && test -f "$WASM_DIR/web/pharo-web-stock.wasm"; then
     runs="$runs stock"
 else
-    echo "60-vm-harness: no pharo-web-stock in $WASM_DIR/web (WASM_STOCK_INTERP=OFF, or WASM_FAST_INTERP=OFF): its run is skipped"
+    echo "60-vm-harness: no pharo-web-stock in $WASM_DIR/web (WASM_STOCK_INTERP=OFF, or WASM_LLVM_IR=OFF): its run is skipped"
 fi
 for engine in $runs; do
     if test $engine = liftoff; then flags="--liftoff-only --stack-size=900"; else flags=; fi

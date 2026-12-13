@@ -2,7 +2,7 @@
 //
 // UMD: the global PharoInterpreter of the pages (<script>: index.html and
 // world.html), a CommonJS module in node.  pharo-web.js has the fast
-// interpreter of this site (WASM_FAST_INTERP, src/emscripten/fastinterp);
+// interpreter of this site (WASM_LLVM_IR, unified LLVM-IR + AOT + SIMD128);
 // with WASM_STOCK_INTERP the build also has pharo-web-stock.js, the same VM
 // with the interpreter that VMMaker generates, as the native VMs and
 // upstream have it (manifest.stockModule).  The choice is 'fast', the

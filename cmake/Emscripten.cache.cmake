@@ -56,13 +56,14 @@ set(EMSCRIPTEN_SYSTEM_PROCESSOR "wasm64" CACHE STRING "CMAKE_SYSTEM_PROCESSOR of
 
 # Unified LLVM-IR Pass 1 (br_table + TOS=0/1) + Pass 3 Offline Whole-Method AOT
 # are enabled by default for WebAssembly builds (pass -DLLVM_IR_INTERP=OFF before
-# -C to fall back to WASM_FAST_INTERP or stock interp.c).
+# -C to build the stock generated interp.c alone).
 set(LLVM_IR_INTERP ON CACHE BOOL "Use the build-time LLVM-IR Pass 1 threaded interpreter for StackVM")
 set(LLVM_IR_AOT ${LLVM_IR_INTERP} CACHE BOOL "Use the build-time LLVM-IR Pass 3 Offline Whole-Method AOT compiler")
 
 # Every object is compiled for 64-bit pointers once, and serves both links,
 # each with -sMEMORY64=2 (a 32-bit memory) or memory64 (WASM_NODE_MEMORY64,
-# WASM_WEB_MEMORY64; only the interpreter is compiled for one of them, by
-# WASM_FAST_INTERP=ON).  (The flags of setjmp/longjmp, WASM_SJLJ, are added
-# by cmake/Emscripten.cmake.)
+# WASM_WEB_MEMORY64); in mixed memory mode (web=2, node=1) with LLVM_IR_INTERP,
+# the Pass 1/3 LLVM-IR objects are compiled a second time with --address32 for
+# pharo-web (PHARO_WASM_LLVMIR_WEB_OBJ).  (The flags of setjmp/longjmp,
+# WASM_SJLJ, are added by cmake/Emscripten.cmake.)
 set(CMAKE_C_FLAGS "-m64" CACHE STRING "Flags used by the C compiler" FORCE)

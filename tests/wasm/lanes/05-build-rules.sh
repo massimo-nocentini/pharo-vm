@@ -14,7 +14,7 @@
 #   - a .st file of smalltalksrc that comes, goes or changes refreshes the
 #     VMMaker image and generates the sources again, and nothing else does;
 #   - an edit of cmake/Emscripten.cache.cmake configures the wasm build again,
-#     and so does a change of WASM_FAST_INTERP, WASM_TUNE, WASM_NODE_MEMORY64
+#     and so does a change of WASM_LLVM_IR, WASM_TUNE, WASM_NODE_MEMORY64
 #     (by default ON, NARROW and 2), WASM_FFI, WASM_FREETYPE, WASM_LIBGIT2,
 #     WASM_LIBGIT2_HTTP, WASM_DEPS_DIR, WASM_IMAGE_ID, WASM_WORLD_DEFAULT,
 #     WASM_EXTRA_IMAGES, WASM_EXTRA_SOURCES or WASM_GIT_PROXY, which
@@ -27,9 +27,11 @@
 #     host that is none); a change of WASM_DEPS_DIR also sets it in the CMake
 #     cache of the host tree (host/.deps-dir), without building the VMMaker
 #     image or generating the sources again;
-#   - WASM_SDL2, which is gone, is refused when it asks for SDL2, and
-#     WASM_SDL2=OFF changes nothing; cmake is given -U WASM_SDL2, which drops
-#     it from the cache of a tree configured with it;
+#   - WASM_SDL2 and WASM_FAST_INTERP, which are gone, are refused (WASM_SDL2
+#     when it asks for SDL2, with WASM_SDL2=OFF changing nothing;
+#     WASM_FAST_INTERP for any non-empty value, with WASM_FAST_INTERP= empty
+#     changing nothing); cmake is given -UWASM_SDL2 and -UWASM_FAST_INTERP,
+#     which drop them from the cache of a tree configured with them;
 #   - wasm-check-browser fails without Playwright, runs page.spec.mjs and
 #     then notebook.spec.mjs, webfetch.spec.mjs and websocket.spec.mjs on
 #     every build,
@@ -334,21 +336,21 @@ step="a setting changes"
 wmake "$W/cmake/.configured" WASM_SLICE_MS=10
 calls "emcmake" "configure cmake"
 step="the generated interpreter, in a memory64 node VM"
-wmake "$W/cmake/.configured" WASM_FAST_INTERP=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1
+wmake "$W/cmake/.configured" WASM_LLVM_IR=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1
 calls "emcmake" "configure cmake"
-for s in WASM_FAST_INTERP=OFF WASM_LLVM_IR=OFF WASM_LLVM_IR_AOT=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
+for s in WASM_LLVM_IR=OFF WASM_LLVM_IR_AOT=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
     grep -qx "${s%%=*} = ${s#*=}" "$W/config.make" || { cat "$W/config.make"; fail "$step: config.make does not record $s"; }
 done
-for s in WASM_FAST_INTERP=OFF LLVM_IR_INTERP=OFF LLVM_IR_AOT=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
+for s in LLVM_IR_INTERP=OFF LLVM_IR_AOT=OFF WASM_TUNE=OFF WASM_NODE_MEMORY64=1 WASM_WEB_MEMORY64=2; do
     grep -q -- " -D$s " "$log.configure" || { cat "$log.configure"; fail "$step: cmake was not given -D$s"; }
 done
-step="the fast interpreter, with 32-bit memories, by default"
+step="the LLVM-IR interpreter, with 32-bit memories, by default"
 wmake "$W/cmake/.configured"
 calls "emcmake" "configure cmake"
-for s in WASM_FAST_INTERP=ON WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
+for s in WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
     grep -qx "${s%%=*} = ${s#*=}" "$W/config.make" || { cat "$W/config.make"; fail "$step: config.make does not record $s"; }
 done
-for s in WASM_FAST_INTERP=ON LLVM_IR_INTERP=ON LLVM_IR_AOT=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
+for s in LLVM_IR_INTERP=ON LLVM_IR_AOT=ON WASM_TUNE=NARROW WASM_NODE_MEMORY64=2 WASM_WEB_MEMORY64=2; do
     grep -q -- " -D$s " "$log.configure" || { cat "$log.configure"; fail "$step: cmake was not given -D$s"; }
 done
 step="LLVM-IR is turned off (auto-disables AOT)"
@@ -427,6 +429,34 @@ grep -q "WASM_SDL2 (ON) is gone" "$T/make.out" || { cat "$T/make.out"; fail "$st
 calls
 step="WASM_SDL2=OFF changes nothing"
 wmake "$W/cmake/.configured" WASM_SDL2=OFF
+calls
+step="cmake drops WASM_FAST_INTERP, which is gone, from the cache"
+grep -q -- ' -UWASM_FAST_INTERP ' "$log.configure" || { cat "$log.configure"; fail "$step: cmake was not given -UWASM_FAST_INTERP"; }
+if grep -q -- '-DWASM_FAST_INTERP' "$log.configure" || grep -q 'WASM_FAST_INTERP' "$W/config.make"; then
+    cat "$log.configure" "$W/config.make"
+    fail "$step: cmake was given WASM_FAST_INTERP, or config.make records it"
+fi
+for fi_val in ON OFF 1 0; do
+    step="WASM_FAST_INTERP=$fi_val is refused"
+    if HOME=$T/home "$make" -s --no-print-directory -f "$src/GNUmakefile" -C "$src" $knobs \
+        "WASM_FAST_INTERP=$fi_val" "$W/cmake/.configured" >"$T/make.out" 2>&1; then
+        cat "$T/make.out"
+        fail "$step: make accepted it"
+    fi
+    grep -q "WASM_FAST_INTERP ($fi_val) is gone:" "$T/make.out" ||
+        { cat "$T/make.out"; fail "$step: no refusal"; }
+    calls
+done
+step="WASM_FAST_INTERP from the environment is refused too"
+if WASM_FAST_INTERP=OFF HOME=$T/home "$make" -s --no-print-directory -f "$src/GNUmakefile" -C "$src" $knobs \
+    "$W/cmake/.configured" >"$T/make.out" 2>&1; then
+    cat "$T/make.out"
+    fail "$step: make accepted it"
+fi
+grep -q "WASM_FAST_INTERP (OFF) is gone:" "$T/make.out" || { cat "$T/make.out"; fail "$step: no refusal"; }
+calls
+step="WASM_FAST_INTERP= empty changes nothing"
+wmake "$W/cmake/.configured" WASM_FAST_INTERP=
 calls
 step="a WASM_DEPS_DIR that does not exist"
 if HOME=$T/home "$make" -s --no-print-directory -f "$src/GNUmakefile" -C "$src" $knobs \
@@ -935,7 +965,7 @@ stage_refused "--interpreter must be fast or stock" --git-proxy-default= --inter
 stage_refused "--stock-module goes with --interpreter fast" --git-proxy-default= --interpreter stock --stock-module "$sg/module/pharo-web-stock.js"
 stage_refused "--stock-module must name pharo-web-stock.js" --git-proxy-default= --stock-module "$sg/module/other.js"
 stage_refused "does not exist" --git-proxy-default= --stock-module "$sg/module/missing/pharo-web-stock.js"
-step="stage.mjs, an interpreter of the generated code (WASM_FAST_INTERP=OFF)"
+step="stage.mjs, an interpreter of the generated code (WASM_LLVM_IR=OFF)"
 stage ok --git-proxy-default= --interpreter stock
 manifest 'm.interpreter === "stock" && !("stockModule" in m)'
 

@@ -3,7 +3,7 @@
 // usage: node interpreter.spec.mjs WEB_DIR
 //
 // A plain node script, run by `make wasm-check-browser' (when the manifest
-// has a stockModule, that is a build with WASM_FAST_INTERP and
+// has a stockModule, that is a build with WASM_LLVM_IR and
 // WASM_STOCK_INTERP), never a build dependency; tests/wasm/lib/pw.mjs serves
 // WEB_DIR and runs it in each browser of BROWSERS.  Each check uses a
 // context of its own, so that localStorage starts empty.
@@ -27,7 +27,7 @@ const LOOP = '[ | s | s := 0. 1 to: 3000000 do: [ :i | s := s + (i \\\\ 7) ]. s 
 await run(async t => {
   const { check, assert, manifest, base } = t;
   if (!manifest.stockModule) {
-    console.log('ok - ' + t.name + ': skipped, the build has no stockModule (WASM_FAST_INTERP=OFF or WASM_STOCK_INTERP=OFF)');
+    console.log('ok - ' + t.name + ': skipped, the build has no stockModule (WASM_LLVM_IR=OFF or WASM_STOCK_INTERP=OFF)');
     return;
   }
 

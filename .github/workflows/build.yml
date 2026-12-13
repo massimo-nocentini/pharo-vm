@@ -2830,8 +2830,8 @@ jobs:
           git fetch --no-tags --force https://github.com/pharo-project/pharo-vm.git '+refs/tags/v*:refs/tags/v*'
           git describe --tags --match 'v[0-9]*'
 
-      # (zstd unpacks upstream LLVM 23.1.7; python3, 3.6 or later, makes the
-      # fast interpreter: WASM_FAST_INTERP of docs/WebAssembly.md; emcc needs
+      # (zstd unpacks upstream LLVM 23.1.7; python3, 3.7 or later, runs the
+      # LLVM-IR lowering/verification tools for WASM_LLVM_IR=ON; emcc needs
       # one too)
       - name: Install zstd and python3
         run: |

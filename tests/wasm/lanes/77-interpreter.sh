@@ -5,9 +5,10 @@
 # interp-objects.st (at: and at:put:, size, new, the write barrier and the
 # method cache), interp-control.st (sends, blocks, jumps, contexts,
 # exceptions, processes) and interp-methods.st (methods that become others)
-# exercise every bytecode, and every primitive, that the fast interpreter
-# of WASM_FAST_INTERP=ON has by hand (src/emscripten/fastinterp), on copies
-# of the stock image:
+# exercise bytecodes, special selectors, primitives, write barriers, method
+# cache invalidation, contexts, exceptions and processes on copies of the
+# stock image (TODO: extend with dedicated coverage for LLVM-IR
+# superinstructions, AOT fast paths and SIMD primitives):
 #
 #   <program>         in build-wasm/node/pharo: what it prints must be the
 #                     golden file tests/wasm/golden/interp-<program>.txt,
@@ -25,12 +26,11 @@
 #                     files say what Pharo answers, not what this VM does
 #                     (not methods, which a JIT does not cope with).
 #
-# Without HOST_PHARO the last ones are skipped.  With FASTINTERP_OFF_DIR, the
-# directory of a build with WASM_FAST_INTERP=OFF, its node VM runs the
+# Without HOST_PHARO the last ones are skipped.  With LLVM_IR_OFF_DIR, the
+# directory of a build with WASM_LLVM_IR=OFF, its node VM runs the
 # programs too (<program>-off).  Every run is stopped after
 # WASM_CHECK_TIMEOUT (300 here) seconds.  The lane passes with either
-# interpreter; docs/WebAssembly.md (Faster interpreters) has the mistakes
-# that it was seen to catch.
+# interpreter.
 #
 # Environment (from make wasm-check): NODE, WASM_DIR, HOST_PHARO, SRCDIR,
 # TEST_DIR, and WASM_CHECK_TIMEOUT (see lib/common.sh).
@@ -50,14 +50,17 @@ for f in "$WASM_DIR/node/pharo" "$WASM_DIR/web/pharo-web.js" "$WASM_DIR/web/phar
     fi
 done
 timeout=${WASM_CHECK_TIMEOUT:-300}
-fast=$(sed -n 's/^WASM_FAST_INTERP:[A-Z]*=//p' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null)
+if test -n "$FASTINTERP_OFF_DIR"; then
+    echo "FAIL 77-interpreter: FASTINTERP_OFF_DIR is gone; use LLVM_IR_OFF_DIR"
+    exit 1
+fi
 llvm=$(sed -n 's/^LLVM_IR_INTERP:[A-Z]*=//p' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null)
 aot=$(sed -n 's/^LLVM_IR_AOT:[A-Z]*=//p' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null)
-echo "77-interpreter: $WASM_DIR/node/pharo, LLVM_IR_INTERP=${llvm:-?} LLVM_IR_AOT=${aot:-?} WASM_FAST_INTERP=${fast:-?}, Pharo $(cat "$WASM_DIR/image/stock/pharo.version" 2>/dev/null)"
+echo "77-interpreter: $WASM_DIR/node/pharo, LLVM_IR_INTERP=${llvm:-?} LLVM_IR_AOT=${aot:-?}, Pharo $(cat "$WASM_DIR/image/stock/pharo.version" 2>/dev/null)"
 
 node_vm() { limit "$timeout" "$WASM_DIR/node/pharo" --headless Pharo.image --no-default-preferences st --quit "$ST/interp-$1.st"; }
 slices() ( PHARO_WASM_SLICE_MS=1; export PHARO_WASM_SLICE_MS; node_vm "$1" )
-off_vm() { limit "$timeout" "$FASTINTERP_OFF_DIR/node/pharo" --headless Pharo.image --no-default-preferences st --quit "$ST/interp-$1.st"; }
+off_vm() { limit "$timeout" "$LLVM_IR_OFF_DIR/node/pharo" --headless Pharo.image --no-default-preferences st --quit "$ST/interp-$1.st"; }
 native_vm() { limit "$timeout" "$HOST_PHARO" --headless Pharo.image --no-default-preferences st --quit "$ST/interp-$1.st"; }
 web_vm() {
     limit "$timeout" "$NODE" -e '
@@ -121,7 +124,7 @@ for p in arith objects control; do
 	skip_check $p-native "HOST_PHARO does not name a native Pharo VM"
     fi
 done
-if test -n "$FASTINTERP_OFF_DIR"; then
+if test -n "$LLVM_IR_OFF_DIR"; then
     for p in arith objects control methods; do
 	compare $p-off $p off_vm $p
     done

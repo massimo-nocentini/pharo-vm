@@ -87,8 +87,8 @@
 //          or fragment, a bare origin with its /), "" for none; only with
 //          gitHttp
 //   image  the name of the image to boot, "Pharo.image"
-//   interpreter  the interpreter of pharo-web.js: "fast" (WASM_FAST_INTERP,
-//          src/emscripten/fastinterp) or "stock" (the generated one)
+//   interpreter  the interpreter of pharo-web.js: "fast" (WASM_LLVM_IR,
+//          the unified LLVM-IR interpreter) or "stock" (the generated one)
 //          (--interpreter)
 //   imageId  the id of the default image in images: --image-id, else
 //          p<major> of the name of its .sources (p15 for
