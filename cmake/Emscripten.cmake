@@ -35,6 +35,7 @@ set(WASM_WEB_MEMORY64 "2" CACHE STRING "Memory of pharo-web: 2 (32-bit memory, 6
 set(WASM_NODE_MEMORY64 "2" CACHE STRING "Memory of the node VM: 2 (32-bit memory, 64-bit pointers) or 1 (memory64)")
 option(WASM_FAST_INTERP "The fast interpreter of src/emscripten/fastinterp in front of the generated one (needs python3)" ON)
 option(WASM_STOCK_INTERP "With WASM_FAST_INTERP, also a web VM with the generated (upstream) interpreter: pharo-web-stock, which the pages load when the user chooses it" ON)
+option(WASM_SIMD128 "Compile LLVM-IR Stage 3 SIMD primitive kernels with WebAssembly SIMD128 (-msimd128)" ON)
 set(WASM_TUNE "NARROW" CACHE STRING "Tune the modules that have a 32-bit memory after the link: NARROW (32-bit address arithmetic, packaging/emscripten/tools/wasm-narrow.mjs) or OFF")
 set(WASM_STACK_SIZE "8MB" CACHE STRING "Size of the C stack")
 set(WASM_INITIAL_MEMORY "32MB" CACHE STRING "Initial size of the memory; it must hold the stack and the data")
@@ -256,6 +257,23 @@ if(LLVM_IR_INTERP)
     set(LLVMIR_CANONICAL_LL  "${LLVMIR_BUILD_DIR}/canonical.ll")
     set(LLVMIR_PASS1_WASM_LL "${LLVMIR_BUILD_DIR}/interp_pass1_wasm.ll")
     set(LLVMIR_PASS1_WASM_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm.o")
+    set(LLVMIR_SIMD_WASM_LL  "${LLVMIR_BUILD_DIR}/simd_prims_wasm.ll")
+    set(LLVMIR_SIMD_WASM_OBJ "${LLVMIR_BUILD_DIR}/simd_prims_wasm.o")
+    set(_llvmir_wasm_simd_enabled "${WASM_SIMD128}")
+    if(_llvmir_wasm_simd_enabled AND WASM_SJLJ STREQUAL "wasm-legacy")
+        message(STATUS "LLVM-IR Wasm Stage 3: disabling WASM_SIMD128 under WASM_SJLJ=wasm-legacy for older engine compatibility")
+        set(_llvmir_wasm_simd_enabled OFF)
+    endif()
+    set(_llvmir_wasm_simd_flag)
+    set(_llvmir_wasm_simd_verify_flag)
+    if(_llvmir_wasm_simd_enabled)
+        set(_llvmir_wasm_simd_flag "-msimd128")
+    else()
+        set(_llvmir_wasm_simd_verify_flag "--no-simd")
+    endif()
+    get_filename_component(_emcc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+    if(_llvmir_wasm_objdump AND _llvmir_wasm_simd_enabled)
+    endif()
     set(_llvmir_wasm_addr_flag)
     if(WASM_WEB_MEMORY64 STREQUAL "2" AND WASM_NODE_MEMORY64 STREQUAL "2")
         set(_llvmir_wasm_addr_flag "--address32")
@@ -283,6 +301,7 @@ if(LLVM_IR_INTERP)
         "AOT_PROFILE=${LLVM_IR_AOT_PROFILE}\nADDR_FLAG=${_llvmir_wasm_addr_flag}\n"
         "WEB_M64=${WASM_WEB_MEMORY64}\nNODE_M64=${WASM_NODE_MEMORY64}\n"
         "SJLJ=${PHARO_WASM_SJLJ_FLAGS}\nOPT=${_llvmir_wasm_opt_flag}\n"
+        "SIMD128=${_llvmir_wasm_simd_enabled}\n"
         "CC=${CMAKE_C_COMPILER}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
     )
     configure_file("${_llvmir_wasm_cfg_tmp}" "${LLVMIR_WASM_CONFIG_STAMP}" COPYONLY)
@@ -298,6 +317,7 @@ if(LLVM_IR_INTERP)
                 "${LLVMIR_ROOT}/tools/prepare_interp.py"
                 "${LLVMIR_ROOT}/src/runtime_bridge.inc"
                 "${LLVMIR_ROOT}/include/spur64_types.h"
+                "${LLVMIR_ROOT}/include/simd_prims.h"
         COMMENT "LLVM-IR Wasm: preparing StackInterpreter bridge (${LLVMIR_INTERP_C})"
         VERBATIM)
     add_custom_command(
@@ -332,7 +352,26 @@ if(LLVM_IR_INTERP)
         COMMENT "LLVM-IR Wasm Pass 1: compiling WebAssembly threaded interpreter object"
         VERBATIM)
     set_source_files_properties("${LLVMIR_PASS1_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-    set(PHARO_WASM_LLVMIR_OBJ "${LLVMIR_PASS1_WASM_OBJ}")
+    add_custom_command(
+        OUTPUT "${LLVMIR_SIMD_WASM_LL}"
+        COMMAND "${CMAKE_C_COMPILER}" -m64 -O3 ${_llvmir_wasm_simd_flag} -fno-strict-aliasing -ffp-contract=off -fno-fast-math
+                -emit-llvm -S -I "${LLVMIR_ROOT}/include"
+                "${LLVMIR_ROOT}/src/simd_prims.c" -o "${LLVMIR_SIMD_WASM_LL}"
+        DEPENDS "${LLVMIR_WASM_CONFIG_STAMP}"
+                "${LLVMIR_ROOT}/src/simd_prims.c"
+                "${LLVMIR_ROOT}/include/simd_prims.h"
+        COMMENT "LLVM-IR Wasm Stage 3: compiling single-source SIMD primitives IR (WASM_SIMD128=${_llvmir_wasm_simd_enabled})"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${LLVMIR_SIMD_WASM_OBJ}"
+        COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag} ${_llvmir_wasm_simd_flag}
+                -fno-strict-aliasing -ffp-contract=off -fno-fast-math -c "${LLVMIR_SIMD_WASM_LL}" -o "${LLVMIR_SIMD_WASM_OBJ}"
+        DEPENDS "${LLVMIR_SIMD_WASM_LL}"
+                "${LLVMIR_WASM_CONFIG_STAMP}"
+        COMMENT "LLVM-IR Wasm Stage 3: compiling WebAssembly SIMD primitives object"
+        VERBATIM)
+    set_source_files_properties("${LLVMIR_SIMD_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    set(PHARO_WASM_LLVMIR_OBJ "${LLVMIR_PASS1_WASM_OBJ}" "${LLVMIR_SIMD_WASM_OBJ}")
     if(LLVM_IR_AOT)
         add_custom_command(
             OUTPUT "${LLVMIR_AOT_WASM_LL}"
@@ -444,7 +483,7 @@ if(NOT LLVM_IR_INTERP AND WASM_FAST_INTERP AND WASM_WEB_MEMORY64 STREQUAL "2" AN
     set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY COMPILE_DEFINITIONS PHARO_WASM_ADDRESS32=1)
 endif()
 if(LLVM_IR_INTERP)
-    set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY OBJECT_DEPENDS "${LLVMIR_INTERP_C};${LLVMIR_ROOT}/src/runtime_bridge.inc;${LLVMIR_ROOT}/include/spur64_types.h")
+    set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY OBJECT_DEPENDS "${LLVMIR_INTERP_C};${LLVMIR_ROOT}/src/runtime_bridge.inc;${LLVMIR_ROOT}/include/spur64_types.h;${LLVMIR_ROOT}/include/simd_prims.h")
     if(LLVM_IR_AOT)
         set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY COMPILE_DEFINITIONS LLVM_IR_AOT=1)
     endif()
@@ -623,7 +662,7 @@ macro(add_required_libs_per_platform)
     target_compile_definitions(${VM_LIBRARY_NAME} PRIVATE [[PHARO_BUILTIN_PLUGINS_HEADER="pharoBuiltinPlugins.h"]])
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/emscripten/memoryEmscripten.c
         PROPERTIES COMPILE_DEFINITIONS PHARO_WASM_OLD_SPACE_BASE=${WASM_OLD_SPACE_BASE})
-    pharo_wasm_link_executable(${VM_EXECUTABLE_NAME} ${PHARO_WASM_NODE_LINK_FLAGS})
+    pharo_wasm_link_executable(${VM_EXECUTABLE_NAME} ${PHARO_WASM_NODE_LINK_FLAGS} ${_llvmir_wasm_simd_flag})
     set_target_properties(${VM_EXECUTABLE_NAME} PROPERTIES LINK_DEPENDS "${PHARO_WASM_NODE_LINK_DEPENDS}")
     if(WASM_NODE_MEMORY64 STREQUAL "2")
         pharo_wasm_tune(${VM_EXECUTABLE_NAME})
@@ -669,7 +708,7 @@ macro(add_third_party_dependencies_per_platform)
         target_link_libraries(${VM_EXECUTABLE_NAME} pharo_ffi_registry_node)
         target_link_libraries(pharo-web pharo_ffi_registry_web)
     endif()
-    pharo_wasm_link_executable(pharo-web ${PHARO_WASM_WEB_LINK_FLAGS})
+    pharo_wasm_link_executable(pharo-web ${PHARO_WASM_WEB_LINK_FLAGS} ${_llvmir_wasm_simd_flag})
     set(PHARO_WASM_FONT_FILES "")
     if(PHARO_WASM_HAS_PANGO)
         file(GLOB PHARO_WASM_FONT_FILES "${PHARO_WASM_FONTS_DIR}/*")

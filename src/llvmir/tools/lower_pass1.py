@@ -4046,10 +4046,13 @@ cmp_prep:
   %len2 = sub i64 %l2a, %f2lo64
   %lt_len = icmp ult i64 %len1, %len2
   %minl = select i1 %lt_len, i64 %len1, i64 %len2
+  %use_simd = icmp uge i64 %minl, 32
+  br i1 %use_simd, label %slow, label %chk_has_b, !prof !1
+chk_has_b:
   %has_b = icmp ne i64 %minl, 0
   br i1 %has_b, label %loop, label %eq_prefix
 loop:
-  %i = phi i64 [ 0, %cmp_prep ], [ %inext, %loop_next ]
+  %i = phi i64 [ 0, %chk_has_b ], [ %inext, %loop_next ]
   %off = add i64 %i, 8
   %bp1 = getelementptr inbounds i8, ptr %p1, i64 %off
   %bp2 = getelementptr inbounds i8, ptr %p2, i64 %off
@@ -4369,10 +4372,14 @@ have_ns:
   %run = and i1 %ch_in, %in_rng
   br i1 %run, label %loop_pre, label %not_found
 loop_pre:
+  %rem_scan = sub i64 %blen, %pos0
+  %use_simd_idx = icmp uge i64 %rem_scan, 32
+  br i1 %use_simd_idx, label %slow, label %loop_go, !prof !1
+loop_go:
   %ch8 = trunc i64 %ch to i8
   br label %loop
 loop:
-  %pos = phi i64 [ %pos0, %loop_pre ], [ %pnext, %loop_next ]
+  %pos = phi i64 [ %pos0, %loop_go ], [ %pnext, %loop_next ]
   %boff = add i64 %pos, 8
   %bp = getelementptr inbounds i8, ptr %sp_, i64 %boff
   %b8 = load i8, ptr %bp, align 1
@@ -4491,6 +4498,9 @@ chk_bnds:
   %bok = and i1 %b12, %c_sb
   br i1 %bok, label %copy_prep, label %slow, !prof !0
 copy_prep:
+  %use_simd_cp = icmp uge i64 %cnt, 64
+  br i1 %use_simd_cp, label %slow, label %copy_go, !prof !1
+copy_go:
   %doff = add i64 %start, 7
   %soff = add i64 %rstart, 7
   %dst_p = getelementptr inbounds i8, ptr %dp, i64 %doff
@@ -4498,7 +4508,7 @@ copy_prep:
   %has_8 = icmp uge i64 %cnt, 8
   br i1 %has_8, label %loop8, label %tail_chk
 loop8:
-  %i8 = phi i64 [ 0, %copy_prep ], [ %i8n, %loop8 ]
+  %i8 = phi i64 [ 0, %copy_go ], [ %i8n, %loop8 ]
   %sp8 = getelementptr inbounds i8, ptr %src_p, i64 %i8
   %dp8 = getelementptr inbounds i8, ptr %dst_p, i64 %i8
   %w = load i64, ptr %sp8, align 1
@@ -4508,7 +4518,7 @@ loop8:
   %more8 = icmp uge i64 %rem8, 8
   br i1 %more8, label %loop8, label %tail_chk, !llvm.loop !2
 tail_chk:
-  %it0 = phi i64 [ 0, %copy_prep ], [ %i8n, %loop8 ]
+  %it0 = phi i64 [ 0, %copy_go ], [ %i8n, %loop8 ]
   %has_t = icmp ult i64 %it0, %cnt
   br i1 %has_t, label %loopt, label %done
 loopt:

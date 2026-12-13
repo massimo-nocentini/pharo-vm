@@ -508,8 +508,164 @@ def main() -> None:
         )
         tail = tail[:vi] + vtxt + tail[vj:]
 
+    # Stage 3: Hook single-source auto-vectorized SIMD kernels into numbered
+    # primitives (105, 156, 158) while keeping C function identities intact for
+    # Pass 2 JIT PIC matching, and intercept MiscPrimitivePlugin / FloatArrayPlugin
+    # named primitive resolution (without touching pluginExports/pluginPrimitives).
+    # 3a. primitiveStringCompareWith (prim 158)
+    scw_fn = "\nprimitiveStringCompareWith(void)\n{"
+    if tail.count(scw_fn) != 1:
+        fail("primitiveStringCompareWith not found")
+    scw_i = tail.index(scw_fn)
+    scw_j = tail.index("\n}\n", scw_i)
+    scw_txt = tail[scw_i:scw_j]
+    scw_old = (
+        "\tif (_order == null) {\n"
+        "\t\t/* begin rawCompare:length:with:length:accessBlock: */\n"
+        "\t\t_min = ((_strLength1 < _strLength2) ? _strLength1 : _strLength2);\n"
+        "\t\tfor (_i = 0; _i < _min; _i += 1) {\n"
+        "\t\t\t{\n"
+        "\t\t\t\t_c1 = byteAt((_string1 + BaseHeaderSize) + _i);\n"
+        "\t\t\t}\n"
+        "\t\t\t{\n"
+        "\t\t\t\t_c2 = byteAt((_string2 + BaseHeaderSize) + _i);\n"
+        "\t\t\t}\n"
+        "\t\t\tif (!(_c1 == _c2)) {\n"
+        "\t\t\t\t_result = _c1 - _c2;\n"
+        "\t\t\t\tgoto l5;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\t_result = _strLength1 - _strLength2;\n"
+        "\t\tl5:\n"
+        "\t\t;\n"
+        "\t\t/* end rawCompare:length:with:length:accessBlock: */\n"
+        "\t} else {\n"
+        "\t\t/* begin rawCompare:length:with:length:accessBlock: */\n"
+        "\t\t_min2 = ((_strLength1 < _strLength2) ? _strLength1 : _strLength2);\n"
+        "\t\tfor (_i2 = 0; _i2 < _min2; _i2 += 1) {\n"
+        "\t\t\t{\n"
+        "\t\t\t\t/* begin fetchByte:ofObject: */\n"
+        "\t\t\t\t_c12 = byteAt((_order + BaseHeaderSize) + (byteAt((_string1 + BaseHeaderSize) + _i2)));\n"
+        "\t\t\t\t/* end fetchByte:ofObject: */\n"
+        "\t\t\t}\n"
+        "\t\t\t{\n"
+        "\t\t\t\t/* begin fetchByte:ofObject: */\n"
+        "\t\t\t\t_c22 = byteAt((_order + BaseHeaderSize) + (byteAt((_string2 + BaseHeaderSize) + _i2)));\n"
+        "\t\t\t\t/* end fetchByte:ofObject: */\n"
+        "\t\t\t}\n"
+        "\t\t\tif (!(_c12 == _c22)) {\n"
+        "\t\t\t\t_result = _c12 - _c22;\n"
+        "\t\t\t\tgoto l7;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\t_result = _strLength1 - _strLength2;\n"
+        "\t\tl7:\n"
+        "\t\t;\n"
+        "\t\t/* end rawCompare:length:with:length:accessBlock: */\n"
+        "\t}"
+    )
+    scw_new = (
+        "\t(void)_c1; (void)_c12; (void)_c2; (void)_c22; (void)_i; (void)_i2; (void)_min; (void)_min2;\n"
+        "\t_result = (sqInt)llvmir_simd_compare_bytes_collated(\n"
+        "\t\t(const uint8_t *)(uintptr_t)(_string1 + BaseHeaderSize), (int64_t)_strLength1,\n"
+        "\t\t(const uint8_t *)(uintptr_t)(_string2 + BaseHeaderSize), (int64_t)_strLength2,\n"
+        "\t\t(_order == null) ? (const uint8_t *)0 : (const uint8_t *)(uintptr_t)(_order + BaseHeaderSize));"
+    )
+    scw_txt = rewrite_in(scw_txt, scw_old, scw_new, 1, "SIMD primitiveStringCompareWith")
+    tail = tail[:scw_i] + scw_txt + tail[scw_j:]
 
-    # 3. Include runtime_bridge.inc immediately before interpretGeneric()
+    # 3b. primitiveCompareBytes (prim 156)
+    cb_fn = "\nprimitiveCompareBytes(void)\n{"
+    if tail.count(cb_fn) != 1:
+        fail("primitiveCompareBytes not found")
+    cb_i = tail.index(cb_fn)
+    cb_j = tail.index("\n}\n", cb_i)
+    cb_txt = tail[cb_i:cb_j]
+    cb_txt = rewrite_in(
+        cb_txt,
+        "_result = memcmp(firstIndexableField(_arg1), firstIndexableField(_arg2), _len1);",
+        "#ifdef __EMSCRIPTEN__\n"
+        "\t_result = !llvmir_simd_bytes_equal((const uint8_t *)firstIndexableField(_arg1), (const uint8_t *)firstIndexableField(_arg2), (int64_t)_len1);\n"
+        "#else\n"
+        "\t_result = memcmp(firstIndexableField(_arg1), firstIndexableField(_arg2), _len1);\n"
+        "#endif",
+        1,
+        "SIMD primitiveCompareBytes",
+    )
+    tail = tail[:cb_i] + cb_txt + tail[cb_j:]
+
+    # 3c. primitiveStringReplace (prim 105, pure-bits branch: disjoint OR repStart >= start)
+    sr_fn = "\nprimitiveStringReplace(void)\n{"
+    if tail.count(sr_fn) != 1:
+        fail("primitiveStringReplace not found")
+    sr_i = tail.index(sr_fn)
+    sr_j = tail.index("\n}\n", sr_i)
+    sr_txt = tail[sr_i:sr_j]
+    sr_old = (
+        "\t\t_srcDelta = _replStart - _start;\n"
+        "\t\tif (_arrayFmt >= (firstShortFormat())) {\n"
+        "\t\t\tif (_arrayFmt >= (firstByteFormat())) {\n"
+        "\t\t\t\tfor (_i = _start - 1; _i < _stop; _i += 1) {\n"
+        "\t\t\t\t\t/* begin storeByte:ofObject:withValue: */\n"
+        "\t\t\t\t\tbyteAtput((_array + BaseHeaderSize) + _i, byteAt((_repl + BaseHeaderSize) + (_srcDelta + _i)));\n"
+        "\t\t\t\t\t/* end storeByte:ofObject:withValue: */\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        " else {\n"
+        "\t\t\t\tfor (_i = _start - 1; _i < _stop; _i += 1) {\n"
+        "\t\t\t\t\t/* begin storeShort16:ofObject:withValue: */\n"
+        "\t\t\t\t\tshortAtput((_array + BaseHeaderSize) + ((sqInt) (((usqInt) _i ) << 1) ), shortAt((_repl + BaseHeaderSize) + ((sqInt) (((usqInt) (_srcDelta + _i) ) << 1) )));\n"
+        "\t\t\t\t\t/* end storeShort16:ofObject:withValue: */\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        " else {\n"
+        "\t\t\tif (_arrayFmt >= (firstLongFormat())) {\n"
+        "\t\t\t\tfor (_i = _start - 1; _i < _stop; _i += 1) {\n"
+        "\t\t\t\t\t/* begin storeLong32:ofObject:withValue: */\n"
+        "\t\t\t\t\tuint32AtPointerput((_array + BaseHeaderSize) + ((sqInt) (((usqInt) _i ) << 2) ), long32At((_repl + BaseHeaderSize) + ((sqInt) (((usqInt) (_srcDelta + _i) ) << 2) )));\n"
+        "\t\t\t\t\t/* end storeLong32:ofObject:withValue: */\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        " else {\n"
+        "\t\t\t\tfor (_i = _start - 1; _i < _stop; _i += 1) {\n"
+        "\t\t\t\t\t/* begin storeLong64:ofObject:withValue: */\n"
+        "\t\t\t\t\tlong64Atput((_array + BaseHeaderSize) + ((sqInt) (((usqInt) _i ) << 3) ), long64At((_repl + BaseHeaderSize) + ((sqInt) (((usqInt) (_srcDelta + _i) ) << 3) )));\n"
+        "\t\t\t\t\t/* end storeLong64:ofObject:withValue: */\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}"
+    )
+    sr_new = (
+        "\t\tif (_array != _repl || _replStart >= _start) {\n"
+        "\t\t\tsqInt _shift = (_arrayFmt >= (firstByteFormat())) ? 0\n"
+        "\t\t\t\t: ((_arrayFmt >= (firstShortFormat())) ? 1\n"
+        "\t\t\t\t: ((_arrayFmt >= (firstLongFormat())) ? 2 : 3));\n"
+        "\t\t\tsqInt _nbytes = ((_stop - _start) + 1) << _shift;\n"
+        "\t\t\tllvmir_simd_copy_bytes_fwd(\n"
+        "\t\t\t\t(uint8_t *)(uintptr_t)((_array + BaseHeaderSize) + ((sqInt)(((usqInt)(_start - 1)) << _shift))),\n"
+        "\t\t\t\t(const uint8_t *)(uintptr_t)((_repl + BaseHeaderSize) + ((sqInt)(((usqInt)(_replStart - 1)) << _shift))),\n"
+        "\t\t\t\t(int64_t)_nbytes);\n"
+        "\t\t} else {\n"
+        + sr_old
+        + "\n\t\t}"
+    )
+    sr_txt = rewrite_in(sr_txt, sr_old, sr_new, 1, "SIMD primitiveStringReplace")
+    tail = tail[:sr_i] + sr_txt + tail[sr_j:]
+
+    # 3d. Named primitive lookup interception (primitiveExternalCall & primitiveDoNamedPrimitiveWithArgs)
+    ext_call_1 = "_addr = ioLoadExternalFunctionOfLengthFromModuleOfLengthAccessorDepthInto(_functionName + BaseHeaderSize, _functionLength, _moduleName + BaseHeaderSize, _moduleLength, &_accessorDepth);"
+    ext_call_2 = "_addr = ioLoadExternalFunctionOfLengthFromModuleOfLengthAccessorDepthInto(_functionName + BaseHeaderSize, _functionLength, _moduleName + BaseHeaderSize, _moduleLength, &GIV(metaAccessorDepth));"
+    simd_resolve_stmt = (
+        "\n\t_addr = llvmir_simd_resolve_named_prim("
+        "(const char *)(uintptr_t)(_moduleName + BaseHeaderSize), (int64_t)_moduleLength, "
+        "(const char *)(uintptr_t)(_functionName + BaseHeaderSize), (int64_t)_functionLength, "
+        "(void (*)(void))_addr);"
+    )
+    tail = rewrite_in(tail, ext_call_1, ext_call_1 + simd_resolve_stmt, 1, "SIMD primitiveExternalCall hook")
+    tail = rewrite_in(tail, ext_call_2, ext_call_2 + simd_resolve_stmt, 1, "SIMD primitiveDoNamedPrimitiveWithArgs hook")
+
+    # 4. Include runtime_bridge.inc immediately before interpretGeneric()
     bridge_inc = f'#include "{bridge_dir}/runtime_bridge.inc"\n'
     out_text = head + bridge_inc + body + tail
 

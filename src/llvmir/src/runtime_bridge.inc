@@ -6,6 +6,7 @@
  * just ahead of interpretGeneric().
  */
 #include "spur64_types.h"
+#include "simd_prims.h"
 #include <string.h>
 #ifdef LLVM_IR_AOT
 #include <stdio.h>
@@ -46,6 +47,9 @@ LLVMIR_CHECK_IS(indexablePointersFormat(), SPUR_FMT_INDEXABLE_PTRS);
 LLVMIR_CHECK_IS(weakArrayFormat(), SPUR_FMT_WEAK_ARRAY);
 LLVMIR_CHECK_IS(firstByteFormat(), SPUR_FMT_FIRST_BYTE);
 LLVMIR_CHECK_IS(firstCompiledMethodFormat(), SPUR_FMT_FIRST_METHOD);
+LLVMIR_CHECK_IS(firstLongFormat(), 10);
+LLVMIR_CHECK_IS(firstShortFormat(), 12);
+LLVMIR_CHECK_IS(sixtyFourBitIndexableFormat(), 9);
 LLVMIR_CHECK_IS(classTableMajorIndexShift(), SPUR_CLASS_TABLE_MAJOR_SHIFT);
 LLVMIR_CHECK_IS(IMMUTABILITY, 1);
 
@@ -2365,6 +2369,482 @@ llvmir_rt_aot_tierup_jit(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *a
     return 0;
 }
 #endif
+
+/* =========================================================================
+ * Stage 3: Single-Source Auto-Vectorized SIMD Named Primitive Wrappers
+ *   Fast-path-or-delegate: strict Spur64 format/bounds/non-forwarded checks
+ *   run our leaf LLVM-IR SIMD kernels; any edge case delegates verbatim to
+ *   the original plugin function pointer (preserving exact error codes,
+ *   accessorDepth forwarder retry, and plugin semantics 100%).
+ * ========================================================================= */
+static inline int
+llvmir_simd_is_pure_bytes(Oop o, const uint8_t **out_ptr, int64_t *out_len)
+{
+    if (!OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return 0;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < SPUR_FMT_FIRST_BYTE || fmt >= SPUR_FMT_FIRST_METHOD) return 0;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)o + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)o - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    *out_ptr = (const uint8_t *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE;
+    *out_len = (int64_t)((ns << 3) - (uint64_t)(fmt & 7U));
+    return 1;
+}
+
+static inline int
+llvmir_simd_is_pure_words32(Oop o, float **out_ptr, int64_t *out_len)
+{
+    if (!OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return 0;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 10U || fmt > 11U) return 0;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)o + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)o - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    *out_ptr = (float *)((char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    *out_len = (int64_t)((ns << 1) - (uint64_t)(fmt & 1U));
+    return 1;
+}
+
+static inline int
+llvmir_simd_extract_double(Oop o, double *out_val)
+{
+    uint32_t tag = (uint32_t)o & 7U;
+    if (tag == SPUR_SFLOAT_TAG) {
+        *out_val = spur64_sfloat_val(o);
+        return 1;
+    }
+    if (tag == 0U) {
+        uint32_t h = *(uint32_t *)(uintptr_t)o;
+        if ((h & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_FLOAT_IDX) {
+            memcpy(out_val, (const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE, sizeof(double));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void (*g_simd_orig_index_of_ascii)(void) = NULL;
+static void (*g_simd_orig_find_first)(void)     = NULL;
+static void (*g_simd_orig_find_substring)(void) = NULL;
+static void (*g_simd_orig_compare_string)(void) = NULL;
+static void (*g_simd_orig_f32_add)(void)        = NULL;
+static void (*g_simd_orig_f32_sub)(void)        = NULL;
+static void (*g_simd_orig_f32_mul)(void)        = NULL;
+static void (*g_simd_orig_f32_div)(void)        = NULL;
+static void (*g_simd_orig_f32_add_scalar)(void) = NULL;
+static void (*g_simd_orig_f32_sub_scalar)(void) = NULL;
+static void (*g_simd_orig_f32_mul_scalar)(void) = NULL;
+static void (*g_simd_orig_f32_div_scalar)(void) = NULL;
+static void (*g_simd_orig_f32_equal)(void)      = NULL;
+static void (*g_simd_orig_f32_hash)(void)       = NULL;
+
+static void
+llvmir_simd_prim_index_of_ascii(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 3) {
+        char *sp = GIV(stackPointer);
+        Oop start_o = *(Oop *)sp;
+        Oop str_o   = *(Oop *)(sp + 8);
+        Oop ch_o    = *(Oop *)(sp + 16);
+        const uint8_t *str_p;
+        int64_t str_len;
+        if (OOP_IS_SMI(start_o) && OOP_IS_SMI(ch_o)
+            && llvmir_simd_is_pure_bytes(str_o, &str_p, &str_len)) {
+            int64_t start = SMI_VAL(start_o);
+            if (start >= 1) {
+                int64_t ch = SMI_VAL(ch_o);
+                int64_t res = 0;
+                if (ch >= 0 && ch <= 255 && (start - 1) < str_len) {
+                    res = llvmir_simd_index_of_byte(str_p, start - 1, str_len, (uint8_t)ch);
+                }
+                char *nsp = sp + 24;
+                *(Oop *)nsp = (Oop)(((uint64_t)res << 3) | 1ULL);
+                GIV(stackPointer) = nsp;
+                return;
+            }
+        }
+    }
+    g_simd_orig_index_of_ascii();
+}
+
+static void
+llvmir_simd_prim_find_first_in_string(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 3) {
+        char *sp = GIV(stackPointer);
+        Oop start_o = *(Oop *)sp;
+        Oop map_o   = *(Oop *)(sp + 8);
+        Oop str_o   = *(Oop *)(sp + 16);
+        const uint8_t *str_p, *map_p;
+        int64_t str_len, map_len;
+        if (OOP_IS_SMI(start_o)
+            && llvmir_simd_is_pure_bytes(str_o, &str_p, &str_len)
+            && llvmir_simd_is_pure_bytes(map_o, &map_p, &map_len)) {
+            int64_t start = SMI_VAL(start_o);
+            if (start >= 1) {
+                int64_t res = 0;
+                if (map_len == 256 && (start - 1) < str_len) {
+                    res = llvmir_simd_find_first_in_set(str_p, start - 1, str_len, map_p);
+                }
+                char *nsp = sp + 24;
+                *(Oop *)nsp = (Oop)(((uint64_t)res << 3) | 1ULL);
+                GIV(stackPointer) = nsp;
+                return;
+            }
+        }
+    }
+    g_simd_orig_find_first();
+}
+
+static void
+llvmir_simd_prim_find_substring(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 4) {
+        char *sp = GIV(stackPointer);
+        Oop tbl_o   = *(Oop *)sp;
+        Oop start_o = *(Oop *)(sp + 8);
+        Oop body_o  = *(Oop *)(sp + 16);
+        Oop key_o   = *(Oop *)(sp + 24);
+        const uint8_t *key_p, *body_p, *tbl_p;
+        int64_t key_len, body_len, tbl_len;
+        if (OOP_IS_SMI(start_o)
+            && llvmir_simd_is_pure_bytes(key_o, &key_p, &key_len)
+            && llvmir_simd_is_pure_bytes(body_o, &body_p, &body_len)
+            && llvmir_simd_is_pure_bytes(tbl_o, &tbl_p, &tbl_len)
+            && tbl_len >= 256) {
+            int64_t start0 = SMI_VAL(start_o) - 1;
+            if (start0 < 0) start0 = 0;
+            int64_t res = llvmir_simd_find_substring(key_p, key_len, body_p, body_len, start0, tbl_p);
+            char *nsp = sp + 32;
+            *(Oop *)nsp = (Oop)(((uint64_t)res << 3) | 1ULL);
+            GIV(stackPointer) = nsp;
+            return;
+        }
+    }
+    g_simd_orig_find_substring();
+}
+
+static void
+llvmir_simd_prim_compare_string(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 3) {
+        char *sp = GIV(stackPointer);
+        Oop ord_o = *(Oop *)sp;
+        Oop s2_o  = *(Oop *)(sp + 8);
+        Oop s1_o  = *(Oop *)(sp + 16);
+        const uint8_t *s1_p, *s2_p, *ord_p;
+        int64_t s1_len, s2_len, ord_len;
+        if (llvmir_simd_is_pure_bytes(s1_o, &s1_p, &s1_len)
+            && llvmir_simd_is_pure_bytes(s2_o, &s2_p, &s2_len)
+            && llvmir_simd_is_pure_bytes(ord_o, &ord_p, &ord_len)
+            && ord_len >= 256) {
+            int64_t cmp = llvmir_simd_compare_bytes_collated(s1_p, s1_len, s2_p, s2_len, ord_p);
+            int64_t res = (cmp < 0) ? 1 : ((cmp > 0) ? 3 : 2);
+            char *nsp = sp + 24;
+            *(Oop *)nsp = (Oop)(((uint64_t)res << 3) | 1ULL);
+            GIV(stackPointer) = nsp;
+            return;
+        }
+    }
+    g_simd_orig_compare_string();
+}
+
+static void
+llvmir_simd_prim_f32_add(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        float *rp, *ap;
+        int64_t rlen, alen;
+        if (llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)
+            && llvmir_simd_is_pure_words32(arg, &ap, &alen)
+            && rlen == alen) {
+            llvmir_simd_f32_add_array(rp, ap, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_add();
+}
+
+static void
+llvmir_simd_prim_f32_sub(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        float *rp, *ap;
+        int64_t rlen, alen;
+        if (llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)
+            && llvmir_simd_is_pure_words32(arg, &ap, &alen)
+            && rlen == alen) {
+            llvmir_simd_f32_sub_array(rp, ap, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_sub();
+}
+
+static void
+llvmir_simd_prim_f32_mul(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        float *rp, *ap;
+        int64_t rlen, alen;
+        if (llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)
+            && llvmir_simd_is_pure_words32(arg, &ap, &alen)
+            && rlen == alen) {
+            llvmir_simd_f32_mul_array(rp, ap, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_mul();
+}
+
+static void
+llvmir_simd_prim_f32_div(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        float *rp, *ap;
+        int64_t rlen, alen;
+        if (llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)
+            && llvmir_simd_is_pure_words32(arg, &ap, &alen)
+            && rlen == alen) {
+            if (llvmir_simd_f32_has_zero(ap, rlen)) {
+                g_simd_orig_f32_div();
+                return;
+            }
+            llvmir_simd_f32_div_array(rp, ap, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_div();
+}
+
+static void
+llvmir_simd_prim_f32_add_scalar(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        double val;
+        float *rp;
+        int64_t rlen;
+        if (llvmir_simd_extract_double(arg, &val)
+            && llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)) {
+            llvmir_simd_f32_add_scalar(rp, val, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_add_scalar();
+}
+
+static void
+llvmir_simd_prim_f32_sub_scalar(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        double val;
+        float *rp;
+        int64_t rlen;
+        if (llvmir_simd_extract_double(arg, &val)
+            && llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)) {
+            llvmir_simd_f32_sub_scalar(rp, val, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_sub_scalar();
+}
+
+static void
+llvmir_simd_prim_f32_mul_scalar(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        double val;
+        float *rp;
+        int64_t rlen;
+        if (llvmir_simd_extract_double(arg, &val)
+            && llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)) {
+            llvmir_simd_f32_mul_scalar(rp, val, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_mul_scalar();
+}
+
+static void
+llvmir_simd_prim_f32_div_scalar(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        double val;
+        float *rp;
+        int64_t rlen;
+        if (llvmir_simd_extract_double(arg, &val)
+            && llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)) {
+            double inv = 1.0 / val;
+            llvmir_simd_f32_mul_scalar(rp, inv, rlen);
+            GIV(stackPointer) = sp + 8;
+            return;
+        }
+    }
+    g_simd_orig_f32_div_scalar();
+}
+
+static void
+llvmir_simd_prim_f32_equal(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop arg  = *(Oop *)sp;
+        Oop rcvr = *(Oop *)(sp + 8);
+        float *rp, *ap;
+        int64_t rlen, alen;
+        if (llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)
+            && llvmir_simd_is_pure_words32(arg, &ap, &alen)) {
+            int eq = (rlen == alen) && llvmir_simd_f32_equal(rp, ap, rlen);
+            char *nsp = sp + 8;
+            *(Oop *)nsp = eq ? (Oop)GIV(trueObj) : (Oop)GIV(falseObj);
+            GIV(stackPointer) = nsp;
+            return;
+        }
+    }
+    g_simd_orig_f32_equal();
+}
+
+static void
+llvmir_simd_prim_f32_hash(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 0) {
+        char *sp = GIV(stackPointer);
+        Oop rcvr = *(Oop *)sp;
+        float *rp;
+        int64_t rlen;
+        if (llvmir_simd_is_pure_words32(rcvr, &rp, &rlen)) {
+            uint32_t h = llvmir_simd_f32_hash((const uint32_t *)rp, rlen);
+            *(Oop *)sp = (Oop)(((uint64_t)h << 3) | 1ULL);
+            return;
+        }
+    }
+    g_simd_orig_f32_hash();
+}
+
+static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
+                                             const char *fn_p, int64_t fn_len,
+                                             void (*orig)(void)))(void)
+{
+    if (orig == NULL || mod_len <= 0 || fn_len <= 0) {
+        return orig;
+    }
+    if (mod_len == 19 && memcmp(mod_p, "MiscPrimitivePlugin", 19) == 0) {
+        if (fn_len == 29 && memcmp(fn_p, "primitiveIndexOfAsciiInString", 29) == 0) {
+            g_simd_orig_index_of_ascii = orig;
+            return llvmir_simd_prim_index_of_ascii;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveFindFirstInString", 26) == 0) {
+            g_simd_orig_find_first = orig;
+            return llvmir_simd_prim_find_first_in_string;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveFindSubstring", 22) == 0) {
+            g_simd_orig_find_substring = orig;
+            return llvmir_simd_prim_find_substring;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveCompareString", 22) == 0) {
+            g_simd_orig_compare_string = orig;
+            return llvmir_simd_prim_compare_string;
+        }
+        return orig;
+    }
+    if (mod_len == 16 && memcmp(mod_p, "FloatArrayPlugin", 16) == 0) {
+        if (fn_len == 22 && memcmp(fn_p, "primitiveAddFloatArray", 22) == 0) {
+            g_simd_orig_f32_add = orig;
+            return llvmir_simd_prim_f32_add;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveSubFloatArray", 22) == 0) {
+            g_simd_orig_f32_sub = orig;
+            return llvmir_simd_prim_f32_sub;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveMulFloatArray", 22) == 0) {
+            g_simd_orig_f32_mul = orig;
+            return llvmir_simd_prim_f32_mul;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveDivFloatArray", 22) == 0) {
+            g_simd_orig_f32_div = orig;
+            return llvmir_simd_prim_f32_div;
+        }
+        if (fn_len == 18 && memcmp(fn_p, "primitiveAddScalar", 18) == 0) {
+            g_simd_orig_f32_add_scalar = orig;
+            return llvmir_simd_prim_f32_add_scalar;
+        }
+        if (fn_len == 18 && memcmp(fn_p, "primitiveSubScalar", 18) == 0) {
+            g_simd_orig_f32_sub_scalar = orig;
+            return llvmir_simd_prim_f32_sub_scalar;
+        }
+        if (fn_len == 18 && memcmp(fn_p, "primitiveMulScalar", 18) == 0) {
+            g_simd_orig_f32_mul_scalar = orig;
+            return llvmir_simd_prim_f32_mul_scalar;
+        }
+        if (fn_len == 18 && memcmp(fn_p, "primitiveDivScalar", 18) == 0) {
+            g_simd_orig_f32_div_scalar = orig;
+            return llvmir_simd_prim_f32_div_scalar;
+        }
+        if (fn_len == 14 && memcmp(fn_p, "primitiveEqual", 14) == 0) {
+            g_simd_orig_f32_equal = orig;
+            return llvmir_simd_prim_f32_equal;
+        }
+        if (fn_len == 18 && memcmp(fn_p, "primitiveHashArray", 18) == 0) {
+            g_simd_orig_f32_hash = orig;
+            return llvmir_simd_prim_f32_hash;
+        }
+        return orig;
+    }
+    return orig;
+}
 
 /* =========================================================================
  * Main StackInterpreter entry point: launches the LLVM-IR Pass 1 threaded loop

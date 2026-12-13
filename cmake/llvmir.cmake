@@ -249,6 +249,8 @@ set(LLVMIR_CANONICAL_LL "${LLVMIR_BUILD_DIR}/canonical.ll")
 set(LLVMIR_PASS1_LL    "${LLVMIR_BUILD_DIR}/interp_pass1.ll")
 set(LLVMIR_PASS1_BC    "${LLVMIR_BUILD_DIR}/interp_pass1.bc")
 set(LLVMIR_PASS1_OBJ   "${LLVMIR_BUILD_DIR}/interp_pass1.o")
+set(LLVMIR_SIMD_LL     "${LLVMIR_BUILD_DIR}/simd_prims_${LLVMIR_ARCH}.ll")
+set(LLVMIR_SIMD_OBJ    "${LLVMIR_BUILD_DIR}/simd_prims_${LLVMIR_ARCH}.o")
 
 set(_llvmir_jit_flag)
 set(_llvmir_aot_flag)
@@ -389,6 +391,7 @@ add_custom_command(
             "${LLVMIR_ROOT}/tools/prepare_interp.py"
             "${LLVMIR_ROOT}/src/runtime_bridge.inc"
             "${LLVMIR_ROOT}/include/spur64_types.h"
+            "${LLVMIR_ROOT}/include/simd_prims.h"
             ${_llvmir_extra_interp_deps}
     COMMENT "LLVM-IR: preparing StackInterpreter bridge (${LLVMIR_INTERP_C})"
     VERBATIM
@@ -440,6 +443,36 @@ add_custom_command(
     VERBATIM
 )
 
+# Step 4b: Stage 3 Single-Source Auto-Vectorized Spur64 SIMD Primitives (SSE2 / NEON)
+if(LLVMIR_ARCH STREQUAL "aarch64")
+    set(_llvmir_simd_arch_flags -march=armv8-a)
+else()
+    set(_llvmir_simd_arch_flags -march=x86-64 -mtune=generic)
+endif()
+add_custom_command(
+    OUTPUT "${LLVMIR_SIMD_LL}"
+    COMMAND "${LLVMIR_CLANG}" --target=${LLVMIR_TRIPLE} -O3 ${_llvmir_clang_extra} ${_llvmir_simd_arch_flags}
+            -fno-strict-aliasing -ffp-contract=off -fno-fast-math -emit-llvm -S
+            -I "${LLVMIR_ROOT}/include"
+            "${LLVMIR_ROOT}/src/simd_prims.c"
+            -o "${LLVMIR_SIMD_LL}"
+    DEPENDS "${LLVMIR_CONFIG_STAMP}"
+            "${LLVMIR_ROOT}/src/simd_prims.c"
+            "${LLVMIR_ROOT}/include/simd_prims.h"
+    COMMENT "LLVM-IR Stage 3: compiling single-source SIMD primitives IR (${LLVMIR_ARCH})"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${LLVMIR_SIMD_OBJ}"
+    COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj
+            "${LLVMIR_SIMD_LL}" -o "${LLVMIR_SIMD_OBJ}"
+    DEPENDS "${LLVMIR_SIMD_LL}"
+            "${LLVMIR_CONFIG_STAMP}"
+    COMMENT "LLVM-IR Stage 3: compiling native ${LLVMIR_ARCH} SIMD primitives object"
+    VERBATIM
+)
+set_source_files_properties("${LLVMIR_SIMD_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+list(APPEND _llvmir_extra_objs "${LLVMIR_SIMD_OBJ}")
 
 if(LLVM_IR_JIT)
     # Step 5 (Pass 2): Lower the EXACT SAME canonical.ll -> Copy-and-Patch stencils_${LLVMIR_ARCH}.h
