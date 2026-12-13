@@ -50,6 +50,54 @@ class VMConfig:
     expect_aot: bool = False
 
 
+_VM_FLAG_TOKENS = frozenset({"ref", "wasm", "jit", "aot", "debug"})
+
+
+def parse_vm_spec(spec: str) -> VMConfig:
+    """Parse --vm NAME=PATH[:flag1,flag2,...] into a VMConfig."""
+    if "=" not in spec:
+        raise ValueError(f"Invalid --vm spec {spec!r}: expected NAME=PATH[:flags]")
+    name, rest = spec.split("=", 1)
+    name = name.strip()
+    if not name:
+        raise ValueError(f"Invalid --vm spec {spec!r}: empty VM name")
+    flags: Optional[set] = None
+    path = rest.strip()
+    if ":" in path:
+        cand_path, cand_flags = path.rsplit(":", 1)
+        cand_path = cand_path.strip()
+        toks = [t.strip().lower() for t in cand_flags.split(",") if t.strip()]
+        if toks and all(t in _VM_FLAG_TOKENS for t in toks):
+            path = cand_path
+            flags = set(toks)
+        elif toks and os.path.isfile(cand_path) and not os.path.isfile(path):
+            bad = [t for t in toks if t not in _VM_FLAG_TOKENS]
+            raise ValueError(
+                f"Invalid --vm flag(s) {bad!r} in {spec!r}: allowed flags are {sorted(_VM_FLAG_TOKENS)}"
+            )
+    path = os.path.abspath(path)
+    lname = name.lower()
+    if flags is not None:
+        return VMConfig(
+            name=name,
+            path=path,
+            is_wasm="wasm" in flags,
+            is_debug="debug" in flags,
+            is_ref="ref" in flags,
+            expect_jit="jit" in flags,
+            expect_aot="aot" in flags,
+        )
+    return VMConfig(
+        name=name,
+        path=path,
+        is_wasm="wasm" in lname,
+        is_debug=("debug" in lname or "dbg" in lname),
+        is_ref=lname in ("cogit", "stack-stock"),
+        expect_jit=("jit" in lname or "hybrid" in lname),
+        expect_aot=("aot" in lname or "hybrid" in lname),
+    )
+
+
 def discover_vms(repo_root: str) -> List[VMConfig]:
     candidates = [
         VMConfig("cogit",              os.path.join(repo_root, "build/build/vm/pharo"), is_ref=True),
@@ -1616,7 +1664,15 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=40, help="Iterations per case to cross JIT/AOT thresholds (default: 40)")
     ap.add_argument("--debug-cases", type=int, default=90, help="Total cases for DEBUGVM lanes (default: 90; <=0 means all)")
     ap.add_argument("--image", default=os.path.join(repo_root, "build-wasm/image/stock-p13/Pharo.image"))
-    ap.add_argument("--vms", default=None, help="Comma-separated VM names to run (default: all discovered)")
+    ap.add_argument("--vms", default=None, help="Comma-separated VM names to run from auto-discovered lanes")
+    ap.add_argument(
+        "--vm",
+        action="append",
+        default=None,
+        metavar="NAME=PATH[:FLAGS]",
+        help="Explicit VM binary (repeatable; optional flags: ref,wasm,jit,aot,debug). Disables auto-discovery.",
+    )
+    ap.add_argument("--ref", default=None, help="Reference oracle VM name (default: cogit, then stack-stock, then first :ref)")
     ap.add_argument("--timeout", type=int, default=180, help="Per-VM batch timeout in seconds")
     ap.add_argument("--no-shrink", action="store_true", help="Disable delta-debugging shrinking on mismatch")
     args = ap.parse_args()
@@ -1625,7 +1681,25 @@ def main() -> int:
         print(f"ERROR: Pharo image not found: {args.image}", file=sys.stderr)
         return 2
 
-    vms = discover_vms(repo_root)
+    if args.vm:
+        vms = []
+        seen_names = set()
+        for spec in args.vm:
+            try:
+                cfg = parse_vm_spec(spec)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if cfg.name in seen_names:
+                print(f"ERROR: Duplicate --vm name: {cfg.name}", file=sys.stderr)
+                return 2
+            if not (os.path.isfile(cfg.path) and os.access(cfg.path, os.X_OK)):
+                print(f"ERROR: Explicit VM binary not found or not executable: {cfg.name} -> {cfg.path}", file=sys.stderr)
+                return 2
+            seen_names.add(cfg.name)
+            vms.append(cfg)
+    else:
+        vms = discover_vms(repo_root)
     if args.vms:
         wanted = [x.strip() for x in args.vms.split(",") if x.strip()]
         found_map = {v.name: v for v in vms}
@@ -1638,13 +1712,24 @@ def main() -> int:
         print("ERROR: No Pharo VMs found!", file=sys.stderr)
         return 2
 
-    ref_vm = next((v for v in vms if v.name == "cogit"), None)
-    stock_vm = next((v for v in vms if v.name == "stack-stock"), None)
-    if ref_vm is None and stock_vm is None:
-        print("ERROR: Neither reference oracle (`cogit` nor `stack-stock`) is present in lanes!", file=sys.stderr)
-        return 2
+    if args.ref:
+        ref_vm = next((v for v in vms if v.name == args.ref), None)
+        if ref_vm is None:
+            print(f"ERROR: Requested --ref oracle {args.ref!r} is not in lanes!", file=sys.stderr)
+            return 2
+    else:
+        ref_vm = (
+            next((v for v in vms if v.name == "cogit"), None)
+            or next((v for v in vms if v.name == "stack-stock"), None)
+            or next((v for v in vms if v.is_ref), None)
+        )
     if ref_vm is None:
-        ref_vm = stock_vm
+        print("ERROR: No reference oracle (`cogit`, `stack-stock`, `:ref`, or `--ref`) is present in lanes!", file=sys.stderr)
+        return 2
+    stock_vm = (
+        next((v for v in vms if v.name == "stack-stock"), None)
+        or next((v for v in vms if v.is_ref and v.name != ref_vm.name and "cogit" not in v.name.lower()), None)
+    )
     emsdk_node_dir = find_emsdk_node_dir()
 
     targeted = build_targeted_cases()
@@ -1719,13 +1804,20 @@ def main() -> int:
         oracle_name = ref_vm.name
         oracle_o = ref_o
 
+        skip_cogit = False
         if c.stack_oracle_only and stk_o is not None and stk_o.status == "OK":
-            oracle_name = "stack-stock"
+            oracle_name = stock_vm.name
             oracle_o = stk_o
+            skip_cogit = True
+        elif c.stack_oracle_only and "cogit" in ref_vm.name.lower() and stk_o is None:
+            # Without a non-Cogit reference oracle, do not promote a VM under test to oracle.
+            cogit_quirks.append((c.case_id, "skipped-no-stack-oracle", ref_o or CaseOutcome("MISSING", "", ""), CaseOutcome("SKIPPED", "", "")))
+            continue
         elif ref_o is not None and ref_o.status == "TIER_MISMATCH" and stk_o is not None and stk_o.status == "OK":
             cogit_quirks.append((c.case_id, "cogit-tier-mismatch", ref_o, stk_o))
-            oracle_name = "stack-stock"
+            oracle_name = stock_vm.name
             oracle_o = stk_o
+            skip_cogit = True
 
         if oracle_o is None:
             mismatches.append((c.case_id, oracle_name, oracle_name, CaseOutcome("MISSING", "", ""), CaseOutcome("MISSING", "", ""), None))
@@ -1737,7 +1829,7 @@ def main() -> int:
         for vm in vms:
             if vm.name == oracle_name:
                 continue
-            if vm.name == "cogit" and oracle_name == "stack-stock":
+            if skip_cogit and "cogit" in vm.name.lower():
                 continue
             r = results[vm.name]
             if c.case_id not in r.outcomes:
@@ -1750,12 +1842,13 @@ def main() -> int:
                 mismatches.append((c.case_id, oracle_name, vm.name, oracle_o, o, stk_o))
 
     if cogit_quirks:
-        print(f"\n=== Upstream Cogit Quirks ({len(cogit_quirks)}; all LLVM-IR tiers verified against stack-stock) ===")
+        stk_lbl = stock_vm.name if stock_vm else "skipped"
+        print(f"\n=== Upstream Cogit Quirks ({len(cogit_quirks)}; stack_oracle={stk_lbl}) ===")
         for cid, kind, co, so in cogit_quirks[:10]:
-            print(f"  {cid} ({kind}): cogit={co.status} {co.repr_str[:140]} | stack-stock={so.status} {so.repr_str[:100]}")
+            print(f"  {cid} ({kind}): cogit={co.status} {co.repr_str[:140]} | {stk_lbl}={so.status} {so.repr_str[:100]}")
 
     if compile_errors:
-        print(f"\n=== Reference ({ref_vm.name}) Case Errors ({len(compile_errors)}) ===")
+        print(f"\n=== Oracle Case Errors ({len(compile_errors)}) ===")
         for cid, vname, o in compile_errors[:10]:
             print(f"  {cid} [{vname}]: {o.status} {o.repr_str}")
 
@@ -1770,12 +1863,13 @@ def main() -> int:
         vm_by_name = {v.name: v for v in vms}
         for cid, oracle_name, vname, ref_o, bad_o, stk_o in mismatches[:25]:
             tag = ""
+            stk_name = stock_vm.name if stock_vm else "stack-stock"
             if stk_o is not None and stk_o.repr_str == bad_o.repr_str and stk_o.status == bad_o.status:
-                tag = " [NOTE: matches stack-stock; Cogit-only diff]"
+                tag = f" [NOTE: matches {stk_name}; Cogit-only diff]"
             print(f"\n  Case {cid} ({case_map[cid].category}) on {vname}{tag}:")
             print(f"    {oracle_name:18s}: status={ref_o.status} digest={ref_o.digest} repr={ref_o.repr_str[:240]}")
-            if stk_o is not None and vname != "stack-stock" and oracle_name != "stack-stock":
-                print(f"    {'stack-stock':18s}: status={stk_o.status} digest={stk_o.digest} repr={stk_o.repr_str[:240]}")
+            if stk_o is not None and vname != stk_name and oracle_name != stk_name:
+                print(f"    {stk_name:18s}: status={stk_o.status} digest={stk_o.digest} repr={stk_o.repr_str[:240]}")
             print(f"    {vname:18s}: status={bad_o.status} digest={bad_o.digest} repr={bad_o.repr_str[:240]}")
             if cid not in shown:
                 shown.add(cid)
@@ -1797,7 +1891,10 @@ def main() -> int:
     if compile_errors or tier_errors:
         return 1
 
-    print(f"\ndiff_fuzz: ALL {len(all_cases)} cases PASSED with 0 mismatches across {len(vms)} VMs!")
+    skipped_cnt = sum(1 for _, kind, _, _ in cogit_quirks if kind == "skipped-no-stack-oracle")
+    compared_cnt = len(all_cases) - skipped_cnt
+    skip_note = f" ({skipped_cnt} skipped: no non-Cogit stack oracle)" if skipped_cnt else ""
+    print(f"\ndiff_fuzz: ALL {compared_cnt}/{len(all_cases)} compared cases PASSED with 0 mismatches across {len(vms)} VMs!{skip_note}")
     return 0
 
 

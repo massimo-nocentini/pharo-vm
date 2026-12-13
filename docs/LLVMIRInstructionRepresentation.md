@@ -460,8 +460,114 @@ Phase 8 closes the remaining performance gaps in Pass 3 AOT (both Native and Web
 
 ---
 
+## Stages 1–3: Verification Hardening, Pharo 13–15 Parity, Superinstructions, Opt-In PGO & Single-Source SIMD Primitives
+
+Following Phase 8, three stabilization and performance stages brought the unified LLVM-IR pipeline to pre-push readiness across **Pharo 13**, **Pharo 14**, and **Pharo 15 (`b117`)**:
+
+### Architecture Summary (Stages 1–3)
+1. **Stage 1 — Build-Time IR/Stencil Verification & Cross-Tier Differential Fuzzing**:
+   - **`src/llvmir/tools/verify_ir.py`**: runs automatically during every Native and WebAssembly CMake build (writing `verify_*.stamp` gates before linking) and supports `--self-test` (`53/53` positive/negative invariant tests) plus `--mutate-real` (in-memory mutation testing confirming every check fires on real built Pass 1, Pass 2 stencils, Pass 3 AOT, and SIMD primitive artifacts). Enforces datalayout consistency against `canonical.ll`, zero forbidden runtime LLVM/C-stack/RSB/`x18`/`x29` violations, stencil hole coverage against `jit_pass2.inc`, zero `nounwind` on unwinding Wasm SJLJ helpers, and vector instruction presence in compiled SIMD objects (under `--no-simd`, verifies all 17 kernel exports and leaf/SJLJ purity without requiring vector instructions, while the CI stamp check enforces `vec_i8=0, vec_f32=0, vec_f64=0, vec_i32=0`).
+   - **`src/llvmir/tools/diff_fuzz.py`**: deterministic SistaV1 cross-tier differential fuzzer combining **61 targeted high-bug-yield cases** (immutability, `ByteString` wide upgrade, subclass AOT overrides, GC/`becomeForward:` inside loops, 61-bit `SmallInteger` overflow, `SmallFloat64`/`NaN`/`-0.0`, `thisContext` marriage/divorce, NLR/`ensure:`/`resume:`/`retry`, megamorphic PICs, `extA`/`extB`, live recompilation, Stage 2 `CleanBlockClosure`/superinstructions, and Stage 3 SIMD edge cases) with a seeded random AST generator and automatic delta-debugging shrinking. Supports explicit `--vm NAME=PATH[:ref,wasm,jit,aot,debug]` and `--ref` flags for CI invocation across arbitrary build directories.
+2. **Stage 2 — Pharo 13/14/15 `CleanBlockClosure`, Superinstructions & Opt-In PGO**:
+   - Added Reflectivity-safe `CleanBlockClosure` fast activation (`llvmir_clean_closure_invalidate` hooked on cache flushes and `postBecomeAction`) so Pharo 13/14/15 constant blocks execute without falling back to generic dispatch.
+   - Expanded Pass 2 & Pass 3 superinstructions (`isNil`/`dup+isNil` with forwarding guards, 5-op transactional `Collection>>#inject:into:` fast loops, `Point>>+`/`-` fast paths, and fused ivar/temp returns).
+   - Added opt-in build-time PGO (`-DLLVM_IR_PGO_GEN=ON` / `-DLLVM_IR_PGO_USE=<profdata>`) for native LLVM-IR builds while keeping default non-PGO builds zero-setup.
+3. **Stage 3 — Single-Source Auto-Vectorized SIMD Primitives (`src/llvmir/src/simd_prims.c`, `runtime_bridge.inc`, `prepare_interp.py`)**:
+   - Authored **17 pure leaf primitive kernels** once in portable C (`vector_size(16)` + strict `-ffp-contract=off -fno-fast-math`, zero VM headers/globals/allocations/PLT calls, zero over-reads past `[ptr, ptr + n)`), lowering from a single source to **x86-64 SSE2**, **AArch64 NEON**, and **WebAssembly SIMD128** (`WASM_SIMD128=ON` by default).
+   - Accelerates `ByteString`/`ByteArray` collated comparison & equality (`prim 158`/`156` + `MiscPrimitivePlugin`), `indexOfAscii:`, `findFirstInString:inSet:`, `findSubstring:`, forward `replaceFrom:to:with:startingAt:` (`prim 105`), and `Float32Array` array/scalar arithmetic, zero-scan, IEEE-754 equality, and hashing (`FloatArrayPlugin`).
+   - Under `WASM_SJLJ=wasm-legacy` (older Safari / non-SIMD engine compatibility), `cmake/Emscripten.cmake` automatically disables `-msimd128` (`verify_ir.py --mode simd-prims --target wasm64 --no-simd` reports `vec_i8=0, vec_f32=0, vec_f64=0, vec_i32=0`, enforced by the CI stamp `grep`).
+   - Native disassembly confirms `llvmir_simd_f32_add_array` emits the exact same 2×-unrolled SSE2 `movups`/`addps` loop as Cogit's `FloatArrayPlugin` (`55 ms` vs. Cogit `60 ms` at `4096` elements × `100k`), while `index_of_byte` (`7.6×` faster than Cogit) and `copy_bytes_fwd` (`7.9×` faster than Cogit) stay 100% pure leaf single-source IR without native-only libc PLT divergence.
+
+### WebAssembly Binary Size Impact (`pharo-web.wasm`, Stage 3, `MEMORY64=2` + `WASM_TUNE=NARROW`, Slim Build)
+
+| Build | Raw `.wasm` | Gzipped (level 6) | Delta vs. Pass 1 (`budget <= 102,400 B`) |
+|---|---:|---:|---:|
+| `build-wasm-llvmir/web/pharo-web.wasm` (Pass 1 + SIMD128) | 3,766,344 B | 1,284,451 B | baseline |
+| **`build-wasm-llvmir-aot/web/pharo-web.wasm` (Pass 1 + Pass 3 AOT + SIMD128)** | **4,093,814 B** | **1,360,367 B** | **+75,916 B (+74.14 KiB; 25.9 KiB / 26,484 B under budget)** |
+| `build-wasm-legacy/web/pharo-web.wasm` (`WASM_SJLJ=wasm-legacy`, auto no-SIMD) | 4,088,426 B | 1,358,956 B | +74,505 B (+72.76 KiB) |
+
+### Real-Workload & SIMD Benchmarks Across Pharo 13, Pharo 14, and Pharo 15 (`b117`)
+
+*(Sequential, uncontended runs on Linux x86-64 Xeon Gold 6238R, upstream LLVM 23.1.7, Emscripten 6.0.10, Node 24.19 / V8. Startup = median of 3 cold `eval '3 + 4'` wall runs; `Opal` = full in-memory `OpalCompiler` batch compilation of all methods in `Collections-Strings` [594 / 584 / 583 methods]; `SUnit` = wall time of `Collections-Strings-Tests` + `Collections-Sequenceable-Tests` [2,605 / 2,574 / 2,576 tests]; `sieve` = `500 benchmark`; `inject` = `20×100k` `SmallInteger` sum; `str_ci` = `20k×4 KB` case-insensitive compare; `ba_rep` = `50k×4 KB` `replaceFrom:`; `f32_eq` = `50k×4K` `Float32Array>>=`.)*
+
+#### Pharo 13 (`stock-p13`)
+
+| VM Tier | Startup (ms) | Opal 594m (ms) | SUnit 2,605t (ms) | `tinyBenchmarks` (M bc/s / M sends/s) | `sieve` (ms) | `inject` (ms) | `str_ci` (ms) | `ba_rep` (ms) | `f32_eq` (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Native Cogit (Ref) | 117.7 | 174 | 840 | 2,211.7 / 241.4 | 114 | 34 | 67 | 73 | 113 |
+| Native `stack-stock` | 135.5 | 595 | 1,299 | 857.6 / 49.5 | 301 | 95 | 67 | 65 | 114 |
+| Native Pass 1 | 141.2 | 519 | 1,271 | 1,138.4 / 63.5 | 207 | 71 | **3** | **9** | **26** |
+| Native Pass 2 JIT | 128.2 | **301** | **997** | 3,263.7 / **252.4** | 76 | 32 | **3** | **9** | 28 |
+| Native Pass 3 AOT | 140.7 | 510 | 1,298 | **3,644.1** / 103.6 | 74 | **3** | **3** | **9** | **26** |
+| **Native Hybrid JIT+AOT** | **125.3** | 307 | 1,031 | **3,608.8 / 252.4** | **72** | **3** | **3** | **9** | 28 |
+| Wasm `fastinterp` | 292.3 | 652 | 1,771 | 634.8 / 37.8 | 400 | 128 | 80 | 92 | 164 |
+| Wasm Pass 1 + SIMD128 | 294.3 | 674 | 1,909 | 666.7 / 42.0 | 387 | 121 | **6** | **9** | 45 |
+| **Wasm Pass 3 AOT + SIMD128** | 302.9 | 697 | 1,918 | **1,586.4 / 65.7** | **140** | **5** | **6** | **9** | **43** |
+
+#### Pharo 14 (`build 785`, `74f3a1b398`)
+
+| VM Tier | Startup (ms) | Opal 584m (ms) | SUnit 2,574t (ms) | `tinyBenchmarks` (M bc/s / M sends/s) | `sieve` (ms) | `inject` (ms) | `str_ci` (ms) | `ba_rep` (ms) | `f32_eq` (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Native Cogit (Ref) | 114.5 | 176 | 1,114 | 2,430.9 / 222.6 | 103 | 31 | 66 | 73 | 114 |
+| Native `stack-stock` | 133.8 | 604 | 2,027 | 873.0 / 47.7 | 288 | 95 | 67 | 65 | 115 |
+| Native Pass 1 | 127.1 | 524 | 1,838 | 1,246.5 / 60.0 | 201 | 73 | **3** | **9** | 27 |
+| Native Pass 2 JIT | **124.8** | **302** | 1,427 | 3,586.7 / 252.2 | 72 | 33 | **3** | **9** | 28 |
+| Native Pass 3 AOT | 130.0 | 518 | 1,932 | 3,750.9 / 77.2 | 82 | **3** | **3** | **9** | **26** |
+| **Native Hybrid JIT+AOT** | 129.6 | 304 | **1,390** | **3,835.2 / 252.6** | **69** | **3** | **3** | **9** | 28 |
+| Wasm `fastinterp` | 286.8 | 653 | 2,496 | 640.4 / 38.9 | 393 | 147 | 80 | 91 | 164 |
+| Wasm Pass 1 + SIMD128 | 289.2 | 669 | 2,715 | 691.0 / 43.3 | 364 | 119 | **7** | **9** | 44 |
+| **Wasm Pass 3 AOT + SIMD128** | 297.8 | 702 | 2,948 | **1,858.4 / 66.5** | **138** | **12** | **7** | **9** | **43** |
+
+#### Pharo 15 (`b117`, `053a562682`, CI-pinned image)
+
+| VM Tier | Startup (ms) | Opal 583m (ms) | SUnit 2,576t (ms) | `tinyBenchmarks` (M bc/s / M sends/s) | `sieve` (ms) | `inject` (ms) | `str_ci` (ms) | `ba_rep` (ms) | `f32_eq` (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Native Cogit (Ref) | 118.7 | 174 | 1,134 | 2,519.1 / 210.5 | 100 | 34 | 66 | 111 | 114 |
+| Native `stack-stock` | 136.7 | 611 | 1,912 | 898.2 / 49.5 | 278 | 96 | 67 | 65 | 114 |
+| Native Pass 1 | 129.7 | 528 | 1,857 | 1,177.0 / 63.7 | 212 | 71 | **3** | **9** | **26** |
+| Native Pass 2 JIT | **124.2** | **287** | **1,359** | 3,580.4 / 251.8 | **73** | 34 | **3** | **9** | 27 |
+| Native Pass 3 AOT | 138.8 | 529 | 1,957 | **3,886.1** / 103.3 | **73** | **3** | **3** | **9** | **26** |
+| **Native Hybrid JIT+AOT** | 127.0 | 317 | 1,377 | 3,593.0 / **252.2** | 76 | **3** | **3** | **9** | 28 |
+| Wasm `fastinterp` | 289.0 | 659 | 2,440 | 617.6 / 38.9 | 405 | 148 | 80 | 91 | 164 |
+| Wasm Pass 1 + SIMD128 | 286.5 | 673 | 2,793 | 682.2 / 43.4 | 370 | 118 | **6** | **9** | **43** |
+| **Wasm Pass 3 AOT + SIMD128** | 297.3 | 699 | 2,832 | **1,858.4 / 66.5** | **139** | **5** | **6** | **9** | **43** |
+
+*(Summary: Native Hybrid JIT+AOT beats Native Cogit by **1.43–1.63×** on `tinyBenchmarks` bc/s, **1.05–1.20×** on sends/s, **1.32–1.58×** on `sieve`, **~10–11×** on `inject:into:` [3 ms vs. 31–34 ms, integer-ms quantized], **22×** on `str_cmp_ci`, **8.1–12.3×** on `ba_replace` [Cogit measures 73 ms on P13/P14 and 111 ms on P15], and **4.0×** on `f32_eq`, while cutting `stack-stock` SUnit wall time by **1.26–1.46×** and `OpalCompiler` batch time by **1.93–1.99×** [Pass 2 JIT reaches **2.13×** on P15]. On Wasm, Pass 3 AOT + SIMD128 beats hand-written `fastinterp` by **2.50–3.01×** on `tinyBenchmarks` bc/s [P14 and P15 both land on the exact same integer-ms `Time millisecondClockValue` bucket: `1,858.4M / 66.5M`], **1.71–1.74×** on sends/s, **2.85–2.91×** on `sieve`, **~12–30×** on `inject:into:` [5–12 ms vs. 128–148 ms], **11.4–13.3×** on `str_cmp_ci`, **10.1–10.2×** on `ba_replace`, and **3.81×** on `f32_eq`, while cold unprofiled workloads (`Opal` / `SUnit`) remain within **1.06–1.18×** of `fastinterp`.)*
+
+### Pre-Push Verification Matrix (Pharo 13, 14, and 15 `b117`)
+
+- **Full 7-Package SUnit Parity Diff (`144,054` test executions across 6 native VMs × 3 Pharo releases)**:
+  - Packages: `Kernel-Tests`, `Collections-Strings-Tests`, `Collections-Sequenceable-Tests`, `Collections-Unordered-Tests`, `Reflectivity-Tests`, `OpalCompiler-Tests`, `Traits-Tests` (isolated `.image`/`.changes` copy per VM).
+  - **Pharo 13 (`7,575` tests)**: `pass1-native`, `pass3-aot`, `hybrid-jit-aot`, `cogit` all `7,575/7,575` (`0` fail, `0` err); `pass2-jit` and `stack-stock` each had `1` failure on the known upstream flaky `OCTargetCompilerTest>>#testModifiedReturnFromClass`.
+  - **Pharo 14 (`8,215` tests)**: `pass3-aot`, `cogit`, `stack-stock` `8,215/8,215` (`0` fail, `0` err); `pass1-native`, `pass2-jit`, `hybrid-jit-aot` `8,214/8,215`, failing only on the same flaky upstream `OCTargetCompilerTest>>#testModifiedReturnFromClass` (which also failed on `stack-stock` in Pharo 13 and an earlier Pharo 14 run, and on `cogit` in Pharo 15 below).
+  - **Pharo 15 `b117` (`8,219` tests)**: `stack-stock`, `pass1-native`, `pass2-jit`, `pass3-aot`, `hybrid-jit-aot` all **`8,219/8,219` (`0` fail, `0` err)** (`cogit` `8,218/8,219` due to `OCTargetCompilerTest>>#testModifiedReturnFromClass`).
+  - **Zero reproducible LLVM-IR-only SUnit failures or errors across all 3 Pharo releases** (the only non-passing test across all 144,054 executions was the flaky upstream `OCTargetCompilerTest>>#testModifiedReturnFromClass`).
+- **Differential Fuzzing & Stale AOT Profile Safety on Pharo 15 `b117`**:
+  - `diff_fuzz.py --seed 1337 --cases 60 --iters 40 --debug-cases 0`: **`121/121` OK, `0` mismatches** across all 9 VMs (`stack-stock`, `cogit`, `pass1-native`, `pass2-jit`, `pass3-aot`, `hybrid-jit-aot`, `hybrid-jit-aot-dbg`, `pass1-wasm`, `pass3-wasm-aot`).
+  - Stale-profile live recompilation stress test on Pharo 15 `b117` (recompiling `Integer>>#benchFib`, `Collection>>#inject:into:`, non-inlined `Number>>#to:do:`, `SequenceableCollection>>#collect:`, `Dictionary>>#keysAndValuesDo:`, and `Point>>#+` with altered semantics, then restoring originals): **100% bit-exact match against `stack-stock` with `0` stale dispatches** across `pass3-aot` (`invals=1134`), `hybrid-jit-aot` (`invals=1401`), `hybrid-jit-aot-dbg` (`invals=1401`, `0` assertions), `pass3-wasm-aot` (`invals=898`), and `pass3-wasm-legacy` (`invals=898`).
+- **WebAssembly Real-Browser Chromium, Harness Lanes & `wasm-legacy`**:
+  - **Playwright Chromium (real headless browser against `build-wasm/web`, `WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_SIMD128=ON`)**: **`193/193` passed, `0` failed** across `interpreter.spec.mjs` (`5/5`), `page.spec.mjs` (`48/48`), `ffi.spec.mjs` (`6/6`), `main-thread.spec.mjs` (`13/13`), `world.spec.mjs` (`45/45`), `channel.spec.mjs` (`18/18`), and `notebook.spec.mjs` (`58/58`). *(Firefox skipped locally because the headless Linux host lacks `libgtk-3.so.0`.)*
+  - **Pharo Node Harness Lanes (`60`, `61`, `62`, `63`, `70`, `77`, `80`, `91`, `92`)**: `8/9` lanes passed (`60-vm-harness`, `61-notebook-harness`, `62-web-repl-regress`, `63-channel`, `70-worker-harness`, `77-interpreter`, `80-world-harness`, `92-terminate-race`); in `91-main-thread`, `web-js.test.mjs` (`11/11`), `embed.test.mjs` (`9/9`), `worker-embed.test.mjs` (`13/13`), and `22/23` `js-bridge-harness.js` checks passed, while the single failing check (`Round 4` 480-cancel drain `setTimeout(500)`) reproduces identically on `WASM_LLVM_IR=OFF` (`build-wasm-fastinterp`, `[128, 96]`).
+  - **`WASM_SJLJ=wasm-legacy` (`build-wasm-legacy`)**: `WASM_SIMD128` auto-disabled (`verify_ir [simd-prims/wasm64] OK` reporting `vec_i8=0, vec_f32=0, vec_f64=0, vec_i32=0`), `40-bench.sh` `8/8` passed (`1,853.3M bc/s`, `43.1M sends/s`, `26 benchFib = 9 ms`), and `diff_fuzz.py` passed `81/81` across `pass1-wasm` vs `pass3-wasm-aot` vs `pass3-wasm-legacy` (and `79/81` compared + `2` `stack_oracle_only` skipped against independent native `cogit`).
+- **ABI, Linkage & CI Gates**:
+  - **Zero runtime `libLLVM`/`libclang` linkage** across all native binaries (`ldd` verified) and **GLIBC symbol floor = `GLIBC_2.34`** (matching stock Linux VM).
+  - **CI (`.github/workflows/build.yml`, dry-run locally; pending push)**: `llvm-ir` job (`ubuntu-24.04` x86-64 + `ubuntu-24.04-arm` ARM64) adds `verify_ir.py --self-test`, `--mutate-real` on all 4 host-arch artifacts, and seeded `diff_fuzz.py --seed 1337 --cases 40 --iters 25 --timeout 360` comparing `stack-stock` vs Pass 1 / Pass 2 JIT / Pass 3 AOT / Hybrid JIT+AOT on `VMMaker.image`; `wasm` job adds a dedicated step for slim `WASM_SJLJ=wasm-legacy` build + `vec_*=0` stamp check + `verify_ir --no-simd` + `40-bench.sh` and bounded `diff_fuzz.py` comparing independent native `cogit` against `pass1-wasm` / `pass3-wasm-aot` / `pass3-wasm-legacy`.
+
+### Platform Status & Known Limitations
+
+| Platform / Target | Status | Notes |
+|---|---|---|
+| **Linux x86-64** (`StackVM` Pass 1 / Pass 2 JIT / Pass 3 AOT / Hybrid + SSE2) | **Locally verified; CI-wired** | Upstream LLVM 23.1.7, `GLIBC_2.34` floor, zero runtime `libLLVM`; prior CI green, Stage 1–3 gates dry-run locally and pending push. |
+| **Linux AArch64** (`StackVM` Pass 1 / Pass 2 JIT / Pass 3 AOT / Hybrid + NEON) | **Prior CI green (`ubuntu-24.04-arm`); Stage 1–3 gates pending push** | Full `verify_ir --mutate-real`, SUnit, and seeded `diff_fuzz.py` wired for real ARM64 runners. |
+| **WebAssembly** (`MEMORY64=2` + `NARROW`, `wasm` + `wasm-legacy` SJLJ) | **Locally + Chromium-verified; CI-wired** | Default Wasm interpreter (`WASM_LLVM_IR=ON`, `WASM_LLVM_IR_AOT=ON`, `WASM_SIMD128=ON`); `193/193` Playwright Chromium checks; `wasm-legacy` auto-disables SIMD128 (verified in Node & wired in CI). `MEMORY64=1` and `emscripten` SJLJ verified locally in Phases 6–7 (not yet in CI). |
+| **macOS ARM64 (Apple Silicon)** | **Cross-compiled only (untested live in CI)** | Mach-O IR lowering, `MAP_JIT` ±4 GB ADRP checks, and Darwin local-label stubs verified offline; live execution on macOS runners not yet enabled in CI. |
+| **Windows (x86-64 / ARM64)** | **Unsupported** | `ghccc`/ELF/SysV ABI & POSIX `mmap`/`mprotect` assumptions; Windows continues using stock `CoInterpreter`/Cogit. |
+| **Authoring frontend (Option 3)** | **Deferred** | Canonical instructions currently authored in constrained C (`src/llvmir/src/bytecodes.c`); Slang/Smalltalk frontend deferred for future iteration. |
+
+---
+
 ## Open Decisions for Next Iteration
 
 - **Authoring frontend (deferred Option 3 — remember for later)**: Slang / Smalltalk Authoring Frontend generating `src/llvmir/src/bytecodes.c` or canonical LLVM IR (`canonical.ll`) from Smalltalk/Slang classes in `smalltalksrc/VMMaker/` (preserving `StackInterpreterSimulator` and VMMaker tooling while keeping all three LLVM-IR lowering passes unchanged) vs. maintaining the constrained C DSL (`src/llvmir/src/bytecodes.c`).
-- **Retiring hand-written `src/emscripten/fastinterp/`**: `WASM_LLVM_IR=ON` + `WASM_LLVM_IR_AOT=ON` are now the default WebAssembly build settings (beating `fastinterp` by up to **2.86–2.88×** on `tinyBenchmarks`, **2.90×** on sieve, **5.96×** on `indexOf:`, **9.67×** on `Dictionary keysAndValuesDo:`, and **7.80×** on `Number>>to:do:` from the single canonical IR). Once real-browser Chromium/Firefox Playwright verification completes, `src/emscripten/fastinterp/` can be retired.
-- **Closing the remaining `opal_compile` & Bloc layout gaps**: Pass 2 JIT `opal_compile` (`599 ms` vs. `312 ms` Cogit) is dominated by copy-and-patch code size (~1.4 KB/method vs. Cogit's ~0.8 KB/method) and `terminateTo:` married-frame unwinds; future work can add a Pass 2 compact cold-outline path or a Pass 3 AOT Bloc layout profile slice / `primitiveNew` inline in `@llvmir_aot_send_0`.
+- **Retiring hand-written `src/emscripten/fastinterp/`**: `WASM_LLVM_IR=ON` + `WASM_LLVM_IR_AOT=ON` + `WASM_SIMD128=ON` are now the default WebAssembly build settings, pass `193/193` real Chromium Playwright browser checks, and pass Node `wasm-legacy` non-SIMD verification. Once Firefox Playwright verification runs on a runner with GTK3 libraries, `src/emscripten/fastinterp/` can be retired.
+- **Closing the remaining `opal_compile` & Bloc layout gaps**: Native Pass 2 JIT `opal_compile` (`287–302 ms` vs. Cogit `174–176 ms`, `1.65–1.73×` per release) is dominated by copy-and-patch code size (~1.4 KB/method vs. Cogit's ~0.8 KB/method) and `terminateTo:` married-frame unwinds; future work can add a Pass 2 compact cold-outline path or a Pass 3 AOT Bloc layout profile slice / `primitiveNew` inline in `@llvmir_aot_send_0`.

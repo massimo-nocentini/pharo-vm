@@ -924,7 +924,7 @@ jobs:
     name: Linux ${{ matrix.arch }} (LLVM-IR JIT)
     needs: generate
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1097,7 +1097,7 @@ jobs:
             -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
             -DFEATURE_LIB_FREETYPE2=OFF
-          cmake --build build-llvmir-aot --target pharo --parallel "$(nproc)"
+          cmake --build build-llvmir-aot --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
           ldd build-llvmir-aot/build/vm/pharo build-llvmir-aot/build/vm/libPharoVMCore.so | tee "$RUNNER_TEMP/llvmir-aot-ldd.txt"
           if grep -iE 'libLLVM|libclang' "$RUNNER_TEMP/llvmir-aot-ldd.txt"; then
             echo "unexpected runtime LLVM linkage"
@@ -1111,6 +1111,27 @@ jobs:
             grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/llvmir-aot-bench.txt"
             grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-aot-bench.txt"
           )
+
+      - name: Verify LLVM-IR invariants (--self-test & --mutate-real)
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="${{ matrix.arch }}"
+          python3 -I src/llvmir/tools/verify_ir.py --self-test
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-native --arch "$arch" \
+            --canonical build-llvmir/llvmir/canonical.ll build-llvmir/llvmir/interp_pass1.ll
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass2-stencils --arch "$arch" \
+            --canonical build-llvmir/llvmir/canonical.ll \
+            --header "build-llvmir/llvmir/stencils_${arch}.h" \
+            --jit-inc src/llvmir/src/jit_pass2.inc \
+            "build-llvmir/llvmir/stencils_${arch}.ll"
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass3-aot --target "$arch" \
+            --canonical build-llvmir-aot/llvmir/canonical.ll \
+            "build-llvmir-aot/llvmir/aot_pass3_${arch}.ll"
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode simd-prims --target "$arch" \
+            --obj "build-llvmir/llvmir/simd_prims_${arch}.o" \
+            --objdump "$(command -v llvm-objdump)" \
+            "build-llvmir/llvmir/simd_prims_${arch}.ll"
 
       - name: Configure, build and smoke-test Pass 1 standalone (LLVM_IR_INTERP=ON, LLVM_IR_JIT=OFF)
         shell: bash
@@ -1142,6 +1163,38 @@ jobs:
             "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' | tee "$RUNNER_TEMP/pass1-bench.txt"
             grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/pass1-bench.txt"
           )
+
+      - name: Build slim Stock StackVM & Hybrid JIT+AOT and run cross-tier differential fuzzer
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in "build-llvmir-stock:OFF:OFF:OFF" "build-llvmir-hybrid:ON:ON:ON"; do
+            IFS=: read -r bdir f_interp f_jit f_aot <<< "$spec"
+            cmake -S . -B "$bdir" \
+              -DFLAVOUR=StackVM \
+              -DLLVM_IR_INTERP="$f_interp" \
+              -DLLVM_IR_JIT="$f_jit" \
+              -DLLVM_IR_AOT="$f_aot" \
+              -DGENERATE_SOURCES=OFF \
+              -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+              -DBUILD_WITH_GRAPHVIZ=OFF \
+              -DBUILD_BUNDLE=OFF \
+              -DFEATURE_LIB_CAIRO=OFF \
+              -DFEATURE_LIB_FREETYPE2=OFF
+            cmake --build "$bdir" --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
+            if ldd "$bdir/build/vm/pharo" "$bdir/build/vm/libPharoVMCore.so" | grep -iE 'libLLVM|libclang'; then
+              echo "unexpected runtime LLVM linkage in $bdir"
+              exit 1
+            fi
+          done
+          python3 -I src/llvmir/tools/diff_fuzz.py \
+            --seed 1337 --cases 40 --iters 25 --timeout 360 \
+            --image "$RUNNER_TEMP/vmmaker-pass2/VMMaker.image" \
+            --vm "stack-stock=$PWD/build-llvmir-stock/build/vm/pharo:ref" \
+            --vm "pass1-native=$PWD/build-llvmir-pass1/build/vm/pharo" \
+            --vm "pass2-jit=$PWD/build-llvmir/build/vm/pharo:jit" \
+            --vm "pass3-aot=$PWD/build-llvmir-aot/build/vm/pharo:aot" \
+            --vm "hybrid-jit-aot=$PWD/build-llvmir-hybrid/build/vm/pharo:jit,aot"
 
       - name: Run the LLVM-IR prototype checks
         shell: bash
@@ -2937,7 +2990,7 @@ jobs:
           make wasm WASM_BUILDDIR=build-wasm-llvmir WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=OFF \
             WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
             WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
-            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF
+            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF WASM_PANGO=OFF WASM_POPPLER=OFF
           WASM_DIR="$PWD/build-wasm-llvmir" GEN="$PWD/build-wasm/host/generated/64" \
             HOST_PHARO="$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
             sh tests/wasm/lanes/77-interpreter.sh
@@ -2945,7 +2998,7 @@ jobs:
           make wasm WASM_BUILDDIR=build-wasm-llvmir-aot \
             WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
             WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
-            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF
+            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF WASM_PANGO=OFF WASM_POPPLER=OFF
           grep -qx 'WASM_LLVM_IR = ON' build-wasm-llvmir-aot/config.make
           grep -qx 'WASM_LLVM_IR_AOT = ON' build-wasm-llvmir-aot/config.make
           WASM_DIR="$PWD/build-wasm-llvmir-aot" sh tests/wasm/lanes/40-bench.sh
@@ -2956,7 +3009,37 @@ jobs:
           delta=$((gz_p3 - gz_p1))
           echo "Pass 3 AOT pharo-web.wasm gzipped delta: ${delta} bytes (budget: 102400)"
           test "$delta" -lt 102400
-          rm -rf build-wasm-llvmir build-wasm-llvmir-aot
+
+      - name: Verify WASM_SJLJ=wasm-legacy (non-SIMD) and cross-tier Wasm diff_fuzz
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          trap 'rm -rf build-wasm-llvmir build-wasm-llvmir-aot build-wasm-legacy' EXIT
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export PATH="$(dirname "$EMSDK_NODE"):$PATH"
+          # Verify WASM_SJLJ=wasm-legacy (older Safari / non-SIMD engine compatibility):
+          # WASM_SIMD128 auto-disables under wasm-legacy, verify_ir --no-simd passes, and smoke + 40-bench succeed.
+          make wasm WASM_BUILDDIR=build-wasm-legacy \
+            WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_SJLJ=wasm-legacy \
+            WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
+            WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
+            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF WASM_PANGO=OFF WASM_POPPLER=OFF
+          grep -qx 'WASM_SJLJ = wasm-legacy' build-wasm-legacy/config.make
+          grep -q 'vec_i8=0, vec_f32=0, vec_f64=0, vec_i32=0' build-wasm-legacy/cmake/llvmir/verify_simd_prims_wasm.stamp
+          python3 -I src/llvmir/tools/verify_ir.py --mode simd-prims --target wasm64 --no-simd \
+            build-wasm-legacy/cmake/llvmir/simd_prims_wasm.ll
+          build-wasm-legacy/node/pharo --headless build-wasm-legacy/image/stock/Pharo.image --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/wasm-legacy-eval.txt"
+          grep -qx 7 "$RUNNER_TEMP/wasm-legacy-eval.txt"
+          WASM_DIR="$PWD/build-wasm-legacy" sh tests/wasm/lanes/40-bench.sh
+          # Bounded cross-tier Wasm differential fuzz against independent native Cogit host oracle
+          python3 -I src/llvmir/tools/diff_fuzz.py \
+            --seed 1337 --cases 20 --iters 20 --timeout 300 \
+            --image build-wasm-llvmir/image/stock/Pharo.image \
+            --vm "cogit=$PWD/build-wasm/host/build/vmmaker/vm/pharo:ref" \
+            --vm "pass1-wasm=$PWD/build-wasm-llvmir/node/pharo:wasm" \
+            --vm "pass3-wasm-aot=$PWD/build-wasm-llvmir-aot/node/pharo:wasm,aot" \
+            --vm "pass3-wasm-legacy=$PWD/build-wasm-legacy/node/pharo:wasm,aot"
 
       # The logs of the lanes (and the stderr of the VMs of the failed cases,
       # kept in their directories), which the job log shows only in part
