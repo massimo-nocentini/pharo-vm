@@ -874,10 +874,14 @@ bc_send_point_y(void)
 Oop
 bc_send_special(void)
 {
+	uint32_t _nargs;
+	Oop _sel;
 	uint32_t _spIdx;
 
 	_spIdx = vm_imm_slot();
-	return vm_send_selector(vm_special_selector(_spIdx), vm_special_nargs(_spIdx), 1);
+	_sel = vm_special_selector(_spIdx);
+	_nargs = vm_special_nargs(_spIdx);
+	return vm_send_selector(_sel, _nargs, 1);
 }
 /* =========================================================================
  * Literal Sends (128..175)
@@ -977,10 +981,14 @@ bc_pop(void)
 Oop
 bc_extb_jump(void)
 {
+	int32_t _hi;
+	int32_t _lo;
 	int32_t _off;
 
 	if (LIKELY((vm_imm_u8(2)) == 237U)) {
-		_off = ((int32_t) (vm_imm_u8(3)) ) + ((vm_imm_i8(1)) * 256);
+		_lo = ((int32_t) (vm_imm_u8(3)) );
+		_hi = vm_imm_i8(1);
+		_off = _lo + (_hi * 256);
 		if (_off < 0) {
 			return vm_branch_back_rel(_off, 4);
 		}

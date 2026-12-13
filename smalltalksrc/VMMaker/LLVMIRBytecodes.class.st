@@ -232,11 +232,15 @@ LLVMIRBytecodes >> bcDup [
 LLVMIRBytecodes >> bcExtbJump [
 	<llvmirHandler: 'bc_extb_jump'>
 	<returnTypeC: #Oop>
-	| off |
+	| off lo hi |
 	<var: #off type: #int32_t>
+	<var: #lo type: #int32_t>
+	<var: #hi type: #int32_t>
 	"Fast path for SistaV1 extB + extUnconditionalJump (loop back-edge or long jump)"
 	(self likely: (self vmImmU8: 2) = (self u32Const: 237)) ifTrue: [
-		off := (self i32: (self vmImmU8: 3)) + ((self vmImmI8: 1) * 256).
+		lo := self i32: (self vmImmU8: 3).
+		hi := self vmImmI8: 1.
+		off := lo + (hi * 256).
 		off < 0 ifTrue: [ ^ self vmBranchBackRel: off byteLen: 4 ].
 		^ self vmBranchRel: off byteLen: 4 ].
 	^ self vmColdGeneric
@@ -1761,10 +1765,14 @@ LLVMIRBytecodes >> bcSendSize [
 LLVMIRBytecodes >> bcSendSpecial [
 	<llvmirHandler: 'bc_send_special'>
 	<returnTypeC: #Oop>
-	| spIdx |
+	| spIdx sel nargs |
 	<var: #spIdx type: #uint32_t>
+	<var: #sel type: #Oop>
+	<var: #nargs type: #uint32_t>
 	spIdx := self vmImmSlot.
-	^ self vmSendSelector: (self vmSpecialSelector: spIdx) nargs: (self vmSpecialNargs: spIdx) byteLen: 1
+	sel := self vmSpecialSelector: spIdx.
+	nargs := self vmSpecialNargs: spIdx.
+	^ self vmSendSelector: sel nargs: nargs byteLen: 1
 ]
 
 { #category : 'bytecodes - arithmetic' }

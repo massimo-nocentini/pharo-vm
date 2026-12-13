@@ -974,6 +974,43 @@ jobs:
           echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
 
+      - name: Build slim Stock StackVM and enforce Option 3 Slang + C-vs-Simulator parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f build-stackvm/generated/64/vm/src/interp.c
+          test -f build-stackvm/generated/64/vm/include/interp.h
+          cmake -S . -B build-llvmir-stock \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=OFF \
+            -DLLVM_IR_JIT=OFF \
+            -DLLVM_IR_AOT=OFF \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF
+          sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir-stock
+          cmake --build build-llvmir-stock --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
+          if ldd build-llvmir-stock/build/vm/pharo build-llvmir-stock/build/vm/libPharoVMCore.so | grep -iE 'libLLVM|libclang'; then
+            echo "unexpected runtime LLVM linkage in build-llvmir-stock"
+            exit 1
+          fi
+          scripts/generate-llvmir-bytecodes.sh --check --test \
+            --vm "$PWD/build-llvmir-stock/build/vm/pharo" \
+            --image "$PWD/build/build/vmmaker/image/VMMaker.image" \
+            --clang "$(command -v clang)"
+
+      - name: Upload failed Slang output (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: llvmir-slang-failed-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bytecodes.generated.failed.c
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Configure StackVM (LLVM_IR_INTERP=ON, LLVM_IR_JIT=ON)
         shell: bash
         run: |
@@ -1164,29 +1201,26 @@ jobs:
             grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/pass1-bench.txt"
           )
 
-      - name: Build slim Stock StackVM & Hybrid JIT+AOT and run cross-tier differential fuzzer
+      - name: Build slim Hybrid JIT+AOT and run cross-tier differential fuzzer
         shell: bash
         run: |
           set -euo pipefail
-          for spec in "build-llvmir-stock:OFF:OFF:OFF" "build-llvmir-hybrid:ON:ON:ON"; do
-            IFS=: read -r bdir f_interp f_jit f_aot <<< "$spec"
-            cmake -S . -B "$bdir" \
-              -DFLAVOUR=StackVM \
-              -DLLVM_IR_INTERP="$f_interp" \
-              -DLLVM_IR_JIT="$f_jit" \
-              -DLLVM_IR_AOT="$f_aot" \
-              -DGENERATE_SOURCES=OFF \
-              -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
-              -DBUILD_WITH_GRAPHVIZ=OFF \
-              -DBUILD_BUNDLE=OFF \
-              -DFEATURE_LIB_CAIRO=OFF \
-              -DFEATURE_LIB_FREETYPE2=OFF
-            cmake --build "$bdir" --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
-            if ldd "$bdir/build/vm/pharo" "$bdir/build/vm/libPharoVMCore.so" | grep -iE 'libLLVM|libclang'; then
-              echo "unexpected runtime LLVM linkage in $bdir"
-              exit 1
-            fi
-          done
+          cmake -S . -B build-llvmir-hybrid \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=ON \
+            -DLLVM_IR_JIT=ON \
+            -DLLVM_IR_AOT=ON \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF
+          cmake --build build-llvmir-hybrid --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
+          if ldd build-llvmir-hybrid/build/vm/pharo build-llvmir-hybrid/build/vm/libPharoVMCore.so | grep -iE 'libLLVM|libclang'; then
+            echo "unexpected runtime LLVM linkage in build-llvmir-hybrid"
+            exit 1
+          fi
           python3 -I src/llvmir/tools/diff_fuzz.py \
             --seed 1337 --cases 40 --iters 25 --timeout 360 \
             --image "$RUNNER_TEMP/vmmaker-pass2/VMMaker.image" \

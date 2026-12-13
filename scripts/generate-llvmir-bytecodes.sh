@@ -3,10 +3,13 @@
 # from smalltalksrc/VMMaker/LLVMIR*.class.st via Pharo Slang (LLVMIRCCodeGenerator).
 #
 # Usage:
-#   scripts/generate-llvmir-bytecodes.sh [--check] [--test] [--metacello]
+#   scripts/generate-llvmir-bytecodes.sh [--check] [--test] [--sim-diff] [--metacello]
 #                                        [--ir-gate REF.c | --ir-gate-rev REV]
 #                                        [--out PATH] [--image PATH]
 #                                        [--vm PATH] [--clang PATH]
+#
+# Environment variable fallbacks (overridden by CLI flags):
+#   LLVMIR_VMMAKER_IMAGE, LLVMIR_PHARO_VM, LLVMIR_CLANG, LLVMIR_TIMEOUT
 set -euo pipefail
 
 export LC_ALL=C
@@ -17,13 +20,16 @@ TARGET_FILE="${REPO_ROOT}/src/llvmir/src/bytecodes.c"
 
 CHECK_ONLY=0
 RUN_TESTS=0
+RUN_SIM_DIFF=0
+SIM_DIFF_EXTRA=()
 USE_METACELLO=0
 IR_GATE_REF=""
 IR_GATE_REV=""
 OUT_FILE=""
-VMMAKER_IMAGE=""
-PHARO_VM=""
+VMMAKER_IMAGE="${LLVMIR_VMMAKER_IMAGE:-}"
+PHARO_VM="${LLVMIR_PHARO_VM:-}"
 CLANG_BIN="${LLVMIR_CLANG:-}"
+PHARO_TIMEOUT="${LLVMIR_TIMEOUT:-900}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -33,6 +39,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --test)
             RUN_TESTS=1
+            RUN_SIM_DIFF=1
+            shift
+            ;;
+        --sim-diff)
+            RUN_SIM_DIFF=1
+            shift
+            ;;
+        --no-ubsan)
+            SIM_DIFF_EXTRA+=("--no-ubsan")
             shift
             ;;
         --metacello)
@@ -122,7 +137,18 @@ if [[ -z "${CLANG_BIN}" || ! -x "${CLANG_BIN}" ]]; then
 fi
 
 TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/llvmir-slang.XXXXXX")"
-trap 'rm -rf "${TMPDIR_WORK}"' EXIT
+cleanup() {
+    local rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+        local fail_dir="${LLVMIR_DUMP_FAIL_DIR:-${RUNNER_TEMP:-}}"
+        if [[ -n "${fail_dir}" && -d "${fail_dir}" && -f "${TMPDIR_WORK}/bytecodes.generated.c" ]]; then
+            cp "${TMPDIR_WORK}/bytecodes.generated.c" "${fail_dir}/bytecodes.generated.failed.c" || true
+            echo "Saved failed generated C to ${fail_dir}/bytecodes.generated.failed.c" >&2
+        fi
+    fi
+    rm -rf "${TMPDIR_WORK}"
+}
+trap cleanup EXIT
 
 # Copy VMMaker.image + .changes and symlink .sources so checked-in images are never mutated
 IMG_DIR="$(cd "$(dirname "${VMMAKER_IMAGE}")" && pwd)"
@@ -197,7 +223,8 @@ loadTonelFile := [ :fileRef |
             ) do: [ :fname |
                 | ref |
                 ref := vmDir / fname.
-                ref exists ifTrue: [ loadTonelFile value: ref ] ].
+                ref exists ifFalse: [ self error: 'Missing required Tonel file: ' , ref fullName ].
+                loadTonelFile value: ref ].
             runTests ifTrue: [
                 testDir := repoRoot / 'smalltalksrc' / 'VMMakerTests'.
                 #(
@@ -207,7 +234,8 @@ loadTonelFile := [ :fileRef |
                 ) do: [ :fname |
                     | ref |
                     ref := testDir / fname.
-                    ref exists ifTrue: [ loadTonelFile value: ref ] ] ] ].
+                    ref exists ifFalse: [ self error: 'Missing required Tonel test file: ' , ref fullName ].
+                    loadTonelFile value: ref ] ] ].
 
     (Smalltalk globals at: #LLVMIRCCodeGenerator) generateBytecodesTo: outPath.
     Stdio stdout nextPutAll: 'Generated LLVM-IR bytecodes via Slang -> ' , outPath; lf; flush.
@@ -247,8 +275,27 @@ loadTonelFile := [ :fileRef |
 Smalltalk exit: 0
 SMALLTALK
 
-"${PHARO_VM}" --headless "${TMPDIR_WORK}/VMMaker.image" --no-default-preferences \
-    st --quit "${ST_SCRIPT}" "${REPO_ROOT}" "${GEN_OUT}" "${USE_METACELLO}" "${RUN_TESTS}"
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then
+    TIMEOUT_BIN="timeout"
+elif command -v gtimeout >/dev/null 2>&1; then
+    TIMEOUT_BIN="gtimeout"
+fi
+
+if [[ -n "${TIMEOUT_BIN}" ]]; then
+    rc=0
+    "${TIMEOUT_BIN}" "${PHARO_TIMEOUT}" "${PHARO_VM}" --headless "${TMPDIR_WORK}/VMMaker.image" --no-default-preferences \
+        st --quit "${ST_SCRIPT}" "${REPO_ROOT}" "${GEN_OUT}" "${USE_METACELLO}" "${RUN_TESTS}" || rc=$?
+    if [[ "${rc}" -eq 124 ]]; then
+        echo "ERROR: Pharo headless Slang run timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    if [[ "${rc}" -ne 0 ]]; then
+        exit "${rc}"
+    fi
+else
+    "${PHARO_VM}" --headless "${TMPDIR_WORK}/VMMaker.image" --no-default-preferences \
+        st --quit "${ST_SCRIPT}" "${REPO_ROOT}" "${GEN_OUT}" "${USE_METACELLO}" "${RUN_TESTS}"
+fi
 
 # Sanity invariants + C-header parity (LLVMIRSpur64Constants vs spur64_types.h, pragmas vs vm_intrinsics.h)
 python3 - "${GEN_OUT}" "${REPO_ROOT}" <<'PY'
@@ -317,17 +364,62 @@ for m in re.finditer(r"<llvmirIntrinsic:\s*'([^']+)'\s+returns:\s*(?:#'([^']+)'|
         assert ret == c_ret and st_args == c_args, f"Signature mismatch for {cname}: ST=({ret}, {st_args}) vs C=({c_ret}, {c_args})"
         checked_intr += 1
 assert checked_intr == len(c_sigs), f"Intrinsic count mismatch: ST={checked_intr} vs C={len(c_sigs)} (missing={set(c_sigs)-set()})"
-print(f"Hygiene + Header Parity OK: {len(bc_defs)} bc_* functions, {len(st_consts)} Spur64 constants, {checked_intr} vm_* intrinsic signatures verified.")
+
+# Reject unsequenced sibling vm_* intrinsic calls in a single C expression (except across &&, ||, ?)
+def _find_vm_calls(stmt):
+    spans = []
+    for cm in re.finditer(r"\bvm_[a-z0-9_]+\(", stmt):
+        i = cm.end()
+        depth = 1
+        while i < len(stmt) and depth > 0:
+            if stmt[i] == "(":
+                depth += 1
+            elif stmt[i] == ")":
+                depth -= 1
+            i += 1
+        spans.append((cm.start(), i, cm.group(0)[:-1]))
+    return spans
+
+def _outermost(spans):
+    return [c for c in spans if not any(p[0] < c[0] and c[1] <= p[1] for p in spans if p != c)]
+
+unseq = []
+for stmt in re.split(r"[;{}]", text):
+    sp = _find_vm_calls(stmt)
+    if len(sp) < 2:
+        continue
+    groups = [_outermost(sp)] + [_outermost([c for c in sp if o[0] < c[0] and c[1] <= o[1]]) for o in sp]
+    for grp in groups:
+        for a, b in zip(grp, grp[1:]):
+            between = stmt[a[1]:b[0]]
+            if "&&" in between or "||" in between or "?" in between:
+                continue
+            unseq.append(" ".join(stmt.split())[:140])
+            break
+        else:
+            continue
+        break
+assert not unseq, f"Unsequenced sibling vm_* intrinsic call(s) in generated bytecodes.c: {unseq[:5]}"
+print(f"Hygiene + Header Parity OK: {len(bc_defs)} bc_* functions, {len(st_consts)} Spur64 constants, {checked_intr} vm_* intrinsic signatures, 0 unsequenced calls verified.")
 PY
 
 # Compile generated C with strict warnings and canonical IR emission
-"${CLANG_BIN}" -O1 -emit-llvm -S -Wall -Wextra -Werror \
+"${CLANG_BIN}" -O1 -ffp-contract=off -emit-llvm -S -Wall -Wextra -Werror \
     -I "${REPO_ROOT}/src/llvmir/include" \
     "${GEN_OUT}" -o "${TMPDIR_WORK}/check_o1.ll"
-"${CLANG_BIN}" -O2 -ffreestanding -fno-inline-functions -emit-llvm -S -Werror \
+"${CLANG_BIN}" -O2 -ffreestanding -fno-stack-protector -ffp-contract=off -fno-inline-functions -emit-llvm -S -Werror \
     -I "${REPO_ROOT}/src/llvmir/include" \
     "${GEN_OUT}" -o "${TMPDIR_WORK}/gen_canonical.ll"
-echo "Clang OK (${CLANG_BIN}): -O1 -Wall -Wextra -Werror and -O2 -ffreestanding -fno-inline-functions clean."
+echo "Clang OK (${CLANG_BIN}): -O1 -Wall -Wextra -Werror and -O2 -ffreestanding -fno-stack-protector -ffp-contract=off -fno-inline-functions clean."
+
+if [[ "${RUN_SIM_DIFF}" -eq 1 ]]; then
+    python3 -I "${REPO_ROOT}/src/llvmir/tools/sim_c_diff.py" \
+        --bytecodes-c "${GEN_OUT}" \
+        --clang "${CLANG_BIN}" \
+        --vm "${PHARO_VM}" \
+        --image "${VMMAKER_IMAGE}" \
+        "${SIM_DIFF_EXTRA[@]}"
+fi
 
 if [[ -n "${IR_GATE_REV}" ]]; then
     IR_GATE_REF="${TMPDIR_WORK}/ref_rev.c"
@@ -336,7 +428,7 @@ fi
 
 # Optional per-function LLVM IR parity gate against reference C
 if [[ -n "${IR_GATE_REF}" ]]; then
-    "${CLANG_BIN}" -O2 -ffreestanding -fno-inline-functions -emit-llvm -S \
+    "${CLANG_BIN}" -O2 -ffreestanding -fno-stack-protector -ffp-contract=off -fno-inline-functions -emit-llvm -S \
         -I "${REPO_ROOT}/src/llvmir/include" \
         "${IR_GATE_REF}" -o "${TMPDIR_WORK}/ref_canonical.ll"
     python3 - "${TMPDIR_WORK}/ref_canonical.ll" "${TMPDIR_WORK}/gen_canonical.ll" <<'PY'
