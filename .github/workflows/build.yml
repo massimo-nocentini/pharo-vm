@@ -1229,11 +1229,12 @@ jobs:
               exit 1
             fi
           done
+          root="$PWD"
           img="$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image"
           (
             cd "$RUNNER_TEMP/vmmaker-hybrid"
-            "$PWD/build-llvmir-pass1/build/vm/pharo" --headless "$img" --no-default-preferences eval '3 + 4' | grep -qx 7
-            LLVMIR_AOT_STATS=1 "$PWD/build-llvmir-aot/build/vm/pharo" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-aot-bench.txt"
+            "$root/build-llvmir-pass1/build/vm/pharo" --headless "$img" --no-default-preferences eval '3 + 4' | grep -qx 7
+            LLVMIR_AOT_STATS=1 "$root/build-llvmir-aot/build/vm/pharo" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-aot-bench.txt"
             grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-aot-bench.txt"
           )
           python3 -I src/llvmir/tools/diff_fuzz.py \
