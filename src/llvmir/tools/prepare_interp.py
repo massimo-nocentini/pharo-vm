@@ -243,13 +243,16 @@ def main() -> None:
     )
     tail = tail[:i] + fn_txt + tail[j:]
 
-    # Refill precomputed activation metadata after two-way become: or method header mutation
+    # Refill precomputed activation metadata after two-way become: or method header mutation.
+    # Must run AFTER flushBecommedClassesInMethodCache so bulk become:/moveToPermSpace
+    # setting both BecameCompiledMethodFlag and BecameActiveClassFlag never re-populates
+    # fast-class caches from stale pre-become methodCache entries.
     tail = rewrite_in(
         tail,
-        "/* end followForwardedMethodsInMethodCache */",
-        "llvmirRefillMethodCache();\n\t\t\t/* end followForwardedMethodsInMethodCache */",
+        "/* end flushBecommedClassesInMethodCache */\n\t\t}",
+        "/* end flushBecommedClassesInMethodCache */\n\t\t}\n\t\tif (_theBecomeEffectsFlags & BecameCompiledMethodFlag) {\n\t\t\tllvmirRefillMethodCache();\n\t\t}",
         1,
-        "followForwardedMethodsInMethodCache",
+        "flushBecommedClassesInMethodCache post-refill",
     )
     prim_obj_at_put = "\nprimitiveObjectAtPut(void)\n{"
     if tail.count(prim_obj_at_put) != 1:
@@ -315,7 +318,7 @@ def main() -> None:
         btxt = rewrite_in(
             btxt,
             "if (_theBecomeEffectsFlags != 0) {",
-            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_jit_flush_all();",
+            "llvmir_jit_flush_mega_cache();\n\tif (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_jit_flush_all();",
             1,
             "JIT postBecomeAction hook",
         )

@@ -1245,6 +1245,9 @@ jobs:
             --vm "pass2-jit=$PWD/build-llvmir/build/vm/pharo:jit" \
             --vm "pass3-aot=$PWD/build-llvmir-aot/build/vm/pharo:aot" \
             --vm "hybrid-jit-aot=$RUNNER_TEMP/vm-llvmir/pharo:jit,aot"
+          python3 -I src/llvmir/tools/stress_runtime.py \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$img"
 
       - name: Run the LLVM-IR prototype checks
         shell: bash
@@ -1530,6 +1533,9 @@ jobs:
             --image "$img" \
             --vm "stack-stock=$stock_vm:ref" \
             --vm "hybrid-jit-aot=$hybrid_vm:jit,aot"
+          python3 -I src/llvmir/tools/stress_runtime.py \
+            --vm "$hybrid_vm" \
+            --image "$img"
 
       - uses: actions/upload-artifact@v7
         with:
