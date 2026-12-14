@@ -2812,7 +2812,7 @@ StackInterpreter >> bytecodePrimAt [
 	rcvr := self stackValue: 1.
 	((objectMemory isNonImmediate: rcvr)
 	 and: [objectMemory isIntegerObject: index]) ifTrue:
-		[atIx := rcvr bitAnd: AtCacheMask.  "Index into atCache = 4N, for N = 0 ... 7"
+		[atIx := (rcvr >> (objectMemory shiftForWord - 2)) bitAnd: AtCacheMask.  "Index into atCache = 4N, for N = 0 ... 7"
 		(atCache at: atIx+AtCacheOop) ~= rcvr ifTrue:
 			[lkupClassTag := objectMemory fetchClassTagOfNonImm: rcvr.
 			 messageSelector := self specialSelector: 16.
@@ -2863,7 +2863,7 @@ StackInterpreter >> bytecodePrimAtPut [
 		ifFalse: [ correctRcvr := objectMemory isNonImmediate: rcvr ].
 	(correctRcvr
 	 and: [objectMemory isIntegerObject: index]) ifTrue:
-		[atIx := (rcvr bitAnd: AtCacheMask) + AtPutBase.  "Index into atPutCache"
+		[atIx := ((rcvr >> (objectMemory shiftForWord - 2)) bitAnd: AtCacheMask) + AtPutBase.  "Index into atPutCache"
 		 (atCache at: atIx+AtCacheOop) ~= rcvr ifTrue:
 			[lkupClassTag := objectMemory fetchClassTagOfNonImm: rcvr.
 			 messageSelector := self specialSelector: 17.

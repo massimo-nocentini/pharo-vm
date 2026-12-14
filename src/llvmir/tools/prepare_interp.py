@@ -199,11 +199,17 @@ def main() -> None:
     head = rewrite_in(
         head,
         "#define AtCacheFmt 3\n",
-        "#define LLVMIR_ATIX(r) (((r) >> 1) & AtCacheMask)\n#define AtCacheFmt 3\n",
+        "#define LLVMIR_ATIX(r) ((((usqInt)(r)) >> 1) & AtCacheMask)\n#define AtCacheFmt 3\n",
         1,
         "AtCache index macro",
     )
-    body = rewrite_in(body, "_rcvr & AtCacheMask", "LLVMIR_ATIX(_rcvr)", 2, "atCache index in interpretGeneric")
+    body = rewrite_in(
+        body,
+        "(((usqInt) _rcvr ) >> ((shiftForWord()) - 2)) & AtCacheMask",
+        "LLVMIR_ATIX(_rcvr)",
+        2,
+        "atCache index in interpretGeneric",
+    )
 
     mc_hash_macro = (
         "#define MethodCacheSelector 1\n"
