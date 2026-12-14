@@ -60,7 +60,7 @@
  the code there is and the site's built-in handlers."
 
 | shared |
-shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses. #VMOriginLock. #VMOriginBox. #Terminators. #PendingTerminations }.
+shared := { #Dispatcher. #ChannelSemaphore. #Epoch. #OpenSession. #Handlers. #Builtins. #Removed. #Calls. #Waiting. #Finished. #RunningCount. #MaxRunning. #MaxWaiting. #Counts. #Wakes. #Stamp. #Owned. #FreeOwned. #VMOriginProcesses. #VMOriginLock. #VMOriginBox. #Terminators. #PendingTerminations. #BootWaiter. #BootDeferredSession }.
 ((Smalltalk hasClassNamed: #WebChannel) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebChannel) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebChannel
@@ -552,6 +552,7 @@ start
 	 host has a channel"
 
 	| semaphore index epoch old |
+	self retireBootWaiter.
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
@@ -583,12 +584,117 @@ start
 boot
 	"The loader ends here at every boot, and so does the file-in: open the channel, unless the
 	 startUp: of this session did; then a new dispatcher runs the code there is, and the calls
-	 go on"
+	 go on.  When vm-driver.js signals PHARO_WEB_CHANNEL_BOOT_WAIT, defer opening until the
+	 command-line boot process finishes so channel evals never race with boot file-ins"
+
+	self shouldDeferBoot ifTrue: [
+		self deferBootAfter: Processor activeProcess.
+		^ true ].
+	^ self bootNow! !
+
+!WebChannel class methodsFor: 'running'!
+bootNow
+	"Open the channel synchronously, or refresh the dispatcher when already open in this session"
 
 	(OpenSession == Smalltalk session and: [ ChannelSemaphore notNil ]) ifFalse: [ ^ self start ].
 	self registerDefaults.
 	self spawnOn: ChannelSemaphore.
 	^ true! !
+
+!WebChannel class methodsFor: 'running'!
+isDeferredBoot
+	"Whether vm-driver.js will run web-channel-boot.st in this session (startUp: must wait)"
+
+	^ ([ OSEnvironment current at: 'PHARO_WEB_CHANNEL_BOOT' ifAbsent: [ nil ] ]
+		on: Error
+		do: [ :e | e return: nil ]) notNil! !
+
+!WebChannel class methodsFor: 'running'!
+isCommandLineBootProcess
+	"Whether the active process is evaluating command-line st files (BasicCommandLineHandler
+	 in Pharo 12, ClapCommandLineHandler in Pharo 15)"
+
+	^ [
+		| clh ctx found |
+		clh := Smalltalk at: #CommandLineHandler ifAbsent: [ nil ].
+		found := false.
+		clh ifNotNil: [
+			ctx := thisContext sender.
+			[ ctx notNil and: [ found not ] ] whileTrue: [
+				(ctx receiver isKindOf: clh) ifTrue: [ found := true ].
+				ctx := ctx sender ] ].
+		found ]
+		on: Error
+		do: [ :e | e return: false ]! !
+
+!WebChannel class methodsFor: 'running'!
+shouldDeferBoot
+	"Defer opening until the command-line boot process finishes evaluating its st files, once
+	 per session, when PHARO_WEB_CHANNEL_BOOT_WAIT is set"
+
+	BootDeferredSession == Smalltalk session ifTrue: [ ^ false ].
+	([ OSEnvironment current at: 'PHARO_WEB_CHANNEL_BOOT_WAIT' ifAbsent: [ nil ] ]
+		on: Error
+		do: [ :e | e return: nil ]) ifNil: [ ^ false ].
+	^ self isCommandLineBootProcess! !
+
+!WebChannel class methodsFor: 'running'!
+retireBootWaiter
+
+	| old |
+	old := BootWaiter.
+	BootWaiter := nil.
+	(old notNil and: [ old ~~ Processor activeProcess ]) ifTrue: [ old terminate ]! !
+
+!WebChannel class methodsFor: 'running'!
+deferBootAfter: bootProcess
+	"Wait for bootProcess to terminate (all boot st files finished) before opening the channel"
+
+	| session old |
+	session := Smalltalk session.
+	BootDeferredSession := session.
+	old := BootWaiter.
+	BootWaiter := [
+		| me |
+		me := Processor activeProcess.
+		[
+			[ BootWaiter == me and: [ session == Smalltalk session and: [ bootProcess isTerminated not ] ] ]
+				whileTrue: [ (Delay forMilliseconds: 2) wait ].
+			(BootWaiter == me and: [ session == Smalltalk session ]) ifTrue: [
+				BootWaiter := nil.
+				self finishDeferredBridgeBoot.
+				[ self bootNow ] on: Error do: [ :error | self report: error ] ] ]
+			ensure: [ BootWaiter == me ifTrue: [ BootWaiter := nil ] ] ] newProcess.
+	BootWaiter
+		priority: Processor userSchedulingPriority;
+		name: 'WebChannel boot'.
+	(old notNil and: [ old ~~ Processor activeProcess ]) ifTrue: [ old terminate ].
+	BootWaiter resume! !
+
+!WebChannel class methodsFor: 'running'!
+finishDeferredBridgeBoot
+	"If WebJS also deferred its boot in this session, ensure WebJS finishes opening
+	 before the command channel opens"
+
+	[
+		(Smalltalk at: #WebJS ifAbsent: [ nil ]) ifNotNil: [ :js |
+			(js respondsTo: #finishDeferredBoot) ifTrue: [ js finishDeferredBoot ] ] ]
+		on: Error
+		do: [ :error | self report: error ]! !
+
+!WebChannel class methodsFor: 'running'!
+resetSessionState
+	"Clear old-session channel state (retiring any old dispatcher and forgetting stale calls
+	 from a saved image) without calling primOpen: yet, when vm-driver.js defers startup to
+	 web-channel-boot.st (PHARO_WEB_CHANNEL_BOOT)"
+
+	self retireBootWaiter.
+	self retire.
+	Epoch := nil.
+	OpenSession := nil.
+	ChannelSemaphore ifNotNil: [ :old |
+		ChannelSemaphore := nil.
+		Smalltalk unregisterExternalObject: old ]! !
 
 !WebChannel class methodsFor: 'running'!
 stop
@@ -603,6 +709,7 @@ close
 	 (ChannelClosedError).  The semaphore is unregistered after the channel is closed, so
 	 that no late signal reaches an index used again (see host-events.js)"
 
+	self retireBootWaiter.
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
@@ -898,6 +1005,7 @@ ownsProcess: aProcess
 
 	aProcess ifNil: [ ^ false ].
 	aProcess == Dispatcher ifTrue: [ ^ true ].
+	aProcess == BootWaiter ifTrue: [ ^ true ].
 	^ Owned
 		ifNil: [ false ]
 		ifNotNil: [ :slots | slots identityIncludes: aProcess ]! !
@@ -1099,17 +1207,9 @@ maxOpSize
 startUp: isImageStarting
 
 	isImageStarting ifFalse: [ ^ self ].
-	([ OSEnvironment current at: 'PHARO_WEB_CHANNEL_BOOT' ifAbsent: [ nil ] ]
-		on: Error
-		do: [ :e | e return: nil ])
-		ifNotNil: [
-			self retire.
-			Epoch := nil.
-			OpenSession := nil.
-			ChannelSemaphore ifNotNil: [ :old |
-				ChannelSemaphore := nil.
-				Smalltalk unregisterExternalObject: old ].
-			^ self ].
+	self isDeferredBoot ifTrue: [
+		self resetSessionState.
+		^ self ].
 	self start! !
 
 !WebChannel class methodsFor: 'system startup'!

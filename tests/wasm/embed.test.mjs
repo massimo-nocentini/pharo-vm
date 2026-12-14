@@ -169,7 +169,9 @@ await check('boot order: headless PharoEmbed runs web-repl.st before web-js-boot
     'st', '--no-source', '/pharo/st/web-repl.st', '/pharo/st/web-js-boot.st', '/pharo/st/web-channel-boot.st',
   ]);
   assert.equal(captured[0].env.PHARO_WEB_CHANNEL_BOOT, '/pharo/st/web-channel.st');
+  assert.equal(captured[0].env.PHARO_WEB_CHANNEL_BOOT_WAIT, '1');
   assert.equal(captured[0].env.PHARO_WEB_JS_BOOT, '/pharo/st/web-js.st');
+  assert.equal(captured[0].env.PHARO_WEB_JS_BOOT_WAIT, '1');
   assert.ok(captured[0].written.has('/pharo/st/web-channel-boot.st'));
   assert.ok(captured[0].written.has('/pharo/st/web-js-boot.st'));
 
@@ -187,7 +189,9 @@ await check('boot order: headless PharoEmbed runs web-repl.st before web-js-boot
     'st', '--no-source', '/pharo/st/web-repl.st', '/pharo/st/web-channel-boot.st',
   ]);
   assert.equal(captured[1].env.PHARO_WEB_CHANNEL_BOOT, '/pharo/st/web-channel.st');
+  assert.equal(captured[1].env.PHARO_WEB_CHANNEL_BOOT_WAIT, '1');
   assert.equal(captured[1].env.PHARO_WEB_JS_BOOT, undefined);
+  assert.equal(captured[1].env.PHARO_WEB_JS_BOOT_WAIT, undefined);
 });
 
 // Load stock/default image bytes from webDir for real pharo-web tests

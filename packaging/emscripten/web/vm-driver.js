@@ -391,8 +391,14 @@
           if (f.mtime) FS.utime(f.path, f.mtime, f.mtime);
         }
         for (const name in o.env || {}) mod.ENV[name] = String(o.env[name]);
-        if (channelBootFile) mod.ENV.PHARO_WEB_CHANNEL_BOOT = channelBootFile;
-        if (bridgeBootFile) mod.ENV.PHARO_WEB_JS_BOOT = bridgeBootFile;
+        if (channelBootFile) {
+          mod.ENV.PHARO_WEB_CHANNEL_BOOT = channelBootFile;
+          mod.ENV.PHARO_WEB_CHANNEL_BOOT_WAIT = '1';
+        }
+        if (bridgeBootFile) {
+          mod.ENV.PHARO_WEB_JS_BOOT = bridgeBootFile;
+          mod.ENV.PHARO_WEB_JS_BOOT_WAIT = '1';
+        }
         // stdin stays the terminal (/dev/tty), as for a user at a console:
         // the FilePlugin reads a terminal with a non-blocking read(), and
         // anything else through fread(), whose buffer aio cannot see.  Its

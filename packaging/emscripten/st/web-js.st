@@ -121,7 +121,7 @@ slots := #(#handle #epoch #finalizer).
 			package: 'WebJS') install ]!
 
 | shared |
-shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #PendingLock. #PendingEventCount. #MaxPendingEvents. #MaxPendingPerListener. #Backpressured. #VMOriginSynced. #ChannelClass. #FinalizerQueue. #FinalizerSemaphore. #FinalizerRegistrar. #FinalizerFlushSemaphore. #FinalizerFlusher. #FinalizerFlushSignalled. #FinalizerPending. #SyncFullGCLastAt. #SyncFullGCBackoffMs. #SyncFullGCBackedOff }.
+shared := { #EventSemaphore. #Dispatcher. #Epoch. #OpenSession. #Listeners. #NextListenerId. #Stamp. #CallbackErrorHandler. #PendingLock. #PendingEventCount. #MaxPendingEvents. #MaxPendingPerListener. #Backpressured. #VMOriginSynced. #ChannelClass. #FinalizerQueue. #FinalizerSemaphore. #FinalizerRegistrar. #FinalizerFlushSemaphore. #FinalizerFlusher. #FinalizerFlushSignalled. #FinalizerPending. #SyncFullGCLastAt. #SyncFullGCBackoffMs. #SyncFullGCBackedOff. #BootWaiter. #BootDeferredSession. #BootPendingSession. #BootLock }.
 ((Smalltalk hasClassNamed: #WebJS) and: [ shared allSatisfy: [ :each | (Smalltalk at: #WebJS) classVarNames includes: each ] ])
 	ifFalse: [
 		(Object << #WebJS
@@ -820,6 +820,7 @@ start
 
 	| semaphore index epoch old |
 	self checkOrigin.
+	self retireBootWaiter.
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
@@ -869,12 +870,102 @@ start
 boot
 
 	self checkOrigin.
+	self shouldDeferBoot ifTrue: [
+		self deferBootAfter: Processor activeProcess.
+		^ true ].
+	^ self bootNow! !
+
+!WebJS class methodsFor: 'running'!
+bootNow
+
+	self checkOrigin.
 	(OpenSession == Smalltalk session and: [ EventSemaphore notNil and: [ Epoch notNil ] ])
 		ifTrue: [
 			self ensureFinalizerRegistrar.
 			self spawnDispatcherOn: EventSemaphore.
 			^ true ].
 	^ self start! !
+
+!WebJS class methodsFor: 'running'!
+isCommandLineBootProcess
+
+	^ [
+		| clh ctx found |
+		clh := Smalltalk at: #CommandLineHandler ifAbsent: [ nil ].
+		found := false.
+		clh ifNotNil: [
+			ctx := thisContext sender.
+			[ ctx notNil and: [ found not ] ] whileTrue: [
+				(ctx receiver isKindOf: clh) ifTrue: [ found := true ].
+				ctx := ctx sender ] ].
+		found ]
+		on: Error
+		do: [ :e | e return: false ]! !
+
+!WebJS class methodsFor: 'running'!
+shouldDeferBoot
+	"Defer opening until the command-line boot process finishes evaluating its st files, once
+	 per session, when PHARO_WEB_JS_BOOT_WAIT is set."
+
+	BootDeferredSession == Smalltalk session ifTrue: [ ^ false ].
+	([ OSEnvironment current at: 'PHARO_WEB_JS_BOOT_WAIT' ifAbsent: [ nil ] ]
+		on: Error
+		do: [ :e | e return: nil ]) ifNil: [ ^ false ].
+	^ self isCommandLineBootProcess! !
+
+!WebJS class methodsFor: 'running'!
+retireBootWaiter
+
+	| old |
+	old := BootWaiter.
+	BootWaiter := nil.
+	(old notNil and: [ old ~~ Processor activeProcess ]) ifTrue: [ old terminate ]! !
+
+!WebJS class methodsFor: 'running'!
+deferBootAfter: bootProcess
+	"Wait for bootProcess to terminate (all boot st files finished) before opening the bridge."
+
+	| session old |
+	session := Smalltalk session.
+	BootDeferredSession := session.
+	BootPendingSession := session.
+	BootLock := Semaphore forMutualExclusion.
+	old := BootWaiter.
+	BootWaiter := [
+		| me |
+		me := Processor activeProcess.
+		[
+			[ BootWaiter == me and: [ session == Smalltalk session and: [ bootProcess isTerminated not ] ] ]
+				whileTrue: [ (Delay forMilliseconds: 2) wait ].
+			(BootWaiter == me and: [ session == Smalltalk session ]) ifTrue: [
+				self finishDeferredBoot ] ]
+			ensure: [ BootWaiter == me ifTrue: [ BootWaiter := nil ] ] ] newProcess.
+	BootWaiter
+		priority: Processor userSchedulingPriority;
+		name: 'WebJS boot'.
+	(old notNil and: [ old ~~ Processor activeProcess ]) ifTrue: [ old terminate ].
+	BootWaiter resume! !
+
+!WebJS class methodsFor: 'running'!
+finishDeferredBoot
+	"Complete a deferred boot synchronously and atomically so WebChannel can guarantee
+	 WebJS is open before the command channel reports open.  No-op unless WebJS deferred
+	 its boot in the current session."
+
+	| lock |
+	BootPendingSession == Smalltalk session ifFalse: [ ^ false ].
+	lock := BootLock ifNil: [ ^ false ].
+	^ lock critical: [
+		BootPendingSession == Smalltalk session
+			ifTrue: [
+				| old |
+				old := BootWaiter.
+				BootWaiter := nil.
+				(old notNil and: [ old ~~ Processor activeProcess ]) ifTrue: [ old terminate ].
+				[ [ self bootNow ] on: Error do: [ :error | self reportError: error ] ]
+					ensure: [ BootPendingSession := nil ].
+				true ]
+			ifFalse: [ false ] ]! !
 
 !WebJS class methodsFor: 'running'!
 stop
@@ -886,6 +977,9 @@ stop
 close
 
 	self checkOrigin.
+	self retireBootWaiter.
+	BootPendingSession := nil.
+	BootLock := nil.
 	self retire.
 	Epoch := nil.
 	OpenSession := nil.
@@ -948,7 +1042,10 @@ spawnDispatcherOn: aSemaphore
 ownsProcess: aProcess
 
 	aProcess ifNil: [ ^ false ].
-	^ aProcess == Dispatcher or: [ aProcess == FinalizerRegistrar or: [ aProcess == FinalizerFlusher ] ]! !
+	^ aProcess == Dispatcher
+		or: [ aProcess == FinalizerRegistrar
+		or: [ aProcess == FinalizerFlusher
+		or: [ aProcess == BootWaiter ] ] ]! !
 
 !WebJS class methodsFor: 'running'!
 ensureFinalizerRegistrar
@@ -1126,6 +1223,9 @@ resetSessionState
 
 	Epoch := nil.
 	OpenSession := nil.
+	self retireBootWaiter.
+	BootPendingSession := nil.
+	BootLock := nil.
 	Dispatcher ifNotNil: [ self retire ].
 	(FinalizerRegistrar notNil or: [ FinalizerFlusher notNil ]) ifTrue: [
 		self retireFinalizerRegistrar ].

@@ -2463,6 +2463,164 @@ async function main() {
       }
       void webJsFile;
     });
+
+    // Round 8 regression: channel/bridge must NOT open before boot st files (web-repl.st,
+    // web-libgit.st, loaders) finish, so immediate post-whenOpen evals & Smalltalk globals
+    // mutations never race with ClapSTFileEvaluator / Smalltalk globals grow (Pharo 15 b117).
+    await check(tag + 'Round 8: immediate post-whenOpen evals & globals mutations do not race with boot st file-ins', async () => {
+      for (const trial of [
+        { label: 'bridge-on-1', bridge: true },
+        { label: 'bridge-on-2', bridge: true },
+        { label: 'bridge-off', bridge: false },
+      ]) {
+        const mockR8 = makeMockDOM();
+        let errText = '';
+        const vmR8 = await PharoEmbed.start({
+          image: img,
+          files: [...libFiles, ...stFiles],
+          createPharoVM,
+          wasmModule,
+          sliceMs: 6,
+          yieldToFrame: false,
+          bridge: trial.bridge ? { global: mockR8.win } : false,
+          PharoVMDriver,
+          PharoChannel,
+          PharoCatalog,
+          onOutput(fd, text) { if (fd === 2) errText += text; },
+        });
+        try {
+          if (trial.bridge) {
+            await vmR8.driver.channel.whenOpen(60000);
+            assert.ok(vmR8.driver.bridge.epoch > 0, trial.label + ': bridge open before channel.whenOpen()');
+          }
+          await vmR8.whenOpen(60000);
+          assert.equal(vmR8.driver.channel.opened, 1, trial.label + ': channel opened once');
+          const bootCheck = await vmR8.call('eval', trial.bridge ? `
+            | clhAlive doc btn |
+            clhAlive := (Process allSubInstances select: [ :p |
+              p isTerminated not and: [ p name asString asLowercase includesSubstring: 'commandline handler' ] ]) size.
+            Smalltalk at: #R8BootGlobalA put: 1.
+            (Object << #R8BootStressClass package: 'R8BootStress') install.
+            doc := JSObject document.
+            btn := doc createElement: 'button'.
+            btn id: 'r8-btn'.
+            doc body appendChild: btn.
+            btn on: 'click' do: [ :ev |
+              Smalltalk at: #R8Clicks put: ((Smalltalk at: #R8Clicks ifAbsent: [ 0 ]) + 1) ].
+            btn click.
+            {
+              Smalltalk hasClassNamed: #WebRepl.
+              clhAlive.
+              Smalltalk hasClassNamed: #R8BootStressClass.
+              doc title.
+              Smalltalk at: #R8BootGlobalA
+            }
+          ` : `
+            | clhAlive |
+            clhAlive := (Process allSubInstances select: [ :p |
+              p isTerminated not and: [ p name asString asLowercase includesSubstring: 'commandline handler' ] ]) size.
+            Smalltalk at: #R8BootGlobalA put: 1.
+            (Object << #R8BootStressClass package: 'R8BootStress') install.
+            {
+              Smalltalk hasClassNamed: #WebRepl.
+              clhAlive.
+              Smalltalk hasClassNamed: #R8BootStressClass.
+              Smalltalk at: #R8BootGlobalA
+            }
+          `);
+          assert.deepEqual(
+            bootCheck,
+            trial.bridge ? [true, 0, true, 'Mock Page', 1] : [true, 0, true, 1],
+            trial.label + ': immediate post-whenOpen state: ' + JSON.stringify(bootCheck)
+          );
+          const burst = [];
+          for (let k = 0; k < 6; k++) {
+            burst.push(vmR8.call('eval', trial.bridge
+              ? `Smalltalk at: #R8BootGlobalA. JSObject document title`
+              : `Smalltalk at: #R8BootGlobalA`));
+          }
+          const burstRes = await Promise.all(burst);
+          for (const v of burstRes) {
+            assert.equal(v, trial.bridge ? 'Mock Page' : 1, trial.label + ': burst eval result');
+          }
+          if (trial.bridge) {
+            await new Promise(r => setTimeout(r, 60));
+            const clicks = await vmR8.call('eval', 'Smalltalk at: #R8Clicks ifAbsent: [ 0 ]');
+            assert.equal(clicks, 1, trial.label + ': click listener updated Smalltalk globals');
+          }
+          assert.equal(errText.trim(), '', trial.label + ': zero stderr noise: ' + errText);
+        } finally {
+          vmR8.dispose();
+        }
+      }
+      if (img.isWebDir) {
+        for (const wt of [
+          { label: 'world-bridge-off-stamped', bridge: false, stale: false },
+          { label: 'world-bridge-off-stale', bridge: false, stale: true },
+          { label: 'world-bridge-on-stale', bridge: true, stale: true },
+        ]) {
+          const mockW = makeMockDOM();
+          let errW = '';
+          const filesW = [...libFiles, ...stFiles.map(f => {
+            if (wt.stale && f.path === '/pharo/st/web-channel.st') {
+              const extra = Buffer.from('\n"r8 stale world channel"\n');
+              return { path: f.path, data: new Uint8Array(Buffer.concat([Buffer.from(f.data), extra])) };
+            }
+            return f;
+          })];
+          const vmW = await PharoEmbed.start({
+            image: img,
+            mode: 'world',
+            display: true,
+            width: 320,
+            height: 200,
+            files: filesW,
+            createPharoVM,
+            wasmModule,
+            sliceMs: 4,
+            yieldToFrame: false,
+            bridge: wt.bridge ? { global: mockW.win } : false,
+            PharoVMDriver,
+            PharoChannel,
+            PharoCatalog,
+            onOutput(fd, text) { if (fd === 2) errW += text; },
+          });
+          try {
+            if (wt.bridge) {
+              await vmW.driver.channel.whenOpen(60000);
+              assert.ok(vmW.driver.bridge.epoch > 0, wt.label + ': bridge open before channel.whenOpen()');
+            }
+            await vmW.whenOpen(60000);
+            assert.equal(vmW.driver.channel.opened, 1, wt.label + ': channel opened once');
+            const wCheck = await vmW.call('eval', wt.bridge ? `
+              | clhAlive stamped |
+              clhAlive := (Process allSubInstances select: [ :p |
+                p isTerminated not and: [ p name asString asLowercase includesSubstring: 'commandline handler' ] ]) size.
+              Smalltalk at: #R8WorldGlobal put: 99.
+              (Object << #R8WorldStressClass package: 'R8WorldStress') install.
+              stamped := WebChannel isStamped: (WebChannel bytesOfFile: '/pharo/st/web-channel.st').
+              { clhAlive. stamped. Smalltalk hasClassNamed: #R8WorldStressClass. JSObject document title }
+            ` : `
+              | clhAlive stamped |
+              clhAlive := (Process allSubInstances select: [ :p |
+                p isTerminated not and: [ p name asString asLowercase includesSubstring: 'commandline handler' ] ]) size.
+              Smalltalk at: #R8WorldGlobal put: 99.
+              (Object << #R8WorldStressClass package: 'R8WorldStress') install.
+              stamped := WebChannel isStamped: (WebChannel bytesOfFile: '/pharo/st/web-channel.st').
+              { clhAlive. stamped. Smalltalk hasClassNamed: #R8WorldStressClass. Smalltalk at: #R8WorldGlobal }
+            `);
+            assert.deepEqual(
+              wCheck,
+              wt.bridge ? [0, true, true, 'Mock Page'] : [0, true, true, 99],
+              wt.label + ': immediate post-whenOpen world state: ' + JSON.stringify(wCheck)
+            );
+            assert.equal(errW.trim(), '', wt.label + ': zero stderr noise: ' + errW);
+          } finally {
+            vmW.dispose();
+          }
+        }
+      }
+    });
   }
 
   console.log(`# ${passed} passed, ${failed} failed`);
