@@ -92,3 +92,28 @@ LLVMIRCCodeGeneratorTest >> testManifestAndHandlerPragmasAreBijective [
 
 	self assert: manifestSyms asIdentitySet equals: declaredSyms
 ]
+
+{ #category : 'tests' }
+LLVMIRCCodeGeneratorTest >> testUnsigned64GuardRejectsUint32 [
+
+	| cg dummyMethod u32Var u64Var |
+	cg := LLVMIRCCodeGenerator new.
+	dummyMethod := TMethod new.
+	dummyMethod selector: #dummy.
+	dummyMethod declarations at: 'x32' put: 'uint32_t x32'.
+	dummyMethod declarations at: 'x64' put: 'uint64_t x64'.
+	u32Var := TVariableNode new setName: 'x32'.
+	u64Var := TVariableNode new setName: 'x64'.
+
+	"64-bit unsigned ops must accept uint64_t and reject uint32_t"
+	cg checkUnsigned64BitNode: u64Var in: dummyMethod context: 'shl:by:'.
+	self
+		should: [ cg checkUnsigned64BitNode: u32Var in: dummyMethod context: 'shl:by:' ]
+		raise: Error.
+	self
+		should: [ cg checkUnsigned64BitNode: u32Var in: dummyMethod context: 'subU64:by:' ]
+		raise: Error.
+	self
+		should: [ cg checkUnsigned64BitNode: u32Var in: dummyMethod context: 'bitNotU64:' ]
+		raise: Error
+]

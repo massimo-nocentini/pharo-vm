@@ -21,6 +21,14 @@ Class {
 	#tag : 'LLVMIR'
 }
 
+{ #category : 'running' }
+LLVMIRBytecodeSimulatorTest >> setUp [
+
+	super setUp.
+	LLVMIRSpur64Constants initialize.
+	sim := LLVMIRBytecodeSimulator new
+]
+
 { #category : 'helpers' }
 LLVMIRBytecodeSimulatorTest >> sfloat: aFloat [
 
@@ -34,18 +42,313 @@ LLVMIRBytecodeSimulatorTest >> sfloat: aFloat [
 	^ sim oop: ((rot bitShift: 3) bitOr: SPUR_SFLOAT_TAG)
 ]
 
-{ #category : 'running' }
-LLVMIRBytecodeSimulatorTest >> setUp [
-
-	super setUp.
-	LLVMIRSpur64Constants initialize.
-	sim := LLVMIRBytecodeSimulator new
-]
-
 { #category : 'helpers' }
 LLVMIRBytecodeSimulatorTest >> smi: anInteger [
 
 	^ sim smiFrom: anInteger
+]
+
+{ #category : 'tests - coverage' }
+LLVMIRBytecodeSimulatorTest >> testAll126ManifestHandlersAndEdgeCaseGuards [
+	"Comprehensive coverage test: executes every single remaining handler & edge-case
+	 guard and asserts that all 126 manifest handlers run cleanly in Pharo simulation."
+
+	| executed run rcvr assoc ctxObj fwd ba str arr sel supCls cls mth cb minSmi roots highCls |
+	executed := IdentitySet new.
+	run := [ :selector |
+		executed add: selector.
+		sim runHandler: selector ].
+
+	"1. All 6 bcSend* comparisons + mixed SmallInt/Float coldArithMixed"
+	#(
+		#(#bcSendLt 3 5 1)
+		#(#bcSendGt 5 3 1)
+		#(#bcSendLe 5 5 1)
+		#(#bcSendGe 5 5 1)
+		#(#bcSendEq 5 5 1)
+		#(#bcSendNe 5 6 1)
+	) do: [ :spec |
+		sim resetStack; push: (self smi: spec second); push: (self smi: spec third).
+		self assert: (run value: spec first) equals: (LLVMIRContinuation kind: #cmpBranchOrPush arguments: { spec fourth. 1 }) ].
+
+	sim resetStack; push: (self smi: 3); push: (self sfloat: 3.0).
+	self assert: (run value: #bcSendAdd) kind equals: #coldArithMixed.
+	sim resetStack; push: (self sfloat: 1.0); push: (self sfloat: -1.0).
+	self assert: (run value: #bcSendAdd) kind equals: #dispatchNext.
+	self assert: (sim spur64SfloatVal: sim stackTop) equals: 0.0.
+	sim resetStack; push: (self sfloat: (2.0 raisedTo: -100)); push: (self sfloat: (2.0 raisedTo: -100)).
+	self assert: (run value: #bcSendMul) kind equals: #coldFloatBox.
+
+	"2. Mul int32 boundary (rv = 2^31, av = 1 must go cold even though product fits in 61-bit SmallInt)"
+	sim resetStack; push: (self smi: (1 bitShift: 31)); push: (self smi: 1).
+	self assert: (run value: #bcSendMul) kind equals: #coldGeneric.
+
+	"3. Div/Mod/Intdiv with r = 0 (0/3=0 fast), r < 0 (cold), a = 0 (cold), and exact 2^32 - 1 vs 2^32 threshold"
+	sim resetStack; push: (self smi: 0); push: (self smi: 3).
+	self assert: (run value: #bcSendDiv) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 0).
+	sim resetStack; push: (self smi: -6); push: (self smi: 3).
+	self assert: (run value: #bcSendDiv) kind equals: #coldGeneric.
+	sim resetStack; push: (self smi: 10); push: (self smi: 0).
+	self assert: (run value: #bcSendDiv) kind equals: #coldGeneric.
+	sim resetStack; push: (self smi: 10); push: (self smi: 0).
+	self assert: (run value: #bcSendMod) kind equals: #coldGeneric.
+	sim resetStack; push: (self smi: -10); push: (self smi: 3).
+	self assert: (run value: #bcSendIntdiv) kind equals: #coldGeneric.
+	sim resetStack; push: (self smi: (1 bitShift: 32) - 1); push: (self smi: 3).
+	self assert: (run value: #bcSendIntdiv) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: (((1 bitShift: 32) - 1) // 3)).
+	sim resetStack; push: (self smi: (1 bitShift: 32)); push: (self smi: 3).
+	self assert: (run value: #bcSendIntdiv) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: ((1 bitShift: 32) // 3)).
+
+	"4. PushOne #pass1Tos0 and minVal - 1 overflow"
+	sim mode: #pass1Tos0; resetStack; push: (self smi: 10); bytecodeBytes: #[79 96].
+	self assert: (run value: #bcPushOne) equals: (LLVMIRContinuation kind: #dispatchNext arguments: #(1)).
+	minSmi := (1 bitShift: 60) negated.
+	sim mode: #pass1Tos1; resetStack; push: (self smi: minSmi); bytecodeBytes: #[79 97].
+	self assert: (run value: #bcPushOne) equals: (LLVMIRContinuation kind: #dispatchNext arguments: #(1)).
+
+	"5. Extended u8 pushes & stores + Context ivar store guards + storeRemoteTemp"
+	rcvr := sim builder buildArray: { self smi: 1. self smi: 2 } inSpace: #new.
+	assoc := sim builder buildAssociationKey: sim nilObj value: (self smi: 44) inSpace: #old.
+	ctxObj := sim builder buildObjectWithClassIndex: SPUR_CLASS_CONTEXT_IDX format: 3 slots: { self smi: 1. self smi: 2. self smi: 3. self smi: 4 } flags: 0 inSpace: #old.
+	sim receiver: rcvr; literals: { assoc. self smi: 55 }.
+	sim temps at: 1 put: rcvr.
+	sim bytecodeBytes: #[227 0].
+	self assert: (run value: #bcPushLitVarU8) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 44).
+	sim bytecodeBytes: #[228 1].
+	self assert: (run value: #bcPushLitU8) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 55).
+	sim bytecodeBytes: #[229 0].
+	self assert: (run value: #bcPushTempU8) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: rcvr.
+
+	sim resetStack; push: (self smi: 12); bytecodeBytes: #[245 0].
+	self assert: (run value: #bcPopStoreIvarU8) kind equals: #dispatchNext.
+	self assert: (sim memory ldq: rcvr off: 8) equals: (self smi: 12).
+	sim resetStack; push: (self smi: 13); bytecodeBytes: #[246 1].
+	self assert: (run value: #bcStoreIvarU8) kind equals: #dispatchNext.
+	self assert: (sim memory ldq: rcvr off: 16) equals: (self smi: 13).
+	self assert: sim stackTop equals: (self smi: 13).
+	sim receiver: ctxObj; resetStack; push: (self smi: 9); bytecodeBytes: #[245 0].
+	self assert: (run value: #bcPopStoreIvarU8) kind equals: #coldGeneric.
+	self assert: (run value: #bcStoreIvarU8) kind equals: #coldGeneric.
+
+	sim receiver: rcvr; resetStack; push: (self smi: 70); bytecodeBytes: #[247 2].
+	self assert: (run value: #bcPopStoreTempU8) kind equals: #dispatchNext.
+	self assert: (sim temps at: 3) equals: (self smi: 70).
+	sim resetStack; push: (self smi: 71); bytecodeBytes: #[248 2].
+	self assert: (run value: #bcStoreTempU8) kind equals: #dispatchNext.
+	self assert: (sim temps at: 3) equals: (self smi: 71).
+	self assert: sim stackTop equals: (self smi: 71).
+
+	sim resetStack; push: (self smi: 81); bytecodeBytes: #[252 1 0].
+	self assert: (run value: #bcStoreRemoteTemp) kind equals: #dispatchNext.
+	self assert: (sim memory ldq: rcvr off: 16) equals: (self smi: 81).
+	self assert: sim stackTop equals: (self smi: 81).
+
+	"6. at:put: edge guards + AtCache 252+4 overlap (513th word) + size bad-format + class >= 1024"
+	ba := sim builder buildByteArray: #[1 2] inSpace: #new.
+	sim installAtCacheFor: ba size: 2 fmt: 16 fixedFields: 0 isPut: 1.
+	sim resetStack; push: ba; push: (self smi: 1); push: (self smi: -1).
+	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
+	sim resetStack; push: ba; push: (self smi: 3); push: (self smi: 1).
+	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
+	sim resetStack; push: (self smi: 5); push: (self smi: 1); push: (self smi: 2).
+	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
+	sim resetStack; push: ba; push: sim nilObj; push: (self smi: 2).
+	self assert: (run value: #bcSendAtPut) kind equals: #sendSelector.
+
+	str := sim builder buildByteString: 'ab' inSpace: #new.
+	sim installAtCacheFor: str size: 2 fmt: 48 fixedFields: 0 isPut: 1.
+	sim resetStack; push: str; push: (self smi: 1); push: (sim charFrom: 300).
+	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
+
+	"Force AtCache index 252 (rcvr with ((rcvr>>1)&252) == 252 -> rcvr = ...0x1F8) to exercise word 513"
+	arr := 16r001201F8.
+	sim memory stq: arr off: 0 val: ((2 bitShift: SPUR_NUM_SLOTS_SHIFT) bitOr: ((2 bitShift: SPUR_FORMAT_SHIFT) bitOr: SPUR_CLASS_ARRAY_IDX)).
+	sim installAtCacheFor: arr size: 2 fmt: 2 fixedFields: 0 isPut: 1.
+	sim resetStack; push: arr; push: (self smi: 1); push: (self smi: 99).
+	self assert: (run value: #bcSendAtPut) kind equals: #dispatchNext.
+
+	"size on ByteString with format < 16 -> coldGeneric"
+	sim resetStack; push: (sim builder buildObjectWithClassIndex: SPUR_CLASS_BYTESTRING_IDX format: 1 slots: #() flags: 0 inSpace: #old).
+	self assert: (run value: #bcSendSize) kind equals: #coldGeneric.
+
+	"class on Character, SmallFloat, and classIndex = 1025 (2nd class table page)"
+	highCls := sim builder buildArray: #() inSpace: #old.
+	roots := sim builder buildHiddenRootsWithClassMap: (Dictionary new
+		at: SPUR_CHAR_TAG put: highCls;
+		at: SPUR_SFLOAT_TAG put: highCls;
+		at: 1025 put: highCls;
+		yourself).
+	sim hiddenRootsObj: roots.
+	sim resetStack; push: (sim charFrom: 65).
+	self assert: (run value: #bcSendClass) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: highCls.
+	sim resetStack; push: (self sfloat: 1.25).
+	self assert: (run value: #bcSendClass) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: highCls.
+	sim resetStack; push: (sim builder buildObjectWithClassIndex: 1025 format: 0 slots: #() flags: 0 inSpace: #old).
+	self assert: (run value: #bcSendClass) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: highCls.
+
+	"7. Remaining super-send guards + fullClosure nc=0/63 & forwarded literal"
+	sel := sim builder buildByteString: 'm' inSpace: #old.
+	fwd := sim builder buildForwarderWithClassIndex: SPUR_FWD_PUN inSpace: #old.
+	sim literals: { sel }.
+	sim bytecodeBytes: #[241 0].
+	"non-ptr last literal"
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { self smi: 1 } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"forwarded last literal"
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { fwd } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"last literal format > 5"
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { ba } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"last literal slots < 2"
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { sim builder buildArray: { sim nilObj } inSpace: #old } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"nil class in assoc"
+	assoc := sim builder buildAssociationKey: sim nilObj value: sim nilObj inSpace: #old.
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"forwarded class in assoc"
+	assoc := sim builder buildAssociationKey: sim nilObj value: fwd inSpace: #old.
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"forwarded superclass"
+	cls := sim builder buildClassWithSuperclass: fwd identityHash: 12 inSpace: #old.
+	assoc := sim builder buildAssociationKey: sim nilObj value: cls inSpace: #old.
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
+	"valid 0-arg super send"
+	supCls := sim builder buildClassWithSuperclass: sim nilObj identityHash: 11 inSpace: #old.
+	cls := sim builder buildClassWithSuperclass: supCls identityHash: 12 inSpace: #old.
+	assoc := sim builder buildAssociationKey: sim nilObj value: cls inSpace: #old.
+	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
+	sim method: mth header: 8; resetStack; push: rcvr.
+	self assert: (run value: #bcSendSuperExt) kind equals: #sendSuper.
+
+	"fullClosure: forwarded literal, flag 128 + nc=0, flag 64 + nc=63"
+	sim literals: { fwd }; bytecodeBytes: #[249 0 64]; resetStack.
+	self assert: (run value: #bcPushFullClosure) kind equals: #coldGeneric.
+	cb := sim builder buildCompiledCodeWithHeader: 0 literals: #() inSpace: #old.
+	sim literals: { cb }; bytecodeBytes: #[249 0 192]; resetStack; push: rcvr.
+	self assert: (run value: #bcPushFullClosure) kind equals: #dispatchNext.
+	sim bytecodeBytes: #[249 0 127]; resetStack.
+	63 timesRepeat: [ sim push: (self smi: 1) ].
+	self assert: (run value: #bcPushFullClosure) kind equals: #dispatchNext.
+
+	"8. All remaining Pass 2 JIT helpers & all 34 fused superinstructions"
+	sim mode: #pass2.
+	sim fpTemps at: -40 put: (self smi: 10); at: -48 put: (self smi: 20).
+	sim immI32: -40; resetStack; push: (self smi: 99).
+	self assert: (run value: #bcJitPopStoreTempFp) kind equals: #dispatchNext.
+	self assert: (sim fpTemps at: -40) equals: (self smi: 99).
+	sim resetStack; push: (self smi: 100).
+	self assert: (run value: #bcJitStoreTempFp) kind equals: #dispatchNext.
+	self assert: (sim fpTemps at: -40) equals: (self smi: 100).
+	self assert: sim stackTop equals: (self smi: 100).
+
+	self assert: (run value: #bcJitSendPic0) equals: (LLVMIRContinuation kind: #sendPic arguments: #(0)).
+	self assert: (run value: #bcJitSendPic1) equals: (LLVMIRContinuation kind: #sendPic arguments: #(1)).
+	self assert: (run value: #bcJitSendPic2) equals: (LLVMIRContinuation kind: #sendPic arguments: #(2)).
+	sim bytecodeBytes: #[240 5].
+	self assert: (run value: #bcJitSendPicN) equals: (LLVMIRContinuation kind: #sendPic arguments: #(5)).
+	self assert: (run value: #bcJitSendPicSpecial0) equals: (LLVMIRContinuation kind: #sendPicSpecial arguments: #(0)).
+	self assert: (run value: #bcJitSendPicSpecial1) equals: (LLVMIRContinuation kind: #sendPicSpecial arguments: #(1)).
+	self assert: (run value: #bcJitSendPicSpecial2) equals: (LLVMIRContinuation kind: #sendPicSpecial arguments: #(2)).
+
+	"All 12 bcFused*Jfalse/Jtrue"
+	#(
+		#(#bcFusedLtJfalse 3 5 0) #(#bcFusedGtJfalse 5 3 0)
+		#(#bcFusedLeJfalse 5 5 0) #(#bcFusedGeJfalse 5 5 0)
+		#(#bcFusedEqJfalse 5 5 0) #(#bcFusedNeJfalse 5 6 0)
+		#(#bcFusedLtJtrue  3 5 1) #(#bcFusedGtJtrue  5 3 1)
+		#(#bcFusedLeJtrue  5 5 1) #(#bcFusedGeJtrue  5 5 1)
+		#(#bcFusedEqJtrue  5 5 1) #(#bcFusedNeJtrue  5 6 1)
+	) do: [ :spec |
+		sim resetStack; push: (self smi: spec second); push: (self smi: spec third).
+		self assert: (run value: spec first) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: { spec fourth }) ].
+
+	"All 4 fused identity + jump handlers"
+	#(
+		#(#bcFusedIdentJfalse 0) #(#bcFusedIdentJtrue 1)
+		#(#bcFusedNotIdentJfalse 1) #(#bcFusedNotIdentJtrue 0)
+	) do: [ :spec |
+		sim resetStack; push: rcvr; push: rcvr.
+		self assert: (run value: spec first) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: { spec second }) ].
+
+	"Fused imm/temp compare-branch & nil/dup-nil (including forwarded receiver guard) & pushTempRetTop/SendPic0"
+	sim immI32: (self smi: 5); resetStack; push: (self smi: 6).
+	self assert: (run value: #bcFusedLeImmJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
+	sim immI32: -48; resetStack; push: (self smi: 25).
+	self assert: (run value: #bcFusedLeTempJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
+	sim resetStack; push: (self smi: 20).
+	self assert: (run value: #bcFusedLtTempJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
+
+	sim resetStack; push: sim nilObj.
+	self assert: (run value: #bcFusedIsNilJtrue) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
+	sim resetStack; push: fwd.
+	self assert: (run value: #bcFusedIsNilJtrue) kind equals: #coldGeneric.
+	sim resetStack; push: rcvr.
+	self assert: (run value: #bcFusedDupIsNilJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
+
+	sim immI32: -48.
+	self assert: (run value: #bcFusedPushTempRetTop) equals: (LLVMIRContinuation kind: #returnMethod arguments: { self smi: 20 }).
+	sim resetStack.
+	self assert: (run value: #bcFusedPushTempSendPic0) equals: (LLVMIRContinuation kind: #sendPic arguments: #(0)).
+	self assert: sim stackTop equals: (self smi: 20).
+
+	"Execute every remaining manifest handler not already run in this test so meta-coverage is 126/126"
+	sim mode: #pass1Tos1; receiver: rcvr; immSlot: 0; bytecodeBytes: #[234 0 1 0].
+	sim temps at: 2 put: rcvr.
+	sim literals: { assoc. self smi: 1 }.
+	#(
+		#bcPushIvar #bcPushLitVar #bcPushLit #bcPushTemp #bcPushRcvr
+		#bcPushTrue #bcPushFalse #bcPushNil #bcPushZero #bcPushThisContext #bcDup
+		#bcReturnRcvr #bcReturnTrue #bcReturnFalse #bcReturnNil #bcReturnTop
+		#bcReturnNilBlock #bcReturnTopBlock #bcExtNop
+		#bcSendSub #bcSendBitshift #bcSendBitand #bcSendBitor
+		#bcSendAt #bcSendIdentical #bcSendNotIdentical
+		#bcSendValue0 #bcSendValue1 #bcSendMakePoint #bcSendPointX #bcSendPointY
+		#bcSendSpecial #bcSendLit0 #bcSendLit1 #bcSendLit2
+		#bcJumpShort #bcJumpTrueShort #bcJumpFalseShort
+		#bcPopStoreIvar #bcPopStoreTemp #bcPop
+		#bcExtbJump #bcPushIvarU8 #bcPushNewArray #bcPushIntU8 #bcPushCharU8
+		#bcSendExt #bcJumpU8 #bcJumpTrueU8 #bcJumpFalseU8
+		#bcPushRemoteTemp #bcPopStoreRemoteTemp
+	) do: [ :sel2 |
+		sim resetStack; push: (self smi: 5); push: (self smi: 3); push: (self smi: 2).
+		run value: sel2 ].
+
+	sim mode: #pass2; immI32: -40; immI321: -48.
+	#(
+		#bcJitFlushTos #bcJitColdFallback #bcJitJumpFwd #bcJitJumpBack
+		#bcJitPushSmiImm #bcJitPushTempFp
+		#bcFusedAddImm #bcFusedLtImmJfalse #bcFusedAddTemp #bcFusedSubTemp
+		#bcFusedAdd1TempStore #bcFusedSub1TempStore #bcFusedAddTempsStore
+		#bcFusedIsNilJfalse #bcFusedDupIsNilJtrue #bcFusedPushRcvrSendPic0
+	) do: [ :sel2 |
+		sim resetStack; push: (self smi: 5); push: (self smi: 3).
+		run value: sel2 ].
+	sim immI32: 8; resetStack.
+	run value: #bcFusedPushIvarRetTop.
+
+	self
+		assert: executed
+		equals: ((LLVMIRBytecodes handlerManifest select: [ :e | e isSymbol and: [ e ~~ #spur64IsPointCoord: ] ]) asIdentitySet)
 ]
 
 { #category : 'tests - objects' }
@@ -493,6 +796,111 @@ LLVMIRBytecodeSimulatorTest >> testPushNilAndPushOnePeepholesAcrossModes [
 	self assert: sim stackTop equals: (self smi: 1)
 ]
 
+{ #category : 'tests - coverage' }
+LLVMIRBytecodeSimulatorTest >> testPushesReturnsJumpsStoresAndSends [
+
+	| rcvr assoc fwd ctxObj permObj |
+	rcvr := sim builder buildArray: { self smi: 11. self smi: 22 } inSpace: #new.
+	assoc := sim builder buildAssociationKey: sim nilObj value: (self smi: 77) inSpace: #old.
+	fwd := sim builder buildForwarderWithClassIndex: 0 inSpace: #old.
+	sim receiver: rcvr.
+	sim literals: { assoc. fwd. self smi: 99 }.
+	sim temps at: 1 put: (self smi: 55); at: 2 put: (self smi: 66).
+
+	"Pushes"
+	sim immSlot: 1.
+	self assert: (sim runHandler: #bcPushIvar) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 22).
+
+	sim immSlot: 0.
+	self assert: (sim runHandler: #bcPushLitVar) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 77).
+	sim immSlot: 1.
+	self assert: (sim runHandler: #bcPushLitVar) kind equals: #coldGeneric.
+
+	sim immSlot: 2.
+	self assert: (sim runHandler: #bcPushLit) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 99).
+
+	sim immSlot: 0.
+	self assert: (sim runHandler: #bcPushTemp) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 55).
+
+	self assert: (sim runHandler: #bcPushRcvr) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: rcvr.
+	self assert: (sim runHandler: #bcPushTrue) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: sim trueObj.
+	self assert: (sim runHandler: #bcPushFalse) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: sim falseObj.
+	self assert: (sim runHandler: #bcPushZero) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 0).
+
+	"thisContext married vs unmarried"
+	sim frameHasContext: false.
+	self assert: (sim runHandler: #bcPushThisContext) kind equals: #coldMarryThisContext.
+	ctxObj := sim builder buildObjectWithClassIndex: SPUR_CLASS_CONTEXT_IDX format: 3 slots: #() flags: 0 inSpace: #old.
+	sim frameHasContext: true; frameContext: ctxObj.
+	self assert: (sim runHandler: #bcPushThisContext) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: ctxObj.
+
+	"dup & pop & extNop"
+	sim resetStack; push: (self smi: 12).
+	self assert: (sim runHandler: #bcDup) kind equals: #dispatchNext.
+	self assert: sim stack size equals: 2.
+	self assert: (sim runHandler: #bcPop) kind equals: #dispatchNext.
+	self assert: sim stack size equals: 1.
+	self assert: (sim runHandler: #bcExtNop) kind equals: #dispatchNext.
+
+	"Returns"
+	self assert: (sim runHandler: #bcReturnRcvr) equals: (LLVMIRContinuation kind: #returnMethod arguments: { rcvr }).
+	self assert: (sim runHandler: #bcReturnTrue) equals: (LLVMIRContinuation kind: #returnMethod arguments: { sim trueObj }).
+	self assert: (sim runHandler: #bcReturnFalse) equals: (LLVMIRContinuation kind: #returnMethod arguments: { sim falseObj }).
+	self assert: (sim runHandler: #bcReturnNil) equals: (LLVMIRContinuation kind: #returnMethod arguments: { sim nilObj }).
+	self assert: (sim runHandler: #bcReturnTop) equals: (LLVMIRContinuation kind: #returnMethod arguments: { self smi: 12 }).
+	self assert: (sim runHandler: #bcReturnNilBlock) equals: (LLVMIRContinuation kind: #returnBlock arguments: { sim nilObj }).
+	self assert: (sim runHandler: #bcReturnTopBlock) equals: (LLVMIRContinuation kind: #returnBlock arguments: { self smi: 12 }).
+
+	"Jumps"
+	sim immSlot: 4.
+	self assert: (sim runHandler: #bcJumpShort) equals: (LLVMIRContinuation kind: #branchRel arguments: #(5 1)).
+	self assert: (sim runHandler: #bcJumpTrueShort) equals: (LLVMIRContinuation kind: #branchIfTrue arguments: { self smi: 12. 5. 1 }).
+	self assert: (sim runHandler: #bcJumpFalseShort) equals: (LLVMIRContinuation kind: #branchIfFalse arguments: { self smi: 12. 5. 1 }).
+	sim bytecodeBytes: #[242 20].
+	self assert: (sim runHandler: #bcJumpU8) equals: (LLVMIRContinuation kind: #branchRel arguments: #(20 2)).
+	self assert: (sim runHandler: #bcJumpTrueU8) equals: (LLVMIRContinuation kind: #branchIfTrue arguments: { self smi: 12. 20. 2 }).
+	self assert: (sim runHandler: #bcJumpFalseU8) equals: (LLVMIRContinuation kind: #branchIfFalse arguments: { self smi: 12. 20. 2 }).
+
+	"Stores & PermSpace write barrier"
+	sim immSlot: 0; resetStack; push: (self smi: 33).
+	self assert: (sim runHandler: #bcPopStoreIvar) kind equals: #dispatchNext.
+	self assert: (sim memory ldq: rcvr off: 8) equals: (self smi: 33).
+
+	permObj := sim builder buildArray: { sim nilObj } inSpace: #perm.
+	sim receiver: permObj; immSlot: 0; resetStack; push: rcvr.
+	self assert: (sim runHandler: #bcPopStoreIvar) kind equals: #coldGeneric.
+
+	sim receiver: rcvr; immSlot: 1; resetStack; push: (self smi: 88).
+	self assert: (sim runHandler: #bcPopStoreTemp) kind equals: #dispatchNext.
+	self assert: (sim temps at: 2) equals: (self smi: 88).
+
+	"Sends & u8 pushes"
+	self assert: (sim runHandler: #bcSendValue0) equals: (LLVMIRContinuation kind: #sendClosureValue arguments: #(0 1)).
+	self assert: (sim runHandler: #bcSendValue1) equals: (LLVMIRContinuation kind: #sendClosureValue arguments: #(1 1)).
+	sim immSlot: 2.
+	self assert: (sim runHandler: #bcSendLit0) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 0. 1 }).
+	self assert: (sim runHandler: #bcSendLit1) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 1. 1 }).
+	self assert: (sim runHandler: #bcSendLit2) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 2. 1 }).
+	sim immSlot: 16.
+	self assert: (sim runHandler: #bcSendSpecial) equals: (LLVMIRContinuation kind: #sendSelector arguments: { sim specialSelectorAt: 16. 1. 1 }).
+	sim bytecodeBytes: #[240 19]. "lit 2, nargs 3"
+	self assert: (sim runHandler: #bcSendExt) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 3. 2 }).
+	sim bytecodeBytes: #[236 65].
+	self assert: (sim runHandler: #bcPushIntU8) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (self smi: 65).
+	self assert: (sim runHandler: #bcPushCharU8) kind equals: #dispatchNext.
+	self assert: sim stackTop equals: (sim charFrom: 65)
+]
+
 { #category : 'tests - extended' }
 LLVMIRBytecodeSimulatorTest >> testRemoteTempsAndExtbJumpAndContextIvar [
 
@@ -616,412 +1024,4 @@ LLVMIRBytecodeSimulatorTest >> testSmallIntegerArithOverflowAndDivMod [
 	sim resetStack; push: (self smi: big1); push: (self smi: big2).
 	self assert: (sim runHandler: #bcSendIntdiv) kind equals: #dispatchNext.
 	self assert: sim stackTop equals: (self smi: (big1 // big2))
-]
-
-{ #category : 'tests - coverage' }
-LLVMIRBytecodeSimulatorTest >> testPushesReturnsJumpsStoresAndSends [
-
-	| rcvr assoc fwd ctxObj permObj |
-	rcvr := sim builder buildArray: { self smi: 11. self smi: 22 } inSpace: #new.
-	assoc := sim builder buildAssociationKey: sim nilObj value: (self smi: 77) inSpace: #old.
-	fwd := sim builder buildForwarderWithClassIndex: 0 inSpace: #old.
-	sim receiver: rcvr.
-	sim literals: { assoc. fwd. self smi: 99 }.
-	sim temps at: 1 put: (self smi: 55); at: 2 put: (self smi: 66).
-
-	"Pushes"
-	sim immSlot: 1.
-	self assert: (sim runHandler: #bcPushIvar) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 22).
-
-	sim immSlot: 0.
-	self assert: (sim runHandler: #bcPushLitVar) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 77).
-	sim immSlot: 1.
-	self assert: (sim runHandler: #bcPushLitVar) kind equals: #coldGeneric.
-
-	sim immSlot: 2.
-	self assert: (sim runHandler: #bcPushLit) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 99).
-
-	sim immSlot: 0.
-	self assert: (sim runHandler: #bcPushTemp) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 55).
-
-	self assert: (sim runHandler: #bcPushRcvr) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: rcvr.
-	self assert: (sim runHandler: #bcPushTrue) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: sim trueObj.
-	self assert: (sim runHandler: #bcPushFalse) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: sim falseObj.
-	self assert: (sim runHandler: #bcPushZero) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 0).
-
-	"thisContext married vs unmarried"
-	sim frameHasContext: false.
-	self assert: (sim runHandler: #bcPushThisContext) kind equals: #coldMarryThisContext.
-	ctxObj := sim builder buildObjectWithClassIndex: SPUR_CLASS_CONTEXT_IDX format: 3 slots: #() flags: 0 inSpace: #old.
-	sim frameHasContext: true; frameContext: ctxObj.
-	self assert: (sim runHandler: #bcPushThisContext) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: ctxObj.
-
-	"dup & pop & extNop"
-	sim resetStack; push: (self smi: 12).
-	self assert: (sim runHandler: #bcDup) kind equals: #dispatchNext.
-	self assert: sim stack size equals: 2.
-	self assert: (sim runHandler: #bcPop) kind equals: #dispatchNext.
-	self assert: sim stack size equals: 1.
-	self assert: (sim runHandler: #bcExtNop) kind equals: #dispatchNext.
-
-	"Returns"
-	self assert: (sim runHandler: #bcReturnRcvr) equals: (LLVMIRContinuation kind: #returnMethod arguments: { rcvr }).
-	self assert: (sim runHandler: #bcReturnTrue) equals: (LLVMIRContinuation kind: #returnMethod arguments: { sim trueObj }).
-	self assert: (sim runHandler: #bcReturnFalse) equals: (LLVMIRContinuation kind: #returnMethod arguments: { sim falseObj }).
-	self assert: (sim runHandler: #bcReturnNil) equals: (LLVMIRContinuation kind: #returnMethod arguments: { sim nilObj }).
-	self assert: (sim runHandler: #bcReturnTop) equals: (LLVMIRContinuation kind: #returnMethod arguments: { self smi: 12 }).
-	self assert: (sim runHandler: #bcReturnNilBlock) equals: (LLVMIRContinuation kind: #returnBlock arguments: { sim nilObj }).
-	self assert: (sim runHandler: #bcReturnTopBlock) equals: (LLVMIRContinuation kind: #returnBlock arguments: { self smi: 12 }).
-
-	"Jumps"
-	sim immSlot: 4.
-	self assert: (sim runHandler: #bcJumpShort) equals: (LLVMIRContinuation kind: #branchRel arguments: #(5 1)).
-	self assert: (sim runHandler: #bcJumpTrueShort) equals: (LLVMIRContinuation kind: #branchIfTrue arguments: { self smi: 12. 5. 1 }).
-	self assert: (sim runHandler: #bcJumpFalseShort) equals: (LLVMIRContinuation kind: #branchIfFalse arguments: { self smi: 12. 5. 1 }).
-	sim bytecodeBytes: #[242 20].
-	self assert: (sim runHandler: #bcJumpU8) equals: (LLVMIRContinuation kind: #branchRel arguments: #(20 2)).
-	self assert: (sim runHandler: #bcJumpTrueU8) equals: (LLVMIRContinuation kind: #branchIfTrue arguments: { self smi: 12. 20. 2 }).
-	self assert: (sim runHandler: #bcJumpFalseU8) equals: (LLVMIRContinuation kind: #branchIfFalse arguments: { self smi: 12. 20. 2 }).
-
-	"Stores & PermSpace write barrier"
-	sim immSlot: 0; resetStack; push: (self smi: 33).
-	self assert: (sim runHandler: #bcPopStoreIvar) kind equals: #dispatchNext.
-	self assert: (sim memory ldq: rcvr off: 8) equals: (self smi: 33).
-
-	permObj := sim builder buildArray: { sim nilObj } inSpace: #perm.
-	sim receiver: permObj; immSlot: 0; resetStack; push: rcvr.
-	self assert: (sim runHandler: #bcPopStoreIvar) kind equals: #coldGeneric.
-
-	sim receiver: rcvr; immSlot: 1; resetStack; push: (self smi: 88).
-	self assert: (sim runHandler: #bcPopStoreTemp) kind equals: #dispatchNext.
-	self assert: (sim temps at: 2) equals: (self smi: 88).
-
-	"Sends & u8 pushes"
-	self assert: (sim runHandler: #bcSendValue0) equals: (LLVMIRContinuation kind: #sendClosureValue arguments: #(0 1)).
-	self assert: (sim runHandler: #bcSendValue1) equals: (LLVMIRContinuation kind: #sendClosureValue arguments: #(1 1)).
-	sim immSlot: 2.
-	self assert: (sim runHandler: #bcSendLit0) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 0. 1 }).
-	self assert: (sim runHandler: #bcSendLit1) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 1. 1 }).
-	self assert: (sim runHandler: #bcSendLit2) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 2. 1 }).
-	sim immSlot: 16.
-	self assert: (sim runHandler: #bcSendSpecial) equals: (LLVMIRContinuation kind: #sendSelector arguments: { sim specialSelectorAt: 16. 1. 1 }).
-	sim bytecodeBytes: #[240 19]. "lit 2, nargs 3"
-	self assert: (sim runHandler: #bcSendExt) equals: (LLVMIRContinuation kind: #sendSelector arguments: { self smi: 99. 3. 2 }).
-	sim bytecodeBytes: #[236 65].
-	self assert: (sim runHandler: #bcPushIntU8) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 65).
-	self assert: (sim runHandler: #bcPushCharU8) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (sim charFrom: 65)
-]
-
-{ #category : 'tests - coverage' }
-LLVMIRBytecodeSimulatorTest >> testAll126ManifestHandlersAndEdgeCaseGuards [
-	"Comprehensive coverage test: executes every single remaining handler & edge-case
-	 guard and asserts that all 126 manifest handlers run cleanly in Pharo simulation."
-
-	| executed run rcvr assoc ctxObj fwd ba str arr sel supCls cls mth cb minSmi roots highCls |
-	executed := IdentitySet new.
-	run := [ :selector |
-		executed add: selector.
-		sim runHandler: selector ].
-
-	"1. All 6 bcSend* comparisons + mixed SmallInt/Float coldArithMixed"
-	#(
-		#(#bcSendLt 3 5 1)
-		#(#bcSendGt 5 3 1)
-		#(#bcSendLe 5 5 1)
-		#(#bcSendGe 5 5 1)
-		#(#bcSendEq 5 5 1)
-		#(#bcSendNe 5 6 1)
-	) do: [ :spec |
-		sim resetStack; push: (self smi: spec second); push: (self smi: spec third).
-		self assert: (run value: spec first) equals: (LLVMIRContinuation kind: #cmpBranchOrPush arguments: { spec fourth. 1 }) ].
-
-	sim resetStack; push: (self smi: 3); push: (self sfloat: 3.0).
-	self assert: (run value: #bcSendAdd) kind equals: #coldArithMixed.
-	sim resetStack; push: (self sfloat: 1.0); push: (self sfloat: -1.0).
-	self assert: (run value: #bcSendAdd) kind equals: #dispatchNext.
-	self assert: (sim spur64SfloatVal: sim stackTop) equals: 0.0.
-	sim resetStack; push: (self sfloat: (2.0 raisedTo: -100)); push: (self sfloat: (2.0 raisedTo: -100)).
-	self assert: (run value: #bcSendMul) kind equals: #coldFloatBox.
-
-	"2. Mul int32 boundary (rv = 2^31, av = 1 must go cold even though product fits in 61-bit SmallInt)"
-	sim resetStack; push: (self smi: (1 bitShift: 31)); push: (self smi: 1).
-	self assert: (run value: #bcSendMul) kind equals: #coldGeneric.
-
-	"3. Div/Mod/Intdiv with r = 0 (0/3=0 fast), r < 0 (cold), a = 0 (cold), and exact 2^32 - 1 vs 2^32 threshold"
-	sim resetStack; push: (self smi: 0); push: (self smi: 3).
-	self assert: (run value: #bcSendDiv) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 0).
-	sim resetStack; push: (self smi: -6); push: (self smi: 3).
-	self assert: (run value: #bcSendDiv) kind equals: #coldGeneric.
-	sim resetStack; push: (self smi: 10); push: (self smi: 0).
-	self assert: (run value: #bcSendDiv) kind equals: #coldGeneric.
-	sim resetStack; push: (self smi: 10); push: (self smi: 0).
-	self assert: (run value: #bcSendMod) kind equals: #coldGeneric.
-	sim resetStack; push: (self smi: -10); push: (self smi: 3).
-	self assert: (run value: #bcSendIntdiv) kind equals: #coldGeneric.
-	sim resetStack; push: (self smi: (1 bitShift: 32) - 1); push: (self smi: 3).
-	self assert: (run value: #bcSendIntdiv) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: (((1 bitShift: 32) - 1) // 3)).
-	sim resetStack; push: (self smi: (1 bitShift: 32)); push: (self smi: 3).
-	self assert: (run value: #bcSendIntdiv) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: ((1 bitShift: 32) // 3)).
-
-	"4. PushOne #pass1Tos0 and minVal - 1 overflow"
-	sim mode: #pass1Tos0; resetStack; push: (self smi: 10); bytecodeBytes: #[79 96].
-	self assert: (run value: #bcPushOne) equals: (LLVMIRContinuation kind: #dispatchNext arguments: #(1)).
-	minSmi := (1 bitShift: 60) negated.
-	sim mode: #pass1Tos1; resetStack; push: (self smi: minSmi); bytecodeBytes: #[79 97].
-	self assert: (run value: #bcPushOne) equals: (LLVMIRContinuation kind: #dispatchNext arguments: #(1)).
-
-	"5. Extended u8 pushes & stores + Context ivar store guards + storeRemoteTemp"
-	rcvr := sim builder buildArray: { self smi: 1. self smi: 2 } inSpace: #new.
-	assoc := sim builder buildAssociationKey: sim nilObj value: (self smi: 44) inSpace: #old.
-	ctxObj := sim builder buildObjectWithClassIndex: SPUR_CLASS_CONTEXT_IDX format: 3 slots: { self smi: 1. self smi: 2. self smi: 3. self smi: 4 } flags: 0 inSpace: #old.
-	sim receiver: rcvr; literals: { assoc. self smi: 55 }.
-	sim temps at: 1 put: rcvr.
-	sim bytecodeBytes: #[227 0].
-	self assert: (run value: #bcPushLitVarU8) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 44).
-	sim bytecodeBytes: #[228 1].
-	self assert: (run value: #bcPushLitU8) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: (self smi: 55).
-	sim bytecodeBytes: #[229 0].
-	self assert: (run value: #bcPushTempU8) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: rcvr.
-
-	sim resetStack; push: (self smi: 12); bytecodeBytes: #[245 0].
-	self assert: (run value: #bcPopStoreIvarU8) kind equals: #dispatchNext.
-	self assert: (sim memory ldq: rcvr off: 8) equals: (self smi: 12).
-	sim resetStack; push: (self smi: 13); bytecodeBytes: #[246 1].
-	self assert: (run value: #bcStoreIvarU8) kind equals: #dispatchNext.
-	self assert: (sim memory ldq: rcvr off: 16) equals: (self smi: 13).
-	self assert: sim stackTop equals: (self smi: 13).
-	sim receiver: ctxObj; resetStack; push: (self smi: 9); bytecodeBytes: #[245 0].
-	self assert: (run value: #bcPopStoreIvarU8) kind equals: #coldGeneric.
-	self assert: (run value: #bcStoreIvarU8) kind equals: #coldGeneric.
-
-	sim receiver: rcvr; resetStack; push: (self smi: 70); bytecodeBytes: #[247 2].
-	self assert: (run value: #bcPopStoreTempU8) kind equals: #dispatchNext.
-	self assert: (sim temps at: 3) equals: (self smi: 70).
-	sim resetStack; push: (self smi: 71); bytecodeBytes: #[248 2].
-	self assert: (run value: #bcStoreTempU8) kind equals: #dispatchNext.
-	self assert: (sim temps at: 3) equals: (self smi: 71).
-	self assert: sim stackTop equals: (self smi: 71).
-
-	sim resetStack; push: (self smi: 81); bytecodeBytes: #[252 1 0].
-	self assert: (run value: #bcStoreRemoteTemp) kind equals: #dispatchNext.
-	self assert: (sim memory ldq: rcvr off: 16) equals: (self smi: 81).
-	self assert: sim stackTop equals: (self smi: 81).
-
-	"6. at:put: edge guards + AtCache 252+4 overlap (513th word) + size bad-format + class >= 1024"
-	ba := sim builder buildByteArray: #[1 2] inSpace: #new.
-	sim installAtCacheFor: ba size: 2 fmt: 16 fixedFields: 0 isPut: 1.
-	sim resetStack; push: ba; push: (self smi: 1); push: (self smi: -1).
-	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
-	sim resetStack; push: ba; push: (self smi: 3); push: (self smi: 1).
-	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
-	sim resetStack; push: (self smi: 5); push: (self smi: 1); push: (self smi: 2).
-	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
-	sim resetStack; push: ba; push: sim nilObj; push: (self smi: 2).
-	self assert: (run value: #bcSendAtPut) kind equals: #sendSelector.
-
-	str := sim builder buildByteString: 'ab' inSpace: #new.
-	sim installAtCacheFor: str size: 2 fmt: 48 fixedFields: 0 isPut: 1.
-	sim resetStack; push: str; push: (self smi: 1); push: (sim charFrom: 300).
-	self assert: (run value: #bcSendAtPut) kind equals: #coldGeneric.
-
-	"Force AtCache index 252 (rcvr with ((rcvr>>1)&252) == 252 -> rcvr = ...0x1F8) to exercise word 513"
-	arr := 16r001201F8.
-	sim memory stq: arr off: 0 val: ((2 bitShift: SPUR_NUM_SLOTS_SHIFT) bitOr: ((2 bitShift: SPUR_FORMAT_SHIFT) bitOr: SPUR_CLASS_ARRAY_IDX)).
-	sim installAtCacheFor: arr size: 2 fmt: 2 fixedFields: 0 isPut: 1.
-	sim resetStack; push: arr; push: (self smi: 1); push: (self smi: 99).
-	self assert: (run value: #bcSendAtPut) kind equals: #dispatchNext.
-
-	"size on ByteString with format < 16 -> coldGeneric"
-	sim resetStack; push: (sim builder buildObjectWithClassIndex: SPUR_CLASS_BYTESTRING_IDX format: 1 slots: #() flags: 0 inSpace: #old).
-	self assert: (run value: #bcSendSize) kind equals: #coldGeneric.
-
-	"class on Character, SmallFloat, and classIndex = 1025 (2nd class table page)"
-	highCls := sim builder buildArray: #() inSpace: #old.
-	roots := sim builder buildHiddenRootsWithClassMap: (Dictionary new
-		at: SPUR_CHAR_TAG put: highCls;
-		at: SPUR_SFLOAT_TAG put: highCls;
-		at: 1025 put: highCls;
-		yourself).
-	sim hiddenRootsObj: roots.
-	sim resetStack; push: (sim charFrom: 65).
-	self assert: (run value: #bcSendClass) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: highCls.
-	sim resetStack; push: (self sfloat: 1.25).
-	self assert: (run value: #bcSendClass) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: highCls.
-	sim resetStack; push: (sim builder buildObjectWithClassIndex: 1025 format: 0 slots: #() flags: 0 inSpace: #old).
-	self assert: (run value: #bcSendClass) kind equals: #dispatchNext.
-	self assert: sim stackTop equals: highCls.
-
-	"7. Remaining super-send guards + fullClosure nc=0/63 & forwarded literal"
-	sel := sim builder buildByteString: 'm' inSpace: #old.
-	fwd := sim builder buildForwarderWithClassIndex: SPUR_FWD_PUN inSpace: #old.
-	sim literals: { sel }.
-	sim bytecodeBytes: #[241 0].
-	"non-ptr last literal"
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { self smi: 1 } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"forwarded last literal"
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { fwd } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"last literal format > 5"
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { ba } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"last literal slots < 2"
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { sim builder buildArray: { sim nilObj } inSpace: #old } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"nil class in assoc"
-	assoc := sim builder buildAssociationKey: sim nilObj value: sim nilObj inSpace: #old.
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"forwarded class in assoc"
-	assoc := sim builder buildAssociationKey: sim nilObj value: fwd inSpace: #old.
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"forwarded superclass"
-	cls := sim builder buildClassWithSuperclass: fwd identityHash: 12 inSpace: #old.
-	assoc := sim builder buildAssociationKey: sim nilObj value: cls inSpace: #old.
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #coldGeneric.
-	"valid 0-arg super send"
-	supCls := sim builder buildClassWithSuperclass: sim nilObj identityHash: 11 inSpace: #old.
-	cls := sim builder buildClassWithSuperclass: supCls identityHash: 12 inSpace: #old.
-	assoc := sim builder buildAssociationKey: sim nilObj value: cls inSpace: #old.
-	mth := sim builder buildCompiledCodeWithHeader: 8 literals: { assoc } inSpace: #old.
-	sim method: mth header: 8; resetStack; push: rcvr.
-	self assert: (run value: #bcSendSuperExt) kind equals: #sendSuper.
-
-	"fullClosure: forwarded literal, flag 128 + nc=0, flag 64 + nc=63"
-	sim literals: { fwd }; bytecodeBytes: #[249 0 64]; resetStack.
-	self assert: (run value: #bcPushFullClosure) kind equals: #coldGeneric.
-	cb := sim builder buildCompiledCodeWithHeader: 0 literals: #() inSpace: #old.
-	sim literals: { cb }; bytecodeBytes: #[249 0 192]; resetStack; push: rcvr.
-	self assert: (run value: #bcPushFullClosure) kind equals: #dispatchNext.
-	sim bytecodeBytes: #[249 0 127]; resetStack.
-	63 timesRepeat: [ sim push: (self smi: 1) ].
-	self assert: (run value: #bcPushFullClosure) kind equals: #dispatchNext.
-
-	"8. All remaining Pass 2 JIT helpers & all 34 fused superinstructions"
-	sim mode: #pass2.
-	sim fpTemps at: -40 put: (self smi: 10); at: -48 put: (self smi: 20).
-	sim immI32: -40; resetStack; push: (self smi: 99).
-	self assert: (run value: #bcJitPopStoreTempFp) kind equals: #dispatchNext.
-	self assert: (sim fpTemps at: -40) equals: (self smi: 99).
-	sim resetStack; push: (self smi: 100).
-	self assert: (run value: #bcJitStoreTempFp) kind equals: #dispatchNext.
-	self assert: (sim fpTemps at: -40) equals: (self smi: 100).
-	self assert: sim stackTop equals: (self smi: 100).
-
-	self assert: (run value: #bcJitSendPic0) equals: (LLVMIRContinuation kind: #sendPic arguments: #(0)).
-	self assert: (run value: #bcJitSendPic1) equals: (LLVMIRContinuation kind: #sendPic arguments: #(1)).
-	self assert: (run value: #bcJitSendPic2) equals: (LLVMIRContinuation kind: #sendPic arguments: #(2)).
-	sim bytecodeBytes: #[240 5].
-	self assert: (run value: #bcJitSendPicN) equals: (LLVMIRContinuation kind: #sendPic arguments: #(5)).
-	self assert: (run value: #bcJitSendPicSpecial0) equals: (LLVMIRContinuation kind: #sendPicSpecial arguments: #(0)).
-	self assert: (run value: #bcJitSendPicSpecial1) equals: (LLVMIRContinuation kind: #sendPicSpecial arguments: #(1)).
-	self assert: (run value: #bcJitSendPicSpecial2) equals: (LLVMIRContinuation kind: #sendPicSpecial arguments: #(2)).
-
-	"All 12 bcFused*Jfalse/Jtrue"
-	#(
-		#(#bcFusedLtJfalse 3 5 0) #(#bcFusedGtJfalse 5 3 0)
-		#(#bcFusedLeJfalse 5 5 0) #(#bcFusedGeJfalse 5 5 0)
-		#(#bcFusedEqJfalse 5 5 0) #(#bcFusedNeJfalse 5 6 0)
-		#(#bcFusedLtJtrue  3 5 1) #(#bcFusedGtJtrue  5 3 1)
-		#(#bcFusedLeJtrue  5 5 1) #(#bcFusedGeJtrue  5 5 1)
-		#(#bcFusedEqJtrue  5 5 1) #(#bcFusedNeJtrue  5 6 1)
-	) do: [ :spec |
-		sim resetStack; push: (self smi: spec second); push: (self smi: spec third).
-		self assert: (run value: spec first) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: { spec fourth }) ].
-
-	"All 4 fused identity + jump handlers"
-	#(
-		#(#bcFusedIdentJfalse 0) #(#bcFusedIdentJtrue 1)
-		#(#bcFusedNotIdentJfalse 1) #(#bcFusedNotIdentJtrue 0)
-	) do: [ :spec |
-		sim resetStack; push: rcvr; push: rcvr.
-		self assert: (run value: spec first) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: { spec second }) ].
-
-	"Fused imm/temp compare-branch & nil/dup-nil (including forwarded receiver guard) & pushTempRetTop/SendPic0"
-	sim immI32: (self smi: 5); resetStack; push: (self smi: 6).
-	self assert: (run value: #bcFusedLeImmJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
-	sim immI32: -48; resetStack; push: (self smi: 25).
-	self assert: (run value: #bcFusedLeTempJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
-	sim resetStack; push: (self smi: 20).
-	self assert: (run value: #bcFusedLtTempJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
-
-	sim resetStack; push: sim nilObj.
-	self assert: (run value: #bcFusedIsNilJtrue) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
-	sim resetStack; push: fwd.
-	self assert: (run value: #bcFusedIsNilJtrue) kind equals: #coldGeneric.
-	sim resetStack; push: rcvr.
-	self assert: (run value: #bcFusedDupIsNilJfalse) equals: (LLVMIRContinuation kind: #branchCondI1 arguments: #(1)).
-
-	sim immI32: -48.
-	self assert: (run value: #bcFusedPushTempRetTop) equals: (LLVMIRContinuation kind: #returnMethod arguments: { self smi: 20 }).
-	sim resetStack.
-	self assert: (run value: #bcFusedPushTempSendPic0) equals: (LLVMIRContinuation kind: #sendPic arguments: #(0)).
-	self assert: sim stackTop equals: (self smi: 20).
-
-	"Execute every remaining manifest handler not already run in this test so meta-coverage is 126/126"
-	sim mode: #pass1Tos1; receiver: rcvr; immSlot: 0; bytecodeBytes: #[234 0 1 0].
-	sim temps at: 2 put: rcvr.
-	sim literals: { assoc. self smi: 1 }.
-	#(
-		#bcPushIvar #bcPushLitVar #bcPushLit #bcPushTemp #bcPushRcvr
-		#bcPushTrue #bcPushFalse #bcPushNil #bcPushZero #bcPushThisContext #bcDup
-		#bcReturnRcvr #bcReturnTrue #bcReturnFalse #bcReturnNil #bcReturnTop
-		#bcReturnNilBlock #bcReturnTopBlock #bcExtNop
-		#bcSendSub #bcSendBitshift #bcSendBitand #bcSendBitor
-		#bcSendAt #bcSendIdentical #bcSendNotIdentical
-		#bcSendValue0 #bcSendValue1 #bcSendMakePoint #bcSendPointX #bcSendPointY
-		#bcSendSpecial #bcSendLit0 #bcSendLit1 #bcSendLit2
-		#bcJumpShort #bcJumpTrueShort #bcJumpFalseShort
-		#bcPopStoreIvar #bcPopStoreTemp #bcPop
-		#bcExtbJump #bcPushIvarU8 #bcPushNewArray #bcPushIntU8 #bcPushCharU8
-		#bcSendExt #bcJumpU8 #bcJumpTrueU8 #bcJumpFalseU8
-		#bcPushRemoteTemp #bcPopStoreRemoteTemp
-	) do: [ :sel2 |
-		sim resetStack; push: (self smi: 5); push: (self smi: 3); push: (self smi: 2).
-		run value: sel2 ].
-
-	sim mode: #pass2; immI32: -40; immI321: -48.
-	#(
-		#bcJitFlushTos #bcJitColdFallback #bcJitJumpFwd #bcJitJumpBack
-		#bcJitPushSmiImm #bcJitPushTempFp
-		#bcFusedAddImm #bcFusedLtImmJfalse #bcFusedAddTemp #bcFusedSubTemp
-		#bcFusedAdd1TempStore #bcFusedSub1TempStore #bcFusedAddTempsStore
-		#bcFusedIsNilJfalse #bcFusedDupIsNilJtrue #bcFusedPushRcvrSendPic0
-	) do: [ :sel2 |
-		sim resetStack; push: (self smi: 5); push: (self smi: 3).
-		run value: sel2 ].
-	sim immI32: 8; resetStack.
-	run value: #bcFusedPushIvarRetTop.
-
-	self
-		assert: executed
-		equals: ((LLVMIRBytecodes handlerManifest select: [ :e | e isSymbol and: [ e ~~ #spur64IsPointCoord: ] ]) asIdentitySet)
 ]

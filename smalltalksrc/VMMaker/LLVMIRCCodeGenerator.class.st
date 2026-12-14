@@ -235,6 +235,16 @@ LLVMIRCCodeGenerator >> expandTemplates [
 ]
 
 { #category : 'CAST translation' }
+LLVMIRCCodeGenerator >> generateCASTAShr: tast [
+
+	self checkSigned64BitNode: tast arguments first in: self currentMethod.
+	^ CBinaryOperatorNode
+		  operator: #>>
+		  left: (tast arguments first asCASTExpressionIn: self)
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
 LLVMIRCCodeGenerator >> generateCASTAddOverflow: tast [
 
 	^ CCallNode
@@ -243,16 +253,6 @@ LLVMIRCCodeGenerator >> generateCASTAddOverflow: tast [
 			  (tast arguments first asCASTExpressionIn: self).
 			  (tast arguments second asCASTExpressionIn: self).
 			  (tast arguments third asCASTExpressionIn: self) }
-]
-
-{ #category : 'CAST translation' }
-LLVMIRCCodeGenerator >> generateCASTAShr: tast [
-
-	self checkSigned64BitNode: tast arguments first in: self currentMethod.
-	^ CBinaryOperatorNode
-		  operator: #>>
-		  left: (tast arguments first asCASTExpressionIn: self)
-		  right: (tast arguments second asCASTExpressionIn: self)
 ]
 
 { #category : 'CAST translation' }
@@ -351,14 +351,6 @@ LLVMIRCCodeGenerator >> generateCASTFDiv: tast [
 ]
 
 { #category : 'CAST translation' }
-LLVMIRCCodeGenerator >> generateCASTLikely: tast [
-
-	^ CCallNode
-		  identifier: (CIdentifierNode name: 'LIKELY')
-		  arguments: { (tast arguments first asCASTExpressionIn: self) }
-]
-
-{ #category : 'CAST translation' }
 LLVMIRCCodeGenerator >> generateCASTLShr: tast [
 
 	self
@@ -369,6 +361,14 @@ LLVMIRCCodeGenerator >> generateCASTLShr: tast [
 		  operator: #>>
 		  left: (tast arguments first asCASTExpressionIn: self)
 		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
+LLVMIRCCodeGenerator >> generateCASTLikely: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'LIKELY')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
 ]
 
 { #category : 'CAST translation' }
@@ -565,18 +565,18 @@ LLVMIRCCodeGenerator >> is64BitIntegralVariable: node typeInto: aBlock [
 				  true ] ] ]
 ]
 
-{ #category : 'C translation support' }
-LLVMIRCCodeGenerator >> isNonArgumentImplicitReceiverVariableName: aString [
-
-	^ false
-]
-
 { #category : 'inlining' }
 LLVMIRCCodeGenerator >> isIntegralCType: aCType [
 
 	(#('Oop' 'UOop' 'int64_t' 'uint64_t' 'int32_t' 'uint32_t' 'int16_t' 'uint16_t' 'int8_t' 'uint8_t')
 		includes: aCType asString) ifTrue: [ ^ true ].
 	^ super isIntegralCType: aCType
+]
+
+{ #category : 'C translation support' }
+LLVMIRCCodeGenerator >> isNonArgumentImplicitReceiverVariableName: aString [
+
+	^ false
 ]
 
 { #category : 'template expansion' }
@@ -710,31 +710,14 @@ LLVMIRCCodeGenerator >> stripAddressOfPutBlocks [
 					receiver: node receiver
 					arguments: { targetVar }) ] ].
 		map isEmpty ifFalse: [
+			| liveVars |
 			m parseTree: (m parseTree replaceNodesIn: map).
+			liveVars := Set new.
+			m parseTree nodesDo: [ :node |
+				node isVariable ifTrue: [ liveVars add: node name ] ].
 			removedBlockArgs do: [ :argName |
-				m locals remove: argName ifAbsent: [ ] ] ] ]
-]
-
-{ #category : 'verification' }
-LLVMIRCCodeGenerator >> verifyManifestBijection [
-	"Verify handlerManifest has zero duplicate selectors and matches the exact
-	 set of <llvmirHandler:> + <llvmirStaticInline:> methods 1-to-1."
-
-	| manifestSyms manifestSet declaredSet missing extra |
-	manifestSyms := sourceClass handlerManifest select: [ :e | e isSymbol ].
-	manifestSet := manifestSyms asIdentitySet.
-	manifestSyms size = manifestSet size ifFalse: [
-		self error: 'Duplicate selector in LLVMIRBytecodes class>>handlerManifest' ].
-	declaredSet := IdentitySet new
-		addAll: handlerSelectors;
-		addAll: staticInlineSelectors;
-		yourself.
-	missing := declaredSet difference: manifestSet.
-	extra := manifestSet difference: declaredSet.
-	missing isEmpty ifFalse: [
-		self error: 'Declared handlers missing from handlerManifest: ' , missing asArray printString ].
-	extra isEmpty ifFalse: [
-		self error: 'handlerManifest entries without <llvmirHandler:>/<llvmirStaticInline:> pragma: ' , extra asArray printString ]
+				((liveVars includes: argName) or: [ m declarations includesKey: argName ]) ifFalse: [
+					m locals remove: argName ifAbsent: [ ] ] ] ] ]
 ]
 
 { #category : 'type inference' }
@@ -762,6 +745,28 @@ LLVMIRCCodeGenerator >> verifyAllMethodsAndLocalsTyped [
 		m locals do: [ :v |
 			(m declarations includesKey: v) ifFalse: [
 				self error: 'Local `' , v , '` missing <var:type:> in ' , m selector asString ] ] ]
+]
+
+{ #category : 'verification' }
+LLVMIRCCodeGenerator >> verifyManifestBijection [
+	"Verify handlerManifest has zero duplicate selectors and matches the exact
+	 set of <llvmirHandler:> + <llvmirStaticInline:> methods 1-to-1."
+
+	| manifestSyms manifestSet declaredSet missing extra |
+	manifestSyms := sourceClass handlerManifest select: [ :e | e isSymbol ].
+	manifestSet := manifestSyms asIdentitySet.
+	manifestSyms size = manifestSet size ifFalse: [
+		self error: 'Duplicate selector in LLVMIRBytecodes class>>handlerManifest' ].
+	declaredSet := IdentitySet new
+		addAll: handlerSelectors;
+		addAll: staticInlineSelectors;
+		yourself.
+	missing := declaredSet difference: manifestSet.
+	extra := manifestSet difference: declaredSet.
+	missing isEmpty ifFalse: [
+		self error: 'Declared handlers missing from handlerManifest: ' , missing asArray printString ].
+	extra isEmpty ifFalse: [
+		self error: 'handlerManifest entries without <llvmirHandler:>/<llvmirStaticInline:> pragma: ' , extra asArray printString ]
 ]
 
 { #category : 'verification' }

@@ -228,6 +228,13 @@ LLVMIRBytecodes >> bcDup [
 	^ self vmDispatchNext: 1
 ]
 
+{ #category : 'bytecodes - returns' }
+LLVMIRBytecodes >> bcExtNop [
+	<llvmirHandler: 'bc_ext_nop'>
+	<returnTypeC: #Oop>
+	^ self vmDispatchNext: 1
+]
+
 { #category : 'bytecodes - extended' }
 LLVMIRBytecodes >> bcExtbJump [
 	<llvmirHandler: 'bc_extb_jump'>
@@ -244,13 +251,6 @@ LLVMIRBytecodes >> bcExtbJump [
 		off < 0 ifTrue: [ ^ self vmBranchBackRel: off byteLen: 4 ].
 		^ self vmBranchRel: off byteLen: 4 ].
 	^ self vmColdGeneric
-]
-
-{ #category : 'bytecodes - returns' }
-LLVMIRBytecodes >> bcExtNop [
-	<llvmirHandler: 'bc_ext_nop'>
-	<returnTypeC: #Oop>
-	^ self vmDispatchNext: 1
 ]
 
 { #category : 'bytecodes - fused' }

@@ -48,6 +48,76 @@ LLVMIRSpecPropertyTest >> testFloatBitsRoundTrip [
 ]
 
 { #category : 'tests' }
+LLVMIRSpecPropertyTest >> testHandlersMatchPlainSmalltalkArithmetic [
+	"Differential property check: bcSendAdd/Sub/Mul/Div/Mod/Intdiv/Bitshift on random
+	 SmallInteger inputs must match plain Smalltalk arithmetic or cleanly bail to coldGeneric."
+
+	| sim rng minSmi maxSmi |
+	sim := LLVMIRBytecodeSimulator new.
+	rng := Random seed: 2026.
+	minSmi := (1 bitShift: 60) negated.
+	maxSmi := (1 bitShift: 60) - 1.
+
+	80 timesRepeat: [
+		| x y cont exact sh shifted |
+		x := (rng nextInteger: 200000) - 100000.
+		y := (rng nextInteger: 200000) - 100000.
+
+		"Add"
+		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
+		cont := sim runHandler: #bcSendAdd.
+		self assert: cont kind equals: #dispatchNext.
+		self assert: (sim ashr: sim stackTop by: 3) equals: x + y.
+
+		"Sub"
+		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
+		cont := sim runHandler: #bcSendSub.
+		self assert: cont kind equals: #dispatchNext.
+		self assert: (sim ashr: sim stackTop by: 3) equals: x - y.
+
+		"Mul"
+		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
+		cont := sim runHandler: #bcSendMul.
+		exact := x * y.
+		(exact >= minSmi and: [ exact <= maxSmi ])
+			ifTrue: [
+				self assert: cont kind equals: #dispatchNext.
+				self assert: (sim ashr: sim stackTop by: 3) equals: exact ]
+			ifFalse: [ self assert: cont kind equals: #coldGeneric ].
+
+		"Positive div/mod/intdiv"
+		(x > 0 and: [ y > 0 ]) ifTrue: [
+			sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
+			cont := sim runHandler: #bcSendMod.
+			self assert: cont kind equals: #dispatchNext.
+			self assert: (sim ashr: sim stackTop by: 3) equals: x \\ y.
+
+			sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
+			cont := sim runHandler: #bcSendIntdiv.
+			self assert: cont kind equals: #dispatchNext.
+			self assert: (sim ashr: sim stackTop by: 3) equals: x // y.
+
+			sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
+			cont := sim runHandler: #bcSendDiv.
+			(x \\ y = 0)
+				ifTrue: [
+					self assert: cont kind equals: #dispatchNext.
+					self assert: (sim ashr: sim stackTop by: 3) equals: x // y ]
+				ifFalse: [ self assert: cont kind equals: #coldGeneric ] ].
+
+		"BitShift across [-63..63]"
+		sh := (rng nextInteger: 127) - 64.
+		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: sh).
+		cont := sim runHandler: #bcSendBitshift.
+		shifted := x bitShift: sh.
+		((sh >= -61 and: [ sh <= 60 ]) and: [ shifted >= minSmi and: [ shifted <= maxSmi ] ])
+			ifTrue: [
+				self assert: cont kind equals: #dispatchNext.
+				self assert: (sim ashr: sim stackTop by: 3) equals: shifted ]
+			ifFalse: [ self assert: cont kind equals: #coldGeneric ] ]
+]
+
+{ #category : 'tests' }
 LLVMIRSpecPropertyTest >> testSigned64OverflowArithmetic [
 
 	| sim int64Min int64Max out |
@@ -150,76 +220,6 @@ LLVMIRSpecPropertyTest >> testSmallInteger61BitRangeTrick [
 		fast := (((sim lshr: (sim u64: x) by: 60) + 1) bitAnd: 15) <= 1.
 		exact := x >= minSmi and: [ x <= maxSmi ].
 		self assert: fast equals: exact ]
-]
-
-{ #category : 'tests' }
-LLVMIRSpecPropertyTest >> testHandlersMatchPlainSmalltalkArithmetic [
-	"Differential property check: bcSendAdd/Sub/Mul/Div/Mod/Intdiv/Bitshift on random
-	 SmallInteger inputs must match plain Smalltalk arithmetic or cleanly bail to coldGeneric."
-
-	| sim rng minSmi maxSmi |
-	sim := LLVMIRBytecodeSimulator new.
-	rng := Random seed: 2026.
-	minSmi := (1 bitShift: 60) negated.
-	maxSmi := (1 bitShift: 60) - 1.
-
-	80 timesRepeat: [
-		| x y cont exact sh shifted |
-		x := (rng nextInteger: 200000) - 100000.
-		y := (rng nextInteger: 200000) - 100000.
-
-		"Add"
-		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
-		cont := sim runHandler: #bcSendAdd.
-		self assert: cont kind equals: #dispatchNext.
-		self assert: (sim ashr: sim stackTop by: 3) equals: x + y.
-
-		"Sub"
-		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
-		cont := sim runHandler: #bcSendSub.
-		self assert: cont kind equals: #dispatchNext.
-		self assert: (sim ashr: sim stackTop by: 3) equals: x - y.
-
-		"Mul"
-		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
-		cont := sim runHandler: #bcSendMul.
-		exact := x * y.
-		(exact >= minSmi and: [ exact <= maxSmi ])
-			ifTrue: [
-				self assert: cont kind equals: #dispatchNext.
-				self assert: (sim ashr: sim stackTop by: 3) equals: exact ]
-			ifFalse: [ self assert: cont kind equals: #coldGeneric ].
-
-		"Positive div/mod/intdiv"
-		(x > 0 and: [ y > 0 ]) ifTrue: [
-			sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
-			cont := sim runHandler: #bcSendMod.
-			self assert: cont kind equals: #dispatchNext.
-			self assert: (sim ashr: sim stackTop by: 3) equals: x \\ y.
-
-			sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
-			cont := sim runHandler: #bcSendIntdiv.
-			self assert: cont kind equals: #dispatchNext.
-			self assert: (sim ashr: sim stackTop by: 3) equals: x // y.
-
-			sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: y).
-			cont := sim runHandler: #bcSendDiv.
-			(x \\ y = 0)
-				ifTrue: [
-					self assert: cont kind equals: #dispatchNext.
-					self assert: (sim ashr: sim stackTop by: 3) equals: x // y ]
-				ifFalse: [ self assert: cont kind equals: #coldGeneric ] ].
-
-		"BitShift across [-63..63]"
-		sh := (rng nextInteger: 127) - 64.
-		sim resetStack; push: (sim smiFrom: x); push: (sim smiFrom: sh).
-		cont := sim runHandler: #bcSendBitshift.
-		shifted := x bitShift: sh.
-		((sh >= -61 and: [ sh <= 60 ]) and: [ shifted >= minSmi and: [ shifted <= maxSmi ] ])
-			ifTrue: [
-				self assert: cont kind equals: #dispatchNext.
-				self assert: (sim ashr: sim stackTop by: 3) equals: shifted ]
-			ifFalse: [ self assert: cont kind equals: #coldGeneric ] ]
 ]
 
 { #category : 'tests' }
