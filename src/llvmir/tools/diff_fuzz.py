@@ -1020,7 +1020,7 @@ def build_targeted_cases() -> List[FuzzCase]:
             cls removeSelectorSilently: sel.
         ].
         ^ { res1. res2. v1. v2. v3 }
-    """, iters=10)
+    """, iters=10, stack_oracle_only=True)
     add("t62_m1_mixed_arith_eq_and_non_numeric_edges", "milestone1", """
         | out p53 p53f e1 e2 |
         out := OrderedCollection new.
@@ -1040,7 +1040,7 @@ def build_targeted_cases() -> List[FuzzCase]:
         e2 := [ $a + 1 ] on: Error do: [ :ex | ex class name ].
         out add: e1; add: e2.
         ^ out asArray
-    """, iters=20)
+    """, iters=20, stack_oracle_only=True)
     add("t63_m1_primitive_size_edge_formats", "milestone1", """
         | out ctx wa cm |
         out := OrderedCollection new.

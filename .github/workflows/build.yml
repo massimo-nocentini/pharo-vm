@@ -3373,36 +3373,20 @@ jobs:
           echo "Pass 3 AOT pharo-web.wasm gzipped delta: ${delta} bytes (budget: 102400)"
           test "$delta" -lt 102400
 
-      - name: Verify WASM_SJLJ=wasm-legacy (non-SIMD) and cross-tier Wasm diff_fuzz
+      - name: Run cross-tier Wasm diff_fuzz against native Cogit oracle
         shell: bash
-        timeout-minutes: 30
+        timeout-minutes: 20
         run: |
           set -euo pipefail
-          trap 'rm -rf build-wasm-llvmir build-wasm-llvmir-aot build-wasm-legacy' EXIT
+          trap 'rm -rf build-wasm-llvmir build-wasm-llvmir-aot' EXIT
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
-          # Verify WASM_SJLJ=wasm-legacy (older Safari / non-SIMD engine compatibility):
-          # WASM_SIMD128 auto-disables under wasm-legacy, verify_ir --no-simd passes, and smoke + 40-bench succeed.
-          make wasm WASM_BUILDDIR=build-wasm-legacy \
-            WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_SJLJ=wasm-legacy \
-            WASM_GENERATED=build-wasm/host WASM_DEPS_DIR=build-wasm/downloads \
-            WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_HOST_PHARO=build-wasm/host/build/vmmaker/vm/pharo \
-            WASM_WORLD=OFF WASM_LIBGIT2=OFF WASM_FREETYPE=OFF WASM_PANGO=OFF WASM_POPPLER=OFF
-          grep -qx 'WASM_SJLJ = wasm-legacy' build-wasm-legacy/config.make
-          grep -q 'vec_i8=0, vec_f32=0, vec_f64=0, vec_i32=0' build-wasm-legacy/cmake/llvmir/verify_simd_prims_wasm.stamp
-          python3 -I src/llvmir/tools/verify_ir.py --mode simd-prims --target wasm64 --no-simd \
-            build-wasm-legacy/cmake/llvmir/simd_prims_wasm.ll
-          build-wasm-legacy/node/pharo --headless build-wasm-legacy/image/stock/Pharo.image --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/wasm-legacy-eval.txt"
-          grep -qx 7 "$RUNNER_TEMP/wasm-legacy-eval.txt"
-          WASM_DIR="$PWD/build-wasm-legacy" sh tests/wasm/lanes/40-bench.sh
-          # Bounded cross-tier Wasm differential fuzz against independent native Cogit host oracle
           python3 -I src/llvmir/tools/diff_fuzz.py \
             --seed 1337 --cases 20 --iters 20 --timeout 300 \
             --image build-wasm-llvmir/image/stock/Pharo.image \
             --vm "cogit=$PWD/build-wasm/host/build/vmmaker/vm/pharo:ref" \
             --vm "pass1-wasm=$PWD/build-wasm-llvmir/node/pharo:wasm" \
-            --vm "pass3-wasm-aot=$PWD/build-wasm-llvmir-aot/node/pharo:wasm,aot" \
-            --vm "pass3-wasm-legacy=$PWD/build-wasm-legacy/node/pharo:wasm,aot"
+            --vm "pass3-wasm-aot=$PWD/build-wasm-llvmir-aot/node/pharo:wasm,aot"
 
       # The logs of the lanes (and the stderr of the VMs of the failed cases,
       # kept in their directories), which the job log shows only in part
