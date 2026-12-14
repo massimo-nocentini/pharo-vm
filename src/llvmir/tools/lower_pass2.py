@@ -180,6 +180,8 @@ def make_hole_decls(cc_str: str, target: str) -> str:
 @__vm_hole_target_ip_off             = external dso_local global i32
 @__vm_hole_lit_off                   = external dso_local global i32
 @__vm_hole_pic0                      = external dso_local global [128 x i8]
+@__vm_hole_self                      = external dso_local global i8
+@__vm_hole_next_pc                   = external dso_local global i8
 {imm_decls}
 @__vm_hole_thunk_generic_s0          = external dso_local global ptr
 @__vm_hole_thunk_generic_s1          = external dso_local global ptr
@@ -188,6 +190,8 @@ def make_hole_decls(cc_str: str, target: str) -> str:
 @__vm_hole_thunk_float_box           = external dso_local global ptr
 @__vm_hole_thunk_marry_this_context  = external dso_local global ptr
 @__vm_hole_thunk_marry_for_closure   = external dso_local global ptr
+@__vm_hole_thunk_marry_fcl_s0        = external dso_local global ptr
+@__vm_hole_thunk_marry_fcl_s1        = external dso_local global ptr
 @__vm_hole_thunk_context_ivar        = external dso_local global ptr
 @__vm_hole_thunk_overflow            = external dso_local global ptr
 @__vm_hole_thunk_events              = external dso_local global ptr
@@ -852,6 +856,129 @@ def emit_send_pic_0_smi_s1_stencil(cc_str: str, target: str) -> str:
     return "\n".join(b_lines)
 
 
+def emit_send_super_pic_stencil(
+    stencil_name: str, cc_str: str, target: str, fixed_nargs: int, in_tos: int
+) -> str:
+    """Direct monomorphic hardware-RSB super send stencil (0..2 args, CompiledMethods only).
+    Checks pic0.class_tag != 0 and receiver is unforwarded (classIndex != 8), then executes
+    hardware callq/blr directly to pic0.target_entry (45 B vs 289 B, zero RSB wipe!)."""
+    tg = TempGen(f"sup_{stencil_name}_")
+    b_lines: List[str] = [
+        f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
+    ]
+    if fixed_nargs == 0:
+        if in_tos == 1:
+            rcvr = "%tos"
+            cur_sp = "%sp"
+        else:
+            rcvr = tg.next("rcvr")
+            cur_sp = tg.next("sp0")
+            b_lines.append(f"  {rcvr} = load i64, ptr %sp, align 8")
+            b_lines.append(f"  {cur_sp} = getelementptr inbounds i64, ptr %sp, i64 1")
+    else:
+        if in_tos == 1:
+            cur_sp = tg.next("spf")
+            b_lines.append(f"  {cur_sp} = getelementptr inbounds i64, ptr %sp, i64 -1")
+            b_lines.append(f"  store i64 %tos, ptr {cur_sp}, align 8")
+        else:
+            cur_sp = "%sp"
+        p_r = tg.next("pr")
+        rcvr = tg.next("rcvr")
+        b_lines.append(f"  {p_r} = getelementptr inbounds i64, ptr {cur_sp}, i64 {fixed_nargs}")
+        b_lines.append(f"  {rcvr} = load i64, ptr {p_r}, align 8")
+
+    p_ent0 = tg.next("pent0")
+    ent0 = tg.next("ent0")
+    has_e0 = tg.next("he0")
+    l_chk_fwd = tg.label("chkfwd")
+    l_ptr = tg.label("ptr")
+    l_hit = tg.label("hit")
+    l_cold = tg.label("cold")
+    b_lines.append(f"  {p_ent0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 16")
+    b_lines.append(f"  {ent0} = load ptr, ptr {p_ent0}, align 8")
+    b_lines.append(f"  {has_e0} = icmp ne ptr {ent0}, null")
+    b_lines.append(f"  br i1 {has_e0}, label %{l_chk_fwd}, label %{l_cold}, !prof !0")
+
+    b_lines.append(f"{l_chk_fwd}:")
+    rtag = tg.next("rt")
+    is_ptr = tg.next("isptr")
+    b_lines.append(f"  {rtag} = and i64 {rcvr}, 7")
+    b_lines.append(f"  {is_ptr} = icmp eq i64 {rtag}, 0")
+    b_lines.append(f"  br i1 {is_ptr}, label %{l_ptr}, label %{l_hit}, !prof !0")
+
+    b_lines.append(f"{l_ptr}:")
+    rp = tg.next("rp")
+    rh = tg.next("rh")
+    rci = tg.next("rci")
+    is_fwd = tg.next("isfwd")
+    b_lines.append(f"  {rp} = inttoptr i64 {rcvr} to ptr")
+    b_lines.append(f"  {rh} = load i32, ptr {rp}, align 4")
+    b_lines.append(f"  {rci} = and i32 {rh}, 4194303")
+    b_lines.append(f"  {is_fwd} = icmp eq i32 {rci}, 8")
+    b_lines.append(f"  br i1 {is_fwd}, label %{l_cold}, label %{l_hit}, !prof !1")
+
+    b_lines.append(f"{l_hit}:")
+    cip0 = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
+    p_cm0 = tg.next("pcm0")
+    cm0 = tg.next("cm0")
+    ft0 = tg.next("ft0")
+    b_lines.append(f"  {p_cm0} = getelementptr inbounds i8, ptr @__vm_hole_pic0, i64 8")
+    b_lines.append(f"  {cm0} = load i64, ptr {p_cm0}, align 8")
+    osp0, ofp0, otos0, om0 = emit_rsb_call(b_lines, tg, target, p_ent0, cip0, cur_sp, rcvr, cm0)
+    b_lines.append(
+        f"  {ft0} = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr poison, ptr {osp0}, ptr {ofp0}, i64 {otos0}, i64 {om0})"
+    )
+    b_lines.append(f"  ret i64 {ft0}")
+
+    b_lines.append(f"{l_cold}:")
+    rc = tg.next("rcold")
+    b_lines.append(
+        f"  {rc} = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr poison, ptr {cur_sp}, ptr %fp, i64 {rcvr}, i64 %method)"
+    )
+    b_lines.append(f"  ret i64 {rc}")
+    b_lines.append("}")
+    return "\n".join(b_lines)
+
+
+def emit_send_super_pic_cold_stencil(
+    stencil_name: str, cc_str: str, target: str, fixed_nargs: int
+) -> str:
+    """Cold miss companion for send_super_pic_{0,1,2}: routes to llvmir_rt_jit_pic_miss
+    with jitScratch0 = 0x80000000 (SUPER_MISS_TAG) so pic_miss resolves superclass tag
+    and populates pic->ways[0] using select_prim_stub / jm->jit_entry!"""
+    tg = TempGen(f"supc_{stencil_name}_")
+    b_lines: List[str] = [
+        f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
+    ]
+    sp_miss = "%sp"
+    if fixed_nargs == 0:
+        sp_miss = tg.next("spm")
+        b_lines.append(f"  {sp_miss} = getelementptr inbounds i64, ptr %sp, i64 -1")
+        b_lines.append(f"  store i64 %tos, ptr {sp_miss}, align 8")
+    caller_ip_m = emit_cur_ip(b_lines, tg, target, "caller_ip_off")
+    mp_m = tg.next("mp")
+    loff64 = emit_imm64_nonneg(b_lines, tg, target, "lit_off")
+    lp = tg.next("lp")
+    sel = tg.next("sel")
+    b_lines.append(f"  {mp_m} = inttoptr i64 %method to ptr")
+    b_lines.append(f"  {lp} = getelementptr inbounds i8, ptr {mp_m}, i64 {loff64}")
+    b_lines.append(f"  {sel} = load i64, ptr {lp}, align 8")
+    p_s0 = tg.next("ps0")
+    p_s1 = tg.next("ps1")
+    acp = emit_load_vm_field(b_lines, tg, "ptr", OFF_ARGC_P)
+    b_lines.append(f"  {p_s0} = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR0}")
+    b_lines.append(f"  store i64 2147483648, ptr {p_s0}, align 8")
+    b_lines.append(f"  {p_s1} = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR1}")
+    b_lines.append(f"  store ptr @__vm_hole_pic0, ptr {p_s1}, align 8")
+    b_lines.append(f"  store i64 {fixed_nargs}, ptr {acp}, align 8")
+    emit_indirect_tail_thunk(
+        b_lines, tg, cc_str, "@__vm_hole_thunk_pic_miss",
+        caller_ip_m, sp_miss, "%fp", sel, "%method",
+    )
+    b_lines.append("}")
+    return "\n".join(b_lines)
+
+
 def emit_fast_addsub_s1_stencil(stencil_name: str, cc_str: str, is_sub: bool) -> str:
     """34-byte SmallInt-only hot stencil for send_add_s1 / send_sub_s1.
     Splits SmallFloat64 + overflow + mixed types to @__vm_hole_cold (= full send_add/sub_s1)!"""
@@ -1245,18 +1372,17 @@ chk_wb:
 wb_ptr:
   %p_sm = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPACE_MASK}
   %sm = load i64, ptr %p_sm, align 8
-  %p_om = getelementptr inbounds i8, ptr %vm, i64 {OFF_OLD_MASK}
-  %om = load i64, ptr %p_om, align 8
+  %p_nm = getelementptr inbounds i8, ptr %vm, i64 {OFF_NEW_MASK}
+  %nm = load i64, ptr %p_nm, align 8
   %p_ps = getelementptr inbounds i8, ptr %vm, i64 {OFF_PERM_START}
   %ps = load i64, ptr %p_ps, align 8
   %rm_ = and i64 %r, %sm
-  %is_old = icmp eq i64 %rm_, %om
+  %r_new = icmp eq i64 %rm_, %nm
   %is_perm = icmp uge i64 %r, %ps
-  %r_chk = or i1 %is_old, %is_perm
-  br i1 %r_chk, label %wb_old, label %do_st
+  %not_perm = xor i1 %is_perm, true
+  %r_young = and i1 %r_new, %not_perm
+  br i1 %r_young, label %do_st, label %wb_old, !prof !0
 wb_old:
-  %p_nm = getelementptr inbounds i8, ptr %vm, i64 {OFF_NEW_MASK}
-  %nm = load i64, ptr %p_nm, align 8
   %vm_ = and i64 %tos, %sm
   %c_new = icmp eq i64 %vm_, %nm
   %hrem = and i32 %hdr, 536870912
@@ -1697,6 +1823,74 @@ do_fall:
     b_lines.append("fb:")
     cip = emit_cur_ip(b_lines, tg, target)
     emit_indirect_tail_thunk(b_lines, tg, cc_str, fb_th, cip, "%sp", "%fp", fb_tos, "%method")
+    b_lines.append("}")
+    return "\n".join(b_lines)
+
+
+def emit_fast_ord_cmp_stencil(stencil_name: str, cc_str: str, in_tos: int, icmp_pred: str) -> str:
+    """Ultra-lean SmallInt-only hot stencil for fused <, >, <=, >= + jfalse/jtrue (~28 B).
+    Routes SmallFloat64 / non-SMI operands to the full cold companion stencil!"""
+    if in_tos == 1:
+        load_args = "  %r = load i64, ptr %sp, align 8\n"
+        a_v = "%tos"
+        drop_n = 1
+        cold_tos = "%tos"
+    else:
+        load_args = (
+            "  %a = load i64, ptr %sp, align 8\n"
+            "  %p_r = getelementptr inbounds i64, ptr %sp, i64 1\n"
+            "  %r = load i64, ptr %p_r, align 8\n"
+        )
+        a_v = "%a"
+        drop_n = 2
+        cold_tos = "poison"
+
+    return f"""define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+{load_args}  %both = and i64 %r, {a_v}
+  %smi = and i64 %both, 1
+  %ok = icmp ne i64 %smi, 0
+  br i1 %ok, label %fast, label %cold, !prof !0
+fast:
+  %take = icmp {icmp_pred} i64 %r, {a_v}
+  %nsp = getelementptr inbounds i64, ptr %sp, i64 {drop_n}
+  br i1 %take, label %do_jmp, label %do_fall
+do_jmp:
+  %rjt = musttail call {cc_str}i64 @__vm_hole_target(ptr %vm, ptr %ip, ptr %nsp, ptr %fp, i64 poison, i64 %method)
+  ret i64 %rjt
+do_fall:
+  %rft = musttail call {cc_str}i64 @__vm_hole_fallthrough(ptr %vm, ptr %ip, ptr %nsp, ptr %fp, i64 poison, i64 %method)
+  ret i64 %rft
+cold:
+  %rc = musttail call {cc_str}i64 @__vm_hole_cold(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 {cold_tos}, i64 %method)
+  ret i64 %rc
+}}"""
+
+
+def emit_fused_push_ivar_send_pic_0_stencil(stencil_name: str, cc_str: str, target: str, in_tos: int) -> str:
+    """Fused pushIvar(0..15) + 0-arg PIC send (`self ivar msg`): eliminates intermediate
+    stack traffic and stencil boundary on OpalCompiler's hottest ivar->unary-send idiom!"""
+    tg = TempGen(f"fisp_{stencil_name}_")
+    b_lines: List[str] = [
+        f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
+    ]
+    if in_tos == 1:
+        cur_sp = tg.next("spf")
+        b_lines.append(f"  {cur_sp} = getelementptr inbounds i64, ptr %sp, i64 -1")
+        b_lines.append(f"  store i64 %tos, ptr {cur_sp}, align 8")
+    else:
+        cur_sp = "%sp"
+    p_self = tg.next("pself")
+    self_v = tg.next("self")
+    self_p = tg.next("selfp")
+    off64 = emit_imm64_nonneg(b_lines, tg, target, "imm0")
+    p_iv = tg.next("piv")
+    iv_v = tg.next("iv")
+    b_lines.append(f"  {p_self} = getelementptr inbounds i8, ptr %fp, i64 -32")
+    b_lines.append(f"  {self_v} = load i64, ptr {p_self}, align 8")
+    b_lines.append(f"  {self_p} = inttoptr i64 {self_v} to ptr")
+    b_lines.append(f"  {p_iv} = getelementptr inbounds i8, ptr {self_p}, i64 {off64}")
+    b_lines.append(f"  {iv_v} = load i64, ptr {p_iv}, align 8")
+    emit_send_pic(b_lines, tg, cc_str, target, cur_sp, iv_v, True, "0", is_special=False)
     b_lines.append("}")
     return "\n".join(b_lines)
 
@@ -2552,22 +2746,26 @@ def lower_stencil(
                     b_lines.append(f"  {vptr} = icmp eq i64 {vtag}, 0")
                     b_lines.append(f"  br i1 {vptr}, label %{l_ptr}, label %{l_done}, !prof !1")
                     b_lines.append(f"{l_ptr}:")
+                    # Fast path: NewSpace receiver (below PermSpace) NEVER needs a write barrier!
                     smask = emit_load_vm_field(b_lines, tg, "i64", OFF_SPACE_MASK)
                     nmask = emit_load_vm_field(b_lines, tg, "i64", OFF_NEW_MASK)
                     perm_s = emit_load_vm_field(b_lines, tg, "i64", OFF_PERM_START)
-                    vm_ = tg.next("wbvm")
-                    c_new = tg.next("wbnew")
+                    rm = tg.next("wbrm")
+                    r_is_new = tg.next("wbrn")
                     is_perm = tg.next("wbperm")
-                    may_wb = tg.next("wbmay")
-                    b_lines.append(f"  {vm_} = and i64 {val_v}, {smask}")
-                    b_lines.append(f"  {c_new} = icmp eq i64 {vm_}, {nmask}")
+                    not_perm = tg.next("wbnp")
+                    r_young = tg.next("wbry")
+                    b_lines.append(f"  {rm} = and i64 {rcvr_v}, {smask}")
+                    b_lines.append(f"  {r_is_new} = icmp eq i64 {rm}, {nmask}")
                     b_lines.append(f"  {is_perm} = icmp uge i64 {rcvr_v}, {perm_s}")
-                    b_lines.append(f"  {may_wb} = or i1 {c_new}, {is_perm}")
-                    b_lines.append(f"  br i1 {may_wb}, label %{l_chk}, label %{l_done}, !prof !1")
+                    b_lines.append(f"  {not_perm} = xor i1 {is_perm}, true")
+                    b_lines.append(f"  {r_young} = and i1 {r_is_new}, {not_perm}")
+                    b_lines.append(f"  br i1 {r_young}, label %{l_done}, label %{l_chk}, !prof !0")
                     b_lines.append(f"{l_chk}:")
                     omask = emit_load_vm_field(b_lines, tg, "i64", OFF_OLD_MASK)
                     nstart = emit_load_vm_field(b_lines, tg, "i64", OFF_NEW_START)
-                    rm = tg.next("wbrm")
+                    vm_ = tg.next("wbvm")
+                    c_new = tg.next("wbnew")
                     c_old = tg.next("wbold")
                     c_ns = tg.next("wbns")
                     hrem = tg.next("wbhr")
@@ -2577,7 +2775,8 @@ def lower_stencil(
                     a3 = tg.next("wba3")
                     need = tg.next("wbneed")
                     need32 = tg.next("wbn32")
-                    b_lines.append(f"  {rm} = and i64 {rcvr_v}, {smask}")
+                    b_lines.append(f"  {vm_} = and i64 {val_v}, {smask}")
+                    b_lines.append(f"  {c_new} = icmp eq i64 {vm_}, {nmask}")
                     b_lines.append(f"  {c_old} = icmp eq i64 {rm}, {omask}")
                     b_lines.append(f"  {c_ns} = icmp uge i64 {val_v}, {nstart}")
                     b_lines.append(f"  {hrem} = and i32 {hdr_v}, 536870912")
@@ -2917,25 +3116,27 @@ def lower_stencil(
                     terminated = True
                 elif name == "vm_cold_marry_this_context":
                     emit_flush()
-                    cip = emit_cur_ip(b_lines, tg, target)
                     emit_indirect_tail_thunk(
                         b_lines, tg, cc_str, "@__vm_hole_thunk_marry_this_context",
-                        cip, cur_sp, "%fp", "0", "%method",
+                        "@__vm_hole_next_pc", cur_sp, "%fp", "0", "%method",
                     )
                     terminated = True
                 elif name == "vm_cold_marry_for_closure":
                     emit_flush()
-                    cip = emit_cur_ip(b_lines, tg, target)
                     nc64 = tg.next("nc64")
                     b_lines.append(f"  {nc64} = zext i32 {args[0]} to i64")
+                    th_fcl = "@__vm_hole_thunk_marry_fcl_s1" if in_tos == 1 else "@__vm_hole_thunk_marry_fcl_s0"
                     emit_indirect_tail_thunk(
-                        b_lines, tg, cc_str, "@__vm_hole_thunk_marry_for_closure",
-                        cip, cur_sp, "%fp", nc64, "%method",
+                        b_lines, tg, cc_str, th_fcl,
+                        "@__vm_hole_self", cur_sp, "%fp", nc64, "%method",
                     )
                     terminated = True
                 elif name == "vm_cold_context_ivar":
                     emit_flush()
                     cip = emit_cur_ip(b_lines, tg, target)
+                    p_npc = tg.next("pnpc")
+                    b_lines.append(f"  {p_npc} = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_SCR0}")
+                    b_lines.append(f"  store ptr @__vm_hole_next_pc, ptr {p_npc}, align 8")
                     i64 = tg.next("ci64")
                     b_lines.append(f"  {i64} = zext i32 {args[0]} to i64")
                     emit_indirect_tail_thunk(
@@ -3002,8 +3203,9 @@ def lower_stencil(
     }
     phi_pair_re = re.compile(r"\[\s*([^,\]]+),\s*%([a-zA-Z0-9_.]+)\s*\]")
 
+    extra_attrs = " optsize" if (stencil_name.startswith("push_full_closure_") or stencil_name.startswith("push_new_array_")) else ""
     out: List[str] = [
-        f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{"
+        f"define dso_local {cc_str}i64 @stencil_{stencil_name}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind{extra_attrs} {{"
     ]
     for lbl, b_lines in emitted_blocks:
         live_preds = [p for p in preds_map[lbl] if p in reachable]
@@ -3041,8 +3243,8 @@ def build_stencil_specs() -> List[dict]:
         add(f"push_ivar_{i}", "bc_push_ivar", fixed_slot=i)
     add("push_ivar_u8", "bc_push_ivar_u8")
     for i in range(8):
-        add(f"push_lit_var_{i}", "bc_push_lit_var", fixed_slot=i)
-    add("push_lit_var_u8", "bc_push_lit_var_u8")
+        add(f"push_lit_var_{i}", "bc_push_lit_var", fixed_slot=i, split_cold_generic=True)
+    add("push_lit_var_u8", "bc_push_lit_var_u8", split_cold_generic=True)
     for i in range(16):
         add(f"push_lit_{i}", "bc_push_lit", fixed_slot=i)
     add("push_lit_u8", "bc_push_lit_u8")
@@ -3073,9 +3275,9 @@ def build_stencil_specs() -> List[dict]:
 
     # --- Stores & Pop ---
     for i in range(8):
-        add(f"pop_store_ivar_{i}", "bc_pop_store_ivar", fixed_slot=i)
-    add("pop_store_ivar_u8", "bc_pop_store_ivar_u8")
-    add("store_ivar_u8", "bc_store_ivar_u8")
+        add(f"pop_store_ivar_{i}", "bc_pop_store_ivar", fixed_slot=i, split_cold_generic=True)
+    add("pop_store_ivar_u8", "bc_pop_store_ivar_u8", split_cold_generic=True)
+    add("store_ivar_u8", "bc_store_ivar_u8", split_cold_generic=True)
     add("store_remote_temp", "bc_store_remote_temp")
     add("pop_store_remote_temp", "bc_pop_store_remote_temp")
     add("pop", "bc_pop")
@@ -3129,7 +3331,10 @@ def build_stencil_specs() -> List[dict]:
     add("jit_cold_fallback", "bc_jit_cold_fallback", states=(0, 1))
 
     # --- Hot Fused Superinstructions ---
-    for op in ("lt", "gt", "le", "ge", "eq", "ne", "ident", "not_ident"):
+    for op in ("lt", "gt", "le", "ge"):
+        add(f"fused_{op}_jfalse_cold", f"bc_fused_{op}_jfalse")
+        add(f"fused_{op}_jtrue_cold", f"bc_fused_{op}_jtrue")
+    for op in ("eq", "ne", "ident", "not_ident"):
         add(f"fused_{op}_jfalse", f"bc_fused_{op}_jfalse")
         add(f"fused_{op}_jtrue", f"bc_fused_{op}_jtrue")
 
@@ -3222,6 +3427,12 @@ def generate_pass2_ir(canonical_path: str, target: str) -> str:
     # Ultra-lean 0-arg PIC send for statically known SmallInt TOS
     parts.append(emit_send_pic_0_smi_s1_stencil(cc_str, target))
 
+    # Direct monomorphic hardware-RSB super send stencils (0..2 args) + cold miss companions
+    for na_v in (0, 1, 2):
+        for s in (0, 1):
+            parts.append(emit_send_super_pic_stencil(f"send_super_pic_{na_v}_s{s}", cc_str, target, na_v, s))
+        parts.append(emit_send_super_pic_cold_stencil(f"send_super_pic_{na_v}_cold", cc_str, target, na_v))
+
     # Hot SmallInt-only split stencils + SmallFloat/mixed/RSB-mega cold companions for +, -, *
     parts.append(emit_fast_addsub_s1_stencil("send_add_fast_s1", cc_str, is_sub=False))
     parts.append(emit_fast_addsub_s1_stencil("send_sub_fast_s1", cc_str, is_sub=True))
@@ -3261,6 +3472,21 @@ def generate_pass2_ir(canonical_path: str, target: str) -> str:
     parts.append(emit_fused_temp_float_cold_stencil("fused_le_temp_jfalse_cold_s1", cc_str, target, "le_jfalse"))
     parts.append(emit_fused_temp_float_cold_stencil("fused_lt_temp_jfalse_cold_s1", cc_str, target, "lt_jfalse"))
     parts.append(emit_fused_temp_float_cold_stencil("fused_add_temps_store_cold_s0", cc_str, target, "add_temps_store"))
+
+    # Fast SmallInt-only split stencils for fused <, >, <=, >= + jfalse/jtrue (~28 B hot vs 157 B!)
+    for op, jf_pred, jt_pred in (
+        ("lt", "sge", "slt"),
+        ("gt", "sle", "sgt"),
+        ("le", "sgt", "sle"),
+        ("ge", "slt", "sge"),
+    ):
+        for s in (0, 1):
+            parts.append(emit_fast_ord_cmp_stencil(f"fused_{op}_jfalse_fast_s{s}", cc_str, s, jf_pred))
+            parts.append(emit_fast_ord_cmp_stencil(f"fused_{op}_jtrue_fast_s{s}", cc_str, s, jt_pred))
+
+    # Fused pushIvar(0..15) + 0-arg PIC send (`self ivar msg`)
+    for s in (0, 1):
+        parts.append(emit_fused_push_ivar_send_pic_0_stencil(f"fused_push_ivar_send_pic_0_s{s}", cc_str, target, s))
 
     # Fast split equality & inequality stencils (SmallInt hot + SmallFloat/Character/Object/ByteSymbol/mega cold!)
     for s in (0, 1):

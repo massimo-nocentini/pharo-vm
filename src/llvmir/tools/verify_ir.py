@@ -1053,7 +1053,7 @@ RET_TOP_CMP_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*icmp\s+eq\s+i32\s+%d,\s*
 AOT_TABLE_LEN_RE = re.compile(r"\[(\d+)\s*x\s*%struct\.LLVMIRAotEntry\]")
 AOT_COUNT_RE = re.compile(r"constant\s+i32\s+(\d+)\b")
 BR_LABELS_RE = re.compile(r"\blabel\s+%([A-Za-z0-9_.$]+)")
-EPOCH_GEP_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*ptr\s+%vm,\s*i64\s+(304|416)\b")
+EPOCH_GEP_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*ptr\s+%vm,\s*i64\s+(304|424)\b")
 LOAD_PTR_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*load\s+ptr,\s*ptr\s+(%[A-Za-z0-9_.$]+)")
 LOAD_I64_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*load\s+i64,\s*ptr\s+(%[A-Za-z0-9_.$]+)")
 ICMP_EQ_I64_RE = re.compile(r"^%[A-Za-z0-9_.$]+\s*=\s*icmp\s+eq\s+i64\s+(%[A-Za-z0-9_.$]+),\s*(%[A-Za-z0-9_.$]+)")

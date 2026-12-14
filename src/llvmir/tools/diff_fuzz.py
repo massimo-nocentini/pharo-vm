@@ -1095,6 +1095,116 @@ def build_targeted_cases() -> List[FuzzCase]:
         ^ { before. after. restored }
     """, iters=4)
 
+    # --- Item 4 targeted regressions (perform:withArguments:, mega cache, super PIC,
+    #     RSB marry/ctx-ivar odd/even depth stackrealign, deep stack-page return/NLR, WB) ---
+    add("t66_item4_perform_with_args_0_to_4_and_edges", "item4", """
+        | out arr e1 e2 e3 e4 |
+        out := OrderedCollection new.
+        arr := { 10. 20. 30. 40 }.
+        out add: (arr perform: #size withArguments: #()).
+        out add: (arr perform: #at: withArguments: #(2)).
+        out add: (arr perform: #at:put: withArguments: #(3 99)).
+        out add: (arr at: 3).
+        out add: (arr perform: #copyFrom:to: withArguments: #(2 4)).
+        out add: ('hello world' perform: #copyReplaceFrom:to:with: withArguments: #(7 11 'pharo')).
+        out add: (ByteString new: 5; yourself).
+        out add: (arr perform: #perform:withArguments: withArguments: { #at:. #(4) }).
+        out add: (123 perform: #yourself withArguments: #()).
+        out add: (10 perform: #+ withArguments: #(32)).
+        e1 := [ arr perform: #at: withArguments: #() ] on: Error do: [ :ex | ex class name ].
+        e2 := [ arr perform: #size withArguments: #(1) ] on: Error do: [ :ex | ex class name ].
+        e3 := [ arr perform: #size withArguments: 123 ] on: Error do: [ :ex | ex class name ].
+        e4 := [ arr perform: #at: withArguments: #(999) ] on: Error do: [ :ex | ex class name ].
+        out add: e1; add: e2; add: e3; add: e4.
+        ^ out asArray
+    """, iters=25)
+    add("t67_item4_mega_send_context_guard_and_become", "item4", """
+        | objs out ctx |
+        ctx := thisContext.
+        objs := { 1. $a. 1.5. 'abc'. #sym. #(1 2). (1 -> 2). (3 @ 4). (OrderedCollection with: 7). ctx }.
+        out := OrderedCollection new.
+        objs do: [ :o |
+            out add: o class name.
+            out add: (o = o) ].
+        out add: (ctx sender class name).
+        out add: (ctx pc isInteger).
+        out add: (ctx stackPtr >= 0).
+        ^ out asArray
+    """, iters=25)
+    add("t68_item4_send_super_pic_0_1_2_and_forwarded", "item4", """
+        | a b out |
+        out := OrderedCollection new.
+        a := OrderedCollection with: 1 with: 2.
+        b := OrderedCollection with: 3 with: 4.
+        out add: (a copy size).
+        out add: (a = b).
+        out add: (a printString).
+        a becomeForward: (OrderedCollection with: 9 with: 8 with: 7).
+        out add: (a size); add: (a printString).
+        ^ out asArray
+    """, iters=20)
+    add("t69_item4_marry_fcl_odd_even_depth_and_ctx_ivar", "item4", """
+        | makeDepth r1 r2 r3 |
+        makeDepth := nil.
+        makeDepth := [ :d |
+            d <= 0
+                ifTrue: [
+                    | c1 c2 b |
+                    c1 := thisContext.
+                    b := [ :k | k + c1 stackPtr - c1 stackPtr + (c1 pc isInteger ifTrue: [ 1 ] ifFalse: [ 0 ]) ].
+                    c2 := b value: 41.
+                    c2 ]
+                ifFalse: [ (makeDepth value: d - 1) + 1 ] ].
+        r1 := makeDepth value: 3.
+        r2 := makeDepth value: 4.
+        r3 := makeDepth value: 5.
+        ^ { r1. r2. r3 }
+    """, iters=25)
+    add("t70_item4_deep_stack_page_return_and_nlr", "item4", """
+        | rec nlrTest r1 r2 r3 |
+        rec := nil.
+        rec := [ :n |
+            n <= 0
+                ifTrue: [ 1 ]
+                ifFalse: [ (rec value: n - 1) + (n bitAnd: 3) ] ].
+        r1 := rec value: 65.
+        nlrTest := [ :limit |
+            | acc |
+            acc := 0.
+            1 to: 80 do: [ :i |
+                acc := acc + i.
+                i = limit ifTrue: [ ^ { r1. acc. i } ] ].
+            acc ].
+        r2 := [
+            | escaped |
+            escaped := [ [ ^ 777 ] ] value.
+            escaped ] value.
+        r3 := [ r2 value ] on: Error do: [ :ex | ex class name ].
+        ^ { r1. r3 }
+    """, iters=20)
+    add("t71_item4_young_old_wb_and_fused_ord_cmp", "item4", """
+        | oldArr youngArr out xs |
+        oldArr := Array new: 6.
+        Smalltalk garbageCollect.
+        youngArr := { Object new. 'fresh'. #(1 2 3) }.
+        1 to: 3 do: [ :i | oldArr at: i put: (youngArr at: i) ].
+        4 to: 6 do: [ :i | oldArr at: i put: i ].
+        Smalltalk garbageCollect.
+        out := OrderedCollection new.
+        out add: (oldArr at: 2); add: (oldArr at: 3); add: (oldArr at: 5).
+        xs := { -2. 0. 5. -1.5. 0.0. 2.5. Float nan }.
+        xs do: [ :a |
+            xs do: [ :b |
+                | m |
+                m := 0.
+                a < b ifTrue: [ m := m + 1 ].
+                a > b ifTrue: [ m := m + 2 ].
+                a <= b ifTrue: [ m := m + 4 ].
+                a >= b ifTrue: [ m := m + 8 ].
+                out add: m ] ].
+        ^ out asArray
+    """, iters=10)
+
     return cases
 
 

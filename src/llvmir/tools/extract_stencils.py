@@ -60,6 +60,8 @@ HOLE_ENUM = {
     "__vm_imm_target_ip_off":             "HOLE_TARGET_IP_OFF",
     "__vm_imm_lit_off":                   "HOLE_LIT_OFF",
     "__vm_hole_pic0":                     "HOLE_PIC0",
+    "__vm_hole_self":                     "HOLE_SELF",
+    "__vm_hole_next_pc":                  "HOLE_NEXT_PC",
     "__vm_hole_target":                   "HOLE_TARGET",
     "__vm_hole_fallthrough":              "HOLE_FALLTHROUGH",
     "__vm_hole_cold":                     "HOLE_COLD",
@@ -70,6 +72,8 @@ HOLE_ENUM = {
     "__vm_hole_thunk_float_box":          "HOLE_THUNK_FLOAT_BOX",
     "__vm_hole_thunk_marry_this_context": "HOLE_THUNK_MARRY_THIS_CONTEXT",
     "__vm_hole_thunk_marry_for_closure":  "HOLE_THUNK_MARRY_FOR_CLOSURE",
+    "__vm_hole_thunk_marry_fcl_s0":       "HOLE_THUNK_MARRY_FCL_S0",
+    "__vm_hole_thunk_marry_fcl_s1":       "HOLE_THUNK_MARRY_FCL_S1",
     "__vm_hole_thunk_context_ivar":       "HOLE_THUNK_CONTEXT_IVAR",
     "__vm_hole_thunk_overflow":           "HOLE_THUNK_OVERFLOW",
     "__vm_hole_thunk_events":             "HOLE_THUNK_EVENTS",
@@ -149,11 +153,18 @@ def resolve_cold_companion_name(name: str) -> Optional[str]:
     m = re.match(r"^stencil_send_pic_(special_[012]|[012n])_(?:s[01]|smi_s1)$", name)
     if m:
         return f"stencil_send_pic_{m.group(1)}_cold"
+    m = re.match(r"^stencil_send_super_pic_([012])_s[01]$", name)
+    if m:
+        return f"stencil_send_super_pic_{m.group(1)}_cold"
+    if re.match(r"^stencil_(?:pop_store_ivar_(?:[0-7]|u8)|store_ivar_u8|push_lit_var_(?:[0-7]|u8))_s[01]$", name):
+        return "stencil_jit_cold_fallback_" + name[-2:]
     if name in (
         "stencil_fused_push_rcvr_send_pic_0_s0",
         "stencil_fused_push_rcvr_send_pic_0_s1",
         "stencil_fused_push_temp_send_pic_0_s0",
         "stencil_fused_push_temp_send_pic_0_s1",
+        "stencil_fused_push_ivar_send_pic_0_s0",
+        "stencil_fused_push_ivar_send_pic_0_s1",
     ):
         return "stencil_send_pic_0_cold"
     m = re.match(r"^stencil_fused_push_(?:ivar|temp)_ret_top_(na[012n])_s0$", name)
@@ -607,8 +618,10 @@ def verify_a64_stencils(obj_path: str, objdump: str, stencils: List[Stencil]) ->
         sz = len(st.code)
         is_pic = (
             cur_name.startswith("stencil_send_pic")
+            or bool(re.match(r"^stencil_send_super_pic_[012]_s[01]$", cur_name))
             or cur_name.startswith("stencil_fused_push_rcvr_send_pic")
             or cur_name.startswith("stencil_fused_push_temp_send_pic")
+            or cur_name.startswith("stencil_fused_push_ivar_send_pic")
             or cur_name in (
                 "stencil_send_at_cold_s1",
                 "stencil_send_at_put_cold_s1",

@@ -86,8 +86,8 @@ from lower_pass1 import (
 # Pass 3 AOT HotState offsets (must match spur64_types.h & runtime_bridge.inc)
 OFF_AOT_OUT_ENTRY_NOJIT = 296
 OFF_AOT_EPOCH_P_NOJIT   = 304
-OFF_AOT_OUT_ENTRY_JIT   = 408
-OFF_AOT_EPOCH_P_JIT     = 416
+OFF_AOT_OUT_ENTRY_JIT   = 416
+OFF_AOT_EPOCH_P_JIT     = 424
 
 # Impossible Spur64 Oop tags (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
 AOT_BAILOUT_SENTINEL = 7

@@ -252,9 +252,10 @@ typedef struct LLVMIRHotState {
     uint32_t            byteArraySizeClassIdx;  /* 396: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
     uint32_t            charEqIsIdent;          /* 400: 1 if Character>>= verified as prim 110 */
     uint32_t            padFastCls;             /* 404 */
+    void               *jitMegaCache;           /* 408: 4096-entry x 32B unified megamorphic send cache */
 #endif
 #ifdef LLVM_IR_AOT
-    /* Pass 3 Offline Whole-Method AOT runtime state (296/304/312 without JIT, 408/416/424 with JIT) */
+    /* Pass 3 Offline Whole-Method AOT runtime state (296/304/312 without JIT, 416/424/432 with JIT) */
     void               *aotOutEntry;
     uint64_t           *aotEpochPtr;
     uint32_t            aotOutPc;

@@ -176,15 +176,16 @@ LLVMIR_CHECK_IS(sizeof(LLVMIRPicSlot), 32);
 LLVMIR_CHECK_IS(sizeof(LLVMIRPic), 128);
 LLVMIR_CHECK_IS(sizeof(LLVMIRRetMapEntry), 16);
 LLVMIR_CHECK_IS(sizeof(LLVMIRJitMtblEntry), 16);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitMegaCache), 408);
 #endif
 #ifdef LLVM_IR_AOT
 LLVMIR_CHECK_IS(sizeof(LLVMIRAotEntry), 48);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, aot_fn), 32);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, jit_e0), 40);
 #ifdef LLVM_IR_JIT
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 408);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 416);
-LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 424);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 416);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 424);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 432);
 #else
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 296);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 304);
@@ -659,8 +660,20 @@ llvmir_aot_check_osr(LLVMIRHotState *st)
 #endif
 
 #ifdef LLVM_IR_JIT
+#define LLVMIR_JIT_MEGA_SIZE  4096U
+#define LLVMIR_JIT_MEGA_MASK  (LLVMIR_JIT_MEGA_SIZE - 1U)
+typedef struct LLVMIRMegaEntry {
+    Oop       selector;      /* offset 0  */
+    uint32_t  class_tag;     /* offset 8  */
+    uint32_t  nargs;         /* offset 12 */
+    Oop       callee_method; /* offset 16 */
+    void     *target_entry;  /* offset 24 */
+} LLVMIRMegaEntry;           /* 32 bytes  */
+LLVMIR_CHECK_IS(sizeof(LLVMIRMegaEntry), 32);
+
 static LLVMIRRetMapEntry  g_jit_ret_map[LLVMIR_RETMAP_SIZE] __attribute__((aligned(64)));
 static LLVMIRJitMtblEntry g_jit_mtbl[LLVMIR_JIT_MTBL_SIZE]  __attribute__((aligned(64)));
+static LLVMIRMegaEntry    g_jit_mega_cache[LLVMIR_JIT_MEGA_SIZE] __attribute__((aligned(64)));
 static uint32_t           g_jit_blk_cnts[LLVMIR_BLK_CNT_SIZE] __attribute__((aligned(64)));
 static uint32_t           g_jit_eq_ident_cls[256] __attribute__((aligned(64)));
 static uint32_t           g_jit_fc_arr_at  = 0xFFFFFFFFU;
@@ -1650,6 +1663,9 @@ llvmir_fill_hot_state_full(LLVMIRHotState *st)
 #ifdef __EMSCRIPTEN__
     /* Ties the --address32 inline write-barrier shortcut to memoryEmscripten.c. */
     assert(GIV(memoryMap)->permSpaceStart == 0);
+#else
+    /* Young-receiver write-barrier fast path assumes PermSpace never aliases newSpaceMask. */
+    assert((SPUR_PERM_SPACE_START & st->spaceMaskToUse) != st->newSpaceMask);
 #endif
     st->permSpaceStart    = SPUR_PERM_SPACE_START;
     st->primFullClosureValue = (int64_t)(intptr_t)primitiveFullClosureValue;
@@ -1689,6 +1705,7 @@ llvmir_fill_hot_state_full(LLVMIRHotState *st)
     st->byteSymbolEqClassIdx   = g_jit_fc_bsym_eq;
     st->byteArraySizeClassIdx  = g_jit_fc_barr_sz;
     st->charEqIsIdent          = g_jit_fc_char_eq;
+    st->jitMegaCache           = g_jit_mega_cache;
 #endif
 #ifdef LLVM_IR_AOT
     st->aotOutEntry            = NULL;
@@ -1863,6 +1880,10 @@ llvmir_rt_generic(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, 
     }
 #endif
     llvmir_write_out_state(st, 0);
+#ifdef LLVM_IR_JIT
+    st->out_tos = 0;
+    llvmir_jit_try_osr(st, 0);
+#endif
 }
 
 void
@@ -2034,6 +2055,13 @@ llvmir_rt_return(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, O
     GIV(method)             = (usqInt)arg_method;
     interpretGeneric(arg_is_caller_return ? LLVMIR_HE_CALLERRETURN : LLVMIR_HE_RETURN, (sqInt)arg_ret_val);
     llvmir_write_out_state(st, 0);
+#ifdef LLVM_IR_JIT
+    llvmir_jit_try_retmap_after_prim(st, st->out_ip - 1);
+    if (!st->jitOutEntry) {
+        st->out_tos = 0;
+        llvmir_jit_try_osr(st, 0);
+    }
+#endif
 }
 
 /* Returns 1 if result is in st->out_tos (resume State 1), 0 if resumed in State 0 */
@@ -2265,6 +2293,46 @@ llvmir_rt_context_ivar(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg
     st->out_tos             = (Oop)instVarofContext((sqInt)arg_idx, (sqInt)rcvr);
     llvmir_write_out_state(st, 0);
 }
+
+#ifdef LLVM_IR_JIT
+/* RSB-preserving Pass 2 JIT leaf helpers for frame marriage & Context ivar reads.
+ * marryFrameSP / instVarofContext allocate only from Spur's ee reserve and never
+ * invoke GC synchronously, so the JIT caller's frame, registers, and RSB stay intact. */
+void
+llvmir_rt_marry_for_closure_leaf(LLVMIRHotState *st, char *arg_sp, char *arg_fp, Oop arg_method, uint32_t arg_num_copied)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    (void)st;
+    GIV(framePointer) = arg_fp;
+    GIV(stackPointer) = arg_sp;
+    GIV(method)       = (usqInt)arg_method;
+    marryFrameSP(arg_fp, arg_sp + (uintptr_t)arg_num_copied * 8);
+}
+
+Oop
+llvmir_rt_marry_this_context_leaf(LLVMIRHotState *st, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    (void)st;
+    GIV(framePointer) = arg_fp;
+    GIV(stackPointer) = arg_sp;
+    GIV(method)       = (usqInt)arg_method;
+    return (Oop)marryFrameSP(arg_fp, arg_sp);
+}
+
+Oop
+llvmir_rt_context_ivar_leaf(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method, uint32_t arg_idx)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    (void)st;
+    Oop rcvr = *(Oop *)(arg_fp + FoxIFReceiver);
+    GIV(framePointer)       = arg_fp;
+    GIV(instructionPointer) = arg_ip + 2;
+    GIV(stackPointer)       = arg_sp;
+    GIV(method)             = (usqInt)arg_method;
+    return (Oop)instVarofContext((sqInt)arg_idx, (sqInt)rcvr);
+}
+#endif
 
 #ifdef LLVM_IR_AOT
 /* =========================================================================
