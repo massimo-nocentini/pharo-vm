@@ -1,22 +1,27 @@
 # Build the Pharo VM (CoInterpreter, from the C sources that VMMaker
-# generates once, in the generate job, for every native job) and upload
-# the CPack bin zip of each platform as an artifact:
+# generates once, in the generate job, for every native job, plus the
+# unified LLVM-IR Hybrid JIT+AOT StackVM zips for Linux and macOS arm64)
+# and upload the CPack bin zip of each platform as an artifact:
 #
-#   PharoVM-<version>-Linux-x86_64-bin.zip     ubuntu-24.04
-#   PharoVM-<version>-Linux-aarch64-bin.zip    ubuntu-24.04-arm
-#   PharoVM-<version>-Darwin-x86_64-bin.zip    macos-15-intel
-#   PharoVM-<version>-Darwin-arm64-bin.zip     macos-15
-#   PharoVM-<version>-Windows-x86_64-bin.zip   windows-2025, MSYS2 UCRT64
-#   PharoVM-<version>-Windows-arm64-bin.zip    windows-11-arm, MSYS2 CLANGARM64
-#   PharoVM-<version>-WebAssembly-bin.zip      ubuntu-24.04, Emscripten
+#   PharoVM-<version>-Linux-x86_64-bin.zip          ubuntu-24.04
+#   PharoVM-<version>-Linux-aarch64-bin.zip         ubuntu-24.04-arm
+#   PharoVM-<version>-Linux-x86_64-llvmir-bin.zip   ubuntu-24.04 (LLVM-IR JIT+AOT)
+#   PharoVM-<version>-Linux-aarch64-llvmir-bin.zip  ubuntu-24.04-arm (LLVM-IR JIT+AOT)
+#   PharoVM-<version>-Darwin-x86_64-bin.zip         macos-15-intel
+#   PharoVM-<version>-Darwin-arm64-bin.zip          macos-15
+#   PharoVM-<version>-Darwin-arm64-llvmir-bin.zip   macos-15 (LLVM-IR JIT+AOT)
+#   PharoVM-<version>-Windows-x86_64-bin.zip        windows-2025, MSYS2 UCRT64
+#   PharoVM-<version>-Windows-arm64-bin.zip         windows-11-arm, MSYS2 CLANGARM64
+#   PharoVM-<version>-WebAssembly-bin.zip           ubuntu-24.04, Emscripten (LLVM-IR + AOT + SIMD128)
 #
 # and the batteries image, PharoBatteries-<version>-Pharo15.zip, the Bloc
 # image, PharoBloc-<version>-Pharo15.zip, and the Glamorous Toolkit image,
 # PharoGToolkit-<version>-Pharo13.1.zip (below),
 # where <version> is the version of the VM without the count of commits
 # since its tag (v12.0.5-beta-4266c4ec4 for v12.0.5-beta+28.4266c4ec4).
-# On a push to pharo-12, when the seven jobs, the LLVM-IR job, the batteries,
-# Bloc and Glamorous Toolkit jobs and the cairo-stack job succeed, the zips
+# On a push to pharo-12, when the ten VM zips (linux, macos, windows,
+# llvm-ir, llvm-ir-macos, wasm), the batteries, Bloc and Glamorous Toolkit
+# jobs, the https-clone jobs and the cairo-stack job succeed, the zips
 # are also published as the GitHub release PharoVM-<version>, tagged at the
 # commit built, with the batteries, Bloc and Glamorous Toolkit images; other
 # branches keep them as artifacts of their run.
@@ -53,7 +58,10 @@
 #     clang, clang++, opt, llc, lld, llvm-objdump, llvm-readobj, llvm-nm,
 #     llvm-ar, llvm-ranlib, llvm-symbolizer and compiler-rt runtimes.
 #   - macOS uses Xcode's AppleClang (upstream llvmorg-23.1.7 publishes no
-#     macOS prebuilt archives, and the app bundles link the Apple SDK).
+#     macOS prebuilt archives, and the app bundles link the Apple SDK);
+#     llvm-ir-macos installs Homebrew upstream LLVM solely for build-time IR
+#     lowering (LLVMIR_CLANG/opt/llc/llvm-objdump) with zero runtime LLVM or
+#     Homebrew linkage.
 #   - Windows uses MSYS2's clang:p (UCRT64 / CLANGARM64) with
 #     -DCMAKE_C_COMPILER and -DCMAKE_CXX_COMPILER (upstream llvmorg-23.1.7 only
 #     ships pc-windows-msvc archives, whereas Windows builds MinGW-w64).
@@ -914,23 +922,32 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  # Opt-in build-time Unified LLVM IR Instruction Representation (docs/LLVMIRInstructionRepresentation.md):
-  # builds and verifies StackVM with Pass 1 (-DLLVM_IR_INTERP=ON) and Pass 2
-  # Copy-and-Patch JIT (-DLLVM_IR_JIT=ON) natively on BOTH x86_64 and aarch64,
-  # cross-ISA stencil extraction from the exact same canonical.ll, zero runtime
-  # LLVM linkage, real Pharo SUnit execution, and the experiments/llvm-ir-prototype
-  # checks using the exact same upstream LLVM 23.1.7 distribution.
+  # Build-time Unified LLVM IR Instruction Representation (docs/LLVMIRInstructionRepresentation.md):
+  # builds, verifies, and packages the full Hybrid StackVM (Pass 1 musttail
+  # threaded interpreter + Pass 2 Copy-and-Patch Baseline JIT + Pass 3 Offline
+  # Whole-Method AOT + Stage 3 SIMD primitives + pinned cairo stack) natively
+  # on BOTH x86_64 and aarch64, plus Option 3 Slang & C-vs-Simulator parity,
+  # cross-ISA/Wasm lowering checks, IR invariant checks, 5-way differential
+  # fuzzing, zero runtime LLVM linkage, and real Pharo SUnit execution.
   llvm-ir:
-    name: Linux ${{ matrix.arch }} (LLVM-IR JIT)
+    name: Linux ${{ matrix.arch }} (LLVM-IR JIT+AOT)
     needs: generate
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
           - { arch: x86_64,  runner: ubuntu-24.04,     cross_arch: aarch64 }
           - { arch: aarch64, runner: ubuntu-24.04-arm, cross_arch: x86_64 }
+    env:
+      # Keep identical to the linux job so the cairo-stack toolchain fingerprint
+      # and actions/cache key match 1-for-1.
+      SDL_DEV_PACKAGES: >-
+        libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+        libxss-dev libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev
+        wayland-protocols libpulse-dev libpipewire-0.3-dev libasound2-dev
+        libdbus-1-dev libibus-1.0-dev libudev-dev libegl-dev libgl-dev
     steps:
       - uses: actions/checkout@v7
         with:
@@ -959,7 +976,7 @@ jobs:
       - name: Install the dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd cmake make python3 uuid-dev libssl-dev libffi-dev
+          sudo apt-get install -y --no-install-recommends zstd cmake make unzip python3 uuid-dev libssl-dev libffi-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth
 
       - name: Restore LLVM 23.1.7
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -973,6 +990,45 @@ jobs:
           echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
           echo "CC=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang" >> "$GITHUB_ENV"
           echo "CXX=$RUNNER_TEMP/llvm-$LLVM_VERSION/bin/clang++" >> "$GITHUB_ENV"
+
+      - name: Fingerprint the toolchain of the cairo stack
+        id: toolchain
+        shell: bash
+        run: |
+          {
+            uname -m
+            "$CC" --version | sed -n 1p
+            "$CXX" --version | sed -n 1p
+            ldd --version | sed -n 1p
+            cmake --version | sed -n 1p
+            gperf --version | sed -n 1p
+            nasm -v
+            python3 --version
+            perl -e 'print "perl $^V\n"'
+            make --version | sed -n 1p
+            g++-13 --version | sed -n 1p
+            "$CC" -v 2>&1 | grep 'Selected GCC'
+            # shellcheck disable=SC2086
+            dpkg-query -W $SDL_DEV_PACKAGES
+          } | tee "$RUNNER_TEMP/toolchain.txt"
+          echo "fp=$(sha256sum "$RUNNER_TEMP/toolchain.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cairo stack
+        id: cache
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cairo-stack
+          key: cairo-stack-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/cairo-stack/**', 'scripts/cairo-stack/**') }}-${{ steps.toolchain.outputs.fp }}
+
+      - name: Build the cairo stack
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mesonenv"
+          "$RUNNER_TEMP/mesonenv/bin/pip" install --quiet --require-hashes --only-binary :all: -r scripts/cairo-stack/requirements.txt
+          PATH="$RUNNER_TEMP/mesonenv/bin:$PATH" sh scripts/cairo-stack/build.sh --platform linux \
+            --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
+            --downloads "$RUNNER_TEMP/cairo-stack-dl" --glibc-max 2.38
 
       - name: Build slim Stock StackVM and enforce Option 3 Slang + C-vs-Simulator parity
         shell: bash
@@ -1011,97 +1067,73 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Configure StackVM (LLVM_IR_INTERP=ON, LLVM_IR_JIT=ON)
+      - name: Configure bundled Hybrid LLVM-IR VM (Pass 1 + Pass 2 JIT + Pass 3 AOT + SIMD)
         shell: bash
         run: |
           set -euo pipefail
           test -f build-stackvm/generated/64/vm/src/interp.c
           test -f build-stackvm/generated/64/vm/include/interp.h
-          cmake -S . -B build-llvmir \
+          cmake -S . -B build-llvmir-hybrid \
             -DFLAVOUR=StackVM \
             -DLLVM_IR_INTERP=ON \
             -DLLVM_IR_JIT=ON \
+            -DLLVM_IR_AOT=ON \
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DBUILD_BUNDLE=OFF \
-            -DFEATURE_LIB_CAIRO=OFF \
-            -DFEATURE_LIB_FREETYPE2=OFF 2>&1 | tee "$RUNNER_TEMP/configure-llvmir.txt"
+            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure-llvmir-hybrid.txt"; then exit 1; fi
           llvm_bin="$RUNNER_TEMP/llvm-$LLVM_VERSION/bin"
-          grep -Fq "LLVMIR_CLANG   = $llvm_bin/clang" "$RUNNER_TEMP/configure-llvmir.txt"
-          grep -Fq "LLVMIR_OPT     = $llvm_bin/opt" "$RUNNER_TEMP/configure-llvmir.txt"
-          grep -Fq "LLVMIR_LLC     = $llvm_bin/llc" "$RUNNER_TEMP/configure-llvmir.txt"
-          grep -Fq "LLVMIR_OBJDUMP = $llvm_bin/llvm-objdump" "$RUNNER_TEMP/configure-llvmir.txt"
-          grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, ${{ matrix.arch }}) enabled" "$RUNNER_TEMP/configure-llvmir.txt"
+          grep -Fq "LLVMIR_CLANG   = $llvm_bin/clang" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -Fq "LLVMIR_OPT     = $llvm_bin/opt" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -Fq "LLVMIR_LLC     = $llvm_bin/llc" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -Fq "LLVMIR_OBJDUMP = $llvm_bin/llvm-objdump" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, ${{ matrix.arch }}) enabled" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -Fq "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, ${{ matrix.arch }}) enabled" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
 
       - name: Check that CMake uses LLVM 23.1.7 clang and clang++
-        run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir
+        run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir-hybrid
 
-      - name: Build StackVM (LLVM_IR_INTERP=ON, LLVM_IR_JIT=ON)
-        run: cmake --build build-llvmir --parallel "$(nproc)"
+      - name: Build bundled Hybrid LLVM-IR VM
+        run: cmake --build build-llvmir-hybrid --parallel "$(nproc)"
 
-      - name: Verify zero runtime LLVM dependency and cross-ISA stencils (${{ matrix.cross_arch }})
+      - name: Package Hybrid LLVM-IR VM
+        run: cmake --build build-llvmir-hybrid --target package
+
+      - name: Drop the commit count from the name of the zip
+        run: |
+          cd build-llvmir-hybrid/build/packages
+          for zip in PharoVM-*-bin.zip; do mv "$zip" "$(echo "$zip" | sed -E 's/\+[0-9]+\./-/')"; done
+          ls -l PharoVM-*-Linux-${{ matrix.arch }}-llvmir-bin.zip
+
+      - name: Verify packaged zip (cairo stack, zero runtime LLVM linkage, JIT+AOT & SUnit)
         shell: bash
         run: |
           set -euo pipefail
-          ldd build-llvmir/build/vm/pharo build-llvmir/build/vm/libPharoVMCore.so | tee "$RUNNER_TEMP/llvmir-ldd.txt"
+          unzip -q build-llvmir-hybrid/build/packages/PharoVM-*-Linux-${{ matrix.arch }}-llvmir-bin.zip -d "$RUNNER_TEMP/vm-llvmir"
+          ldd "$RUNNER_TEMP/vm-llvmir/lib/pharo" "$RUNNER_TEMP/vm-llvmir/lib/libPharoVMCore.so" | tee "$RUNNER_TEMP/llvmir-ldd.txt"
           if grep -iE 'libLLVM|libclang' "$RUNNER_TEMP/llvmir-ldd.txt"; then
             echo "unexpected runtime LLVM linkage"
             exit 1
           fi
-          cross="${{ matrix.cross_arch }}"
-          llc_extra=()
-          if [ "$cross" = "aarch64" ]; then
-            llc_extra=(-mattr=+reserve-x18)
-          fi
-          python3 -I src/llvmir/tools/lower_pass2.py build-llvmir/llvmir/canonical.ll --target "$cross" \
-            -o "$RUNNER_TEMP/stencils_${cross}.ll"
-          opt -O3 "$RUNNER_TEMP/stencils_${cross}.ll" -o "$RUNNER_TEMP/stencils_${cross}.bc"
-          llc -mtriple="${cross}-unknown-linux-gnu" -relocation-model=pic -code-model=small -function-sections -O3 \
-            "${llc_extra[@]}" -filetype=obj "$RUNNER_TEMP/stencils_${cross}.bc" -o "$RUNNER_TEMP/stencils_${cross}.o"
-          python3 -I src/llvmir/tools/extract_stencils.py "$RUNNER_TEMP/stencils_${cross}.o" \
-            --arch "$cross" --objdump "$(command -v llvm-objdump)" \
-            -o "$RUNNER_TEMP/stencils_${cross}.h" | tee "$RUNNER_TEMP/${cross}-stencils.txt"
-          grep -Eq "extract_stencils \[$cross\]: [1-9][0-9]* stencils" "$RUNNER_TEMP/${cross}-stencils.txt"
-          # Phase 6: verify WebAssembly Pass 1 lowering (both --address32 and 64-bit) from the EXACT SAME canonical.ll
-          for wflag in "--address32" ""; do
-            tag="wasm64${wflag:+_a32}"
-            python3 -I src/llvmir/tools/lower_pass1_wasm.py $wflag build-llvmir/llvmir/canonical.ll \
-              -o "$RUNNER_TEMP/interp_${tag}.ll"
-            opt -O3 "$RUNNER_TEMP/interp_${tag}.ll" -o "$RUNNER_TEMP/interp_${tag}.bc"
-            llc -mtriple=wasm64-unknown-emscripten -O3 -filetype=obj \
-              "$RUNNER_TEMP/interp_${tag}.bc" -o "$RUNNER_TEMP/interp_${tag}.o"
-            test -s "$RUNNER_TEMP/interp_${tag}.o"
-          done
-          # Phase 7: verify Pass 3 Offline Whole-Method AOT lowering across x86_64, aarch64, and wasm64 from the EXACT SAME canonical.ll
-          aot_profile="src/llvmir/profiles/aot_core_profile.json"
-          for spec in "x86_64:linux::x86_64-unknown-linux-gnu" "aarch64:linux::aarch64-unknown-linux-gnu" "wasm64:emscripten:--address32:wasm64-unknown-emscripten"; do
-            IFS=: read -r a_tgt a_os a_extra a_triple <<< "$spec"
-            a_tag="${a_tgt}_${a_os}"
-            python3 -I src/llvmir/tools/lower_pass3_aot.py build-llvmir/llvmir/canonical.ll "$aot_profile" \
-              --target "$a_tgt" --os "$a_os" $a_extra -o "$RUNNER_TEMP/aot_${a_tag}.ll"
-            opt -O3 "$RUNNER_TEMP/aot_${a_tag}.ll" -o "$RUNNER_TEMP/aot_${a_tag}.bc"
-            llc -mtriple="$a_triple" -O3 -filetype=obj \
-              "$RUNNER_TEMP/aot_${a_tag}.bc" -o "$RUNNER_TEMP/aot_${a_tag}.o"
-            test -s "$RUNNER_TEMP/aot_${a_tag}.o"
-          done
-
-      - name: Test StackVM LLVM-IR Pass 2 JIT on VMMaker.image
-        shell: bash
-        run: |
-          set -euo pipefail
-          cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-pass2"
-          vm="$PWD/build-llvmir/build/vm/pharo"
-          img="$RUNNER_TEMP/vmmaker-pass2/VMMaker.image"
+          sh scripts/cairo-stack/check.sh --bundle "$RUNNER_TEMP/vm-llvmir" --platform linux --glibc-max 2.38 --glibcxx-max 3.4.32 | tee "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls verify ok' "$RUNNER_TEMP/cairo-stack-check.txt"
+          cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-hybrid"
+          vm="$RUNNER_TEMP/vm-llvmir/pharo"
+          img="$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image"
           (
-            cd "$RUNNER_TEMP/vmmaker-pass2"
+            cd "$RUNNER_TEMP/vmmaker-hybrid"
             "$vm" --version | tee "$RUNNER_TEMP/llvmir-version.txt"
             grep -Fq "Clang $LLVM_VERSION" "$RUNNER_TEMP/llvmir-version.txt"
             "$vm" --headless "$img" --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/llvmir-eval.txt"
             grep -qx 7 "$RUNNER_TEMP/llvmir-eval.txt"
-            LLVMIR_JIT_STATS=1 "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-bench.txt"
+            LLVMIR_JIT_STATS=1 LLVMIR_AOT_STATS=1 "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-bench.txt"
             grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/llvmir-bench.txt"
             grep -Eq '\[LLVM-IR Pass 2 JIT\] compiled=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-bench.txt"
+            grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-bench.txt"
             "$vm" --headless "$img" --no-default-preferences eval "
               | suite res |
               suite := TestSuite new.
@@ -1119,35 +1151,46 @@ jobs:
             grep -Eq "LLVMIR SUnit ok: [1-9][0-9]* passed" "$RUNNER_TEMP/llvmir-sunit.txt"
           )
 
-      - name: Build and verify StackVM Pass 3 Offline Whole-Method AOT (LLVM_IR_AOT=ON)
+      - name: Verify cross-ISA stencils (${{ matrix.cross_arch }}), Wasm Pass 1, and Pass 3 AOT lowering
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . -B build-llvmir-aot \
-            -DFLAVOUR=StackVM \
-            -DLLVM_IR_INTERP=ON \
-            -DLLVM_IR_JIT=OFF \
-            -DLLVM_IR_AOT=ON \
-            -DGENERATE_SOURCES=OFF \
-            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
-            -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DBUILD_BUNDLE=OFF \
-            -DFEATURE_LIB_CAIRO=OFF \
-            -DFEATURE_LIB_FREETYPE2=OFF
-          cmake --build build-llvmir-aot --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
-          ldd build-llvmir-aot/build/vm/pharo build-llvmir-aot/build/vm/libPharoVMCore.so | tee "$RUNNER_TEMP/llvmir-aot-ldd.txt"
-          if grep -iE 'libLLVM|libclang' "$RUNNER_TEMP/llvmir-aot-ldd.txt"; then
-            echo "unexpected runtime LLVM linkage"
-            exit 1
+          cross="${{ matrix.cross_arch }}"
+          llc_extra=()
+          if [ "$cross" = "aarch64" ]; then
+            llc_extra=(-mattr=+reserve-x18)
           fi
-          vm="$PWD/build-llvmir-aot/build/vm/pharo"
-          img="$RUNNER_TEMP/vmmaker-pass2/VMMaker.image"
-          (
-            cd "$RUNNER_TEMP/vmmaker-pass2"
-            LLVMIR_AOT_STATS=1 "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-aot-bench.txt"
-            grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/llvmir-aot-bench.txt"
-            grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-aot-bench.txt"
-          )
+          python3 -I src/llvmir/tools/lower_pass2.py build-llvmir-hybrid/llvmir/canonical.ll --target "$cross" \
+            -o "$RUNNER_TEMP/stencils_${cross}.ll"
+          opt -O3 "$RUNNER_TEMP/stencils_${cross}.ll" -o "$RUNNER_TEMP/stencils_${cross}.bc"
+          llc -mtriple="${cross}-unknown-linux-gnu" -relocation-model=pic -code-model=small -function-sections -O3 \
+            "${llc_extra[@]}" -filetype=obj "$RUNNER_TEMP/stencils_${cross}.bc" -o "$RUNNER_TEMP/stencils_${cross}.o"
+          python3 -I src/llvmir/tools/extract_stencils.py "$RUNNER_TEMP/stencils_${cross}.o" \
+            --arch "$cross" --objdump "$(command -v llvm-objdump)" \
+            -o "$RUNNER_TEMP/stencils_${cross}.h" | tee "$RUNNER_TEMP/${cross}-stencils.txt"
+          grep -Eq "extract_stencils \[$cross\]: [1-9][0-9]* stencils" "$RUNNER_TEMP/${cross}-stencils.txt"
+          # Phase 6: verify WebAssembly Pass 1 lowering (both --address32 and 64-bit) from the EXACT SAME canonical.ll
+          for wflag in "--address32" ""; do
+            tag="wasm64${wflag:+_a32}"
+            python3 -I src/llvmir/tools/lower_pass1_wasm.py $wflag build-llvmir-hybrid/llvmir/canonical.ll \
+              -o "$RUNNER_TEMP/interp_${tag}.ll"
+            opt -O3 "$RUNNER_TEMP/interp_${tag}.ll" -o "$RUNNER_TEMP/interp_${tag}.bc"
+            llc -mtriple=wasm64-unknown-emscripten -O3 -filetype=obj \
+              "$RUNNER_TEMP/interp_${tag}.bc" -o "$RUNNER_TEMP/interp_${tag}.o"
+            test -s "$RUNNER_TEMP/interp_${tag}.o"
+          done
+          # Phase 7: verify Pass 3 Offline Whole-Method AOT lowering across x86_64, aarch64, and wasm64 from the EXACT SAME canonical.ll
+          aot_profile="src/llvmir/profiles/aot_core_profile.json"
+          for spec in "x86_64:linux::x86_64-unknown-linux-gnu" "aarch64:linux::aarch64-unknown-linux-gnu" "wasm64:emscripten:--address32:wasm64-unknown-emscripten"; do
+            IFS=: read -r a_tgt a_os a_extra a_triple <<< "$spec"
+            a_tag="${a_tgt}_${a_os}"
+            python3 -I src/llvmir/tools/lower_pass3_aot.py build-llvmir-hybrid/llvmir/canonical.ll "$aot_profile" \
+              --target "$a_tgt" --os "$a_os" $a_extra -o "$RUNNER_TEMP/aot_${a_tag}.ll"
+            opt -O3 "$RUNNER_TEMP/aot_${a_tag}.ll" -o "$RUNNER_TEMP/aot_${a_tag}.bc"
+            llc -mtriple="$a_triple" -O3 -filetype=obj \
+              "$RUNNER_TEMP/aot_${a_tag}.bc" -o "$RUNNER_TEMP/aot_${a_tag}.o"
+            test -s "$RUNNER_TEMP/aot_${a_tag}.o"
+          done
 
       - name: Verify LLVM-IR invariants (--self-test & --mutate-real)
         shell: bash
@@ -1156,79 +1199,59 @@ jobs:
           arch="${{ matrix.arch }}"
           python3 -I src/llvmir/tools/verify_ir.py --self-test
           python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-native --arch "$arch" \
-            --canonical build-llvmir/llvmir/canonical.ll build-llvmir/llvmir/interp_pass1.ll
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll build-llvmir-hybrid/llvmir/interp_pass1.ll
           python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass2-stencils --arch "$arch" \
-            --canonical build-llvmir/llvmir/canonical.ll \
-            --header "build-llvmir/llvmir/stencils_${arch}.h" \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --header "build-llvmir-hybrid/llvmir/stencils_${arch}.h" \
             --jit-inc src/llvmir/src/jit_pass2.inc \
-            "build-llvmir/llvmir/stencils_${arch}.ll"
+            "build-llvmir-hybrid/llvmir/stencils_${arch}.ll"
           python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass3-aot --target "$arch" \
-            --canonical build-llvmir-aot/llvmir/canonical.ll \
-            "build-llvmir-aot/llvmir/aot_pass3_${arch}.ll"
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            "build-llvmir-hybrid/llvmir/aot_pass3_${arch}.ll"
           python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode simd-prims --target "$arch" \
-            --obj "build-llvmir/llvmir/simd_prims_${arch}.o" \
+            --obj "build-llvmir-hybrid/llvmir/simd_prims_${arch}.o" \
             --objdump "$(command -v llvm-objdump)" \
-            "build-llvmir/llvmir/simd_prims_${arch}.ll"
+            "build-llvmir-hybrid/llvmir/simd_prims_${arch}.ll"
 
-      - name: Configure, build and smoke-test Pass 1 standalone (LLVM_IR_INTERP=ON, LLVM_IR_JIT=OFF)
+      - name: Build slim standalone tiers (Pass 1, Pass 2, Pass 3) and run cross-tier differential fuzzer
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . -B build-llvmir-pass1 \
-            -DFLAVOUR=StackVM \
-            -DLLVM_IR_INTERP=ON \
-            -DLLVM_IR_JIT=OFF \
-            -DGENERATE_SOURCES=OFF \
-            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
-            -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DBUILD_BUNDLE=OFF \
-            -DFEATURE_LIB_CAIRO=OFF \
-            -DFEATURE_LIB_FREETYPE2=OFF
-          sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir-pass1
-          cmake --build build-llvmir-pass1 --parallel "$(nproc)"
-          if ldd build-llvmir-pass1/build/vm/pharo build-llvmir-pass1/build/vm/libPharoVMCore.so | grep -iE 'libLLVM|libclang'; then
-            echo "unexpected runtime LLVM linkage in Pass 1"
-            exit 1
-          fi
-          cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-pass1"
-          vm="$PWD/build-llvmir-pass1/build/vm/pharo"
-          img="$RUNNER_TEMP/vmmaker-pass1/VMMaker.image"
+          for spec in "build-llvmir-pass1:OFF:OFF" "build-llvmir:ON:OFF" "build-llvmir-aot:OFF:ON"; do
+            IFS=: read -r bdir f_jit f_aot <<< "$spec"
+            cmake -S . -B "$bdir" \
+              -DFLAVOUR=StackVM \
+              -DLLVM_IR_INTERP=ON \
+              -DLLVM_IR_JIT="$f_jit" \
+              -DLLVM_IR_AOT="$f_aot" \
+              -DGENERATE_SOURCES=OFF \
+              -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+              -DBUILD_WITH_GRAPHVIZ=OFF \
+              -DBUILD_BUNDLE=OFF \
+              -DFEATURE_LIB_CAIRO=OFF \
+              -DFEATURE_LIB_FREETYPE2=OFF
+            sh scripts/check-clang.sh --version "$LLVM_VERSION" "$bdir"
+            cmake --build "$bdir" --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
+            if ldd "$bdir/build/vm/pharo" "$bdir/build/vm/libPharoVMCore.so" | grep -iE 'libLLVM|libclang'; then
+              echo "unexpected runtime LLVM linkage in $bdir"
+              exit 1
+            fi
+          done
+          img="$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image"
           (
-            cd "$RUNNER_TEMP/vmmaker-pass1"
-            "$vm" --headless "$img" --no-default-preferences eval '3 + 4' | tee "$RUNNER_TEMP/pass1-eval.txt"
-            grep -qx 7 "$RUNNER_TEMP/pass1-eval.txt"
-            "$vm" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' | tee "$RUNNER_TEMP/pass1-bench.txt"
-            grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/pass1-bench.txt"
+            cd "$RUNNER_TEMP/vmmaker-hybrid"
+            "$PWD/build-llvmir-pass1/build/vm/pharo" --headless "$img" --no-default-preferences eval '3 + 4' | grep -qx 7
+            LLVMIR_AOT_STATS=1 "$PWD/build-llvmir-aot/build/vm/pharo" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-aot-bench.txt"
+            grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-aot-bench.txt"
           )
-
-      - name: Build slim Hybrid JIT+AOT and run cross-tier differential fuzzer
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-llvmir-hybrid \
-            -DFLAVOUR=StackVM \
-            -DLLVM_IR_INTERP=ON \
-            -DLLVM_IR_JIT=ON \
-            -DLLVM_IR_AOT=ON \
-            -DGENERATE_SOURCES=OFF \
-            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
-            -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DBUILD_BUNDLE=OFF \
-            -DFEATURE_LIB_CAIRO=OFF \
-            -DFEATURE_LIB_FREETYPE2=OFF
-          cmake --build build-llvmir-hybrid --target pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$(nproc)"
-          if ldd build-llvmir-hybrid/build/vm/pharo build-llvmir-hybrid/build/vm/libPharoVMCore.so | grep -iE 'libLLVM|libclang'; then
-            echo "unexpected runtime LLVM linkage in build-llvmir-hybrid"
-            exit 1
-          fi
           python3 -I src/llvmir/tools/diff_fuzz.py \
             --seed 1337 --cases 40 --iters 25 --timeout 360 \
-            --image "$RUNNER_TEMP/vmmaker-pass2/VMMaker.image" \
+            --image "$img" \
             --vm "stack-stock=$PWD/build-llvmir-stock/build/vm/pharo:ref" \
             --vm "pass1-native=$PWD/build-llvmir-pass1/build/vm/pharo" \
             --vm "pass2-jit=$PWD/build-llvmir/build/vm/pharo:jit" \
             --vm "pass3-aot=$PWD/build-llvmir-aot/build/vm/pharo:aot" \
-            --vm "hybrid-jit-aot=$PWD/build-llvmir-hybrid/build/vm/pharo:jit,aot"
+            --vm "hybrid-jit-aot=$RUNNER_TEMP/vm-llvmir/pharo:jit,aot"
 
       - name: Run the LLVM-IR prototype checks
         shell: bash
@@ -1241,15 +1264,25 @@ jobs:
             make -C experiments/llvm-ir-prototype clean aarch64-stencils
           fi
 
-  # Apple Silicon (arm64) LLVM-IR Pass 1 + Pass 2 Copy-and-Patch JIT + Pass 3 AOT + SIMD CI job.
-  # Non-blocking for release (same as Linux llvm-ir): proves Homebrew upstream LLVM selection
-  # (rejecting AppleClang), Mach-O Pass 1/Pass 3/SIMD codegen & verification, MAP_JIT W^X execution,
-  # zero runtime libLLVM/Homebrew linkage, differential fuzzing, and tinyBenchmarks on macOS arm64.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build-llvmir-hybrid/build/packages/PharoVM-*-Linux-${{ matrix.arch }}-llvmir-bin.zip
+          archive: false
+          if-no-files-found: error
+
+  # Apple Silicon (arm64) LLVM-IR Hybrid Pass 1 + Pass 2 Copy-and-Patch JIT +
+  # Pass 3 AOT + Stage 3 SIMD + pinned cairo stack release artifact & CI job.
+  # Builds the cairo stack BEFORE installing Homebrew LLVM so the toolchain
+  # fingerprint and actions/cache key match the macos arm64 job 1-for-1 and
+  # Homebrew never enters the stack build. Verifies AppleClang rejection for
+  # LLVMIR_CLANG, Mach-O Pass 1/Pass 3/SIMD codegen & invariants, MAP_JIT W^X
+  # execution, cairo-stack check.sh, zero runtime libLLVM/Homebrew linkage,
+  # C-vs-Simulator parity, differential fuzzing, and uploads the release zip.
   llvm-ir-macos:
     name: macOS arm64 (LLVM-IR JIT+AOT)
     needs: generate
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       CC: clang
       CXX: clang++
@@ -1276,6 +1309,40 @@ jobs:
         with:
           name: generated-sources-stackvm
           path: build-stackvm/generated
+
+      - name: Fingerprint the toolchain of the cairo stack
+        id: toolchain
+        shell: bash
+        run: |
+          {
+            uname -m
+            xcodebuild -version | tr '\n' ' '; echo
+            xcrun --show-sdk-version
+            clang --version | sed -n 1p
+            cmake --version | sed -n 1p
+            gperf --version | sed -n 1p
+            python3 --version
+            perl -e 'print "perl $^V\n"'
+            make --version | sed -n 1p
+          } | tee "$RUNNER_TEMP/toolchain.txt"
+          echo "fp=$(shasum -a 256 "$RUNNER_TEMP/toolchain.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cairo stack
+        id: cache
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cairo-stack
+          key: cairo-stack-${{ runner.os }}-arm64-${{ hashFiles('cmake/cairo-stack/**', 'scripts/cairo-stack/**') }}-${{ steps.toolchain.outputs.fp }}
+
+      - name: Build the cairo stack
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mesonenv"
+          "$RUNNER_TEMP/mesonenv/bin/pip" install --quiet --require-hashes --only-binary :all: -r scripts/cairo-stack/requirements.txt
+          PATH="$RUNNER_TEMP/mesonenv/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=11.0 sh scripts/cairo-stack/build.sh --platform darwin \
+            --arch arm64 --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
+            --downloads "$RUNNER_TEMP/cairo-stack-dl"
 
       - name: Install Homebrew upstream LLVM
         shell: bash
@@ -1320,51 +1387,108 @@ jobs:
           fi
           grep -Fq "requires upstream LLVM" "$RUNNER_TEMP/appleclang-reject.txt"
 
-      - name: Configure and build Stock StackVM and Hybrid LLVM-IR JIT+AOT (arm64)
+      - name: Build slim Stock StackVM oracle (arm64)
         shell: bash
         run: |
           set -euo pipefail
           ncpu="$(sysctl -n hw.ncpu)"
-          for spec in "build-llvmir-stock:OFF:OFF:OFF" "build-llvmir-hybrid:ON:ON:ON"; do
-            IFS=: read -r bdir f_interp f_jit f_aot <<< "$spec"
-            cmake -S . -B "$bdir" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DFLAVOUR=StackVM \
-              -DLLVM_IR_INTERP="$f_interp" \
-              -DLLVM_IR_JIT="$f_jit" \
-              -DLLVM_IR_AOT="$f_aot" \
-              -DGENERATE_SOURCES=OFF \
-              -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
-              -DBUILD_WITH_GRAPHVIZ=OFF \
-              -DBUILD_BUNDLE=OFF \
-              -DFEATURE_LIB_CAIRO=OFF \
-              -DFEATURE_LIB_FREETYPE2=OFF \
-              -DCMAKE_OSX_ARCHITECTURES=arm64 \
-              -DCMAKE_OSX_SYSROOT=macosx 2>&1 | tee "$RUNNER_TEMP/configure-${bdir}.txt"
-            sh scripts/check-clang.sh "$bdir"
-            if [ "$f_interp" = "ON" ]; then
-              grep -Fq "LLVMIR_CLANG   = $BREW_LLVM_BIN/clang" "$RUNNER_TEMP/configure-${bdir}.txt"
-              grep -Fq "LLVMIR_OPT     = $BREW_LLVM_BIN/opt" "$RUNNER_TEMP/configure-${bdir}.txt"
-              grep -Fq "LLVMIR_LLC     = $BREW_LLVM_BIN/llc" "$RUNNER_TEMP/configure-${bdir}.txt"
-              grep -Fq "LLVMIR_OBJDUMP = $BREW_LLVM_BIN/llvm-objdump" "$RUNNER_TEMP/configure-${bdir}.txt"
-              grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, aarch64) enabled" "$RUNNER_TEMP/configure-${bdir}.txt"
-              grep -Fq "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, aarch64) enabled" "$RUNNER_TEMP/configure-${bdir}.txt"
-            fi
-            cmake --build "$bdir" --target Pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$ncpu"
-            bin="$bdir/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo"
-            core="$bdir/build/vm/Debug/Pharo.app/Contents/MacOS/Plugins/libPharoVMCore.dylib"
-            test -x "$bin"
-            test -f "$core"
-            otool -L "$bin" "$core" | tee "$RUNNER_TEMP/otool-${bdir}.txt"
-            if grep -iE 'libLLVM|libclang|/opt/homebrew' "$RUNNER_TEMP/otool-${bdir}.txt"; then
-              echo "ERROR: unexpected runtime LLVM or Homebrew linkage in $bdir"
-              exit 1
-            fi
-            if otool -l "$bin" "$core" | grep -A 2 'cmd LC_RPATH' | grep -q '/opt/homebrew'; then
-              echo "ERROR: unexpected /opt/homebrew LC_RPATH in $bdir"
-              exit 1
-            fi
-          done
+          cmake -S . -B build-llvmir-stock \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=OFF \
+            -DLLVM_IR_JIT=OFF \
+            -DLLVM_IR_AOT=OFF \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=macosx
+          sh scripts/check-clang.sh build-llvmir-stock
+          cmake --build build-llvmir-stock --target Pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$ncpu"
+
+      - name: Configure bundled Hybrid LLVM-IR VM (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-llvmir-hybrid \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=ON \
+            -DLLVM_IR_JIT=ON \
+            -DLLVM_IR_AOT=ON \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DICEBERG_DEFAULT_REMOTE=httpsUrl \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=macosx \
+            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"; then exit 1; fi
+          grep -Fq "LLVMIR_CLANG   = $BREW_LLVM_BIN/clang" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -Fq "LLVMIR_OPT     = $BREW_LLVM_BIN/opt" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -Fq "LLVMIR_LLC     = $BREW_LLVM_BIN/llc" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -Fq "LLVMIR_OBJDUMP = $BREW_LLVM_BIN/llvm-objdump" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, aarch64) enabled" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+          grep -Fq "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, aarch64) enabled" "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
+
+      - name: Check that CMake uses clang and clang++
+        run: sh scripts/check-clang.sh build-llvmir-hybrid
+
+      - name: Build bundled Hybrid LLVM-IR VM (arm64)
+        run: cmake --build build-llvmir-hybrid --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Package Hybrid LLVM-IR VM (arm64)
+        run: cmake --build build-llvmir-hybrid --target package
+
+      - name: Drop the commit count from the name of the zip
+        run: |
+          cd build-llvmir-hybrid/build/packages
+          for zip in PharoVM-*-bin.zip; do mv "$zip" "$(echo "$zip" | sed -E 's/\+[0-9]+\./-/')"; done
+          ls -l PharoVM-*-Darwin-arm64-llvmir-bin.zip
+
+      - name: Trust a test CA
+        shell: bash
+        run: |
+          ca="$RUNNER_TEMP/tls-ca"
+          mkdir -p "$ca"
+          printf '%s\n' '[req]' 'distinguished_name = dn' '[dn]' '[ca]' 'basicConstraints = critical, CA:TRUE' \
+            'keyUsage = critical, keyCertSign, cRLSign' 'subjectKeyIdentifier = hash' '[srv]' 'basicConstraints = CA:FALSE' \
+            'keyUsage = critical, digitalSignature, keyEncipherment' 'extendedKeyUsage = serverAuth' \
+            'subjectAltName = DNS:localhost, IP:127.0.0.1' > "$ca/openssl.cnf"
+          cd "$ca"
+          /usr/bin/openssl req -new -x509 -nodes -newkey rsa:2048 -sha256 -keyout ca.key -out ca.pem -days 2 \
+            -subj "/CN=Pharo VM CI test CA ${{ github.run_id }}" -config openssl.cnf -extensions ca
+          /usr/bin/openssl req -new -nodes -newkey rsa:2048 -sha256 -keyout server.key -out server.csr -subj /CN=localhost -config openssl.cnf
+          /usr/bin/openssl x509 -req -sha256 -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -days 2 \
+            -extfile openssl.cnf -extensions srv
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem
+          security verify-cert -c server.pem -p ssl -s localhost || echo "::warning::security verify-cert does not trust server.pem yet"
+
+      - name: Verify packaged macOS zip (zero LLVM/Homebrew linkage & cairo stack)
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q build-llvmir-hybrid/build/packages/PharoVM-*-Darwin-arm64-llvmir-bin.zip -d "$RUNNER_TEMP/vm-llvmir"
+          bin="$RUNNER_TEMP/vm-llvmir/Pharo.app/Contents/MacOS/Pharo"
+          core="$RUNNER_TEMP/vm-llvmir/Pharo.app/Contents/MacOS/Plugins/libPharoVMCore.dylib"
+          test -x "$bin"
+          test -f "$core"
+          otool -L "$bin" "$core" | tee "$RUNNER_TEMP/otool-llvmir-hybrid.txt"
+          if grep -iE 'libLLVM|libclang|/opt/homebrew' "$RUNNER_TEMP/otool-llvmir-hybrid.txt"; then
+            echo "ERROR: unexpected runtime LLVM or Homebrew linkage in packaged Pharo.app"
+            exit 1
+          fi
+          if otool -l "$bin" "$core" | grep -A 2 'cmd LC_RPATH' | grep -q '/opt/homebrew'; then
+            echo "ERROR: unexpected /opt/homebrew LC_RPATH in packaged Pharo.app"
+            exit 1
+          fi
+          sh scripts/cairo-stack/check.sh --bundle "$RUNNER_TEMP/vm-llvmir/Pharo.app" --platform darwin --arch arm64 --minos 11.0 \
+            --tls-ca "$RUNNER_TEMP/tls-ca" | tee "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls verify ok' "$RUNNER_TEMP/cairo-stack-check.txt"
+          grep -qx 'tls positive ok' "$RUNNER_TEMP/cairo-stack-check.txt"
 
       - name: Verify LLVM-IR invariants on macOS arm64 (--self-test & --mutate-real)
         shell: bash
@@ -1387,13 +1511,13 @@ jobs:
             --objdump "$BREW_LLVM_BIN/llvm-objdump" \
             build-llvmir-hybrid/llvmir/simd_prims_aarch64.ll
 
-      - name: Run tinyBenchmarks and cross-tier differential fuzzer on macOS arm64
+      - name: Run tinyBenchmarks, C-vs-Simulator parity, and diff_fuzz on packaged macOS arm64 zip
         shell: bash
         run: |
           set -euo pipefail
           cp -R build/build/vmmaker/image "$RUNNER_TEMP/vmmaker-macos"
           stock_vm="$PWD/build-llvmir-stock/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo"
-          hybrid_vm="$PWD/build-llvmir-hybrid/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo"
+          hybrid_vm="$RUNNER_TEMP/vm-llvmir/Pharo.app/Contents/MacOS/Pharo"
           img="$RUNNER_TEMP/vmmaker-macos/VMMaker.image"
           (
             cd "$RUNNER_TEMP/vmmaker-macos"
@@ -1414,6 +1538,12 @@ jobs:
             --image "$img" \
             --vm "stack-stock=$stock_vm:ref" \
             --vm "hybrid-jit-aot=$hybrid_vm:jit,aot"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build-llvmir-hybrid/build/packages/PharoVM-*-Darwin-arm64-llvmir-bin.zip
+          archive: false
+          if-no-files-found: error
 
   macos:
     name: macOS ${{ matrix.arch }}
@@ -1983,10 +2113,8 @@ jobs:
 
       # Also generate StackVM C sources into a separate directory using the
       # same VMMaker image (interp.h differs between CoInterpreter and StackVM)
-      # for the Linux LLVM-IR job. Non-blocking so StackVM generation cannot
-      # block release platform zips (llvm-ir will fail loudly if missing).
+      # for the Linux and macOS arm64 LLVM-IR jobs.
       - name: Generate StackVM sources
-        continue-on-error: true
         timeout-minutes: 10
         run: |
           mkdir -p build-stackvm
@@ -2013,7 +2141,7 @@ jobs:
         with:
           name: generated-sources-stackvm
           path: build-stackvm/generated
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 1
 
   # x86_64 on windows-2025 (MSYS2 UCRT64), arm64 on windows-11-arm (MSYS2
@@ -3172,12 +3300,36 @@ jobs:
           make wasm WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_IMAGE_ID=p15 \
             WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP gtoolkit=$PHARO_GTOOLKIT_ZIP" WASM_WORLD_DEFAULT=batteries \
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
-            WASM_PANGO=ON WASM_POPPLER=ON
+            WASM_PANGO=ON WASM_POPPLER=ON \
+            WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_SIMD128=ON WASM_TUNE=NARROW WASM_SJLJ=wasm WASM_STOCK_INTERP=ON
 
       - name: Check that CMake uses clang and clang++
         run: |
           sh scripts/check-clang.sh --version "$LLVM_VERSION" build-wasm/host
           sh scripts/check-clang.sh build-wasm/cmake
+
+      - name: Verify shipped WebAssembly build uses LLVM-IR Pass 1 + Pass 3 AOT + SIMD128 + NARROW
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export PATH="$(dirname "$EMSDK_NODE"):$PATH"
+          grep -qx 'WASM_LLVM_IR = ON' build-wasm/config.make
+          grep -qx 'WASM_LLVM_IR_AOT = ON' build-wasm/config.make
+          grep -qx 'WASM_SIMD128 = ON' build-wasm/config.make
+          grep -qx 'WASM_SJLJ = wasm' build-wasm/config.make
+          grep -qx 'WASM_TUNE = NARROW' build-wasm/config.make
+          grep -qx 'WASM_STOCK_INTERP = ON' build-wasm/config.make
+          grep -qx 'ADDR_FLAG=--address32' build-wasm/cmake/llvmir/llvmir_wasm_config.stamp
+          grep -Fq 'OK [pass1-wasm]' build-wasm/cmake/llvmir/verify_pass1_wasm.stamp
+          grep -Fq 'OK [pass3-aot/wasm64]' build-wasm/cmake/llvmir/verify_aot_pass3_wasm.stamp
+          grep -Fq 'wasm_simd128_verified=1' build-wasm/cmake/llvmir/verify_simd_prims_wasm.stamp
+          node -e 'const m=JSON.parse(require("fs").readFileSync("build-wasm/web/manifest.json","utf8"));
+            if(m.interpreter!=="fast") throw new Error("expected manifest.interpreter=fast, got "+m.interpreter);
+            if(m.stockModule!=="pharo-web-stock.js") throw new Error("expected stockModule=pharo-web-stock.js, got "+m.stockModule);'
+          LLVMIR_AOT_STATS=1 build-wasm/node/pharo --headless build-wasm/image/stock/Pharo.image --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/wasm-shipped-bench.txt"
+          grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/wasm-shipped-bench.txt"
+          grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/wasm-shipped-bench.txt"
 
       - name: Run the node test lanes
         run: |
@@ -3186,7 +3338,8 @@ jobs:
           make wasm-check WASM_IMAGE_ZIP="$PHARO15_ZIP" WASM_IMAGE_ID=p15 \
             WASM_EXTRA_IMAGES="p13=$PHARO13_ZIP p14=$PHARO14_ZIP batteries=$PHARO_BATTERIES_ZIP bloc=$PHARO_BLOC_ZIP gtoolkit=$PHARO_GTOOLKIT_ZIP" WASM_WORLD_DEFAULT=batteries \
             WASM_EXTRA_SOURCES="$PHARO_LEGACY_SOURCES" WASM_LIBGIT2=ON \
-            WASM_PANGO=ON WASM_POPPLER=ON
+            WASM_PANGO=ON WASM_POPPLER=ON \
+            WASM_LLVM_IR=ON WASM_LLVM_IR_AOT=ON WASM_SIMD128=ON WASM_TUNE=NARROW WASM_SJLJ=wasm WASM_STOCK_INTERP=ON
 
       - name: Verify Phase 6 Pass 1 standalone (WASM_LLVM_IR_AOT=OFF) and Pass 3 AOT size budget
         shell: bash
@@ -3362,7 +3515,7 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/pharo-12'
-    needs: [linux, macos, windows, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
+    needs: [linux, macos, windows, llvm-ir, llvm-ir-macos, wasm, batteries, bloc, gtoolkit, https-clone, https-clone-layout, cairo-stack]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -3407,8 +3560,8 @@ jobs:
             mv "$dir"* "zips/$(basename "$dir")"
           done
           ls -l zips
-          test "$(ls zips | wc -l)" -eq 7
-          tags=$(ls zips | sed -E 's/-(Linux-[^-]+|Darwin-[^-]+|Windows-[^-]+|WebAssembly)-bin\.zip$//' | sort -u)
+          test "$(ls zips | wc -l)" -eq 10
+          tags=$(ls zips | sed -E 's/-(Linux-[^-]+|Darwin-[^-]+|Windows-[^-]+|WebAssembly)(-llvmir)?-bin\.zip$//' | sort -u)
           test "$(echo "$tags" | wc -l)" -eq 1
           tag=$tags
           # (one artifact is saved in batteries itself, under its name or
