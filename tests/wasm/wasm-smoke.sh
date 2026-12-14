@@ -382,6 +382,9 @@ on the host: written by Pharo' s4
     if grep -Eiq '^FEATURE_PLUGIN_ZSTD:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
 	modules=$((modules + 1))
     fi
+    if grep -Eiq '^FEATURE_PLUGIN_TREESITTER:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
+	modules=$((modules + 1))
+    fi
     if grep -Eiq '^FEATURE_PLUGIN_CALLBACKKIT_TEST:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
 	modules=$((modules + 1))	# the CallbackKitTestPlugin (every operation refused: no backend)
     fi

@@ -478,6 +478,20 @@ jobs:
             test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
           done
 
+      # The TreeSitterPlugin (C, cmake/tree-sitter.cmake): tree-sitter 0.27.3
+      # + bundled json/c/javascript/python grammars, incremental edit/reparse,
+      # official highlights.scm query + predicates, memory budget & zero leaks.
+      - name: Load the TreeSitterPlugin of the zip
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/TreeSitterPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/treesitter.txt"
+          grep -q '^TreeSitterPlugin native 0\.27\.3 1 ok' "$RUNNER_TEMP/treesitter.txt"
+          for f in libTreeSitterPlugin.so LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python; do
+            test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
+          done
+          leaked=$(nm -D --defined-only "$RUNNER_TEMP/vm/lib/libTreeSitterPlugin.so" | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -E '^(ts_|tree_sitter_)' || true)
+          test -z "$leaked" || { echo "libTreeSitterPlugin.so leaks symbols: $leaked"; exit 1; }
+
       # The ZipPlugin (VMMaker's InflatePlugin and DeflatePlugin, cmake/plugins.cmake):
       # the CRC-32 and Adler-32 check values of '123456789' and a gzip round
       # trip through the Compression package of the VMMaker image, which calls
@@ -1776,6 +1790,16 @@ jobs:
           grep -q '^CMarkPlugin limits ok' "$RUNNER_TEMP/cmark.txt"
           test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/LICENSE.cmark-gfm" || { echo "missing LICENSE.cmark-gfm"; exit 1; }
 
+      - name: Load the TreeSitterPlugin of the zip
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/TreeSitterPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/treesitter.txt"
+          grep -q '^TreeSitterPlugin native 0\.27\.3 1 ok' "$RUNNER_TEMP/treesitter.txt"
+          test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libTreeSitterPlugin.dylib" || { echo "missing libTreeSitterPlugin.dylib"; exit 1; }
+          for f in LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python; do
+            test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
+          done
+
       # As on Linux; the plugin is in Contents/MacOS/Plugins
       - name: Load the ZipPlugin of the zip
         shell: bash
@@ -2465,6 +2489,20 @@ jobs:
           if (-not ($out -match '^CMarkPlugin limits ok')) { exit 1 }
           if (-not ((Test-Path "$vm\CMarkPlugin.dll") -or (Test-Path "$vm\libCMarkPlugin.dll"))) { "missing CMarkPlugin.dll"; exit 1 }
           if (-not (Test-Path "$vm\LICENSE.cmark-gfm")) { "missing LICENSE.cmark-gfm"; exit 1 }
+
+      - name: Load the TreeSitterPlugin of the zip
+        shell: pwsh
+        run: |
+          $vm = "$env:RUNNER_TEMP\vm"
+          $env:PATH = "$vm;$env:SystemRoot\System32;$env:SystemRoot"
+          $out = & "$vm\PharoConsole.exe" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/TreeSitterPlugin/tests/ci-load.st
+          if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
+          $out
+          if (-not ($out -match '^TreeSitterPlugin native 0\.27\.3 1 ok')) { exit 1 }
+          if (-not ((Test-Path "$vm\TreeSitterPlugin.dll") -or (Test-Path "$vm\libTreeSitterPlugin.dll"))) { "missing TreeSitterPlugin.dll"; exit 1 }
+          foreach ($f in @("LICENSE.tree-sitter", "LICENSE.tree-sitter-json", "LICENSE.tree-sitter-c", "LICENSE.tree-sitter-javascript", "LICENSE.tree-sitter-python")) {
+            if (-not (Test-Path "$vm\$f")) { "missing $f"; exit 1 }
+          }
 
       # As on Linux.  The plugin is ZipPlugin.dll, or libZipPlugin.dll as
       # MinGW names it
