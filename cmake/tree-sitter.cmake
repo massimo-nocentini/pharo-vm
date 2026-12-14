@@ -204,7 +204,7 @@ pharo_ts_add_grammar(json            "${tree-sitter-json_SOURCE_DIR}/src"       
 pharo_ts_add_grammar(c               "${tree-sitter-c_SOURCE_DIR}/src"                                    FALSE "${tree-sitter-c_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(javascript      "${tree-sitter-javascript_SOURCE_DIR}/src"                           TRUE  "${tree-sitter-javascript_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(python          "${tree-sitter-python_SOURCE_DIR}/src"                               TRUE  "${tree-sitter-python_SOURCE_DIR}/queries/highlights.scm")
-pharo_ts_add_grammar(smalltalk       "${pharo_ts_smalltalk_dir}/src"                                      FALSE "${pharo_ts_smalltalk_dir}/queries/highlights.scm")
+pharo_ts_add_grammar(smalltalk       "${pharo_ts_smalltalk_dir}/src"                                      TRUE  "${pharo_ts_smalltalk_dir}/queries/highlights.scm")
 pharo_ts_add_grammar(html            "${tree-sitter-html_SOURCE_DIR}/src"                                 TRUE  "${tree-sitter-html_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(css             "${tree-sitter-css_SOURCE_DIR}/src"                                  TRUE  "${tree-sitter-css_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(rust            "${tree-sitter-rust_SOURCE_DIR}/src"                                 TRUE  "${tree-sitter-rust_SOURCE_DIR}/queries/highlights.scm")
