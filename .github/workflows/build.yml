@@ -3327,7 +3327,10 @@ jobs:
           node -e 'const m=JSON.parse(require("fs").readFileSync("build-wasm/web/manifest.json","utf8"));
             if(m.interpreter!=="fast") throw new Error("expected manifest.interpreter=fast, got "+m.interpreter);
             if(m.stockModule!=="pharo-web-stock.js") throw new Error("expected stockModule=pharo-web-stock.js, got "+m.stockModule);'
-          LLVMIR_AOT_STATS=1 build-wasm/node/pharo --headless build-wasm/image/stock/Pharo.image --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/wasm-shipped-bench.txt"
+          rm -rf "$RUNNER_TEMP/wasm-shipped-img"
+          cp -R build-wasm/image/stock "$RUNNER_TEMP/wasm-shipped-img"
+          LLVMIR_AOT_STATS=1 build-wasm/node/pharo --headless "$RUNNER_TEMP/wasm-shipped-img/Pharo.image" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/wasm-shipped-bench.txt"
+          rm -rf "$RUNNER_TEMP/wasm-shipped-img"
           grep -Eq '[0-9]+ bytecodes/sec; [0-9]+ sends/sec' "$RUNNER_TEMP/wasm-shipped-bench.txt"
           grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/wasm-shipped-bench.txt"
 

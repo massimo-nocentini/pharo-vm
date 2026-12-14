@@ -36,7 +36,7 @@ fi
 # Node CLI must include WebJSPlugin but keep it disabled at the host boundary
 cli_dir="$TEST_DIR/91-main-thread-cli"
 rm -rf "$cli_dir" && mkdir -p "$cli_dir"
-cp "$WASM_DIR"/image/stock/* "$cli_dir/"
+cp -R "$WASM_DIR/image/stock/." "$cli_dir/"
 cli_out=$(limit 60 "$WASM_DIR/node/pharo" --headless "$cli_dir/Pharo.image" --no-default-preferences eval "
 | cls |
 cls := (Object << #WebJSCLIProbe package: 'WebJSCLIProbe') install.
@@ -54,7 +54,7 @@ rm -rf "$cli_dir"
 if test -f "$WASM_DIR/image/web/Pharo-web.image"; then
     cli_wdir="$TEST_DIR/91-main-thread-cli-world"
     rm -rf "$cli_wdir" && mkdir -p "$cli_wdir"
-    cp "$WASM_DIR"/image/web/* "$cli_wdir/"
+    cp -R "$WASM_DIR/image/web/." "$cli_wdir/"
     cli_werr="$TEST_DIR/91-main-thread-cli-world.err"
     cli_wout=$(limit 60 "$WASM_DIR/node/pharo" --headless "$cli_wdir/Pharo-web.image" --no-default-preferences eval "
 | docErr rawErr |
