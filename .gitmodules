@@ -25,3 +25,6 @@
 [submodule "plugins/ZstdPlugin/zstd.st"]
 	path = plugins/ZstdPlugin/zstd.st
 	url = https://github.com/massimo-nocentini/zstd.st.git
+[submodule "plugins/TreeSitterPlugin/treesitter.st"]
+	path = plugins/TreeSitterPlugin/treesitter.st
+	url = https://github.com/massimo-nocentini/treesitter.st.git

@@ -726,6 +726,46 @@ if(FEATURE_PLUGIN_ZSTD)
     set_target_properties(ZstdPlugin PROPERTIES C_STANDARD 99)          # no C_VISIBILITY_PRESET here
 endif()
 
+# TreeSitterPlugin: tree-sitter 0.27.3 incremental parser, flat-tape AST
+# exporter, and S-expression query/highlight engine (cmake/tree-sitter.cmake)
+# with bundled MIT grammars (json, c, javascript, python).  ON by default on
+# 64-bit targets (natively an external plugin, on Emscripten a builtin),
+# refused on 32-bit targets (handles are 61-bit SmallIntegers >= 2^56).
+# C keeps default visibility for VM dlsym; pharo_tree_sitter is hidden and
+# the engine functions are hidden by TS_ENG_API.
+if(SIZEOF_VOID_P EQUAL 8)
+    set(pharo_treesitter_default ON)
+else()
+    set(pharo_treesitter_default OFF)
+endif()
+option(FEATURE_PLUGIN_TREESITTER "Build the TreeSitterPlugin (tree-sitter incremental parser and query engine, C)" ${pharo_treesitter_default})
+if(FEATURE_PLUGIN_TREESITTER AND NOT SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "FEATURE_PLUGIN_TREESITTER needs a 64-bit VM (void* is ${SIZEOF_VOID_P} bytes)")
+endif()
+if(FEATURE_PLUGIN_TREESITTER)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tree-sitter.cmake)
+    set(ts_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/TreeSitterPlugin)
+    add_vm_plugin(TreeSitterPlugin FALSE FALSE)         # globs src/common/*.c; a builtin STATIC lib on Emscripten
+    target_sources(TreeSitterPlugin PRIVATE
+        ${ts_dir}/src/engine/tsClock.c
+        ${ts_dir}/src/engine/tsTrack.c
+        ${ts_dir}/src/engine/tsTable.c
+        ${ts_dir}/src/engine/tsLang.c
+        ${ts_dir}/src/engine/tsRegex.c
+        ${ts_dir}/src/engine/tsEngine.c)
+    target_compile_definitions(TreeSitterPlugin PRIVATE PHARO_TREESITTER_VERSION="${PHARO_TREESITTER_VERSION}")
+    target_link_libraries(TreeSitterPlugin PRIVATE pharo_tree_sitter)
+    if((UNIX AND NOT APPLE OR MINGW) AND NOT EMSCRIPTEN)
+        target_link_options(TreeSitterPlugin PRIVATE "LINKER:--exclude-libs,ALL")
+    elseif(APPLE)
+        target_link_options(TreeSitterPlugin PRIVATE
+            "LINKER:-unexported_symbol,_ts_*"
+            "LINKER:-unexported_symbol,_tree_sitter_*")
+    endif()
+    target_compile_options(TreeSitterPlugin PRIVATE -O2)
+    set_target_properties(TreeSitterPlugin PROPERTIES C_STANDARD 11)   # no C_VISIBILITY_PRESET here
+endif()
+
 # UnixOSProcessPlugin (it needs fork(), which Emscripten has not)
 if(NOT WIN AND NOT EMSCRIPTEN)
     add_vm_plugin(UnixOSProcessPlugin FALSE FALSE)
