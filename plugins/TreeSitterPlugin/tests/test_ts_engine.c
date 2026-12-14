@@ -55,8 +55,8 @@ test_metadata_and_languages(void)
 	uint32_t i;
 
 	CHECK(ts_engine_abi_version() == 15u);
-	CHECK(ts_engine_min_abi_version() <= 13u);
-	CHECK(n == 17u);
+	CHECK(ts_engine_min_abi_version() <= 14u);
+	CHECK(n == 16u);
 
 	for (i = 0; i < n; i++) {
 		const char *name = ts_engine_language_name(i);
@@ -116,7 +116,8 @@ test_oneshot_all_languages(void)
 		{ "javascript", "class Greeter { say(x) { return `hi ${x}`; } }\nconst PI = 3.14;\n", 0 },
 		{ "python", "def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n", 0 },
 		{ "smalltalk", "add: a to: b\n\t| sum |\n\tsum := a + b.\n\t^ sum\n", 0 },
-		{ "tonel", "Class { #name : #Point }\nPoint >> x [ ^ x ]\n", 0 },
+		{ "smalltalk", "Class { #name : #Point }\nPoint >> x [ ^ x ]\n", 0 },
+		{ "smalltalk", "| x |\nx := 16rFF + -1.\nx printString\n", 0 },
 		{ "html", "<!DOCTYPE html><html><body><div class=\"hi\">Hello</div></body></html>", 0 },
 		{ "css", ":root { --accent: #ff0; } .btn:hover { color: var(--accent); }", 0 },
 		{ "rust", "const MAX: usize = 10;\nfn add(a: i32, b: i32) -> i32 { a + b }\n", 0 },

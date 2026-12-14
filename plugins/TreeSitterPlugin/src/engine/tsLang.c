@@ -1,4 +1,4 @@
-/* tsLang.c -- bundled language registry for TreeSitterPlugin (17 languages). */
+/* tsLang.c -- bundled language registry for TreeSitterPlugin (16 languages). */
 
 #include <string.h>
 
@@ -10,7 +10,6 @@ extern const TSLanguage *tree_sitter_c(void);
 extern const TSLanguage *tree_sitter_javascript(void);
 extern const TSLanguage *tree_sitter_python(void);
 extern const TSLanguage *tree_sitter_smalltalk(void);
-extern const TSLanguage *tree_sitter_pharo_smalltalk(void);
 extern const TSLanguage *tree_sitter_html(void);
 extern const TSLanguage *tree_sitter_css(void);
 extern const TSLanguage *tree_sitter_rust(void);
@@ -23,7 +22,7 @@ extern const TSLanguage *tree_sitter_markdown_inline(void);
 extern const TSLanguage *tree_sitter_typescript(void);
 extern const TSLanguage *tree_sitter_tsx(void);
 
-static ts_lang_desc g_runtime_langs[17];
+static ts_lang_desc g_runtime_langs[16];
 static int g_langs_inited = 0;
 
 TS_ENG_API void
@@ -46,7 +45,6 @@ ts_lang_init(void)
 	TS_REG("javascript",      tree_sitter_javascript,      javascript);
 	TS_REG("python",          tree_sitter_python,          python);
 	TS_REG("smalltalk",       tree_sitter_smalltalk,       smalltalk);
-	TS_REG("tonel",           tree_sitter_pharo_smalltalk, tonel);
 	TS_REG("html",            tree_sitter_html,            html);
 	TS_REG("css",             tree_sitter_css,             css);
 	TS_REG("rust",            tree_sitter_rust,            rust);

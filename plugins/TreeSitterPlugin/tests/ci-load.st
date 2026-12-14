@@ -37,17 +37,17 @@ info ifNil: [
 (info isArray and: [ info size = 7 and: [ info first = 1 and: [ (info at: 3) = 15 ] ] ])
 	ifFalse: [ fail value: 'primitiveInfo answers ' , info printString ].
 langs := info at: 6.
-langs = #('json' 'c' 'javascript' 'python' 'smalltalk' 'tonel' 'html' 'css' 'rust' 'sql' 'toml' 'yaml' 'bash' 'markdown' 'markdown_inline' 'typescript' 'tsx')
+langs = #('json' 'c' 'javascript' 'python' 'smalltalk' 'html' 'css' 'rust' 'sql' 'toml' 'yaml' 'bash' 'markdown' 'markdown_inline' 'typescript' 'tsx')
 	ifFalse: [ fail value: 'unexpected languages ' , langs printString ].
 
-"One-shot parse across all 17 bundled languages"
+"One-shot parse across all 16 bundled languages (including Smalltalk methods + Tonel)"
 #(
 	#('json' '{"a":[1,true,null]}')
 	#('c' 'int add(int a, int b) { return a + b; }')
 	#('javascript' 'const f = (x) => `hi ${x}`;')
 	#('python' 'def f(x): return len(x)')
 	#('smalltalk' 'add: a to: b ^ a + b')
-	#('tonel' 'Class { #name : #Point } Point >> x [ ^ x ]')
+	#('smalltalk' 'Class { #name : #Point } Point >> x [ ^ x ]')
 	#('html' '<div><p>hi</p></div>')
 	#('css' '.btn { color: red; }')
 	#('rust' 'fn add(a: i32, b: i32) -> i32 { a + b }')

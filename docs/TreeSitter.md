@@ -13,8 +13,7 @@ Configured by [cmake/tree-sitter.cmake](../cmake/tree-sitter.cmake) and compiled
 | `tree-sitter-c` | `0.24.2` | 15 | MIT | `src/parser.c`, `queries/highlights.scm` |
 | `tree-sitter-javascript` | `0.25.0` | 15 | MIT | `src/parser.c`, `src/scanner.c`, `queries/highlights.scm` |
 | `tree-sitter-python` | `0.25.0` | 15 | MIT | `src/parser.c`, `src/scanner.c`, `queries/highlights.scm` |
-| `tree-sitter-smalltalk` (`smalltalk`) | `f5d63d37` | 13 | MIT | `src/parser.c`, `queries/highlights.scm` |
-| `tree-sitter-pharo-smalltalk` (`tonel`) | `53722ebc` | 15 | MIT | `src/parser.c`, `queries/highlights.scm` |
+| `smalltalk` (Pharo Smalltalk + Tonel) | `1.0.0` (first-party) | 15 | MIT | `treesitter.st/grammar/src/parser.c`, `queries/highlights.scm` |
 | `tree-sitter-html` | `0.23.2` | 14 | MIT | `src/parser.c`, `src/scanner.c`, `queries/highlights.scm` |
 | `tree-sitter-css` | `0.25.0` | 15 | MIT | `src/parser.c`, `src/scanner.c`, `queries/highlights.scm` |
 | `tree-sitter-rust` | `0.24.2` | 15 | MIT | `src/parser.c`, `src/scanner.c`, `queries/highlights.scm` |
@@ -25,7 +24,7 @@ Configured by [cmake/tree-sitter.cmake](../cmake/tree-sitter.cmake) and compiled
 | `tree-sitter-markdown` (`markdown`, `markdown_inline`) | `0.5.4` | 15 | MIT | block & inline `parser.c`, `scanner.c`, `highlights.scm` |
 | `tree-sitter-typescript` (`typescript`, `tsx`) | `0.23.2` | 14 | MIT | typescript & tsx `parser.c`, `scanner.c`, `highlights.scm` |
 
-All 16 `LICENSE` files are installed next to the plugin natively (`LICENSE.tree-sitter*`, or in `Contents/Resources/` on macOS) and appended automatically to `THIRD-PARTY-NOTICES.txt` on WebAssembly.
+All 14 upstream `LICENSE` files are installed next to the plugin natively (`LICENSE.tree-sitter*`, or in `Contents/Resources/` on macOS) and appended automatically to `THIRD-PARTY-NOTICES.txt` on WebAssembly (the first-party `smalltalk` grammar is MIT-licensed in `treesitter.st/LICENSE`).
 
 ## Build Options
 

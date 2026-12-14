@@ -3,15 +3,15 @@
 # Runtime (MIT, ABI 15 / min ABI 13):
 #   tree-sitter 0.27.3 (lib/src/lib.c)
 #
-# Bundled MIT grammars (17 languages from 14 pinned tarballs, all pure C11,
-# zero C++, ABI 13-15, zero symbol clashes, per-source include isolation so
-# ABI 14 and ABI 15 tree_sitter/parser.h headers never shadow each other):
+# Bundled MIT grammars (16 languages: 1 first-party Pharo Smalltalk + Tonel
+# grammar in plugins/TreeSitterPlugin/treesitter.st/grammar, plus 15 languages
+# from 12 pinned upstream tarballs — all pure C11, zero C++, ABI 14-15, zero
+# symbol clashes, per-source include isolation):
+#   smalltalk       first-party Pharo Smalltalk & Tonel (treesitter.st/grammar)
 #   json            tree-sitter/tree-sitter-json 0.24.8
 #   c               tree-sitter/tree-sitter-c 0.24.2
 #   javascript      tree-sitter/tree-sitter-javascript 0.25.0
 #   python          tree-sitter/tree-sitter-python 0.25.0
-#   smalltalk       tom95/tree-sitter-smalltalk f5d63d37
-#   tonel           exercism/tree-sitter-pharo-smalltalk 53722ebc
 #   html            tree-sitter/tree-sitter-html 0.23.2
 #   css             tree-sitter/tree-sitter-css 0.25.0
 #   rust            tree-sitter/tree-sitter-rust 0.24.2
@@ -66,7 +66,7 @@ if(NOT pharo_ts_abi_line)
     message(FATAL_ERROR "TreeSitterPlugin: ${tree-sitter_SOURCE_DIR} does not define TREE_SITTER_LANGUAGE_VERSION 15")
 endif()
 
-# Fetch all 14 pinned MIT grammar archives
+# Fetch all 12 pinned upstream MIT grammar archives
 pharo_wasm_dep_fetch(tree-sitter-json
     VERSION 0.24.8
     URL "https://github.com/tree-sitter/tree-sitter-json/archive/refs/tags/v0.24.8.tar.gz"
@@ -93,20 +93,6 @@ pharo_wasm_dep_fetch(tree-sitter-python
     URL "https://github.com/tree-sitter/tree-sitter-python/archive/refs/tags/v0.25.0.tar.gz"
     SHA256 4609a3665a620e117acf795ff01b9e965880f81745f287a16336f4ca86cf270c
     FILE tree-sitter-python-0.25.0.tar.gz
-    LICENSES LICENSE)
-
-pharo_wasm_dep_fetch(tree-sitter-smalltalk
-    VERSION f5d63d37
-    URL "https://github.com/tom95/tree-sitter-smalltalk/archive/f5d63d37ebb135fd0eb0441a51d5ccdf933c6537.tar.gz"
-    SHA256 3e79c523a7b2fe036f5e0f09a31788fa09a12af4057edcfeacbe2690d10562f6
-    FILE tree-sitter-smalltalk-f5d63d37.tar.gz
-    LICENSES LICENSE)
-
-pharo_wasm_dep_fetch(tree-sitter-pharo-smalltalk
-    VERSION 53722ebc
-    URL "https://github.com/exercism/tree-sitter-pharo-smalltalk/archive/53722ebc287e37d402f97716671a70635f1eb805.tar.gz"
-    SHA256 60ffec398049c7db64d6a3ab59f68d25e82f9422eb45d484c928c61099999c8d
-    FILE tree-sitter-pharo-smalltalk-53722ebc.tar.gz
     LICENSES LICENSE)
 
 pharo_wasm_dep_fetch(tree-sitter-html
@@ -207,12 +193,18 @@ function(pharo_ts_add_grammar c_ident src_dir has_scanner hl_file)
     set(pharo_ts_hl_decls "${_decl}" PARENT_SCOPE)
 endfunction()
 
+# First-party Pharo Smalltalk & Tonel grammar from the treesitter.st submodule
+set(pharo_ts_smalltalk_dir "${CMAKE_CURRENT_SOURCE_DIR}/plugins/TreeSitterPlugin/treesitter.st/grammar")
+if(NOT EXISTS "${pharo_ts_smalltalk_dir}/src/parser.c")
+    message(FATAL_ERROR "TreeSitterPlugin: missing ${pharo_ts_smalltalk_dir}/src/parser.c "
+        "(run: git submodule update --init plugins/TreeSitterPlugin/treesitter.st)")
+endif()
+
 pharo_ts_add_grammar(json            "${tree-sitter-json_SOURCE_DIR}/src"                                 FALSE "${tree-sitter-json_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(c               "${tree-sitter-c_SOURCE_DIR}/src"                                    FALSE "${tree-sitter-c_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(javascript      "${tree-sitter-javascript_SOURCE_DIR}/src"                           TRUE  "${tree-sitter-javascript_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(python          "${tree-sitter-python_SOURCE_DIR}/src"                               TRUE  "${tree-sitter-python_SOURCE_DIR}/queries/highlights.scm")
-pharo_ts_add_grammar(smalltalk       "${tree-sitter-smalltalk_SOURCE_DIR}/src"                            FALSE "${tree-sitter-smalltalk_SOURCE_DIR}/queries/highlights.scm")
-pharo_ts_add_grammar(tonel           "${tree-sitter-pharo-smalltalk_SOURCE_DIR}/src"                      FALSE "${tree-sitter-pharo-smalltalk_SOURCE_DIR}/queries/highlights.scm")
+pharo_ts_add_grammar(smalltalk       "${pharo_ts_smalltalk_dir}/src"                                      FALSE "${pharo_ts_smalltalk_dir}/queries/highlights.scm")
 pharo_ts_add_grammar(html            "${tree-sitter-html_SOURCE_DIR}/src"                                 TRUE  "${tree-sitter-html_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(css             "${tree-sitter-css_SOURCE_DIR}/src"                                  TRUE  "${tree-sitter-css_SOURCE_DIR}/queries/highlights.scm")
 pharo_ts_add_grammar(rust            "${tree-sitter-rust_SOURCE_DIR}/src"                                 TRUE  "${tree-sitter-rust_SOURCE_DIR}/queries/highlights.scm")
@@ -284,8 +276,6 @@ if(NOT EMSCRIPTEN)
             tree-sitter-c
             tree-sitter-javascript
             tree-sitter-python
-            tree-sitter-smalltalk
-            tree-sitter-pharo-smalltalk
             tree-sitter-html
             tree-sitter-css
             tree-sitter-rust
