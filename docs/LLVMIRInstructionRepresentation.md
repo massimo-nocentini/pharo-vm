@@ -582,6 +582,10 @@ Following Phase 8, three stabilization and performance stages brought the unifie
 | | **Native Pass 2 JIT** | `287 -> 244 ms` (**-43 ms**, 47% gap closed) | **1,127 ms** (`225.4/p`) | 1,209 ms | **131.0 ms** (beats Cogit) | **3,908M ; 249.2M** (1.57×) |
 | | **Native Hybrid JIT+AOT** | `286 -> 250 ms` (**-36 ms**) | **1,142 ms** (`228.4/p`) | 1,196 ms | 141.1 ms | **3,935M ; 249.4M** (1.58×) |
 
+- **Item 5 — Workload-Driven Pass 3 AOT Profile Drift Audit & Refresh Tool (`src/llvmir/tools/check_aot_profile_drift.py`)**:
+  - Added `src/llvmir/tools/check_aot_profile_drift.py` to audit `src/llvmir/profiles/aot_core_profile.json` across Pharo releases with static curated hash-drift checks (`--min-match-rate`), live `LLVMIR_AOT_STATS=1` Collections/Streams/Geometry/Benchmark/OpalCompiler workload verification (`--workload`, `--min-workload-matches`), `MessageTally` AOT-eligible candidate discovery (`--discover`, filtered through `decode_and_validate_sistav1`), cross-image unreferenced-entry accounting, and non-destructive profile merging (`--refresh`, capped at the `512`-slot `g_aot_htab` limit).
+  - Audited across **Pharo 12, Pharo 13, Pharo 14, Pharo 15 `b117`, and GToolkit**: **`134/134` (`100.00%`, `118` unique keys, `0` drifted)** on every Pharo release and **`177/177` (`100.00%`, `158` unique keys, `0` drifted)** on GToolkit, covering **`161/161`** profile entries with **`0`** unreferenced/stale entries and **`1,534`–`2,624`** live Pass 3 AOT workload matches (`WORKLOAD_SUM=78174` across Pharo 12–15 `b117`).
+
 ### Platform Status & Known Limitations
 
 | Platform / Target | Status | Notes |
@@ -597,5 +601,4 @@ Following Phase 8, three stabilization and performance stages brought the unifie
 
 ## Open Decisions for Next Iteration
 
-- **Workload-driven Pass 3 AOT Profile Refresh (Item 5)**: Add a reproducible Pharo 13/14/15 `b117` AOT profile refresh & match-rate drift check so `aot_core_profile.json` stays current as Pharo 15 evolves.
 - **Housekeeping & Deferred Tracks**: Decide whether to keep or retire `experiments/llvm-ir-prototype/` (superseded by `src/llvmir/`); optional Item 6 (expanding Slang authoring beyond `bytecodes.c` into `runtime_bridge.inc` / `prepare_interp.py`); optional macOS `x86_64` (`macos-15-intel`) LLVM-IR artifact; deferred Sista/Scorch & Druid lowering, standalone `libclang` uFFI ABI checker, and RISC-V64 Pass 2 backend.
