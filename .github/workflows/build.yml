@@ -1393,13 +1393,12 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DBUILD_BUNDLE=OFF \
-            -DFEATURE_LIB_CAIRO=OFF \
-            -DFEATURE_LIB_FREETYPE2=OFF \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_SYSROOT=macosx
+            -DCMAKE_OSX_SYSROOT=macosx \
+            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack"
           sh scripts/check-clang.sh build-llvmir-stock
           cmake --build build-llvmir-stock --target Pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$ncpu"
+          test -f build-llvmir-stock/build/vm/Debug/Pharo.app/Contents/MacOS/Plugins/libfreetype.dylib
 
       - name: Configure bundled Hybrid LLVM-IR VM (arm64)
         shell: bash
