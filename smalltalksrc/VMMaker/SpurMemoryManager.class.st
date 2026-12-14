@@ -4801,8 +4801,6 @@ SpurMemoryManager >> doMoveToPermSpace: objOop addToRememberedSet: shouldAddToRe
 	(self isObjImmutable: objOop) ifTrue: [ 
 		self setIsImmutableOf: newObj to: true ].
 	
-	"Permanent objects are always pinned"
-	self setIsPinnedOf: newObj to: true. 
 
 	becomeEffectsFlags := becomeEffectsFlags bitOr: (self becomeEffectFlagsFor: objOop).
 
@@ -8417,6 +8415,24 @@ SpurMemoryManager >> isPermSpaceRememberedSetSaneMember: objOop withNewSpaceRefs
 	^ true.
 ]
 
+{ #category : 'store check' }
+SpurMemoryManager >> isPermStoreCheckNeededFor: valueObj [
+	"Answer whether storing valueObj into a perm object that is not remembered yet requires
+	 remembering it: valueObj is a heap object outside perm space, other than the fixed known objects."
+
+	<inline: true>
+	(self isImmediate: valueObj)
+		ifTrue: [ ^ false ].
+
+	(self getMemoryMap isPermanentObject: valueObj) 
+		ifTrue: [ ^ false ].
+
+	(self isFixedKnownObject: valueObj)
+		ifTrue: [ ^ false ].
+
+	^ self isInObjectMemory: valueObj
+]
+
 { #category : 'object testing' }
 SpurMemoryManager >> isPermanent: oop [
 
@@ -11241,19 +11257,10 @@ SpurMemoryManager >> possiblePermObjectStoreInto: destObj value: valueObj [
 	(self isRemembered: destObj)
 		ifTrue: [ ^ self ].
 
-	(self isImmediate: valueObj)
-		ifTrue: [ ^ self ].
-
 	(self getMemoryMap isPermanentObject: destObj) 
 		ifFalse: [ ^ self ].
 
-	(self getMemoryMap isPermanentObject: valueObj) 
-		ifTrue: [ ^ self ].
-		
-	(self isFixedKnownObject: valueObj)
-		ifTrue: [ ^ self ].
-
-	(self isInObjectMemory: valueObj)
+	(self isPermStoreCheckNeededFor: valueObj)
 		ifFalse: [ ^ self ].
 		
 	self getFromPermToNewSpaceRememberedSet remember: destObj.
@@ -12201,8 +12208,11 @@ SpurMemoryManager >> recreateFromPermSpaceRememberedSet [
 		ObjectsDo: [ :aPermSpaceObject | 
 			| slotIndex referenced numPointerSlots refersNewSpace refersOldSpace |
 	
-		"We clear the bit of all remembered objects, it will be recalculated"
-		self setIsRememberedOf: aPermSpaceObject to: false.	
+		"We clear the bit of all remembered objects, it will be recalculated.
+		 Only write when it is set: perm space may be mapped copy-on-write, and an unconditional
+		 store copies every page of it after any become that involves a perm object."
+		(self isRemembered: aPermSpaceObject) ifTrue:
+			[ self setIsRememberedOf: aPermSpaceObject to: false ].
 		numPointerSlots := self numPointerSlotsOf: aPermSpaceObject.	
 		
 		refersNewSpace := false.
@@ -13725,13 +13735,17 @@ SpurMemoryManager >> swizzleFieldsOfFreeChunk: chunk [
 
 { #category : 'snapshot' }
 SpurMemoryManager >> swizzleFieldsOfObject: oop [
-	| fieldAddr fieldOop |
+	"Write only the fields that change: the perm space can be mapped copy-on-write,
+	 and writing a field, even with its own value, makes its page private."
+	| fieldAddr fieldOop swizzledOop |
 	<inline: true>
 	fieldAddr := oop + (self lastPointerOfWhileSwizzling: oop).
 	[self oop: fieldAddr isGreaterThanOrEqualTo: oop + self baseHeaderSize] whileTrue:
 		[fieldOop := self longAt: fieldAddr.
 		 (self isNonImmediate: fieldOop) ifTrue:
-			[self longAt: fieldAddr put: (segmentManager swizzleObj: fieldOop)].
+			[swizzledOop := segmentManager swizzleObj: fieldOop.
+			 swizzledOop ~= fieldOop ifTrue:
+				[self longAt: fieldAddr put: swizzledOop]].
 		 fieldAddr := fieldAddr - self bytesPerOop]
 ]
 

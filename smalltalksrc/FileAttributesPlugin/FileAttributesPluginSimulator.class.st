@@ -290,18 +290,17 @@ FileAttributesPluginSimulator >> faGetStPathLen: faPath [
 ]
 
 { #category : 'simulation' }
-FileAttributesPluginSimulator >> faInitialiseModule [
-	"Nothing to record: the simulation validates session ids against interpreterProxy getThisSessionID directly."
-
-	^true
-]
-
-{ #category : 'simulation' }
 FileAttributesPluginSimulator >> faInitSessionId: faPathPtr [
 	"Set the session id in the supplied pointer"
 
 	faPathPtr sessionId: interpreterProxy getThisSessionID.
 	^self faSuccess
+]
+
+{ #category : 'simulation support' }
+FileAttributesPluginSimulator >> faInitialiseModule [
+	"The simulator checks the session id with interpreterProxy getThisSessionID."
+	^true
 ]
 
 { #category : 'simulation' }

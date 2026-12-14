@@ -386,7 +386,6 @@ FileAttributesPlugin >> initialiseModule [
 
 	sCOFfn := interpreterProxy ioLoadFunction: 'secCanOpenFileOfSizeWritable' From: 'SecurityPlugin'.
 	sCLPfn := interpreterProxy ioLoadFunction: 'secCanListPathOfSize' From: 'SecurityPlugin'.
-	"Record the VM session ID, against which directory handles are validated"
 	self faInitialiseModule.
 	^true
 ]

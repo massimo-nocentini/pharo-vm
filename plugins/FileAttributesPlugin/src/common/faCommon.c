@@ -14,7 +14,9 @@ int	vmSessionId = 0;
 /*
  * faInitialiseModule
  *
- * Initialise global data for the FileAttributesPlugin.
+ * Initialise global data for the FileAttributesPlugin: the session id that
+ * faValidateSessionId checks, so that a handle saved in the image by a
+ * previous session is rejected.
  *
  * Called from initialiseModule.  Record the VM session ID so that directory
  * handles from a previous session, or closed ones (whose sessionId is 0),
