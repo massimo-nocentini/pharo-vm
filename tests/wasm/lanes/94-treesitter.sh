@@ -114,7 +114,7 @@ run_suite() (
     limit 600 "$WASM_DIR/node/pharo" --headless Pharo.image --no-default-preferences st --quit "$PLUGIN/tests/load-treesitter.st"
 )
 fresh suite
-expect_match suite '^TreeSitter-Tests: 9 passed, 0 failed, 0 errors, 0 skipped$' run_suite
+expect_match suite '^TreeSitter-Tests: 21 passed, 0 failed, 0 errors, 0 skipped$' run_suite
 
 elapsed=$(($(date +%s) - started))
 echo "94-treesitter: ${elapsed}s"
