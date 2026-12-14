@@ -55,8 +55,8 @@ test_metadata_and_languages(void)
 	uint32_t i;
 
 	CHECK(ts_engine_abi_version() == 15u);
-	CHECK(ts_engine_min_abi_version() <= 14u);
-	CHECK(n == 4u);
+	CHECK(ts_engine_min_abi_version() <= 13u);
+	CHECK(n == 17u);
 
 	for (i = 0; i < n; i++) {
 		const char *name = ts_engine_language_name(i);
@@ -115,6 +115,19 @@ test_oneshot_all_languages(void)
 		{ "c", "#define MAX_N 42\nint add(int a, int b) { return a + b; }\n", 0 },
 		{ "javascript", "class Greeter { say(x) { return `hi ${x}`; } }\nconst PI = 3.14;\n", 0 },
 		{ "python", "def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n", 0 },
+		{ "smalltalk", "add: a to: b\n\t| sum |\n\tsum := a + b.\n\t^ sum\n", 0 },
+		{ "tonel", "Class { #name : #Point }\nPoint >> x [ ^ x ]\n", 0 },
+		{ "html", "<!DOCTYPE html><html><body><div class=\"hi\">Hello</div></body></html>", 0 },
+		{ "css", ":root { --accent: #ff0; } .btn:hover { color: var(--accent); }", 0 },
+		{ "rust", "const MAX: usize = 10;\nfn add(a: i32, b: i32) -> i32 { a + b }\n", 0 },
+		{ "sql", "SELECT id, name FROM users WHERE active = TRUE ORDER BY id DESC;", 0 },
+		{ "toml", "[package]\nname = \"pharo\"\nversion = \"12.0\"\nenabled = true\n", 0 },
+		{ "yaml", "name: pharo\nversions:\n  - 14\n  - 15\n", 0 },
+		{ "bash", "#!/bin/sh\nfor x in 1 2 3; do echo \"$x\"; done\n", 0 },
+		{ "markdown", "# Heading\n\nParagraph with **bold** and `code`.\n\n- item 1\n- item 2\n", 0 },
+		{ "markdown_inline", "Hello *world* and **bold** and `code` [link](https://pharo.org)", 0 },
+		{ "typescript", "interface User { id: number; name: string; }\nconst greet = (u: User): string => u.name;\n", 0 },
+		{ "tsx", "export const App = ({ name }: { name: string }) => <div className=\"a\">{name}</div>;\n", 0 },
 	};
 	size_t i;
 

@@ -37,18 +37,32 @@ info ifNil: [
 (info isArray and: [ info size = 7 and: [ info first = 1 and: [ (info at: 3) = 15 ] ] ])
 	ifFalse: [ fail value: 'primitiveInfo answers ' , info printString ].
 langs := info at: 6.
-langs = #('json' 'c' 'javascript' 'python')
+langs = #('json' 'c' 'javascript' 'python' 'smalltalk' 'tonel' 'html' 'css' 'rust' 'sql' 'toml' 'yaml' 'bash' 'markdown' 'markdown_inline' 'typescript' 'tsx')
 	ifFalse: [ fail value: 'unexpected languages ' , langs printString ].
 
-"One-shot parse across all 4 languages"
+"One-shot parse across all 17 bundled languages"
 #(
 	#('json' '{"a":[1,true,null]}')
 	#('c' 'int add(int a, int b) { return a + b; }')
 	#('javascript' 'const f = (x) => `hi ${x}`;')
 	#('python' 'def f(x): return len(x)')
+	#('smalltalk' 'add: a to: b ^ a + b')
+	#('tonel' 'Class { #name : #Point } Point >> x [ ^ x ]')
+	#('html' '<div><p>hi</p></div>')
+	#('css' '.btn { color: red; }')
+	#('rust' 'fn add(a: i32, b: i32) -> i32 { a + b }')
+	#('sql' 'SELECT id FROM users WHERE active = TRUE;')
+	#('toml' 'name = "pharo"')
+	#('yaml' 'name: pharo')
+	#('bash' 'for x in 1 2; do echo "$x"; done')
+	#('markdown' '# Heading
+')
+	#('markdown_inline' 'Hello **bold**')
+	#('typescript' 'const f = (x: number): number => x + 1;')
+	#('tsx' 'const App = () => <div>ok</div>;')
 ) do: [ :pair |
 	res := nil tsCiParseOneShot: pair first src: pair second flags: 0 maxNodes: 0 maxDepth: 0.
-	(res isArray and: [ res size = 4 and: [ res first = 0 and: [ res second > 3 and: [ res third == false ] ] ] ])
+	(res isArray and: [ res size = 4 and: [ res first = 0 and: [ res second >= 2 and: [ res third == false ] ] ] ])
 		ifFalse: [ fail value: 'oneShot ' , pair first , ' failed: ' , res printString ].
 	tape := res fourth.
 	(tape class == Bitmap and: [ tape size = (res second * 10) ])

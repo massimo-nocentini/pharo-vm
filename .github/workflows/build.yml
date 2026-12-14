@@ -486,7 +486,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/TreeSitterPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/treesitter.txt"
           grep -q '^TreeSitterPlugin native 0\.27\.3 1 ok' "$RUNNER_TEMP/treesitter.txt"
-          for f in libTreeSitterPlugin.so LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python; do
+          for f in libTreeSitterPlugin.so LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python LICENSE.tree-sitter-smalltalk LICENSE.tree-sitter-pharo-smalltalk LICENSE.tree-sitter-html LICENSE.tree-sitter-css LICENSE.tree-sitter-rust LICENSE.tree-sitter-sql LICENSE.tree-sitter-toml LICENSE.tree-sitter-yaml LICENSE.tree-sitter-bash LICENSE.tree-sitter-markdown LICENSE.tree-sitter-typescript; do
             test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
           done
           leaked=$(nm -D --defined-only "$RUNNER_TEMP/vm/lib/libTreeSitterPlugin.so" | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -E '^(ts_|tree_sitter_)' || true)
@@ -1796,7 +1796,7 @@ jobs:
           "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/TreeSitterPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/treesitter.txt"
           grep -q '^TreeSitterPlugin native 0\.27\.3 1 ok' "$RUNNER_TEMP/treesitter.txt"
           test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libTreeSitterPlugin.dylib" || { echo "missing libTreeSitterPlugin.dylib"; exit 1; }
-          for f in LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python; do
+          for f in LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python LICENSE.tree-sitter-smalltalk LICENSE.tree-sitter-pharo-smalltalk LICENSE.tree-sitter-html LICENSE.tree-sitter-css LICENSE.tree-sitter-rust LICENSE.tree-sitter-sql LICENSE.tree-sitter-toml LICENSE.tree-sitter-yaml LICENSE.tree-sitter-bash LICENSE.tree-sitter-markdown LICENSE.tree-sitter-typescript; do
             test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
           done
 
@@ -2500,7 +2500,7 @@ jobs:
           $out
           if (-not ($out -match '^TreeSitterPlugin native 0\.27\.3 1 ok')) { exit 1 }
           if (-not ((Test-Path "$vm\TreeSitterPlugin.dll") -or (Test-Path "$vm\libTreeSitterPlugin.dll"))) { "missing TreeSitterPlugin.dll"; exit 1 }
-          foreach ($f in @("LICENSE.tree-sitter", "LICENSE.tree-sitter-json", "LICENSE.tree-sitter-c", "LICENSE.tree-sitter-javascript", "LICENSE.tree-sitter-python")) {
+          foreach ($f in @("LICENSE.tree-sitter", "LICENSE.tree-sitter-json", "LICENSE.tree-sitter-c", "LICENSE.tree-sitter-javascript", "LICENSE.tree-sitter-python", "LICENSE.tree-sitter-smalltalk", "LICENSE.tree-sitter-pharo-smalltalk", "LICENSE.tree-sitter-html", "LICENSE.tree-sitter-css", "LICENSE.tree-sitter-rust", "LICENSE.tree-sitter-sql", "LICENSE.tree-sitter-toml", "LICENSE.tree-sitter-yaml", "LICENSE.tree-sitter-bash", "LICENSE.tree-sitter-markdown", "LICENSE.tree-sitter-typescript")) {
             if (-not (Test-Path "$vm\$f")) { "missing $f"; exit 1 }
           }
 

@@ -38,7 +38,7 @@ option(WASM_SIMD128 "Compile LLVM-IR Stage 3 SIMD primitive kernels with WebAsse
 option(WASM_LLVM_IR_NAMES "Keep WebAssembly function name section (--profiling-funcs) in pharo-web.wasm for DevTools profiling" OFF)
 set(WASM_TUNE "NARROW" CACHE STRING "Tune the modules that have a 32-bit memory after the link: NARROW (32-bit address arithmetic, packaging/emscripten/tools/wasm-narrow.mjs) or OFF")
 set(WASM_STACK_SIZE "8MB" CACHE STRING "Size of the C stack")
-set(WASM_INITIAL_MEMORY "32MB" CACHE STRING "Initial size of the memory; it must hold the stack and the data")
+set(WASM_INITIAL_MEMORY "48MB" CACHE STRING "Initial size of the memory; it must hold the stack and the data")
 set(WASM_MAXIMUM_MEMORY "4GB" CACHE STRING "Maximum size of the memory")
 set(WASM_OLD_SPACE_BASE "0x20000000" CACHE STRING "Address of old space, a power of two above new space (PHARO_WASM_OLD_SPACE_BASE overrides it)")
 set(WASM_SLICE_MS "20" CACHE STRING "Length of a slice of the VM in milliseconds (PHARO_WASM_SLICE_MS overrides it)")

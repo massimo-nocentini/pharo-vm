@@ -41,14 +41,17 @@ P="pharo_run --headless Pharo.image --no-default-preferences"
 fresh builtin
 expect builtin true $P eval "Smalltalk vm listBuiltinModules includes: 'TreeSitterPlugin (i)'"
 
-# Check 2: THIRD-PARTY-NOTICES.txt includes tree-sitter + all 4 grammars
+# Check 2: THIRD-PARTY-NOTICES.txt includes tree-sitter + all 14 grammar archives
 notices_check() {
     notices=$WASM_DIR/node/THIRD-PARTY-NOTICES.txt
     test -f "$notices" || { echo "missing $notices"; return 1; }
-    for pkg in tree-sitter tree-sitter-json tree-sitter-c tree-sitter-javascript tree-sitter-python; do
+    for pkg in tree-sitter tree-sitter-json tree-sitter-c tree-sitter-javascript tree-sitter-python \
+               tree-sitter-smalltalk tree-sitter-pharo-smalltalk tree-sitter-html tree-sitter-css \
+               tree-sitter-rust tree-sitter-sql tree-sitter-toml tree-sitter-yaml tree-sitter-bash \
+               tree-sitter-markdown tree-sitter-typescript; do
         grep -q "$pkg" "$notices" || { echo "missing notice for $pkg"; return 1; }
     done
-    echo "notices ok (5 packages)"
+    echo "notices ok (16 packages)"
 }
 fresh notices
 expect_match notices 'notices ok' notices_check

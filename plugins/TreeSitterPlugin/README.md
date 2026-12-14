@@ -1,6 +1,6 @@
 # TreeSitterPlugin
 
-The `TreeSitterPlugin` embeds the [tree-sitter](https://github.com/tree-sitter/tree-sitter) `0.27.3` incremental parsing library (ABI 15, min ABI 13) and a curated set of MIT-licensed official C grammars (`json`, `c`, `javascript`, `python`) directly into the Pharo VM — both natively (Linux, macOS, Windows external plugin `libTreeSitterPlugin`) and on WebAssembly (Emscripten static builtin plugin `TreeSitterPlugin (i)`).
+The `TreeSitterPlugin` embeds the [tree-sitter](https://github.com/tree-sitter/tree-sitter) `0.27.3` incremental parsing library (ABI 15, min ABI 13) and **17 MIT-licensed C grammars** (`json`, `c`, `javascript`, `python`, `smalltalk`, `tonel`, `html`, `css`, `rust`, `sql`, `toml`, `yaml`, `bash`, `markdown`, `markdown_inline`, `typescript`, `tsx`) directly into the Pharo VM — both natively (Linux, macOS, Windows external plugin `libTreeSitterPlugin`) and on WebAssembly (Emscripten static builtin plugin `TreeSitterPlugin (i)`).
 
 ## Highlights
 - **One-shot flat-tape AST parsing** (`primitiveParseOneShot`): iteratively walks the CST via `TSTreeCursor` (never C recursion) and exports a compact 10-word-per-node `Bitmap` tape with byte offsets, `(row, column)` start/end points, symbol & field IDs, node flags, `parentIndex`, and `subtreeEndIndex` for O(1) child/subtree traversal in Pharo.
