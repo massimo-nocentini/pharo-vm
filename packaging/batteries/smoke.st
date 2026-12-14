@@ -27,7 +27,7 @@ tests of a few packages pass:
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
 	        and FontsST-Tests when BATTERIES_FONTS_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
-	        use): also SimdJSON-Tests, SimdJSON-FFI-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
+	        use): also SimdJSON-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
 	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite and Zstd must find their plugins.
 
 One line per failure and error, then
@@ -180,7 +180,7 @@ suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Test
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Tests' ).
 mode = 'native' ifTrue: [
-	suites := suites , #( 'SimdJSON-Tests' 'SimdJSON-FFI-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
+	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
 "(the groups of CMark and MaterialIcons that load.st was given may leave out their tests: the package of tests, and
  the variable whose groups lack its group)"

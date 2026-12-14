@@ -381,57 +381,49 @@ jobs:
           echo "glibc: the VM needs $vm, the cairo stack $stack"
           echo "Linux ${{ matrix.arch }}: the VM needs glibc $vm, the cairo stack (cairo, FreeType, fontconfig...) glibc $stack" >> "$GITHUB_STEP_SUMMARY"
 
-      # The plugin and libSimdJSONFFI are C++: they must load (the library
-      # through the FFI), and need no libstdc++ newer than the GLIBCXX_3.4.21
-      # of GCC 5 (cmake/simdjson.cmake).  shell: bash: with pipefail, a VM
+      # The SimdJSONPlugin is C++: it must load, need no libstdc++ newer than
+      # the GLIBCXX_3.4.21 of GCC 5 (cmake/simdjson.cmake), and libSimdJSONFFI
+      # must not be built or packaged.  shell: bash: with pipefail, a VM
       # that exits with an error after printing fails the step
-      - name: Load the SimdJSONPlugin and libSimdJSONFFI of the zip
+      - name: Load the SimdJSONPlugin of the zip
         shell: bash
         run: |
           "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SimdJSONPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/simdjson.txt"
           grep -q '^SimdJSONPlugin native ' "$RUNNER_TEMP/simdjson.txt"
-          grep -q '^SimdJSONFFI 1 ' "$RUNNER_TEMP/simdjson.txt"
-          for lib in libSimdJSONPlugin.so libSimdJSONFFI.so; do
-            glibcxx=$(objdump -T "$RUNNER_TEMP/vm/lib/$lib" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -n 1)
-            echo "$lib: $glibcxx"
-            test "$(printf '%s\n' "$glibcxx" GLIBCXX_3.4.21 | sort -V | tail -n 1)" = GLIBCXX_3.4.21
-          done
+          test ! -e "$RUNNER_TEMP/vm/lib/libSimdJSONFFI.so"
+          glibcxx=$(objdump -T "$RUNNER_TEMP/vm/lib/libSimdJSONPlugin.so" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -n 1)
+          echo "libSimdJSONPlugin.so: $glibcxx"
+          test "$(printf '%s\n' "$glibcxx" GLIBCXX_3.4.21 | sort -V | tail -n 1)" = GLIBCXX_3.4.21
 
-      # The SimdUTFPlugin and libSimdUTFFFI are C++ (cmake/simdutf.cmake): they
-      # must load (the library through the FFI), run a kernel of simdutf, refuse
-      # a bogus SIMDUTF_FORCE_IMPLEMENTATION, honour fallback where the build has
-      # more than one kernel (x86_64), and need no libstdc++ newer than
-      # GLIBCXX_3.4.21 (simdutf needs none at all).  The licence files of
+      # The SimdUTFPlugin is C++ (cmake/simdutf.cmake): it must load, run a
+      # kernel of simdutf, refuse a bogus SIMDUTF_FORCE_IMPLEMENTATION, honour
+      # fallback where the build has more than one kernel (x86_64), need no
+      # libstdc++ newer than GLIBCXX_3.4.21 (simdutf needs none at all), and
+      # libSimdUTFFFI must not be built or packaged.  The licence files of
       # simdutf and the PyTorch notices of simdutf and simdjson must be in the
       # zip, next to the plugins.  shell: bash runs the step with pipefail, so
-      # that a VM that dies after printing (in the callouts of libSimdUTFFFI)
-      # fails the step, not only tee
-      - name: Load the SimdUTFPlugin and libSimdUTFFFI of the zip
+      # that a VM that dies after printing fails the step, not only tee
+      - name: Load the SimdUTFPlugin of the zip
         shell: bash
         run: |
           probe() { "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SimdUTFPlugin/tests/ci-load.st; }
           probe | tee "$RUNNER_TEMP/simdutf.txt"
           grep -q '^SimdUTFPlugin native ' "$RUNNER_TEMP/simdutf.txt"
-          grep -q '^SimdUTFFFI 1 ' "$RUNNER_TEMP/simdutf.txt"
           SIMDUTF_FORCE_IMPLEMENTATION=bogus probe | tee "$RUNNER_TEMP/simdutf-bogus.txt"
           grep -q '^SimdUTFPlugin native .* forced refused bogus ok' "$RUNNER_TEMP/simdutf-bogus.txt"
-          grep -q '^SimdUTFFFI 1 .* forced refused bogus$' "$RUNNER_TEMP/simdutf-bogus.txt"
           SIMDUTF_FORCE_IMPLEMENTATION=fallback probe | tee "$RUNNER_TEMP/simdutf-fallback.txt"
           if [ "$(uname -m)" = x86_64 ]; then
             grep -q '^SimdUTFPlugin native fallback .* forced fallback ok' "$RUNNER_TEMP/simdutf-fallback.txt"
-            grep -q '^SimdUTFFFI 1 fallback forced fallback$' "$RUNNER_TEMP/simdutf-fallback.txt"
           else
             grep -q '^SimdUTFPlugin native arm64 .* forced refused fallback ok' "$RUNNER_TEMP/simdutf-fallback.txt"
-            grep -q '^SimdUTFFFI 1 arm64 forced refused fallback$' "$RUNNER_TEMP/simdutf-fallback.txt"
           fi
-          # (grep finds no GLIBCXX at all in them today, which must not fail
+          test ! -e "$RUNNER_TEMP/vm/lib/libSimdUTFFFI.so"
+          # (grep finds no GLIBCXX at all in it today, which must not fail
           # the step under pipefail)
-          for lib in libSimdUTFPlugin.so libSimdUTFFFI.so; do
-            test -f "$RUNNER_TEMP/vm/lib/$lib"
-            glibcxx=$(objdump -T "$RUNNER_TEMP/vm/lib/$lib" | { grep -o 'GLIBCXX_[0-9.]*' || true; } | sort -uV | tail -n 1)
-            echo "$lib: ${glibcxx:-no GLIBCXX}"
-            test -z "$glibcxx" || test "$(printf '%s\n' "$glibcxx" GLIBCXX_3.4.21 | sort -V | tail -n 1)" = GLIBCXX_3.4.21
-          done
+          test -f "$RUNNER_TEMP/vm/lib/libSimdUTFPlugin.so"
+          glibcxx=$(objdump -T "$RUNNER_TEMP/vm/lib/libSimdUTFPlugin.so" | { grep -o 'GLIBCXX_[0-9.]*' || true; } | sort -uV | tail -n 1)
+          echo "libSimdUTFPlugin.so: ${glibcxx:-no GLIBCXX}"
+          test -z "$glibcxx" || test "$(printf '%s\n' "$glibcxx" GLIBCXX_3.4.21 | sort -V | tail -n 1)" = GLIBCXX_3.4.21
           for f in LICENSE.simdutf LICENSE.simdutf-MIT LICENSE.simdutf-isadetection LICENSE.simdjson-isadetection; do
             test -f "$RUNNER_TEMP/vm/lib/$f" || { echo "missing $f"; exit 1; }
           done
@@ -1722,9 +1714,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st plugins/SimdJSONPlugin/tests/ci-load.st | tee "$RUNNER_TEMP/simdjson.txt"
           grep -q '^SimdJSONPlugin native ' "$RUNNER_TEMP/simdjson.txt"
+          test ! -e "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libSimdJSONFFI.dylib"
 
-      # As on Linux, without the checks of libSimdUTFFFI and of libstdc++
-      # (as the SimdJSON step above): simdutf has never run on
+      # As on Linux, without the check of libstdc++: simdutf has never run on
       # macOS x86_64 upstream, and its guard of SIMDUTF_FORCE_IMPLEMENTATION
       # matters on every build with more than one kernel.  The licence files
       # go to Contents/Resources (cmake/simdutf.cmake).  shell: bash: with
@@ -1743,6 +1735,7 @@ jobs:
           else
             grep -q '^SimdUTFPlugin native arm64 .* forced refused fallback ok' "$RUNNER_TEMP/simdutf-fallback.txt"
           fi
+          test ! -e "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Plugins/libSimdUTFFFI.dylib"
           for f in LICENSE.simdutf LICENSE.simdutf-MIT LICENSE.simdutf-isadetection LICENSE.simdjson-isadetection; do
             test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
           done
@@ -2382,6 +2375,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $out; exit $LASTEXITCODE }
           $out
           if (-not ($out -match '^SimdJSONPlugin native ')) { exit 1 }
+          foreach ($f in 'SimdJSONFFI.dll', 'libSimdJSONFFI.dll') {
+            if (Test-Path "$vm\$f") { "unexpected $f"; exit 1 }
+          }
 
       # The same for the SimdUTFPlugin, with SIMDUTF_FORCE_IMPLEMENTATION unset,
       # bogus (refused) and fallback (honoured on x64; arm64 has no other
@@ -2413,6 +2409,9 @@ jobs:
             if (-not ($out -match '^SimdUTFPlugin native arm64 .* forced refused fallback ok')) { exit 1 }
           }
           Remove-Item Env:SIMDUTF_FORCE_IMPLEMENTATION
+          foreach ($f in 'SimdUTFFFI.dll', 'libSimdUTFFFI.dll') {
+            if (Test-Path "$vm\$f") { "unexpected $f"; exit 1 }
+          }
           foreach ($f in 'LICENSE.simdutf', 'LICENSE.simdutf-MIT', 'LICENSE.simdutf-isadetection', 'LICENSE.simdjson-isadetection') {
             if (-not (Test-Path "$vm\$f")) { "missing $f"; exit 1 }
           }

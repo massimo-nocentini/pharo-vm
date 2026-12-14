@@ -45,7 +45,7 @@ COMPAT=${3:-}
 PLUGIN=$(cd "$(dirname "$0")/.." && pwd)
 
 case $COMPAT in
-'')     load_groups='Core Tests FFI FFITests' ;;
+'')     load_groups=${SJ_GROUPS:-'Core Tests'} ;;
 compat) load_groups='default' ;;
 *)      echo "the third argument is compat or nothing, not '$COMPAT'" >&2; exit 2 ;;
 esac
@@ -152,7 +152,9 @@ run_package() {
 }
 
 run_package SimdJSON-Tests
-run_package SimdJSON-FFI-Tests
+case " $load_groups " in
+*' FFITests '*) run_package SimdJSON-FFI-Tests ;;
+esac
 if test -n "$COMPAT"; then
     run_package SimdJSON-NeoTests
     run_package SimdJSON-NeoTests-Generated

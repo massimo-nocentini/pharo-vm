@@ -180,12 +180,11 @@ if(FEATURE_PLUGIN_SIMDJSON)
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
-    # libSimdJSONFFI: the same engine for the FFI of the image (the package
-    # SimdJSON-FFI), on a VM without the plugin: not a plugin, it has no VM
-    # header, and only its sj_ffi_* functions are exported (sjFFI.h).
-    # Natively only: the web VMs have the plugin built in
+    # libSimdJSONFFI: optional FFI companion for a VM without the plugin
+    # (the package SimdJSON-FFI). OFF by default: VMs compile and ship only
+    # SimdJSONPlugin unless -DFEATURE_SIMDJSON_FFI=ON is requested.
     if(NOT EMSCRIPTEN)
-        option(FEATURE_SIMDJSON_FFI "Build libSimdJSONFFI, simdjson for the FFI of the package SimdJSON-FFI" ON)
+        option(FEATURE_SIMDJSON_FFI "Build libSimdJSONFFI, simdjson for the FFI of the package SimdJSON-FFI" OFF)
     endif()
     if(FEATURE_SIMDJSON_FFI AND NOT EMSCRIPTEN)
         set(sj_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/SimdJSONPlugin)
@@ -252,12 +251,11 @@ if(FEATURE_PLUGIN_SIMDUTF)
     # (C keeps the default visibility: the VM looks up the entry points; the
     # engine is C++, so the plugin is linked as C++)
 
-    # libSimdUTFFFI: the same engine for the FFI of the image (the package
-    # SimdUTF-FFI) on a VM without the plugin: not a plugin, it has no VM
-    # header, and only its su_ffi_* functions are exported (suFFI.h).
-    # Natively only: the web VMs have the plugin built in
+    # libSimdUTFFFI: optional FFI companion for a VM without the plugin
+    # (the package SimdUTF-FFI). OFF by default: VMs compile and ship only
+    # SimdUTFPlugin unless -DFEATURE_SIMDUTF_FFI=ON is requested.
     if(NOT EMSCRIPTEN)
-        option(FEATURE_SIMDUTF_FFI "Build libSimdUTFFFI, simdutf for the FFI of the package SimdUTF-FFI" ON)
+        option(FEATURE_SIMDUTF_FFI "Build libSimdUTFFFI, simdutf for the FFI of the package SimdUTF-FFI" OFF)
     endif()
     if(FEATURE_SIMDUTF_FFI AND NOT EMSCRIPTEN)
         addIndependentLibraryWithRPATH(SimdUTFFFI ${su_dir}/src/ffi/suFFI.c)

@@ -79,7 +79,7 @@ table() {
     # expansion of the rows: R*Tree)
     set -f
     for row in \
-        "simdjson simdjson PHARO_SIMDJSON SimdJSONPlugin, libSimdJSONFFI" \
+        "simdjson simdjson PHARO_SIMDJSON SimdJSONPlugin" \
         "simdutf simdutf PHARO_SIMDUTF SimdUTFPlugin" \
         "cmark-gfm cmark PHARO_CMARK CMarkPlugin" \
         "simdcsv simdcsv PHARO_SIMDCSV SimdCSVPlugin" \

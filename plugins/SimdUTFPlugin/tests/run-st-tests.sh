@@ -51,7 +51,7 @@ fi
 VM_DIR=$(cd "$1" && pwd) || exit 2
 IMAGE=$2
 PLUGIN=$(cd "$(dirname "$0")/.." && pwd)
-load_groups=${SU_GROUPS:-'Core Tests FFI FFITests'}
+load_groups=${SU_GROUPS:-'Core Tests'}
 expect=${SU_EXPECT_BACKEND:-}
 if test -z "$expect"; then
     expect=any
@@ -193,7 +193,7 @@ run_package() {
 
 run_package SimdUTF-Tests
 case " $load_groups " in
-*' FFITests '*|*' default '*) run_package SimdUTF-FFI-Tests ;;
+*' FFITests '*) run_package SimdUTF-FFI-Tests ;;
 esac
 
 if test $failed = 0; then

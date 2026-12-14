@@ -9,13 +9,9 @@ validates an overlong sequence, which must answer the status word of ERROR OVERL
 and exits 0; else prints 'SimdUTFPlugin FAILED ...' or 'SimdUTFPlugin did not load' (which
 the jobs' grep of 'SimdUTFPlugin native' does not match) and exits 1.  <forced> is slot 7
 of primitiveInfo: the SIMDUTF_FORCE_IMPLEMENTATION that the plugin honoured, or 'refused
-<value>' (docs/SimdUTF.md).
+<value>' (docs/SimdUTF.md)."
 
-Then calls libSimdUTFFFI (the package SimdUTF-FFI) through the FFI, found as SimdUTFLibrary
-finds it: prints 'SimdUTFFFI <protocol> <kernel> forced <forced or ->', or 'SimdUTFFFI not
-loaded: <error>'; that line does not change the exit status (the Linux job greps it)"
-
-| info source utf8 encoded decoded validated overlong ok forced ffi |
+| info source utf8 encoded decoded validated overlong ok forced |
 Object compile: 'suCiInfo <primitive: ''primitiveInfo'' module: ''SimdUTFPlugin''> ^ nil' classified: 'probe'.
 Object compile: 'suCiEncode: s from: a to: b flags: f into: d at: i
 	<primitive: ''primitiveEncode'' module: ''SimdUTFPlugin'' error: ec> ^ ec' classified: 'probe'.
@@ -51,19 +47,4 @@ Stdio stdout
 						' validate ', validated printString ]) ]);
 	nextPutAll: OSPlatform current lineEnding;
 	flush.
-ffi := [ | platform path |
-	platform := OSPlatform current.
-	path := platform isWindows
-		ifTrue: [ FFIWindowsLibraryFinder findAnyLibrary: #( 'SimdUTFFFI.dll' 'libSimdUTFFFI.dll' ) ]
-		ifFalse: [
-			platform isMacOS
-				ifTrue: [ FFIMacLibraryFinder findLibrary: 'libSimdUTFFFI.dylib' ]
-				ifFalse: [ FFIUnix64LibraryFinder findLibrary: 'libSimdUTFFFI.so' ] ].
-	Object compile: 'suCiFFIProtocol ^ self ffiCall: #( int64 su_ffi_protocol ( ) ) module: ' , path printString classified: 'probe'.
-	Object compile: 'suCiFFIImplementation ^ self ffiCall: #( String su_ffi_implementation ( ) ) module: ' , path printString classified: 'probe'.
-	Object compile: 'suCiFFIForced ^ self ffiCall: #( String su_ffi_forced ( ) ) module: ' , path printString classified: 'probe'.
-	'SimdUTFFFI ' , nil suCiFFIProtocol printString , ' ' , nil suCiFFIImplementation , ' forced ' , (forced value: nil suCiFFIForced) ]
-		on: Error
-		do: [ :error | error return: 'SimdUTFFFI not loaded: ' , error description ].
-Stdio stdout nextPutAll: ffi; nextPutAll: OSPlatform current lineEnding; flush.
 Smalltalk exit: (ok ifTrue: [ 0 ] ifFalse: [ 1 ])

@@ -45,10 +45,10 @@ Platforms:
 - macOS (a `.dylib` against the system's libc++) and Windows (MSYS2 UCRT64 with clang on x86_64, MSYS2 CLANGARM64 on arm64, where the C++ runtime is libc++; the install step of `cmake/Windows.cmake` bundles the C++ runtime DLLs) are written for, but **untested**: no build of them has run.
   On Windows, `-U_MT` cannot keep simdjson's threads off, since the mingw-w64 `_mingw.h` defines `_MT` again whenever it is missing; `include/win/sjNoThreads.h`, included first (`-include`) in simdjson.cpp and sjEngine.cpp, reads `_mingw.h` and then undefines `_MT` (checked with the headers of llvm-mingw, which are those of MSYS2).
   Build with `-DFEATURE_PLUGIN_SIMDJSON=OFF` there if the build breaks.
-  Each native job of `.github/workflows/build.yml` loads the plugin of its zip with `plugins/SimdJSONPlugin/tests/ci-load.st` (and, on Linux, checks that it needs no libstdc++ newer than GLIBCXX_3.4.21), so the first CI run tells; `ci-load.st` also calls `libSimdJSONFFI` through the FFI, which the Linux job requires (with the same GLIBCXX check) and the macOS and Windows jobs only print;
+  Each native job of `.github/workflows/build.yml` loads the plugin of its zip with `plugins/SimdJSONPlugin/tests/ci-load.st` (and, on Linux, checks that it needs no libstdc++ newer than GLIBCXX_3.4.21), and verifies that `libSimdJSONFFI` is not built or packaged by default;
 - Linux aarch64 compiles simdjson's arm64 kernel, which has not run either.
 
-`FEATURE_SIMDJSON_FFI` (natively, `ON` by default with the plugin) also builds `libSimdJSONFFI` (`libSimdJSONFFI.so`, `.dylib`, or `SimdJSONFFI.dll` on Windows) from `src/ffi/sjFFI.c`, `sjText.c`, `sjEngine.cpp` and `pharo_simdjson`, next to the plugins, so that it is in the zips.
+`FEATURE_SIMDJSON_FFI` (natively, `OFF` by default; pass `-DFEATURE_SIMDJSON_FFI=ON` to opt in) also builds `libSimdJSONFFI` (`libSimdJSONFFI.so`, `.dylib`, or `SimdJSONFFI.dll` on Windows) from `src/ffi/sjFFI.c`, `sjText.c`, `sjEngine.cpp` and `pharo_simdjson`, next to the plugins.
 It has hidden visibility and exports only its nine `sj_ffi_*` functions, so that a plugin loaded in the same process never resolves to its copy of the engine; it needs `GLIBCXX_3.4.21` at most, as the plugin does.
 It is not a plugin and needs nothing of the VM: copied next to any Pharo 15 VM, or named with `SimdJSONLibrary libraryPath:`, it serves that VM's image.
 

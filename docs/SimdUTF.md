@@ -45,11 +45,11 @@ Platforms:
 - Linux x86_64 and Emscripten (the node and web VMs of `make wasm`) are built and tested;
 - macOS (x86_64 and arm64), Windows (MSYS2 UCRT64 with clang on x86_64, CLANGARM64 on arm64) and Linux aarch64 are written for, as SimdJSON's are, but **untested**: no build of them has run here.
   simdutf itself has never run upstream on Windows arm64 with MinGW clang, nor on macOS x86_64.
-  Each native job of `.github/workflows/build.yml` loads the plugin of its zip with `plugins/SimdUTFPlugin/tests/ci-load.st`, three times (`SIMDUTF_FORCE_IMPLEMENTATION` unset, `bogus`, which must be refused, and `fallback`, which must be honoured on x86_64 and refused on arm64), and checks that the licence files are in the zip; the Linux job also calls `libSimdUTFFFI` and requires its answer in each of the three runs (`refused bogus`, and `fallback` honoured on x86_64, refused on aarch64), so the first CI run tells.
+  Each native job of `.github/workflows/build.yml` loads the plugin of its zip with `plugins/SimdUTFPlugin/tests/ci-load.st`, three times (`SIMDUTF_FORCE_IMPLEMENTATION` unset, `bogus`, which must be refused, and `fallback`, which must be honoured on x86_64 and refused on arm64), verifies that `libSimdUTFFFI` is not built or packaged by default, and checks that the licence files are in the zip.
   The Linux and macOS steps run under `shell: bash`, whose `pipefail` makes a VM that dies after printing fail the step.
   Build with `-DFEATURE_PLUGIN_SIMDUTF=OFF` if the build breaks there (the CairoPlugin goes with it).
 
-`FEATURE_SIMDUTF_FFI` (natively, `ON` by default with the plugin) also builds `libSimdUTFFFI` (`libSimdUTFFFI.so`, `.dylib`, or `SimdUTFFFI.dll` on Windows) from `src/ffi/suFFI.c`, `suEngine.cpp` and `pharo_simdutf`, next to the plugins, so that it is in the zips.
+`FEATURE_SIMDUTF_FFI` (natively, `OFF` by default; pass `-DFEATURE_SIMDUTF_FFI=ON` to opt in) also builds `libSimdUTFFFI` (`libSimdUTFFFI.so`, `.dylib`, or `libSimdUTFFFI.dll` on Windows) from `src/ffi/suFFI.c`, `suEngine.cpp` and `pharo_simdutf`, next to the plugins.
 It has hidden visibility and exports only its eleven `su_ffi_*` functions.
 It is not a plugin and needs nothing of the VM: copied next to any 64-bit Pharo VM, or named with `SimdUTFLibrary libraryPath:`, it serves that VM's image.
 

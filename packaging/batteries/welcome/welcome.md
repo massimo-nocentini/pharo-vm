@@ -81,7 +81,7 @@ Every library that the VM bundles or compiles in, with its version and the archi
 
 | Library | Version | Source | Where |
 |:---|:---|:---|:---|
-| simdjson | 5.0.5 | [simdjson-5.0.5.tar.gz](https://github.com/simdjson/simdjson/archive/refs/tags/v5.0.5.tar.gz) | SimdJSONPlugin, libSimdJSONFFI |
+| simdjson | 5.0.5 | [simdjson-5.0.5.tar.gz](https://github.com/simdjson/simdjson/archive/refs/tags/v5.0.5.tar.gz) | SimdJSONPlugin |
 | simdutf | 9.4.0 | [simdutf-9.4.0.tar.gz](https://github.com/simdutf/simdutf/archive/refs/tags/v9.4.0.tar.gz) | SimdUTFPlugin |
 | cmark-gfm | 0.29.0.gfm.14 | [cmark-gfm-0.29.0.gfm.14.tar.gz](https://github.com/github/cmark-gfm/archive/refs/tags/0.29.0.gfm.14.tar.gz) | CMarkPlugin |
 | simdcsv | a9494a8 | [simdcsv-a9494a8.tar.gz](https://github.com/geofflangdale/simdcsv/archive/a9494a85c83525bb42ba368d8f9bcf3acf53a8d1.tar.gz) | SimdCSVPlugin |
