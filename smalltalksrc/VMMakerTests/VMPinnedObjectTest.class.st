@@ -7,6 +7,25 @@ Class {
 }
 
 { #category : 'helper' }
+VMPinnedObjectTest >> installSymbolHierarchyAndDNU [
+	| symbolSuperclass byteSymbolClass byteSymbolClassIndex wideSymbolClass wideSymbolClassIndex dnuSym |
+	symbolSuperclass := self newClassInOldSpaceWithSlots: 0 instSpec: memory nonIndexablePointerFormat.
+	memory ensureBehaviorHash: symbolSuperclass.
+	byteSymbolClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstByteFormat.
+	memory storePointer: 0 ofObject: byteSymbolClass withValue: symbolSuperclass.
+	byteSymbolClassIndex := memory ensureBehaviorHash: byteSymbolClass.
+	wideSymbolClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstLongFormat.
+	memory storePointer: 0 ofObject: wideSymbolClass withValue: symbolSuperclass.
+	wideSymbolClassIndex := memory ensureBehaviorHash: wideSymbolClass.
+	dnuSym := self
+		newOldSpaceObjectWithSlots: 1
+		format: memory firstByteFormat
+		classIndex: byteSymbolClassIndex.
+	memory splObj: SelectorDoesNotUnderstand put: dnuSym.
+	^ { byteSymbolClassIndex. wideSymbolClassIndex }
+]
+
+{ #category : 'helper' }
 VMPinnedObjectTest >> lastAliveObject [
 	^ self keptObjectInVMVariable2
 ]
@@ -213,82 +232,6 @@ VMPinnedObjectTest >> testAllocatingObjectRightAfterPinnedShouldMoveItOnFirstDea
 ]
 
 { #category : 'tests' }
-VMPinnedObjectTest >> testPinANewObjectShouldMoveItToTheOldSpace [
-	"if we follow the forwarder, the object is in the old space"
-	| obj |
-	obj := self newObjectWithSlots: 0.
-	self keepObjectInVMVariable1: obj.
-	memory pinObject: obj.
-	
-	self assert: (memory isInOldSpace: (memory followForwarded: obj))
-]
-
-{ #category : 'tests' }
-VMPinnedObjectTest >> testPinANewObjectShouldMoveItToTheOldSpaceAndLeaveAForwarderBehind [
-	| obj |
-	obj := self newObjectWithSlots: 0.
-	self keepObjectInVMVariable1: obj.
-	memory pinObject: obj.
-	
-	self assert: (memory isForwarded: obj)
-]
-
-{ #category : 'tests' }
-VMPinnedObjectTest >> testPinnedObjectShouldNotBeMovedByGC [
-	| pinned |
-	self newOldSpaceObjectWithSlots: 0. "deadObject, that differenciate the start of the old space to the pin"	
-
-	pinned := self newObjectWithSlots: 0.
-	memory pinObject: pinned.
-	self keepObjectInVMVariable1: (memory followForwarded: pinned).
-	
-	memory fullGC.
-	
-	self assert: (memory isForwarded: self keptObjectInVMVariable1) not.
-]
-
-{ #category : 'helper' }
-VMPinnedObjectTest >> installSymbolHierarchyAndDNU [
-	| symbolSuperclass byteSymbolClass byteSymbolClassIndex wideSymbolClass wideSymbolClassIndex dnuSym |
-	symbolSuperclass := self newClassInOldSpaceWithSlots: 0 instSpec: memory nonIndexablePointerFormat.
-	memory ensureBehaviorHash: symbolSuperclass.
-	byteSymbolClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstByteFormat.
-	memory storePointer: 0 ofObject: byteSymbolClass withValue: symbolSuperclass.
-	byteSymbolClassIndex := memory ensureBehaviorHash: byteSymbolClass.
-	wideSymbolClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstLongFormat.
-	memory storePointer: 0 ofObject: wideSymbolClass withValue: symbolSuperclass.
-	wideSymbolClassIndex := memory ensureBehaviorHash: wideSymbolClass.
-	dnuSym := self
-		newOldSpaceObjectWithSlots: 1
-		format: memory firstByteFormat
-		classIndex: byteSymbolClassIndex.
-	memory splObj: SelectorDoesNotUnderstand put: dnuSym.
-	^ { byteSymbolClassIndex. wideSymbolClassIndex }
-]
-
-{ #category : 'tests' }
-VMPinnedObjectTest >> testBecomeEffectFlagsForByteArrayIsZero [
-	| byteArray |
-	self installSymbolHierarchyAndDNU.
-	byteArray := self
-		newObjectWithSlots: 1
-		format: memory firstByteFormat
-		classIndex: ClassByteArrayCompactIndex.
-	self assert: (memory becomeEffectFlagsFor: byteArray) equals: 0
-]
-
-{ #category : 'tests' }
-VMPinnedObjectTest >> testBecomeEffectFlagsForByteStringIsZero [
-	| byteString |
-	self installSymbolHierarchyAndDNU.
-	byteString := self
-		newObjectWithSlots: 1
-		format: memory firstByteFormat
-		classIndex: ClassByteStringCompactIndex.
-	self assert: (memory becomeEffectFlagsFor: byteString) equals: 0
-]
-
-{ #category : 'tests' }
 VMPinnedObjectTest >> testBecomeEffectFlagsForBitmapIsZero [
 	| bitmap |
 	self installSymbolHierarchyAndDNU.
@@ -311,19 +254,25 @@ VMPinnedObjectTest >> testBecomeEffectFlagsForBoxedFloat64IsZero [
 ]
 
 { #category : 'tests' }
-VMPinnedObjectTest >> testBecomeEffectFlagsForWordArrayAndFloat32ArrayIsZero [
-	| otherSuper wordClass wordClassIndex wordObj |
+VMPinnedObjectTest >> testBecomeEffectFlagsForByteArrayIsZero [
+	| byteArray |
 	self installSymbolHierarchyAndDNU.
-	otherSuper := self newClassInOldSpaceWithSlots: 0 instSpec: memory nonIndexablePointerFormat.
-	memory ensureBehaviorHash: otherSuper.
-	wordClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstLongFormat.
-	memory storePointer: 0 ofObject: wordClass withValue: otherSuper.
-	wordClassIndex := memory ensureBehaviorHash: wordClass.
-	wordObj := self
-		newObjectWithSlots: 2
-		format: memory firstLongFormat
-		classIndex: wordClassIndex.
-	self assert: (memory becomeEffectFlagsFor: wordObj) equals: 0
+	byteArray := self
+		newObjectWithSlots: 1
+		format: memory firstByteFormat
+		classIndex: ClassByteArrayCompactIndex.
+	self assert: (memory becomeEffectFlagsFor: byteArray) equals: 0
+]
+
+{ #category : 'tests' }
+VMPinnedObjectTest >> testBecomeEffectFlagsForByteStringIsZero [
+	| byteString |
+	self installSymbolHierarchyAndDNU.
+	byteString := self
+		newObjectWithSlots: 1
+		format: memory firstByteFormat
+		classIndex: ClassByteStringCompactIndex.
+	self assert: (memory becomeEffectFlagsFor: byteString) equals: 0
 ]
 
 { #category : 'tests' }
@@ -350,6 +299,60 @@ VMPinnedObjectTest >> testBecomeEffectFlagsForWideSymbolIsBecameSymbolFlag [
 	self
 		assert: (memory becomeEffectFlagsFor: wideSym)
 		equals: (SpurMemoryManager bindingOf: #BecameSymbolFlag) value
+]
+
+{ #category : 'tests' }
+VMPinnedObjectTest >> testBecomeEffectFlagsForWideSymbolWhenClassIsForwarded [
+	| wideSymbolClassIndex wideSym wideSymbolClass newWideSymbolClass |
+	wideSymbolClassIndex := self installSymbolHierarchyAndDNU second.
+	wideSym := self
+		newObjectWithSlots: 1
+		format: memory firstLongFormat
+		classIndex: wideSymbolClassIndex.
+	wideSymbolClass := memory classOrNilAtIndex: wideSymbolClassIndex.
+	newWideSymbolClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstLongFormat.
+	memory storePointer: 0 ofObject: newWideSymbolClass withValue: (memory superclassOf: wideSymbolClass).
+	memory forward: wideSymbolClass to: newWideSymbolClass.
+	self
+		assert: (memory becomeEffectFlagsFor: wideSym)
+		equals: (SpurMemoryManager bindingOf: #BecameSymbolFlag) value
+]
+
+{ #category : 'tests' }
+VMPinnedObjectTest >> testBecomeEffectFlagsForWordArrayAndFloat32ArrayIsZero [
+	| otherSuper wordClass wordClassIndex wordObj |
+	self installSymbolHierarchyAndDNU.
+	otherSuper := self newClassInOldSpaceWithSlots: 0 instSpec: memory nonIndexablePointerFormat.
+	memory ensureBehaviorHash: otherSuper.
+	wordClass := self newClassInOldSpaceWithSlots: 0 instSpec: memory firstLongFormat.
+	memory storePointer: 0 ofObject: wordClass withValue: otherSuper.
+	wordClassIndex := memory ensureBehaviorHash: wordClass.
+	wordObj := self
+		newObjectWithSlots: 2
+		format: memory firstLongFormat
+		classIndex: wordClassIndex.
+	self assert: (memory becomeEffectFlagsFor: wordObj) equals: 0
+]
+
+{ #category : 'tests' }
+VMPinnedObjectTest >> testPinANewObjectShouldMoveItToTheOldSpace [
+	"if we follow the forwarder, the object is in the old space"
+	| obj |
+	obj := self newObjectWithSlots: 0.
+	self keepObjectInVMVariable1: obj.
+	memory pinObject: obj.
+	
+	self assert: (memory isInOldSpace: (memory followForwarded: obj))
+]
+
+{ #category : 'tests' }
+VMPinnedObjectTest >> testPinANewObjectShouldMoveItToTheOldSpaceAndLeaveAForwarderBehind [
+	| obj |
+	obj := self newObjectWithSlots: 0.
+	self keepObjectInVMVariable1: obj.
+	memory pinObject: obj.
+	
+	self assert: (memory isForwarded: obj)
 ]
 
 { #category : 'tests' }
@@ -383,4 +386,18 @@ VMPinnedObjectTest >> testPinByteSymbolFlushesForwardedSelectorFromMethodCache [
 	self
 		assert: (memory fetchPointer: 0 ofObject: specialSelectors)
 		equals: newSym
+]
+
+{ #category : 'tests' }
+VMPinnedObjectTest >> testPinnedObjectShouldNotBeMovedByGC [
+	| pinned |
+	self newOldSpaceObjectWithSlots: 0. "deadObject, that differenciate the start of the old space to the pin"	
+
+	pinned := self newObjectWithSlots: 0.
+	memory pinObject: pinned.
+	self keepObjectInVMVariable1: (memory followForwarded: pinned).
+	
+	memory fullGC.
+	
+	self assert: (memory isForwarded: self keptObjectInVMVariable1) not.
 ]

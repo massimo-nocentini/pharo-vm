@@ -14,7 +14,8 @@ tests of a few packages pass:
 	        backend, and the plugin too when the VM has it; its slow tests skip), PCRE2-Tests (which skip
 	        without the PCRE2Plugin, but those of the unavailable case, the escapes and the options), SQLite-Tests
 	        (which skip without the SQLitePlugin, but those of the unavailable case, the packages, the limits and the
-	        values; every connection of the tests has a timeout of 10 s), WebFetch-Tests and
+	        values; every connection of the tests has a timeout of 10 s), TreeSitter-Tests (which skip without
+	        the TreeSitterPlugin), WebFetch-Tests and
 	        WebFetch-Zinc-Tests (on a host made by the tests: those of a real fetch skip), Zstd-Tests (which skip without
 	        the ZstdPlugin and the AsyncJobsPlugin, but those of the unavailable case), Lazy-Tests, Lazy-SQLite-Tests,
 	        Lazy-SimdCSV-Tests, Lazy-PCRE2-Tests and Lazy-WebFetch-Tests (those that need a plugin skip without it), CMark-Tests, CMark-Roassal-Tests
@@ -28,7 +29,7 @@ tests of a few packages pass:
 	        and FontsST-Tests when BATTERIES_FONTS_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
-	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite and Zstd must find their plugins.
+	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite, TreeSitter and Zstd must find their plugins.
 
 One line per failure and error, then
 
@@ -175,7 +176,9 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	ts isAvailable
 		ifTrue: [
 			((Smalltalk globals at: #TSLanguage) json parse: '{"a": 1}' namedOnly: true) root type = 'document' ifFalse: [
-				problems add: 'TreeSitter json parse: did not return document root' ] ]
+				problems add: 'TreeSitter json parse: did not return document root' ].
+			((Smalltalk globals at: #TSLanguage) smalltalk parse: 'add: a to: b ^ a + b' namedOnly: true) root type = 'source_file' ifFalse: [
+				problems add: 'TreeSitter smalltalk parse: did not return source_file root' ] ]
 		ifFalse: [
 			mode = 'native' ifTrue: [ problems add: 'TreeSitter finds no TreeSitterPlugin' ].
 			([ (Smalltalk globals at: #TSLanguage) json. false ] on: (Smalltalk globals at: #TSUnavailable) do: [ :error | error return: true ])

@@ -29,16 +29,6 @@ VMPinnedSymbolCogitTest >> initializationOptions [
 	^ super initializationOptions , { #ProcessorClass . DummyProcessor. #CloneOnGC. false. #CloneOnScavenge. false }
 ]
 
-{ #category : 'running' }
-VMPinnedSymbolCogitTest >> jitOptions [
-
-	^ super jitOptions
-		  at: #ProcessorClass put: DummyProcessor;
-		  at: #CloneOnGC put: false;
-		  at: #CloneOnScavenge put: false;
-		  yourself
-]
-
 { #category : 'helpers' }
 VMPinnedSymbolCogitTest >> jitMethod: aHostCompiledMethod selector: aSelectorOop [
 	| cogMethod methodOop |
@@ -49,6 +39,16 @@ VMPinnedSymbolCogitTest >> jitMethod: aHostCompiledMethod selector: aSelectorOop
 		((memory isNonImmediate: literal) and: [ memory isBytes: literal ]) ifTrue: [
 			memory setClassIndexOf: literal to: (memory rawHashBitsOf: (self kept: 7)) ] ].
 	^ cogMethod
+]
+
+{ #category : 'running' }
+VMPinnedSymbolCogitTest >> jitOptions [
+
+	^ super jitOptions
+		  at: #ProcessorClass put: DummyProcessor;
+		  at: #CloneOnGC put: false;
+		  at: #CloneOnScavenge put: false;
+		  yourself
 ]
 
 { #category : 'helpers' }
@@ -131,30 +131,6 @@ VMPinnedSymbolCogitTest >> setUpCogMethodEntry [
 ]
 
 { #category : 'tests' }
-VMPinnedSymbolCogitTest >> testPinByteSymbolUpdatesCogMethodSelectorAndUnlinksMonomorphicSend [
-	| oldSym newSym callerCogMethod calleeCogMethod receiverClass sendSite |
-	oldSym := self newYoungByteSymbol.
-	callerCogMethod := self jitMethod: (self findMethod: #methodWithSend:) selector: memory falseObject.
-	memory storePointer: 1 ofObject: callerCogMethod methodObject withValue: oldSym.
-	calleeCogMethod := self jitMethod: (self findMethod: #methodReturningNil) selector: oldSym.
-	receiverClass := self newClassWithSlots: 1.
-
-	sendSite := self
-		linkSendIn: callerCogMethod
-		to: calleeCogMethod
-		receiver: (self newInstanceOf: receiverClass slots: 1).
-	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: calleeCogMethod asInteger + cogit entryOffset.
-
-	newSym := memory pinObject: oldSym.
-	self assert: (memory isForwarded: oldSym).
-	self assert: newSym equals: (memory followForwarded: oldSym).
-	self assert: calleeCogMethod selector equals: newSym.
-
-	cogit unlinkSendsOf: newSym isMNUSelector: false.
-	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: sendTrampolineAddress
-]
-
-{ #category : 'tests' }
 VMPinnedSymbolCogitTest >> testBecomeForwardByteSymbolUpdatesClosedPICSelectorAndFreesPICOnUnlink [
 	| oldSym newSym array1 array2 callerCogMethod calleeCogMethod calleeCogMethod2 class1 class2 sendSite pic |
 	oldSym := self
@@ -199,5 +175,29 @@ VMPinnedSymbolCogitTest >> testBecomeForwardByteSymbolUpdatesClosedPICSelectorAn
 
 	cogit unlinkSendsOf: newSym isMNUSelector: false.
 	self assert: pic cmType equals: CMFree.
+	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: sendTrampolineAddress
+]
+
+{ #category : 'tests' }
+VMPinnedSymbolCogitTest >> testPinByteSymbolUpdatesCogMethodSelectorAndUnlinksMonomorphicSend [
+	| oldSym newSym callerCogMethod calleeCogMethod receiverClass sendSite |
+	oldSym := self newYoungByteSymbol.
+	callerCogMethod := self jitMethod: (self findMethod: #methodWithSend:) selector: memory falseObject.
+	memory storePointer: 1 ofObject: callerCogMethod methodObject withValue: oldSym.
+	calleeCogMethod := self jitMethod: (self findMethod: #methodReturningNil) selector: oldSym.
+	receiverClass := self newClassWithSlots: 1.
+
+	sendSite := self
+		linkSendIn: callerCogMethod
+		to: calleeCogMethod
+		receiver: (self newInstanceOf: receiverClass slots: 1).
+	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: calleeCogMethod asInteger + cogit entryOffset.
+
+	newSym := memory pinObject: oldSym.
+	self assert: (memory isForwarded: oldSym).
+	self assert: newSym equals: (memory followForwarded: oldSym).
+	self assert: calleeCogMethod selector equals: newSym.
+
+	cogit unlinkSendsOf: newSym isMNUSelector: false.
 	self assert: (cogit backEnd callTargetFromReturnAddress: sendSite) equals: sendTrampolineAddress
 ]

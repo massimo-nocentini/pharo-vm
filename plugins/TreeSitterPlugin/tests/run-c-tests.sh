@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PLUGIN="$ROOT/plugins/TreeSitterPlugin"
 BUILD_DIR="${1:-$ROOT/build/stack-llvm-jit-aot}"
-CC="${CC:-$(command -v /home/mnocentini/.local/opt/llvm/bin/clang || command -v clang || command -v cc)}"
+CC="${CC:-$(command -v clang || command -v cc)}"
 
 TS_INC="$BUILD_DIR/deps/tree-sitter/tree-sitter-0.27.3/lib/include"
 if [ ! -d "$TS_INC" ]; then
@@ -54,7 +54,7 @@ echo "=== Lane 3: Symbol hygiene check on TreeSitterPlugin ==="
 SO="$BUILD_DIR/build/vm/libTreeSitterPlugin.so"
 DYLIB="$(find "$BUILD_DIR/build/vm" -maxdepth 5 -name libTreeSitterPlugin.dylib 2>/dev/null | head -n 1 || true)"
 if [ -f "$SO" ]; then
-    LEAKED="$(nm -D --defined-only "$SO" | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -vE '^(getModuleName|initialiseModule|shutdownModule|setInterpreter|primitive[A-Za-z0-9_]+|_fini|_init|__bss_start|_edata|_end)$' || true)"
+    LEAKED="$(nm -D --defined-only "$SO" | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -vE '^(getModuleName|initialiseModule|shutdownModule|setInterpreter|primitive[A-Za-z0-9_]+|_fini|_init|__bss_start|__bss_start__|_bss_end__|__bss_end__|_edata|_end|__end__)$' || true)"
     if [ -n "$LEAKED" ]; then
         echo "ERROR: unexpected exported symbols in $SO:" >&2
         echo "$LEAKED" >&2

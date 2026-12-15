@@ -3,6 +3,9 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 # define _POSIX_C_SOURCE 200112L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+# define _DARWIN_C_SOURCE
+#endif
 
 #include "tsInternal.h"
 
@@ -32,8 +35,8 @@ ts_clock_now_us(void)
 TS_ENG_API uint64_t
 ts_clock_now_us(void)
 {
-	struct timespec ts;
 # if defined(CLOCK_MONOTONIC)
+	struct timespec ts;
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
 		return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 	}
