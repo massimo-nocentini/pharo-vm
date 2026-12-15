@@ -23,7 +23,7 @@
 // of a US layout, as world.js does, and hands them and the resizes and
 // pastes to PharoDisplay.onMessage, between slices, as vm-worker.js does.
 // It runs the world through its fonts (those of manifest.fonts: FreeType,
-// with glyphs for a lambda and an arrow, in Google Sans Flex and Google Sans Code
+// with glyphs for a lambda and an arrow, in Google Noto (Noto Sans and Noto Sans Mono)
 // for an image that has them, the batteries one, or bitmap fonts), its menus, a
 // Playground, print it, the clipboard, a resize, a burst of events, Stop
 // during a busy UI process and a save request, prints every case and a

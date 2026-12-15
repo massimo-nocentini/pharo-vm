@@ -704,6 +704,7 @@ cairoSources
 	(form isForm and: [ form extent = self extent ]) ifFalse: [
 		form := Form extent: self extent depth: 32.
 		id := form ].
+	form unhibernate.
 	LibC
 		memCopy: self getDataPtr
 		to: form bits

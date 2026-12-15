@@ -37,6 +37,7 @@ sources := {
 	(form isForm and: [ form extent = self extent ]) ifFalse: [
 		form := Form extent: self extent depth: 32.
 		id := form ].
+	form unhibernate.
 	"(the rows of a 32-bit format have 4 bytes a pixel and no padding, as the Form''s have: the minimum only keeps a surface of another format from writing past the Form)"
 	LibC
 		memCopy: self getDataPtr
