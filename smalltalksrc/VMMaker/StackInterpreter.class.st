@@ -2203,6 +2203,16 @@ StackInterpreter >> assertValidStackLimits: ln [
 		l: ln
 ]
 
+{ #category : 'indexing primitive support' }
+StackInterpreter >> atCacheIndexFor: rcvr [
+	"Spur objects are 8-byte aligned (allocationUnit = 8) on both 32-bit and 64-bit,
+	 so bit 2 of rcvr is always 0. Shift right by 1 so bits 3..5 map onto AtCacheMask (16r1C),
+	 addressing all 8 stride-4 entries (0, 4, 8, 12, 16, 20, 24, 28)."
+	<inline: true>
+	self assert: objectMemory allocationUnit = 8.
+	^(rcvr >> 1) bitAnd: AtCacheMask
+]
+
 { #category : 'object memory support' }
 StackInterpreter >> baseFrameArguments: baseFrameFP inPage: thePage do: aBlock [
 	"Iterate the arguments of the base frame of a given page."
@@ -2812,7 +2822,7 @@ StackInterpreter >> bytecodePrimAt [
 	rcvr := self stackValue: 1.
 	((objectMemory isNonImmediate: rcvr)
 	 and: [objectMemory isIntegerObject: index]) ifTrue:
-		[atIx := (rcvr >> (objectMemory shiftForWord - 2)) bitAnd: AtCacheMask.  "Index into atCache = 4N, for N = 0 ... 7"
+		[atIx := self atCacheIndexFor: rcvr.  "Index into atCache = 4N, for N = 0 ... 7"
 		(atCache at: atIx+AtCacheOop) ~= rcvr ifTrue:
 			[lkupClassTag := objectMemory fetchClassTagOfNonImm: rcvr.
 			 messageSelector := self specialSelector: 16.
@@ -2863,7 +2873,7 @@ StackInterpreter >> bytecodePrimAtPut [
 		ifFalse: [ correctRcvr := objectMemory isNonImmediate: rcvr ].
 	(correctRcvr
 	 and: [objectMemory isIntegerObject: index]) ifTrue:
-		[atIx := ((rcvr >> (objectMemory shiftForWord - 2)) bitAnd: AtCacheMask) + AtPutBase.  "Index into atPutCache"
+		[atIx := (self atCacheIndexFor: rcvr) + AtPutBase.  "Index into atPutCache"
 		 (atCache at: atIx+AtCacheOop) ~= rcvr ifTrue:
 			[lkupClassTag := objectMemory fetchClassTagOfNonImm: rcvr.
 			 messageSelector := self specialSelector: 17.

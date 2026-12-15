@@ -205,7 +205,7 @@ def main() -> None:
     )
     body = rewrite_in(
         body,
-        "(((usqInt) _rcvr ) >> ((shiftForWord()) - 2)) & AtCacheMask",
+        "(((usqInt) _rcvr ) >> 1) & AtCacheMask",
         "LLVMIR_ATIX(_rcvr)",
         2,
         "atCache index in interpretGeneric",
