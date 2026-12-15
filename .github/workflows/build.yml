@@ -204,6 +204,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       - name: Fetch the release tags
         run: |
@@ -959,6 +960,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       - name: Fetch the release tags
         run: |
@@ -1301,6 +1303,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       - name: Fetch the release tags
         run: |
@@ -1576,6 +1579,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       - name: Fetch the release tags
         run: |
@@ -2116,7 +2120,9 @@ jobs:
       # tree of make wasm: BUILD_BUNDLE off (with it, Linux always builds the
       # stack, for the libffi the VM links, and its configure would need the
       # stack's tools: meson, ninja, pkgconf, gperf, perl), the system's or
-      # the pinned fork's libffi, and no cairo or FreeType.  The generated
+      # the pinned fork's libffi, no cairo or FreeType, and no TreeSitterPlugin
+      # (pure C plugin, not VMMaker-generated; skipping it avoids fetching
+      # grammar archives and the treesitter.st submodule here).  The generated
       # sources do not depend on any of these
       - name: Configure
         run: |
@@ -2126,7 +2132,8 @@ jobs:
             -DBUILD_WITH_GRAPHVIZ=OFF \
             -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
-            -DFEATURE_LIB_FREETYPE2=OFF
+            -DFEATURE_LIB_FREETYPE2=OFF \
+            -DFEATURE_PLUGIN_TREESITTER=OFF
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build
@@ -2200,6 +2207,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       # clang, not gcc: the Windows flags of CMakeLists.txt have -fdeclspec.
       # :p is the package prefix of the msystem (mingw-w64-ucrt-x86_64-,
