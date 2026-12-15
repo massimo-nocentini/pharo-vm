@@ -26,8 +26,10 @@
 	MaterialIcons        github://massimo-nocentini/material-icons.st:master/src SymbolsRoundedSmall SymbolsThemePack SymbolsTests
 	                     SymbolsProtocols SymbolsProtocolsTests,
 	                     then MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.
-	FontsST              github://massimo-nocentini/fonts.st:master/src          default (GoogleSans and Tests),
-	                     then GoogleSansFonts useAsDefault.
+	FontsST              github://massimo-nocentini/fonts.st:master/src          Noto Tests (Google Noto: Noto Sans and Noto Sans Mono),
+	                     then NotoFonts useAsDefault.
+	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides and Tests),
+	                     then ModernMorphic installLight.
 
 Roassal comes first: Pharo 15 ships Roassal and RTree, which the forks replace, and the Roassal packages of
 LibPangoCairo and LibPoppler then build on the fork.  LibPangoCairo comes before LibPoppler, whose baseline
@@ -45,10 +47,12 @@ and 32 pixels, their pack of Pharo's icons, the symbols of the common method pro
 (MaterialProtocolSymbols) and their tests (not their 192-pixel masters, nor the Material Icons, nor the filled
 symbols), and the expression after it makes the pack the icons of the UI, every key in gray,
 the status keys of tests, errors and warnings too (monochrome): the image is saved with it.  FontsST
-comes last, with Google Sans Flex and Google Sans Code with the glyphs of Noto fonts that they lack (Greek,
-Cyrillic, arrows, mathematical symbols; SIL Open Font License 1.1, their name tables record the change), embedded in
-the image, and its tests; the expression after it makes them the standard fonts: the UI in Google Sans Flex, code in
-Google Sans Code, at the point sizes of the stock image.
+comes next, with Google Noto (Noto Sans and Noto Sans Mono) enriched with the symbol and mathematical glyphs of Noto
+Sans Symbols, Noto Sans Math and Noto Sans Symbols 2 (SIL Open Font License 1.1, their name tables record the change),
+embedded in the image, and its tests; the expression after it makes them the standard fonts: the UI in Noto Sans, code
+in Noto Sans Mono, at the point sizes of the stock image.  ModernMorphic comes last (after FontsST, whose lock its
+baseline honours), with ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded
+HiDPI overrides; the expression after it makes Modern Light the active theme of the UI.
 
 After the projects, the package PharoBatteries-Welcome of welcome/ is installed, with the text welcome/welcome.md: the
 page that the image shows the first time that it is opened with a display (PharoBatteriesWelcome).
@@ -62,7 +66,7 @@ Environment:
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
 	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, TREESITTER, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
 	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
-	                         FONTS
+	                         FONTS, MODERNMORPHIC
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
@@ -72,7 +76,8 @@ asks whether to load the new versions over them (MCMergeOrLoadWarning), and the 
 would keep the methods of the image).  Any other warning is printed and resumed.  Any error stops the script with
 exit status 1, before the image is saved.  After the load: the fork's RTree must be there (RTNaryTreeCollection,
 and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons, the standard fonts
-Google Sans Flex and Google Sans Code (GoogleSansFonts isDefault), LGitLibrary>>#initializeStructures must be the
+Noto Sans and Noto Sans Mono (NotoFonts isDefault), the UI theme ModernLightTheme (with no core Pharo package left
+modified), LGitLibrary>>#initializeStructures must be the
 override of VM-Plugins-Primitives-Overrides-LibGit (VMPluginsPrimitives' group Overrides: the layouts of the LGit
 structures computed again when the image starts under another libgit2 than the one it was built on, docs/CairoStack.md),
 no load may leave a new Undeclared variable, and one line per repository gives what was loaded:
@@ -117,7 +122,8 @@ projects := {
 	{ 'DELIMCC'. 'Delimcc'. 'github://massimo-nocentini/delimcc.st:master'. #( 'default' ) }.
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
 		#( 'SymbolsRoundedSmall' 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
-	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'default' ). 'GoogleSansFonts useAsDefault.' } }.
+	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'Noto' 'Tests' ). 'Smalltalk globals at: #NotoFonts ifPresent: [ :fonts | fonts useAsDefault ].' }.
+	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installLight. ModernCairoStamps flushCache ].' } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
 projects := projects collect: [ :each |
 	| key repository groups |
@@ -212,9 +218,28 @@ line value: 'Batteries: LGitLibrary>>#initializeStructures of VM-Plugins-Primiti
 ((ThemeIcons classVarNamed: #Current) ifNil: [ '' ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
 	ifFalse: [ fail value: 'the icons of the UI are not MaterialSymbolsThemeIcons' ].
 
-"The standard fonts: Google Sans Flex, and Google Sans Code for code, embedded (so they need no file at the next start)"
-((Smalltalk globals at: #GoogleSansFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
-	ifFalse: [ fail value: 'the standard fonts are not Google Sans Flex and Google Sans Code' ].
+"The standard fonts: Google Noto (Noto Sans, and Noto Sans Mono for code), embedded (so they need no file at the next start)"
+((Smalltalk globals at: #NotoFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
+	ifFalse: [ fail value: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
+
+"The UI theme: ModernLightTheme of modern-morphic.st, with its guarded overrides consistent, stamp cache flushed before snapshot, and zero touched core Pharo packages marked modified"
+UITheme current class name = #ModernLightTheme
+	ifFalse: [ fail value: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ].
+((Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ]) ifNil: [ #( 'no ModernMorphic' ) ] ifNotNil: [ :mm | mm verify ])
+	ifNotEmpty: [ :problems | fail value: 'ModernMorphic verify: ' , ('; ' join: problems) ].
+(Smalltalk globals at: #ModernCairoStamps ifAbsent: [ nil ]) ifNotNil: [ :stamps |
+	stamps flushCache.
+	stamps cacheSize = 0 ifFalse: [ fail value: 'ModernCairoStamps cache not empty before save' ] ].
+((Smalltalk globals at: #ModernMorphicOverrides ifAbsent: [ nil ])
+	ifNil: [ #(  ) ]
+	ifNotNil: [ :ov | ov touchedPackageNames ]) in: [ :pkgNames |
+		pkgNames isEmpty ifTrue: [ fail value: 'ModernMorphicOverrides touchedPackageNames is empty' ].
+		pkgNames do: [ :pkgName |
+			| copy |
+			copy := MCWorkingCopy allWorkingCopies detect: [ :each | each packageName = pkgName ] ifNone: [ nil ].
+			copy
+				ifNil: [ fail value: 'no MCWorkingCopy for core package ' , pkgName ]
+				ifNotNil: [ copy modified ifTrue: [ fail value: pkgName , ' is modified after ModernMorphic install' ] ] ] ].
 
 "Three are known, and only printed: classes of Pharo 12 that Pharo 15 has no more, in the fork of Roassal as
  upstream (RSThemedMapBuilder>>#showMenu: names ClyCommandRegistry, RSUMLPackageCalypso

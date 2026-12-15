@@ -4,7 +4,7 @@
 
 The image starts again (so the save of load.st left nothing running), has the classes of every project and the RTree
 of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are the Material Symbols in gray, its facades answer in Smalltalk, its standard fonts are
-Google Sans Flex and Google Sans Code (drawn by FreeType with glyphs for a lambda and an arrow, when FreeType is on), and the
+Google Noto (Noto Sans and Noto Sans Mono, drawn by FreeType with glyphs for a lambda and an arrow, when FreeType is on), its UI theme is ModernLightTheme (with 1-call ModernDarkTheme switching), and the
 tests of a few packages pass:
 
 	basic (any VM, the default): RTree-Tests, TimSort-Smalltalk-Tests, VM-Plugins-Primitives-Tests (the
@@ -23,10 +23,13 @@ tests of a few packages pass:
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
 	        MaterialSymbols-Tests (which put the gray pack back after each test) and
 	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers), FontsST-Tests (Google
-	        Sans Flex and Google Sans Code, which put the standard fonts back after each test): CMark-Calypso-Tests
+	        Noto: Noto Sans and Noto Sans Mono, which put the standard fonts back after each test), ModernMorphic-Tests
+	        (ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded HiDPI overrides,
+	        which put the theme and standard fonts back after each test): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
-	        and FontsST-Tests when BATTERIES_FONTS_GROUPS has neither Tests nor default, and the package is not there;
+	        FontsST-Tests when BATTERIES_FONTS_GROUPS has neither Tests nor default, and ModernMorphic-Tests when
+	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
 	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite, TreeSitter and Zstd must find their plugins.
@@ -55,7 +58,8 @@ classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedT
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
-	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #GoogleSansFonts #PharoBatteriesWelcome ).
+	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #NotoFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme
+	#ModernCairoStamps #ModernMorphicOverrides #PharoBatteriesWelcome ).
 classes do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
 (MCWorkingCopy allWorkingCopies select: [ :copy | copy packageName beginsWith: 'RTree' ]) do: [ :copy |
@@ -74,7 +78,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
 		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'treesitter.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
-		'Containers-Category' 'fonts.st' ) do: [ :name |
+		'Containers-Category' 'fonts.st' 'modern-morphic.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
 	canvas := RSCanvas new extent: 760 @ 620; yourself.
@@ -111,12 +115,12 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 				(form bits reject: [ :pixel | (pixel bitShift: -24) = 0 ]) allSatisfy: [ :pixel |
 					(pixel bitAnd: 16rFFFFFF) = gray ] ]) ifFalse: [ problems add: 'the icon ' , key , ' is not gray' ] ] ].
 
-"the standard fonts, as load.st left them: Google Sans Flex, and Google Sans Code for code; drawn by FreeType (on any VM
- that has it: the fonts are in the image), with glyphs for a lambda and an arrow, which the Google fonts lack"
-(Smalltalk globals at: #GoogleSansFonts ifAbsent: [ nil ]) ifNotNil: [ :fonts |
-	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Google Sans Flex and Google Sans Code' ].
+"the standard fonts, as load.st left them: Google Noto (Noto Sans, and Noto Sans Mono for code); drawn by FreeType (on any VM
+ that has it: the fonts are in the image), with glyphs for a lambda and an arrow"
+(Smalltalk globals at: #NotoFonts ifAbsent: [ nil ]) ifNotNil: [ :fonts |
+	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
 	fonts isFreeTypeAvailable ifTrue: [
-		{ StandardFonts defaultFont -> 'Google Sans Flex'. StandardFonts codeFont -> 'Google Sans Code'. StandardFonts menuFont -> 'Google Sans Flex' }
+		{ StandardFonts defaultFont -> 'Noto Sans'. StandardFonts codeFont -> 'Noto Sans Mono'. StandardFonts menuFont -> 'Noto Sans' }
 			do: [ :each |
 				| font |
 				font := each key realFont.
@@ -125,6 +129,35 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 					ifTrue: [
 						(#( 16r3BB 16r2192 ) allSatisfy: [ :code | (font face ffiGetCharIndex: code) ~= 0 ]) ifFalse: [
 							problems add: each value , ' has no glyph for a lambda or an arrow' ] ] ] ] ].
+
+"the UI theme, as load.st left it: ModernLightTheme, with ModernDarkTheme switchable in one call and restored cleanly without disturbing ThemeIcons or NotoFonts"
+UITheme current class name = #ModernLightTheme
+	ifFalse: [ problems add: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ]
+	ifTrue: [
+		(Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ]) ifNotNil: [ :mm |
+			[
+			mm verify do: [ :each | problems add: 'ModernMorphic verify: ' , each ].
+			mm installDark.
+			UITheme current class name = #ModernDarkTheme
+				ifFalse: [ problems add: 'ModernMorphic installDark did not activate ModernDarkTheme' ].
+			mm installLight.
+			UITheme current class name = #ModernLightTheme
+				ifFalse: [ problems add: 'ModernMorphic installLight did not restore ModernLightTheme' ].
+			mm verify do: [ :each | problems add: 'ModernMorphic verify after round-trip: ' , each ] ]
+				on: Error
+				do: [ :err | problems add: 'ModernMorphic theme round-trip error: ' , err description ].
+			((ThemeIcons classVarNamed: #Current) ifNil: [ nil ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
+				ifFalse: [ problems add: 'the icons of the UI changed after ModernMorphic round-trip' ].
+			((Smalltalk globals at: #NotoFonts ifAbsent: [ nil ]) ifNil: [ true ] ifNotNil: [ :fonts | fonts isDefault ])
+				ifFalse: [ problems add: 'NotoFonts is no longer default after ModernMorphic round-trip' ].
+			((Smalltalk globals at: #ModernMorphicOverrides ifAbsent: [ nil ])
+				ifNil: [ #(  ) ]
+				ifNotNil: [ :ov | ov touchedPackageNames ]) do: [ :pkgName |
+				| copy |
+				copy := MCWorkingCopy allWorkingCopies detect: [ :each | each packageName = pkgName ] ifNone: [ nil ].
+				copy
+					ifNil: [ problems add: 'no MCWorkingCopy for ' , pkgName ]
+					ifNotNil: [ copy modified ifTrue: [ problems add: pkgName , ' is modified' ] ] ] ] ].
 
 "2. the facades, in Smalltalk on any VM"
 (#( 3 1 2 ) copy timSort: [ :a :b | a <= b ]) = #( 1 2 3 ) ifFalse: [ problems add: 'timSort: does not sort' ].
@@ -191,7 +224,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
-	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Tests' ).
+	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Tests' 'ModernMorphic-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
@@ -202,7 +235,8 @@ optional := Dictionary new.
 	#( 'BATTERIES_CMARK_GROUPS' 'CalypsoTests' 'CMark-Calypso-Tests' )
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsTests' 'MaterialSymbols-Tests' )
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' )
-	#( 'BATTERIES_FONTS_GROUPS' 'Tests' 'FontsST-Tests' ) ) do: [ :each |
+	#( 'BATTERIES_FONTS_GROUPS' 'Tests' 'FontsST-Tests' )
+	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' ) ) do: [ :each |
 		| groups |
 		groups := (environment at: each first ifAbsent: [ '' ]) substrings: ' '.
 		(groups notEmpty and: [ (groups includes: each second) not and: [ (groups includes: 'default') not ] ])

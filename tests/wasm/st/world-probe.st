@@ -216,10 +216,22 @@ Smalltalk globals
 							   ifNone: [ nil ]) ifNotNil: [ :item | (drawing value: item font) class name ] ]);
 				 at: 'family' put: StandardFonts defaultFont familyName;
 				 at: 'codeFamily' put: StandardFonts codeFont familyName;
+				 at: 'inUse' put: ((Smalltalk globals at: #FontsFamilySet ifAbsent: [ nil ])
+						  ifNotNil: [ :sets | sets inUse ifNotNil: [ :set | set name ] ]);
 				 at: 'sets' put: ((Smalltalk globals at: #FontsFamilySet ifAbsent: [ nil ])
 						  ifNil: [ #(  ) ]
 						  ifNotNil: [ :sets | (sets allSets collect: [ :each | each name ]) asArray ]);
 				 yourself).
+		state at: 'theme' put: UITheme current class name.
+		state at: 'modernMorphic' put: ((Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ])
+				 ifNotNil: [ :mm |
+					 Dictionary new
+						 at: 'installed' put: mm isInstalled;
+						 at: 'cairoAvailable' put: ((Smalltalk globals at: #ModernCairoStamps ifAbsent: [ nil ])
+								  ifNil: [ false ]
+								  ifNotNil: [ :stamps | stamps isCairoAvailable ]);
+						 at: 'problems' put: mm verify;
+						 yourself ]).
 		state at: 'glyphs' put: (hasGlyphs value: (drawing value: StandardFonts defaultFont)).
 		state at: 'codeGlyphs' put: (hasGlyphs value: (drawing value: StandardFonts codeFont)).
 		state at: 'scene' put: (scene ifNotNil: [

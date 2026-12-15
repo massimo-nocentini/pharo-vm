@@ -410,13 +410,22 @@ const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.f
       const cls = p.fonts[which];
       assert(freetype ? cls === 'FreeTypeFont' : cls && cls !== 'FreeTypeFont', `the ${which} font is drawn by ${cls}`);
     }
-    // (an image with the Google Sans fonts of fonts.st, GoogleSansFonts, the batteries one, keeps them: its UI font and its code font, which
+    // (an image with Google Noto or Google Sans fonts of fonts.st, NotoFonts / GoogleSansFonts, the batteries one, keeps them: its UI font and its code font, which
     // have the glyphs too; the others have the stock fonts, Source Sans Pro)
-    const googleSans = (p.fonts.sets || []).includes('GoogleSansFonts');
-    if (freetype) assert(p.fonts.family === (googleSans ? 'Google Sans Flex' : 'Source Sans Pro'), 'the family of the default font: ' + p.fonts.family);
-    if (freetype && googleSans) assert(p.fonts.codeFamily === 'Google Sans Code', 'the family of the code font: ' + p.fonts.codeFamily);
+    const sets = p.fonts.sets || [];
+    const activeSet = p.fonts.inUse || (sets.includes('NotoFonts') ? 'NotoFonts' : (sets.includes('GoogleSansFonts') ? 'GoogleSansFonts' : null));
+    const noto = activeSet === 'NotoFonts';
+    const googleSans = activeSet === 'GoogleSansFonts';
+    const expectedUi = noto ? 'Noto Sans' : (googleSans ? 'Google Sans Flex' : 'Source Sans Pro');
+    const expectedCode = noto ? 'Noto Sans Mono' : 'Google Sans Code';
+    if (freetype) assert(p.fonts.family === expectedUi, 'the family of the default font: ' + p.fonts.family);
+    if (freetype && (noto || googleSans)) assert(p.fonts.codeFamily === expectedCode, 'the family of the code font: ' + p.fonts.codeFamily);
     assert(p.glyphs === freetype, `glyphs for \u03bb\u2192: ${p.glyphs}`);
-    if (googleSans) assert(p.codeGlyphs === freetype, `glyphs for \u03bb\u2192 in the code font: ${p.codeGlyphs}`);
+    if (noto || googleSans) assert(p.codeGlyphs === freetype, `glyphs for \u03bb\u2192 in the code font: ${p.codeGlyphs}`);
+    if (p.modernMorphic) {
+      assert(p.theme === 'ModernLightTheme', 'ModernMorphic default theme: ' + p.theme);
+      assert((p.modernMorphic.problems || []).length === 0, 'ModernMorphic verify: ' + JSON.stringify(p.modernMorphic.problems));
+    }
   });
 
   await check('5 a click on Browse in the menubar opens its menu, which the next frames paint', async () => {
