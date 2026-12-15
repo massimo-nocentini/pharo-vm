@@ -3411,14 +3411,61 @@ have_ns:
   %is_word = or i1 %is_arr, %is_64
   br i1 %is_word, label %ret_len, label %chk_byte
 chk_byte:
-  %fmt_hi = and i32 %fmt, -8
-  %is_byte = icmp eq i32 %fmt_hi, 16
-  br i1 %is_byte, label %do_byte, label %chk_long
+  %is_byte = icmp uge i32 %fmt, 16
+  br i1 %is_byte, label %do_byte, label %chk_fixvar
 do_byte:
   %ns8x = shl i64 %ns, 3
   %flo = and i32 %fmt, 7
   %flo64 = zext i32 %flo to i64
   %blen = sub i64 %ns8x, %flo64
+  br label %ret_len
+chk_fixvar:
+  %is_f3 = icmp eq i32 %fmt, 3
+  %is_f4 = icmp eq i32 %fmt, 4
+  %is_fv = or i1 %is_f3, %is_f4
+  br i1 %is_fv, label %do_fixvar, label %chk_long
+do_fixvar:
+  %ci = and i32 %hdr, 4194303
+  %ci_ge32 = icmp uge i32 %ci, 32
+  %ci_nctx = icmp ne i32 %ci, 36
+  %ci_ok = and i1 %ci_ge32, %ci_nctx
+  br i1 %ci_ok, label %fv_ctbl, label %slow, !prof !0
+fv_ctbl:
+  %p_hr = getelementptr inbounds i8, ptr %vm, i64 {OFF_HIDDEN_ROOTS}
+  %hr = load i64, ptr %p_hr, align 8
+  %hrp = inttoptr i64 %hr to ptr
+  %ci64 = zext i32 %ci to i64
+  %maj = lshr i64 %ci64, 10
+  %maj8 = shl i64 %maj, 3
+  %majoff = add i64 %maj8, 8
+  %pagep = getelementptr inbounds i8, ptr %hrp, i64 %majoff
+  %page = load i64, ptr %pagep, align 8
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %pg_ok = icmp ne i64 %page, %nil
+  br i1 %pg_ok, label %fv_ctbl2, label %slow, !prof !0
+fv_ctbl2:
+  %pageptr = inttoptr i64 %page to ptr
+  %min = and i64 %ci64, 1023
+  %min8 = shl i64 %min, 3
+  %minoff = add i64 %min8, 8
+  %clsp = getelementptr inbounds i8, ptr %pageptr, i64 %minoff
+  %cls = load i64, ptr %clsp, align 8
+  %cls_ok = icmp ne i64 %cls, %nil
+  br i1 %cls_ok, label %fv_spec, label %slow, !prof !0
+fv_spec:
+  %clsptr = inttoptr i64 %cls to ptr
+  %p_spec = getelementptr inbounds i8, ptr %clsptr, i64 24
+  %spec = load i64, ptr %p_spec, align 8
+  %spec_t = and i64 %spec, 1
+  %spec_smi = icmp ne i64 %spec_t, 0
+  %ff0 = lshr i64 %spec, 3
+  %ff = and i64 %ff0, 65535
+  %ns_ge = icmp uge i64 %ns, %ff
+  %fv_ok = and i1 %spec_smi, %ns_ge
+  br i1 %fv_ok, label %fv_done, label %slow, !prof !0
+fv_done:
+  %fvlen = sub i64 %ns, %ff
   br label %ret_len
 chk_long:
   %is_32 = icmp uge i32 %fmt, 10
@@ -3441,10 +3488,102 @@ do_32:
   %llen = sub i64 %ns2x, %lrem64
   br label %ret_len
 ret_len:
-  %len = phi i64 [ %ns, %have_ns ], [ %blen, %do_byte ], [ %slen, %do_short ], [ %llen, %do_32 ]
+  %len = phi i64 [ %ns, %have_ns ], [ %blen, %do_byte ], [ %fvlen, %fv_done ], [ %slen, %do_short ], [ %llen, %do_32 ]
   %lsh = shl i64 %len, 3
   %res = or i64 %lsh, 1
 {rsb_ret("%sp", "%res")}
+slow:
+{tail_fb(0)}
+}}""")
+
+    # 6b. primitiveClone (prim 148, 0-arg: Object>>shallowCopy - Spur64 Eden clone!)
+    clone_hdr_mask = 0xFF0000001F3FFFFF - (1 << 64)
+    out.append(f"""
+define dso_local {cc} i64 @llvmir_jit_prim_clone(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %callee_m) nounwind "no-builtins" {{
+  %rt = and i64 %rcvr, 7
+  %is_ptr = icmp eq i64 %rt, 0
+  br i1 %is_ptr, label %ld_hdr, label %ret_imm, !prof !0
+ret_imm:
+{rsb_ret("%sp", "%rcvr", "_imm")}
+ld_hdr:
+  %rp = inttoptr i64 %rcvr to ptr
+  %hdr64 = load i64, ptr %rp, align 8
+  %ci = and i64 %hdr64, 4194303
+  %ci_ge32 = icmp uge i64 %ci, 32
+  %ci_nctx = icmp ne i64 %ci, 36
+  %fmt0 = lshr i64 %hdr64, 24
+  %fmt = and i64 %fmt0, 31
+  %f_ptr = icmp ule i64 %fmt, 4
+  %f_ge9 = icmp uge i64 %fmt, 9
+  %f_lt24 = icmp ult i64 %fmt, 24
+  %f_bits = and i1 %f_ge9, %f_lt24
+  %f_ok = or i1 %f_ptr, %f_bits
+  %ns = lshr i64 %hdr64, 56
+  %ns_ok = icmp ult i64 %ns, 64
+  %ok1 = and i1 %ci_ge32, %ci_nctx
+  %ok2 = and i1 %f_ok, %ns_ok
+  %ok_all = and i1 %ok1, %ok2
+  br i1 %ok_all, label %chk_eden, label %slow, !prof !0
+chk_eden:
+  %n_nz = icmp ne i64 %ns, 0
+  %n_alloc = select i1 %n_nz, i64 %ns, i64 1
+  %by0 = shl i64 %n_alloc, 3
+  %by = add i64 %by0, 8
+  %p_fsp = getelementptr inbounds i8, ptr %vm, i64 {OFF_FREE_START_P}
+  %fsp = load ptr, ptr %p_fsp, align 8
+  %fs = load i64, ptr %fsp, align 8
+  %p_stp = getelementptr inbounds i8, ptr %vm, i64 {OFF_SCAV_THR_P}
+  %stp = load ptr, ptr %p_stp, align 8
+  %st = load i64, ptr %stp, align 8
+  %nfs = add i64 %fs, %by
+  %fits = icmp ule i64 %nfs, %st
+  br i1 %fits, label %do_copy, label %slow, !prof !0
+do_copy:
+  %objp = inttoptr i64 %fs to ptr
+  br i1 %n_nz, label %copy_kind, label %fill_zero
+fill_zero:
+  %pz = getelementptr inbounds i8, ptr %objp, i64 8
+  store i64 0, ptr %pz, align 8
+  br label %commit
+copy_kind:
+  br i1 %f_ptr, label %ptr_loop, label %raw_loop
+ptr_loop:
+  %pi = phi i64 [ 0, %copy_kind ], [ %pi_n, %st_ptr ]
+  %pi8 = shl i64 %pi, 3
+  %poff = add i64 %pi8, 8
+  %psrc = getelementptr inbounds i8, ptr %rp, i64 %poff
+  %slot = load i64, ptr %psrc, align 8
+  %stag = and i64 %slot, 7
+  %sptr = icmp eq i64 %stag, 0
+  br i1 %sptr, label %chk_fwd, label %st_ptr
+chk_fwd:
+  %sop = inttoptr i64 %slot to ptr
+  %shdr = load i32, ptr %sop, align 4
+  %sfwd = and i32 %shdr, 4194295
+  %is_fwd = icmp eq i32 %sfwd, 0
+  br i1 %is_fwd, label %slow, label %st_ptr, !prof !1
+st_ptr:
+  %pdst = getelementptr inbounds i8, ptr %objp, i64 %poff
+  store i64 %slot, ptr %pdst, align 8
+  %pi_n = add nuw nsw i64 %pi, 1
+  %pdone = icmp eq i64 %pi_n, %ns
+  br i1 %pdone, label %commit, label %ptr_loop, !llvm.loop !2
+raw_loop:
+  %ri = phi i64 [ 0, %copy_kind ], [ %ri_n, %raw_loop ]
+  %ri8 = shl i64 %ri, 3
+  %roff = add i64 %ri8, 8
+  %rsrc = getelementptr inbounds i8, ptr %rp, i64 %roff
+  %rw = load i64, ptr %rsrc, align 8
+  %rdst = getelementptr inbounds i8, ptr %objp, i64 %roff
+  store i64 %rw, ptr %rdst, align 8
+  %ri_n = add nuw nsw i64 %ri, 1
+  %rdone = icmp eq i64 %ri_n, %ns
+  br i1 %rdone, label %commit, label %raw_loop, !llvm.loop !2
+commit:
+  %new_hdr = and i64 %hdr64, {clone_hdr_mask}
+  store i64 %new_hdr, ptr %objp, align 8
+  store i64 %nfs, ptr %fsp, align 8
+{rsb_ret("%sp", "%fs", "_ok")}
 slow:
 {tail_fb(0)}
 }}""")
@@ -3964,21 +4103,41 @@ do_arr:
   %inb_a = icmp ult i64 %ix, %ns
   br i1 %inb_a, label %ld_arr, label %slow, !prof !0
 ld_arr:
-  %ix8 = shl i64 %ix, 3
+  %slot_ix = phi i64 [ %ix, %do_arr ], [ %fv_ix, %fv_ok ]
+  %ix8 = shl i64 %slot_ix, 3
   %aoff = add i64 %ix8, 8
   %ap = getelementptr inbounds i8, ptr %rp, i64 %aoff
   %av = load i64, ptr %ap, align 8
   %nsp_a = getelementptr inbounds i64, ptr %sp, i64 2
 {rsb_ret("%nsp_a", "%av", "_a")}
 chk_byte:
-  %fhi = and i32 %fmt, -8
-  %is_b = icmp eq i32 %fhi, 16
-  br i1 %is_b, label %do_byte, label %slow, !prof !0
+  %is_b = icmp uge i32 %fmt, 16
+  br i1 %is_b, label %do_byte, label %chk_fixvar
 do_byte:
   %ns8x = shl i64 %ns, 3
   %flo = and i32 %fmt, 7
   %flo64 = zext i32 %flo to i64
   %blen = sub i64 %ns8x, %flo64
+  %is_cm = icmp uge i32 %fmt, 24
+  br i1 %is_cm, label %do_cm, label %chk_bbnd
+do_cm:
+  %cm_ns_ok = icmp ne i64 %ns, 0
+  br i1 %cm_ns_ok, label %do_cm2, label %slow, !prof !0
+do_cm2:
+  %p_mhd = getelementptr inbounds i8, ptr %rp, i64 8
+  %mhd = load i64, ptr %p_mhd, align 8
+  %mhd_t = and i64 %mhd, 1
+  %mhd_smi = icmp ne i64 %mhd_t, 0
+  %nl0 = lshr i64 %mhd, 3
+  %nl = and i64 %nl0, 32767
+  %nl1 = add nuw nsw i64 %nl, 1
+  %min_ix = shl i64 %nl1, 3
+  %ge_min = icmp uge i64 %ix, %min_ix
+  %lt_cm = icmp ult i64 %ix, %blen
+  %cm_b1 = and i1 %mhd_smi, %ge_min
+  %cm_ok = and i1 %cm_b1, %lt_cm
+  br i1 %cm_ok, label %ld_byte, label %slow, !prof !0
+chk_bbnd:
   %inb_b = icmp ult i64 %ix, %blen
   br i1 %inb_b, label %ld_byte, label %slow, !prof !0
 ld_byte:
@@ -3990,6 +4149,78 @@ ld_byte:
   %bv = or i64 %bsh, 1
   %nsp_b = getelementptr inbounds i64, ptr %sp, i64 2
 {rsb_ret("%nsp_b", "%bv", "_b")}
+chk_fixvar:
+  %is_f3 = icmp eq i32 %fmt, 3
+  %is_f4 = icmp eq i32 %fmt, 4
+  %is_fv = or i1 %is_f3, %is_f4
+  br i1 %is_fv, label %do_fixvar, label %chk_w32
+do_fixvar:
+  %ci = and i32 %hdr, 4194303
+  %ci_ge32 = icmp uge i32 %ci, 32
+  %ci_nctx = icmp ne i32 %ci, 36
+  %ci_ok = and i1 %ci_ge32, %ci_nctx
+  br i1 %ci_ok, label %fv_ctbl, label %slow, !prof !0
+fv_ctbl:
+  %p_hr = getelementptr inbounds i8, ptr %vm, i64 {OFF_HIDDEN_ROOTS}
+  %hr = load i64, ptr %p_hr, align 8
+  %hrp = inttoptr i64 %hr to ptr
+  %ci64 = zext i32 %ci to i64
+  %maj = lshr i64 %ci64, 10
+  %maj8 = shl i64 %maj, 3
+  %majoff = add i64 %maj8, 8
+  %pagep = getelementptr inbounds i8, ptr %hrp, i64 %majoff
+  %page = load i64, ptr %pagep, align 8
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %pg_ok = icmp ne i64 %page, %nil
+  br i1 %pg_ok, label %fv_ctbl2, label %slow, !prof !0
+fv_ctbl2:
+  %pageptr = inttoptr i64 %page to ptr
+  %min = and i64 %ci64, 1023
+  %min8 = shl i64 %min, 3
+  %minoff = add i64 %min8, 8
+  %clsp = getelementptr inbounds i8, ptr %pageptr, i64 %minoff
+  %cls = load i64, ptr %clsp, align 8
+  %cls_ok = icmp ne i64 %cls, %nil
+  br i1 %cls_ok, label %fv_spec, label %slow, !prof !0
+fv_spec:
+  %clsptr = inttoptr i64 %cls to ptr
+  %p_spec = getelementptr inbounds i8, ptr %clsptr, i64 24
+  %spec = load i64, ptr %p_spec, align 8
+  %spec_t = and i64 %spec, 1
+  %spec_smi = icmp ne i64 %spec_t, 0
+  %ff0 = lshr i64 %spec, 3
+  %ff = and i64 %ff0, 65535
+  %ns_ge = icmp uge i64 %ns, %ff
+  %stsz = sub i64 %ns, %ff
+  %inb_fv = icmp ult i64 %ix, %stsz
+  %fv_ok1 = and i1 %spec_smi, %ns_ge
+  %fv_ok2 = and i1 %fv_ok1, %inb_fv
+  br i1 %fv_ok2, label %fv_ok, label %slow, !prof !0
+fv_ok:
+  %fv_ix = add i64 %ix, %ff
+  br label %ld_arr
+chk_w32:
+  %f32_hi = and i32 %fmt, -2
+  %is_w32 = icmp eq i32 %f32_hi, 10
+  br i1 %is_w32, label %do_w32, label %slow, !prof !0
+do_w32:
+  %ns2x = shl i64 %ns, 1
+  %wrem = and i32 %fmt, 1
+  %wrem64 = zext i32 %wrem to i64
+  %wlen = sub i64 %ns2x, %wrem64
+  %inb_w = icmp ult i64 %ix, %wlen
+  br i1 %inb_w, label %ld_w32, label %slow, !prof !0
+ld_w32:
+  %wix4 = shl i64 %ix, 2
+  %woff = add i64 %wix4, 8
+  %wp = getelementptr inbounds i8, ptr %rp, i64 %woff
+  %w32 = load i32, ptr %wp, align 4
+  %w64 = zext i32 %w32 to i64
+  %wsh = shl i64 %w64, 3
+  %wv = or i64 %wsh, 1
+  %nsp_w = getelementptr inbounds i64, ptr %sp, i64 2
+{rsb_ret("%nsp_w", "%wv", "_w")}
 slow:
 {tail_fb(1)}
 }}""")
@@ -4223,6 +4454,7 @@ do_arr:
   %inb_a = icmp ult i64 %ix, %ns
   br i1 %inb_a, label %chk_wb, label %slow, !prof !0
 chk_wb:
+  %slot_ix = phi i64 [ %ix, %do_arr ], [ %fv_ix, %fv_ok ]
   %vt = and i64 %val, 7
   %vptr = icmp eq i64 %vt, 0
   br i1 %vptr, label %wb_ptr, label %st_arr, !prof !1
@@ -4249,7 +4481,7 @@ wb_old:
   %need_wb = or i1 %is_perm, %old_wb
   br i1 %need_wb, label %slow, label %st_arr, !prof !1
 st_arr:
-  %ix8 = shl i64 %ix, 3
+  %ix8 = shl i64 %slot_ix, 3
   %aoff = add i64 %ix8, 8
   %ap = getelementptr inbounds i8, ptr %rp, i64 %aoff
   store i64 %val, ptr %ap, align 8
@@ -4258,7 +4490,58 @@ st_arr:
 chk_byte:
   %fhi = and i32 %fmt, -8
   %is_b = icmp eq i32 %fhi, 16
-  br i1 %is_b, label %do_byte, label %slow, !prof !0
+  br i1 %is_b, label %do_byte, label %chk_fixvar
+chk_fixvar:
+  %is_f3 = icmp eq i32 %fmt, 3
+  %is_f4 = icmp eq i32 %fmt, 4
+  %is_fv = or i1 %is_f3, %is_f4
+  br i1 %is_fv, label %do_fixvar, label %slow, !prof !0
+do_fixvar:
+  %ci = and i32 %hdr, 4194303
+  %ci_ge32 = icmp uge i32 %ci, 32
+  %ci_nctx = icmp ne i32 %ci, 36
+  %ci_ok = and i1 %ci_ge32, %ci_nctx
+  br i1 %ci_ok, label %fv_ctbl, label %slow, !prof !0
+fv_ctbl:
+  %p_hr = getelementptr inbounds i8, ptr %vm, i64 {OFF_HIDDEN_ROOTS}
+  %hr = load i64, ptr %p_hr, align 8
+  %hrp = inttoptr i64 %hr to ptr
+  %ci64 = zext i32 %ci to i64
+  %maj = lshr i64 %ci64, 10
+  %maj8 = shl i64 %maj, 3
+  %majoff = add i64 %maj8, 8
+  %pagep = getelementptr inbounds i8, ptr %hrp, i64 %majoff
+  %page = load i64, ptr %pagep, align 8
+  %p_nil = getelementptr inbounds i8, ptr %vm, i64 {OFF_NIL}
+  %nil = load i64, ptr %p_nil, align 8
+  %pg_ok = icmp ne i64 %page, %nil
+  br i1 %pg_ok, label %fv_ctbl2, label %slow, !prof !0
+fv_ctbl2:
+  %pageptr = inttoptr i64 %page to ptr
+  %min = and i64 %ci64, 1023
+  %min8 = shl i64 %min, 3
+  %minoff = add i64 %min8, 8
+  %clsp = getelementptr inbounds i8, ptr %pageptr, i64 %minoff
+  %cls = load i64, ptr %clsp, align 8
+  %cls_ok = icmp ne i64 %cls, %nil
+  br i1 %cls_ok, label %fv_spec, label %slow, !prof !0
+fv_spec:
+  %clsptr = inttoptr i64 %cls to ptr
+  %p_spec = getelementptr inbounds i8, ptr %clsptr, i64 24
+  %spec = load i64, ptr %p_spec, align 8
+  %spec_t = and i64 %spec, 1
+  %spec_smi = icmp ne i64 %spec_t, 0
+  %ff0 = lshr i64 %spec, 3
+  %ff = and i64 %ff0, 65535
+  %ns_ge = icmp uge i64 %ns, %ff
+  %stsz = sub i64 %ns, %ff
+  %inb_fv = icmp ult i64 %ix, %stsz
+  %fv_ok1 = and i1 %spec_smi, %ns_ge
+  %fv_ok2 = and i1 %fv_ok1, %inb_fv
+  br i1 %fv_ok2, label %fv_ok, label %slow, !prof !0
+fv_ok:
+  %fv_ix = add i64 %ix, %ff
+  br label %chk_wb
 do_byte:
   %ns8x = shl i64 %ns, 3
   %flo = and i32 %fmt, 7
@@ -4526,20 +4809,27 @@ chk_hdrs:
   %dh = load i32, ptr %dp, align 4
   %dimm = and i32 %dh, 8388608
   %dmut = icmp eq i32 %dimm, 0
+  br i1 %dmut, label %chk_fmts, label %slow, !prof !0
+chk_fmts:
   %df0 = lshr i32 %dh, 24
   %df = and i32 %df0, 31
-  %dfhi = and i32 %df, -8
-  %dok = icmp eq i32 %dfhi, 16
   %sp_ = inttoptr i64 %repl to ptr
   %sh = load i32, ptr %sp_, align 4
   %sf0 = lshr i32 %sh, 24
   %sf = and i32 %sf0, 31
+  %dfhi = and i32 %df, -8
+  %dok = icmp eq i32 %dfhi, 16
   %sfhi = and i32 %sf, -8
   %sok = icmp eq i32 %sfhi, 16
-  %h_ok1 = and i1 %dmut, %dok
-  %h_ok = and i1 %h_ok1, %sok
-  br i1 %h_ok, label %ld_dlen, label %slow, !prof !0
+  %both_b = and i1 %dok, %sok
+  br i1 %both_b, label %ld_dlen, label %chk_arr
+chk_arr:
+  %da_ok = icmp eq i32 %df, 2
+  %sa_ok = icmp eq i32 %sf, 2
+  %both_a = and i1 %da_ok, %sa_ok
+  br i1 %both_a, label %ld_dlen, label %slow, !prof !0
 ld_dlen:
+  %is_arr_cp = phi i1 [ false, %chk_fmts ], [ true, %chk_arr ]
   %p_dns = getelementptr inbounds i8, ptr %dp, i64 7
   %dns8 = load i8, ptr %p_dns, align 1
   %dov = icmp eq i8 %dns8, -1
@@ -4568,6 +4858,22 @@ ssm_b:
   br label %chk_bnds
 chk_bnds:
   %sns = phi i64 [ %sns_big, %sov_b ], [ %sns_sm, %ssm_b ]
+  %start = ashr i64 %start_o, 3
+  %stop = ashr i64 %stop_o, 3
+  %rstart = ashr i64 %rs_o, 3
+  %start_m1 = sub i64 %start, 1
+  %c_st = icmp sge i64 %start, 1
+  %c_le = icmp sge i64 %stop, %start_m1
+  %c_rs = icmp sge i64 %rstart, 1
+  %cnt0 = sub i64 %stop, %start
+  %cnt = add i64 %cnt0, 1
+  %rend0 = add i64 %rstart, %cnt0
+  %b_pre1 = and i1 %c_st, %c_le
+  %b_pre = and i1 %b_pre1, %c_rs
+  br i1 %b_pre, label %kind_bnds, label %slow, !prof !0
+kind_bnds:
+  br i1 %is_arr_cp, label %arr_bnds, label %byte_bnds
+byte_bnds:
   %d8 = shl i64 %dns, 3
   %dlo = and i32 %df, 7
   %dlo64 = zext i32 %dlo to i64
@@ -4576,23 +4882,14 @@ chk_bnds:
   %slo = and i32 %sf, 7
   %slo64 = zext i32 %slo to i64
   %slen = sub i64 %s8, %slo64
-  %start = ashr i64 %start_o, 3
-  %stop = ashr i64 %stop_o, 3
-  %rstart = ashr i64 %rs_o, 3
-  %c_st = icmp sge i64 %start, 1
-  %c_le = icmp sge i64 %stop, %start
-  %c_rs = icmp sge i64 %rstart, 1
   %c_db = icmp sle i64 %stop, %dlen
-  %cnt0 = sub i64 %stop, %start
-  %cnt = add i64 %cnt0, 1
-  %rend0 = add i64 %rstart, %cnt0
   %c_sb = icmp sle i64 %rend0, %slen
-  %b1 = and i1 %c_st, %c_le
-  %b2 = and i1 %c_rs, %c_db
-  %b12 = and i1 %b1, %b2
-  %bok = and i1 %b12, %c_sb
+  %bok = and i1 %c_db, %c_sb
   br i1 %bok, label %copy_prep, label %slow, !prof !0
 copy_prep:
+  %is_z_b = icmp eq i64 %cnt, 0
+  br i1 %is_z_b, label %done, label %copy_prep2, !prof !1
+copy_prep2:
   %use_simd_cp = icmp uge i64 %cnt, 64
   br i1 %use_simd_cp, label %slow, label %copy_go, !prof !1
 copy_go:
@@ -4625,6 +4922,48 @@ loopt:
   %itn = add nuw nsw i64 %it, 1
   %moret = icmp ult i64 %itn, %cnt
   br i1 %moret, label %loopt, label %done, !llvm.loop !2
+arr_bnds:
+  %ca_db = icmp sle i64 %stop, %dns
+  %ca_sb = icmp sle i64 %rend0, %sns
+  %aok = and i1 %ca_db, %ca_sb
+  br i1 %aok, label %arr_prep, label %slow, !prof !0
+arr_prep:
+  %is_z_a = icmp eq i64 %cnt, 0
+  br i1 %is_z_a, label %done, label %arr_wb, !prof !1
+arr_wb:
+  %p_sm = getelementptr inbounds i8, ptr %vm, i64 {OFF_SPACE_MASK}
+  %sm = load i64, ptr %p_sm, align 8
+  %p_om = getelementptr inbounds i8, ptr %vm, i64 {OFF_OLD_MASK}
+  %om = load i64, ptr %p_om, align 8
+  %p_ps = getelementptr inbounds i8, ptr %vm, i64 {OFF_PERM_START}
+  %ps = load i64, ptr %p_ps, align 8
+  %rm_ = and i64 %rcvr, %sm
+  %is_old = icmp eq i64 %rm_, %om
+  %is_perm = icmp uge i64 %rcvr, %ps
+  %hrem = and i32 %dh, 536870912
+  %c_unrem = icmp eq i32 %hrem, 0
+  %old_unrem = and i1 %is_old, %c_unrem
+  %need_wb = or i1 %is_perm, %old_unrem
+  br i1 %need_wb, label %slow, label %arr_go, !prof !1
+arr_go:
+  %da8 = shl i64 %start_m1, 3
+  %daoff = add i64 %da8, 8
+  %rs_m1 = sub i64 %rstart, 1
+  %sa8 = shl i64 %rs_m1, 3
+  %saoff = add i64 %sa8, 8
+  %adst_p = getelementptr inbounds i8, ptr %dp, i64 %daoff
+  %asrc_p = getelementptr inbounds i8, ptr %sp_, i64 %saoff
+  br label %arr_loop
+arr_loop:
+  %ai = phi i64 [ 0, %arr_go ], [ %ain, %arr_loop ]
+  %ai8 = shl i64 %ai, 3
+  %asp = getelementptr inbounds i8, ptr %asrc_p, i64 %ai8
+  %adp = getelementptr inbounds i8, ptr %adst_p, i64 %ai8
+  %aw = load i64, ptr %asp, align 8
+  store i64 %aw, ptr %adp, align 8
+  %ain = add nuw nsw i64 %ai, 1
+  %amore = icmp ult i64 %ain, %cnt
+  br i1 %amore, label %arr_loop, label %done, !llvm.loop !2
 done:
   %nsp = getelementptr inbounds i64, ptr %sp, i64 5
 {rsb_ret("%nsp", "%rcvr")}
@@ -5382,25 +5721,44 @@ mega_probe:
   %want_ctna = or i64 %ctag, %na_hi
   %p_mg = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MEGA}
   %mg = load ptr, ptr %p_mg, align 8
-  %s_sh = lshr i64 %sel, 4
-  %ct_sh = shl i64 %ctag, 3
-  %mh0 = xor i64 %s_sh, %ct_sh
-  %mh1 = xor i64 %mh0, %ctag
-  %mix = and i64 %mh1, 4095
-  %mbo = shl i64 %mix, 5
-  %me = getelementptr inbounds i8, ptr %mg, i64 %mbo
-  %e_sel = load i64, ptr %me, align 8
-  %p_ect = getelementptr inbounds i8, ptr %me, i64 8
-  %e_ctna = load i64, ptr %p_ect, align 8
-  %ok_sel = icmp eq i64 %e_sel, %sel
-  %ok_ct = icmp eq i64 %e_ctna, %want_ctna
-  %mhit = and i1 %ok_sel, %ok_ct
-  br i1 %mhit, label %mega_hit, label %mega_fill, !prof !0
-mega_hit:
-  %p_ecm = getelementptr inbounds i8, ptr %me, i64 16
-  %ecm = load i64, ptr %p_ecm, align 8
-  %p_etgt = getelementptr inbounds i8, ptr %me, i64 24
-  %etgt = load ptr, ptr %p_etgt, align 8
+  %s_sh3 = lshr i64 %sel, 3
+  %s_sh14 = lshr i64 %sel, 14
+  %msh = xor i64 %s_sh3, %s_sh14
+  %ct_sh5 = shl i64 %ctag, 5
+  %ct_sr6 = lshr i64 %ctag, 6
+  %ch0 = xor i64 %ctag, %ct_sh5
+  %mch = xor i64 %ch0, %ct_sr6
+  %mh = xor i64 %msh, %mch
+  %set_ix = and i64 %mh, 2047
+  %mbo = shl i64 %set_ix, 6
+  %me0 = getelementptr inbounds i8, ptr %mg, i64 %mbo
+  %e0_sel = load i64, ptr %me0, align 8
+  %p_e0ct = getelementptr inbounds i8, ptr %me0, i64 8
+  %e0_ctna = load i64, ptr %p_e0ct, align 8
+  %ok0_sel = icmp eq i64 %e0_sel, %sel
+  %ok0_ct = icmp eq i64 %e0_ctna, %want_ctna
+  %mhit0 = and i1 %ok0_sel, %ok0_ct
+  br i1 %mhit0, label %mega_hit0, label %mega_way1, !prof !0
+mega_hit0:
+  %p_e0cm = getelementptr inbounds i8, ptr %me0, i64 16
+  %e0cm = load i64, ptr %p_e0cm, align 8
+  %p_e0tgt = getelementptr inbounds i8, ptr %me0, i64 24
+  %e0tgt = load ptr, ptr %p_e0tgt, align 8
+  br label %dispatch
+mega_way1:
+  %me1 = getelementptr inbounds i8, ptr %me0, i64 32
+  %e1_sel = load i64, ptr %me1, align 8
+  %p_e1ct = getelementptr inbounds i8, ptr %me1, i64 8
+  %e1_ctna = load i64, ptr %p_e1ct, align 8
+  %ok1_sel = icmp eq i64 %e1_sel, %sel
+  %ok1_ct = icmp eq i64 %e1_ctna, %want_ctna
+  %mhit1 = and i1 %ok1_sel, %ok1_ct
+  br i1 %mhit1, label %mega_hit1, label %mega_fill, !prof !0
+mega_hit1:
+  %p_e1cm = getelementptr inbounds i8, ptr %me1, i64 16
+  %e1cm = load i64, ptr %p_e1cm, align 8
+  %p_e1tgt = getelementptr inbounds i8, ptr %me1, i64 24
+  %e1tgt = load ptr, ptr %p_e1tgt, align 8
   br label %dispatch
 mega_fill:
   %ftgt = call ptr @llvmir_jit_mega_fill_aligned(ptr %vm, i64 %sel, i64 %ctag, i32 %na32)
@@ -5411,8 +5769,8 @@ fill_hit:
   %fcm = load i64, ptr %p_fcm, align 8
   br label %dispatch
 dispatch:
-  %tgt_cm = phi i64 [ %ecm, %mega_hit ], [ %fcm, %fill_hit ]
-  %tgt_fn = phi ptr [ %etgt, %mega_hit ], [ %ftgt, %fill_hit ]
+  %tgt_cm = phi i64 [ %e0cm, %mega_hit0 ], [ %e1cm, %mega_hit1 ], [ %fcm, %fill_hit ]
+  %tgt_fn = phi ptr [ %e0tgt, %mega_hit0 ], [ %e1tgt, %mega_hit1 ], [ %ftgt, %fill_hit ]
   switch i8 %ns8, label %slow [
     i8 0, label %d0
     i8 1, label %d1
@@ -5502,28 +5860,48 @@ define dso_local {cc} i64 @llvmir_jit_mega_send_{na}(ptr %vm, ptr %ip, ptr %sp, 
 mega_probe:
   %p_mg = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_MEGA}
   %mg = load ptr, ptr %p_mg, align 8
-  %s_sh = lshr i64 %sel, 4
-  %ct_sh = shl i64 %ctag, 3
-  %mh0 = xor i64 %s_sh, %ct_sh
-  %mh1 = xor i64 %mh0, %ctag
-  %mix = and i64 %mh1, 4095
-  %mbo = shl i64 %mix, 5
-  %me = getelementptr inbounds i8, ptr %mg, i64 %mbo
-  %e_sel = load i64, ptr %me, align 8
-  %p_ect = getelementptr inbounds i8, ptr %me, i64 8
-  %e_ctna = load i64, ptr %p_ect, align 8
+  %s_sh3 = lshr i64 %sel, 3
+  %s_sh14 = lshr i64 %sel, 14
+  %msh = xor i64 %s_sh3, %s_sh14
+  %ct_sh5 = shl i64 %ctag, 5
+  %ct_sr6 = lshr i64 %ctag, 6
+  %ch0 = xor i64 %ctag, %ct_sh5
+  %mch = xor i64 %ch0, %ct_sr6
+  %mh = xor i64 %msh, %mch
+  %set_ix = and i64 %mh, 2047
+  %mbo = shl i64 %set_ix, 6
+  %me0 = getelementptr inbounds i8, ptr %mg, i64 %mbo
   %want_ctna = or i64 %ctag, {na_hi}
-  %ok_sel = icmp eq i64 %e_sel, %sel
-  %ok_ct = icmp eq i64 %e_ctna, %want_ctna
-  %mhit = and i1 %ok_sel, %ok_ct
-  br i1 %mhit, label %mega_hit, label %mega_fill, !prof !0
-mega_hit:
-  %p_ecm = getelementptr inbounds i8, ptr %me, i64 16
-  %ecm = load i64, ptr %p_ecm, align 8
-  %p_etgt = getelementptr inbounds i8, ptr %me, i64 24
-  %etgt = load ptr, ptr %p_etgt, align 8
-  %r_hit = musttail call {cc} i64 %etgt(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %ecm)
-  ret i64 %r_hit
+  %e0_sel = load i64, ptr %me0, align 8
+  %p_e0ct = getelementptr inbounds i8, ptr %me0, i64 8
+  %e0_ctna = load i64, ptr %p_e0ct, align 8
+  %ok0_sel = icmp eq i64 %e0_sel, %sel
+  %ok0_ct = icmp eq i64 %e0_ctna, %want_ctna
+  %mhit0 = and i1 %ok0_sel, %ok0_ct
+  br i1 %mhit0, label %mega_hit0, label %mega_way1, !prof !0
+mega_hit0:
+  %p_e0cm = getelementptr inbounds i8, ptr %me0, i64 16
+  %e0cm = load i64, ptr %p_e0cm, align 8
+  %p_e0tgt = getelementptr inbounds i8, ptr %me0, i64 24
+  %e0tgt = load ptr, ptr %p_e0tgt, align 8
+  %r_hit0 = musttail call {cc} i64 %e0tgt(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %e0cm)
+  ret i64 %r_hit0
+mega_way1:
+  %me1 = getelementptr inbounds i8, ptr %me0, i64 32
+  %e1_sel = load i64, ptr %me1, align 8
+  %p_e1ct = getelementptr inbounds i8, ptr %me1, i64 8
+  %e1_ctna = load i64, ptr %p_e1ct, align 8
+  %ok1_sel = icmp eq i64 %e1_sel, %sel
+  %ok1_ct = icmp eq i64 %e1_ctna, %want_ctna
+  %mhit1 = and i1 %ok1_sel, %ok1_ct
+  br i1 %mhit1, label %mega_hit1, label %mega_fill, !prof !0
+mega_hit1:
+  %p_e1cm = getelementptr inbounds i8, ptr %me1, i64 16
+  %e1cm = load i64, ptr %p_e1cm, align 8
+  %p_e1tgt = getelementptr inbounds i8, ptr %me1, i64 24
+  %e1tgt = load ptr, ptr %p_e1tgt, align 8
+  %r_hit1 = musttail call {cc} i64 %e1tgt(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i64 %e1cm)
+  ret i64 %r_hit1
 mega_fill:
   %ftgt = call ptr @llvmir_jit_mega_fill_aligned(ptr %vm, i64 %sel, i64 %ctag, i32 {na})
   %has_f = icmp ne ptr %ftgt, null

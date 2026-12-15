@@ -386,6 +386,29 @@ def main() -> None:
             "JIT voidVMStateForSnapshot hook",
         )
         tail = tail[:vi] + vtxt + tail[vj:]
+
+        # Native Pass 2 JIT default 8 KB stack pages (matching --stackPageSize help text):
+        # StackInterpreter adds (IFrameSlots + 64) * BytesPerWord (560 B) and rounds up to a
+        # power of two, so 7168 yields exact 8192-byte pages (~90 frames/page, 320 KB total
+        # for 40 pages; safe on both 8 MB main threads and 4x-sized worker pthreads).
+        # In Pass 2 JIT, every Spur StackPage overflow exits via llvmir_thunk_overflow
+        # (resetting native baseRsp / hardware RSB) into handleStackOverflow and re-enters
+        # JIT via OSR; raising the default page from 2 KB to 8 KB cuts Opal OSRs by 96%
+        # while honoring any explicit --stackPageSize override.
+        spb_fn = "\nsetDesiredStackPageBytes("
+        if tail.count(spb_fn) != 1:
+            fail("setDesiredStackPageBytes not found")
+        spi = tail.index(spb_fn)
+        spj = tail.index("\n}\n", spi)
+        sptxt = tail[spi:spj]
+        sptxt = rewrite_in(
+            sptxt,
+            "GIV(desiredStackPageBytes) = _desiredBytes;",
+            "GIV(desiredStackPageBytes) = (_desiredBytes == 0) ? 7168 : _desiredBytes;",
+            1,
+            "JIT default 8KB stackPageBytes hook",
+        )
+        tail = tail[:spi] + sptxt + tail[spj:]
     elif aot_mode:
         # Hook Spur64 become: / cache invalidation / CompiledCode bytecode writes for Pass 3 AOT
         # (when Pass 2 JIT is OFF, e.g. WebAssembly or Native Pass 1 + Pass 3 AOT).

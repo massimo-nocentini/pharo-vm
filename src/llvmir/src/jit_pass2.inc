@@ -91,6 +91,7 @@ extern void llvmir_jit_prim_hash_multiply(void);
 extern void llvmir_jit_prim_imm_as_int(void);
 extern void llvmir_jit_prim_id_hash(void);
 extern void llvmir_jit_prim_size(void);
+extern void llvmir_jit_prim_clone(void);
 extern void llvmir_jit_prim_basic_new(void);
 extern void llvmir_jit_prim_bitxor(void);
 extern void llvmir_jit_prim_bitand(void);
@@ -250,6 +251,10 @@ enum {
     LLVMIR_PCAT_COUNT
 };
 static uint64_t g_jit_prof_pic_cat[LLVMIR_PCAT_COUNT];
+static uint64_t g_jit_prof_pfb_idx[600];
+static uint64_t g_jit_prof_pfb_total = 0;
+static uint64_t g_jit_prof_mega_fill_total = 0;
+static uint64_t g_jit_prof_mega_fill_by_na[4];
 
 typedef struct {
     char       sel[48];
@@ -633,6 +638,29 @@ llvmir_jit_print_stats(void)
                     (unsigned long long)g_jit_prof_declines[i].count);
             }
             fprintf(stderr, "\n");
+        }
+        if (g_jit_prof_pfb_total > 0) {
+            uint64_t pfb_copy[600];
+            memcpy(pfb_copy, g_jit_prof_pfb_idx, sizeof(pfb_copy));
+            fprintf(stderr, "  [PROF] prim_fallback total=%llu top prims:", (unsigned long long)g_jit_prof_pfb_total);
+            for (int k = 0; k < 15; k++) {
+                int best = -1; uint64_t bv = 0;
+                for (int i = 0; i < 600; i++) {
+                    if (pfb_copy[i] > bv) { bv = pfb_copy[i]; best = i; }
+                }
+                if (best < 0 || bv == 0) break;
+                fprintf(stderr, " p%d=%llu", best, (unsigned long long)bv);
+                pfb_copy[best] = 0;
+            }
+            fprintf(stderr, "\n");
+        }
+        if (g_jit_prof_mega_fill_total > 0) {
+            fprintf(stderr, "  [PROF] mega_fill total=%llu (na0=%llu na1=%llu na2=%llu na3=%llu)\n",
+                (unsigned long long)g_jit_prof_mega_fill_total,
+                (unsigned long long)g_jit_prof_mega_fill_by_na[0],
+                (unsigned long long)g_jit_prof_mega_fill_by_na[1],
+                (unsigned long long)g_jit_prof_mega_fill_by_na[2],
+                (unsigned long long)g_jit_prof_mega_fill_by_na[3]);
         }
     }
 }
@@ -3689,6 +3717,7 @@ llvmir_jit_select_prim_stub(Oop callee_m, sqIntptr_t pf, uint32_t rtag, uint32_t
         if (pf == (sqIntptr_t)primitiveIdentityHash
             || pf == (sqIntptr_t)primitiveBehaviorHash)     return (void *)&llvmir_jit_prim_id_hash;
         if (pf == (sqIntptr_t)primitiveSize)                return (void *)&llvmir_jit_prim_size;
+        if (pf == (sqIntptr_t)primitiveClone)               return (void *)&llvmir_jit_prim_clone;
         if (pf == (sqIntptr_t)primitiveAsCharacter)         return (void *)&llvmir_jit_prim_smi_as_char;
     } else if (nargs == 1U) {
         if (pf == (sqIntptr_t)primitiveMakePoint)           return (void *)&llvmir_jit_prim_make_point;
@@ -3779,6 +3808,10 @@ llvmir_rt_jit_mega_fill(LLVMIRHotState *st, Oop sel, uint64_t ctag64, uint32_t n
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     uint32_t rtag = (uint32_t)ctag64;
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_mega_fill_total++;
+        if (nargs < 4U) g_jit_prof_mega_fill_by_na[nargs]++;
+    }
     if (rtag == 0U || rtag == SPUR_FWD_PUN) return NULL;
     /* Reject forwarded selectors (e.g. ByteSymbol>>pinInMemory / moveToPermSpace):
      * never install a forwarder Oop into g_jit_mega_cache; let pic_miss follow it. */
@@ -3824,8 +3857,21 @@ llvmir_rt_jit_mega_fill(LLVMIRHotState *st, Oop sel, uint64_t ctag64, uint32_t n
         return NULL;
     }
 
-    uint32_t ix = (uint32_t)((((uint64_t)sel >> 4) ^ ((uint64_t)rtag << 3) ^ (uint64_t)rtag) & LLVMIR_JIT_MEGA_MASK);
-    LLVMIRMegaEntry *me = &g_jit_mega_cache[ix];
+    uint64_t sh = ((uint64_t)sel >> 3) ^ ((uint64_t)sel >> 14);
+    uint64_t ch = (uint64_t)rtag ^ ((uint64_t)rtag << 5) ^ ((uint64_t)rtag >> 6);
+    uint32_t set_ix = (uint32_t)((sh ^ ch) & LLVMIR_JIT_MEGA_SET_MASK);
+    LLVMIRMegaEntry *w0 = &g_jit_mega_cache[set_ix * 2U];
+    LLVMIRMegaEntry *w1 = w0 + 1;
+    LLVMIRMegaEntry *me;
+    if (w0->selector == 0
+        || (w0->selector == sel && w0->class_tag == rtag && w0->nargs == nargs)) {
+        me = w0;
+    } else if (w1->selector == sel && w1->class_tag == rtag && w1->nargs == nargs) {
+        me = w1;
+    } else {
+        *w1 = *w0;
+        me = w0;
+    }
     me->selector      = sel;
     me->class_tag     = rtag;
     me->nargs         = nargs;
@@ -3852,6 +3898,10 @@ llvmir_rt_jit_prim_fallback(LLVMIRHotState *st, char *arg_caller_ip, char *arg_s
     Oop caller_m = *(Oop *)(arg_fp - 8);
     void (*pf)(void) = NULL;
     uint32_t prim_idx = llvmir_extract_prim_index(arg_callee_m, 0);
+    if (__builtin_expect(g_jit_prof_enabled, 0)) {
+        g_jit_prof_pfb_total++;
+        if (prim_idx < 600U) g_jit_prof_pfb_idx[prim_idx]++;
+    }
 
     if (prim_idx == 117U) {
         if (OOP_IS_PTR(arg_callee_m)) {

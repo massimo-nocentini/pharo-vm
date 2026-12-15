@@ -660,8 +660,9 @@ llvmir_aot_check_osr(LLVMIRHotState *st)
 #endif
 
 #ifdef LLVM_IR_JIT
-#define LLVMIR_JIT_MEGA_SIZE  4096U
-#define LLVMIR_JIT_MEGA_MASK  (LLVMIR_JIT_MEGA_SIZE - 1U)
+#define LLVMIR_JIT_MEGA_SIZE     4096U
+#define LLVMIR_JIT_MEGA_SETS     (LLVMIR_JIT_MEGA_SIZE / 2U)
+#define LLVMIR_JIT_MEGA_SET_MASK (LLVMIR_JIT_MEGA_SETS - 1U)
 typedef struct LLVMIRMegaEntry {
     Oop       selector;      /* offset 0  */
     uint32_t  class_tag;     /* offset 8  */
@@ -670,6 +671,9 @@ typedef struct LLVMIRMegaEntry {
     void     *target_entry;  /* offset 24 */
 } LLVMIRMegaEntry;           /* 32 bytes  */
 LLVMIR_CHECK_IS(sizeof(LLVMIRMegaEntry), 32);
+LLVMIR_CHECK_IS(offsetof(LLVMIRMegaEntry, class_tag), 8);
+LLVMIR_CHECK_IS(offsetof(LLVMIRMegaEntry, nargs), 12);
+LLVMIR_CHECK_IS(LLVMIR_JIT_MEGA_SET_MASK, 2047);
 
 static LLVMIRRetMapEntry  g_jit_ret_map[LLVMIR_RETMAP_SIZE] __attribute__((aligned(64)));
 static LLVMIRJitMtblEntry g_jit_mtbl[LLVMIR_JIT_MTBL_SIZE]  __attribute__((aligned(64)));
