@@ -144,4 +144,38 @@ Keep the fast path free of overhead for uFFI `ByteArray` / `ByteString` pinning 
 
 ## Practical Exposure
 
-This bug is latent unless a selector `Symbol` gets pinned in memory (for example, by code that passes a `Symbol` directly to an FFI buffer-pinning helper) and methods implementing that selector are subsequently added, overridden, or removed.
+This bug is latent unless a selector `Symbol` gets pinned in memory (for example, by code that passes a `Symbol` directly to an FFI buffer-pinning helper) and methods implementing that selector are subsequently added, overridden, or removed. Note that in addition to silent stale dispatch across GC, pinning a selector with a live `ClosedPIC` or `WideSymbol` can also abort `CoInterpreter` during a subsequent `fullGC` (`freeUnmarkedMachineCode -> unlinkSendsToFree -> error("could not find selector in method when unlinking send site")`).
+
+---
+
+## Verified Local Patch (Not Submitted Upstream)
+
+Implemented and verified locally on `pharo-12`:
+
+1. **`VMSpurObjectRepresentationConstants` & `SpurMemoryManager class >> initializeSpurObjectRepresentationConstants`**:
+   - Added `BecameSymbolFlag := 32`.
+2. **`SpurMemoryManager >> isSymbolObjectNonImm:`, `classAtIndex:sharesSuperclassWithClassAtIndex:`, & `becomeEffectFlagsFor:`**:
+   - Returns `BecameSymbolFlag` strictly for `ByteSymbol` (matched via `classIndexOf:` against `splObj: SelectorDoesNotUnderstand`) and `WideSymbol` (32-bit word object whose class shares `ByteSymbol`'s superclass `Symbol`).
+   - Continues to return **`0`** for `ByteArray`, `ByteString`, `Bitmap`, `BoxedFloat64`, `Float32Array`, `WordArray`, `WideString`, `LargeInteger`, and `ExternalAddress`, keeping uFFI buffer pinning strictly zero-overhead.
+3. **`SpurMemoryManager >> pinObject:`, `become:with:twoWay:copyHash:`, `followSpecialSelectors`, `moveAllToPermSpace:`, `moveToPermSpaceInBulk:`, and `SpurSelectiveCompactor >> postCompactionAction`**:
+   - Calls `coInterpreter preBecomeAction` in `pinObject:` when `becomeEffectsFlags ~= 0` so `CoInterpreter` enters `GCModeBecome` and runs `CogMethodZone >> followForwardedLiteralsInMegamorphicICList`.
+   - Calls `followSpecialSelectors` whenever `BecameSymbolFlag` is set (and in `postCompactionAction`).
+   - Includes `BecameSymbolFlag` in bulk perm-space and selective-compactor `becomeEffectsFlags`.
+4. **`StackInterpreter >> postBecomeAction:`**:
+   - Calls `flushMethodCache` whenever `BecameSymbolFlag` is set (covering both forwarded selectors from `pinObject:`/`becomeForward:` and two-way in-place equal-size `Symbol` swaps, while leaving pointer-object `become:` untouched).
+   - Invokes `followForwardedMethodsInMethodZone` (`Cogit >> followForwardedMethods`) whenever `BecameCompiledMethodFlag + BecameSymbolFlag` is set.
+5. **Defense-in-depth in `StackInterpreterPrimitives >> primitiveFlushCacheBySelector`, `CoInterpreterPrimitives >> primitiveFlushCacheBySelector`, and `Cogit >> unlinkSendsOf:isMNUSelector:`**:
+   - Normalizes a forwarded `selector` once at entry (O(1), adding zero heap dereferences to the hot `recompileAll` / `methodCache` loops).
+
+### Verification Matrix
+
+| Target | Reproducer A (`compile:`) | Reproducer B (`at:put:`) | `WideSymbol` | `ClosedPIC` | `ByteArray` pin |
+|---|---:|---:|---:|---:|---:|
+| Unpatched `CoInterpreter` / Cogit (control) | BUG (`#(1 1 1 999)`) | BUG (`#(1 1 1 999)`) | VM abort in `fullGC` | VM abort in `fullGC` | `#(true 42 42)` |
+| **Patched `CoInterpreter` / Cogit** | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999)` | `#(true 42 42)` |
+| **Patched Stock `StackInterpreter`** | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999)` | `#(true 42 42)` |
+| **Patched Native LLVM-IR JIT+AOT StackVM** | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999)` | `#(true 42 42)` |
+| **Patched WebAssembly (LLVM-IR + AOT + SIMD128)** | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999 999)` | `#(1 999 999)` | `#(true 42 42)` |
+
+- **VMMaker Simulator SUnit**: `VMPinnedObjectTest` (including 8 new tests covering `ByteArray`/`ByteString`/`Bitmap`/`BoxedFloat64`/`WordArray`/`Float32Array` = `0`, `ByteSymbol`/`WideSymbol` = `BecameSymbolFlag`, and `methodCache`/`SpecialSelectors` flushing), `VMPinnedSymbolCogitTest` (2 new Cogit tests across all 5 ISAs: `X64`, `aarch64`, `IA32`, `ARMv5`, `riscv64`), `VMLookUpTest`, and `VMClassIndexReuseTest`: **270/270 passed**.
+- **LLVM-IR Runtime Stress Suite**: `src/llvmir/tools/stress_runtime.py`: **9/9 passed** (including `s8_bytesymbol_pin_and_mega_cache`).

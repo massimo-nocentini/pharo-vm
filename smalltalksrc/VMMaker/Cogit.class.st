@@ -11870,16 +11870,19 @@ self enableCodeZoneWriteDuring:  [
 ]
 
 { #category : 'jit - api' }
-Cogit >> unlinkSendsOf: selector isMNUSelector: isMNUSelector [
+Cogit >> unlinkSendsOf: selectorArg isMNUSelector: isMNUSelector [
 	<api>
 	"Unlink all sends in cog methods. Free all Closed PICs with the selector,
 	 or with an MNU case if isMNUSelector.  First check if any method actually
 	 has the selector; if not there can't be any linked send to it.  This routine
 	 (including descendents) is performance critical.  It contributes perhaps
 	 30% of entire execution time in Compiler recompileAll."
-	| cogMethod mustScanAndUnlink |
+	| cogMethod mustScanAndUnlink selector |
 	<var: #cogMethod type: #'CogMethod *'>
 	methodZoneBase ifNil: [^self].
+	selector := (objectMemory isOopForwarded: selectorArg)
+					ifTrue: [objectMemory followForwarded: selectorArg]
+					ifFalse: [selectorArg].
 
 	self enableCodeZoneWriteDuring: [  
 		cogMethod := self cCoerceSimple: methodZoneBase to: #'CogMethod *'.

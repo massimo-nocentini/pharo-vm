@@ -972,6 +972,7 @@ SpurMemoryManager class >> initializeSpurObjectRepresentationConstants [
 	OldBecameNewFlag := 4.
 	BecameActiveClassFlag := 8 "For flushing method caches".
 	BecamePermanentObject := 16.
+	BecameSymbolFlag := 32.
 ]
 
 { #category : 'class initialization' }
@@ -2942,6 +2943,8 @@ SpurMemoryManager >> become: array1 with: array2 twoWay: twoWayFlag copyHash: co
 		ifFalse:
 			[self innerBecomeObjectsIn: array1 to: array2 copyHash: copyHashFlag].
 	self followSpecialObjectsOop.
+	(becomeEffectsFlags anyMask: BecameSymbolFlag) ifTrue:
+		[self followSpecialSelectors].
 	"N.B. perform coInterpreter's postBecomeAction: *before* postBecomeScanClassTable:
 	 to allow the coInterpreter to void method cache entries by spotting classIndices that
 	 refer to forwarded objects. postBecomeScanClassTable: follows forwarders in the table."
@@ -2971,7 +2974,63 @@ SpurMemoryManager >> becomeEffectFlagsFor: objOop [
 		ifFalse:
 			[(self isCompiledMethod: objOop)
 				ifTrue: [BecameCompiledMethodFlag]
-				ifFalse: [0]]
+				ifFalse:
+					[(self isSymbolObjectNonImm: objOop)
+						ifTrue: [BecameSymbolFlag]
+						ifFalse: [0]]]
+]
+
+{ #category : 'become implementation' }
+SpurMemoryManager >> isSymbolObjectNonImm: objOop [
+	"Answer true if objOop is a Symbol (ByteSymbol or WideSymbol).
+	 Returns false for ByteArray, ByteString, Bitmap, BoxedFloat64, Float32Array,
+	 WordArray, WideString, LargeInteger, etc. so pinning uFFI buffers continues
+	 to return becomeEffectFlagsFor: = 0 with zero extra work."
+	<inline: false>
+	| fmt spl dnu dnuClassIndex objClassIndex |
+	fmt := self formatOf: objOop.
+	(fmt >= self firstByteFormat or: [self isWordsNonImm: objOop]) ifFalse:
+		[^false].
+	objClassIndex := self classIndexOf: objOop.
+	(objClassIndex = ClassByteArrayCompactIndex
+	 or: [objClassIndex = ClassByteStringCompactIndex
+	 or: [objClassIndex = ClassBitmapCompactIndex
+	 or: [objClassIndex = ClassFloatCompactIndex]]]) ifTrue:
+		[^false].
+	specialObjectsOop = nilObj ifTrue: [^false].
+	spl := (self isForwarded: specialObjectsOop)
+				ifTrue: [self followForwarded: specialObjectsOop]
+				ifFalse: [specialObjectsOop].
+	(self numSlotsOf: spl) <= SelectorDoesNotUnderstand ifTrue: [^false].
+	dnu := self fetchPointer: SelectorDoesNotUnderstand ofObject: spl.
+	((self isNonImmediate: dnu) and: [self isForwarded: dnu]) ifTrue:
+		[dnu := self followForwarded: dnu].
+	((self isNonImmediate: dnu) and: [self isBytesNonImm: dnu]) ifFalse:
+		[^false].
+	dnuClassIndex := self classIndexOf: dnu.
+	fmt >= self firstByteFormat ifTrue:
+		[^objClassIndex = dnuClassIndex].
+	"32-bit word object (WideSymbol vs Float32Array/WordArray/WideString):
+	 check whether its class shares ByteSymbol's superclass (Symbol)."
+	^self classAtIndex: objClassIndex sharesSuperclassWithClassAtIndex: dnuClassIndex
+]
+
+{ #category : 'become implementation' }
+SpurMemoryManager >> classAtIndex: classIndex1 sharesSuperclassWithClassAtIndex: classIndex2 [
+	| class1 class2 super1 super2 |
+	<inline: false>
+	class1 := self classOrNilAtIndex: classIndex1.
+	class2 := self classOrNilAtIndex: classIndex2.
+	((self isPointersNonImm: class1) and: [self isPointersNonImm: class2]) ifFalse:
+		[^false].
+	(self isForwarded: class1) ifTrue: [class1 := self followForwarded: class1].
+	(self isForwarded: class2) ifTrue: [class2 := self followForwarded: class2].
+	((self numSlotsOf: class1) > 0
+	 and: [(self numSlotsOf: class2) > 0]) ifFalse:
+		[^false].
+	super1 := self superclassOf: class1.
+	super2 := self superclassOf: class2.
+	^super1 ~= nilObj and: [super1 = super2]
 ]
 
 { #category : 'gc - scavenge/compact' }
@@ -5910,10 +5969,14 @@ SpurMemoryManager >> followSpecialObjectsOop [
 
 { #category : 'become implementation' }
 SpurMemoryManager >> followSpecialSelectors [
-
-	self
-		followForwardedObjectFields: (self splObj: SpecialSelectors)
-		toDepth: 0
+	| specialSelectors |
+	specialObjectsOop = nilObj ifTrue: [^self].
+	(self numSlotsOf: specialObjectsOop) <= SpecialSelectors ifTrue: [^self].
+	specialSelectors := self splObj: SpecialSelectors.
+	(self isPointersNonImm: specialSelectors) ifTrue:
+		[self
+			followForwardedObjectFields: specialSelectors
+			toDepth: 0]
 ]
 
 { #category : 'object access' }
@@ -10166,8 +10229,9 @@ SpurMemoryManager >> moveToPermSpaceAllOldObjects [
 	self recreateFromPermSpaceRememberedSet.
 	self assert: self isPermSpaceRememberedSetSane.
 
-	becomeEffectsFlags := BecamePointerObjectFlag + BecameActiveClassFlag
-		                      bitOr: BecameCompiledMethodFlag.
+	becomeEffectsFlags := (BecamePointerObjectFlag + BecameActiveClassFlag
+		                      bitOr: BecameCompiledMethodFlag)
+		                      bitOr: BecameSymbolFlag.
 	self doAfterMoveToPermSpace.
 
 ]
@@ -10204,8 +10268,9 @@ SpurMemoryManager >> moveToPermSpaceInBulk: anArrayOop [
 	self followForwardedObjectFields: anArrayOop toDepth: 1.
 	self recreateFromPermSpaceRememberedSet.
 
-	becomeEffectsFlags := BecamePointerObjectFlag + BecameActiveClassFlag
-		                      bitOr: BecameCompiledMethodFlag.
+	becomeEffectsFlags := (BecamePointerObjectFlag + BecameActiveClassFlag
+		                      bitOr: BecameCompiledMethodFlag)
+		                      bitOr: BecameSymbolFlag.
 	self doAfterMoveToPermSpace.
 
 	^ anArrayOop
@@ -11116,9 +11181,13 @@ SpurMemoryManager >> pinObject: objOop [
 	oldClone := self cloneInOldSpace: objOop forPinning: true.
 	oldClone ~= 0 ifTrue:
 		[becomeEffectsFlags := self becomeEffectFlagsFor: objOop.
+		 becomeEffectsFlags ~= 0 ifTrue:
+			[coInterpreter preBecomeAction].
 		 self setIsPinnedOf: oldClone to: true.
 		 self forward: objOop to: oldClone.
 		 self followSpecialObjectsOop.
+		 (becomeEffectsFlags anyMask: BecameSymbolFlag) ifTrue:
+			[self followSpecialSelectors].
 		 coInterpreter postBecomeAction: becomeEffectsFlags.
 		 self postBecomeScanClassTable: becomeEffectsFlags.
 		 becomeEffectsFlags := 0].

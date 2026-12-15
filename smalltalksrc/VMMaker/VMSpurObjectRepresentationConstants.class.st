@@ -6,6 +6,7 @@ Class {
 		'BecameCompiledMethodFlag',
 		'BecamePermanentObject',
 		'BecamePointerObjectFlag',
+		'BecameSymbolFlag',
 		'OldBecameNewFlag'
 	],
 	#category : 'VMMaker-Interpreter',

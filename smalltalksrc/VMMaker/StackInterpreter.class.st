@@ -10703,7 +10703,10 @@ StackInterpreter >> postBecomeAction: theBecomeEffectsFlags [
 	self flushAtCache.
 	theBecomeEffectsFlags ~= 0 ifTrue: [ 
 		(theBecomeEffectsFlags anyMask: BecameCompiledMethodFlag) ifTrue: [ 
-			self followForwardedMethodsInMethodCache.
+			self followForwardedMethodsInMethodCache ].
+		(theBecomeEffectsFlags anyMask: BecameSymbolFlag) ifTrue: [
+			self flushMethodCache ].
+		(theBecomeEffectsFlags anyMask: BecameCompiledMethodFlag + BecameSymbolFlag) ifTrue: [ 
 			self followForwardedMethodsInMethodZone ]. "for CoInterpreter; must precede followForwardingPointersInStackZone:"
 		(theBecomeEffectsFlags anyMask: BecameActiveClassFlag) ifTrue: [ 
 			self flushBecommedClassesInMethodCache.

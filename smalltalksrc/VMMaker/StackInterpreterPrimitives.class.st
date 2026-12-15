@@ -1437,6 +1437,8 @@ StackInterpreterPrimitives >> primitiveFlushCacheBySelector [
 	 with this selector, presumably because an associated method has been redefined."
 	| selector probe |
 	selector := self stackTop.
+	(objectMemory isOopForwarded: selector) ifTrue:
+		[selector := objectMemory followForwarded: selector].
 	probe := 0.
 	1 to: MethodCacheEntries do:
 		[:i | (methodCache at: probe + MethodCacheSelector) = selector ifTrue:

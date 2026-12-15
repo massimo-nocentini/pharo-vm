@@ -361,7 +361,8 @@ SpurSelectiveCompactor >> postCompactionAction [
 	| allFlags |
 	"For now we don't optimize and just follow everything everywhere on stack and in caches, let's see in the profiler if we need to optimize with those cases. My guess is that this is < 100 microSecond"
 	manager followSpecialObjectsOop.
-	allFlags := BecamePointerObjectFlag + BecameActiveClassFlag bitOr: BecameCompiledMethodFlag.
+	manager followSpecialSelectors.
+	allFlags := (BecamePointerObjectFlag + BecameActiveClassFlag bitOr: BecameCompiledMethodFlag) bitOr: BecameSymbolFlag.
 	"Note: there is not the OldBecameNewFlag"
 	"gcMode flag is cleared after postBecomeAction, reset it."
 	manager coInterpreter postBecomeAction: allFlags.
