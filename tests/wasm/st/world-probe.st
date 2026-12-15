@@ -25,9 +25,10 @@
 	fonts          the fonts that draw: the class of the font that draws (its realFont)
 	               for the standard fonts default, code, menu and windowTitle, and for
 	               the first item of the menubar (menubar, or null), the family of
-	               the default font (family) and of the code font (codeFamily), and the
-	               sets of families of fonts.st that the image has (sets: the names of
-	               the classes, FontsFamilySet allSets; [] without fonts.st)
+	               the default font (family) and of the code font (codeFamily), the active
+	               set of fonts.st (inUse: 'GoogleSans' in the batteries image, or null),
+	               and the sets of families of fonts.st that the image has (sets: the names
+	               of the classes, FontsFamilySet allSets; [] without fonts.st)
 	glyphs         whether the font that draws the default font has glyphs for a lambda
 	               and a right arrow (U+03BB and U+2192), which the embedded TrueType
 	               fonts of the image have and its bitmap fonts do not: FreeType answers

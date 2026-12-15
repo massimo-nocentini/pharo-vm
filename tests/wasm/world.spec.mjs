@@ -116,15 +116,23 @@ function wrongFonts(p, fonts) {
     const cls = p.fonts[which];
     if (freetype ? cls !== 'FreeTypeFont' : !cls || cls === 'FreeTypeFont') wrong.push(which + ' ' + cls);
   }
-  // (an image with Google Noto or Google Sans fonts of fonts.st, NotoFonts / GoogleSansFonts, the batteries one, keeps them; the others have the stock fonts)
+  // (an image with a fonts.st family set — GoogleSans ('Google Sans' + 'Google Sans Code') in the batteries image, or GoogleSansFonts ('Google Sans Flex') / NotoSansFonts — keeps it; the others have the stock fonts)
   const sets = p.fonts.sets || [];
-  const activeSet = p.fonts.inUse || (sets.includes('NotoFonts') ? 'NotoFonts' : (sets.includes('GoogleSansFonts') ? 'GoogleSansFonts' : null));
-  const noto = activeSet === 'NotoFonts';
-  const googleSans = activeSet === 'GoogleSansFonts';
-  const expectedUi = noto ? 'Noto Sans' : (googleSans ? 'Google Sans Flex' : 'Source Sans Pro');
-  const expectedCode = noto ? 'Noto Sans Mono' : 'Google Sans Code';
+  const activeSet = ('inUse' in p.fonts) ? p.fonts.inUse
+    : (sets.includes('GoogleSans') ? 'GoogleSans'
+    : (sets.includes('GoogleSansFonts') ? 'GoogleSansFonts'
+    : (sets.includes('NotoSansFonts') ? 'NotoSansFonts' : null)));
+  const familyBySet = {
+    GoogleSans: ['Google Sans', 'Google Sans Code'],
+    GoogleSansFonts: ['Google Sans Flex', 'Google Sans Code'],
+    GoogleSansFlexFonts: ['Google Sans Flex', 'Google Sans Code'],
+    NotoSansFonts: ['Noto Sans', 'Noto Sans Mono'],
+    NotoFonts: ['Noto Sans', 'Noto Sans Mono'],
+  };
+  const expected = familyBySet[activeSet] || null;
+  const expectedUi = expected ? expected[0] : 'Source Sans Pro';
   if (freetype && p.fonts.family !== expectedUi) wrong.push('family ' + p.fonts.family);
-  if (freetype && (noto || googleSans) && p.fonts.codeFamily !== expectedCode) wrong.push('code family ' + p.fonts.codeFamily);
+  if (freetype && expected && p.fonts.codeFamily !== expected[1]) wrong.push('code family ' + p.fonts.codeFamily);
   if (p.glyphs !== freetype) wrong.push('glyphs for \u03bb\u2192 ' + p.glyphs);
   return wrong.length ? `not the ${fonts} fonts of the build: ${wrong.join(', ')}` : '';
 }

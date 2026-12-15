@@ -4,7 +4,7 @@
 
 The image starts again (so the save of load.st left nothing running), has the classes of every project and the RTree
 of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are the Material Symbols in gray, its facades answer in Smalltalk, its standard fonts are
-Google Noto (Noto Sans and Noto Sans Mono, drawn by FreeType with glyphs for a lambda and an arrow, when FreeType is on), its UI theme is ModernLightTheme (with 1-call ModernDarkTheme switching), and the
+Google Sans and Google Sans Code (drawn by FreeType with glyphs for a lambda and an arrow, when FreeType is on), its UI theme is ModernLightTheme (with 1-call ModernDarkTheme switching), and the
 tests of a few packages pass:
 
 	basic (any VM, the default): RTree-Tests, TimSort-Smalltalk-Tests, VM-Plugins-Primitives-Tests (the
@@ -23,7 +23,7 @@ tests of a few packages pass:
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
 	        MaterialSymbols-Tests (which put the gray pack back after each test) and
 	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers), FontsST-Tests (Google
-	        Noto: Noto Sans and Noto Sans Mono, which put the standard fonts back after each test), ModernMorphic-Tests
+	        Sans and Google Sans Code, which put the standard fonts back after each test), ModernMorphic-Tests
 	        (ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded HiDPI overrides,
 	        which put the theme and standard fonts back after each test): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
@@ -58,7 +58,7 @@ classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedT
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
-	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #NotoFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme
+	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #GoogleSans #GoogleSansFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme
 	#ModernCairoStamps #ModernMorphicOverrides #PharoBatteriesWelcome ).
 classes do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
@@ -115,12 +115,12 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 				(form bits reject: [ :pixel | (pixel bitShift: -24) = 0 ]) allSatisfy: [ :pixel |
 					(pixel bitAnd: 16rFFFFFF) = gray ] ]) ifFalse: [ problems add: 'the icon ' , key , ' is not gray' ] ] ].
 
-"the standard fonts, as load.st left them: Google Noto (Noto Sans, and Noto Sans Mono for code); drawn by FreeType (on any VM
+"the standard fonts, as load.st left them: Google Sans (for the UI) and Google Sans Code (for code); drawn by FreeType (on any VM
  that has it: the fonts are in the image), with glyphs for a lambda and an arrow"
-(Smalltalk globals at: #NotoFonts ifAbsent: [ nil ]) ifNotNil: [ :fonts |
-	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
+(Smalltalk globals at: #GoogleSans ifAbsent: [ nil ]) ifNotNil: [ :fonts |
+	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Google Sans and Google Sans Code' ].
 	fonts isFreeTypeAvailable ifTrue: [
-		{ StandardFonts defaultFont -> 'Noto Sans'. StandardFonts codeFont -> 'Noto Sans Mono'. StandardFonts menuFont -> 'Noto Sans' }
+		{ StandardFonts defaultFont -> 'Google Sans'. StandardFonts codeFont -> 'Google Sans Code'. StandardFonts menuFont -> 'Google Sans' }
 			do: [ :each |
 				| font |
 				font := each key realFont.
@@ -130,7 +130,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 						(#( 16r3BB 16r2192 ) allSatisfy: [ :code | (font face ffiGetCharIndex: code) ~= 0 ]) ifFalse: [
 							problems add: each value , ' has no glyph for a lambda or an arrow' ] ] ] ] ].
 
-"the UI theme, as load.st left it: ModernLightTheme, with ModernDarkTheme switchable in one call and restored cleanly without disturbing ThemeIcons or NotoFonts"
+"the UI theme, as load.st left it: ModernLightTheme, with ModernDarkTheme switchable in one call and restored cleanly without disturbing ThemeIcons or GoogleSans"
 UITheme current class name = #ModernLightTheme
 	ifFalse: [ problems add: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ]
 	ifTrue: [
@@ -148,8 +148,8 @@ UITheme current class name = #ModernLightTheme
 				do: [ :err | problems add: 'ModernMorphic theme round-trip error: ' , err description ].
 			((ThemeIcons classVarNamed: #Current) ifNil: [ nil ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
 				ifFalse: [ problems add: 'the icons of the UI changed after ModernMorphic round-trip' ].
-			((Smalltalk globals at: #NotoFonts ifAbsent: [ nil ]) ifNil: [ true ] ifNotNil: [ :fonts | fonts isDefault ])
-				ifFalse: [ problems add: 'NotoFonts is no longer default after ModernMorphic round-trip' ].
+			((Smalltalk globals at: #GoogleSans ifAbsent: [ nil ]) ifNil: [ true ] ifNotNil: [ :fonts | fonts isDefault ])
+				ifFalse: [ problems add: 'GoogleSans is no longer default after ModernMorphic round-trip' ].
 			((Smalltalk globals at: #ModernMorphicOverrides ifAbsent: [ nil ])
 				ifNil: [ #(  ) ]
 				ifNotNil: [ :ov | ov touchedPackageNames ]) do: [ :pkgName |

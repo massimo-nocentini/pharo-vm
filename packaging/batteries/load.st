@@ -26,8 +26,8 @@
 	MaterialIcons        github://massimo-nocentini/material-icons.st:master/src SymbolsRoundedSmall SymbolsThemePack SymbolsTests
 	                     SymbolsProtocols SymbolsProtocolsTests,
 	                     then MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.
-	FontsST              github://massimo-nocentini/fonts.st:master/src          Noto Tests (Google Noto: Noto Sans and Noto Sans Mono),
-	                     then NotoFonts useAsDefault.
+	FontsST              github://massimo-nocentini/fonts.st:master/src          default (GoogleSans and Tests),
+	                     then GoogleSans useAsDefault.
 	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides and Tests),
 	                     then ModernMorphic installLight.
 
@@ -47,10 +47,10 @@ and 32 pixels, their pack of Pharo's icons, the symbols of the common method pro
 (MaterialProtocolSymbols) and their tests (not their 192-pixel masters, nor the Material Icons, nor the filled
 symbols), and the expression after it makes the pack the icons of the UI, every key in gray,
 the status keys of tests, errors and warnings too (monochrome): the image is saved with it.  FontsST
-comes next, with Google Noto (Noto Sans and Noto Sans Mono) enriched with the symbol and mathematical glyphs of Noto
-Sans Symbols, Noto Sans Math and Noto Sans Symbols 2 (SIL Open Font License 1.1, their name tables record the change),
-embedded in the image, and its tests; the expression after it makes them the standard fonts: the UI in Noto Sans, code
-in Noto Sans Mono, at the point sizes of the stock image.  ModernMorphic comes last (after FontsST, whose lock its
+comes next, with Google Sans (for the UI) and Google Sans Code (for code) enriched with the glyphs of Noto
+Sans, Noto Sans Mono, Noto Sans Symbols, Noto Sans Math and Noto Sans Symbols 2 that they lack (SIL Open Font License 1.1, their name tables record the change),
+embedded in the image, and its tests; the expression after it makes them the standard fonts: the UI in Google Sans, code
+in Google Sans Code, at the point sizes of the stock image.  ModernMorphic comes last (after FontsST, whose lock its
 baseline honours), with ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded
 HiDPI overrides; the expression after it makes Modern Light the active theme of the UI.
 
@@ -76,7 +76,7 @@ asks whether to load the new versions over them (MCMergeOrLoadWarning), and the 
 would keep the methods of the image).  Any other warning is printed and resumed.  Any error stops the script with
 exit status 1, before the image is saved.  After the load: the fork's RTree must be there (RTNaryTreeCollection,
 and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons, the standard fonts
-Noto Sans and Noto Sans Mono (NotoFonts isDefault), the UI theme ModernLightTheme (with no core Pharo package left
+Google Sans and Google Sans Code (GoogleSans isDefault), the UI theme ModernLightTheme (with no core Pharo package left
 modified), LGitLibrary>>#initializeStructures must be the
 override of VM-Plugins-Primitives-Overrides-LibGit (VMPluginsPrimitives' group Overrides: the layouts of the LGit
 structures computed again when the image starts under another libgit2 than the one it was built on, docs/CairoStack.md),
@@ -122,7 +122,7 @@ projects := {
 	{ 'DELIMCC'. 'Delimcc'. 'github://massimo-nocentini/delimcc.st:master'. #( 'default' ) }.
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
 		#( 'SymbolsRoundedSmall' 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
-	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'Noto' 'Tests' ). 'Smalltalk globals at: #NotoFonts ifPresent: [ :fonts | fonts useAsDefault ].' }.
+	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'default' ). 'Smalltalk globals at: #GoogleSans ifPresent: [ :fonts | fonts useAsDefault ].' }.
 	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installLight. ModernCairoStamps flushCache ].' } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
 projects := projects collect: [ :each |
@@ -218,9 +218,9 @@ line value: 'Batteries: LGitLibrary>>#initializeStructures of VM-Plugins-Primiti
 ((ThemeIcons classVarNamed: #Current) ifNil: [ '' ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
 	ifFalse: [ fail value: 'the icons of the UI are not MaterialSymbolsThemeIcons' ].
 
-"The standard fonts: Google Noto (Noto Sans, and Noto Sans Mono for code), embedded (so they need no file at the next start)"
-((Smalltalk globals at: #NotoFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
-	ifFalse: [ fail value: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
+"The standard fonts: Google Sans (for the UI) and Google Sans Code (for code), embedded (so they need no file at the next start)"
+((Smalltalk globals at: #GoogleSans ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
+	ifFalse: [ fail value: 'the standard fonts are not Google Sans and Google Sans Code' ].
 
 "The UI theme: ModernLightTheme of modern-morphic.st, with its guarded overrides consistent, stamp cache flushed before snapshot, and zero touched core Pharo packages marked modified"
 UITheme current class name = #ModernLightTheme

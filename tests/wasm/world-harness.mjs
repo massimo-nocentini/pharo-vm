@@ -23,8 +23,8 @@
 // of a US layout, as world.js does, and hands them and the resizes and
 // pastes to PharoDisplay.onMessage, between slices, as vm-worker.js does.
 // It runs the world through its fonts (those of manifest.fonts: FreeType,
-// with glyphs for a lambda and an arrow, in Google Noto (Noto Sans and Noto Sans Mono)
-// for an image that has them, the batteries one, or bitmap fonts), its menus, a
+// with glyphs for a lambda and an arrow, in Google Sans and Google Sans Code
+// for an image that has GoogleSansFonts, the batteries one, or bitmap fonts), its menus, a
 // Playground, print it, the clipboard, a resize, a burst of events, Stop
 // during a busy UI process and a save request, prints every case and a
 // table of timings (first frame, click, keystroke, resize, Stop and save,
@@ -410,18 +410,26 @@ const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.f
       const cls = p.fonts[which];
       assert(freetype ? cls === 'FreeTypeFont' : cls && cls !== 'FreeTypeFont', `the ${which} font is drawn by ${cls}`);
     }
-    // (an image with Google Noto or Google Sans fonts of fonts.st, NotoFonts / GoogleSansFonts, the batteries one, keeps them: its UI font and its code font, which
-    // have the glyphs too; the others have the stock fonts, Source Sans Pro)
+    // (an image with a fonts.st family set — GoogleSans ('Google Sans' + 'Google Sans Code') in the batteries image, or GoogleSansFonts ('Google Sans Flex') / NotoSansFonts — keeps it:
+    // its UI font and its code font, which have the glyphs too; the others have the stock fonts, Source Sans Pro)
     const sets = p.fonts.sets || [];
-    const activeSet = p.fonts.inUse || (sets.includes('NotoFonts') ? 'NotoFonts' : (sets.includes('GoogleSansFonts') ? 'GoogleSansFonts' : null));
-    const noto = activeSet === 'NotoFonts';
-    const googleSans = activeSet === 'GoogleSansFonts';
-    const expectedUi = noto ? 'Noto Sans' : (googleSans ? 'Google Sans Flex' : 'Source Sans Pro');
-    const expectedCode = noto ? 'Noto Sans Mono' : 'Google Sans Code';
+    const activeSet = ('inUse' in p.fonts) ? p.fonts.inUse
+      : (sets.includes('GoogleSans') ? 'GoogleSans'
+      : (sets.includes('GoogleSansFonts') ? 'GoogleSansFonts'
+      : (sets.includes('NotoSansFonts') ? 'NotoSansFonts' : null)));
+    const familyBySet = {
+      GoogleSans: ['Google Sans', 'Google Sans Code'],
+      GoogleSansFonts: ['Google Sans Flex', 'Google Sans Code'],
+      GoogleSansFlexFonts: ['Google Sans Flex', 'Google Sans Code'],
+      NotoSansFonts: ['Noto Sans', 'Noto Sans Mono'],
+      NotoFonts: ['Noto Sans', 'Noto Sans Mono'],
+    };
+    const expected = familyBySet[activeSet] || null;
+    const expectedUi = expected ? expected[0] : 'Source Sans Pro';
     if (freetype) assert(p.fonts.family === expectedUi, 'the family of the default font: ' + p.fonts.family);
-    if (freetype && (noto || googleSans)) assert(p.fonts.codeFamily === expectedCode, 'the family of the code font: ' + p.fonts.codeFamily);
+    if (freetype && expected) assert(p.fonts.codeFamily === expected[1], 'the family of the code font: ' + p.fonts.codeFamily);
     assert(p.glyphs === freetype, `glyphs for \u03bb\u2192: ${p.glyphs}`);
-    if (noto || googleSans) assert(p.codeGlyphs === freetype, `glyphs for \u03bb\u2192 in the code font: ${p.codeGlyphs}`);
+    if (expected) assert(p.codeGlyphs === freetype, `glyphs for \u03bb\u2192 in the code font: ${p.codeGlyphs}`);
     if (p.modernMorphic) {
       assert(p.theme === 'ModernLightTheme', 'ModernMorphic default theme: ' + p.theme);
       assert((p.modernMorphic.problems || []).length === 0, 'ModernMorphic verify: ' + JSON.stringify(p.modernMorphic.problems));
