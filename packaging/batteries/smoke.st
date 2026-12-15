@@ -52,7 +52,7 @@ mode := (environment at: 'BATTERIES_SMOKE' ifAbsent: [ '' ]) trimBoth ifEmpty: [
 "1. a class or two of every project, the fork's RTree and Roassal"
 classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedTreeCollection #RTGridCollection
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
-	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
+	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
 	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #GoogleSansFonts #PharoBatteriesWelcome ).
 classes do: [ :name |
@@ -72,7 +72,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	| canvas |
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
-		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
+		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'treesitter.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
 		'Containers-Category' 'fonts.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
@@ -170,22 +170,33 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 			mode = 'native' ifTrue: [ problems add: 'SQLite finds no SQLitePlugin' ].
 			([ sqlite memory. false ] on: (Smalltalk globals at: #SQLiteUnavailable) do: [ :error | error return: true ])
 				ifFalse: [ problems add: 'SQLite memory without the plugin does not signal SQLiteUnavailable' ] ] ].
+"(TreeSitter has no Smalltalk engine either: without its plugin it signals TSUnavailable, and its tests skip)"
+(Smalltalk globals at: #TSPrimitives) in: [ :ts |
+	ts isAvailable
+		ifTrue: [
+			((Smalltalk globals at: #TSLanguage) json parse: '{"a": 1}' namedOnly: true) root type = 'document' ifFalse: [
+				problems add: 'TreeSitter json parse: did not return document root' ] ]
+		ifFalse: [
+			mode = 'native' ifTrue: [ problems add: 'TreeSitter finds no TreeSitterPlugin' ].
+			([ (Smalltalk globals at: #TSLanguage) json. false ] on: (Smalltalk globals at: #TSUnavailable) do: [ :error | error return: true ])
+				ifFalse: [ problems add: 'TreeSitter without the plugin does not signal TSUnavailable' ] ] ].
 
 "(the Zinc adapter is loaded, not installed)"
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
 "3. the tests"
-suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests'
+suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
-"(the groups of CMark and MaterialIcons that load.st was given may leave out their tests: the package of tests, and
+"(the groups of CMark, TreeSitter and MaterialIcons that load.st was given may leave out their tests: the package of tests, and
  the variable whose groups lack its group)"
 optional := Dictionary new.
-#( #( 'BATTERIES_CMARK_GROUPS' 'CalypsoTests' 'CMark-Calypso-Tests' )
+#( #( 'BATTERIES_TREESITTER_GROUPS' 'tests' 'TreeSitter-Tests' )
+	#( 'BATTERIES_CMARK_GROUPS' 'CalypsoTests' 'CMark-Calypso-Tests' )
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsTests' 'MaterialSymbols-Tests' )
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' )
 	#( 'BATTERIES_FONTS_GROUPS' 'Tests' 'FontsST-Tests' ) ) do: [ :each |

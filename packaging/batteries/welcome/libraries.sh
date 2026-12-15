@@ -86,7 +86,8 @@ table() {
         "timsort.c timsort PHARO_TIMSORT TimSortPlugin (CPython's listsort)" \
         "pcre2 pcre2 PHARO_PCRE2 PCRE2Plugin (8 and 32 bits, the JIT)" \
         "sqlite sqlite PHARO_SQLITE SQLitePlugin (FTS5, R*Tree, math, session)" \
-        "zstd zstd PHARO_ZSTD ZstdPlugin (multithreaded natively)"
+        "zstd zstd PHARO_ZSTD ZstdPlugin (multithreaded natively)" \
+        "tree-sitter tree-sitter PHARO_TREESITTER TreeSitterPlugin (16 MIT grammars incl. Pharo Smalltalk)"
     do
         set -- $row
         name=$1 file=$2 prefix=$3

@@ -13,6 +13,7 @@
 	TimSort              github://massimo-nocentini/timsort.st:master/src        default
 	PCRE2                github://massimo-nocentini/pcre2.st:master/src          default (Core and Tests)
 	SQLite               github://massimo-nocentini/sqlite.st:master/src         default (Core and Tests)
+	TreeSitter           github://massimo-nocentini/treesitter.st:master/src     default (core, search, spec, tests)
 	WebFetch             github://massimo-nocentini/web-fetch.st:master/src      default Zinc ZincTests WebSocket
 	Zstd                 github://massimo-nocentini/zstd.st:master/src           default (Core and Tests)
 	Lazy                 github://massimo-nocentini/lazy.st:master/src           default SQLite SimdCSV PCRE2 WebFetch
@@ -59,7 +60,7 @@ Environment:
 	BATTERIES_HOME           the directory of this script, which the script cannot find by itself
 	BATTERIES_<KEY>          the repository of a project instead of the one above, any Metacello repository
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
-	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
+	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, TREESITTER, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
 	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
 	                         FONTS
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
@@ -104,6 +105,7 @@ projects := {
 	{ 'TIMSORT'. 'TimSort'. 'github://massimo-nocentini/timsort.st:master/src'. #( 'default' ) }.
 	{ 'PCRE2'. 'PCRE2'. 'github://massimo-nocentini/pcre2.st:master/src'. #( 'default' ) }.
 	{ 'SQLITE'. 'SQLite'. 'github://massimo-nocentini/sqlite.st:master/src'. #( 'default' ) }.
+	{ 'TREESITTER'. 'TreeSitter'. 'github://massimo-nocentini/treesitter.st:master/src'. #( 'default' ) }.
 	{ 'WEBFETCH'. 'WebFetch'. 'github://massimo-nocentini/web-fetch.st:master/src'. #( 'default' 'Zinc' 'ZincTests' 'WebSocket' ) }.
 	{ 'ZSTD'. 'Zstd'. 'github://massimo-nocentini/zstd.st:master/src'. #( 'default' ) }.
 	{ 'LAZY'. 'Lazy'. 'github://massimo-nocentini/lazy.st:master/src'. #( 'default' 'SQLite' 'SimdCSV' 'PCRE2' 'WebFetch' ) }.

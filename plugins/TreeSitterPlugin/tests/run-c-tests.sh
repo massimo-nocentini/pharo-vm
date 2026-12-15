@@ -19,8 +19,8 @@ if [ ! -f "$LIB_TS" ]; then
     exit 1
 fi
 
-OUT_DIR="${TMPDIR:-/tmp}/pharo-ts-ctests"
-mkdir -p "$OUT_DIR"
+OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pharo-ts-ctests.XXXXXX")"
+trap 'rm -rf "$OUT_DIR"' EXIT
 
 ENGINE_SRCS=(
     "$PLUGIN/src/engine/tsClock.c"
@@ -42,11 +42,17 @@ echo "=== Lane 2: ASan + UBSan ==="
 "$CC" -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Werror \
     -I"$PLUGIN/include/common" -I"$TS_INC" -I"$GEN_INC" \
     "${ENGINE_SRCS[@]}" "$LIB_TS" -o "$OUT_DIR/test_ts_asan"
-ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+if [ "$(uname -s)" = "Darwin" ]; then
+    ASAN_OPTS="halt_on_error=1"
+else
+    ASAN_OPTS="detect_leaks=1:halt_on_error=1"
+fi
+ASAN_OPTIONS="$ASAN_OPTS" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "$OUT_DIR/test_ts_asan"
 
-echo "=== Lane 3: Symbol hygiene check on libTreeSitterPlugin.so ==="
+echo "=== Lane 3: Symbol hygiene check on TreeSitterPlugin ==="
 SO="$BUILD_DIR/build/vm/libTreeSitterPlugin.so"
+DYLIB="$(find "$BUILD_DIR/build/vm" -maxdepth 5 -name libTreeSitterPlugin.dylib 2>/dev/null | head -n 1 || true)"
 if [ -f "$SO" ]; then
     LEAKED="$(nm -D --defined-only "$SO" | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -vE '^(getModuleName|initialiseModule|shutdownModule|setInterpreter|primitive[A-Za-z0-9_]+|_fini|_init|__bss_start|_edata|_end)$' || true)"
     if [ -n "$LEAKED" ]; then
@@ -54,8 +60,15 @@ if [ -f "$SO" ]; then
         echo "$LEAKED" >&2
         exit 1
     fi
-    echo "Symbol hygiene OK: only module functions & primitives exported."
+    echo "Symbol hygiene OK: only module functions & primitives exported ($SO)."
+elif [ -n "$DYLIB" ] && [ -f "$DYLIB" ]; then
+    LEAKED="$(nm -gU "$DYLIB" | awk '$2 ~ /^[TDBS]$/ {sub(/^_/, "", $3); print $3}' | grep -E '^(ts_|tree_sitter_)' || true)"
+    if [ -n "$LEAKED" ]; then
+        echo "ERROR: leaked tree-sitter symbols in $DYLIB:" >&2
+        echo "$LEAKED" >&2
+        exit 1
+    fi
+    echo "Symbol hygiene OK: no ts_*/tree_sitter_* symbols leaked ($DYLIB)."
 fi
 
-rm -rf "$OUT_DIR"
 echo "TreeSitterPlugin C tests: ALL LANES PASSED"

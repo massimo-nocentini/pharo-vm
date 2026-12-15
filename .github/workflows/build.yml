@@ -492,6 +492,8 @@ jobs:
           done
           leaked=$(nm -D --defined-only "$RUNNER_TEMP/vm/lib/libTreeSitterPlugin.so" | awk '$2 ~ /^[TDBR]$/ {print $3}' | grep -E '^(ts_|tree_sitter_)' || true)
           test -z "$leaked" || { echo "libTreeSitterPlugin.so leaks symbols: $leaked"; exit 1; }
+          bash plugins/TreeSitterPlugin/tests/run-c-tests.sh build
+          bash plugins/TreeSitterPlugin/tests/run-st-tests.sh "$RUNNER_TEMP/vm/pharo" build/build/vmmaker/image/VMMaker.image
 
       # The ZipPlugin (VMMaker's InflatePlugin and DeflatePlugin, cmake/plugins.cmake):
       # the CRC-32 and Adler-32 check values of '123456789' and a gzip round
@@ -1264,17 +1266,11 @@ jobs:
           python3 -I src/llvmir/tools/stress_runtime.py \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$img"
-
-      - name: Run the LLVM-IR prototype checks
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            make -C experiments/llvm-ir-prototype clean native aarch64-stencils
-            ./experiments/llvm-ir-prototype/build/proto_native
-          else
-            make -C experiments/llvm-ir-prototype clean aarch64-stencils
-          fi
+          python3 -I src/llvmir/tools/check_aot_profile_drift.py \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --profile src/llvmir/profiles/aot_core_profile.json \
+            --image "vmmaker=$img" \
+            --workload --min-match-rate 95.0
 
       - uses: actions/upload-artifact@v7
         with:
@@ -1553,6 +1549,11 @@ jobs:
           python3 -I src/llvmir/tools/stress_runtime.py \
             --vm "$hybrid_vm" \
             --image "$img"
+          python3 -I src/llvmir/tools/check_aot_profile_drift.py \
+            --vm "$hybrid_vm" \
+            --profile src/llvmir/profiles/aot_core_profile.json \
+            --image "vmmaker=$img" \
+            --workload --min-match-rate 95.0
 
       - uses: actions/upload-artifact@v7
         with:
@@ -1803,6 +1804,8 @@ jobs:
           for f in LICENSE.tree-sitter LICENSE.tree-sitter-json LICENSE.tree-sitter-c LICENSE.tree-sitter-javascript LICENSE.tree-sitter-python LICENSE.tree-sitter-html LICENSE.tree-sitter-css LICENSE.tree-sitter-rust LICENSE.tree-sitter-sql LICENSE.tree-sitter-toml LICENSE.tree-sitter-yaml LICENSE.tree-sitter-bash LICENSE.tree-sitter-markdown LICENSE.tree-sitter-typescript; do
             test -f "$RUNNER_TEMP/vm/Pharo.app/Contents/Resources/$f" || { echo "missing $f"; exit 1; }
           done
+          bash plugins/TreeSitterPlugin/tests/run-c-tests.sh build
+          bash plugins/TreeSitterPlugin/tests/run-st-tests.sh "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" build/build/vmmaker/image/VMMaker.image
 
       # As on Linux; the plugin is in Contents/MacOS/Plugins
       - name: Load the ZipPlugin of the zip

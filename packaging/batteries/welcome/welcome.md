@@ -49,6 +49,7 @@ Open this page again with **Help > Batteries**.
 |:---|:---|
 | [Delimcc](https://github.com/massimo-nocentini/delimcc.st) | Multi-prompt delimited continuations, and fixes of Pharo's Continuation |
 | [Containers-Essentials](https://github.com/massimo-nocentini/Containers-Essentials), [Containers-Category](https://github.com/massimo-nocentini/Containers-Category) | The collections that Delimcc builds on |
+| [TreeSitter](https://github.com/massimo-nocentini/treesitter.st) | Incremental CST parsing, flat-tape ASTs, S-expression queries, syntax highlighting, and structural Find & Replace across 16 languages (including first-party Pharo Smalltalk & Tonel) with Spec2 browsers (`TSCodeSearchPresenter`, `TSPlaygroundPresenter`) |
 
 The tests of the projects are in the image too. Some things to evaluate:
 
@@ -59,13 +60,14 @@ SimdCSV rowsFrom: (String lf join: { 'a,b' . '1,2' }).
 #( 3 1 2 ) copy timSort.
 'due 2026-12-02' pcre2Substitute: '(\d+)-(\d+)-(\d+)' with: '$3/$2/$1'.
 SQLite open: ':memory:' do: [ :db | db valueOf: 'SELECT sum(value) FROM json_each(''[1, 2, 39]'')' ].
+TSLanguage smalltalk parse: 'add: a to: b ^ a + b' namedOnly: true.
 ```
 
 ## The VM
 
 ### New plugins
 
-- **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **SQLitePlugin**, **ZstdPlugin**, **AsyncJobsPlugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
+- **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **SQLitePlugin**, **TreeSitterPlugin**, **ZstdPlugin**, **AsyncJobsPlugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
 - **CairoPlugin**: Athens' calls of cairo as primitives (its image side is opt-in)
 - **WebDisplayPlugin**, **WebHostPlugin**, **WebFetchPlugin** and **WebSocketPlugin**, for the browser
 
@@ -89,6 +91,7 @@ Every library that the VM bundles or compiles in, with its version and the archi
 | pcre2 | 10.49 | [pcre2-10.49.tar.bz2](https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2) | PCRE2Plugin (8 and 32 bits, the JIT) |
 | sqlite | 3.54.1 | [sqlite-3.54.1.zip](https://sqlite.org/2026/sqlite-amalgamation-3540100.zip) | SQLitePlugin (FTS5, R*Tree, math, session) |
 | zstd | 1.6.0 | [zstd-1.6.0.tar.gz](https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz) | ZstdPlugin (multithreaded natively) |
+| tree-sitter | 0.27.3 | [tree-sitter-0.27.3.tar.gz](https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v0.27.3.tar.gz) | TreeSitterPlugin (16 MIT grammars incl. Pharo Smalltalk) |
 | zlib | 1.4 | [zlib-1.4.tar.gz](https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz) | Linux, macOS; Windows: MSYS2 1.4-2 |
 | bzip2 | 1.0.8 | [bzip2-1.0.8.tar.gz](https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz) | Linux, macOS; Windows: MSYS2 1.0.8-4 |
 | libpng | 1.6.59 | [libpng-1.6.59.tar.gz](https://download.sourceforge.net/libpng/libpng-1.6.59.tar.gz) | Linux, macOS; Windows: MSYS2 1.6.59-2 |

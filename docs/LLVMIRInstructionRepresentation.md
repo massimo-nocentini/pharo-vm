@@ -601,4 +601,4 @@ Following Phase 8, three stabilization and performance stages brought the unifie
 
 ## Open Decisions for Next Iteration
 
-- **Housekeeping & Deferred Tracks**: Decide whether to keep or retire `experiments/llvm-ir-prototype/` (superseded by `src/llvmir/`); optional Item 6 (expanding Slang authoring beyond `bytecodes.c` into `runtime_bridge.inc` / `prepare_interp.py`); optional macOS `x86_64` (`macos-15-intel`) LLVM-IR artifact; deferred Sista/Scorch & Druid lowering, standalone `libclang` uFFI ABI checker, and RISC-V64 Pass 2 backend.
+- **Housekeeping & Deferred Tracks**: Superseded `experiments/llvm-ir-prototype/` has been retired and `check_aot_profile_drift.py` is enforced in Linux and macOS ARM64 LLVM-IR CI; remaining optional/deferred tracks are Item 6 (expanding Slang authoring beyond `bytecodes.c` into `runtime_bridge.inc` / `prepare_interp.py`), optional macOS `x86_64` (`macos-15-intel`) LLVM-IR artifact, deferred Sista/Scorch & Druid lowering, standalone `libclang` uFFI ABI checker, and RISC-V64 Pass 2 backend.

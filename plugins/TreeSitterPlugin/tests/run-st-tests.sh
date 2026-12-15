@@ -13,8 +13,11 @@ cp "$IMAGE" "$WORK/test.image"
 CHANGES="${IMAGE%.image}.changes"
 [ -f "$CHANGES" ] && cp "$CHANGES" "$WORK/test.changes"
 for src in "$(dirname "$IMAGE")"/*.sources; do
-    [ -e "$src" ] && ln -s "$(realpath "$src")" "$WORK/$(basename "$src")"
+    if [ -e "$src" ]; then
+        src_abs="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+        ln -s "$src_abs" "$WORK/$(basename "$src")"
+    fi
 done
 
 TREESITTER_ST_DIR="$ROOT/plugins/TreeSitterPlugin/treesitter.st/src" \
-    "$VM" --headless "$WORK/test.image" st --quit "$ROOT/plugins/TreeSitterPlugin/tests/load-treesitter.st"
+    "$VM" --headless "$WORK/test.image" --no-default-preferences st --quit "$ROOT/plugins/TreeSitterPlugin/tests/load-treesitter.st"

@@ -20,10 +20,11 @@ Stdio stdout
 	print: result skippedCount; nextPutAll: ' skipped';
 	lf; flush.
 
-result hasPassed
+(result hasPassed and: [ result passedCount > 0 and: [ result skippedCount = 0 ] ])
 	ifTrue: [ Smalltalk exitSuccess ]
 	ifFalse: [
 		result failures do: [ :each | Stdio stdout nextPutAll: 'FAIL: '; print: each; lf ].
 		result errors do: [ :each | Stdio stdout nextPutAll: 'ERR:  '; print: each; lf ].
+		result skipped do: [ :each | Stdio stdout nextPutAll: 'SKIP: '; print: each; lf ].
 		Stdio stdout flush.
 		Smalltalk exitFailure ]
