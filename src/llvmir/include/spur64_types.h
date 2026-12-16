@@ -260,6 +260,11 @@ typedef struct LLVMIRHotState {
     uint64_t           *aotEpochPtr;
     uint32_t            aotOutPc;
     uint32_t            aotPad;
+    /* Reflectivity-safe verified exact classIndex slots (0xFFFFFFFF if redefined/invalid) */
+    uint32_t            aotArrayClassIdx;      /* 320 without JIT, 440 with JIT */
+    uint32_t            aotByteArrayClassIdx;  /* 324 without JIT, 444 with JIT */
+    uint32_t            aotByteStringClassIdx; /* 328 without JIT, 448 with JIT */
+    uint32_t            aotClassPad;           /* 332 without JIT, 452 with JIT */
 #endif
 } LLVMIRHotState;
 

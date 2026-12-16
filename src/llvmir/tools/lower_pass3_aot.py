@@ -86,8 +86,17 @@ from lower_pass1 import (
 # Pass 3 AOT HotState offsets (must match spur64_types.h & runtime_bridge.inc)
 OFF_AOT_OUT_ENTRY_NOJIT = 296
 OFF_AOT_EPOCH_P_NOJIT   = 304
+OFF_AOT_ARR_CI_NOJIT    = 320
+OFF_AOT_BARR_CI_NOJIT   = 324
+OFF_AOT_BSTR_CI_NOJIT   = 328
 OFF_AOT_OUT_ENTRY_JIT   = 416
 OFF_AOT_EPOCH_P_JIT     = 424
+OFF_AOT_ARR_CI_JIT      = 440
+OFF_AOT_BARR_CI_JIT     = 444
+OFF_AOT_BSTR_CI_JIT     = 448
+
+ALLOWED_AOT_TYPES = frozenset(("SmallInteger", "SmallFloat64", "Array", "ByteArray", "ByteString"))
+MAX_AOT_SPECIALIZATIONS = 4
 
 # Impossible Spur64 Oop tags (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
 AOT_BAILOUT_SENTINEL = 7
@@ -436,8 +445,9 @@ def emit_shared_helpers(
     """Emit shared AOT send / closure / bailout helpers once per module."""
     ah = AddrHelper(address32)
     is_wasm = target == "wasm64"
+    use_jit = with_jit and not is_wasm
     nw = "" if is_wasm else " nounwind"
-    off_aot_epoch = OFF_AOT_EPOCH_P_JIT if with_jit else OFF_AOT_EPOCH_P_NOJIT
+    off_aot_epoch = OFF_AOT_EPOCH_P_JIT if use_jit else OFF_AOT_EPOCH_P_NOJIT
     out: List[str] = []
 
     def emit_load_vm(tg: TempGen, ty: str, off: int, dst: Optional[str] = None) -> str:
@@ -708,7 +718,7 @@ bail_push:
         "  br i1 %cant_aot0, label %exec_bail, label %chk_aot_fn, !prof !1",
         "chk_aot_fn:",
     ])
-    if with_jit:
+    if use_jit:
         # With Pass 2 JIT enabled, methodCache[+52] (hitCount) < -1 encodes:
         #   bit 31 = 1 (AOT), bits[12..30] = Pass 2 tier-up countdown, bits[0..11] = aidx!
         hc_v = ah.ld(out, tg, "i32", "%ent", 52, 4)
@@ -1435,7 +1445,7 @@ bail_push:
         "  br i1 %ok2, label %chk_fn, label %slow, !prof !0",
         "chk_fn:",
     ])
-    if with_jit:
+    if use_jit:
         hc0_v = ah.ld(out, tg0, "i32", e0_a, 52, 4)
         e0_ptr_tu = ah.to_ptr(out, tg0, e0_a, 0)
         out.extend([
@@ -1590,7 +1600,7 @@ bail_push:
 
     # Shared Compact In-AOT FullBlockClosure Runner (@llvmir_aot_exec_closure)
     # + Pure-Leaf Block Scanner & Zero-Frame Evaluator (@llvmir_aot_scan_leaf / @llvmir_aot_eval_leaf)
-    out.append(emit_aot_exec_closure_helper(target, address32, with_jit))
+    out.append(emit_aot_exec_closure_helper(target, address32, use_jit))
     out.append(emit_aot_leaf_block_helpers(target, address32))
     return "\n".join(out)
 
@@ -5152,6 +5162,278 @@ def emit_aot_collect_loop_fast_path(
     ])
 
 
+def compute_innermost_loop_headers(
+    insns: List[DecodedInsn],
+    by_pc: Dict[int, DecodedInsn],
+    depth_at: Dict[int, int],
+) -> Set[int]:
+    """Return the set of loop header PCs belonging to innermost loops."""
+    preds: Dict[int, List[int]] = {pc: [] for pc in depth_at}
+    back_edges: List[Tuple[int, int]] = []
+    for ins in insns:
+        if ins.pc not in depth_at:
+            continue
+        op = ins.op
+        if 88 <= op <= 94:
+            succs: List[int] = []
+        elif 176 <= op <= 183 or op == 237:
+            tgt = ins.uncond_jump_target()
+            succs = [tgt]
+            if op == 237 and ins.has_ext_b and tgt < ins.next_pc:
+                back_edges.append((ins.pc, tgt))
+        elif 184 <= op <= 199 or op in (238, 239):
+            succs = [ins.next_pc, ins.cond_jump_target()]
+        else:
+            succs = [ins.next_pc] if ins.next_pc in depth_at else []
+        for s in succs:
+            if s in preds:
+                preds[s].append(ins.pc)
+
+    if not back_edges:
+        return set()
+
+    loop_nodes_by_hdr: Dict[int, Set[int]] = {}
+    for src, hdr in back_edges:
+        nodes = loop_nodes_by_hdr.setdefault(hdr, {hdr})
+        if src not in nodes:
+            nodes.add(src)
+            work = [src]
+            while work:
+                cur = work.pop()
+                if cur == hdr:
+                    continue
+                for p in preds.get(cur, ()):
+                    if p not in nodes:
+                        nodes.add(p)
+                        work.append(p)
+
+    all_hdrs = set(loop_nodes_by_hdr.keys())
+    innermost: Set[int] = set()
+    for hdr, nodes in loop_nodes_by_hdr.items():
+        if not any(other != hdr and other in nodes for other in all_hdrs):
+            innermost.add(hdr)
+    return innermost
+
+
+def analyze_specialized_types(
+    insns: List[DecodedInsn],
+    by_pc: Dict[int, DecodedInsn],
+    depth_at: Dict[int, int],
+    num_args: int,
+    num_temps: int,
+    spec_types: Dict[str, str],
+    written_temps: Set[int],
+) -> Dict[int, Tuple[Optional[Tuple[str, Optional[str]]], List[Optional[Tuple[str, Optional[str]]]], List[Optional[Tuple[str, Optional[str]]]]]]:
+    """Sound forward dataflow analysis computing guaranteed static Spur64 types at each PC.
+
+    Returns pc -> (rcvr_info, temps_info, stack_info) where each entry is either
+    (type_name, cache_key) or None (unknown/mixed). `cache_key` is 'rcvr' or 'tmp_<i>'
+    for read-only guarded Array/ByteArray/ByteString parameters whose verified length &
+    header word are cached in %slen.* / %shdr.* allocas at entry, OSR, and every reload.
+    """
+    HEAP_SPEC_TYPES = ("Array", "ByteArray", "ByteString")
+
+    def mk_param(t: Optional[str], key: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+        if t is None:
+            return None
+        return (t, key if t in HEAP_SPEC_TYPES else None)
+
+    rcvr_t_raw: Optional[str] = spec_types.get("self")
+    rcvr_info = mk_param(rcvr_t_raw, "rcvr")
+    init_temps: List[Optional[Tuple[str, Optional[str]]]] = [
+        mk_param(
+            spec_types.get(str(i)) if i < num_args else None,
+            f"tmp_{i}" if (i < num_args and i not in written_temps) else None,
+        )
+        for i in range(num_temps)
+    ]
+    state_at: Dict[int, Tuple[List[Optional[Tuple[str, Optional[str]]]], List[Optional[Tuple[str, Optional[str]]]]]] = {
+        0: (init_temps, [])
+    }
+    work: List[int] = [0]
+
+    def vtype(x: Optional[Tuple[str, Optional[str]]]) -> Optional[str]:
+        return x[0] if x is not None else None
+
+    def join_val(
+        a: Optional[Tuple[str, Optional[str]]], b: Optional[Tuple[str, Optional[str]]]
+    ) -> Optional[Tuple[str, Optional[str]]]:
+        if a is None or b is None or a[0] != b[0]:
+            return None
+        return (a[0], a[1] if a[1] == b[1] else None)
+
+    def merge_into(
+        target_pc: int,
+        t_out: List[Optional[Tuple[str, Optional[str]]]],
+        s_out: List[Optional[Tuple[str, Optional[str]]]],
+    ) -> None:
+        if target_pc not in depth_at:
+            return
+        if target_pc not in state_at:
+            state_at[target_pc] = (list(t_out), list(s_out))
+            work.append(target_pc)
+            return
+        cur_t, cur_s = state_at[target_pc]
+        changed = False
+        new_t = list(cur_t)
+        for idx in range(len(cur_t)):
+            j = join_val(cur_t[idx], t_out[idx])
+            if j != cur_t[idx]:
+                new_t[idx] = j
+                changed = True
+        new_s = list(cur_s)
+        for idx in range(min(len(cur_s), len(s_out))):
+            j = join_val(cur_s[idx], s_out[idx])
+            if j != cur_s[idx]:
+                new_s[idx] = j
+                changed = True
+        if changed:
+            state_at[target_pc] = (new_t, new_s)
+            work.append(target_pc)
+
+    while work:
+        cur = work.pop()
+        ins = by_pc[cur]
+        op = ins.op
+        cur_t, cur_s = state_at[cur]
+        t_out = list(cur_t)
+        s_out = list(cur_s)
+        succs: List[int] = []
+
+        if 0 <= op <= 63:
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif 64 <= op <= 75:
+            s_out.append(t_out[op - 64])
+            succs = [ins.next_pc]
+        elif op == 76:
+            s_out.append(rcvr_info)
+            succs = [ins.next_pc]
+        elif op in (77, 78, 79, 82):
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif op in (80, 81):
+            s_out.append(("SmallInteger", None))
+            succs = [ins.next_pc]
+        elif op == 83:
+            s_out.append(s_out[-1] if s_out else None)
+            succs = [ins.next_pc]
+        elif 88 <= op <= 92:
+            succs = []
+        elif op == 95:
+            succs = [ins.next_pc]
+        elif 96 <= op <= 127:
+            na = SPECIAL_NARGS[op - 96]
+            args_v = [s_out.pop() for _ in range(na)][::-1]
+            r_v = s_out.pop()
+            r_t = vtype(r_v)
+            res_v: Optional[Tuple[str, Optional[str]]] = None
+            if op in (96, 97, 104):
+                a_t = vtype(args_v[0])
+                if r_t == "SmallInteger" and a_t == "SmallInteger":
+                    res_v = ("SmallInteger", None)
+                elif r_t == "SmallFloat64" and a_t == "SmallFloat64":
+                    res_v = ("SmallFloat64", None)
+            elif op == 105:
+                a_t = vtype(args_v[0])
+                if r_t == "SmallFloat64" and a_t == "SmallFloat64":
+                    res_v = ("SmallFloat64", None)
+            elif op in (108, 110, 111):
+                a_t = vtype(args_v[0])
+                if r_t == "SmallInteger" and a_t == "SmallInteger":
+                    res_v = ("SmallInteger", None)
+            elif op == 112:
+                if r_t == "ByteArray":
+                    res_v = ("SmallInteger", None)
+            elif op == 113:
+                if r_t in HEAP_SPEC_TYPES:
+                    res_v = args_v[1]
+            elif op == 114:
+                if r_t in HEAP_SPEC_TYPES:
+                    res_v = ("SmallInteger", None)
+            s_out.append(res_v)
+            succs = [ins.next_pc]
+        elif 128 <= op <= 143:
+            s_out.pop()
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif 144 <= op <= 159:
+            s_out.pop()
+            s_out.pop()
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif 160 <= op <= 175:
+            s_out.pop()
+            s_out.pop()
+            s_out.pop()
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif 176 <= op <= 183 or op == 237:
+            succs = [ins.uncond_jump_target()]
+        elif 184 <= op <= 199 or op in (238, 239):
+            s_out.pop()
+            succs = [ins.next_pc, ins.cond_jump_target()]
+        elif 200 <= op <= 207 or op in (216, 240, 253):
+            s_out.pop()
+            succs = [ins.next_pc]
+        elif 208 <= op <= 215:
+            t_out[op - 208] = s_out.pop()
+            succs = [ins.next_pc]
+        elif op in (226, 227, 228, 233, 251):
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif op == 229:
+            tidx = ins.raw_bytes[-1]
+            s_out.append(t_out[tidx])
+            succs = [ins.next_pc]
+        elif op == 231:
+            n_arr = ins.raw_bytes[-1]
+            if n_arr > 127:
+                for _ in range(n_arr & 127):
+                    s_out.pop()
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif op == 232:
+            s_out.append(("SmallInteger", None))
+            succs = [ins.next_pc]
+        elif op in (234, 235):
+            b = ins.raw_bytes[-1]
+            na = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
+            for _ in range(na + 1):
+                s_out.pop()
+            s_out.append(None)
+            succs = [ins.next_pc]
+        elif op == 242:
+            t_out[ins.raw_bytes[-1]] = s_out.pop()
+            succs = [ins.next_pc]
+        elif op in (243, 252):
+            succs = [ins.next_pc]
+        elif op == 245:
+            t_out[ins.raw_bytes[-1]] = s_out[-1] if s_out else None
+            succs = [ins.next_pc]
+        elif op == 249:
+            b2 = ins.raw_bytes[-1]
+            pop_n = (b2 & 63) + (1 if (b2 & 128) else 0)
+            for _ in range(pop_n):
+                s_out.pop()
+            s_out.append(None)
+            succs = [ins.next_pc]
+        else:
+            raise ValueError(f"Unsupported opcode {op} in analyze_specialized_types")
+
+        for spc in succs:
+            merge_into(spc, t_out, s_out)
+
+    result: Dict[int, Tuple[Optional[Tuple[str, Optional[str]]], List[Optional[Tuple[str, Optional[str]]]], List[Optional[Tuple[str, Optional[str]]]]]] = {}
+    for pc, d in depth_at.items():
+        if pc in state_at:
+            t_st, s_st = state_at[pc]
+            result[pc] = (rcvr_info, t_st, s_st)
+        else:
+            result[pc] = (rcvr_info, [None] * num_temps, [None] * d)
+    return result
+
+
 def lower_method_aot(
     m: dict,
     funcs: Dict[str, CanonicalFunc],
@@ -5159,7 +5441,9 @@ def lower_method_aot(
     target: str,
     address32: bool,
     with_jit: bool,
-) -> Tuple[str, bool]:
+    next_md: Optional[List[int]] = None,
+    loop_md_nodes: Optional[List[str]] = None,
+) -> Tuple[str, bool, bool]:
     """Lower a single Pharo SistaV1 CompiledMethod from canonical.ll to whole-method LLVM IR."""
     ah = AddrHelper(address32)
     is_wasm = target == "wasm64"
@@ -5173,9 +5457,55 @@ def lower_method_aot(
     bc_len = len(bc)
     num_nils = max(0, num_temps - num_args)
 
+    if next_md is None:
+        next_md = [8]
+    if loop_md_nodes is None:
+        loop_md_nodes = []
+
+    use_jit_offs = with_jit and not is_wasm
+    off_arr_ci = OFF_AOT_ARR_CI_JIT if use_jit_offs else OFF_AOT_ARR_CI_NOJIT
+    off_barr_ci = OFF_AOT_BARR_CI_JIT if use_jit_offs else OFF_AOT_BARR_CI_NOJIT
+    off_bstr_ci = OFF_AOT_BSTR_CI_JIT if use_jit_offs else OFF_AOT_BSTR_CI_NOJIT
+    cls_ci_off = {
+        "Array": off_arr_ci,
+        "ByteArray": off_barr_ci,
+        "ByteString": off_bstr_ci,
+    }
+
+    # Validate & normalize optional M4b specialization / loop hint fields
+    gen_unroll: Optional[int] = m.get("aot_unroll")
+    if gen_unroll is not None:
+        if isinstance(gen_unroll, bool) or not isinstance(gen_unroll, int) or not (1 <= gen_unroll <= 32):
+            raise ValueError(f"Invalid aot_unroll {gen_unroll!r} in {m['name']}")
+    gen_vectorize: bool = bool(m.get("aot_vectorize", False))
+
+    raw_specs = m.get("specializations") or []
+    if len(raw_specs) > MAX_AOT_SPECIALIZATIONS:
+        raw_specs = raw_specs[:MAX_AOT_SPECIALIZATIONS]
+    variants: List[Tuple[str, dict]] = []
+    guarded_arg_indices: Set[int] = set()
+    for v_idx, sp in enumerate(raw_specs, start=1):
+        sp_types = sp.get("types") or {}
+        if not sp_types:
+            continue
+        for k, v in sp_types.items():
+            if v not in ALLOWED_AOT_TYPES:
+                raise ValueError(f"Invalid specialization type {v!r} in {m['name']}")
+            if k != "self":
+                ai = int(k)
+                if ai < 0 or ai >= num_args:
+                    raise ValueError(f"Invalid specialization arg index {k!r} in {m['name']} (num_args={num_args})")
+                guarded_arg_indices.add(ai)
+        sp_u = sp.get("unroll")
+        if sp_u is not None and (isinstance(sp_u, bool) or not isinstance(sp_u, int) or not (1 <= sp_u <= 32)):
+            raise ValueError(f"Invalid specialization unroll {sp_u!r} in {m['name']}")
+        variants.append((f"v{v_idx}_", sp))
+
     insns, by_pc = decode_method_bytecodes(bc)
     depth_at, max_depth = compute_stack_depths(insns, by_pc, bc_len)
     read_temps, written_temps = compute_temp_usage(insns, depth_at)
+    reload_temps = read_temps | written_temps | guarded_arg_indices
+    innermost_headers = compute_innermost_loop_headers(insns, by_pc, depth_at)
     # Identify all loop-header OSR target PCs (targets of backward jumps), plus pc 0 if loops exist
     osr_pcs: List[int] = sorted({
         ins.uncond_jump_target()
@@ -5184,6 +5514,22 @@ def lower_method_aot(
     })
     if osr_pcs and 0 in depth_at and 0 not in osr_pcs:
         osr_pcs = [0] + osr_pcs
+
+    spec_states = [
+        analyze_specialized_types(insns, by_pc, depth_at, num_args, num_temps, sp["types"], written_temps)
+        for _, sp in variants
+    ]
+    # Determine which read-only heap-typed params get cached %slen.* / %shdr.* allocas
+    cached_heap_keys: Set[str] = set()
+    for _, sp in variants:
+        for k, v in sp["types"].items():
+            if v in ("Array", "ByteArray", "ByteString"):
+                if k == "self":
+                    cached_heap_keys.add("rcvr")
+                else:
+                    ai = int(k)
+                    if ai not in written_temps:
+                        cached_heap_keys.add(f"tmp_{ai}")
 
     # Compute which PCs may execute on a married or base frame (only possible if entered via
     # OSR or after an in-AOT send / back-edge event check that can run Smalltalk code).
@@ -5256,6 +5602,9 @@ def lower_method_aot(
         out.append(f"  %tmp.{i} = alloca i64, align 8")
     for s in range(max_depth + 1):
         out.append(f"  %stk.{s} = alloca i64, align 8")
+    for ck in sorted(cached_heap_keys):
+        out.append(f"  %slen.{ck} = alloca i64, align 8")
+        out.append(f"  %shdr.{ck} = alloca i32, align 4")
 
     # Convert %fp_in to hot address type & compute %sp_base = fp - 32 - num_nils * 8
     fp_a = ah.ptr_to_addr(out, tg, "%fp_in")
@@ -5271,6 +5620,188 @@ def lower_method_aot(
     out.append(f"  %p_vlimp = getelementptr inbounds i8, ptr %vm, i64 {OFF_STACK_LIM_P}")
     out.append("  %vm_limp = load ptr, ptr %p_vlimp, align 8")
 
+    def emit_spur_len(
+        dst_lines: List[str], r_a: str, kind: str, cur_lbl: str
+    ) -> Tuple[str, str, str]:
+        """Compute Spur64 logical element count and 64-bit header for known Array/ByteArray/ByteString."""
+        hdr64 = ah.ld(dst_lines, tg, "i64", r_a, 0, 8)
+        ns_raw = tg.next("spns")
+        is_ovf = tg.next("spovf")
+        l_ovf = tg.label("spovf_b")
+        l_join = tg.label("spns_j")
+        ns = tg.next("spns_v")
+        dst_lines.extend([
+            f"  {ns_raw} = lshr i64 {hdr64}, 56",
+            f"  {is_ovf} = icmp eq i64 {ns_raw}, 255",
+            f"  br i1 {is_ovf}, label %{l_ovf}, label %{l_join}, !prof !1",
+            f"{l_ovf}:",
+        ])
+        ovf_w = ah.ld(dst_lines, tg, "i64", r_a, -8, 8)
+        ns_ovf = tg.next("spnso")
+        dst_lines.extend([
+            f"  {ns_ovf} = and i64 {ovf_w}, 72057594037927935",
+            f"  br label %{l_join}",
+            f"{l_join}:",
+            f"  {ns} = phi i64 [ {ns_raw}, %{cur_lbl} ], [ {ns_ovf}, %{l_ovf} ]",
+        ])
+        if kind == "Array":
+            return ns, hdr64, l_join
+        ns8 = tg.next("spb8")
+        fsh = tg.next("spfsh")
+        odd = tg.next("spodd")
+        blen_v = tg.next("spbl")
+        dst_lines.extend([
+            f"  {ns8} = shl i64 {ns}, 3",
+            f"  {fsh} = lshr i64 {hdr64}, 24",
+            f"  {odd} = and i64 {fsh}, 7",
+            f"  {blen_v} = sub i64 {ns8}, {odd}",
+        ])
+        return blen_v, hdr64, l_join
+
+    def emit_type_checks(
+        dst_lines: List[str],
+        checks: List[Tuple[str, str, Optional[str], Optional[str]]],
+        pass_lbl: str,
+        fail_lbl: str,
+        pass_loop_md: Optional[int] = None,
+    ) -> None:
+        loop_suf = f", !llvm.loop !{pass_loop_md}" if pass_loop_md is not None else ""
+        if not checks:
+            dst_lines.append(f"  br label %{pass_lbl}{loop_suf}")
+            return
+        for ci_i, (slot_ptr, tname, cache_key, alias_owner_slot) in enumerate(checks):
+            is_last = ci_i == len(checks) - 1
+            nxt_ok = pass_lbl if is_last else tg.label("tchk")
+            br_suf = loop_suf if is_last else ""
+            val = tg.next("tv")
+            dst_lines.append(f"  {val} = load i64, ptr {slot_ptr}, align 8")
+            if alias_owner_slot is not None:
+                # Aliased slot shares %slen/%shdr cache with owner_slot (already type-checked
+                # and cache-refreshed earlier in `checks`); verify identical Oop identity or fall back!
+                oval = tg.next("tov")
+                ok = tg.next("taeq")
+                dst_lines.append(f"  {oval} = load i64, ptr {alias_owner_slot}, align 8")
+                dst_lines.append(f"  {ok} = icmp eq i64 {val}, {oval}")
+                dst_lines.append(f"  br i1 {ok}, label %{nxt_ok}, label %{fail_lbl}, !prof !0{br_suf}")
+            elif tname == "SmallInteger":
+                tag = tg.next("tt")
+                ok = tg.next("tsmi")
+                dst_lines.append(f"  {tag} = and i64 {val}, 7")
+                dst_lines.append(f"  {ok} = icmp eq i64 {tag}, 1")
+                dst_lines.append(f"  br i1 {ok}, label %{nxt_ok}, label %{fail_lbl}, !prof !0{br_suf}")
+            elif tname == "SmallFloat64":
+                tag = tg.next("tt")
+                ok = tg.next("tsfl")
+                dst_lines.append(f"  {tag} = and i64 {val}, 7")
+                dst_lines.append(f"  {ok} = icmp eq i64 {tag}, 4")
+                dst_lines.append(f"  br i1 {ok}, label %{nxt_ok}, label %{fail_lbl}, !prof !0{br_suf}")
+            else:
+                # Array / ByteArray / ByteString: non-immediate ptr + exact reflectivity-safe verified classIndex
+                tag = tg.next("tt")
+                is_ptr = tg.next("tptr")
+                l_hdr = tg.label("thdr")
+                dst_lines.append(f"  {tag} = and i64 {val}, 7")
+                dst_lines.append(f"  {is_ptr} = icmp eq i64 {tag}, 0")
+                dst_lines.append(f"  br i1 {is_ptr}, label %{l_hdr}, label %{fail_lbl}, !prof !0")
+                dst_lines.append(f"{l_hdr}:")
+                va = ah.oop_to_addr(dst_lines, tg, val)
+                hdr32 = ah.ld(dst_lines, tg, "i32", va, 0, 4)
+                ci = tg.next("tci")
+                vp = tg.next("tvp")
+                exp_ci = tg.next("teci")
+                ok = tg.next("tcok")
+                dst_lines.append(f"  {ci} = and i32 {hdr32}, 4194303")
+                dst_lines.append(f"  {vp} = getelementptr inbounds i8, ptr %vm, i64 {cls_ci_off[tname]}")
+                dst_lines.append(f"  {exp_ci} = load i32, ptr {vp}, align 4")
+                dst_lines.append(f"  {ok} = icmp eq i32 {ci}, {exp_ci}")
+                if cache_key is not None and cache_key in cached_heap_keys:
+                    l_fill = tg.label("tlen")
+                    dst_lines.append(f"  br i1 {ok}, label %{l_fill}, label %{fail_lbl}, !prof !0")
+                    dst_lines.append(f"{l_fill}:")
+                    len_v, _, _ = emit_spur_len(dst_lines, va, tname, l_fill)
+                    dst_lines.append(f"  store i64 {len_v}, ptr %slen.{cache_key}, align 8")
+                    dst_lines.append(f"  store i32 {hdr32}, ptr %shdr.{cache_key}, align 4")
+                    dst_lines.append(f"  br label %{nxt_ok}{br_suf}")
+                else:
+                    dst_lines.append(f"  br i1 {ok}, label %{nxt_ok}, label %{fail_lbl}, !prof !0{br_suf}")
+            if not is_last:
+                dst_lines.append(f"{nxt_ok}:")
+
+    def state_checks_for_pc(
+        st_pc: Tuple[
+            Optional[Tuple[str, Optional[str]]],
+            List[Optional[Tuple[str, Optional[str]]]],
+            List[Optional[Tuple[str, Optional[str]]]],
+        ],
+        max_stack: Optional[int] = None,
+    ) -> List[Tuple[str, str, Optional[str], Optional[str]]]:
+        rcvr_inf, temps_inf, stack_inf = st_pc
+        owner_checks: List[Tuple[str, str, Optional[str], Optional[str]]] = []
+        alias_checks: List[Tuple[str, str, Optional[str], Optional[str]]] = []
+        checked_owners: Set[str] = set()
+
+        def owner_slot_for(ck: str) -> str:
+            if ck == "rcvr":
+                return "%rcvr.slot"
+            assert ck.startswith("tmp_"), f"Unexpected cache key {ck!r}"
+            return f"%tmp.{ck[4:]}"
+
+        if rcvr_inf is not None:
+            ck = rcvr_inf[1] if (rcvr_inf[1] == "rcvr" and "rcvr" in cached_heap_keys) else None
+            owner_checks.append(("%rcvr.slot", rcvr_inf[0], ck, None))
+            if ck is not None:
+                checked_owners.add("%rcvr.slot")
+        for ti, tinf in enumerate(temps_inf):
+            if tinf is None:
+                continue
+            slot_p = f"%tmp.{ti}"
+            ck_raw = tinf[1]
+            if ck_raw is not None and ck_raw in cached_heap_keys:
+                own_p = owner_slot_for(ck_raw)
+                if own_p == slot_p:
+                    owner_checks.append((slot_p, tinf[0], ck_raw, None))
+                    checked_owners.add(slot_p)
+                else:
+                    alias_checks.append((slot_p, tinf[0], None, own_p))
+            else:
+                owner_checks.append((slot_p, tinf[0], None, None))
+        lim = len(stack_inf) if max_stack is None else min(len(stack_inf), max_stack)
+        for si in range(lim):
+            sinf = stack_inf[si]
+            if sinf is None:
+                continue
+            slot_p = f"%stk.{si}"
+            ck_raw = sinf[1]
+            if ck_raw is not None and ck_raw in cached_heap_keys:
+                own_p = owner_slot_for(ck_raw)
+                alias_checks.append((slot_p, sinf[0], None, own_p))
+            else:
+                owner_checks.append((slot_p, sinf[0], None, None))
+        for _sp, _tn, _ck, own_p in alias_checks:
+            assert own_p in checked_owners, f"Alias references unchecked owner {own_p!r} (checked={checked_owners})"
+        return owner_checks + alias_checks
+
+    def alloc_loop_md(unroll: Optional[int], vectorize: bool) -> int:
+        child_ids: List[int] = []
+        if unroll is not None:
+            uid = next_md[0]
+            next_md[0] += 1
+            if unroll == 1:
+                loop_md_nodes.append(f'!{uid} = !{{!"llvm.loop.unroll.disable"}}')
+            else:
+                loop_md_nodes.append(f'!{uid} = !{{!"llvm.loop.unroll.count", i32 {unroll}}}')
+            child_ids.append(uid)
+        if vectorize:
+            vid = next_md[0]
+            next_md[0] += 1
+            loop_md_nodes.append(f'!{vid} = !{{!"llvm.loop.vectorize.enable", i1 true}}')
+            child_ids.append(vid)
+        lid = next_md[0]
+        next_md[0] += 1
+        elems = ", ".join(f"!{cid}" for cid in [lid] + child_ids)
+        loop_md_nodes.append(f"!{lid} = distinct !{{{elems}}}")
+        return lid
+
     # Initialize method & receiver (common to both normal entry and OSR entry)
     out.append("  store i64 %method_in, ptr %method.slot, align 8")
     rcvr0 = ah.ld(out, tg, "i64", fp_a, -32, 8)
@@ -5283,11 +5814,23 @@ def lower_method_aot(
         out.append(f"  store i64 {av}, ptr %tmp.{i}, align 8")
     for i in range(num_args, num_temps):
         out.append(f"  store i64 %vm_nil, ptr %tmp.{i}, align 8")
-    fast_entry_lbl = emit_aot_block_loop_entry_fast_path(
-        m, ah, is_wasm, tg, bc_start, num_args, num_temps, bc, rcvr0, out
+    fast_entry_lbl = (
+        None
+        if variants
+        else emit_aot_block_loop_entry_fast_path(
+            m, ah, is_wasm, tg, bc_start, num_args, num_temps, bc, rcvr0, out
+        )
     )
     if not fast_entry_lbl:
-        out.append("  br label %pc_0_entry")
+        if variants:
+            out.append("  br label %spec_chk_1")
+            for idx, (v_pref, _sp) in enumerate(variants, start=1):
+                out.append(f"spec_chk_{idx}:")
+                fail_lbl = f"spec_chk_{idx + 1}" if idx < len(variants) else "pc_0_entry"
+                checks0 = state_checks_for_pc(spec_states[idx - 1][0], max_stack=0)
+                emit_type_checks(out, checks0, f"{v_pref}pc_0_entry", fail_lbl)
+        else:
+            out.append("  br label %pc_0_entry")
 
     out.append("osr_entry:")
     out.append("  %start_pc = sub nuw nsw i32 %osr_tag, 1")
@@ -5305,7 +5848,15 @@ def lower_method_aot(
             for s in range(od):
                 osv = ah.ld(out, tg, "i64", sp_base_a, -(s + 1) * 8, 8)
                 out.append(f"  store i64 {osv}, ptr %stk.{s}, align 8")
-            out.append(f"  br label %pc_{opc}_entry")
+            if variants:
+                out.append(f"  br label %osr_spec_chk_{opc}_1")
+                for idx, (v_pref, _sp) in enumerate(variants, start=1):
+                    out.append(f"osr_spec_chk_{opc}_{idx}:")
+                    fail_lbl = f"osr_spec_chk_{opc}_{idx + 1}" if idx < len(variants) else f"pc_{opc}_entry"
+                    checks_o = state_checks_for_pc(spec_states[idx - 1][opc], max_stack=od)
+                    emit_type_checks(out, checks_o, f"{v_pref}pc_{opc}_entry", fail_lbl)
+            else:
+                out.append(f"  br label %pc_{opc}_entry")
         out.append("osr_miss:")
     out.extend([
         "  %osr_mp = inttoptr i64 %method_in to ptr",
@@ -5349,7 +5900,7 @@ def lower_method_aot(
         dst_lines.append(f"  store i64 {nm}, ptr %method.slot, align 8")
         nr = ah.ld(dst_lines, tg, "i64", fp_a, -32, 8)
         dst_lines.append(f"  store i64 {nr}, ptr %rcvr.slot, align 8")
-        for ti in sorted(read_temps | written_temps):
+        for ti in sorted(reload_temps):
             ntv = ah.ld(dst_lines, tg, "i64", fp_a, temp_fp_offset(ti, num_args), 8)
             dst_lines.append(f"  store i64 {ntv}, ptr %tmp.{ti}, align 8")
         for s in range(reload_stack_depth):
@@ -5363,791 +5914,1347 @@ def lower_method_aot(
         dst_lines.append(f"  {r} = load {ty}, ptr {p}, align 8")
         return r
 
-    # Emit LLVM IR for every reachable decoded SistaV1 instruction!
+    def emit_needs_write_barrier(
+        dst_lines: List[str], r_v: str, h_v: str, v_v: str, cur_lbl: str, dst: Optional[str] = None
+    ) -> Tuple[str, str]:
+        smask = emit_load_vm(dst_lines, "i64", OFF_SPACE_MASK)
+        omask = emit_load_vm(dst_lines, "i64", OFF_OLD_MASK)
+        pstart = emit_load_vm(dst_lines, "i64", OFF_PERM_START)
+        ra = tg.next("wbra")
+        rold = tg.next("wbrold")
+        rperm = tg.next("wbrp")
+        chk_slow = tg.next("wbcs")
+        l_slow = tg.label("wbs")
+        l_dn = tg.label("wbd")
+        dst_lines.extend([
+            f"  {ra} = and i64 {r_v}, {smask}",
+            f"  {rold} = icmp eq i64 {ra}, {omask}",
+            f"  {rperm} = icmp uge i64 {r_v}, {pstart}",
+            f"  {chk_slow} = or i1 {rold}, {rperm}",
+            f"  br i1 {chk_slow}, label %{l_slow}, label %{l_dn}, !prof !1",
+            f"{l_slow}:",
+        ])
+        nmask = emit_load_vm(dst_lines, "i64", OFF_NEW_MASK)
+        nstart = emit_load_vm(dst_lines, "i64", OFF_NEW_START)
+        vt = tg.next("wbvt")
+        vp = tg.next("wbvp")
+        va = tg.next("wbva")
+        vnew = tg.next("wbvnew")
+        vlo = tg.next("wbvlo")
+        v_in_new = tg.next("wbvin")
+        rem = tg.next("wbrem")
+        notrem = tg.next("wbnr")
+        c1 = tg.next("wbc1")
+        c2 = tg.next("wbc2")
+        c3 = tg.next("wbc3")
+        c4 = tg.next("wbc4")
+        sres = tg.next("wbsr")
+        res = dst or tg.next("wbr")
+        dst_lines.extend([
+            f"  {vt} = and i64 {v_v}, 7",
+            f"  {vp} = icmp eq i64 {vt}, 0",
+            f"  {va} = and i64 {v_v}, {smask}",
+            f"  {vnew} = icmp eq i64 {va}, {nmask}",
+            f"  {vlo} = icmp uge i64 {v_v}, {nstart}",
+            f"  {v_in_new} = and i1 {vnew}, {vlo}",
+            f"  {rem} = and i32 {h_v}, 536870912",
+            f"  {notrem} = icmp eq i32 {rem}, 0",
+            f"  {c1} = and i1 {vp}, {rold}",
+            f"  {c2} = and i1 {c1}, {v_in_new}",
+            f"  {c3} = and i1 {c2}, {notrem}",
+            f"  {c4} = or i1 {c3}, {rperm}",
+            f"  {sres} = zext i1 {c4} to i32",
+            f"  br label %{l_dn}",
+            f"{l_dn}:",
+            f"  {res} = phi i32 [ 0, %{cur_lbl} ], [ {sres}, %{l_slow} ]",
+        ])
+        return res, l_dn
+
+    def emit_sfloat_decode(dst_lines: List[str], oop_v: str) -> str:
+        rot0 = tg.next("sfrot0")
+        gt1 = tg.next("sfgt1")
+        addv = tg.next("sfadd")
+        rot1 = tg.next("sfrot1")
+        shl63 = tg.next("sfshl")
+        shr1 = tg.next("sfshr")
+        bits = tg.next("sfbits")
+        dbl = tg.next("sfdbl")
+        dst_lines.extend([
+            f"  {rot0} = lshr i64 {oop_v}, 3",
+            f"  {gt1} = icmp ugt i64 {rot0}, 1",
+            f"  {addv} = add i64 {rot0}, 8070450532247928832",
+            f"  {rot1} = select i1 {gt1}, i64 {addv}, i64 {rot0}",
+            f"  {shl63} = shl i64 {rot1}, 63",
+            f"  {shr1} = lshr i64 {rot1}, 1",
+            f"  {bits} = or i64 {shl63}, {shr1}",
+            f"  {dbl} = bitcast i64 {bits} to double",
+        ])
+        return dbl
+
+    def emit_sfloat_encode(
+        dst_lines: List[str], dbl_v: str, ok_lbl: str, fail_lbl: str
+    ) -> Tuple[str, str, str]:
+        bits = tg.next("sfeb")
+        shl1 = tg.next("sfes1")
+        shr63 = tg.next("sfes63")
+        rot = tg.next("sferot")
+        subv = tg.next("sfesub")
+        subm2 = tg.next("sfem2")
+        in_rng = tg.next("sferng")
+        l_fast = tg.label("sfef")
+        l_chkz = tg.label("sfez_c")
+        l_zero = tg.label("sfez_ok")
+        is_z = tg.next("sfez")
+        fsh = tg.next("sfefsh")
+        foop = tg.next("sfefo")
+        zsh = tg.next("sfezsh")
+        zoop = tg.next("sfezo")
+        res = tg.next("sfeoop")
+        dst_lines.extend([
+            f"  {bits} = bitcast double {dbl_v} to i64",
+            f"  {shl1} = shl i64 {bits}, 1",
+            f"  {shr63} = lshr i64 {bits}, 63",
+            f"  {rot} = or i64 {shl1}, {shr63}",
+            f"  {subv} = sub i64 {rot}, 8070450532247928832",
+            f"  {subm2} = sub i64 {subv}, 2",
+            f"  {in_rng} = icmp ult i64 {subm2}, 2305843009213693950",
+            f"  br i1 {in_rng}, label %{l_fast}, label %{l_chkz}, !prof !0",
+            f"{l_fast}:",
+            f"  {fsh} = shl i64 {subv}, 3",
+            f"  {foop} = or i64 {fsh}, 4",
+            f"  br label %{ok_lbl}",
+            f"{l_chkz}:",
+            f"  {is_z} = icmp ule i64 {rot}, 1",
+            f"  br i1 {is_z}, label %{l_zero}, label %{fail_lbl}, !prof !1",
+            f"{l_zero}:",
+            f"  {zsh} = shl i64 {rot}, 3",
+            f"  {zoop} = or i64 {zsh}, 4",
+            f"  br label %{ok_lbl}",
+            f"{ok_lbl}:",
+            f"  {res} = phi i64 [ {foop}, %{l_fast} ], [ {zoop}, %{l_zero} ]",
+        ])
+        return res, l_fast, l_zero
+
+    def emit_cmp_branch_or_push_i1(
+        dst_lines: List[str], cond_i1: str, ins_cur: DecodedInsn, out_depth: int, v_prefix: str
+    ) -> None:
+        nxt_ins = by_pc.get(ins_cur.next_pc)
+        if nxt_ins is not None and nxt_ins.is_jump_false:
+            dst_lines.append(
+                f"  br i1 {cond_i1}, label %{v_prefix}pc_{nxt_ins.next_pc}_entry, label %{v_prefix}pc_{nxt_ins.cond_jump_target()}_entry"
+            )
+        elif nxt_ins is not None and nxt_ins.is_jump_true:
+            dst_lines.append(
+                f"  br i1 {cond_i1}, label %{v_prefix}pc_{nxt_ins.cond_jump_target()}_entry, label %{v_prefix}pc_{nxt_ins.next_pc}_entry"
+            )
+        else:
+            bval = tg.next("scmpv")
+            dst_lines.append(f"  {bval} = select i1 {cond_i1}, i64 %vm_true, i64 %vm_false")
+            dst_lines.append(f"  store i64 {bval}, ptr %stk.{out_depth}, align 8")
+            dst_lines.append(f"  br label %{v_prefix}pc_{ins_cur.next_pc}_entry")
+
+    def try_emit_specialized_insn(
+        ins_cur: DecodedInsn,
+        in_depth: int,
+        v_prefix: str,
+        st_pc: Tuple[
+            Optional[Tuple[str, Optional[str]]],
+            List[Optional[Tuple[str, Optional[str]]]],
+            List[Optional[Tuple[str, Optional[str]]]],
+        ],
+    ) -> bool:
+        """Emit fast reflectivity-safe specialized IR for known-typed ops; return True if handled."""
+        op_c = ins_cur.op
+        cur_pc = ins_cur.pc
+        _, _, stk_inf = st_pc
+        gen_lbl = f"pc_{cur_pc}_entry"
+        next_lbl = f"{v_prefix}pc_{ins_cur.next_pc}_entry"
+        cur_lbl = f"{v_prefix}pc_{cur_pc}_entry"
+
+        def s_type(idx: int) -> Optional[str]:
+            inf = stk_inf[idx]
+            return inf[0] if inf is not None else None
+
+        def s_ckey(idx: int) -> Optional[str]:
+            inf = stk_inf[idx]
+            return inf[1] if (inf is not None and inf[1] in cached_heap_keys) else None
+
+        # 1. Direct reflectivity-safe size (op 114) on verified Array / ByteArray / ByteString
+        if op_c == 114:
+            r_t = s_type(in_depth - 1)
+            r_ck = s_ckey(in_depth - 1)
+            if r_t in ("Array", "ByteArray", "ByteString"):
+                if r_ck is not None:
+                    len_v = tg.next("szcl")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                else:
+                    rv = tg.next("szr")
+                    out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+                    ra = ah.oop_to_addr(out, tg, rv)
+                    len_v, _, _ = emit_spur_len(out, ra, r_t, cur_lbl)
+                sh = tg.next("szsh")
+                smi = tg.next("szsmi")
+                out.extend([
+                    f"  {sh} = shl i64 {len_v}, 3",
+                    f"  {smi} = or i64 {sh}, 1",
+                    f"  store i64 {smi}, ptr %stk.{in_depth - 1}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+                return True
+            return False
+
+        # 2. Direct reflectivity-safe at: (op 112) on verified Array / ByteArray / ByteString
+        if op_c == 112:
+            r_t = s_type(in_depth - 2)
+            r_ck = s_ckey(in_depth - 2)
+            ix_t = s_type(in_depth - 1)
+            if r_t in ("Array", "ByteArray", "ByteString"):
+                ixv = tg.next("atix")
+                rv = tg.next("atr")
+                out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+                out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+                if ix_t != "SmallInteger":
+                    ixt = tg.next("atixt")
+                    ixok = tg.next("atixo")
+                    l_smi = tg.label("atsmi")
+                    out.extend([
+                        f"  {ixt} = and i64 {ixv}, 1",
+                        f"  {ixok} = icmp ne i64 {ixt}, 0",
+                        f"  br i1 {ixok}, label %{l_smi}, label %{gen_lbl}, !prof !0",
+                        f"{l_smi}:",
+                    ])
+                    cur_lbl = l_smi
+                ixn = tg.next("atixn")
+                idx = tg.next("atidx")
+                out.extend([
+                    f"  {ixn} = ashr i64 {ixv}, 3",
+                    f"  {idx} = sub i64 {ixn}, 1",
+                ])
+                ra = ah.oop_to_addr(out, tg, rv)
+                if r_ck is not None:
+                    len_v = tg.next("atcl")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                else:
+                    len_v, _, cur_lbl = emit_spur_len(out, ra, r_t, cur_lbl)
+                inb = tg.next("atinb")
+                l_ok = tg.label("atok")
+                out.extend([
+                    f"  {inb} = icmp ult i64 {idx}, {len_v}",
+                    f"  br i1 {inb}, label %{l_ok}, label %{gen_lbl}, !prof !0",
+                    f"{l_ok}:",
+                ])
+                if r_t == "Array":
+                    bo = tg.next("atbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 3")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    val = ah.ld(out, tg, "i64", ep, 8, 8)
+                elif r_t == "ByteArray":
+                    ep = ah.add_i64(out, tg, ra, idx)
+                    b8 = ah.ld(out, tg, "i8", ep, 8, 1)
+                    b64 = tg.next("atb64")
+                    bsh = tg.next("atbsh")
+                    val = tg.next("atval")
+                    out.extend([
+                        f"  {b64} = zext i8 {b8} to i64",
+                        f"  {bsh} = shl nuw nsw i64 {b64}, 3",
+                        f"  {val} = or i64 {bsh}, 1",
+                    ])
+                else:  # ByteString
+                    ep = ah.add_i64(out, tg, ra, idx)
+                    b8 = ah.ld(out, tg, "i8", ep, 8, 1)
+                    b64 = tg.next("atb64")
+                    bsh = tg.next("atbsh")
+                    val = tg.next("atval")
+                    out.extend([
+                        f"  {b64} = zext i8 {b8} to i64",
+                        f"  {bsh} = shl nuw nsw i64 {b64}, 3",
+                        f"  {val} = or i64 {bsh}, 2",
+                    ])
+                out.extend([
+                    f"  store i64 {val}, ptr %stk.{in_depth - 2}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+                return True
+            return False
+
+        # 3. Direct reflectivity-safe at:put: (op 113) on verified Array / ByteArray / ByteString
+        if op_c == 113:
+            r_t = s_type(in_depth - 3)
+            r_ck = s_ckey(in_depth - 3)
+            ix_t = s_type(in_depth - 2)
+            v_t = s_type(in_depth - 1)
+            if r_t in ("Array", "ByteArray", "ByteString"):
+                vv = tg.next("apv")
+                ixv = tg.next("apix")
+                rv = tg.next("apr")
+                out.append(f"  {vv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+                out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+                out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 3}, align 8")
+                if ix_t != "SmallInteger":
+                    ixt = tg.next("apixt")
+                    ixok = tg.next("apixo")
+                    l_smi = tg.label("apsmi")
+                    out.extend([
+                        f"  {ixt} = and i64 {ixv}, 1",
+                        f"  {ixok} = icmp ne i64 {ixt}, 0",
+                        f"  br i1 {ixok}, label %{l_smi}, label %{gen_lbl}, !prof !0",
+                        f"{l_smi}:",
+                    ])
+                    cur_lbl = l_smi
+                ra = ah.oop_to_addr(out, tg, rv)
+                if r_ck is not None:
+                    len_v = tg.next("apcl")
+                    hdr32 = tg.next("apch")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                    out.append(f"  {hdr32} = load i32, ptr %shdr.{r_ck}, align 4")
+                else:
+                    len_v, hdr64, cur_lbl = emit_spur_len(out, ra, r_t, cur_lbl)
+                    hdr32 = tg.next("aph32")
+                    out.append(f"  {hdr32} = trunc i64 {hdr64} to i32")
+                imm = tg.next("apimm")
+                mut = tg.next("apmut")
+                l_mut = tg.label("apmut_b")
+                out.extend([
+                    f"  {imm} = and i32 {hdr32}, 8388608",
+                    f"  {mut} = icmp eq i32 {imm}, 0",
+                    f"  br i1 {mut}, label %{l_mut}, label %{gen_lbl}, !prof !0",
+                    f"{l_mut}:",
+                ])
+                cur_lbl = l_mut
+                ixn = tg.next("apixn")
+                idx = tg.next("apidx")
+                inb = tg.next("apinb")
+                l_inb = tg.label("apinb_b")
+                out.extend([
+                    f"  {ixn} = ashr i64 {ixv}, 3",
+                    f"  {idx} = sub i64 {ixn}, 1",
+                    f"  {inb} = icmp ult i64 {idx}, {len_v}",
+                    f"  br i1 {inb}, label %{l_inb}, label %{gen_lbl}, !prof !0",
+                    f"{l_inb}:",
+                ])
+                cur_lbl = l_inb
+                if r_t == "ByteArray":
+                    if v_t != "SmallInteger":
+                        vt = tg.next("apvt")
+                        vsmi = tg.next("apvsmi")
+                        l_vs = tg.label("apvs")
+                        out.extend([
+                            f"  {vt} = and i64 {vv}, 1",
+                            f"  {vsmi} = icmp ne i64 {vt}, 0",
+                            f"  br i1 {vsmi}, label %{l_vs}, label %{gen_lbl}, !prof !0",
+                            f"{l_vs}:",
+                        ])
+                    vn = tg.next("apvn")
+                    vok = tg.next("apvok")
+                    l_st = tg.label("apst")
+                    vb = tg.next("apvb")
+                    out.extend([
+                        f"  {vn} = ashr i64 {vv}, 3",
+                        f"  {vok} = icmp ult i64 {vn}, 256",
+                        f"  br i1 {vok}, label %{l_st}, label %{gen_lbl}, !prof !0",
+                        f"{l_st}:",
+                        f"  {vb} = trunc i64 {vn} to i8",
+                    ])
+                    ep = ah.add_i64(out, tg, ra, idx)
+                    ah.st(out, tg, "i8", vb, ep, 8, 1)
+                elif r_t == "ByteString":
+                    vt = tg.next("apvt")
+                    vch = tg.next("apvch")
+                    l_vc = tg.label("apvc")
+                    vn = tg.next("apvn")
+                    vok = tg.next("apvok")
+                    l_st = tg.label("apst")
+                    vb = tg.next("apvb")
+                    out.extend([
+                        f"  {vt} = and i64 {vv}, 7",
+                        f"  {vch} = icmp eq i64 {vt}, 2",
+                        f"  br i1 {vch}, label %{l_vc}, label %{gen_lbl}, !prof !0",
+                        f"{l_vc}:",
+                        f"  {vn} = lshr i64 {vv}, 3",
+                        f"  {vok} = icmp ult i64 {vn}, 256",
+                        f"  br i1 {vok}, label %{l_st}, label %{gen_lbl}, !prof !0",
+                        f"{l_st}:",
+                        f"  {vb} = trunc i64 {vn} to i8",
+                    ])
+                    ep = ah.add_i64(out, tg, ra, idx)
+                    ah.st(out, tg, "i8", vb, ep, 8, 1)
+                else:  # Array
+                    if v_t in ("SmallInteger", "SmallFloat64"):
+                        pstart = emit_load_vm(out, "i64", OFF_PERM_START)
+                        rperm = tg.next("appm")
+                        l_st = tg.label("apst")
+                        out.extend([
+                            f"  {rperm} = icmp uge i64 {rv}, {pstart}",
+                            f"  br i1 {rperm}, label %{gen_lbl}, label %{l_st}, !prof !1",
+                            f"{l_st}:",
+                        ])
+                    else:
+                        wb_res, cur_lbl = emit_needs_write_barrier(out, rv, hdr32, vv, cur_lbl)
+                        wb_nz = tg.next("apwbnz")
+                        l_st = tg.label("apst")
+                        out.extend([
+                            f"  {wb_nz} = icmp ne i32 {wb_res}, 0",
+                            f"  br i1 {wb_nz}, label %{gen_lbl}, label %{l_st}, !prof !1",
+                            f"{l_st}:",
+                        ])
+                    bo = tg.next("apbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 3")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    ah.st(out, tg, "i64", vv, ep, 8, 8)
+                out.extend([
+                    f"  store i64 {vv}, ptr %stk.{in_depth - 3}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+                return True
+            return False
+
+        # 4. SmallInteger & SmallFloat64 arithmetic / comparisons
+        if op_c in (96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 108, 110, 111):
+            r_t = s_type(in_depth - 2)
+            a_t = s_type(in_depth - 1)
+            if r_t == "SmallInteger" and a_t == "SmallInteger" and op_c != 105:
+                av = tg.next("sia")
+                rv = tg.next("sir")
+                out.append(f"  {av} = load i64, ptr %stk.{in_depth - 1}, align 8")
+                out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+                if op_c in (96, 97):
+                    a0 = tg.next("sia0")
+                    ov = tg.next("siov")
+                    res = tg.next("sires")
+                    flg = tg.next("siflg")
+                    l_ok = tg.label("siok")
+                    intr = "sadd" if op_c == 96 else "ssub"
+                    out.extend([
+                        f"  {a0} = sub i64 {av}, 1",
+                        f"  {ov} = call {{ i64, i1 }} @llvm.{intr}.with.overflow.i64(i64 {rv}, i64 {a0})",
+                        f"  {res} = extractvalue {{ i64, i1 }} {ov}, 0",
+                        f"  {flg} = extractvalue {{ i64, i1 }} {ov}, 1",
+                        f"  br i1 {flg}, label %{gen_lbl}, label %{l_ok}, !prof !1",
+                        f"{l_ok}:",
+                        f"  store i64 {res}, ptr %stk.{in_depth - 2}, align 8",
+                        f"  br label %{next_lbl}",
+                    ])
+                    return True
+                if op_c == 104:
+                    rraw = tg.next("smr")
+                    araw = tg.next("sma")
+                    ov = tg.next("smov")
+                    prod = tg.next("smpr")
+                    f1 = tg.next("smf1")
+                    top = tg.next("smtop")
+                    tp1 = tg.next("smtp1")
+                    tmsk = tg.next("smmsk")
+                    in61 = tg.next("smin61")
+                    nf1 = tg.next("smnf1")
+                    ok = tg.next("smok")
+                    l_ok = tg.label("smok_b")
+                    sh = tg.next("smsh")
+                    smi = tg.next("smsmi")
+                    out.extend([
+                        f"  {rraw} = ashr i64 {rv}, 3",
+                        f"  {araw} = ashr i64 {av}, 3",
+                        f"  {ov} = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 {rraw}, i64 {araw})",
+                        f"  {prod} = extractvalue {{ i64, i1 }} {ov}, 0",
+                        f"  {f1} = extractvalue {{ i64, i1 }} {ov}, 1",
+                        f"  {top} = lshr i64 {prod}, 60",
+                        f"  {tp1} = add i64 {top}, 1",
+                        f"  {tmsk} = and i64 {tp1}, 15",
+                        f"  {in61} = icmp ule i64 {tmsk}, 1",
+                        f"  {nf1} = xor i1 {f1}, true",
+                        f"  {ok} = and i1 {in61}, {nf1}",
+                        f"  br i1 {ok}, label %{l_ok}, label %{gen_lbl}, !prof !0",
+                        f"{l_ok}:",
+                        f"  {sh} = shl i64 {prod}, 3",
+                        f"  {smi} = or i64 {sh}, 1",
+                        f"  store i64 {smi}, ptr %stk.{in_depth - 2}, align 8",
+                        f"  br label %{next_lbl}",
+                    ])
+                    return True
+                if 98 <= op_c <= 103:
+                    pred = {98: "slt", 99: "sgt", 100: "sle", 101: "sge", 102: "eq", 103: "ne"}[op_c]
+                    c1 = tg.next("sicmp")
+                    out.append(f"  {c1} = icmp {pred} i64 {rv}, {av}")
+                    emit_cmp_branch_or_push_i1(out, c1, ins_cur, in_depth - 2, v_prefix)
+                    return True
+                if op_c == 110:
+                    res = tg.next("siand")
+                    out.extend([
+                        f"  {res} = and i64 {rv}, {av}",
+                        f"  store i64 {res}, ptr %stk.{in_depth - 2}, align 8",
+                        f"  br label %{next_lbl}",
+                    ])
+                    return True
+                if op_c == 111:
+                    res = tg.next("sior")
+                    out.extend([
+                        f"  {res} = or i64 {rv}, {av}",
+                        f"  store i64 {res}, ptr %stk.{in_depth - 2}, align 8",
+                        f"  br label %{next_lbl}",
+                    ])
+                    return True
+                if op_c == 108:
+                    rraw = tg.next("bsr")
+                    nraw = tg.next("bsn")
+                    is_neg = tg.next("bsneg")
+                    l_neg = tg.label("bsneg_b")
+                    l_pos = tg.label("bspos_b")
+                    l_nok = tg.label("bsnok_b")
+                    l_pok = tg.label("bspok_b")
+                    l_pok2 = tg.label("bspok2_b")
+                    out.extend([
+                        f"  {rraw} = ashr i64 {rv}, 3",
+                        f"  {nraw} = ashr i64 {av}, 3",
+                        f"  {is_neg} = icmp slt i64 {nraw}, 0",
+                        f"  br i1 {is_neg}, label %{l_neg}, label %{l_pos}",
+                        f"{l_neg}:",
+                    ])
+                    n_ge = tg.next("bsnge")
+                    nneg = tg.next("bsnn")
+                    rs = tg.next("bsrs")
+                    rsh = tg.next("bsrsh")
+                    rsmi = tg.next("bsrsmi")
+                    out.extend([
+                        f"  {n_ge} = icmp sge i64 {nraw}, -61",
+                        f"  br i1 {n_ge}, label %{l_nok}, label %{gen_lbl}, !prof !0",
+                        f"{l_nok}:",
+                        f"  {nneg} = sub i64 0, {nraw}",
+                        f"  {rs} = ashr i64 {rraw}, {nneg}",
+                        f"  {rsh} = shl i64 {rs}, 3",
+                        f"  {rsmi} = or i64 {rsh}, 1",
+                        f"  store i64 {rsmi}, ptr %stk.{in_depth - 2}, align 8",
+                        f"  br label %{next_lbl}",
+                        f"{l_pos}:",
+                    ])
+                    n_le = tg.next("bsnle")
+                    ls = tg.next("bsls")
+                    lchk = tg.next("bslchk")
+                    same = tg.next("bssame")
+                    top = tg.next("bstop")
+                    tp1 = tg.next("bstp1")
+                    tmsk = tg.next("bsmsk")
+                    in61 = tg.next("bsin61")
+                    ok = tg.next("bsok")
+                    lsh = tg.next("bslsh")
+                    lsmi = tg.next("bslsmi")
+                    out.extend([
+                        f"  {n_le} = icmp ule i64 {nraw}, 60",
+                        f"  br i1 {n_le}, label %{l_pok}, label %{gen_lbl}, !prof !0",
+                        f"{l_pok}:",
+                        f"  {ls} = shl i64 {rraw}, {nraw}",
+                        f"  {lchk} = ashr i64 {ls}, {nraw}",
+                        f"  {same} = icmp eq i64 {lchk}, {rraw}",
+                        f"  {top} = lshr i64 {ls}, 60",
+                        f"  {tp1} = add i64 {top}, 1",
+                        f"  {tmsk} = and i64 {tp1}, 15",
+                        f"  {in61} = icmp ule i64 {tmsk}, 1",
+                        f"  {ok} = and i1 {same}, {in61}",
+                        f"  br i1 {ok}, label %{l_pok2}, label %{gen_lbl}, !prof !0",
+                        f"{l_pok2}:",
+                        f"  {lsh} = shl i64 {ls}, 3",
+                        f"  {lsmi} = or i64 {lsh}, 1",
+                        f"  store i64 {lsmi}, ptr %stk.{in_depth - 2}, align 8",
+                        f"  br label %{next_lbl}",
+                    ])
+                    return True
+
+            if r_t == "SmallFloat64" and a_t == "SmallFloat64" and op_c in (96, 97, 98, 99, 100, 101, 102, 103, 104, 105):
+                av = tg.next("sfa")
+                rv = tg.next("sfr")
+                out.append(f"  {av} = load i64, ptr %stk.{in_depth - 1}, align 8")
+                out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+                if op_c == 105:
+                    nz = tg.next("sfdnz")
+                    l_nz = tg.label("sfdnz_b")
+                    out.extend([
+                        f"  {nz} = icmp ugt i64 {av}, 15",
+                        f"  br i1 {nz}, label %{l_nz}, label %{gen_lbl}, !prof !0",
+                        f"{l_nz}:",
+                    ])
+                dx = emit_sfloat_decode(out, rv)
+                dy = emit_sfloat_decode(out, av)
+                if 98 <= op_c <= 103:
+                    fpred = {98: "olt", 99: "ogt", 100: "ole", 101: "oge", 102: "oeq", 103: "une"}[op_c]
+                    fc = tg.next("sfcmp")
+                    out.append(f"  {fc} = fcmp {fpred} double {dx}, {dy}")
+                    emit_cmp_branch_or_push_i1(out, fc, ins_cur, in_depth - 2, v_prefix)
+                    return True
+                fop = {96: "fadd", 97: "fsub", 104: "fmul", 105: "fdiv"}[op_c]
+                fres = tg.next("sfres")
+                l_ok = tg.label("sfok")
+                out.append(f"  {fres} = {fop} double {dx}, {dy}")
+                enc, _, _ = emit_sfloat_encode(out, fres, l_ok, gen_lbl)
+                out.extend([
+                    f"  store i64 {enc}, ptr %stk.{in_depth - 2}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+                return True
+
+        return False
+
+    # Emit LLVM IR for generic body AND any specialized variants!
     is_collect_fast = (
-        m["name"] == "SequenceableCollection>>#collect:"
+        not variants
+        and m["name"] == "SequenceableCollection>>#collect:"
         and num_args == 1
         and num_temps == 4
         and len(bc) >= 13
         and bc[:13] == [76, 128, 76, 114, 125, 209, 76, 114, 210, 81, 245, 3, 67]
     )
-    for ins in insns:
-        cur_pc = ins.pc
-        if cur_pc not in depth_at:
-            continue
-        in_depth = depth_at[cur_pc]
-        op = ins.op
-        prefix = f"pc_{cur_pc}_"
-        if is_collect_fast and cur_pc == 12:
-            emit_aot_collect_loop_fast_path(ah, is_wasm, tg, bc_start, out)
-        out.append(f"{prefix}entry:")
 
-        # Handle extended pushInt (extB + 232) and extended jumps (extB + 237/238/239) cleanly!
-        if op == 232 and ins.has_ext_b:
-            val = ins.raw_bytes[-1] + (ins.ext_b << 8)
-            smi = ((val << 3) | 1)
-            out.append(f"  store i64 {smi}, ptr %stk.{in_depth}, align 8")
-            out.append(f"  br label %pc_{ins.next_pc}_entry")
-            continue
+    def emit_method_body(
+        v_prefix: str,
+        loop_unroll: Optional[int],
+        loop_vectorize: bool,
+        state_at: Optional[Dict[int, Tuple[Optional[str], List[Optional[str]], List[Optional[str]]]]],
+    ) -> None:
+        is_spec = bool(v_prefix)
+        loop_md_by_hdr: Dict[int, int] = {}
+        if loop_unroll is not None or loop_vectorize:
+            for hdr in sorted(innermost_headers):
+                loop_md_by_hdr[hdr] = alloc_loop_md(loop_unroll, loop_vectorize)
 
-        if op == 237 and ins.has_ext_b:
-            # SistaV1 extB + extUnconditionalJump (loop back-edge or long forward jump)
-            target_pc = ins.uncond_jump_target()
-            off = target_pc - ins.next_pc
-            if off >= 0:
-                out.append(f"  br label %pc_{target_pc}_entry")
+        def emit_after_reload_branch(
+            resume_pc: int, max_stack: int, pass_loop_md: Optional[int] = None
+        ) -> None:
+            if not is_spec or state_at is None:
+                loop_suf = f", !llvm.loop !{pass_loop_md}" if pass_loop_md is not None else ""
+                out.append(f"  br label %pc_{resume_pc}_entry{loop_suf}")
             else:
-                # Back-edge safepoint: check stackLimit (and Emscripten heartbeat on Wasm)
-                sp_cur_a = ah.add_const(out, tg, sp_base_a, -in_depth * 8)
-                sp_cur_p = ah.to_ptr(out, tg, sp_cur_a, 0)
-                l_ev = tg.label("ev")
-                l_stay = tg.label("ev_stay")
-                l_bail = tg.label("ev_bail")
-                if is_wasm:
-                    hbc = tg.next("hbc")
-                    hbd = tg.next("hbd")
-                    hbdue = tg.next("hbdue")
-                    lim = tg.next("lim")
-                    ovf = tg.next("ovf")
-                    chk = tg.next("evchk")
-                    out.extend([
-                        f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-                        f"  {hbd} = sub i32 {hbc}, 1",
-                        f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
-                        f"  {hbdue} = icmp slt i32 {hbd}, 0",
-                        f"  {lim} = load ptr, ptr %vm_limp, align 8",
-                        f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
-                        f"  {chk} = or i1 {hbdue}, {ovf}",
-                        f"  br i1 {chk}, label %{l_ev}, label %pc_{target_pc}_entry, !prof !1",
-                    ])
-                else:
-                    lim = tg.next("lim")
-                    ovf = tg.next("ovf")
-                    out.extend([
-                        f"  {lim} = load volatile ptr, ptr %vm_limp, align 8",
-                        f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
-                        f"  br i1 {ovf}, label %{l_ev}, label %pc_{target_pc}_entry, !prof !1",
-                    ])
-                out.append(f"{l_ev}:")
-                emit_spill_temps(out)
-                ev_sp_p = emit_spill_stack(out, in_depth)
-                ev_ip_p, ev_m = emit_cur_ip_ptr(out, target_pc)
-                ev_rc = tg.next("evrc")
-                ev_ok = tg.next("evok")
-                out.append(
-                    f"  {ev_rc} = call i32 @llvmir_rt_aot_events(ptr %vm, ptr {ev_ip_p}, ptr {ev_sp_p}, ptr %fp_in, i64 {ev_m}, i32 {bc_start + target_pc})"
+                checks_r = state_checks_for_pc(state_at[resume_pc], max_stack=max_stack)
+                emit_type_checks(
+                    out,
+                    checks_r,
+                    f"{v_prefix}pc_{resume_pc}_entry",
+                    f"pc_{resume_pc}_entry",
+                    pass_loop_md=pass_loop_md,
                 )
-                out.append(f"  {ev_ok} = icmp ne i32 {ev_rc}, 0")
-                out.append(f"  br i1 {ev_ok}, label %{l_stay}, label %{l_bail}, !prof !0")
-                out.append(f"{l_stay}:")
-                emit_reload(out, in_depth)
-                out.append(f"  br label %pc_{target_pc}_entry")
-                out.append(f"{l_bail}:")
-                out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-            continue
 
-        # Map opcode -> canonical @bc_* function in canonical.ll
-        if op not in OPCODE_TABLE:
-            raise ValueError(f"Opcode {op} at pc {cur_pc} in {m['name']} not in OPCODE_TABLE")
-        cf_name, slot_imm = OPCODE_TABLE[op]
-        cf = funcs[cf_name]
-
-        # Special-case `bc_push_one` (op 81): its canonical IR contains a Pass-1-only
-        # `if (vm_try_fuse_push_one_add())` branch that peeks TOS; in Pass 3 AOT, LLVM -O3
-        # fuses `pushOne + add` automatically across SSA, so emit the non-fused push directly.
-        if op == 79:
-            out.append(f"  store i64 %vm_nil, ptr %stk.{in_depth}, align 8")
-            out.append(f"  br label %pc_{ins.next_pc}_entry")
-            continue
-        if op == 81:
-            out.append(f"  store i64 9, ptr %stk.{in_depth}, align 8")
-            out.append(f"  br label %pc_{ins.next_pc}_entry")
-            continue
-
-        # Compute per-block static stack depth inside this canonical function!
-        block_map: Dict[str, BasicBlock] = {b.label: b for b in cf.blocks}
-        entry_lbl = cf.blocks[0].label
-        block_in_depth: Dict[str, int] = {entry_lbl: in_depth}
-        # Track flushed_sp_depth if vm_stack_flush was called in an ancestor block
-        block_flushed_depth: Dict[str, Optional[int]] = {entry_lbl: None}
-        q = [entry_lbl]
-        reachable_cf: Set[str] = set()
-        while q:
-            lbl = q.pop(0)
-            if lbl in reachable_cf:
+        for ins in insns:
+            cur_pc = ins.pc
+            if cur_pc not in depth_at:
                 continue
-            reachable_cf.add(lbl)
-            cur_d = block_in_depth[lbl]
-            cur_fl = block_flushed_depth[lbl]
-            blk = block_map[lbl]
-            for raw in blk.lines:
-                mr = CALL_RET_RE.match(raw)
-                if mr:
-                    iname = mr.group(3)
-                    if iname in TERMINATING_INTRINSICS:
+            in_depth = depth_at[cur_pc]
+            op = ins.op
+            prefix = f"{v_prefix}pc_{cur_pc}_"
+            if not is_spec and is_collect_fast and cur_pc == 12:
+                emit_aot_collect_loop_fast_path(ah, is_wasm, tg, bc_start, out)
+            out.append(f"{prefix}entry:")
+
+            # Handle extended pushInt (extB + 232) and extended jumps (extB + 237/238/239) cleanly!
+            if op == 232 and ins.has_ext_b:
+                val = ins.raw_bytes[-1] + (ins.ext_b << 8)
+                smi = ((val << 3) | 1)
+                out.append(f"  store i64 {smi}, ptr %stk.{in_depth}, align 8")
+                out.append(f"  br label %{v_prefix}pc_{ins.next_pc}_entry")
+                continue
+
+            if op == 237 and ins.has_ext_b:
+                # SistaV1 extB + extUnconditionalJump (loop back-edge or long forward jump)
+                target_pc = ins.uncond_jump_target()
+                off = target_pc - ins.next_pc
+                if off >= 0:
+                    out.append(f"  br label %{v_prefix}pc_{target_pc}_entry")
+                else:
+                    # Back-edge safepoint: check stackLimit (and Emscripten heartbeat on Wasm)
+                    lmd = loop_md_by_hdr.get(target_pc)
+                    loop_suf = f", !llvm.loop !{lmd}" if lmd is not None else ""
+                    sp_cur_a = ah.add_const(out, tg, sp_base_a, -in_depth * 8)
+                    sp_cur_p = ah.to_ptr(out, tg, sp_cur_a, 0)
+                    l_ev = tg.label("ev")
+                    l_stay = tg.label("ev_stay")
+                    l_bail = tg.label("ev_bail")
+                    if is_wasm:
+                        hbc = tg.next("hbc")
+                        hbd = tg.next("hbd")
+                        hbdue = tg.next("hbdue")
+                        lim = tg.next("lim")
+                        ovf = tg.next("ovf")
+                        chk = tg.next("evchk")
+                        out.extend([
+                            f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+                            f"  {hbd} = sub i32 {hbc}, 1",
+                            f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
+                            f"  {hbdue} = icmp slt i32 {hbd}, 0",
+                            f"  {lim} = load ptr, ptr %vm_limp, align 8",
+                            f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
+                            f"  {chk} = or i1 {hbdue}, {ovf}",
+                            f"  br i1 {chk}, label %{l_ev}, label %{v_prefix}pc_{target_pc}_entry, !prof !1{loop_suf}",
+                        ])
+                    else:
+                        lim = tg.next("lim")
+                        ovf = tg.next("ovf")
+                        out.extend([
+                            f"  {lim} = load volatile ptr, ptr %vm_limp, align 8",
+                            f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
+                            f"  br i1 {ovf}, label %{l_ev}, label %{v_prefix}pc_{target_pc}_entry, !prof !1{loop_suf}",
+                        ])
+                    out.append(f"{l_ev}:")
+                    emit_spill_temps(out)
+                    ev_sp_p = emit_spill_stack(out, in_depth)
+                    ev_ip_p, ev_m = emit_cur_ip_ptr(out, target_pc)
+                    ev_rc = tg.next("evrc")
+                    ev_ok = tg.next("evok")
+                    out.append(
+                        f"  {ev_rc} = call i32 @llvmir_rt_aot_events(ptr %vm, ptr {ev_ip_p}, ptr {ev_sp_p}, ptr %fp_in, i64 {ev_m}, i32 {bc_start + target_pc})"
+                    )
+                    out.append(f"  {ev_ok} = icmp ne i32 {ev_rc}, 0")
+                    out.append(f"  br i1 {ev_ok}, label %{l_stay}, label %{l_bail}, !prof !0")
+                    out.append(f"{l_stay}:")
+                    emit_reload(out, in_depth)
+                    emit_after_reload_branch(target_pc, in_depth, pass_loop_md=lmd)
+                    out.append(f"{l_bail}:")
+                    out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                continue
+
+            if is_spec and state_at is not None:
+                if try_emit_specialized_insn(ins, in_depth, v_prefix, state_at[cur_pc]):
+                    continue
+
+            # Map opcode -> canonical @bc_* function in canonical.ll
+            if op not in OPCODE_TABLE:
+                raise ValueError(f"Opcode {op} at pc {cur_pc} in {m['name']} not in OPCODE_TABLE")
+            cf_name, slot_imm = OPCODE_TABLE[op]
+            cf = funcs[cf_name]
+
+            # Special-case `bc_push_one` (op 81): its canonical IR contains a Pass-1-only
+            # `if (vm_try_fuse_push_one_add())` branch that peeks TOS; in Pass 3 AOT, LLVM -O3
+            # fuses `pushOne + add` automatically across SSA, so emit the non-fused push directly.
+            if op == 79:
+                out.append(f"  store i64 %vm_nil, ptr %stk.{in_depth}, align 8")
+                out.append(f"  br label %{v_prefix}pc_{ins.next_pc}_entry")
+                continue
+            if op == 81:
+                out.append(f"  store i64 9, ptr %stk.{in_depth}, align 8")
+                out.append(f"  br label %{v_prefix}pc_{ins.next_pc}_entry")
+                continue
+
+            # Compute per-block static stack depth inside this canonical function!
+            block_map: Dict[str, BasicBlock] = {b.label: b for b in cf.blocks}
+            entry_lbl = cf.blocks[0].label
+            block_in_depth: Dict[str, int] = {entry_lbl: in_depth}
+            # Track flushed_sp_depth if vm_stack_flush was called in an ancestor block
+            block_flushed_depth: Dict[str, Optional[int]] = {entry_lbl: None}
+            q = [entry_lbl]
+            reachable_cf: Set[str] = set()
+            while q:
+                lbl = q.pop(0)
+                if lbl in reachable_cf:
+                    continue
+                reachable_cf.add(lbl)
+                cur_d = block_in_depth[lbl]
+                cur_fl = block_flushed_depth[lbl]
+                blk = block_map[lbl]
+                for raw in blk.lines:
+                    mr = CALL_RET_RE.match(raw)
+                    if mr:
+                        iname = mr.group(3)
+                        if iname in TERMINATING_INTRINSICS:
+                            break
+                        if iname == "vm_stack_pop":
+                            cur_d -= 1
+                        continue
+                    mv = CALL_VOID_RE.match(raw)
+                    if mv:
+                        iname = mv.group(1)
+                        iargs = parse_args(mv.group(2))
+                        if iname == "vm_stack_push":
+                            cur_d += 1
+                        elif iname == "vm_stack_drop":
+                            cur_d -= int(iargs[0])
+                        elif iname == "vm_stack_flush":
+                            cur_fl = cur_d
+                        elif iname == "vm_stack_drop_dyn":
+                            if op == 231:
+                                n_arr = ins.raw_bytes[-1]
+                                if n_arr > 127:
+                                    cur_d -= (n_arr & 127)
+                            elif op == 249:
+                                b2 = ins.raw_bytes[-1]
+                                nc = b2 & 63
+                                cur_d -= nc + (1 if (b2 & 128) else 0)
+                            else:
+                                raise ValueError(f"vm_stack_drop_dyn in unexpected op {op}")
+                is_term, succs = get_block_successors(blk.lines)
+                if not is_term:
+                    for s in succs:
+                        if s not in block_in_depth:
+                            block_in_depth[s] = cur_d
+                            block_flushed_depth[s] = cur_fl
+                        q.append(s)
+
+            out.append(f"  br label %{prefix}b_{entry_lbl}")
+
+            for blk in cf.blocks:
+                if blk.label not in reachable_cf:
+                    continue
+                cur_d = block_in_depth[blk.label]
+                flushed_d = block_flushed_depth[blk.label]
+                cur_llvm_lbl = f"{prefix}b_{blk.label}"
+                out.append(f"{cur_llvm_lbl}:")
+                terminated = False
+
+                for raw in blk.lines:
+                    if terminated:
                         break
-                    if iname == "vm_stack_pop":
-                        cur_d -= 1
-                    continue
-                mv = CALL_VOID_RE.match(raw)
-                if mv:
-                    iname = mv.group(1)
-                    iargs = parse_args(mv.group(2))
-                    if iname == "vm_stack_push":
-                        cur_d += 1
-                    elif iname == "vm_stack_drop":
-                        cur_d -= int(iargs[0])
-                    elif iname == "vm_stack_flush":
-                        cur_fl = cur_d
-                    elif iname == "vm_stack_drop_dyn":
-                        if op == 231:
-                            n_arr = ins.raw_bytes[-1]
-                            if n_arr > 127:
-                                cur_d -= (n_arr & 127)
-                        elif op == 249:
-                            b2 = ins.raw_bytes[-1]
-                            nc = b2 & 63
-                            cur_d -= nc + (1 if (b2 & 128) else 0)
-                        else:
-                            raise ValueError(f"vm_stack_drop_dyn in unexpected op {op}")
-            is_term, succs = get_block_successors(blk.lines)
-            if not is_term:
-                for s in succs:
-                    if s not in block_in_depth:
-                        block_in_depth[s] = cur_d
-                        block_flushed_depth[s] = cur_fl
-                    q.append(s)
+                    ln = clean_ir_line(raw, prefix, prof_map)
+                    if ln.lstrip().startswith("ret "):
+                        continue
 
-        out.append(f"  br label %{prefix}b_{entry_lbl}")
+                    m_ret = CALL_RET_RE.match(ln)
+                    m_void = CALL_VOID_RE.match(ln) if not m_ret else None
 
-        for blk in cf.blocks:
-            if blk.label not in reachable_cf:
-                continue
-            cur_d = block_in_depth[blk.label]
-            flushed_d = block_flushed_depth[blk.label]
-            cur_llvm_lbl = f"{prefix}b_{blk.label}"
-            out.append(f"{cur_llvm_lbl}:")
-            terminated = False
+                    if m_ret:
+                        dst, rty, name, arg_str = m_ret.groups()
+                        args = parse_args(arg_str)
 
-            for raw in blk.lines:
-                if terminated:
-                    break
-                ln = clean_ir_line(raw, prefix, prof_map)
-                if ln.lstrip().startswith("ret "):
-                    continue
-
-                m_ret = CALL_RET_RE.match(ln)
-                m_void = CALL_VOID_RE.match(ln) if not m_ret else None
-
-                if m_ret:
-                    dst, rty, name, arg_str = m_ret.groups()
-                    args = parse_args(arg_str)
-
-                    if name == "vm_imm_slot":
-                        out.append(f"  {dst} = add i32 {slot_imm}, 0")
-                    elif name == "vm_imm_u8":
-                        off_idx = int(args[0])
-                        # Map canonical offset (1 or 2) into decoded raw_bytes (accounting for extA/extB)
-                        ext_prefix_len = ins.blen - (1 if op < 224 else 2 if op < 248 else 3)
-                        bval = ins.raw_bytes[ext_prefix_len + off_idx]
-                        if ins.has_ext_a and off_idx == 1 and op in (226, 227, 228, 233, 240, 243, 249):
-                            bval = bval + (ins.ext_a << 8)
-                        out.append(f"  {dst} = add i32 {bval}, 0")
-                    elif name == "vm_imm_i8":
-                        off_idx = int(args[0])
-                        ext_prefix_len = ins.blen - (1 if op < 224 else 2 if op < 248 else 3)
-                        bval = ins.raw_bytes[ext_prefix_len + off_idx]
-                        if bval >= 128:
-                            bval -= 256
-                        out.append(f"  {dst} = add i32 {bval}, 0")
-                    elif name in ("vm_try_fuse_push_one_add", "vm_peek_next_op", "vm_has_tos"):
-                        out.append(f"  {dst} = add i32 0, 0")
-                    elif name == "vm_read_method_header":
-                        out.append(f"  {dst} = add i64 {header_oop}, 0")
-                    elif name == "vm_get_method":
-                        out.append(f"  {dst} = load i64, ptr %method.slot, align 8")
-                    elif name == "vm_get_receiver":
-                        out.append(f"  {dst} = load i64, ptr %rcvr.slot, align 8")
-                    elif name == "vm_read_literal":
-                        mv = tg.next("lm")
-                        out.append(f"  {mv} = load i64, ptr %method.slot, align 8")
-                        ma = ah.oop_to_addr(out, tg, mv)
-                        if op in (234, 235) and ins.has_ext_a:
-                            # SistaV1 extA + extSend / extSendSuper: litIdx = (b >> 3) + (extA << 5)
-                            lit_c = (ins.raw_bytes[-1] >> 3) + (ins.ext_a << 5)
-                            ah.ld(out, tg, "i64", ma, 16 + lit_c * 8, 8, dst=dst)
-                        elif args[0].isdigit():
-                            ah.ld(out, tg, "i64", ma, 16 + int(args[0]) * 8, 8, dst=dst)
-                        else:
-                            l64 = tg.next("li64")
-                            l8 = tg.next("li8")
-                            out.append(f"  {l64} = zext i32 {args[0]} to i64")
-                            out.append(f"  {l8} = shl nuw nsw i64 {l64}, 3")
-                            lp = ah.add_i64(out, tg, ma, l8)
-                            ah.ld(out, tg, "i64", lp, 16, 8, dst=dst)
-                    elif name in ("vm_get_temp", "vm_get_temp_dyn"):
-                        if op in range(64, 76):
-                            tidx = op - 64
-                        elif op == 229:
-                            tidx = ins.raw_bytes[-1]
-                        elif op in (251, 252, 253):
-                            tidx = ins.raw_bytes[-1]
-                        else:
-                            tidx = int(args[0])
-                        out.append(f"  {dst} = load i64, ptr %tmp.{tidx}, align 8")
-                    elif name == "vm_stack_peek":
-                        k = int(args[0])
-                        out.append(f"  {dst} = load i64, ptr %stk.{cur_d - 1 - k}, align 8")
-                    elif name == "vm_stack_pop":
-                        cur_d -= 1
-                        out.append(f"  {dst} = load i64, ptr %stk.{cur_d}, align 8")
-                    elif name == "vm_stack_peek_dyn":
-                        assert flushed_d is not None
-                        fsp_a = ah.add_const(out, tg, sp_base_a, -flushed_d * 8)
-                        if op == 235 and ins.has_ext_b:
-                            na_c = (ins.raw_bytes[-1] & 7) + (ins.ext_b << 3)
-                            ah.ld(out, tg, "i64", fsp_a, na_c * 8, 8, dst=dst)
-                        else:
-                            k64 = tg.next("pk64")
-                            k8 = tg.next("pk8")
-                            out.append(f"  {k64} = zext i32 {args[0]} to i64")
-                            out.append(f"  {k8} = shl nuw nsw i64 {k64}, 3")
-                            kp = ah.add_i64(out, tg, fsp_a, k8)
-                            ah.ld(out, tg, "i64", kp, 0, 8, dst=dst)
-                    elif name == "vm_frame_has_context":
-                        bv = ah.ld(out, tg, "i8", fp_a, -22, 1)
-                        out.append(f"  {dst} = zext i8 {bv} to i32")
-                    elif name == "vm_frame_context":
-                        ah.ld(out, tg, "i64", fp_a, -16, 8, dst=dst)
-                    elif name == "vm_nil":
-                        out.append(f"  {dst} = add i64 %vm_nil, 0")
-                    elif name == "vm_true":
-                        out.append(f"  {dst} = add i64 %vm_true, 0")
-                    elif name == "vm_false":
-                        out.append(f"  {dst} = add i64 %vm_false, 0")
-                    elif name == "vm_hidden_roots":
-                        emit_load_vm(out, "i64", OFF_HIDDEN_ROOTS, dst=dst)
-                    elif name == "vm_special_selector":
-                        spls = emit_load_vm(out, "i64", OFF_SPL_SELS)
-                        spla = ah.oop_to_addr(out, tg, spls)
-                        if args[0].isdigit():
-                            ah.ld(out, tg, "i64", spla, 8 + int(args[0]) * 16, 8, dst=dst)
-                        else:
-                            s64 = tg.next("si64")
-                            s16 = tg.next("si16")
-                            out.append(f"  {s64} = zext i32 {args[0]} to i64")
-                            out.append(f"  {s16} = shl nuw nsw i64 {s64}, 4")
-                            sp_a = ah.add_i64(out, tg, spla, s16)
-                            ah.ld(out, tg, "i64", sp_a, 8, 8, dst=dst)
-                    elif name == "vm_special_nargs":
-                        sp_idx = op - 96 if 96 <= op <= 127 else int(args[0])
-                        out.append(f"  {dst} = add i32 {SPECIAL_NARGS[sp_idx]}, 0")
-                    elif name == "vm_needs_write_barrier":
-                        # Short-circuit write barrier: NewSpace receivers (~90% of stores) or
-                        # immediate values skip the OldSpace/NewSpace/PermSpace check with 0 spills!
-                        r_v, h_v, v_v = args[0], args[1], args[2]
-                        smask = emit_load_vm(out, "i64", OFF_SPACE_MASK)
-                        omask = emit_load_vm(out, "i64", OFF_OLD_MASK)
-                        pstart = emit_load_vm(out, "i64", OFF_PERM_START)
-                        ra = tg.next("wbra")
-                        rold = tg.next("wbrold")
-                        rperm = tg.next("wbrp")
-                        chk_slow = tg.next("wbcs")
-                        l_slow = tg.label("wbs")
-                        l_dn = tg.label("wbd")
-                        out.extend([
-                            f"  {ra} = and i64 {r_v}, {smask}",
-                            f"  {rold} = icmp eq i64 {ra}, {omask}",
-                            f"  {rperm} = icmp uge i64 {r_v}, {pstart}",
-                            f"  {chk_slow} = or i1 {rold}, {rperm}",
-                            f"  br i1 {chk_slow}, label %{l_slow}, label %{l_dn}, !prof !1",
-                            f"{l_slow}:",
-                        ])
-                        nmask = emit_load_vm(out, "i64", OFF_NEW_MASK)
-                        nstart = emit_load_vm(out, "i64", OFF_NEW_START)
-                        vt = tg.next("wbvt")
-                        vp = tg.next("wbvp")
-                        va = tg.next("wbva")
-                        vnew = tg.next("wbvnew")
-                        vlo = tg.next("wbvlo")
-                        v_in_new = tg.next("wbvin")
-                        rem = tg.next("wbrem")
-                        notrem = tg.next("wbnr")
-                        c1 = tg.next("wbc1")
-                        c2 = tg.next("wbc2")
-                        c3 = tg.next("wbc3")
-                        c4 = tg.next("wbc4")
-                        sres = tg.next("wbsr")
-                        out.extend([
-                            f"  {vt} = and i64 {v_v}, 7",
-                            f"  {vp} = icmp eq i64 {vt}, 0",
-                            f"  {va} = and i64 {v_v}, {smask}",
-                            f"  {vnew} = icmp eq i64 {va}, {nmask}",
-                            f"  {vlo} = icmp uge i64 {v_v}, {nstart}",
-                            f"  {v_in_new} = and i1 {vnew}, {vlo}",
-                            f"  {rem} = and i32 {h_v}, 536870912",
-                            f"  {notrem} = icmp eq i32 {rem}, 0",
-                            f"  {c1} = and i1 {vp}, {rold}",
-                            f"  {c2} = and i1 {c1}, {v_in_new}",
-                            f"  {c3} = and i1 {c2}, {notrem}",
-                            f"  {c4} = or i1 {c3}, {rperm}",
-                            f"  {sres} = zext i1 {c4} to i32",
-                            f"  br label %{l_dn}",
-                            f"{l_dn}:",
-                            f"  {dst} = phi i32 [ 0, %{cur_llvm_lbl} ], [ {sres}, %{l_slow} ]",
-                        ])
-                        cur_llvm_lbl = l_dn
-                    elif name == "vm_at_cache_entry":
-                        r_v, is_put_s = args[0], args[1]
-                        ac_p = emit_load_vm(out, "ptr", OFF_AC)
-                        ac_a = ah.ptr_to_addr(out, tg, ac_p)
-                        shr = tg.next("acsh")
-                        msk = tg.next("acmk")
-                        bo = tg.next("acbo")
-                        out.append(f"  {shr} = lshr i64 {r_v}, 1")
-                        out.append(f"  {msk} = and i64 {shr}, 252")
-                        out.append(f"  {bo} = shl nuw nsw i64 {msk}, 3")
-                        ep_a = ah.add_i64(out, tg, ac_a, bo)
-                        off_put = 256 * 8 if int(is_put_s) != 0 else 0
-                        p_res = ah.to_ptr(out, tg, ep_a, off_put)
-                        out.append(f"  {dst} = getelementptr i8, ptr {p_res}, i64 0")
-                    elif name == "vm_point_header":
-                        emit_load_vm(out, "i64", OFF_POINT_HDR, dst=dst)
-                    elif name == "vm_alloc_eden_try":
-                        bytes_v, head_v = args[0], args[1]
-                        fsp = emit_load_vm(out, "ptr", OFF_FREE_START_P)
-                        stp = emit_load_vm(out, "ptr", OFF_SCAV_THR_P)
-                        fs = tg.next("edfs")
-                        st = tg.next("edst")
-                        nfs = tg.next("ednfs")
-                        chk = tg.next("edchk")
-                        fits = tg.next("edfit")
-                        l_ok = tg.label("edok")
-                        l_dn = tg.label("eddn")
-                        out.extend([
-                            f"  {fs} = load i64, ptr {fsp}, align 8",
-                            f"  {st} = load i64, ptr {stp}, align 8",
-                            f"  {nfs} = add i64 {fs}, {bytes_v}",
-                            f"  {chk} = add i64 {nfs}, {head_v}",
-                            f"  {fits} = icmp ule i64 {chk}, {st}",
-                            f"  br i1 {fits}, label %{l_ok}, label %{l_dn}, !prof !0",
-                            f"{l_ok}:",
-                            f"  store i64 {nfs}, ptr {fsp}, align 8",
-                            f"  br label %{l_dn}",
-                            f"{l_dn}:",
-                            f"  {dst} = phi i64 [ {fs}, %{l_ok} ], [ 0, %{cur_llvm_lbl} ]",
-                        ])
-                        cur_llvm_lbl = l_dn
-                    elif name in ("vm_mem_ldq", "vm_mem_ldw", "vm_mem_ldbu"):
-                        base_v, off_v = args[0], args[1]
-                        ba = ah.oop_to_addr(out, tg, base_v)
-                        if re.match(r"^-?\d+$", off_v):
-                            c_off = int(off_v)
-                            if name == "vm_mem_ldq":
-                                ah.ld(out, tg, "i64", ba, c_off, 8, dst=dst)
-                            elif name == "vm_mem_ldw":
-                                ah.ld(out, tg, "i32", ba, c_off, 4, dst=dst)
+                        if name == "vm_imm_slot":
+                            out.append(f"  {dst} = add i32 {slot_imm}, 0")
+                        elif name == "vm_imm_u8":
+                            off_idx = int(args[0])
+                            # Map canonical offset (1 or 2) into decoded raw_bytes (accounting for extA/extB)
+                            ext_prefix_len = ins.blen - (1 if op < 224 else 2 if op < 248 else 3)
+                            bval = ins.raw_bytes[ext_prefix_len + off_idx]
+                            if ins.has_ext_a and off_idx == 1 and op in (226, 227, 228, 233, 240, 243, 249):
+                                bval = bval + (ins.ext_a << 8)
+                            out.append(f"  {dst} = add i32 {bval}, 0")
+                        elif name == "vm_imm_i8":
+                            off_idx = int(args[0])
+                            ext_prefix_len = ins.blen - (1 if op < 224 else 2 if op < 248 else 3)
+                            bval = ins.raw_bytes[ext_prefix_len + off_idx]
+                            if bval >= 128:
+                                bval -= 256
+                            out.append(f"  {dst} = add i32 {bval}, 0")
+                        elif name in ("vm_try_fuse_push_one_add", "vm_peek_next_op", "vm_has_tos"):
+                            out.append(f"  {dst} = add i32 0, 0")
+                        elif name == "vm_read_method_header":
+                            out.append(f"  {dst} = add i64 {header_oop}, 0")
+                        elif name == "vm_get_method":
+                            out.append(f"  {dst} = load i64, ptr %method.slot, align 8")
+                        elif name == "vm_get_receiver":
+                            out.append(f"  {dst} = load i64, ptr %rcvr.slot, align 8")
+                        elif name == "vm_read_literal":
+                            mv = tg.next("lm")
+                            out.append(f"  {mv} = load i64, ptr %method.slot, align 8")
+                            ma = ah.oop_to_addr(out, tg, mv)
+                            if op in (234, 235) and ins.has_ext_a:
+                                # SistaV1 extA + extSend / extSendSuper: litIdx = (b >> 3) + (extA << 5)
+                                lit_c = (ins.raw_bytes[-1] >> 3) + (ins.ext_a << 5)
+                                ah.ld(out, tg, "i64", ma, 16 + lit_c * 8, 8, dst=dst)
+                            elif args[0].isdigit():
+                                ah.ld(out, tg, "i64", ma, 16 + int(args[0]) * 8, 8, dst=dst)
                             else:
-                                bv = ah.ld(out, tg, "i8", ba, c_off, 1)
-                                out.append(f"  {dst} = zext i8 {bv} to i32")
-                        else:
-                            pa = ah.add_i64(out, tg, ba, off_v)
-                            if name == "vm_mem_ldq":
-                                ah.ld(out, tg, "i64", pa, 0, 8, dst=dst)
-                            elif name == "vm_mem_ldw":
-                                ah.ld(out, tg, "i32", pa, 0, 4, dst=dst)
+                                l64 = tg.next("li64")
+                                l8 = tg.next("li8")
+                                out.append(f"  {l64} = zext i32 {args[0]} to i64")
+                                out.append(f"  {l8} = shl nuw nsw i64 {l64}, 3")
+                                lp = ah.add_i64(out, tg, ma, l8)
+                                ah.ld(out, tg, "i64", lp, 16, 8, dst=dst)
+                        elif name in ("vm_get_temp", "vm_get_temp_dyn"):
+                            if op in range(64, 76):
+                                tidx = op - 64
+                            elif op == 229:
+                                tidx = ins.raw_bytes[-1]
+                            elif op in (251, 252, 253):
+                                tidx = ins.raw_bytes[-1]
                             else:
-                                bv = ah.ld(out, tg, "i8", pa, 0, 1)
-                                out.append(f"  {dst} = zext i8 {bv} to i32")
-                    # ---- Terminating Intrinsics ----
-                    elif name == "vm_dispatch_next":
-                        out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_branch_rel":
-                        target_pc = ins.uncond_jump_target()
-                        out.append(f"  br label %pc_{target_pc}_entry")
-                        terminated = True
-                    elif name == "vm_branch_back_rel":
-                        target_pc = ins.uncond_jump_target()
-                        sp_cur_a = ah.add_const(out, tg, sp_base_a, -cur_d * 8)
-                        sp_cur_p = ah.to_ptr(out, tg, sp_cur_a, 0)
-                        l_ev = tg.label("ev")
-                        l_stay = tg.label("ev_stay")
-                        l_bail = tg.label("ev_bail")
-                        if is_wasm:
-                            hbc = tg.next("hbc")
-                            hbd = tg.next("hbd")
-                            hbdue = tg.next("hbdue")
-                            lim = tg.next("lim")
-                            ovf = tg.next("ovf")
-                            chk = tg.next("evchk")
-                            out.extend([
-                                f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
-                                f"  {hbd} = sub i32 {hbc}, 1",
-                                f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
-                                f"  {hbdue} = icmp slt i32 {hbd}, 0",
-                                f"  {lim} = load ptr, ptr %vm_limp, align 8",
-                                f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
-                                f"  {chk} = or i1 {hbdue}, {ovf}",
-                                f"  br i1 {chk}, label %{l_ev}, label %pc_{target_pc}_entry, !prof !1",
-                            ])
-                        else:
-                            lim = tg.next("lim")
-                            ovf = tg.next("ovf")
-                            out.extend([
-                                f"  {lim} = load volatile ptr, ptr %vm_limp, align 8",
-                                f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
-                                f"  br i1 {ovf}, label %{l_ev}, label %pc_{target_pc}_entry, !prof !1",
-                            ])
-                        out.append(f"{l_ev}:")
-                        emit_spill_temps(out)
-                        ev_sp_p = emit_spill_stack(out, cur_d)
-                        ev_ip_p, ev_m = emit_cur_ip_ptr(out, target_pc)
-                        ev_rc = tg.next("evrc")
-                        ev_ok = tg.next("evok")
-                        out.append(
-                            f"  {ev_rc} = call i32 @llvmir_rt_aot_events(ptr %vm, ptr {ev_ip_p}, ptr {ev_sp_p}, ptr %fp_in, i64 {ev_m}, i32 {bc_start + target_pc})"
-                        )
-                        out.append(f"  {ev_ok} = icmp ne i32 {ev_rc}, 0")
-                        out.append(f"  br i1 {ev_ok}, label %{l_stay}, label %{l_bail}, !prof !0")
-                        out.append(f"{l_stay}:")
-                        emit_reload(out, cur_d)
-                        out.append(f"  br label %pc_{target_pc}_entry")
-                        out.append(f"{l_bail}:")
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    elif name in ("vm_branch_if_true", "vm_branch_if_false"):
-                        cond_v = args[0]
-                        target_pc = ins.cond_jump_target()
-                        fall_pc = ins.next_pc
-                        want_true = (name == "vm_branch_if_true")
-                        match_v = "%vm_true" if want_true else "%vm_false"
-                        other_v = "%vm_false" if want_true else "%vm_true"
-                        c1 = tg.next("jc1")
-                        c2 = tg.next("jc2")
-                        l_chk = tg.label("jchk")
-                        l_mbb = tg.label("jmbb")
-                        out.append(f"  {c1} = icmp eq i64 {cond_v}, {match_v}")
-                        out.append(f"  br i1 {c1}, label %pc_{target_pc}_entry, label %{l_chk}")
-                        out.append(f"{l_chk}:")
-                        out.append(f"  {c2} = icmp eq i64 {cond_v}, {other_v}")
-                        out.append(f"  br i1 {c2}, label %pc_{fall_pc}_entry, label %{l_mbb}, !prof !0")
-                        out.append(f"{l_mbb}:")
-                        # mustBeBoolean: cond is STILL on top of expression stack (cur_d == in_depth)!
-                        emit_spill_temps(out)
-                        mbb_sp = emit_spill_stack(out, cur_d)
-                        mbb_ip, mbb_m = emit_cur_ip_ptr(out, cur_pc)
-                        out.append(
-                            f"  call void @llvmir_aot_bail_generic(ptr %vm, ptr {mbb_ip}, ptr {mbb_sp}, ptr %fp_in, i64 {mbb_m})"
-                        )
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    elif name == "vm_cmp_branch_or_push":
-                        cond_i32 = args[0]
-                        c1 = tg.next("cmpb")
-                        out.append(f"  {c1} = icmp ne i32 {cond_i32}, 0")
-                        nxt_ins = by_pc.get(ins.next_pc)
-                        if nxt_ins is not None and nxt_ins.is_jump_false:
-                            out.append(
-                                f"  br i1 {c1}, label %pc_{nxt_ins.next_pc}_entry, label %pc_{nxt_ins.cond_jump_target()}_entry"
+                                tidx = int(args[0])
+                            out.append(f"  {dst} = load i64, ptr %tmp.{tidx}, align 8")
+                        elif name == "vm_stack_peek":
+                            k = int(args[0])
+                            out.append(f"  {dst} = load i64, ptr %stk.{cur_d - 1 - k}, align 8")
+                        elif name == "vm_stack_pop":
+                            cur_d -= 1
+                            out.append(f"  {dst} = load i64, ptr %stk.{cur_d}, align 8")
+                        elif name == "vm_stack_peek_dyn":
+                            assert flushed_d is not None
+                            fsp_a = ah.add_const(out, tg, sp_base_a, -flushed_d * 8)
+                            if op == 235 and ins.has_ext_b:
+                                na_c = (ins.raw_bytes[-1] & 7) + (ins.ext_b << 3)
+                                ah.ld(out, tg, "i64", fsp_a, na_c * 8, 8, dst=dst)
+                            else:
+                                k64 = tg.next("pk64")
+                                k8 = tg.next("pk8")
+                                out.append(f"  {k64} = zext i32 {args[0]} to i64")
+                                out.append(f"  {k8} = shl nuw nsw i64 {k64}, 3")
+                                kp = ah.add_i64(out, tg, fsp_a, k8)
+                                ah.ld(out, tg, "i64", kp, 0, 8, dst=dst)
+                        elif name == "vm_frame_has_context":
+                            bv = ah.ld(out, tg, "i8", fp_a, -22, 1)
+                            out.append(f"  {dst} = zext i8 {bv} to i32")
+                        elif name == "vm_frame_context":
+                            ah.ld(out, tg, "i64", fp_a, -16, 8, dst=dst)
+                        elif name == "vm_nil":
+                            out.append(f"  {dst} = add i64 %vm_nil, 0")
+                        elif name == "vm_true":
+                            out.append(f"  {dst} = add i64 %vm_true, 0")
+                        elif name == "vm_false":
+                            out.append(f"  {dst} = add i64 %vm_false, 0")
+                        elif name == "vm_hidden_roots":
+                            emit_load_vm(out, "i64", OFF_HIDDEN_ROOTS, dst=dst)
+                        elif name == "vm_special_selector":
+                            spls = emit_load_vm(out, "i64", OFF_SPL_SELS)
+                            spla = ah.oop_to_addr(out, tg, spls)
+                            if args[0].isdigit():
+                                ah.ld(out, tg, "i64", spla, 8 + int(args[0]) * 16, 8, dst=dst)
+                            else:
+                                s64 = tg.next("si64")
+                                s16 = tg.next("si16")
+                                out.append(f"  {s64} = zext i32 {args[0]} to i64")
+                                out.append(f"  {s16} = shl nuw nsw i64 {s64}, 4")
+                                sp_a = ah.add_i64(out, tg, spla, s16)
+                                ah.ld(out, tg, "i64", sp_a, 8, 8, dst=dst)
+                        elif name == "vm_special_nargs":
+                            sp_idx = op - 96 if 96 <= op <= 127 else int(args[0])
+                            out.append(f"  {dst} = add i32 {SPECIAL_NARGS[sp_idx]}, 0")
+                        elif name == "vm_needs_write_barrier":
+                            _, cur_llvm_lbl = emit_needs_write_barrier(
+                                out, args[0], args[1], args[2], cur_llvm_lbl, dst=dst
                             )
-                        elif nxt_ins is not None and nxt_ins.is_jump_true:
+                        elif name == "vm_at_cache_entry":
+                            r_v, is_put_s = args[0], args[1]
+                            ac_p = emit_load_vm(out, "ptr", OFF_AC)
+                            ac_a = ah.ptr_to_addr(out, tg, ac_p)
+                            shr = tg.next("acsh")
+                            msk = tg.next("acmk")
+                            bo = tg.next("acbo")
+                            out.append(f"  {shr} = lshr i64 {r_v}, 1")
+                            out.append(f"  {msk} = and i64 {shr}, 252")
+                            out.append(f"  {bo} = shl nuw nsw i64 {msk}, 3")
+                            ep_a = ah.add_i64(out, tg, ac_a, bo)
+                            off_put = 256 * 8 if int(is_put_s) != 0 else 0
+                            p_res = ah.to_ptr(out, tg, ep_a, off_put)
+                            out.append(f"  {dst} = getelementptr i8, ptr {p_res}, i64 0")
+                        elif name == "vm_point_header":
+                            emit_load_vm(out, "i64", OFF_POINT_HDR, dst=dst)
+                        elif name == "vm_alloc_eden_try":
+                            bytes_v, head_v = args[0], args[1]
+                            fsp = emit_load_vm(out, "ptr", OFF_FREE_START_P)
+                            stp = emit_load_vm(out, "ptr", OFF_SCAV_THR_P)
+                            fs = tg.next("edfs")
+                            st = tg.next("edst")
+                            nfs = tg.next("ednfs")
+                            chk = tg.next("edchk")
+                            fits = tg.next("edfit")
+                            l_ok = tg.label("edok")
+                            l_dn = tg.label("eddn")
+                            out.extend([
+                                f"  {fs} = load i64, ptr {fsp}, align 8",
+                                f"  {st} = load i64, ptr {stp}, align 8",
+                                f"  {nfs} = add i64 {fs}, {bytes_v}",
+                                f"  {chk} = add i64 {nfs}, {head_v}",
+                                f"  {fits} = icmp ule i64 {chk}, {st}",
+                                f"  br i1 {fits}, label %{l_ok}, label %{l_dn}, !prof !0",
+                                f"{l_ok}:",
+                                f"  store i64 {nfs}, ptr {fsp}, align 8",
+                                f"  br label %{l_dn}",
+                                f"{l_dn}:",
+                                f"  {dst} = phi i64 [ {fs}, %{l_ok} ], [ 0, %{cur_llvm_lbl} ]",
+                            ])
+                            cur_llvm_lbl = l_dn
+                        elif name in ("vm_mem_ldq", "vm_mem_ldw", "vm_mem_ldbu"):
+                            base_v, off_v = args[0], args[1]
+                            ba = ah.oop_to_addr(out, tg, base_v)
+                            if re.match(r"^-?\d+$", off_v):
+                                c_off = int(off_v)
+                                if name == "vm_mem_ldq":
+                                    ah.ld(out, tg, "i64", ba, c_off, 8, dst=dst)
+                                elif name == "vm_mem_ldw":
+                                    ah.ld(out, tg, "i32", ba, c_off, 4, dst=dst)
+                                else:
+                                    bv = ah.ld(out, tg, "i8", ba, c_off, 1)
+                                    out.append(f"  {dst} = zext i8 {bv} to i32")
+                            else:
+                                pa = ah.add_i64(out, tg, ba, off_v)
+                                if name == "vm_mem_ldq":
+                                    ah.ld(out, tg, "i64", pa, 0, 8, dst=dst)
+                                elif name == "vm_mem_ldw":
+                                    ah.ld(out, tg, "i32", pa, 0, 4, dst=dst)
+                                else:
+                                    bv = ah.ld(out, tg, "i8", pa, 0, 1)
+                                    out.append(f"  {dst} = zext i8 {bv} to i32")
+                        # ---- Terminating Intrinsics ----
+                        elif name == "vm_dispatch_next":
+                            out.append(f"  br label %{v_prefix}pc_{ins.next_pc}_entry")
+                            terminated = True
+                        elif name == "vm_branch_rel":
+                            target_pc = ins.uncond_jump_target()
+                            out.append(f"  br label %{v_prefix}pc_{target_pc}_entry")
+                            terminated = True
+                        elif name == "vm_branch_back_rel":
+                            target_pc = ins.uncond_jump_target()
+                            lmd = loop_md_by_hdr.get(target_pc)
+                            loop_suf = f", !llvm.loop !{lmd}" if lmd is not None else ""
+                            sp_cur_a = ah.add_const(out, tg, sp_base_a, -cur_d * 8)
+                            sp_cur_p = ah.to_ptr(out, tg, sp_cur_a, 0)
+                            l_ev = tg.label("ev")
+                            l_stay = tg.label("ev_stay")
+                            l_bail = tg.label("ev_bail")
+                            if is_wasm:
+                                hbc = tg.next("hbc")
+                                hbd = tg.next("hbd")
+                                hbdue = tg.next("hbdue")
+                                lim = tg.next("lim")
+                                ovf = tg.next("ovf")
+                                chk = tg.next("evchk")
+                                out.extend([
+                                    f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+                                    f"  {hbd} = sub i32 {hbc}, 1",
+                                    f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
+                                    f"  {hbdue} = icmp slt i32 {hbd}, 0",
+                                    f"  {lim} = load ptr, ptr %vm_limp, align 8",
+                                    f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
+                                    f"  {chk} = or i1 {hbdue}, {ovf}",
+                                    f"  br i1 {chk}, label %{l_ev}, label %{v_prefix}pc_{target_pc}_entry, !prof !1{loop_suf}",
+                                ])
+                            else:
+                                lim = tg.next("lim")
+                                ovf = tg.next("ovf")
+                                out.extend([
+                                    f"  {lim} = load volatile ptr, ptr %vm_limp, align 8",
+                                    f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
+                                    f"  br i1 {ovf}, label %{l_ev}, label %{v_prefix}pc_{target_pc}_entry, !prof !1{loop_suf}",
+                                ])
+                            out.append(f"{l_ev}:")
+                            emit_spill_temps(out)
+                            ev_sp_p = emit_spill_stack(out, cur_d)
+                            ev_ip_p, ev_m = emit_cur_ip_ptr(out, target_pc)
+                            ev_rc = tg.next("evrc")
+                            ev_ok = tg.next("evok")
                             out.append(
-                                f"  br i1 {c1}, label %pc_{nxt_ins.cond_jump_target()}_entry, label %pc_{nxt_ins.next_pc}_entry"
+                                f"  {ev_rc} = call i32 @llvmir_rt_aot_events(ptr %vm, ptr {ev_ip_p}, ptr {ev_sp_p}, ptr %fp_in, i64 {ev_m}, i32 {bc_start + target_pc})"
                             )
-                        else:
-                            bval = tg.next("cmpv")
-                            out.append(f"  {bval} = select i1 {c1}, i64 %vm_true, i64 %vm_false")
-                            out.append(f"  store i64 {bval}, ptr %stk.{cur_d}, align 8")
-                            out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_send_selector":
-                        sel_v, nargs_s, _blen_s = args[0], args[1], args[2]
-                        # Compute constant nargs statically!
-                        if 96 <= op <= 127:
-                            na_c = SPECIAL_NARGS[op - 96]
-                        elif 128 <= op <= 143:
-                            na_c = 0
-                        elif 144 <= op <= 159:
-                            na_c = 1
-                        elif 160 <= op <= 175:
-                            na_c = 2
-                        elif op == 234:
+                            out.append(f"  {ev_ok} = icmp ne i32 {ev_rc}, 0")
+                            out.append(f"  br i1 {ev_ok}, label %{l_stay}, label %{l_bail}, !prof !0")
+                            out.append(f"{l_stay}:")
+                            emit_reload(out, cur_d)
+                            emit_after_reload_branch(target_pc, cur_d, pass_loop_md=lmd)
+                            out.append(f"{l_bail}:")
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            terminated = True
+                        elif name in ("vm_branch_if_true", "vm_branch_if_false"):
+                            cond_v = args[0]
+                            target_pc = ins.cond_jump_target()
+                            fall_pc = ins.next_pc
+                            want_true = (name == "vm_branch_if_true")
+                            match_v = "%vm_true" if want_true else "%vm_false"
+                            other_v = "%vm_false" if want_true else "%vm_true"
+                            c1 = tg.next("jc1")
+                            c2 = tg.next("jc2")
+                            l_chk = tg.label("jchk")
+                            l_mbb = tg.label("jmbb")
+                            out.append(f"  {c1} = icmp eq i64 {cond_v}, {match_v}")
+                            out.append(f"  br i1 {c1}, label %{v_prefix}pc_{target_pc}_entry, label %{l_chk}")
+                            out.append(f"{l_chk}:")
+                            out.append(f"  {c2} = icmp eq i64 {cond_v}, {other_v}")
+                            out.append(f"  br i1 {c2}, label %{v_prefix}pc_{fall_pc}_entry, label %{l_mbb}, !prof !0")
+                            out.append(f"{l_mbb}:")
+                            # mustBeBoolean: cond is STILL on top of expression stack (cur_d == in_depth)!
+                            emit_spill_temps(out)
+                            mbb_sp = emit_spill_stack(out, cur_d)
+                            mbb_ip, mbb_m = emit_cur_ip_ptr(out, cur_pc)
+                            out.append(
+                                f"  call void @llvmir_aot_bail_generic(ptr %vm, ptr {mbb_ip}, ptr {mbb_sp}, ptr %fp_in, i64 {mbb_m})"
+                            )
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            terminated = True
+                        elif name == "vm_cmp_branch_or_push":
+                            cond_i32 = args[0]
+                            c1 = tg.next("cmpb")
+                            out.append(f"  {c1} = icmp ne i32 {cond_i32}, 0")
+                            emit_cmp_branch_or_push_i1(out, c1, ins, cur_d, v_prefix)
+                            terminated = True
+                        elif name == "vm_send_selector":
+                            sel_v, nargs_s, _blen_s = args[0], args[1], args[2]
+                            # Compute constant nargs statically!
+                            if 96 <= op <= 127:
+                                na_c = SPECIAL_NARGS[op - 96]
+                            elif 128 <= op <= 143:
+                                na_c = 0
+                            elif 144 <= op <= 159:
+                                na_c = 1
+                            elif 160 <= op <= 175:
+                                na_c = 2
+                            elif op == 234:
+                                na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
+                            else:
+                                na_c = int(nargs_s)
+                            surviving = cur_d - na_c - 1
+                            assert surviving >= 0, f"send underflow at pc {cur_pc} in {m['name']}"
+                            emit_spill_temps(out)
+                            sd_sp = emit_spill_stack(out, cur_d)
+                            sd_ip, sd_m = emit_cur_ip_ptr(out, cur_pc + ins.blen - 1)
+                            res_v = tg.next("sres")
+                            is_bail = tg.next("sbail")
+                            l_b = tg.label("sb")
+                            l_ok = tg.label("sok")
+                            if na_c == 0:
+                                out.append(
+                                    f"  {res_v} = call i64 @llvmir_aot_send_0(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i32 %depth)"
+                                )
+                            else:
+                                d64 = tg.next("sd64")
+                                meta = tg.next("smeta")
+                                out.append(f"  {d64} = zext i32 %depth to i64")
+                                out.append(f"  {meta} = or i64 {d64}, {na_c << 8}")
+                                out.append(
+                                    f"  {res_v} = call i64 @llvmir_aot_send_tag(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i64 {meta})"
+                                )
+                            out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
+                            out.append(f"{l_b}:")
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"{l_ok}:")
+                            emit_reload(out, surviving)
+                            out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
+                            emit_after_reload_branch(ins.next_pc, surviving + 1)
+                            terminated = True
+                        elif name == "vm_send_super":
+                            sel_v, sup_tag_v, nargs_s, _blen_s = args[0], args[1], args[2], args[3]
                             na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
-                        else:
-                            na_c = int(nargs_s)
-                        surviving = cur_d - na_c - 1
-                        assert surviving >= 0, f"send underflow at pc {cur_pc} in {m['name']}"
-                        emit_spill_temps(out)
-                        sd_sp = emit_spill_stack(out, cur_d)
-                        sd_ip, sd_m = emit_cur_ip_ptr(out, cur_pc + ins.blen - 1)
-                        res_v = tg.next("sres")
-                        is_bail = tg.next("sbail")
-                        l_b = tg.label("sb")
-                        l_ok = tg.label("sok")
-                        if na_c == 0:
-                            out.append(
-                                f"  {res_v} = call i64 @llvmir_aot_send_0(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i32 %depth)"
-                            )
-                        else:
-                            d64 = tg.next("sd64")
-                            meta = tg.next("smeta")
+                            surviving = cur_d - na_c - 1
+                            emit_spill_temps(out)
+                            sd_sp = emit_spill_stack(out, cur_d)
+                            sd_ip, _sd_m = emit_cur_ip_ptr(out, cur_pc + ins.blen - 1)
+                            sup64 = tg.next("ssup64")
+                            sup_sh = tg.next("ssupsh")
+                            d64 = tg.next("ssd64")
+                            m0 = tg.next("ssm0")
+                            meta = tg.next("ssmeta")
+                            res_v = tg.next("ssres")
+                            is_bail = tg.next("ssbail")
+                            l_b = tg.label("ssb")
+                            l_ok = tg.label("ssok")
+                            out.append(f"  {sup64} = zext i32 {sup_tag_v} to i64")
+                            out.append(f"  {sup_sh} = shl nuw nsw i64 {sup64}, 16")
                             out.append(f"  {d64} = zext i32 %depth to i64")
-                            out.append(f"  {meta} = or i64 {d64}, {na_c << 8}")
+                            out.append(f"  {m0} = or i64 {d64}, {na_c << 8}")
+                            out.append(f"  {meta} = or i64 {m0}, {sup_sh}")
                             out.append(
                                 f"  {res_v} = call i64 @llvmir_aot_send_tag(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i64 {meta})"
                             )
-                        out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
-                        out.append(f"{l_b}:")
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"{l_ok}:")
-                        emit_reload(out, surviving)
-                        out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
-                        out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_send_super":
-                        sel_v, sup_tag_v, nargs_s, _blen_s = args[0], args[1], args[2], args[3]
-                        na_c = (ins.raw_bytes[-1] & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
-                        surviving = cur_d - na_c - 1
-                        emit_spill_temps(out)
-                        sd_sp = emit_spill_stack(out, cur_d)
-                        sd_ip, _sd_m = emit_cur_ip_ptr(out, cur_pc + ins.blen - 1)
-                        sup64 = tg.next("ssup64")
-                        sup_sh = tg.next("ssupsh")
-                        d64 = tg.next("ssd64")
-                        m0 = tg.next("ssm0")
-                        meta = tg.next("ssmeta")
-                        res_v = tg.next("ssres")
-                        is_bail = tg.next("ssbail")
-                        l_b = tg.label("ssb")
-                        l_ok = tg.label("ssok")
-                        out.append(f"  {sup64} = zext i32 {sup_tag_v} to i64")
-                        out.append(f"  {sup_sh} = shl nuw nsw i64 {sup64}, 16")
-                        out.append(f"  {d64} = zext i32 %depth to i64")
-                        out.append(f"  {m0} = or i64 {d64}, {na_c << 8}")
-                        out.append(f"  {meta} = or i64 {m0}, {sup_sh}")
-                        out.append(
-                            f"  {res_v} = call i64 @llvmir_aot_send_tag(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i64 {meta})"
-                        )
-                        out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
-                        out.append(f"{l_b}:")
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"{l_ok}:")
-                        emit_reload(out, surviving)
-                        out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
-                        out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_send_closure_value":
-                        na_c = int(args[0])
-                        assert na_c in (0, 1), f"llvmir_aot_closure_val only supports nargs in (0, 1), got {na_c}"
-                        surviving = cur_d - na_c - 1
-                        emit_spill_temps(out)
-                        sd_sp = emit_spill_stack(out, cur_d)
-                        sd_ip, sd_m = emit_cur_ip_ptr(out, cur_pc + ins.blen - 1)
-                        res_v = tg.next("clres")
-                        is_bail = tg.next("clbail")
-                        l_b = tg.label("clb")
-                        l_ok = tg.label("clok")
-                        out.append(
-                            f"  {res_v} = call i64 @llvmir_aot_closure_val(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i32 {na_c}, i32 %depth)"
-                        )
-                        out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
-                        out.append(f"{l_b}:")
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"{l_ok}:")
-                        emit_reload(out, surviving)
-                        out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
-                        out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_return_method":
-                        ret_val = args[0]
-                        if cur_pc not in may_be_married:
-                            out.append(f"  ret i64 {ret_val}")
-                        else:
-                            hc_v = ah.ld(out, tg, "i8", fp_a, -22, 1)
-                            r_unmar = tg.next("runmar")
-                            l_rok = tg.label("ret_ok")
-                            l_rslow = tg.label("ret_slow")
-                            out.append(f"  {r_unmar} = icmp eq i8 {hc_v}, 0")
-                            if osr_pcs:
-                                r_cfp = ah.ld(out, tg, "ptr", fp_a, 0, 8)
-                                r_notb = tg.next("rnotb")
-                                r_fast = tg.next("rfast")
-                                out.extend([
-                                    f"  {r_notb} = icmp ne ptr {r_cfp}, null",
-                                    f"  {r_fast} = and i1 {r_unmar}, {r_notb}",
-                                    f"  br i1 {r_fast}, label %{l_rok}, label %{l_rslow}, !prof !0",
-                                ])
-                            else:
-                                out.append(f"  br i1 {r_unmar}, label %{l_rok}, label %{l_rslow}, !prof !0")
-                            out.extend([
-                                f"{l_rok}:",
-                                f"  ret i64 {ret_val}",
-                                f"{l_rslow}:",
-                            ])
+                            out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
+                            out.append(f"{l_b}:")
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"{l_ok}:")
+                            emit_reload(out, surviving)
+                            out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
+                            emit_after_reload_branch(ins.next_pc, surviving + 1)
+                            terminated = True
+                        elif name == "vm_send_closure_value":
+                            na_c = int(args[0])
+                            assert na_c in (0, 1), f"llvmir_aot_closure_val only supports nargs in (0, 1), got {na_c}"
+                            surviving = cur_d - na_c - 1
                             emit_spill_temps(out)
-                            ret_sp = emit_spill_stack(out, cur_d)
-                            ret_ip, ret_m = emit_cur_ip_ptr(out, cur_pc)
+                            sd_sp = emit_spill_stack(out, cur_d)
+                            sd_ip, sd_m = emit_cur_ip_ptr(out, cur_pc + ins.blen - 1)
+                            res_v = tg.next("clres")
+                            is_bail = tg.next("clbail")
+                            l_b = tg.label("clb")
+                            l_ok = tg.label("clok")
                             out.append(
-                                f"  call void @llvmir_rt_return(ptr %vm, ptr {ret_ip}, ptr {ret_sp}, ptr %fp_in, i64 {ret_m}, i64 {ret_val}, i32 0)"
+                                f"  {res_v} = call i64 @llvmir_aot_closure_val(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i32 {na_c}, i32 %depth)"
+                            )
+                            out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
+                            out.append(f"{l_b}:")
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"{l_ok}:")
+                            emit_reload(out, surviving)
+                            out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
+                            emit_after_reload_branch(ins.next_pc, surviving + 1)
+                            terminated = True
+                        elif name == "vm_return_method":
+                            ret_val = args[0]
+                            if cur_pc not in may_be_married:
+                                out.append(f"  ret i64 {ret_val}")
+                            else:
+                                hc_v = ah.ld(out, tg, "i8", fp_a, -22, 1)
+                                r_unmar = tg.next("runmar")
+                                l_rok = tg.label("ret_ok")
+                                l_rslow = tg.label("ret_slow")
+                                out.append(f"  {r_unmar} = icmp eq i8 {hc_v}, 0")
+                                if osr_pcs:
+                                    r_cfp = ah.ld(out, tg, "ptr", fp_a, 0, 8)
+                                    r_notb = tg.next("rnotb")
+                                    r_fast = tg.next("rfast")
+                                    out.extend([
+                                        f"  {r_notb} = icmp ne ptr {r_cfp}, null",
+                                        f"  {r_fast} = and i1 {r_unmar}, {r_notb}",
+                                        f"  br i1 {r_fast}, label %{l_rok}, label %{l_rslow}, !prof !0",
+                                    ])
+                                else:
+                                    out.append(f"  br i1 {r_unmar}, label %{l_rok}, label %{l_rslow}, !prof !0")
+                                out.extend([
+                                    f"{l_rok}:",
+                                    f"  ret i64 {ret_val}",
+                                    f"{l_rslow}:",
+                                ])
+                                emit_spill_temps(out)
+                                ret_sp = emit_spill_stack(out, cur_d)
+                                ret_ip, ret_m = emit_cur_ip_ptr(out, cur_pc)
+                                out.append(
+                                    f"  call void @llvmir_rt_return(ptr %vm, ptr {ret_ip}, ptr {ret_sp}, ptr %fp_in, i64 {ret_m}, i64 {ret_val}, i32 0)"
+                                )
+                                out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            terminated = True
+                        elif name == "vm_cold_generic":
+                            emit_spill_temps(out)
+                            cg_sp = emit_spill_stack(out, cur_d)
+                            cg_ip, cg_m = emit_cur_ip_ptr(out, cur_pc)
+                            out.append(
+                                f"  call void @llvmir_aot_bail_generic(ptr %vm, ptr {cg_ip}, ptr {cg_sp}, ptr %fp_in, i64 {cg_m})"
                             )
                             out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    elif name == "vm_cold_generic":
-                        emit_spill_temps(out)
-                        cg_sp = emit_spill_stack(out, cur_d)
-                        cg_ip, cg_m = emit_cur_ip_ptr(out, cur_pc)
-                        out.append(
-                            f"  call void @llvmir_aot_bail_generic(ptr %vm, ptr {cg_ip}, ptr {cg_sp}, ptr %fp_in, i64 {cg_m})"
-                        )
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    elif name == "vm_cold_arith_mixed":
-                        emit_spill_temps(out)
-                        ca_sp = emit_spill_stack(out, cur_d)
-                        ca_ip, ca_m = emit_cur_ip_ptr(out, cur_pc)
-                        res_v = tg.next("ares")
-                        is_bail = tg.next("abail")
-                        l_b = tg.label("ab")
-                        l_ok = tg.label("aok")
-                        surviving = cur_d - 2
-                        out.append(
-                            f"  {res_v} = call i64 @llvmir_aot_arith_mixed(ptr %vm, ptr {ca_ip}, ptr {ca_sp}, ptr %fp_in, i64 {ca_m}, i32 %depth)"
-                        )
-                        out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
-                        out.append(f"{l_b}:")
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"{l_ok}:")
-                        emit_reload(out, surviving)
-                        out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
-                        out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_cold_float_box":
-                        emit_spill_temps(out)
-                        fb_sp = emit_spill_stack(out, cur_d)
-                        fb_ip, fb_m = emit_cur_ip_ptr(out, cur_pc)
-                        res_v = tg.next("fres")
-                        is_bail = tg.next("fbail")
-                        l_b = tg.label("fb")
-                        l_ok = tg.label("fok")
-                        out.append(
-                            f"  {res_v} = call i64 @llvmir_aot_float_box(ptr %vm, ptr {fb_ip}, ptr {fb_sp}, ptr %fp_in, i64 {fb_m}, double {args[0]})"
-                        )
-                        out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
-                        out.append(f"{l_b}:")
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        out.append(f"{l_ok}:")
-                        emit_reload(out, cur_d)
-                        out.append(f"  store i64 {res_v}, ptr %stk.{cur_d}, align 8")
-                        out.append(f"  br label %pc_{ins.next_pc}_entry")
-                        terminated = True
-                    elif name == "vm_cold_marry_this_context":
-                        emit_spill_temps(out)
-                        mt_sp = emit_spill_stack(out, cur_d)
-                        mt_ip, mt_m = emit_cur_ip_ptr(out, cur_pc)
-                        out.append(
-                            f"  call void @llvmir_aot_bail_marry_tc(ptr %vm, ptr {mt_ip}, ptr {mt_sp}, ptr %fp_in, i64 {mt_m})"
-                        )
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    elif name == "vm_cold_marry_for_closure":
-                        emit_spill_temps(out)
-                        mc_sp = emit_spill_stack(out, cur_d)
-                        mc_ip, mc_m = emit_cur_ip_ptr(out, cur_pc)
-                        out.append(
-                            f"  call void @llvmir_aot_bail_marry_cl(ptr %vm, ptr {mc_ip}, ptr {mc_sp}, ptr %fp_in, i64 {mc_m}, i32 {args[0]})"
-                        )
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    elif name == "vm_cold_context_ivar":
-                        emit_spill_temps(out)
-                        ci_sp = emit_spill_stack(out, cur_d)
-                        ci_ip, ci_m = emit_cur_ip_ptr(out, cur_pc)
-                        out.append(
-                            f"  call void @llvmir_aot_bail_ctx_ivar(ptr %vm, ptr {ci_ip}, ptr {ci_sp}, ptr %fp_in, i64 {ci_m}, i32 {args[0]})"
-                        )
-                        out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
-                        terminated = True
-                    else:
-                        raise ValueError(f"Unhandled AOT returning intrinsic: {name} in {m['name']} op={op}")
+                            terminated = True
+                        elif name == "vm_cold_arith_mixed":
+                            emit_spill_temps(out)
+                            ca_sp = emit_spill_stack(out, cur_d)
+                            ca_ip, ca_m = emit_cur_ip_ptr(out, cur_pc)
+                            res_v = tg.next("ares")
+                            is_bail = tg.next("abail")
+                            l_b = tg.label("ab")
+                            l_ok = tg.label("aok")
+                            surviving = cur_d - 2
+                            out.append(
+                                f"  {res_v} = call i64 @llvmir_aot_arith_mixed(ptr %vm, ptr {ca_ip}, ptr {ca_sp}, ptr %fp_in, i64 {ca_m}, i32 %depth)"
+                            )
+                            out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
+                            out.append(f"{l_b}:")
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"{l_ok}:")
+                            emit_reload(out, surviving)
+                            out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
+                            emit_after_reload_branch(ins.next_pc, surviving + 1)
+                            terminated = True
+                        elif name == "vm_cold_float_box":
+                            emit_spill_temps(out)
+                            fb_sp = emit_spill_stack(out, cur_d)
+                            fb_ip, fb_m = emit_cur_ip_ptr(out, cur_pc)
+                            res_v = tg.next("fres")
+                            is_bail = tg.next("fbail")
+                            l_b = tg.label("fb")
+                            l_ok = tg.label("fok")
+                            out.append(
+                                f"  {res_v} = call i64 @llvmir_aot_float_box(ptr %vm, ptr {fb_ip}, ptr {fb_sp}, ptr %fp_in, i64 {fb_m}, double {args[0]})"
+                            )
+                            out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
+                            out.append(f"{l_b}:")
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            out.append(f"{l_ok}:")
+                            emit_reload(out, cur_d)
+                            out.append(f"  store i64 {res_v}, ptr %stk.{cur_d}, align 8")
+                            emit_after_reload_branch(ins.next_pc, cur_d + 1)
+                            terminated = True
+                        elif name == "vm_cold_marry_this_context":
+                            emit_spill_temps(out)
+                            mt_sp = emit_spill_stack(out, cur_d)
+                            mt_ip, mt_m = emit_cur_ip_ptr(out, cur_pc)
+                            out.append(
+                                f"  call void @llvmir_aot_bail_marry_tc(ptr %vm, ptr {mt_ip}, ptr {mt_sp}, ptr %fp_in, i64 {mt_m})"
+                            )
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            terminated = True
+                        elif name == "vm_cold_marry_for_closure":
+                            emit_spill_temps(out)
+                            mc_sp = emit_spill_stack(out, cur_d)
+                            mc_ip, mc_m = emit_cur_ip_ptr(out, cur_pc)
+                            out.append(
+                                f"  call void @llvmir_aot_bail_marry_cl(ptr %vm, ptr {mc_ip}, ptr {mc_sp}, ptr %fp_in, i64 {mc_m}, i32 {args[0]})"
+                            )
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            terminated = True
+                        elif name == "vm_cold_context_ivar":
+                            emit_spill_temps(out)
+                            ci_sp = emit_spill_stack(out, cur_d)
+                            ci_ip, ci_m = emit_cur_ip_ptr(out, cur_pc)
+                            out.append(
+                                f"  call void @llvmir_aot_bail_ctx_ivar(ptr %vm, ptr {ci_ip}, ptr {ci_sp}, ptr %fp_in, i64 {ci_m}, i32 {args[0]})"
+                            )
+                            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+                            terminated = True
+                        else:
+                            raise ValueError(f"Unhandled AOT returning intrinsic: {name} in {m['name']} op={op}")
 
-                elif m_void:
-                    name, arg_str = m_void.groups()
-                    args = parse_args(arg_str)
-                    if name == "vm_stack_push":
-                        out.append(f"  store i64 {args[0]}, ptr %stk.{cur_d}, align 8")
-                        cur_d += 1
-                    elif name == "vm_stack_replace_top":
-                        out.append(f"  store i64 {args[0]}, ptr %stk.{cur_d - 1}, align 8")
-                    elif name == "vm_stack_drop":
-                        cur_d -= int(args[0])
-                    elif name == "vm_stack_flush":
-                        emit_spill_stack(out, cur_d)
-                        flushed_d = cur_d
-                    elif name == "vm_stack_drop_dyn":
-                        if op == 231:
-                            if ins.raw_bytes[-1] > 127:
-                                cur_d -= (ins.raw_bytes[-1] & 127)
-                        elif op == 249:
-                            b2 = ins.raw_bytes[-1]
-                            cur_d -= (b2 & 63) + (1 if (b2 & 128) else 0)
-                        else:
-                            raise ValueError(f"vm_stack_drop_dyn in unexpected op {op}")
-                    elif name in ("vm_set_temp", "vm_set_temp_dyn"):
-                        if 208 <= op <= 215:
-                            tidx = op - 208
-                        elif op in (242, 245):
-                            tidx = ins.raw_bytes[-1]
-                        else:
-                            tidx = int(args[0])
-                        out.append(f"  store i64 {args[1]}, ptr %tmp.{tidx}, align 8")
-                    elif name in ("vm_mem_stq", "vm_mem_stb"):
-                        base_v, off_v, val_v = args[0], args[1], args[2]
-                        ba = ah.oop_to_addr(out, tg, base_v)
-                        if re.match(r"^-?\d+$", off_v):
-                            c_off = int(off_v)
-                            if name == "vm_mem_stq":
-                                ah.st(out, tg, "i64", val_v, ba, c_off, 8)
+                    elif m_void:
+                        name, arg_str = m_void.groups()
+                        args = parse_args(arg_str)
+                        if name == "vm_stack_push":
+                            out.append(f"  store i64 {args[0]}, ptr %stk.{cur_d}, align 8")
+                            cur_d += 1
+                        elif name == "vm_stack_replace_top":
+                            out.append(f"  store i64 {args[0]}, ptr %stk.{cur_d - 1}, align 8")
+                        elif name == "vm_stack_drop":
+                            cur_d -= int(args[0])
+                        elif name == "vm_stack_flush":
+                            emit_spill_stack(out, cur_d)
+                            flushed_d = cur_d
+                        elif name == "vm_stack_drop_dyn":
+                            if op == 231:
+                                if ins.raw_bytes[-1] > 127:
+                                    cur_d -= (ins.raw_bytes[-1] & 127)
+                            elif op == 249:
+                                b2 = ins.raw_bytes[-1]
+                                cur_d -= (b2 & 63) + (1 if (b2 & 128) else 0)
                             else:
-                                bv = tg.next("stb")
-                                out.append(f"  {bv} = trunc i32 {val_v} to i8")
-                                ah.st(out, tg, "i8", bv, ba, c_off, 1)
-                        else:
-                            pa = ah.add_i64(out, tg, ba, off_v)
-                            if name == "vm_mem_stq":
-                                ah.st(out, tg, "i64", val_v, pa, 0, 8)
+                                raise ValueError(f"vm_stack_drop_dyn in unexpected op {op}")
+                        elif name in ("vm_set_temp", "vm_set_temp_dyn"):
+                            if 208 <= op <= 215:
+                                tidx = op - 208
+                            elif op in (242, 245):
+                                tidx = ins.raw_bytes[-1]
                             else:
-                                bv = tg.next("stb")
-                                out.append(f"  {bv} = trunc i32 {val_v} to i8")
-                                ah.st(out, tg, "i8", bv, pa, 0, 1)
+                                tidx = int(args[0])
+                            out.append(f"  store i64 {args[1]}, ptr %tmp.{tidx}, align 8")
+                        elif name in ("vm_mem_stq", "vm_mem_stb"):
+                            base_v, off_v, val_v = args[0], args[1], args[2]
+                            ba = ah.oop_to_addr(out, tg, base_v)
+                            if re.match(r"^-?\d+$", off_v):
+                                c_off = int(off_v)
+                                if name == "vm_mem_stq":
+                                    ah.st(out, tg, "i64", val_v, ba, c_off, 8)
+                                else:
+                                    bv = tg.next("stb")
+                                    out.append(f"  {bv} = trunc i32 {val_v} to i8")
+                                    ah.st(out, tg, "i8", bv, ba, c_off, 1)
+                            else:
+                                pa = ah.add_i64(out, tg, ba, off_v)
+                                if name == "vm_mem_stq":
+                                    ah.st(out, tg, "i64", val_v, pa, 0, 8)
+                                else:
+                                    bv = tg.next("stb")
+                                    out.append(f"  {bv} = trunc i32 {val_v} to i8")
+                                    ah.st(out, tg, "i8", bv, pa, 0, 1)
+                        else:
+                            raise ValueError(f"Unhandled AOT void intrinsic: {name} in {m['name']} op={op}")
                     else:
-                        raise ValueError(f"Unhandled AOT void intrinsic: {name} in {m['name']} op={op}")
-                else:
-                    # Rewrite internal CFG label targets `label %prefix...` -> `label %prefixb_...`
-                    ln = re.sub(
-                        rf"label %{re.escape(prefix)}([a-zA-Z0-9_.]+)",
-                        rf"label %{prefix}b_\1",
-                        ln,
-                    )
-                    # Rewrite phi predecessor labels `[ ..., %prefix... ]` -> `[ ..., %prefixb_... ]`
-                    if " phi " in ln:
+                        # Rewrite internal CFG label targets `label %prefix...` -> `label %prefixb_...`
                         ln = re.sub(
-                            rf",\s*%{re.escape(prefix)}([a-zA-Z0-9_.]+)\s*\]",
-                            rf", %{prefix}b_\1 ]",
+                            rf"label %{re.escape(prefix)}([a-zA-Z0-9_.]+)",
+                            rf"label %{prefix}b_\1",
                             ln,
                         )
-                    out.append(ln)
+                        # Rewrite phi predecessor labels `[ ..., %prefix... ]` -> `[ ..., %prefixb_... ]`
+                        if " phi " in ln:
+                            ln = re.sub(
+                                rf",\s*%{re.escape(prefix)}([a-zA-Z0-9_.]+)\s*\]",
+                                rf", %{prefix}b_\1 ]",
+                                ln,
+                            )
+                        out.append(ln)
+
+    # Always emit generic body first, then each specialized variant
+    emit_method_body("", gen_unroll, gen_vectorize, None)
+    for (v_pref, sp), st_map in zip(variants, spec_states):
+        emit_method_body(v_pref, sp.get("unroll"), bool(sp.get("vectorize", False)), st_map)
 
     out.append("}")
 
     # When native --with-jit is enabled, emit a tiny 2-instruction VM-CC Entry-0 stub
     # that delegates to @llvmir_aot_exec_e0 in interp_pass1.o!
-    if with_jit and target in ("x86_64", "aarch64"):
+    if use_jit_offs and target in ("x86_64", "aarch64"):
         cc = "ghccc" if target == "x86_64" else "preserve_nonecc"
         out.append(f"""
 define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
@@ -6203,7 +7310,7 @@ def _annotate_method_debug_info(
     in_fn = False
     in_switch = False
     cur_line = 1
-    pc_lbl_re = re.compile(r"^pc_(\d+)_")
+    pc_lbl_re = re.compile(r"^(?:v\d+_)?pc_(\d+)_")
     fn_hdr_needle = f"@{fn_name}("
     for ln in m_ir.splitlines():
         s = ln.strip()
@@ -6265,6 +7372,7 @@ def generate_aot_ir(
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_ll)
     profile = json.load(open(profile_json, "r", encoding="utf-8"))
     is_wasm = target == "wasm64"
+    use_jit = with_jit and not is_wasm
     active_target = "wasm" if is_wasm else "native"
     raw_methods = profile["methods"]
     methods = []
@@ -6318,7 +7426,7 @@ def generate_aot_ir(
 
     parts: List[str] = [
         f"; Generated by src/llvmir/tools/lower_pass3_aot.py from {os.path.basename(canonical_ll)}",
-        f"; Pass 3: Offline Whole-Method AOT ({target}/{target_os}, address32={address32}, with_jit={with_jit}, methods={len(methods)})",
+        f"; Pass 3: Offline Whole-Method AOT ({target}/{target_os}, address32={address32}, with_jit={use_jit}, methods={len(methods)})",
         'source_filename = "llvmir_pass3_aot.ll"',
         target_hdr,
         "",
@@ -6328,7 +7436,7 @@ def generate_aot_ir(
 
     if is_wasm:
         parts.append("@ioHeartbeatPollCountdown = external global i32, align 4")
-    if with_jit and not is_wasm:
+    if use_jit:
         parts.append(
             f"declare {cc} i64 @llvmir_aot_exec_e0(ptr, ptr, ptr, ptr, i64, i64) nounwind"
         )
@@ -6353,6 +7461,13 @@ def generate_aot_ir(
     ])
     for decl in llvm_decls:
         parts.append(decl)
+    for intr_sym, intr_decl in (
+        ("@llvm.sadd.with.overflow.i64", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"),
+        ("@llvm.ssub.with.overflow.i64", "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"),
+        ("@llvm.smul.with.overflow.i64", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)"),
+    ):
+        if not any(intr_sym in d for d in llvm_decls):
+            parts.append(intr_decl)
     parts.append("")
 
     # Emit exact bytecode constant arrays for byte-for-byte memcmp verification
@@ -6364,16 +7479,26 @@ def generate_aot_ir(
     parts.append("")
 
     # Emit shared AOT runtime helpers
-    parts.append(emit_shared_helpers(target, address32, with_jit))
+    parts.append(emit_shared_helpers(target, address32, use_jit))
     parts.append("")
 
     # Emit all AOT method functions
     has_osr_map: Dict[int, bool] = {}
     has_fl_map: Dict[int, bool] = {}
+    loop_md_nodes: List[str] = []
     dbg_nodes: List[str] = []
     next_md = [8]  # !0..!1 branch_weights, !2..!7 DWARF CU/file/flags when debug_info=True
     for m_idx, m in enumerate(methods):
-        m_ir, has_osr, has_fl = lower_method_aot(m, funcs, prof_map, target, address32, with_jit)
+        m_ir, has_osr, has_fl = lower_method_aot(
+            m,
+            funcs,
+            prof_map,
+            target,
+            address32,
+            use_jit,
+            next_md=next_md,
+            loop_md_nodes=loop_md_nodes,
+        )
         if debug_info:
             m_ir = _annotate_method_debug_info(
                 m_ir,
@@ -6404,6 +7529,11 @@ def generate_aot_ir(
         bc_m = m["bytecodes"]
         dec_insns, _ = decode_method_bytecodes(bc_m)
         m_name = m["name"]
+        has_m4b_hints = (
+            bool(m.get("specializations"))
+            or m.get("aot_unroll") is not None
+            or bool(m.get("aot_vectorize"))
+        )
         is_root_extra = (
             any(ins.op in (107, 126, 127) for ins in dec_insns)
             or m_name in ("Integer>>#benchFib", "Integer>>#gcd:", "SmallInteger>>#gcd:")
@@ -6411,10 +7541,10 @@ def generate_aot_ir(
         )
         mflags = (
             (1 if has_osr_map[mid] else 0)
-            | (2 if has_fl_map[mid] else 0)
+            | (2 if (has_fl_map[mid] or has_m4b_hints) else 0)
             | (4 if is_root_extra else 0)
         )
-        jit_e0_sym = f"@llvmir_aot_e0_{mid}" if (with_jit and not is_wasm) else "null"
+        jit_e0_sym = f"@llvmir_aot_e0_{mid}" if use_jit else "null"
         tbl_entries.append(
             f"  %struct.LLVMIRAotEntry {{ i64 {h64_s}, i64 {hd_s}, i32 {blen}, i32 {mflags}, ptr @llvmir_aot_bc_{mid}, ptr @llvmir_aot_fn_{mid}, ptr {jit_e0_sym} }}"
         )
@@ -6449,6 +7579,8 @@ def generate_aot_ir(
     parts.append("")
     parts.append('!0 = !{!"branch_weights", i32 2000, i32 1}')
     parts.append('!1 = !{!"branch_weights", i32 1, i32 2000}')
+    if loop_md_nodes:
+        parts.extend(loop_md_nodes)
     if debug_info:
         prof_file = _escape_ir_str(os.path.basename(profile_json))
         prof_dir = _escape_ir_str(os.path.dirname(os.path.abspath(profile_json)))

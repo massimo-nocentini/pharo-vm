@@ -310,6 +310,28 @@ if(LLVM_IR_INTERP)
     if(CMAKE_BUILD_TYPE MATCHES "Debug")
         set(_llvmir_wasm_opt_flag -O2)
     endif()
+    set(_llvmir_wasm_aot_unroll_flags)
+    if(LLVM_IR_AOT)
+        # Probe -mllvm -unroll-runtime-multi-exit so explicit !llvm.loop.unroll.count hints can
+        # unroll multi-exit loops without enabling global -unroll-allow-partial on unannotated loops.
+        set(_llvmir_wasm_probe_ll "${LLVMIR_BUILD_DIR}/_wasm_unroll_probe.ll")
+        set(_llvmir_wasm_probe_o "${LLVMIR_BUILD_DIR}/_wasm_unroll_probe.o")
+        file(WRITE "${_llvmir_wasm_probe_ll}" "target triple = \"wasm64-unknown-emscripten\"\n")
+        execute_process(
+            COMMAND "${CMAKE_C_COMPILER}" -m64 ${_llvmir_wasm_opt_flag}
+                    -mllvm -unroll-runtime-multi-exit
+                    -c "${_llvmir_wasm_probe_ll}" -o "${_llvmir_wasm_probe_o}"
+            RESULT_VARIABLE _llvmir_wasm_unroll_rc
+            OUTPUT_QUIET
+            ERROR_QUIET
+        )
+        file(REMOVE "${_llvmir_wasm_probe_ll}" "${_llvmir_wasm_probe_o}")
+        if(_llvmir_wasm_unroll_rc EQUAL 0)
+            set(_llvmir_wasm_aot_unroll_flags -mllvm -unroll-runtime-multi-exit)
+        else()
+            message(STATUS "LLVM-IR Wasm Pass 3: compiler does not accept -mllvm -unroll-runtime-multi-exit; omitting flag")
+        endif()
+    endif()
     # Configure-time stamp capturing all variant/toolchain knobs so toggling WASM_LLVM_IR_AOT,
     # MEMORY64, SJLJ, or compiler in-place regenerates all custom outputs under Unix Makefiles.
     set(_llvmir_wasm_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_wasm_config.stamp.tmp")
@@ -317,6 +339,7 @@ if(LLVM_IR_INTERP)
     file(WRITE "${_llvmir_wasm_cfg_tmp}"
         "INTERP=${LLVM_IR_INTERP}\nAOT=${LLVM_IR_AOT}\nAOT_FLAG=${_llvmir_wasm_aot_flag}\n"
         "AOT_PROFILE=${LLVM_IR_AOT_PROFILE}\nADDR_FLAG=${_llvmir_wasm_addr_flag}\n"
+        "AOT_UNROLL_FLAGS=${_llvmir_wasm_aot_unroll_flags}\n"
         "WEB_M64=${WASM_WEB_MEMORY64}\nNODE_M64=${WASM_NODE_MEMORY64}\n"
         "SJLJ=${PHARO_WASM_SJLJ_FLAGS}\nOPT=${_llvmir_wasm_opt_flag}\n"
         "SIMD128=${_llvmir_wasm_simd_enabled}\n"
@@ -446,6 +469,7 @@ if(LLVM_IR_INTERP)
         add_custom_command(
             OUTPUT "${LLVMIR_AOT_WASM_OBJ}"
             COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
+                    ${_llvmir_wasm_aot_unroll_flags}
                     -c "${LLVMIR_AOT_WASM_LL}" -o "${LLVMIR_AOT_WASM_OBJ}"
             DEPENDS "${LLVMIR_AOT_WASM_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
@@ -528,6 +552,7 @@ if(LLVM_IR_INTERP)
             add_custom_command(
                 OUTPUT "${LLVMIR_AOT_WASM_WEB_OBJ}"
                 COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
+                        ${_llvmir_wasm_aot_unroll_flags}
                         -c "${LLVMIR_AOT_WASM_WEB_LL}" -o "${LLVMIR_AOT_WASM_WEB_OBJ}"
                 DEPENDS "${LLVMIR_AOT_WASM_WEB_LL}"
                         "${LLVMIR_WASM_CONFIG_STAMP}"

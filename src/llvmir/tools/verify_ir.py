@@ -1057,7 +1057,7 @@ EPOCH_GEP_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+inbounds\s
 LOAD_PTR_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*load\s+ptr,\s*ptr\s+(%[A-Za-z0-9_.$]+)")
 LOAD_I64_RE = re.compile(r"^(%[A-Za-z0-9_.$]+)\s*=\s*load\s+i64,\s*ptr\s+(%[A-Za-z0-9_.$]+)")
 ICMP_EQ_I64_RE = re.compile(r"^%[A-Za-z0-9_.$]+\s*=\s*icmp\s+eq\s+i64\s+(%[A-Za-z0-9_.$]+),\s*(%[A-Za-z0-9_.$]+)")
-INTRA_BC_RE = re.compile(r"^(pc_\d+)_b_\d+$")
+INTRA_BC_RE = re.compile(r"^((?:v\d+_)?pc_\d+)_b_\d+$")
 
 
 def _check_epoch_guard_in_helper(fn: IRFunc, rt_call_name: str, errors: List[str]) -> bool:
@@ -1368,6 +1368,14 @@ def verify_pass3_aot(
                         errors.append(
                             f"L{lineno} (@{fn.name}): non-volatile load of %vm_limp in native AOT (must be `load volatile ptr`)"
                         )
+
+        # Pass 3 AOT functions must NEVER return AOT_DECLINE_SENTINEL (15); failed guards must branch to generic
+        for blk in fn.block_order:
+            for lineno, ins in fn.blocks[blk]:
+                if re.match(r"^ret\s+i64\s+15\b", ins):
+                    errors.append(
+                        f"L{lineno} (@{fn.name}): forbidden `ret i64 15` (AOT_DECLINE_SENTINEL) inside AOT method"
+                    )
 
         direct_sp = {b for b in fn.block_order if _is_direct_safepoint_block(fn, b, succs, is_wasm)}
         periodic_sp = {b for b in fn.block_order if _is_periodic_safepoint_gate(fn, b, succs, direct_sp)}

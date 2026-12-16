@@ -245,6 +245,19 @@ CURATED_METHODS: List[Tuple[str, bool, str]] = [
     ("PharoGToolkitParagraph", False, "computeLines"),
 ]
 
+# Allowed declarative <llvmAotType:as:> types and loop hint limits (M4b)
+ALLOWED_AOT_TYPES: Tuple[str, ...] = (
+    "SmallInteger",
+    "SmallFloat64",
+    "Array",
+    "ByteArray",
+    "ByteString",
+)
+ALLOWED_AOT_TYPE_SET = frozenset(ALLOWED_AOT_TYPES)
+MIN_AOT_UNROLL = 1
+MAX_AOT_UNROLL = 32
+MAX_AOT_SPECIALIZATIONS = 4
+
 # Bytecodes supported natively by lower_pass3_aot.py (from canonical.ll)
 SUPPORTED_SIMPLE_OPS = set(
     list(range(0, 84))       # pushes + dup
@@ -497,6 +510,104 @@ def _merge_targets(existing: str, incoming: str) -> str:
     return "all"
 
 
+def _validate_unroll_value(val: object) -> Tuple[Optional[int], Optional[str]]:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None, f"invalid unroll value (must be int in {MIN_AOT_UNROLL}..{MAX_AOT_UNROLL}): {val!r}"
+    if val < MIN_AOT_UNROLL or val > MAX_AOT_UNROLL:
+        return None, f"unroll value {val} outside allowed range {MIN_AOT_UNROLL}..{MAX_AOT_UNROLL}"
+    return val, None
+
+
+def _type_param_sort_key(k: str) -> Tuple[int, int]:
+    """Canonical parameter key order matching llvm.st LLVMAOTProfileExporter:
+    'self' first (0, -1), then numeric arg indices (1, int(k)) ascending.
+    """
+    if k == "self":
+        return (0, -1)
+    return (1, int(k))
+
+
+def _canonical_types_dict(types_map: Dict[str, str]) -> Dict[str, str]:
+    return {k: types_map[k] for k in sorted(types_map.keys(), key=_type_param_sort_key)}
+
+
+def _canonical_type_sig(types_map: Dict[str, str]) -> Tuple[Tuple[str, str], ...]:
+    return tuple((k, types_map[k]) for k in sorted(types_map.keys(), key=_type_param_sort_key))
+
+
+def _validate_spec_types(types_obj: object, num_args: int) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    if not isinstance(types_obj, dict) or not types_obj:
+        return None, "specialization 'types' must be a non-empty object"
+    norm_types: Dict[str, str] = {}
+    for k, v in types_obj.items():
+        if not isinstance(k, str):
+            return None, f"specialization param key must be string, got {k!r}"
+        if k != "self":
+            if not (k.isascii() and k.isdigit() and k == str(int(k))):
+                return None, f"invalid specialization param key {k!r} (expected 'self' or '0'..'{num_args - 1}')"
+            idx = int(k)
+            if idx < 0 or idx >= num_args:
+                return None, f"specialization param index {idx} out of range for num_args={num_args}"
+        if not isinstance(v, str) or v not in ALLOWED_AOT_TYPE_SET:
+            return None, f"invalid specialization type {v!r} for param {k!r} (allowed: {', '.join(ALLOWED_AOT_TYPES)})"
+        norm_types[k] = v
+    return _canonical_types_dict(norm_types), None
+
+
+def _validate_specialization(sp: object, num_args: int) -> Tuple[Optional[dict], Optional[str]]:
+    if not isinstance(sp, dict):
+        return None, "specialization entry must be an object"
+    unknown_keys = set(sp.keys()) - {"types", "unroll", "vectorize", "sources"}
+    if unknown_keys:
+        return None, f"unknown specialization keys: {sorted(unknown_keys)}"
+    if "types" not in sp:
+        return None, "specialization missing required 'types'"
+    norm_types, err = _validate_spec_types(sp["types"], num_args)
+    if err is not None:
+        return None, err
+    rec: dict = {"types": norm_types}
+    if "unroll" in sp and sp["unroll"] is not None:
+        u, uerr = _validate_unroll_value(sp["unroll"])
+        if uerr is not None:
+            return None, uerr
+        rec["unroll"] = u
+    if "vectorize" in sp and sp["vectorize"] is not None:
+        if not isinstance(sp["vectorize"], bool):
+            return None, f"invalid specialization vectorize flag (must be bool): {sp['vectorize']!r}"
+        if sp["vectorize"]:
+            rec["vectorize"] = True
+    if "sources" in sp and sp["sources"] is not None:
+        if not isinstance(sp["sources"], list) or not all(isinstance(s, str) and s for s in sp["sources"]):
+            return None, "specialization 'sources' must be a list of non-empty strings"
+        rec["sources"] = sorted(set(sp["sources"]))
+    return rec, None
+
+
+def _spec_sort_key(sig: Tuple[Tuple[str, str], ...]) -> Tuple[int, Tuple[Tuple[int, int, str], ...]]:
+    return (
+        -len(sig),
+        tuple((0 if k == "self" else 1, -1 if k == "self" else int(k), v) for k, v in sig),
+    )
+
+
+def _merge_unroll_hint(
+    cur_val: Optional[int], cur_conflict: bool, incoming: Optional[int]
+) -> Tuple[Optional[int], bool, bool]:
+    """Commutative & associative lattice merge for loop unroll hints.
+    Absent (None) means 'no opinion'; two distinct concrete ints conflict and drop permanently.
+    Returns (new_val, new_conflict, just_conflicted).
+    """
+    if incoming is None:
+        return cur_val, cur_conflict, False
+    if cur_conflict:
+        return None, True, False
+    if cur_val is None:
+        return incoming, False, False
+    if cur_val == incoming:
+        return cur_val, False, False
+    return None, True, True
+
+
 def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[str]]:
     """Validate a profile JSON entry against its header_oop and bytecodes, returning a normalized copy."""
     try:
@@ -546,6 +657,68 @@ def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[st
     if aot_target not in ("all", "native", "wasm"):
         return None, f"invalid aot_target: {aot_target!r}"
 
+    aot_unroll: Optional[int] = None
+    if "aot_unroll" in it and it["aot_unroll"] is not None:
+        aot_unroll, uerr = _validate_unroll_value(it["aot_unroll"])
+        if uerr is not None:
+            return None, uerr
+
+    aot_vectorize = False
+    if "aot_vectorize" in it and it["aot_vectorize"] is not None:
+        if not isinstance(it["aot_vectorize"], bool):
+            return None, f"invalid aot_vectorize (must be bool): {it['aot_vectorize']!r}"
+        aot_vectorize = it["aot_vectorize"]
+
+    norm_specs: List[dict] = []
+    if "specializations" in it and it["specializations"] is not None:
+        if not isinstance(it["specializations"], list):
+            return None, "'specializations' must be a list"
+        spec_by_sig: Dict[Tuple[Tuple[str, str], ...], dict] = {}
+        for raw_sp in it["specializations"]:
+            sp, serr = _validate_specialization(raw_sp, exp_args)
+            if serr is not None:
+                return None, serr
+            sig = _canonical_type_sig(sp["types"])
+            if sig not in spec_by_sig:
+                spec_by_sig[sig] = {
+                    "types": dict(sig),
+                    "sources": set(sp.get("sources", [])),
+                    "unroll": sp.get("unroll"),
+                    "unroll_conflict": False,
+                    "vectorize": bool(sp.get("vectorize", False)),
+                }
+            else:
+                cur = spec_by_sig[sig]
+                cur["sources"] |= set(sp.get("sources", []))
+                in_u = sp.get("unroll")
+                in_v = bool(sp.get("vectorize", False))
+                new_u, new_uc, conflicted = _merge_unroll_hint(cur["unroll"], cur["unroll_conflict"], in_u)
+                if conflicted:
+                    print(
+                        f"  [warn] {it.get('name', '<unnamed>')} spec {dict(sig)}: conflicting unroll ({cur['unroll']!r} vs {in_u!r}); dropping hint",
+                        file=sys.stderr,
+                    )
+                cur["unroll"] = new_u
+                cur["unroll_conflict"] = new_uc
+                cur["vectorize"] = cur["vectorize"] or in_v
+        ordered_sigs = sorted(spec_by_sig.keys(), key=_spec_sort_key)
+        if len(ordered_sigs) > MAX_AOT_SPECIALIZATIONS:
+            print(
+                f"  [warn] {it.get('name', '<unnamed>')}: capping specializations from {len(ordered_sigs)} to {MAX_AOT_SPECIALIZATIONS}",
+                file=sys.stderr,
+            )
+            ordered_sigs = ordered_sigs[:MAX_AOT_SPECIALIZATIONS]
+        for sig in ordered_sigs:
+            cur = spec_by_sig[sig]
+            srec: dict = {"types": dict(sig)}
+            if not cur["unroll_conflict"] and cur["unroll"] is not None:
+                srec["unroll"] = cur["unroll"]
+            if cur["vectorize"]:
+                srec["vectorize"] = True
+            if cur["sources"]:
+                srec["sources"] = sorted(cur["sources"])
+            norm_specs.append(srec)
+
     ok, reason = decode_and_validate_sistav1(bc, exp_temps)
     if not ok:
         return None, reason
@@ -563,6 +736,18 @@ def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[st
         norm.pop("aot_target", None)
     else:
         norm["aot_target"] = aot_target
+    if aot_unroll is not None:
+        norm["aot_unroll"] = aot_unroll
+    else:
+        norm.pop("aot_unroll", None)
+    if aot_vectorize:
+        norm["aot_vectorize"] = True
+    else:
+        norm.pop("aot_vectorize", None)
+    if norm_specs:
+        norm["specializations"] = norm_specs
+    else:
+        norm.pop("specializations", None)
     return norm, None
 
 
@@ -575,33 +760,106 @@ def extract_from_image(
     target_filter: str = "all",
 ) -> List[dict]:
     lines_st = [
-        "| out specs seen emitMethod pragmaMethods tab |",
+        "| out specs seen emitMethod pragmaMethods tab allowedTypes |",
         "tab := Character tab.",
+        "allowedTypes := #( #SmallInteger #SmallFloat64 #Array #ByteArray #ByteString ).",
         "out := WriteStream on: String new.",
         "seen := IdentitySet new.",
         "emitMethod := [ :cls :m :aotTarget |",
         "  (m notNil and: [ (seen includes: m) not ]) ifTrue: [",
         "    m primitive = 0",
         "      ifTrue: [",
-        "        | isMeta clsName |",
+        "        | isMeta clsName typePs unrollPs vecPs hintErr typeMap unrollVal vecVal hintJson |",
         "        seen add: m.",
         "        isMeta := cls isMeta.",
         "        clsName := cls instanceSide name asString.",
-        "        out nextPutAll: 'AOTM'; nextPut: tab;",
-        "          nextPutAll: clsName; nextPut: tab;",
-        "          nextPutAll: (isMeta ifTrue: ['1'] ifFalse: ['0']); nextPut: tab;",
-        "          nextPutAll: m selector asString; nextPut: tab;",
-        "          nextPutAll: m header asString; nextPut: tab;",
-        "          nextPutAll: m numArgs asString; nextPut: tab;",
-        "          nextPutAll: m numTemps asString; nextPut: tab;",
-        "          nextPutAll: m numLiterals asString; nextPut: tab;",
-        "          nextPutAll: m initialPC asString; nextPut: tab;",
-        "          nextPutAll: m endPC asString; nextPut: tab;",
-        "          nextPutAll: m basicSize asString; nextPut: tab.",
-        "        m initialPC to: m endPC do: [ :i |",
-        "          i > m initialPC ifTrue: [ out nextPut: $, ].",
-        "          out nextPutAll: (m at: i) asString ].",
-        "        out nextPut: tab; nextPutAll: aotTarget; lf ]",
+        "        typePs := m pragmas select: [ :p | p selector == #llvmAotType:as: ].",
+        "        unrollPs := m pragmas select: [ :p | p selector == #llvmAotUnroll: ].",
+        "        vecPs := m pragmas select: [ :p | p selector == #llvmAotVectorize ].",
+        "        hintErr := nil.",
+        "        typeMap := Dictionary new.",
+        "        unrollVal := nil.",
+        "        vecVal := false.",
+        "        unrollPs size > 1 ifTrue: [ hintErr := 'duplicate <llvmAotUnroll:> pragma' ].",
+        "        (hintErr isNil and: [ unrollPs size = 1 ]) ifTrue: [",
+        "          | u |",
+        "          u := unrollPs first arguments first.",
+        "          ((u isKindOf: SmallInteger) and: [ u >= 1 and: [ u <= 32 ] ])",
+        "            ifTrue: [ unrollVal := u ]",
+        "            ifFalse: [ hintErr := 'invalid <llvmAotUnroll:> value ' , u printString ] ].",
+        "        (hintErr isNil and: [ vecPs size > 1 ]) ifTrue: [ hintErr := 'duplicate <llvmAotVectorize> pragma' ].",
+        "        (hintErr isNil and: [ vecPs size = 1 ]) ifTrue: [ vecVal := true ].",
+        "        (hintErr isNil and: [ typePs notEmpty ]) ifTrue: [",
+        "          | argNames |",
+        "          argNames := [ m ast arguments collect: [ :a | a name asSymbol ] ] on: Error do: [ #() ].",
+        "          typePs do: [ :tp |",
+        "            hintErr isNil ifTrue: [",
+        "              | pName tName pKey aIdx |",
+        "              pName := tp arguments first.",
+        "              tName := tp arguments second.",
+        "              (pName isSymbol and: [ tName isSymbol ])",
+        "                ifFalse: [ hintErr := 'non-symbol <llvmAotType:as:> argument' ]",
+        "                ifTrue: [",
+        "                  (allowedTypes identityIncludes: tName)",
+        "                    ifFalse: [ hintErr := 'unsupported <llvmAotType:as:> type ' , tName printString ]",
+        "                    ifTrue: [",
+        "                      pName == #self",
+        "                        ifTrue: [ pKey := 'self' ]",
+        "                        ifFalse: [",
+        "                          aIdx := argNames indexOf: pName ifAbsent: [ 0 ].",
+        "                          aIdx = 0",
+        "                            ifTrue: [ hintErr := 'unknown or non-argument param ' , pName printString , ' in <llvmAotType:as:>' ]",
+        "                            ifFalse: [ pKey := (aIdx - 1) asString ] ].",
+        "                      (hintErr isNil and: [ typeMap includesKey: pKey ])",
+        "                        ifTrue: [ hintErr := 'duplicate <llvmAotType:as:> for ' , pName asString ].",
+        "                      hintErr isNil ifTrue: [ typeMap at: pKey put: tName asString ] ] ] ] ] ].",
+        "        hintErr notNil",
+        "          ifTrue: [",
+        "            out nextPutAll: 'AOTS'; nextPut: tab;",
+        "              nextPutAll: cls name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
+        "              nextPutAll: hintErr; lf ]",
+        "          ifFalse: [",
+        "            hintJson := String streamContents: [ :hs |",
+        "              | needComma |",
+        "              needComma := false.",
+        "              hs nextPut: ${.",
+        "              typeMap notEmpty ifTrue: [",
+        "                | tKeys |",
+        "                hs nextPutAll: '\"types\":{'.",
+        "                tKeys := typeMap keys asArray sorted: [ :a :b |",
+        "                  a = b ifTrue: [ true ] ifFalse: [",
+        "                    a = 'self' ifTrue: [ true ] ifFalse: [",
+        "                      b = 'self' ifTrue: [ false ] ifFalse: [ a asInteger <= b asInteger ] ] ] ].",
+        "                1 to: tKeys size do: [ :ti |",
+        "                  | tk |",
+        "                  ti > 1 ifTrue: [ hs nextPut: $, ].",
+        "                  tk := tKeys at: ti.",
+        "                  hs nextPut: $\"; nextPutAll: tk; nextPutAll: '\":\"'; nextPutAll: (typeMap at: tk); nextPut: $\" ].",
+        "                hs nextPut: $}.",
+        "                needComma := true ].",
+        "              unrollVal notNil ifTrue: [",
+        "                needComma ifTrue: [ hs nextPut: $, ].",
+        "                hs nextPutAll: '\"unroll\":'; nextPutAll: unrollVal asString.",
+        "                needComma := true ].",
+        "              vecVal ifTrue: [",
+        "                needComma ifTrue: [ hs nextPut: $, ].",
+        "                hs nextPutAll: '\"vectorize\":true' ].",
+        "              hs nextPut: $} ].",
+        "            out nextPutAll: 'AOTM'; nextPut: tab;",
+        "              nextPutAll: clsName; nextPut: tab;",
+        "              nextPutAll: (isMeta ifTrue: ['1'] ifFalse: ['0']); nextPut: tab;",
+        "              nextPutAll: m selector asString; nextPut: tab;",
+        "              nextPutAll: m header asString; nextPut: tab;",
+        "              nextPutAll: m numArgs asString; nextPut: tab;",
+        "              nextPutAll: m numTemps asString; nextPut: tab;",
+        "              nextPutAll: m numLiterals asString; nextPut: tab;",
+        "              nextPutAll: m initialPC asString; nextPut: tab;",
+        "              nextPutAll: m endPC asString; nextPut: tab;",
+        "              nextPutAll: m basicSize asString; nextPut: tab.",
+        "            m initialPC to: m endPC do: [ :i |",
+        "              i > m initialPC ifTrue: [ out nextPut: $, ].",
+        "              out nextPutAll: (m at: i) asString ].",
+        "            out nextPut: tab; nextPutAll: aotTarget; nextPut: tab; nextPutAll: hintJson; lf ] ]",
         "      ifFalse: [",
         "        out nextPutAll: 'AOTS'; nextPut: tab;",
         "          nextPutAll: cls name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
@@ -690,9 +948,24 @@ def extract_from_image(
         if not ln.startswith("AOTM\t"):
             continue
         parts = ln.split("\t")
-        if len(parts) != 13:
+        if len(parts) not in (13, 14):
             continue
-        _, cls_name, is_meta, sel, hd_s, na_s, nt_s, nl_s, init_pc_s, end_pc_s, bsz_s, bc_s, aot_target = parts
+        (
+            _,
+            cls_name,
+            is_meta,
+            sel,
+            hd_s,
+            na_s,
+            nt_s,
+            nl_s,
+            init_pc_s,
+            end_pc_s,
+            bsz_s,
+            bc_s,
+            aot_target,
+        ) = parts[:13]
+        hints_raw = parts[13].strip() if len(parts) == 14 else ""
         if aot_target not in ("all", "native", "wasm"):
             continue
         if not _target_matches(aot_target, target_filter):
@@ -734,6 +1007,43 @@ def extract_from_image(
         }
         if aot_target != "all":
             entry["aot_target"] = aot_target
+        if hints_raw and hints_raw != "{}":
+            try:
+                hints = json.loads(hints_raw)
+            except json.JSONDecodeError as exc:
+                print(f"  [skip {img_tag}] {name}: malformed hints JSON: {exc}", file=sys.stderr)
+                continue
+            if not isinstance(hints, dict):
+                print(f"  [skip {img_tag}] {name}: hints JSON must be object", file=sys.stderr)
+                continue
+            h_types = hints.get("types")
+            h_unroll = hints.get("unroll")
+            h_vec = hints.get("vectorize", False)
+            if h_unroll is not None:
+                h_unroll, uerr = _validate_unroll_value(h_unroll)
+                if uerr is not None:
+                    print(f"  [skip {img_tag}] {name}: {uerr}", file=sys.stderr)
+                    continue
+            if not isinstance(h_vec, bool):
+                print(f"  [skip {img_tag}] {name}: invalid vectorize flag {h_vec!r}", file=sys.stderr)
+                continue
+            if h_types:
+                norm_types, terr = _validate_spec_types(h_types, na)
+                if terr is not None:
+                    print(f"  [skip {img_tag}] {name}: {terr}", file=sys.stderr)
+                    continue
+                spec_rec: dict = {"types": norm_types}
+                if h_unroll is not None:
+                    spec_rec["unroll"] = h_unroll
+                if h_vec:
+                    spec_rec["vectorize"] = True
+                spec_rec["sources"] = [img_tag]
+                entry["specializations"] = [spec_rec]
+            else:
+                if h_unroll is not None:
+                    entry["aot_unroll"] = h_unroll
+                if h_vec:
+                    entry["aot_vectorize"] = True
         extracted.append(entry)
     return extracted
 
@@ -749,33 +1059,139 @@ def _merge_entry(
     it: dict,
     sources: List[str],
     aliases: List[str],
+    from_image: bool = False,
 ) -> None:
     key = (it["header_oop"], tuple(it["bytecodes"]))
     incoming_tgt = it.get("aot_target", "all")
+    in_gen_u = it.get("aot_unroll")
+    in_gen_v = bool(it.get("aot_vectorize", False))
+    in_specs = it.get("specializations") or []
+
     if key not in by_key:
         entry = dict(it)
-        entry["sources"] = list(sources)
-        entry["aliases"] = list(aliases)
+        entry["sources"] = sorted(set(sources))
+        entry["aliases"] = sorted(set(aliases))
         entry.pop("source", None)
+        entry.pop("aot_unroll", None)
+        entry.pop("aot_vectorize", None)
+        entry.pop("specializations", None)
         if incoming_tgt == "all":
             entry.pop("aot_target", None)
         else:
             entry["aot_target"] = incoming_tgt
+        entry["_from_image"] = from_image
+        entry["_gen_unroll"] = in_gen_u
+        entry["_gen_unroll_conflict"] = False
+        entry["_gen_vec"] = in_gen_v
+        spec_by_sig: Dict[Tuple[Tuple[str, str], ...], dict] = {}
+        for sp in in_specs:
+            sig = _canonical_type_sig(sp["types"])
+            sp_srcs = set(sp.get("sources") or sources)
+            spec_by_sig[sig] = {
+                "types": dict(sig),
+                "sources": sp_srcs,
+                "unroll": sp.get("unroll"),
+                "unroll_conflict": False,
+                "vectorize": bool(sp.get("vectorize", False)),
+            }
+        entry["_spec_by_sig"] = spec_by_sig
         by_key[key] = entry
         order.append(key)
     else:
         e = by_key[key]
-        for tag in sources:
-            if tag not in e["sources"]:
-                e["sources"].append(tag)
-        for al in aliases:
-            if al not in e["aliases"]:
-                e["aliases"].append(al)
+        e["sources"] = sorted(set(e["sources"]) | set(sources))
+        e["aliases"] = sorted(set(e["aliases"]) | set(aliases))
+        if not e["_from_image"] and not from_image:
+            # Canonical order-independent name when merging profiles without --image
+            if it["name"] < e["name"]:
+                e["name"] = it["name"]
         merged_tgt = _merge_targets(e.get("aot_target", "all"), incoming_tgt)
         if merged_tgt == "all":
             e.pop("aot_target", None)
         else:
             e["aot_target"] = merged_tgt
+
+        # Order-independent merge of generic-body loop hints:
+        # Absent (None / False) = no opinion; distinct concrete unroll values conflict & drop permanently;
+        # vectorize = union of opt-in booleans.
+        new_gu, new_guc, g_conf = _merge_unroll_hint(e["_gen_unroll"], e["_gen_unroll_conflict"], in_gen_u)
+        if g_conf:
+            print(
+                f"  [warn merge] {e['name']}: conflicting aot_unroll ({e['_gen_unroll']!r} vs {in_gen_u!r}); dropping hint",
+                file=sys.stderr,
+            )
+        e["_gen_unroll"] = new_gu
+        e["_gen_unroll_conflict"] = new_guc
+        e["_gen_vec"] = e["_gen_vec"] or in_gen_v
+
+        # Order-independent merge of specializations (union by exact types signature)
+        spec_by_sig = e["_spec_by_sig"]
+        for sp in in_specs:
+            sig = _canonical_type_sig(sp["types"])
+            sp_srcs = set(sp.get("sources") or sources)
+            sp_u = sp.get("unroll")
+            sp_v = bool(sp.get("vectorize", False))
+            if sig not in spec_by_sig:
+                spec_by_sig[sig] = {
+                    "types": dict(sig),
+                    "sources": sp_srcs,
+                    "unroll": sp_u,
+                    "unroll_conflict": False,
+                    "vectorize": sp_v,
+                }
+            else:
+                cur = spec_by_sig[sig]
+                cur["sources"] |= sp_srcs
+                new_su, new_suc, s_conf = _merge_unroll_hint(cur["unroll"], cur["unroll_conflict"], sp_u)
+                if s_conf:
+                    print(
+                        f"  [warn merge] {e['name']} spec {dict(sig)}: conflicting unroll ({cur['unroll']!r} vs {sp_u!r}); dropping hint",
+                        file=sys.stderr,
+                    )
+                cur["unroll"] = new_su
+                cur["unroll_conflict"] = new_suc
+                cur["vectorize"] = cur["vectorize"] or sp_v
+
+
+def _finalize_entry(e: dict) -> dict:
+    gen_u = e.pop("_gen_unroll", None)
+    gen_u_conf = e.pop("_gen_unroll_conflict", False)
+    gen_v = e.pop("_gen_vec", False)
+    spec_by_sig: Dict[Tuple[Tuple[str, str], ...], dict] = e.pop("_spec_by_sig", {})
+    e.pop("_from_image", None)
+
+    if not gen_u_conf and gen_u is not None:
+        e["aot_unroll"] = gen_u
+    else:
+        e.pop("aot_unroll", None)
+    if gen_v:
+        e["aot_vectorize"] = True
+    else:
+        e.pop("aot_vectorize", None)
+
+    if spec_by_sig:
+        ordered_sigs = sorted(spec_by_sig.keys(), key=_spec_sort_key)
+        if len(ordered_sigs) > MAX_AOT_SPECIALIZATIONS:
+            print(
+                f"  [warn merge] {e['name']}: capping specializations from {len(ordered_sigs)} to {MAX_AOT_SPECIALIZATIONS}",
+                file=sys.stderr,
+            )
+            ordered_sigs = ordered_sigs[:MAX_AOT_SPECIALIZATIONS]
+        specs_out: List[dict] = []
+        for sig in ordered_sigs:
+            cur = spec_by_sig[sig]
+            rec: dict = {"types": dict(sig)}
+            if not cur["unroll_conflict"] and cur["unroll"] is not None:
+                rec["unroll"] = cur["unroll"]
+            if cur["vectorize"]:
+                rec["vectorize"] = True
+            if cur["sources"]:
+                rec["sources"] = sorted(cur["sources"])
+            specs_out.append(rec)
+        e["specializations"] = specs_out
+    else:
+        e.pop("specializations", None)
+    return e
 
 
 def main() -> None:
@@ -813,7 +1229,7 @@ def main() -> None:
         )
         print(f"  extracted {len(items)} valid pure-Smalltalk methods from {tag}", file=sys.stderr)
         for it in items:
-            _merge_entry(by_key, order, it, [tag], [it["name"]])
+            _merge_entry(by_key, order, it, [tag], [it["name"]], from_image=True)
 
     for prof_path in args.merge_profile:
         with open(prof_path, "r", encoding="utf-8") as f:
@@ -832,11 +1248,15 @@ def main() -> None:
                 norm,
                 norm.get("sources", [os.path.basename(prof_path)]),
                 norm.get("aliases", [norm["name"]]),
+                from_image=False,
             )
+
+    if not args.image:
+        order.sort(key=lambda k: (by_key[k]["name"], k[0], k[1]))
 
     methods = []
     for idx, key in enumerate(order):
-        e = by_key[key]
+        e = _finalize_entry(by_key[key])
         e["id"] = sanitize_id(e["name"], idx)
         methods.append(e)
 

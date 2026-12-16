@@ -54,6 +54,9 @@ LLVMIR_CHECK_IS(classTableMajorIndexShift(), SPUR_CLASS_TABLE_MAJOR_SHIFT);
 LLVMIR_CHECK_IS(IMMUTABILITY, 1);
 
 LLVMIR_CHECK_IS(ClassPoint, SPUR_CLASS_POINT_SPL_IDX);
+LLVMIR_CHECK_IS(ClassArray, 7);
+LLVMIR_CHECK_IS(ClassByteArray, 26);
+LLVMIR_CHECK_IS(ClassByteString, 6);
 LLVMIR_CHECK_IS(SpecialSelectors, SPUR_SPECIAL_SELECTORS_IDX);
 LLVMIR_CHECK_IS(ClassFloatCompactIndex, SPUR_CLASS_FLOAT_IDX);
 LLVMIR_CHECK_IS(ClassMethodContextCompactIndex, SPUR_CLASS_CONTEXT_IDX);
@@ -186,10 +189,16 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, jit_e0), 40);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 416);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 424);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 432);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotArrayClassIdx), 440);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotByteArrayClassIdx), 444);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotByteStringClassIdx), 448);
 #else
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 296);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 304);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutPc), 312);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotArrayClassIdx), 320);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotByteArrayClassIdx), 324);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotByteStringClassIdx), 328);
 #endif
 #endif
 
@@ -286,6 +295,9 @@ static uint64_t g_aot_epoch = 1ULL;
 static uint64_t g_aot_fast_flags_epoch = 0ULL;
 static uint32_t g_aot_fast_flags = 0U;
 static uint32_t g_aot_assoc_ci = 0xFFFFFFFFU;
+static uint32_t g_aot_arr_ci   = 0xFFFFFFFFU;
+static uint32_t g_aot_barr_ci  = 0xFFFFFFFFU;
+static uint32_t g_aot_bstr_ci  = 0xFFFFFFFFU;
 static uint32_t g_aot_dict_ci = 0U;
 static uint32_t g_aot_assoc_kv_mask = 0U;
 static uint32_t g_aot_arr_ops_mask = 0U;
@@ -502,6 +514,9 @@ llvmir_aot_clear_fast_flags(void)
     g_aot_fast_flags_epoch = 0ULL;
     g_aot_fast_flags = 0U;
     g_aot_assoc_ci = 0xFFFFFFFFU;
+    g_aot_arr_ci   = 0xFFFFFFFFU;
+    g_aot_barr_ci  = 0xFFFFFFFFU;
+    g_aot_bstr_ci  = 0xFFFFFFFFU;
     g_aot_dict_ci = 0U;
     g_aot_assoc_kv_mask = 0U;
     g_aot_arr_ops_mask = 0U;
@@ -1245,6 +1260,41 @@ llvmir_aot_class_name_eq(Oop cls, const char *name, size_t n)
 
 static void llvmir_aot_record_fast_class(sqIntptr_t *e, usqInt m);
 
+/* Reflectivity-safe verifier for Array / ByteArray / ByteString in specialObjectsArray:
+ * returns the exact Spur64 classIndex ONLY when the class entry in hiddenRootsObj matches,
+ * its instSpec/instSize match the expected layout, and read-only MethodDictionary lookups
+ * confirm stock tenured at:/at:put:/size primitives (else 0xFFFFFFFFU). */
+static uint32_t
+llvmir_aot_verify_spl_class(
+    sqInt spl_idx, uint32_t fmt_min, uint32_t fmt_max,
+    Oop sel_at, uint32_t prim_at,
+    Oop sel_atput, uint32_t prim_atput,
+    Oop sel_size, uint32_t prim_size)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!GIV(specialObjectsOop) || !GIV(nilObj)) return 0xFFFFFFFFU;
+    Oop clsObj = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8U + (size_t)spl_idx * 8U));
+    if (!OOP_IS_PTR(clsObj)) return 0xFFFFFFFFU;
+    uint32_t ch = *(uint32_t *)(uintptr_t)clsObj;
+    if ((ch & 0x3FFFF7U) == 0U) return 0xFFFFFFFFU;
+    uint32_t cfmt = (ch >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (cfmt > 5U) return 0xFFFFFFFFU;
+    uint8_t cns = *(uint8_t *)((char *)(uintptr_t)clsObj + 7);
+    if (cns < 3U) return 0xFFFFFFFFU;
+    uint32_t ci = (*(uint32_t *)((char *)(uintptr_t)clsObj + 4)) & SPUR_CLASS_INDEX_MASK;
+    if (ci == 0U || ci == SPUR_FWD_PUN) return 0xFFFFFFFFU;
+    uint64_t spec = *(uint64_t *)((char *)(uintptr_t)clsObj + 8U + InstanceSpecificationIndex * 8U);
+    if (!OOP_IS_SMI(spec)) return 0xFFFFFFFFU;
+    uint32_t fmt = (uint32_t)((spec >> 19) & SPUR_FORMAT_MASK);
+    uint32_t nfixed = (uint32_t)((spec >> 3) & 0xFFFFULL);
+    if (fmt < fmt_min || fmt > fmt_max || nfixed != 0U) return 0xFFFFFFFFU;
+    if ((Oop)classOrNilAtIndex((sqInt)ci) != clsObj) return 0xFFFFFFFFU;
+    if (llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(ci, sel_at)) != prim_at) return 0xFFFFFFFFU;
+    if (llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(ci, sel_atput)) != prim_atput) return 0xFFFFFFFFU;
+    if (llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(ci, sel_size)) != prim_size) return 0xFFFFFFFFU;
+    return ci;
+}
+
 /* Verify fixed-class special-selector methods once per g_aot_epoch (cleared on EVERY
  * flushCache/become/CompiledMethod>>at:put: so Reflectivity MetaLinks are 100% honored!). */
 static void
@@ -1264,6 +1314,10 @@ llvmir_aot_refresh_fast_flags(void)
     Oop sel_v0    = *(Oop *)((char *)(uintptr_t)spls + 8U + 25U * 16U);
     Oop sel_v1    = *(Oop *)((char *)(uintptr_t)spls + 8U + 26U * 16U);
     Oop sel_do    = *(Oop *)((char *)(uintptr_t)spls + 8U + 27U * 16U);
+
+    g_aot_arr_ci  = llvmir_aot_verify_spl_class(ClassArray,      2U,  2U,  sel_at, 60U, sel_atput, 61U, sel_size, 62U);
+    g_aot_barr_ci = llvmir_aot_verify_spl_class(ClassByteArray,  16U, 23U, sel_at, 60U, sel_atput, 61U, sel_size, 62U);
+    g_aot_bstr_ci = llvmir_aot_verify_spl_class(ClassByteString, 16U, 23U, sel_at, 63U, sel_atput, 64U, sel_size, 62U);
 
     if (llvmir_aot_method_prim_idx(llvmir_aot_lookup_method_ro(SPUR_CLASS_FULL_CLOSURE_IDX, sel_v0)) == 207U) {
         g_aot_fast_flags |= 1U;
@@ -1753,6 +1807,11 @@ llvmir_fill_hot_state_full(LLVMIRHotState *st)
     st->aotOutEntry            = NULL;
     st->aotEpochPtr            = &g_aot_epoch;
     st->aotOutPc               = 0U;
+    st->aotPad                 = 0U;
+    st->aotArrayClassIdx       = g_aot_arr_ci;
+    st->aotByteArrayClassIdx   = g_aot_barr_ci;
+    st->aotByteStringClassIdx  = g_aot_bstr_ci;
+    st->aotClassPad            = 0U;
 #endif
 }
 
@@ -1776,8 +1835,11 @@ llvmir_sync_hot_state_slow(LLVMIRHotState *st)
         st->pointHeader = llvmir_cached_point_header();
 #ifdef LLVM_IR_AOT
         llvmir_aot_ensure_fast_flags();
-        st->aotFastFlags  = g_aot_fast_flags;
-        st->assocClassIdx = g_aot_assoc_ci;
+        st->aotFastFlags          = g_aot_fast_flags;
+        st->assocClassIdx         = g_aot_assoc_ci;
+        st->aotArrayClassIdx      = g_aot_arr_ci;
+        st->aotByteArrayClassIdx  = g_aot_barr_ci;
+        st->aotByteStringClassIdx = g_aot_bstr_ci;
 #endif
         llvmir_ensure_clean_closure_ci(st);
 #ifdef LLVM_IR_JIT
@@ -1820,6 +1882,9 @@ llvmir_sync_hot_state_fast(LLVMIRHotState *st)
         if (g_aot_fast_flags_epoch == g_aot_epoch) {
             assert(st->aotFastFlags == g_aot_fast_flags);
             assert(st->assocClassIdx == g_aot_assoc_ci);
+            assert(st->aotArrayClassIdx == g_aot_arr_ci);
+            assert(st->aotByteArrayClassIdx == g_aot_barr_ci);
+            assert(st->aotByteStringClassIdx == g_aot_bstr_ci);
         }
 #else
         assert(st->aotFastFlags == 0U);

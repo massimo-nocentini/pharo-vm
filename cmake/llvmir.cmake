@@ -385,11 +385,32 @@ if(LLVM_IR_DEBUG_INFO)
     endif()
 endif()
 
+set(_llvmir_aot_opt_flags)
+if(LLVM_IR_AOT)
+    # Probe -unroll-runtime-multi-exit so explicit !llvm.loop.unroll.count hints can unroll
+    # multi-exit Smalltalk loops (OOB/overflow/event-check exits) without enabling global
+    # -unroll-allow-partial on unannotated loops, and without failing if an LLVM version renames it.
+    set(_llvmir_opt_probe_ll "${LLVMIR_BUILD_DIR}/_opt_unroll_probe.ll")
+    file(WRITE "${_llvmir_opt_probe_ll}" "")
+    execute_process(
+        COMMAND "${LLVMIR_OPT}" -O3 -unroll-runtime-multi-exit -disable-output "${_llvmir_opt_probe_ll}"
+        RESULT_VARIABLE _llvmir_opt_unroll_rc
+        OUTPUT_QUIET
+        ERROR_QUIET
+    )
+    file(REMOVE "${_llvmir_opt_probe_ll}")
+    if(_llvmir_opt_unroll_rc EQUAL 0)
+        set(_llvmir_aot_opt_flags -unroll-runtime-multi-exit)
+    else()
+        message(STATUS "LLVM-IR Pass 3: ${LLVMIR_OPT} does not accept -unroll-runtime-multi-exit; omitting flag")
+    endif()
+endif()
 set(_llvmir_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_config.stamp.tmp")
 set(LLVMIR_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_config.stamp")
 file(WRITE "${_llvmir_cfg_tmp}"
     "ARCH=${LLVMIR_ARCH}\nOS=${LLVMIR_OS}\nTRIPLE=${LLVMIR_TRIPLE}\n"
     "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_DEBUG=${LLVM_IR_DEBUG_INFO}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
+    "AOT_OPT_FLAGS=${_llvmir_aot_opt_flags}\n"
     "PGO_GEN=${LLVM_IR_PGO_GEN}\nPGO_USE=${_llvmir_pgo_use_abs}\nPGO_SHA256=${_llvmir_pgo_sha256}\n"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
     "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
@@ -630,7 +651,7 @@ if(LLVM_IR_AOT)
     )
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_OBJ}"
-        COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
+        COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} ${_llvmir_aot_opt_flags} "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
         COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj
                 "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
         DEPENDS "${LLVMIR_AOT_LL}"
