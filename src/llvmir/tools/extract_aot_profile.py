@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 # Curated hot method list: (ClassName, isClassSide, Selector)
 # Covers:
@@ -260,6 +260,22 @@ ALLOWED_AOT_TYPE_SET = frozenset(ALLOWED_AOT_TYPES)
 MIN_AOT_UNROLL = 1
 MAX_AOT_UNROLL = 32
 MAX_AOT_SPECIALIZATIONS = 4
+
+# M7 whitelisted known-send selectors: selector -> (kind_id, expected_nargs).
+# Must stay in exact sync with LLVMIR_KSEL_* enum in src/llvmir/src/runtime_bridge.inc!
+KNOWN_SEND_KINDS: Dict[str, Tuple[int, int]] = {
+    "byteAt:": (0, 1),
+    "basicAt:": (1, 1),
+    "basicAt:put:": (2, 2),
+    "byteAt:put:": (3, 2),
+    "bitXor:": (4, 1),
+    "min:": (5, 1),
+    "max:": (6, 1),
+    "between:and:": (7, 2),
+    "sqrt": (8, 0),
+    "squared": (9, 0),
+    "asFloat": (10, 0),
+}
 
 # Bytecodes supported natively by lower_pass3_aot.py (from canonical.ll)
 SUPPORTED_SIMPLE_OPS = set(
@@ -615,6 +631,49 @@ def _merge_unroll_hint(
     return None, True, True
 
 
+def _validate_known_send_literals(
+    raw: object, num_literals: int, method_name: str
+) -> Optional[List[List[object]]]:
+    """Validate and normalize optional 'known_send_literals' field.
+    Returns sorted deduplicated [[idx, sel], ...] (possibly empty), or None if malformed (with warning).
+    """
+    if not isinstance(raw, list):
+        print(
+            f"  [warn] {method_name}: malformed known_send_literals (expected list); dropping field",
+            file=sys.stderr,
+        )
+        return None
+    by_idx: Dict[int, str] = {}
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            print(
+                f"  [warn] {method_name}: malformed known_send_literals entry {item!r}; dropping field",
+                file=sys.stderr,
+            )
+            return None
+        idx, sel = item[0], item[1]
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= num_literals:
+            print(
+                f"  [warn] {method_name}: out-of-range known_send_literals index {idx!r} (num_literals={num_literals}); dropping field",
+                file=sys.stderr,
+            )
+            return None
+        if not isinstance(sel, str) or sel not in KNOWN_SEND_KINDS:
+            print(
+                f"  [warn] {method_name}: unknown known_send_literals selector {sel!r}; dropping field",
+                file=sys.stderr,
+            )
+            return None
+        if idx in by_idx and by_idx[idx] != sel:
+            print(
+                f"  [warn] {method_name}: conflicting known_send_literals at idx {idx} ({by_idx[idx]!r} vs {sel!r}); dropping field",
+                file=sys.stderr,
+            )
+            return None
+        by_idx[idx] = sel
+    return [[idx, by_idx[idx]] for idx in sorted(by_idx.keys())]
+
+
 def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[str]]:
     """Validate a profile JSON entry against its header_oop and bytecodes, returning a normalized copy."""
     try:
@@ -726,6 +785,12 @@ def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[st
                 srec["sources"] = sorted(cur["sources"])
             norm_specs.append(srec)
 
+    norm_ksels: Optional[List[List[object]]] = None
+    if "known_send_literals" in it and it["known_send_literals"] is not None:
+        norm_ksels = _validate_known_send_literals(
+            it["known_send_literals"], exp_lits, str(it.get("name", "<unnamed>"))
+        )
+
     ok, reason = decode_and_validate_sistav1(bc, exp_temps)
     if not ok:
         return None, reason
@@ -755,6 +820,10 @@ def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[st
         norm["specializations"] = norm_specs
     else:
         norm.pop("specializations", None)
+    if norm_ksels:
+        norm["known_send_literals"] = norm_ksels
+    else:
+        norm.pop("known_send_literals", None)
     return norm, None
 
 
@@ -771,17 +840,19 @@ def extract_from_image(
         if skipped_out is not None:
             skipped_out.append({"name": name, "reason": reason})
 
+    known_sels_st = " ".join(f"#'{s}'" for s in KNOWN_SEND_KINDS.keys())
     lines_st = [
-        "| out specs seen emitMethod pragmaMethods tab allowedTypes |",
+        "| out specs seen emitMethod pragmaMethods tab allowedTypes knownSels |",
         "tab := Character tab.",
         "allowedTypes := #( #SmallInteger #SmallFloat64 #Array #ByteArray #ByteString #Float32Array #Float64Array #WordArray ).",
+        f"knownSels := #( {known_sels_st} ).",
         "out := WriteStream on: String new.",
         "seen := IdentitySet new.",
         "emitMethod := [ :cls :m :aotTarget |",
         "  (m notNil and: [ (seen includes: m) not ]) ifTrue: [",
         "    m primitive = 0",
         "      ifTrue: [",
-        "        | isMeta clsName typePs unrollPs vecPs hintErr typeMap unrollVal vecVal hintJson |",
+        "        | isMeta clsName typePs unrollPs vecPs hintErr typeMap unrollVal vecVal hintJson kselStr |",
         "        seen add: m.",
         "        isMeta := cls isMeta.",
         "        clsName := cls instanceSide name asString.",
@@ -857,6 +928,17 @@ def extract_from_image(
         "                needComma ifTrue: [ hs nextPut: $, ].",
         "                hs nextPutAll: '\"vectorize\":true' ].",
         "              hs nextPut: $} ].",
+        "            kselStr := String streamContents: [ :ks |",
+        "              | first litMax |",
+        "              first := true.",
+        "              litMax := (m numLiterals - 2) max: 0.",
+        "              1 to: litMax do: [ :li |",
+        "                | lit |",
+        "                lit := m literalAt: li.",
+        "                (lit isSymbol and: [ knownSels identityIncludes: lit ]) ifTrue: [",
+        "                  first ifFalse: [ ks nextPut: $, ].",
+        "                  ks nextPutAll: (li - 1) asString; nextPut: $:; nextPutAll: lit asString.",
+        "                  first := false ] ] ].",
         "            out nextPutAll: 'AOTM'; nextPut: tab;",
         "              nextPutAll: clsName; nextPut: tab;",
         "              nextPutAll: (isMeta ifTrue: ['1'] ifFalse: ['0']); nextPut: tab;",
@@ -871,7 +953,7 @@ def extract_from_image(
         "            m initialPC to: m endPC do: [ :i |",
         "              i > m initialPC ifTrue: [ out nextPut: $, ].",
         "              out nextPutAll: (m at: i) asString ].",
-        "            out nextPut: tab; nextPutAll: aotTarget; nextPut: tab; nextPutAll: hintJson; lf ] ]",
+        "            out nextPut: tab; nextPutAll: aotTarget; nextPut: tab; nextPutAll: hintJson; nextPut: tab; nextPutAll: kselStr; lf ] ]",
         "      ifFalse: [",
         "        out nextPutAll: 'AOTS'; nextPut: tab;",
         "          nextPutAll: cls name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
@@ -967,7 +1049,7 @@ def extract_from_image(
         if not ln.startswith("AOTM\t"):
             continue
         parts = ln.split("\t")
-        if len(parts) not in (13, 14):
+        if len(parts) not in (13, 14, 15):
             _record_skip("<malformed AOTM>", f"unexpected field count {len(parts)}")
             continue
         (
@@ -985,7 +1067,8 @@ def extract_from_image(
             bc_s,
             aot_target,
         ) = parts[:13]
-        hints_raw = parts[13].strip() if len(parts) == 14 else ""
+        hints_raw = parts[13].strip() if len(parts) >= 14 else ""
+        ksel_raw = parts[14].strip() if len(parts) >= 15 else ""
         name = f"{cls_name}{' class' if is_meta == '1' else ''}>>#{sel}"
         if aot_target not in ("all", "native", "wasm"):
             reason = f"invalid aot_target {aot_target!r}"
@@ -1085,6 +1168,28 @@ def extract_from_image(
                     entry["aot_unroll"] = h_unroll
                 if h_vec:
                     entry["aot_vectorize"] = True
+        if ksel_raw:
+            raw_pairs = []
+            ksel_ok = True
+            for tok in ksel_raw.split(","):
+                if ":" not in tok:
+                    ksel_ok = False
+                    break
+                idx_s, ksel_name = tok.split(":", 1)
+                try:
+                    raw_pairs.append([int(idx_s), ksel_name])
+                except ValueError:
+                    ksel_ok = False
+                    break
+            if ksel_ok:
+                norm_ksels = _validate_known_send_literals(raw_pairs, nl, name)
+                if norm_ksels:
+                    entry["known_send_literals"] = norm_ksels
+            else:
+                print(
+                    f"  [warn {img_tag}] {name}: malformed known_send_literals field {ksel_raw!r}; dropping field",
+                    file=sys.stderr,
+                )
         extracted.append(entry)
     return extracted
 
@@ -1107,6 +1212,12 @@ def _merge_entry(
     in_gen_u = it.get("aot_unroll")
     in_gen_v = bool(it.get("aot_vectorize", False))
     in_specs = it.get("specializations") or []
+    in_ksel_raw = it.get("known_send_literals")
+    in_ksel_set: Optional[Set[Tuple[int, str]]] = (
+        {(int(p[0]), str(p[1])) for p in in_ksel_raw}
+        if in_ksel_raw is not None
+        else None
+    )
 
     if key not in by_key:
         entry = dict(it)
@@ -1116,6 +1227,7 @@ def _merge_entry(
         entry.pop("aot_unroll", None)
         entry.pop("aot_vectorize", None)
         entry.pop("specializations", None)
+        entry.pop("known_send_literals", None)
         if incoming_tgt == "all":
             entry.pop("aot_target", None)
         else:
@@ -1124,6 +1236,7 @@ def _merge_entry(
         entry["_gen_unroll"] = in_gen_u
         entry["_gen_unroll_conflict"] = False
         entry["_gen_vec"] = in_gen_v
+        entry["_ksel_set"] = set(in_ksel_set) if in_ksel_set is not None else None
         spec_by_sig: Dict[Tuple[Tuple[str, str], ...], dict] = {}
         for sp in in_specs:
             sig = _canonical_type_sig(sp["types"])
@@ -1164,6 +1277,12 @@ def _merge_entry(
         e["_gen_unroll"] = new_gu
         e["_gen_unroll_conflict"] = new_guc
         e["_gen_vec"] = e["_gen_vec"] or in_gen_v
+        # Order-independent intersection merge of known_send_literals (absent = no opinion)
+        if in_ksel_set is not None:
+            if e["_ksel_set"] is None:
+                e["_ksel_set"] = set(in_ksel_set)
+            else:
+                e["_ksel_set"] = e["_ksel_set"] & in_ksel_set
 
         # Order-independent merge of specializations (union by exact types signature)
         spec_by_sig = e["_spec_by_sig"]
@@ -1198,6 +1317,7 @@ def _finalize_entry(e: dict) -> dict:
     gen_u = e.pop("_gen_unroll", None)
     gen_u_conf = e.pop("_gen_unroll_conflict", False)
     gen_v = e.pop("_gen_vec", False)
+    ksel_set: Optional[Set[Tuple[int, str]]] = e.pop("_ksel_set", None)
     spec_by_sig: Dict[Tuple[Tuple[str, str], ...], dict] = e.pop("_spec_by_sig", {})
     e.pop("_from_image", None)
 
@@ -1232,6 +1352,10 @@ def _finalize_entry(e: dict) -> dict:
         e["specializations"] = specs_out
     else:
         e.pop("specializations", None)
+    if ksel_set:
+        e["known_send_literals"] = [[i, s] for i, s in sorted(ksel_set)]
+    else:
+        e.pop("known_send_literals", None)
     return e
 
 

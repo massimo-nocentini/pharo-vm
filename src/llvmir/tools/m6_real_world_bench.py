@@ -714,12 +714,51 @@ def parse_aot_jit_stats(stderr_text: str) -> Dict[str, object]:
     aot_lines = []
     jit_lines = []
     aot_methods = []
+    aot_summary: Dict[str, object] = {}
+    jit_summary: Dict[str, object] = {}
     for line in stderr_text.splitlines():
         s = line.strip()
-        if "[LLVMIR-AOT]" in s or "[AOT]" in s or "aot_" in s.lower():
+        if "[LLVM-IR Pass 3 AOT]" in s or "[LLVMIR-AOT]" in s or "[AOT]" in s or "aot_" in s.lower():
             aot_lines.append(s)
-        if "[LLVMIR-JIT]" in s or "[JIT]" in s or "jit_" in s.lower():
+        if "[LLVM-IR Pass 2 JIT]" in s or "[LLVMIR-JIT]" in s or "[JIT]" in s or "jit_" in s.lower():
             jit_lines.append(s)
+        if "[LLVM-IR Pass 3 AOT]" in s:
+            for key in (
+                "table", "matches", "first_calls", "osr",
+                "prim_stay", "prim_bail", "miss_stay", "miss_bail",
+                "invals", "clean_ci",
+            ):
+                m_kv = re.search(rf"\b{key}=(\d+)", s)
+                if m_kv:
+                    aot_summary[key] = int(m_kv.group(1))
+            m_pb = re.search(r"prim_bail=\d+\(sw=(\d+)\s+fail=(\d+)\s+ep=(\d+)\s+ip=(\d+)\)", s)
+            if m_pb:
+                aot_summary["prim_bail_sw"] = int(m_pb.group(1))
+                aot_summary["prim_bail_fail"] = int(m_pb.group(2))
+                aot_summary["prim_bail_ep"] = int(m_pb.group(3))
+                aot_summary["prim_bail_ip"] = int(m_pb.group(4))
+            for hkey in ("fast_flags", "sel_flags"):
+                m_hk = re.search(rf"\b{hkey}=(0x[0-9a-fA-F]+)", s)
+                if m_hk:
+                    aot_summary[hkey] = m_hk.group(1)
+        if "[LLVM-IR Pass 2 JIT]" in s:
+            for key in (
+                "compiled", "declined", "code_bytes",
+                "pic_misses", "osr", "flushes", "scav_scans",
+                "aot_pin_declines",
+            ):
+                m_kv = re.search(rf"\b{key}=(\d+)", s)
+                if m_kv:
+                    jit_summary[key] = int(m_kv.group(1))
+            m_hc = re.search(r"\(hot=(\d+)\s+cold=(\d+)\)", s)
+            if m_hc:
+                jit_summary["hot_bytes"] = int(m_hc.group(1))
+                jit_summary["cold_bytes"] = int(m_hc.group(2))
+            m_hints = re.search(r"hints\(eager=(\d+)\s+never=(\d+)\s+no_osr=(\d+)\)", s)
+            if m_hints:
+                jit_summary["hint_eager"] = int(m_hints.group(1))
+                jit_summary["hint_never"] = int(m_hints.group(2))
+                jit_summary["hint_no_osr"] = int(m_hints.group(3))
         # Match per-method AOT lines e.g. "  [161] FzfAlgorithm>>... hits=123 ..."
         m = re.search(r"([A-Za-z0-9_ ]+>>#?\S+)\s+.*?(?:hits|calls|entries|spec)", s)
         if m:
@@ -727,6 +766,8 @@ def parse_aot_jit_stats(stderr_text: str) -> Dict[str, object]:
     return {
         "aot_lines": aot_lines,
         "jit_lines": jit_lines,
+        "aot_summary": aot_summary,
+        "jit_summary": jit_summary,
         "aot_method_lines": aot_methods,
         "raw_stderr": stderr_text,
     }
@@ -897,26 +938,53 @@ def format_markdown(report: Dict) -> str:
     return "\n".join(lines)
 
 
-def parse_cell_spec(spec: str) -> Tuple[str, str, str, bool]:
-    """Parse NAME=VM_PATH::IMAGE_PATH[::wasm]"""
+def parse_cell_spec(spec: str) -> Tuple[str, str, str, bool, Dict[str, str]]:
+    """Parse NAME=VM_PATH::IMAGE_PATH[::wasm][::env=K=V,K2=V2]"""
     if "=" not in spec:
-        raise argparse.ArgumentTypeError(f"Invalid --cell '{spec}': expected NAME=VM::IMAGE[::wasm]")
+        raise argparse.ArgumentTypeError(
+            f"Invalid --cell '{spec}': expected NAME=VM::IMAGE[::wasm][::env=K=V,...]"
+        )
     name, rest = spec.split("=", 1)
     parts = rest.split("::")
-    if len(parts) not in (2, 3):
-        raise argparse.ArgumentTypeError(f"Invalid --cell '{spec}': expected NAME=VM::IMAGE[::wasm]")
+    if len(parts) < 2:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --cell '{spec}': expected NAME=VM::IMAGE[::wasm][::env=K=V,...]"
+        )
     vm_path, img_path = parts[0], parts[1]
-    is_wasm = (len(parts) == 3 and parts[2].lower() == "wasm") or name.startswith("wasm")
-    return name, vm_path, img_path, is_wasm
+    is_wasm = name.startswith("wasm")
+    cell_env: Dict[str, str] = {}
+    for opt in parts[2:]:
+        if opt.lower() == "wasm":
+            is_wasm = True
+        elif opt.startswith("env="):
+            raw_kv = opt[4:]
+            if not raw_kv:
+                continue
+            for item in raw_kv.split(","):
+                if "=" not in item:
+                    raise argparse.ArgumentTypeError(
+                        f"Invalid env entry '{item}' in --cell '{spec}': expected K=V"
+                    )
+                k, v = item.split("=", 1)
+                if not k:
+                    raise argparse.ArgumentTypeError(
+                        f"Empty env key in --cell '{spec}'"
+                    )
+                cell_env[k] = v
+        else:
+            raise argparse.ArgumentTypeError(
+                f"Unknown --cell option '{opt}' in '{spec}': expected 'wasm' or 'env=K=V,...'"
+            )
+    return name, vm_path, img_path, is_wasm, cell_env
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Milestone M6 Real-World Benchmark & Parity Harness")
+    ap = argparse.ArgumentParser(description="Milestone M6/M7 Real-World Benchmark & Parity Harness")
     ap.add_argument(
         "--cell",
         action="append",
         required=True,
-        help="Benchmark cell spec: NAME=VM_PATH::IMAGE_PATH[::wasm] (repeatable)",
+        help="Benchmark cell spec: NAME=VM_PATH::IMAGE_PATH[::wasm][::env=K=V,K2=V2] (repeatable)",
     )
     ap.add_argument("--corpus-vm", default=None, help="Native VM used to extract the shared symbol corpus")
     ap.add_argument("--corpus-image", default=None, help="Image used to extract the shared symbol corpus")
@@ -937,7 +1005,7 @@ def main() -> int:
     corpus_vm = args.corpus_vm
     corpus_img = args.corpus_image
     if not corpus_vm or not corpus_img:
-        for name, vm, img, is_wasm in cell_specs:
+        for name, vm, img, is_wasm, _cell_env in cell_specs:
             if not is_wasm:
                 corpus_vm, corpus_img = vm, img
                 break
@@ -951,8 +1019,9 @@ def main() -> int:
         print(f"[corpus] extracted {n_syms} real Pharo 15 symbols -> {corpus_path}", file=sys.stderr)
 
         results_by_cell: Dict[str, Dict] = {}
-        for name, vm_path, img_path, is_wasm in cell_specs:
-            print(f"[run] cell={name} ({'wasm' if is_wasm else 'native'}) warmup={args.warmup} iters={args.iterations}...", file=sys.stderr)
+        for name, vm_path, img_path, is_wasm, cell_env in cell_specs:
+            env_desc = f" env={cell_env}" if cell_env else ""
+            print(f"[run] cell={name} ({'wasm' if is_wasm else 'native'}{env_desc}) warmup={args.warmup} iters={args.iterations}...", file=sys.stderr)
             timings, edges, stderr_txt = run_cell(
                 cell_name=name,
                 vm_path=vm_path,
@@ -964,17 +1033,20 @@ def main() -> int:
                 run_apps=not args.skip_apps,
                 run_kernels=not args.skip_kernels,
                 run_edges=not args.skip_edges,
+                extra_env=cell_env or None,
             )
             entry = {
                 "vm": vm_path,
                 "image": img_path,
                 "is_wasm": is_wasm,
+                "env": cell_env,
                 "timings": timings,
                 "edges": edges,
             }
             if args.stats:
                 print(f"[stats] capturing LLVMIR_AOT_STATS/JIT_STATS for {name}...", file=sys.stderr)
-                stats_env = {"LLVMIR_AOT_STATS": "1"}
+                stats_env = dict(cell_env)
+                stats_env["LLVMIR_AOT_STATS"] = "1"
                 if not is_wasm:
                     stats_env["LLVMIR_JIT_STATS"] = "1"
                 _, _, stats_stderr = run_cell(

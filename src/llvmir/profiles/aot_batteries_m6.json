@@ -316,6 +316,12 @@
           ]
         }
       ],
+      "known_send_literals": [
+        [
+          1,
+          "byteAt:"
+        ]
+      ],
       "id": "m000_FzfAlgorithm_asciiFuzzyBoundsFor_pattern_caseSen"
     },
     {
@@ -640,6 +646,12 @@
           ]
         }
       ],
+      "known_send_literals": [
+        [
+          17,
+          "max:"
+        ]
+      ],
       "id": "m001_FzfAlgorithm_calculateScore_pattern_start_end_ca"
     },
     {
@@ -878,6 +890,12 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          14,
+          "byteAt:"
+        ]
       ],
       "id": "m002_FzfAlgorithm_fuzzyMatchV2_pattern_caseSensitive_"
     },
@@ -1404,6 +1422,16 @@
           ]
         }
       ],
+      "known_send_literals": [
+        [
+          18,
+          "min:"
+        ],
+        [
+          25,
+          "max:"
+        ]
+      ],
       "id": "m003_FzfAlgorithm_fuzzyMatchV2Phase2_pattern_firstIdx"
     },
     {
@@ -1500,6 +1528,12 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          1,
+          "byteAt:"
+        ]
       ],
       "id": "m004_FzfNormalizer_class_isPureAscii"
     },
@@ -1729,6 +1763,12 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          2,
+          "min:"
+        ]
       ],
       "id": "m006_ModernCairoStamps_class_premultipliedWordAlpha_r"
     },
@@ -2164,6 +2204,16 @@
           ]
         }
       ],
+      "known_send_literals": [
+        [
+          1,
+          "asFloat"
+        ],
+        [
+          4,
+          "max:"
+        ]
+      ],
       "id": "m007_ModernCairoStamps_class_renderCornerCoverageFall"
     },
     {
@@ -2273,6 +2323,24 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          3,
+          "min:"
+        ],
+        [
+          4,
+          "max:"
+        ],
+        [
+          5,
+          "squared"
+        ],
+        [
+          6,
+          "sqrt"
+        ]
       ],
       "id": "m008_ModernCairoStamps_class_segmentDistanceX_y_x1_y1"
     },
@@ -2427,6 +2495,12 @@
         "ModernCairoStamps class>>#unpremultiplyForm:"
       ],
       "aot_unroll": 4,
+      "known_send_literals": [
+        [
+          9,
+          "min:"
+        ]
+      ],
       "id": "m009_ModernCairoStamps_class_unpremultiplyForm"
     },
     {
@@ -2831,6 +2905,12 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          13,
+          "min:"
+        ]
       ],
       "id": "m010_ModernCornerRounder_class_blendCornerUnder_over_"
     },
@@ -3246,6 +3326,12 @@
           ]
         }
       ],
+      "known_send_literals": [
+        [
+          2,
+          "bitXor:"
+        ]
+      ],
       "id": "m012_RTPackedTreeCollection_hilbertX_y"
     },
     {
@@ -3377,6 +3463,12 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          1,
+          "bitXor:"
+        ]
       ],
       "id": "m013_RTreeCollection_hilbertX_y_order"
     },
@@ -3568,6 +3660,16 @@
             "p15-m6"
           ]
         }
+      ],
+      "known_send_literals": [
+        [
+          2,
+          "basicAt:"
+        ],
+        [
+          7,
+          "between:and:"
+        ]
       ],
       "id": "m014_SimdCSVNumbers_class_integerFrom"
     },
@@ -3844,6 +3946,16 @@
           ]
         }
       ],
+      "known_send_literals": [
+        [
+          1,
+          "basicAt:"
+        ],
+        [
+          18,
+          "between:and:"
+        ]
+      ],
       "id": "m015_SimdCSVSmalltalk_decodeUTF8_from_to"
     },
     {
@@ -4045,6 +4157,16 @@
         "SimdCSVSmalltalk>>#integer"
       ],
       "aot_unroll": 4,
+      "known_send_literals": [
+        [
+          0,
+          "basicAt:"
+        ],
+        [
+          6,
+          "between:and:"
+        ]
+      ],
       "id": "m016_SimdCSVSmalltalk_integer"
     },
     {
@@ -4443,6 +4565,12 @@
         "SimdCSVSmalltalk>>#scan"
       ],
       "aot_unroll": 4,
+      "known_send_literals": [
+        [
+          0,
+          "basicAt:"
+        ]
+      ],
       "id": "m017_SimdCSVSmalltalk_scan"
     },
     {

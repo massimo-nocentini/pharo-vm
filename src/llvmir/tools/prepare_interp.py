@@ -292,8 +292,10 @@ def main() -> None:
 
     if jit_mode:
         # Hook all Spur64 GC, become:, and cache invalidation sites for Pass 2 JIT!
-        # GC-only flushes (fullGC / forgetFreedClassIndices) flush JIT code without bumping AOT epoch.
-        tail = hook_flush_method_cache(tail, "llvmir_jit_flush_all();", "llvmir_jit_flush_all_gc();")
+        # GC-only flushes (fullGC / forgetFreedClassIndices) flush JIT code without bumping AOT epoch,
+        # and clear AOT's cached Symbol oop table (llvmir_aot_ksel) so relocated Symbols re-cache cleanly.
+        gc_hook = "llvmir_jit_flush_all_gc(); llvmir_aot_clear_ksel();" if aot_mode else "llvmir_jit_flush_all_gc();"
+        tail = hook_flush_method_cache(tail, "llvmir_jit_flush_all();", gc_hook)
         tail = rewrite_in(
             tail,
             "/* end flushMethodCacheFrom:to: */",
@@ -324,7 +326,9 @@ def main() -> None:
         btxt = rewrite_in(
             btxt,
             "if (_theBecomeEffectsFlags != 0) {",
-            "llvmir_jit_flush_mega_cache();\n\tif (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_jit_flush_all();",
+            "llvmir_jit_flush_mega_cache();\n"
+            + ("\tllvmir_aot_clear_ksel();\n" if aot_mode else "")
+            + "\tif (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_jit_flush_all();",
             1,
             "JIT postBecomeAction hook",
         )
@@ -413,8 +417,9 @@ def main() -> None:
         # Hook Spur64 become: / cache invalidation / CompiledCode bytecode writes for Pass 3 AOT
         # (when Pass 2 JIT is OFF, e.g. WebAssembly or Native Pass 1 + Pass 3 AOT).
         # GC-only flushes (fullGC / forgetFreedClassIndices) already zero methodCache & atCache
-        # and never mutate CompiledMethod bytecodes, so they must NOT bump g_aot_epoch.
-        tail = hook_flush_method_cache(tail, "llvmir_aot_invalidate_all();", "")
+        # and never mutate CompiledMethod bytecodes, so they must NOT bump g_aot_epoch,
+        # but must clear llvmir_aot_ksel so GC-relocated Symbol oops re-cache cleanly.
+        tail = hook_flush_method_cache(tail, "llvmir_aot_invalidate_all();", "llvmir_aot_clear_ksel();")
         tail = rewrite_in(
             tail,
             "/* end flushMethodCacheForMethod: */",
@@ -437,7 +442,7 @@ def main() -> None:
         btxt = rewrite_in(
             btxt,
             "if (_theBecomeEffectsFlags != 0) {",
-            "if (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_aot_invalidate_all();",
+            "llvmir_aot_clear_ksel();\n\tif (_theBecomeEffectsFlags != 0) {\n\t\tllvmir_clean_closure_invalidate(1);\n\t\tllvmir_aot_invalidate_all();",
             1,
             "AOT postBecomeAction hook",
         )

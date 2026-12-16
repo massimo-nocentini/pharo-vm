@@ -239,6 +239,35 @@ static uint64_t g_jit_stat_pic_misses = 0;
 static uint64_t g_jit_stat_osr_entries = 0;
 static uint64_t g_jit_stat_hint_eager = 0;
 static uint64_t g_jit_stat_hint_no_osr = 0;
+#ifdef LLVM_IR_AOT
+static uint8_t  g_jit_aot_pin_mode = 0U; /* 0=auto (flags & 8), 1=m6 (flags & 2), 2=none */
+static uint8_t  g_jit_aot_pin_parsed = 0U;
+static uint64_t g_jit_stat_aot_pin_declines = 0;
+
+static inline uint8_t
+llvmir_jit_get_aot_pin_mode(void)
+{
+    if (__builtin_expect(!g_jit_aot_pin_parsed, 0)) {
+        g_jit_aot_pin_parsed = 1U;
+        const char *pin = getenv("LLVMIR_AOT_PIN");
+        if (pin && pin[0] != '\0') {
+            if (strcmp(pin, "auto") == 0) {
+                g_jit_aot_pin_mode = 0U;
+            } else if (strcmp(pin, "m6") == 0) {
+                g_jit_aot_pin_mode = 1U;
+            } else if (strcmp(pin, "none") == 0) {
+                g_jit_aot_pin_mode = 2U;
+            } else {
+                fprintf(stderr,
+                    "[LLVM-IR Pass 2 JIT] WARNING: unrecognized LLVMIR_AOT_PIN='%s' (expected auto|m6|none); defaulting to auto\n",
+                    pin);
+                g_jit_aot_pin_mode = 0U;
+            }
+        }
+    }
+    return g_jit_aot_pin_mode;
+}
+#endif
 static uint32_t g_jit_lat_samples[LLVMIR_JIT_LAT_SAMPLES];
 static uint32_t g_jit_lat_count = 0;
 
@@ -680,7 +709,11 @@ llvmir_jit_initial_threshold(Oop m)
 static void
 llvmir_jit_print_stats(void)
 {
-    if (!g_jit_stat_compiles && !g_jit_stat_declined && !g_jit_stat_hint_never && !g_jit_stat_hint_no_osr) return;
+    if (!g_jit_stat_compiles && !g_jit_stat_declined && !g_jit_stat_hint_never && !g_jit_stat_hint_no_osr
+#ifdef LLVM_IR_AOT
+        && !g_jit_stat_aot_pin_declines
+#endif
+    ) return;
     double mean_us = g_jit_stat_compiles
         ? ((double)g_jit_stat_compile_ns / 1000.0) / (double)g_jit_stat_compiles
         : 0.0;
@@ -690,6 +723,27 @@ llvmir_jit_print_stats(void)
         med_us = (double)g_jit_lat_samples[g_jit_lat_count / 2] / 1000.0;
         p95_us = (double)g_jit_lat_samples[(g_jit_lat_count * 95) / 100] / 1000.0;
     }
+#ifdef LLVM_IR_AOT
+    fprintf(stderr,
+        "[LLVM-IR Pass 2 JIT] compiled=%llu declined=%llu code_bytes=%llu (hot=%llu cold=%llu) "
+        "latency(us): mean=%.2f median=%.2f p95=%.2f max=%.2f "
+        "pic_misses=%llu osr=%llu flushes=%llu scav_scans=%llu "
+        "hints(eager=%llu never=%llu no_osr=%llu) aot_pin_declines=%llu\n",
+        (unsigned long long)g_jit_stat_compiles,
+        (unsigned long long)g_jit_stat_declined,
+        (unsigned long long)g_jit_stat_code_bytes,
+        (unsigned long long)g_jit_stat_hot_bytes,
+        (unsigned long long)g_jit_stat_cold_bytes,
+        mean_us, med_us, p95_us, (double)g_jit_stat_compile_ns_max / 1000.0,
+        (unsigned long long)g_jit_stat_pic_misses,
+        (unsigned long long)g_jit_stat_osr_entries,
+        (unsigned long long)g_jit_stat_flushes,
+        (unsigned long long)g_jit_stat_scav_scans,
+        (unsigned long long)g_jit_stat_hint_eager,
+        (unsigned long long)g_jit_stat_hint_never,
+        (unsigned long long)g_jit_stat_hint_no_osr,
+        (unsigned long long)g_jit_stat_aot_pin_declines);
+#else
     fprintf(stderr,
         "[LLVM-IR Pass 2 JIT] compiled=%llu declined=%llu code_bytes=%llu (hot=%llu cold=%llu) "
         "latency(us): mean=%.2f median=%.2f p95=%.2f max=%.2f "
@@ -708,6 +762,7 @@ llvmir_jit_print_stats(void)
         (unsigned long long)g_jit_stat_hint_eager,
         (unsigned long long)g_jit_stat_hint_never,
         (unsigned long long)g_jit_stat_hint_no_osr);
+#endif
     if (!g_jit_prof_enabled) return;
     fprintf(stderr,
         "  [PROF] pic_miss breakdown: pure_fill=%llu pure_poly=%llu quick<=295=%llu quick>295=%llu c_prim=%llu mc_miss=%llu\n",
@@ -1109,6 +1164,9 @@ llvmir_jit_init_arena(void)
             g_jit_perf_map_enabled = 1;
             atexit(llvmir_jit_perf_map_close);
         }
+#ifdef LLVM_IR_AOT
+        (void)llvmir_jit_get_aot_pin_mode();
+#endif
     }
 }
 
@@ -3074,12 +3132,19 @@ llvmir_jit_compile_method(Oop m)
     if (existing) return existing;
 
 #ifdef LLVM_IR_AOT
-    /* Keep fast-loop Pass 3 AOT methods (flags bit 1: to:do:, do:, inject:into:,
-     * associationsDo:, keysAndValuesDo:, collect:) pinned on AOT in Hybrid mode! */
+    /* Keep pinned Pass 3 AOT methods on AOT in Hybrid mode!
+     * LLVMIR_AOT_PIN=auto (default): pin when flags bit 3 (8U) is set (M7 selective pinning).
+     * LLVMIR_AOT_PIN=m6:             pin when flags bit 1 (2U) is set (M6 behavior for ablation).
+     * LLVMIR_AOT_PIN=none:           never pin due to AOT flags (pure ablation). */
     {
         int32_t aidx = llvmir_aot_lookup_index(m);
-        if (aidx >= 0 && (llvmir_aot_table[aidx].flags & 2U) != 0U) {
-            return NULL;
+        if (aidx >= 0) {
+            uint8_t pin_mode = llvmir_jit_get_aot_pin_mode();
+            uint32_t pin_mask = (pin_mode == 0U) ? 8U : ((pin_mode == 1U) ? 2U : 0U);
+            if (pin_mask != 0U && (llvmir_aot_table[aidx].flags & pin_mask) != 0U) {
+                g_jit_stat_aot_pin_declines++;
+                return NULL;
+            }
         }
     }
 #endif

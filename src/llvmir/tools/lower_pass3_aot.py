@@ -58,6 +58,8 @@ from lower_pass1 import (
     OFF_OUT_TOS,
     OFF_PERM_START,
     OFF_POINT_HDR,
+    OFF_PRIM_AT,
+    OFF_PRIM_ATPUT,
     OFF_PRIM_CLASS,
     OFF_PRIM_FCL,
     OFF_PRIM_FCL_NOCS,
@@ -83,6 +85,7 @@ from lower_pass1 import (
     parse_args,
     parse_canonical_ll,
 )
+from extract_aot_profile import KNOWN_SEND_KINDS
 
 # Pass 3 AOT HotState offsets (must match spur64_types.h & runtime_bridge.inc)
 OFF_AOT_OUT_ENTRY_NOJIT = 296
@@ -93,6 +96,10 @@ OFF_AOT_BSTR_CI_NOJIT   = 328
 OFF_AOT_F32_CI_NOJIT    = 336
 OFF_AOT_F64_CI_NOJIT    = 340
 OFF_AOT_WORD_CI_NOJIT   = 344
+OFF_AOT_SEL_FLAGS_NOJIT = 348
+OFF_PRIM_BITXOR_NOJIT   = 352
+OFF_PRIM_ASFLOAT_NOJIT  = 360
+OFF_PRIM_SF_SQRT_NOJIT  = 368
 OFF_AOT_OUT_ENTRY_JIT   = 416
 OFF_AOT_EPOCH_P_JIT     = 424
 OFF_AOT_ARR_CI_JIT      = 440
@@ -101,6 +108,10 @@ OFF_AOT_BSTR_CI_JIT     = 448
 OFF_AOT_F32_CI_JIT      = 456
 OFF_AOT_F64_CI_JIT      = 460
 OFF_AOT_WORD_CI_JIT     = 464
+OFF_AOT_SEL_FLAGS_JIT   = 468
+OFF_PRIM_BITXOR_JIT     = 472
+OFF_PRIM_ASFLOAT_JIT    = 480
+OFF_PRIM_SF_SQRT_JIT    = 488
 
 ALLOWED_AOT_TYPES = frozenset((
     "SmallInteger",
@@ -264,6 +275,201 @@ class AddrHelper:
             out.append(f"  store i64 {v64}, ptr {p}, align 8")
         else:
             out.append(f"  store ptr {val_a}, ptr {p}, align 8")
+
+
+def emit_needs_write_barrier_ir(
+    dst_lines: List[str],
+    tg: TempGen,
+    load_vm_fn,
+    r_v: str,
+    h_v: str,
+    v_v: str,
+    cur_lbl: str,
+    dst: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Emit Spur64 write-barrier check (returns 1 iff old->young unremembered OR perm-space)."""
+    smask = load_vm_fn("i64", OFF_SPACE_MASK)
+    omask = load_vm_fn("i64", OFF_OLD_MASK)
+    pstart = load_vm_fn("i64", OFF_PERM_START)
+    ra = tg.next("wbra")
+    rold = tg.next("wbrold")
+    rperm = tg.next("wbrp")
+    chk_slow = tg.next("wbcs")
+    l_slow = tg.label("wbs")
+    l_dn = tg.label("wbd")
+    dst_lines.extend([
+        f"  {ra} = and i64 {r_v}, {smask}",
+        f"  {rold} = icmp eq i64 {ra}, {omask}",
+        f"  {rperm} = icmp uge i64 {r_v}, {pstart}",
+        f"  {chk_slow} = or i1 {rold}, {rperm}",
+        f"  br i1 {chk_slow}, label %{l_slow}, label %{l_dn}, !prof !1",
+        f"{l_slow}:",
+    ])
+    nmask = load_vm_fn("i64", OFF_NEW_MASK)
+    nstart = load_vm_fn("i64", OFF_NEW_START)
+    vt = tg.next("wbvt")
+    vp = tg.next("wbvp")
+    va = tg.next("wbva")
+    vnew = tg.next("wbvnew")
+    vlo = tg.next("wbvlo")
+    v_in_new = tg.next("wbvin")
+    rem = tg.next("wbrem")
+    notrem = tg.next("wbnr")
+    c1 = tg.next("wbc1")
+    c2 = tg.next("wbc2")
+    c3 = tg.next("wbc3")
+    c4 = tg.next("wbc4")
+    sres = tg.next("wbsr")
+    res = dst or tg.next("wbr")
+    dst_lines.extend([
+        f"  {vt} = and i64 {v_v}, 7",
+        f"  {vp} = icmp eq i64 {vt}, 0",
+        f"  {va} = and i64 {v_v}, {smask}",
+        f"  {vnew} = icmp eq i64 {va}, {nmask}",
+        f"  {vlo} = icmp uge i64 {v_v}, {nstart}",
+        f"  {v_in_new} = and i1 {vnew}, {vlo}",
+        f"  {rem} = and i32 {h_v}, 536870912",
+        f"  {notrem} = icmp eq i32 {rem}, 0",
+        f"  {c1} = and i1 {vp}, {rold}",
+        f"  {c2} = and i1 {c1}, {v_in_new}",
+        f"  {c3} = and i1 {c2}, {notrem}",
+        f"  {c4} = or i1 {c3}, {rperm}",
+        f"  {sres} = zext i1 {c4} to i32",
+        f"  br label %{l_dn}",
+        f"{l_dn}:",
+        f"  {res} = phi i32 [ 0, %{cur_lbl} ], [ {sres}, %{l_slow} ]",
+    ])
+    return res, l_dn
+
+
+def emit_sfloat_decode_ir(dst_lines: List[str], tg: TempGen, oop_v: str) -> str:
+    """Decode tagged Spur64 SmallFloat64 Oop into IEEE-754 double."""
+    rot0 = tg.next("sfrot0")
+    gt1 = tg.next("sfgt1")
+    addv = tg.next("sfadd")
+    rot1 = tg.next("sfrot1")
+    shl63 = tg.next("sfshl")
+    shr1 = tg.next("sfshr")
+    bits = tg.next("sfbits")
+    dbl = tg.next("sfdbl")
+    dst_lines.extend([
+        f"  {rot0} = lshr i64 {oop_v}, 3",
+        f"  {gt1} = icmp ugt i64 {rot0}, 1",
+        f"  {addv} = add i64 {rot0}, 8070450532247928832",
+        f"  {rot1} = select i1 {gt1}, i64 {addv}, i64 {rot0}",
+        f"  {shl63} = shl i64 {rot1}, 63",
+        f"  {shr1} = lshr i64 {rot1}, 1",
+        f"  {bits} = or i64 {shl63}, {shr1}",
+        f"  {dbl} = bitcast i64 {bits} to double",
+    ])
+    return dbl
+
+
+def emit_sfloat_encode_ir(
+    dst_lines: List[str], tg: TempGen, dbl_v: str, ok_lbl: str, fail_lbl: str
+) -> Tuple[str, str, str]:
+    """Encode IEEE-754 double into tagged Spur64 SmallFloat64 Oop, branching to fail_lbl on out-of-range."""
+    bits = tg.next("sfeb")
+    shl1 = tg.next("sfes1")
+    shr63 = tg.next("sfes63")
+    rot = tg.next("sferot")
+    subv = tg.next("sfesub")
+    subm2 = tg.next("sfem2")
+    in_rng = tg.next("sferng")
+    l_fast = tg.label("sfef")
+    l_chkz = tg.label("sfez_c")
+    l_zero = tg.label("sfez_ok")
+    is_z = tg.next("sfez")
+    fsh = tg.next("sfefsh")
+    foop = tg.next("sfefo")
+    zsh = tg.next("sfezsh")
+    zoop = tg.next("sfezo")
+    res = tg.next("sfeoop")
+    dst_lines.extend([
+        f"  {bits} = bitcast double {dbl_v} to i64",
+        f"  {shl1} = shl i64 {bits}, 1",
+        f"  {shr63} = lshr i64 {bits}, 63",
+        f"  {rot} = or i64 {shl1}, {shr63}",
+        f"  {subv} = sub i64 {rot}, 8070450532247928832",
+        f"  {subm2} = sub i64 {subv}, 2",
+        f"  {in_rng} = icmp ult i64 {subm2}, 2305843009213693950",
+        f"  br i1 {in_rng}, label %{l_fast}, label %{l_chkz}, !prof !0",
+        f"{l_fast}:",
+        f"  {fsh} = shl i64 {subv}, 3",
+        f"  {foop} = or i64 {fsh}, 4",
+        f"  br label %{ok_lbl}",
+        f"{l_chkz}:",
+        f"  {is_z} = icmp ule i64 {rot}, 1",
+        f"  br i1 {is_z}, label %{l_zero}, label %{fail_lbl}, !prof !1",
+        f"{l_zero}:",
+        f"  {zsh} = shl i64 {rot}, 3",
+        f"  {zoop} = or i64 {zsh}, 4",
+        f"  br label %{ok_lbl}",
+        f"{ok_lbl}:",
+        f"  {res} = phi i64 [ {foop}, %{l_fast} ], [ {zoop}, %{l_zero} ]",
+    ])
+    return res, l_fast, l_zero
+
+
+def decode_normal_lit_send(ins: "DecodedInsn") -> Optional[Tuple[int, int]]:
+    """If `ins` is a normal literal send (ops 128..175 or 234), return (lit_idx, nargs); else None."""
+    op = ins.op
+    if 128 <= op <= 143:
+        return (op - 128, 0)
+    if 144 <= op <= 159:
+        return (op - 144, 1)
+    if 160 <= op <= 175:
+        return (op - 160, 2)
+    if op == 234:
+        b = ins.raw_bytes[-1]
+        lit_idx = (b >> 3) + ((ins.ext_a << 5) if ins.has_ext_a else 0)
+        nargs = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
+        return (lit_idx, nargs)
+    return None
+
+
+def known_send_compatible_with_types(
+    kind_id: int, r_t: Optional[str], arg_ts: List[Optional[str]]
+) -> bool:
+    """True iff Layer B template `kind_id` can succeed given static operand types in a specialized variant."""
+    if kind_id == 0:  # byteAt:
+        return r_t in (None, "ByteString", "ByteArray") and arg_ts[0] in (None, "SmallInteger")
+    if kind_id == 1:  # basicAt:
+        return r_t in (None, "ByteString", "ByteArray", "WordArray", "Array") and arg_ts[0] in (None, "SmallInteger")
+    if kind_id == 2:  # basicAt:put:
+        if r_t not in (None, "ByteString", "ByteArray", "WordArray", "Array"):
+            return False
+        if arg_ts[0] not in (None, "SmallInteger"):
+            return False
+        if r_t in ("ByteString", "ByteArray", "WordArray") and arg_ts[1] not in (None, "SmallInteger"):
+            return False
+        return True
+    if kind_id == 3:  # byteAt:put:
+        return (
+            r_t in (None, "ByteString", "ByteArray")
+            and arg_ts[0] in (None, "SmallInteger")
+            and arg_ts[1] in (None, "SmallInteger")
+        )
+    if kind_id == 4:  # bitXor:
+        return r_t in (None, "SmallInteger") and arg_ts[0] in (None, "SmallInteger")
+    if kind_id in (5, 6):  # min:, max:
+        a_t = arg_ts[0]
+        smi_ok = r_t in (None, "SmallInteger") and a_t in (None, "SmallInteger")
+        sf_ok = r_t in (None, "SmallFloat64") and a_t in (None, "SmallFloat64")
+        return smi_ok or sf_ok
+    if kind_id == 7:  # between:and:
+        return (
+            r_t in (None, "SmallInteger")
+            and arg_ts[0] in (None, "SmallInteger")
+            and arg_ts[1] in (None, "SmallInteger")
+        )
+    if kind_id == 8:  # sqrt
+        return r_t in (None, "SmallFloat64")
+    if kind_id == 9:  # squared
+        return r_t in (None, "SmallInteger", "SmallFloat64")
+    if kind_id == 10:  # asFloat
+        return r_t in (None, "SmallInteger")
+    return False
 
 
 class DecodedInsn:
@@ -482,13 +688,17 @@ def emit_shared_helpers(
     use_jit = with_jit and not is_wasm
     nw = "" if is_wasm else " nounwind"
     off_aot_epoch = OFF_AOT_EPOCH_P_JIT if use_jit else OFF_AOT_EPOCH_P_NOJIT
+    off_prim_bitxor = OFF_PRIM_BITXOR_JIT if use_jit else OFF_PRIM_BITXOR_NOJIT
+    off_prim_asfloat = OFF_PRIM_ASFLOAT_JIT if use_jit else OFF_PRIM_ASFLOAT_NOJIT
+    off_prim_sf_sqrt = OFF_PRIM_SF_SQRT_JIT if use_jit else OFF_PRIM_SF_SQRT_NOJIT
     out: List[str] = []
 
     def emit_load_vm(tg: TempGen, ty: str, off: int, dst: Optional[str] = None) -> str:
         p = tg.next("vmp")
         r = dst or tg.next("vmv")
+        align = 4 if ty == "i32" else 8
         out.append(f"  {p} = getelementptr inbounds i8, ptr %vm, i64 {off}")
-        out.append(f"  {r} = load {ty}, ptr {p}, align 8")
+        out.append(f"  {r} = load {ty}, ptr {p}, align {align}")
         return r
 
     # 1. Cold bailout wrappers (all push out_tos for State-1 helpers so Pass 1 ALWAYS resumes in State 0!)
@@ -1362,13 +1572,277 @@ bail_push:
         "  %fcl_a = and i1 %is_fclp, %is_fclc",
         "  %fcl_b = and i1 %fcl_naok, %fcl_dok",
         "  %is_fcl = and i1 %fcl_a, %fcl_b",
-        "  br i1 %is_fcl, label %try_pfcl, label %c_prim, !prof !0",
+        "  br i1 %is_fcl, label %try_pfcl, label %chk_pat, !prof !0",
         "try_pfcl:",
         "  %fcl_res = call i64 @llvmir_aot_exec_closure(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %rcvr, i32 %nargs, i32 %depth)",
         f"  %fcl_dec = icmp eq i64 %fcl_res, {AOT_DECLINE_SENTINEL}",
         "  br i1 %fcl_dec, label %c_prim, label %fcl_ret, !prof !1",
         "fcl_ret:",
         "  ret i64 %fcl_res",
+        # 9) primitiveAt (60, 1 arg: bytes 16..23, 32-bit words 10..11, Array fmt 2)
+        "chk_pat:",
+    ])
+    pat_v = emit_load_vm(tg, "i64", OFF_PRIM_AT)
+    out.extend([
+        f"  %is_pat0 = icmp eq i64 {pf_v}, {pat_v}",
+        "  %is_pat1 = and i1 %is_pat0, %is_ac1",
+        "  %is_pat = and i1 %is_pat1, %pn_rptr",
+        "  br i1 %is_pat, label %try_pat, label %chk_patput",
+        "try_pat:",
+        "  %pat_ix0 = load i64, ptr %sp, align 8",
+        "  %pat_ixt = and i64 %pat_ix0, 1",
+        "  %pat_ixs = icmp ne i64 %pat_ixt, 0",
+        "  br i1 %pat_ixs, label %pat_hdr, label %c_prim, !prof !0",
+        "pat_hdr:",
+    ])
+    pat_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    pat_h = ah.ld(out, tg, "i32", pat_ra, 0, 4)
+    pat_ns8 = ah.ld(out, tg, "i8", pat_ra, 7, 1)
+    out.extend([
+        f"  %pat_f0 = lshr i32 {pat_h}, 24",
+        "  %pat_fmt = and i32 %pat_f0, 31",
+        f"  %pat_ov = icmp eq i8 {pat_ns8}, -1",
+        "  br i1 %pat_ov, label %pat_ovb, label %pat_smb, !prof !1",
+        "pat_ovb:",
+    ])
+    pat_ov_raw = ah.ld(out, tg, "i64", pat_ra, -8, 8)
+    out.extend([
+        f"  %pat_big = and i64 {pat_ov_raw}, 72057594037927935",
+        "  br label %pat_have",
+        "pat_smb:",
+        f"  %pat_sm = zext i8 {pat_ns8} to i64",
+        "  br label %pat_have",
+        "pat_have:",
+        "  %pat_ns = phi i64 [ %pat_big, %pat_ovb ], [ %pat_sm, %pat_smb ]",
+        "  %pat_ixn = ashr i64 %pat_ix0, 3",
+        "  %pat_idx = sub i64 %pat_ixn, 1",
+        "  %pat_bhi = and i32 %pat_fmt, -8",
+        "  %pat_isb = icmp eq i32 %pat_bhi, 16",
+        "  br i1 %pat_isb, label %pat_dob, label %pat_chkw",
+        "pat_dob:",
+        "  %pat_ns8x = shl i64 %pat_ns, 3",
+        "  %pat_blo = and i32 %pat_fmt, 7",
+        "  %pat_blo64 = zext i32 %pat_blo to i64",
+        "  %pat_blen = sub i64 %pat_ns8x, %pat_blo64",
+        "  %pat_binb = icmp ult i64 %pat_idx, %pat_blen",
+        "  br i1 %pat_binb, label %pat_ldb, label %c_prim, !prof !0",
+        "pat_ldb:",
+    ])
+    pat_bp = ah.add_i64(out, tg, pat_ra, "%pat_idx")
+    pat_b8 = ah.ld(out, tg, "i8", pat_bp, 8, 1)
+    out.extend([
+        f"  %pat_b64 = zext i8 {pat_b8} to i64",
+        "  %pat_bsh = shl nuw nsw i64 %pat_b64, 3",
+        "  %pat_bres = or i64 %pat_bsh, 1",
+        "  ret i64 %pat_bres",
+        "pat_chkw:",
+        "  %pat_whi = and i32 %pat_fmt, -2",
+        "  %pat_isw = icmp eq i32 %pat_whi, 10",
+        "  br i1 %pat_isw, label %pat_dow, label %pat_chka",
+        "pat_dow:",
+        "  %pat_ns2x = shl i64 %pat_ns, 1",
+        "  %pat_wlo = and i32 %pat_fmt, 1",
+        "  %pat_wlo64 = zext i32 %pat_wlo to i64",
+        "  %pat_wlen = sub i64 %pat_ns2x, %pat_wlo64",
+        "  %pat_winb = icmp ult i64 %pat_idx, %pat_wlen",
+        "  br i1 %pat_winb, label %pat_ldw, label %c_prim, !prof !0",
+        "pat_ldw:",
+        "  %pat_wix4 = shl i64 %pat_idx, 2",
+    ])
+    pat_wp = ah.add_i64(out, tg, pat_ra, "%pat_wix4")
+    pat_w32 = ah.ld(out, tg, "i32", pat_wp, 8, 4)
+    out.extend([
+        f"  %pat_w64 = zext i32 {pat_w32} to i64",
+        "  %pat_wsh = shl nuw nsw i64 %pat_w64, 3",
+        "  %pat_wres = or i64 %pat_wsh, 1",
+        "  ret i64 %pat_wres",
+        "pat_chka:",
+        "  %pat_isa = icmp eq i32 %pat_fmt, 2",
+        "  %pat_ainb = icmp ult i64 %pat_idx, %pat_ns",
+        "  %pat_aok = and i1 %pat_isa, %pat_ainb",
+        "  br i1 %pat_aok, label %pat_lda, label %c_prim, !prof !0",
+        "pat_lda:",
+        "  %pat_aix8 = shl i64 %pat_idx, 3",
+    ])
+    pat_ap = ah.add_i64(out, tg, pat_ra, "%pat_aix8")
+    pat_av = ah.ld(out, tg, "i64", pat_ap, 8, 8)
+    out.extend([
+        f"  ret i64 {pat_av}",
+        # 10) primitiveAtPut (61, 2 args: bytes 16..23, 32-bit words 10..11, Array fmt 2)
+        "chk_patput:",
+    ])
+    pap_v = emit_load_vm(tg, "i64", OFF_PRIM_ATPUT)
+    out.extend([
+        "  %is_ac2 = icmp eq i32 %nargs, 2",
+        f"  %is_pap0 = icmp eq i64 {pf_v}, {pap_v}",
+        "  %is_pap1 = and i1 %is_pap0, %is_ac2",
+        "  %is_pap = and i1 %is_pap1, %pn_rptr",
+        "  br i1 %is_pap, label %try_patput, label %chk_pbitxor",
+        "try_patput:",
+        "  %pap_val = load i64, ptr %sp, align 8",
+        "  %pap_ixp = getelementptr inbounds i8, ptr %sp, i64 8",
+        "  %pap_ix0 = load i64, ptr %pap_ixp, align 8",
+        "  %pap_ixt = and i64 %pap_ix0, 1",
+        "  %pap_ixs = icmp ne i64 %pap_ixt, 0",
+        "  br i1 %pap_ixs, label %pap_hdr, label %c_prim, !prof !0",
+        "pap_hdr:",
+    ])
+    pap_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    pap_h = ah.ld(out, tg, "i32", pap_ra, 0, 4)
+    out.extend([
+        f"  %pap_imm = and i32 {pap_h}, 8388608",
+        "  %pap_mut = icmp eq i32 %pap_imm, 0",
+        "  br i1 %pap_mut, label %pap_ns0, label %c_prim, !prof !0",
+        "pap_ns0:",
+    ])
+    pap_ns8 = ah.ld(out, tg, "i8", pap_ra, 7, 1)
+    out.extend([
+        f"  %pap_f0 = lshr i32 {pap_h}, 24",
+        "  %pap_fmt = and i32 %pap_f0, 31",
+        f"  %pap_ov = icmp eq i8 {pap_ns8}, -1",
+        "  br i1 %pap_ov, label %pap_ovb, label %pap_smb, !prof !1",
+        "pap_ovb:",
+    ])
+    pap_ov_raw = ah.ld(out, tg, "i64", pap_ra, -8, 8)
+    out.extend([
+        f"  %pap_big = and i64 {pap_ov_raw}, 72057594037927935",
+        "  br label %pap_have",
+        "pap_smb:",
+        f"  %pap_sm = zext i8 {pap_ns8} to i64",
+        "  br label %pap_have",
+        "pap_have:",
+        "  %pap_ns = phi i64 [ %pap_big, %pap_ovb ], [ %pap_sm, %pap_smb ]",
+        "  %pap_ixn = ashr i64 %pap_ix0, 3",
+        "  %pap_idx = sub i64 %pap_ixn, 1",
+        "  %pap_bhi = and i32 %pap_fmt, -8",
+        "  %pap_isb = icmp eq i32 %pap_bhi, 16",
+        "  br i1 %pap_isb, label %pap_dob, label %pap_chkw",
+        "pap_dob:",
+        "  %pap_bvt = and i64 %pap_val, 1",
+        "  %pap_bvs = icmp ne i64 %pap_bvt, 0",
+        "  %pap_bvn = ashr i64 %pap_val, 3",
+        "  %pap_bvok = icmp ult i64 %pap_bvn, 256",
+        "  %pap_ns8x = shl i64 %pap_ns, 3",
+        "  %pap_blo = and i32 %pap_fmt, 7",
+        "  %pap_blo64 = zext i32 %pap_blo to i64",
+        "  %pap_blen = sub i64 %pap_ns8x, %pap_blo64",
+        "  %pap_binb = icmp ult i64 %pap_idx, %pap_blen",
+        "  %pap_bok1 = and i1 %pap_bvs, %pap_bvok",
+        "  %pap_bok = and i1 %pap_bok1, %pap_binb",
+        "  br i1 %pap_bok, label %pap_stb, label %c_prim, !prof !0",
+        "pap_stb:",
+        "  %pap_b8 = trunc i64 %pap_bvn to i8",
+    ])
+    pap_bp = ah.add_i64(out, tg, pap_ra, "%pap_idx")
+    ah.st(out, tg, "i8", "%pap_b8", pap_bp, 8, 1)
+    out.extend([
+        "  ret i64 %pap_val",
+        "pap_chkw:",
+        "  %pap_whi = and i32 %pap_fmt, -2",
+        "  %pap_isw = icmp eq i32 %pap_whi, 10",
+        "  br i1 %pap_isw, label %pap_dow, label %pap_chka",
+        "pap_dow:",
+        "  %pap_wvt = and i64 %pap_val, 1",
+        "  %pap_wvs = icmp ne i64 %pap_wvt, 0",
+        "  %pap_wvn = ashr i64 %pap_val, 3",
+        "  %pap_wvok = icmp ule i64 %pap_wvn, 4294967295",
+        "  %pap_ns2x = shl i64 %pap_ns, 1",
+        "  %pap_wlo = and i32 %pap_fmt, 1",
+        "  %pap_wlo64 = zext i32 %pap_wlo to i64",
+        "  %pap_wlen = sub i64 %pap_ns2x, %pap_wlo64",
+        "  %pap_winb = icmp ult i64 %pap_idx, %pap_wlen",
+        "  %pap_wok1 = and i1 %pap_wvs, %pap_wvok",
+        "  %pap_wok = and i1 %pap_wok1, %pap_winb",
+        "  br i1 %pap_wok, label %pap_stw, label %c_prim, !prof !0",
+        "pap_stw:",
+        "  %pap_w32 = trunc i64 %pap_wvn to i32",
+        "  %pap_wix4 = shl i64 %pap_idx, 2",
+    ])
+    pap_wp = ah.add_i64(out, tg, pap_ra, "%pap_wix4")
+    ah.st(out, tg, "i32", "%pap_w32", pap_wp, 8, 4)
+    out.extend([
+        "  ret i64 %pap_val",
+        "pap_chka:",
+        "  %pap_isa = icmp eq i32 %pap_fmt, 2",
+        "  %pap_ainb = icmp ult i64 %pap_idx, %pap_ns",
+        "  %pap_aok = and i1 %pap_isa, %pap_ainb",
+        "  br i1 %pap_aok, label %pap_wb, label %c_prim, !prof !0",
+        "pap_wb:",
+    ])
+    pap_wb, _ = emit_needs_write_barrier_ir(
+        out, tg, lambda ty, off: emit_load_vm(tg, ty, off), "%rcvr", pap_h, "%pap_val", "pap_wb"
+    )
+    out.extend([
+        f"  %pap_wbnz = icmp ne i32 {pap_wb}, 0",
+        "  br i1 %pap_wbnz, label %c_prim, label %pap_sta, !prof !1",
+        "pap_sta:",
+        "  %pap_aix8 = shl i64 %pap_idx, 3",
+    ])
+    pap_ap = ah.add_i64(out, tg, pap_ra, "%pap_aix8")
+    ah.st(out, tg, "i64", "%pap_val", pap_ap, 8, 8)
+    out.extend([
+        "  ret i64 %pap_val",
+        # 11) primitiveBitXor (16, 1 arg: SmallInteger ^ SmallInteger)
+        "chk_pbitxor:",
+    ])
+    pbx_v = emit_load_vm(tg, "i64", off_prim_bitxor)
+    out.extend([
+        f"  %is_pbx0 = icmp eq i64 {pf_v}, {pbx_v}",
+        "  %is_pbx = and i1 %is_pbx0, %is_ac1",
+        "  br i1 %is_pbx, label %try_pbitxor, label %chk_pasfloat",
+        "try_pbitxor:",
+        "  %bx_arg = load i64, ptr %sp, align 8",
+        "  %bx_both = and i64 %rcvr, %bx_arg",
+        "  %bx_t = and i64 %bx_both, 1",
+        "  %bx_ok = icmp ne i64 %bx_t, 0",
+        "  br i1 %bx_ok, label %do_pbitxor, label %c_prim, !prof !0",
+        "do_pbitxor:",
+        "  %bx_x = xor i64 %rcvr, %bx_arg",
+        "  %bx_res = or i64 %bx_x, 1",
+        "  ret i64 %bx_res",
+        # 12) primitiveAsFloat (40, 0 args: SmallInteger -> SmallFloat64)
+        "chk_pasfloat:",
+    ])
+    paf_v = emit_load_vm(tg, "i64", off_prim_asfloat)
+    out.extend([
+        f"  %is_paf0 = icmp eq i64 {pf_v}, {paf_v}",
+        "  %is_paf = and i1 %is_paf0, %is_ac0",
+        "  br i1 %is_paf, label %try_pasfloat, label %chk_psfsqrt",
+        "try_pasfloat:",
+        "  %af_t = and i64 %rcvr, 1",
+        "  %af_ok = icmp ne i64 %af_t, 0",
+        "  br i1 %af_ok, label %do_pasfloat, label %c_prim, !prof !0",
+        "do_pasfloat:",
+        "  %af_raw = ashr i64 %rcvr, 3",
+        "  %af_dbl = sitofp i64 %af_raw to double",
+    ])
+    af_enc, _, _ = emit_sfloat_encode_ir(out, tg, "%af_dbl", "pasfloat_ok", "c_prim")
+    out.extend([
+        f"  ret i64 {af_enc}",
+        # 13) primitiveSmallFloatSquareRoot (555, 0 args: SmallFloat64 >= 0.0 -> SmallFloat64)
+        "chk_psfsqrt:",
+    ])
+    psq_v = emit_load_vm(tg, "i64", off_prim_sf_sqrt)
+    out.extend([
+        f"  %is_psq0 = icmp eq i64 {pf_v}, {psq_v}",
+        "  %is_psq = and i1 %is_psq0, %is_ac0",
+        "  br i1 %is_psq, label %try_psfsqrt, label %c_prim",
+        "try_psfsqrt:",
+        "  %sq_t = and i64 %rcvr, 7",
+        "  %sq_ok = icmp eq i64 %sq_t, 4",
+        "  br i1 %sq_ok, label %do_psfsqrt, label %c_prim, !prof !0",
+        "do_psfsqrt:",
+    ])
+    sq_x = emit_sfloat_decode_ir(out, tg, "%rcvr")
+    out.extend([
+        f"  %sq_ge0 = fcmp oge double {sq_x}, 0.0",
+        "  br i1 %sq_ge0, label %psfsqrt_calc, label %c_prim, !prof !0",
+        "psfsqrt_calc:",
+        f"  %sq_r = call double @llvm.sqrt.f64(double {sq_x})",
+    ])
+    sq_enc, _, _ = emit_sfloat_encode_ir(out, tg, "%sq_r", "psfsqrt_ok", "c_prim")
+    out.extend([
+        f"  ret i64 {sq_enc}",
         # General C primitive -> call llvmir_rt_aot_prim (returns 1=stay with result in out_tos, 0=bail)
         "c_prim:",
     ])
@@ -1433,7 +1907,42 @@ bail_push:
         "  br i1 %is_pure, label %chk_pure0, label %chk_q0, !prof !0",
         "chk_q0:",
         f"  %is_q0 = icmp ule i64 {pf0_v}, 519",
-        "  br i1 %is_q0, label %do_q0, label %slow, !prof !0",
+        "  br i1 %is_q0, label %do_q0, label %chk_hp0, !prof !0",
+        "chk_hp0:",
+    ])
+    paf0_v = emit_load_vm(tg0, "i64", off_prim_asfloat)
+    out.extend([
+        f"  %is_paf0 = icmp eq i64 {pf0_v}, {paf0_v}",
+        "  %s0_rsmi = icmp eq i64 %t0, 1",
+        "  %s0_afok = and i1 %is_paf0, %s0_rsmi",
+        "  br i1 %s0_afok, label %do_s0_af, label %chk_hp0_sq",
+        "do_s0_af:",
+        "  %s0_af_raw = ashr i64 %rcvr, 3",
+        "  %s0_af_dbl = sitofp i64 %s0_af_raw to double",
+    ])
+    s0_af_enc, _, _ = emit_sfloat_encode_ir(out, tg0, "%s0_af_dbl", "s0_af_ok", "slow")
+    out.extend([
+        f"  ret i64 {s0_af_enc}",
+        "chk_hp0_sq:",
+    ])
+    psq0_v = emit_load_vm(tg0, "i64", off_prim_sf_sqrt)
+    out.extend([
+        f"  %is_psq0 = icmp eq i64 {pf0_v}, {psq0_v}",
+        "  %s0_rsf = icmp eq i64 %t0, 4",
+        "  %s0_sqok = and i1 %is_psq0, %s0_rsf",
+        "  br i1 %s0_sqok, label %do_s0_sq, label %slow",
+        "do_s0_sq:",
+    ])
+    s0_sq_x = emit_sfloat_decode_ir(out, tg0, "%rcvr")
+    out.extend([
+        f"  %s0_sq_ge0 = fcmp oge double {s0_sq_x}, 0.0",
+        "  br i1 %s0_sq_ge0, label %do_s0_sq2, label %slow, !prof !0",
+        "do_s0_sq2:",
+        f"  %s0_sq_r = call double @llvm.sqrt.f64(double {s0_sq_x})",
+    ])
+    s0_sq_enc, _, _ = emit_sfloat_encode_ir(out, tg0, "%s0_sq_r", "s0_sq_ok", "slow")
+    out.extend([
+        f"  ret i64 {s0_sq_enc}",
         "do_q0:",
         f"  %q0_iv = icmp uge i64 {pf0_v}, 264",
         "  br i1 %q0_iv, label %q0_ldiv, label %q0_const, !prof !0",
@@ -5257,6 +5766,7 @@ def analyze_specialized_types(
     num_temps: int,
     spec_types: Dict[str, str],
     written_temps: Set[int],
+    known_lit_map: Optional[Dict[int, Tuple[str, int, int]]] = None,
 ) -> Dict[int, Tuple[Optional[Tuple[str, Optional[str]]], List[Optional[Tuple[str, Optional[str]]]], List[Optional[Tuple[str, Optional[str]]]]]]:
     """Sound forward dataflow analysis computing guaranteed static Spur64 types at each PC.
 
@@ -5322,6 +5832,56 @@ def analyze_specialized_types(
         if changed:
             state_at[target_pc] = (new_t, new_s)
             work.append(target_pc)
+
+    def known_send_result(
+        lit_idx: int,
+        na: int,
+        r_v: Optional[Tuple[str, Optional[str]]],
+        args_v: List[Optional[Tuple[str, Optional[str]]]],
+    ) -> Optional[Tuple[str, Optional[str]]]:
+        if not known_lit_map or lit_idx not in known_lit_map:
+            return None
+        _sel_name, kind_id, exp_na = known_lit_map[lit_idx]
+        if na != exp_na:
+            return None
+        r_t = vtype(r_v)
+        arg_ts = [vtype(a) for a in args_v]
+        if not known_send_compatible_with_types(kind_id, r_t, arg_ts):
+            return None
+        if kind_id == 0:  # byteAt:
+            return ("SmallInteger", None)
+        if kind_id == 1:  # basicAt:
+            if r_t in ("ByteString", "ByteArray", "WordArray"):
+                return ("SmallInteger", None)
+            return None
+        if kind_id == 2:  # basicAt:put:
+            if r_t in ("ByteString", "ByteArray", "WordArray"):
+                return ("SmallInteger", None)
+            return args_v[1]
+        if kind_id == 3:  # byteAt:put:
+            return ("SmallInteger", None)
+        if kind_id == 4:  # bitXor:
+            return ("SmallInteger", None)
+        if kind_id in (5, 6):  # min:, max:
+            a_t = arg_ts[0]
+            if r_t == "SmallInteger" or a_t == "SmallInteger":
+                return ("SmallInteger", None)
+            if r_t == "SmallFloat64" or a_t == "SmallFloat64":
+                return ("SmallFloat64", None)
+            return None
+        if kind_id == 7:  # between:and:
+            return None
+        if kind_id == 8:  # sqrt
+            return ("SmallFloat64", None)
+        if kind_id == 9:  # squared
+            if r_t == "SmallInteger":
+                return ("SmallInteger", None)
+            if r_t == "SmallFloat64":
+                return ("SmallFloat64", None)
+            return None
+        if kind_id == 10:  # asFloat
+            return ("SmallFloat64", None)
+        return None
 
     while work:
         cur = work.pop()
@@ -5394,19 +5954,19 @@ def analyze_specialized_types(
             s_out.append(res_v)
             succs = [ins.next_pc]
         elif 128 <= op <= 143:
-            s_out.pop()
-            s_out.append(None)
+            r_v = s_out.pop()
+            s_out.append(known_send_result(op - 128, 0, r_v, []))
             succs = [ins.next_pc]
         elif 144 <= op <= 159:
-            s_out.pop()
-            s_out.pop()
-            s_out.append(None)
+            a0_v = s_out.pop()
+            r_v = s_out.pop()
+            s_out.append(known_send_result(op - 144, 1, r_v, [a0_v]))
             succs = [ins.next_pc]
         elif 160 <= op <= 175:
-            s_out.pop()
-            s_out.pop()
-            s_out.pop()
-            s_out.append(None)
+            a1_v = s_out.pop()
+            a0_v = s_out.pop()
+            r_v = s_out.pop()
+            s_out.append(known_send_result(op - 160, 2, r_v, [a0_v, a1_v]))
             succs = [ins.next_pc]
         elif 176 <= op <= 183 or op == 237:
             succs = [ins.uncond_jump_target()]
@@ -5436,7 +5996,15 @@ def analyze_specialized_types(
         elif op == 232:
             s_out.append(("SmallInteger", None))
             succs = [ins.next_pc]
-        elif op in (234, 235):
+        elif op == 234:
+            b = ins.raw_bytes[-1]
+            na = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
+            lit_idx = (b >> 3) + ((ins.ext_a << 5) if ins.has_ext_a else 0)
+            args_v = [s_out.pop() for _ in range(na)][::-1]
+            r_v = s_out.pop()
+            s_out.append(known_send_result(lit_idx, na, r_v, args_v))
+            succs = [ins.next_pc]
+        elif op == 235:
             b = ins.raw_bytes[-1]
             na = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
             for _ in range(na + 1):
@@ -6578,6 +7146,7 @@ def lower_method_aot(
     off_f32_ci = OFF_AOT_F32_CI_JIT if use_jit_offs else OFF_AOT_F32_CI_NOJIT
     off_f64_ci = OFF_AOT_F64_CI_JIT if use_jit_offs else OFF_AOT_F64_CI_NOJIT
     off_word_ci = OFF_AOT_WORD_CI_JIT if use_jit_offs else OFF_AOT_WORD_CI_NOJIT
+    off_aot_sel_flags = OFF_AOT_SEL_FLAGS_JIT if use_jit_offs else OFF_AOT_SEL_FLAGS_NOJIT
     cls_ci_off = {
         "Array": off_arr_ci,
         "ByteArray": off_barr_ci,
@@ -6586,6 +7155,43 @@ def lower_method_aot(
         "Float64Array": off_f64_ci,
         "WordArray": off_word_ci,
     }
+
+    # Build optional M7 known_send_literals map: lit_idx -> (sel_name, kind_id, exp_nargs).
+    # Match extract_aot_profile.py's all-or-nothing validation: if any entry is malformed
+    # or has a conflicting duplicate literal index, drop the entire field with a warning.
+    known_lit_map: Dict[int, Tuple[str, int, int]] = {}
+    num_literals = (header_oop >> 3) & 0x7FFF
+    raw_ksels = m.get("known_send_literals")
+    if raw_ksels is not None:
+        ksel_ok = isinstance(raw_ksels, list)
+        parsed_ksels: Dict[int, Tuple[str, int, int]] = {}
+        if ksel_ok:
+            for item in raw_ksels:
+                if (
+                    isinstance(item, (list, tuple))
+                    and len(item) == 2
+                    and not isinstance(item[0], bool)
+                    and isinstance(item[0], int)
+                    and 0 <= item[0] < num_literals
+                    and isinstance(item[1], str)
+                    and item[1] in KNOWN_SEND_KINDS
+                ):
+                    lidx, sname = item[0], item[1]
+                    if lidx in parsed_ksels and parsed_ksels[lidx][0] != sname:
+                        ksel_ok = False
+                        break
+                    k_id, exp_na = KNOWN_SEND_KINDS[sname]
+                    parsed_ksels[lidx] = (sname, k_id, exp_na)
+                else:
+                    ksel_ok = False
+                    break
+        if ksel_ok:
+            known_lit_map = parsed_ksels
+        else:
+            print(
+                f"WARNING: dropping malformed known_send_literals in {m['name']}: {raw_ksels!r}",
+                file=sys.stderr,
+            )
 
     # Validate & normalize optional M4b specialization / loop hint fields
     gen_unroll: Optional[int] = m.get("aot_unroll")
@@ -6631,7 +7237,9 @@ def lower_method_aot(
         osr_pcs = [0] + osr_pcs
 
     spec_states = [
-        analyze_specialized_types(insns, by_pc, depth_at, num_args, num_temps, sp["types"], written_temps)
+        analyze_specialized_types(
+            insns, by_pc, depth_at, num_args, num_temps, sp["types"], written_temps, known_lit_map
+        )
         for _, sp in variants
     ]
     # Determine which read-only heap-typed params get cached %slen.* / %shdr.* allocas
@@ -7063,130 +7671,25 @@ def lower_method_aot(
     def emit_load_vm(dst_lines: List[str], ty: str, off: int, dst: Optional[str] = None) -> str:
         p = tg.next("vmp")
         r = dst or tg.next("vmv")
+        align = 4 if ty == "i32" else 8
         dst_lines.append(f"  {p} = getelementptr inbounds i8, ptr %vm, i64 {off}")
-        dst_lines.append(f"  {r} = load {ty}, ptr {p}, align 8")
+        dst_lines.append(f"  {r} = load {ty}, ptr {p}, align {align}")
         return r
 
     def emit_needs_write_barrier(
         dst_lines: List[str], r_v: str, h_v: str, v_v: str, cur_lbl: str, dst: Optional[str] = None
     ) -> Tuple[str, str]:
-        smask = emit_load_vm(dst_lines, "i64", OFF_SPACE_MASK)
-        omask = emit_load_vm(dst_lines, "i64", OFF_OLD_MASK)
-        pstart = emit_load_vm(dst_lines, "i64", OFF_PERM_START)
-        ra = tg.next("wbra")
-        rold = tg.next("wbrold")
-        rperm = tg.next("wbrp")
-        chk_slow = tg.next("wbcs")
-        l_slow = tg.label("wbs")
-        l_dn = tg.label("wbd")
-        dst_lines.extend([
-            f"  {ra} = and i64 {r_v}, {smask}",
-            f"  {rold} = icmp eq i64 {ra}, {omask}",
-            f"  {rperm} = icmp uge i64 {r_v}, {pstart}",
-            f"  {chk_slow} = or i1 {rold}, {rperm}",
-            f"  br i1 {chk_slow}, label %{l_slow}, label %{l_dn}, !prof !1",
-            f"{l_slow}:",
-        ])
-        nmask = emit_load_vm(dst_lines, "i64", OFF_NEW_MASK)
-        nstart = emit_load_vm(dst_lines, "i64", OFF_NEW_START)
-        vt = tg.next("wbvt")
-        vp = tg.next("wbvp")
-        va = tg.next("wbva")
-        vnew = tg.next("wbvnew")
-        vlo = tg.next("wbvlo")
-        v_in_new = tg.next("wbvin")
-        rem = tg.next("wbrem")
-        notrem = tg.next("wbnr")
-        c1 = tg.next("wbc1")
-        c2 = tg.next("wbc2")
-        c3 = tg.next("wbc3")
-        c4 = tg.next("wbc4")
-        sres = tg.next("wbsr")
-        res = dst or tg.next("wbr")
-        dst_lines.extend([
-            f"  {vt} = and i64 {v_v}, 7",
-            f"  {vp} = icmp eq i64 {vt}, 0",
-            f"  {va} = and i64 {v_v}, {smask}",
-            f"  {vnew} = icmp eq i64 {va}, {nmask}",
-            f"  {vlo} = icmp uge i64 {v_v}, {nstart}",
-            f"  {v_in_new} = and i1 {vnew}, {vlo}",
-            f"  {rem} = and i32 {h_v}, 536870912",
-            f"  {notrem} = icmp eq i32 {rem}, 0",
-            f"  {c1} = and i1 {vp}, {rold}",
-            f"  {c2} = and i1 {c1}, {v_in_new}",
-            f"  {c3} = and i1 {c2}, {notrem}",
-            f"  {c4} = or i1 {c3}, {rperm}",
-            f"  {sres} = zext i1 {c4} to i32",
-            f"  br label %{l_dn}",
-            f"{l_dn}:",
-            f"  {res} = phi i32 [ 0, %{cur_lbl} ], [ {sres}, %{l_slow} ]",
-        ])
-        return res, l_dn
+        return emit_needs_write_barrier_ir(
+            dst_lines, tg, lambda ty, off: emit_load_vm(dst_lines, ty, off), r_v, h_v, v_v, cur_lbl, dst=dst
+        )
 
     def emit_sfloat_decode(dst_lines: List[str], oop_v: str) -> str:
-        rot0 = tg.next("sfrot0")
-        gt1 = tg.next("sfgt1")
-        addv = tg.next("sfadd")
-        rot1 = tg.next("sfrot1")
-        shl63 = tg.next("sfshl")
-        shr1 = tg.next("sfshr")
-        bits = tg.next("sfbits")
-        dbl = tg.next("sfdbl")
-        dst_lines.extend([
-            f"  {rot0} = lshr i64 {oop_v}, 3",
-            f"  {gt1} = icmp ugt i64 {rot0}, 1",
-            f"  {addv} = add i64 {rot0}, 8070450532247928832",
-            f"  {rot1} = select i1 {gt1}, i64 {addv}, i64 {rot0}",
-            f"  {shl63} = shl i64 {rot1}, 63",
-            f"  {shr1} = lshr i64 {rot1}, 1",
-            f"  {bits} = or i64 {shl63}, {shr1}",
-            f"  {dbl} = bitcast i64 {bits} to double",
-        ])
-        return dbl
+        return emit_sfloat_decode_ir(dst_lines, tg, oop_v)
 
     def emit_sfloat_encode(
         dst_lines: List[str], dbl_v: str, ok_lbl: str, fail_lbl: str
     ) -> Tuple[str, str, str]:
-        bits = tg.next("sfeb")
-        shl1 = tg.next("sfes1")
-        shr63 = tg.next("sfes63")
-        rot = tg.next("sferot")
-        subv = tg.next("sfesub")
-        subm2 = tg.next("sfem2")
-        in_rng = tg.next("sferng")
-        l_fast = tg.label("sfef")
-        l_chkz = tg.label("sfez_c")
-        l_zero = tg.label("sfez_ok")
-        is_z = tg.next("sfez")
-        fsh = tg.next("sfefsh")
-        foop = tg.next("sfefo")
-        zsh = tg.next("sfezsh")
-        zoop = tg.next("sfezo")
-        res = tg.next("sfeoop")
-        dst_lines.extend([
-            f"  {bits} = bitcast double {dbl_v} to i64",
-            f"  {shl1} = shl i64 {bits}, 1",
-            f"  {shr63} = lshr i64 {bits}, 63",
-            f"  {rot} = or i64 {shl1}, {shr63}",
-            f"  {subv} = sub i64 {rot}, 8070450532247928832",
-            f"  {subm2} = sub i64 {subv}, 2",
-            f"  {in_rng} = icmp ult i64 {subm2}, 2305843009213693950",
-            f"  br i1 {in_rng}, label %{l_fast}, label %{l_chkz}, !prof !0",
-            f"{l_fast}:",
-            f"  {fsh} = shl i64 {subv}, 3",
-            f"  {foop} = or i64 {fsh}, 4",
-            f"  br label %{ok_lbl}",
-            f"{l_chkz}:",
-            f"  {is_z} = icmp ule i64 {rot}, 1",
-            f"  br i1 {is_z}, label %{l_zero}, label %{fail_lbl}, !prof !1",
-            f"{l_zero}:",
-            f"  {zsh} = shl i64 {rot}, 3",
-            f"  {zoop} = or i64 {zsh}, 4",
-            f"  br label %{ok_lbl}",
-            f"{ok_lbl}:",
-            f"  {res} = phi i64 [ {foop}, %{l_fast} ], [ {zoop}, %{l_zero} ]",
-        ])
-        return res, l_fast, l_zero
+        return emit_sfloat_encode_ir(dst_lines, tg, dbl_v, ok_lbl, fail_lbl)
 
     def emit_cmp_branch_or_push_i1(
         dst_lines: List[str], cond_i1: str, ins_cur: DecodedInsn, out_depth: int, v_prefix: str
@@ -8530,6 +9033,1071 @@ def lower_method_aot(
 
         return False
 
+    def emit_known_send(
+        ins_cur: DecodedInsn,
+        in_depth: int,
+        v_prefix: str,
+        st_pc: Optional[Tuple[
+            Optional[Tuple[str, Optional[str]]],
+            List[Optional[Tuple[str, Optional[str]]]],
+            List[Optional[Tuple[str, Optional[str]]]],
+        ]],
+        lit_idx: int,
+        kind_id: int,
+        na_c: int,
+        cur_entry_lbl: str,
+        emit_after_reload_fn,
+    ) -> bool:
+        """Emit M7 Layer B inline fast path for whitelisted known-selector literal sends."""
+        is_spec = bool(v_prefix)
+        surviving = in_depth - na_c - 1
+        assert surviving >= 0, f"known send underflow at pc {ins_cur.pc} in {m['name']}"
+
+        def s_type(idx: int) -> Optional[str]:
+            if st_pc is None or idx < 0 or idx >= len(st_pc[2]):
+                return None
+            inf = st_pc[2][idx]
+            return inf[0] if inf is not None else None
+
+        def s_ckey(idx: int) -> Optional[str]:
+            if st_pc is None or idx < 0 or idx >= len(st_pc[2]):
+                return None
+            inf = st_pc[2][idx]
+            return inf[1] if (inf is not None and inf[1] in cached_heap_keys) else None
+
+        r_t = s_type(in_depth - na_c - 1)
+        arg_ts = [s_type(in_depth - na_c + j) for j in range(na_c)]
+        if is_spec and not known_send_compatible_with_types(kind_id, r_t, arg_ts):
+            return False
+
+        next_lbl = f"{v_prefix}pc_{ins_cur.next_pc}_entry"
+        fail_lbl = f"pc_{ins_cur.pc}_entry" if is_spec else tg.label("ks_slow")
+        l_verify = tg.label("ks_ver")
+        l_fast = tg.label("ks_fast")
+        l_body = tg.label("ks_body")
+
+        # Load literal selector once from %method.slot
+        lm_v = tg.next("kslm")
+        out.append(f"  {lm_v} = load i64, ptr %method.slot, align 8")
+        ma = ah.oop_to_addr(out, tg, lm_v)
+        sel_v = ah.ld(out, tg, "i64", ma, 16 + lit_idx * 8, 8)
+
+        # Layer B guard: cached Oop identity in @llvmir_aot_ksel[K] -> cold verify -> aotSelFlags bit
+        ks_v = tg.next("ksc")
+        ks_ok = tg.next("ksok")
+        kv_v = tg.next("ksv")
+        kv_ok = tg.next("ksvok")
+        sf_p = tg.next("kssfp")
+        sf_v = tg.next("kssf")
+        sf_b = tg.next("kssfb")
+        sf_ok = tg.next("kssfok")
+        out.extend([
+            f"  {ks_v} = load i64, ptr getelementptr inbounds ([16 x i64], ptr @llvmir_aot_ksel, i64 0, i64 {kind_id}), align 8",
+            f"  {ks_ok} = icmp eq i64 {sel_v}, {ks_v}",
+            f"  br i1 {ks_ok}, label %{l_fast}, label %{l_verify}, !prof !0",
+            f"{l_verify}:",
+            f"  {kv_v} = call i32 @llvmir_aot_verify_ksel(ptr %vm, i64 {sel_v}, i32 {kind_id})",
+            f"  {kv_ok} = icmp ne i32 {kv_v}, 0",
+            f"  br i1 {kv_ok}, label %{l_fast}, label %{fail_lbl}, !prof !0",
+            f"{l_fast}:",
+            f"  {sf_p} = getelementptr inbounds i8, ptr %vm, i64 {off_aot_sel_flags}",
+            f"  {sf_v} = load i32, ptr {sf_p}, align 4",
+            f"  {sf_b} = and i32 {sf_v}, {1 << kind_id}",
+            f"  {sf_ok} = icmp ne i32 {sf_b}, 0",
+            f"  br i1 {sf_ok}, label %{l_body}, label %{fail_lbl}, !prof !0",
+            f"{l_body}:",
+        ])
+        cur_lbl = l_body
+
+        def emit_ns_from_hdr64(ra: str, hdr64: str, from_lbl: str) -> Tuple[str, str]:
+            ns_raw = tg.next("ksns")
+            is_ovf = tg.next("ksovf")
+            l_ovf = tg.label("ksovf_b")
+            l_join = tg.label("ksns_j")
+            ns = tg.next("ksns_v")
+            out.extend([
+                f"  {ns_raw} = lshr i64 {hdr64}, 56",
+                f"  {is_ovf} = icmp eq i64 {ns_raw}, 255",
+                f"  br i1 {is_ovf}, label %{l_ovf}, label %{l_join}, !prof !1",
+                f"{l_ovf}:",
+            ])
+            ovf_w = ah.ld(out, tg, "i64", ra, -8, 8)
+            ns_ovf = tg.next("ksnso")
+            out.extend([
+                f"  {ns_ovf} = and i64 {ovf_w}, 72057594037927935",
+                f"  br label %{l_join}",
+                f"{l_join}:",
+                f"  {ns} = phi i64 [ {ns_raw}, %{from_lbl} ], [ {ns_ovf}, %{l_ovf} ]",
+            ])
+            return ns, l_join
+
+        def emit_check_smi(val_v: str, known_t: Optional[str]) -> str:
+            nonlocal cur_lbl
+            if known_t != "SmallInteger":
+                t = tg.next("kssmit")
+                ok = tg.next("kssmio")
+                l_ok = tg.label("kssmi_ok")
+                out.extend([
+                    f"  {t} = and i64 {val_v}, 1",
+                    f"  {ok} = icmp ne i64 {t}, 0",
+                    f"  br i1 {ok}, label %{l_ok}, label %{fail_lbl}, !prof !0",
+                    f"{l_ok}:",
+                ])
+                cur_lbl = l_ok
+            return cur_lbl
+
+        if kind_id == 0:  # byteAt: (1 arg)
+            r_ck = s_ckey(in_depth - 2)
+            ix_t = arg_ts[0]
+            ixv = tg.next("ksix")
+            rv = tg.next("ksr")
+            out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            emit_check_smi(ixv, ix_t)
+            ixn = tg.next("ksixn")
+            idx = tg.next("ksidx")
+            out.extend([
+                f"  {ixn} = ashr i64 {ixv}, 3",
+                f"  {idx} = sub i64 {ixn}, 1",
+            ])
+            if r_t in ("ByteString", "ByteArray"):
+                ra = ah.oop_to_addr(out, tg, rv)
+                if r_ck is not None:
+                    len_v = tg.next("kscl")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                else:
+                    len_v, _, cur_lbl = emit_spur_len(out, ra, r_t, cur_lbl)
+            else:
+                rt = tg.next("ksrt")
+                rptr = tg.next("ksrp")
+                l_ptr = tg.label("ksptr")
+                out.extend([
+                    f"  {rt} = and i64 {rv}, 7",
+                    f"  {rptr} = icmp eq i64 {rt}, 0",
+                    f"  br i1 {rptr}, label %{l_ptr}, label %{fail_lbl}, !prof !0",
+                    f"{l_ptr}:",
+                ])
+                cur_lbl = l_ptr
+                ra = ah.oop_to_addr(out, tg, rv)
+                hdr64 = ah.ld(out, tg, "i64", ra, 0, 8)
+                hdr32 = tg.next("ksh32")
+                ci = tg.next("ksci")
+                bstr_ci = emit_load_vm(out, "i32", off_bstr_ci)
+                barr_ci = emit_load_vm(out, "i32", off_barr_ci)
+                m_bs = tg.next("ksmbs")
+                m_ba = tg.next("ksmba")
+                cls_ok = tg.next("kscok")
+                l_cls = tg.label("kscls")
+                out.extend([
+                    f"  {hdr32} = trunc i64 {hdr64} to i32",
+                    f"  {ci} = and i32 {hdr32}, 4194303",
+                    f"  {m_bs} = icmp eq i32 {ci}, {bstr_ci}",
+                    f"  {m_ba} = icmp eq i32 {ci}, {barr_ci}",
+                    f"  {cls_ok} = or i1 {m_bs}, {m_ba}",
+                    f"  br i1 {cls_ok}, label %{l_cls}, label %{fail_lbl}, !prof !0",
+                    f"{l_cls}:",
+                ])
+                cur_lbl = l_cls
+                ns, cur_lbl = emit_ns_from_hdr64(ra, hdr64, cur_lbl)
+                ns8 = tg.next("ksns8")
+                fsh = tg.next("ksfsh")
+                odd = tg.next("ksodd")
+                len_v = tg.next("ksbl")
+                out.extend([
+                    f"  {ns8} = shl i64 {ns}, 3",
+                    f"  {fsh} = lshr i64 {hdr64}, 24",
+                    f"  {odd} = and i64 {fsh}, 7",
+                    f"  {len_v} = sub i64 {ns8}, {odd}",
+                ])
+            inb = tg.next("ksinb")
+            l_ld = tg.label("ksld")
+            out.extend([
+                f"  {inb} = icmp ult i64 {idx}, {len_v}",
+                f"  br i1 {inb}, label %{l_ld}, label %{fail_lbl}, !prof !0",
+                f"{l_ld}:",
+            ])
+            ep = ah.add_i64(out, tg, ra, idx)
+            b8 = ah.ld(out, tg, "i8", ep, 8, 1)
+            b64 = tg.next("ksb64")
+            bsh = tg.next("ksbsh")
+            res = tg.next("ksres")
+            out.extend([
+                f"  {b64} = zext i8 {b8} to i64",
+                f"  {bsh} = shl nuw nsw i64 {b64}, 3",
+                f"  {res} = or i64 {bsh}, 1",
+                f"  store i64 {res}, ptr %stk.{surviving}, align 8",
+                f"  br label %{next_lbl}",
+            ])
+
+        elif kind_id == 3:  # byteAt:put: (2 args)
+            r_ck = s_ckey(in_depth - 3)
+            ix_t = arg_ts[0]
+            v_t = arg_ts[1]
+            vv = tg.next("ksv")
+            ixv = tg.next("ksix")
+            rv = tg.next("ksr")
+            out.append(f"  {vv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 3}, align 8")
+            emit_check_smi(ixv, ix_t)
+            emit_check_smi(vv, v_t)
+            vn = tg.next("ksvn")
+            vok = tg.next("ksvok")
+            l_vok = tg.label("ksv_ok")
+            out.extend([
+                f"  {vn} = ashr i64 {vv}, 3",
+                f"  {vok} = icmp ult i64 {vn}, 256",
+                f"  br i1 {vok}, label %{l_vok}, label %{fail_lbl}, !prof !0",
+                f"{l_vok}:",
+            ])
+            cur_lbl = l_vok
+            if r_t in ("ByteString", "ByteArray"):
+                ra = ah.oop_to_addr(out, tg, rv)
+                if r_ck is not None:
+                    len_v = tg.next("kscl")
+                    hdr32 = tg.next("ksch")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                    out.append(f"  {hdr32} = load i32, ptr %shdr.{r_ck}, align 4")
+                else:
+                    len_v, hdr64, cur_lbl = emit_spur_len(out, ra, r_t, cur_lbl)
+                    hdr32 = tg.next("ksh32")
+                    out.append(f"  {hdr32} = trunc i64 {hdr64} to i32")
+            else:
+                rt = tg.next("ksrt")
+                rptr = tg.next("ksrp")
+                l_ptr = tg.label("ksptr")
+                out.extend([
+                    f"  {rt} = and i64 {rv}, 7",
+                    f"  {rptr} = icmp eq i64 {rt}, 0",
+                    f"  br i1 {rptr}, label %{l_ptr}, label %{fail_lbl}, !prof !0",
+                    f"{l_ptr}:",
+                ])
+                cur_lbl = l_ptr
+                ra = ah.oop_to_addr(out, tg, rv)
+                hdr64 = ah.ld(out, tg, "i64", ra, 0, 8)
+                hdr32 = tg.next("ksh32")
+                ci = tg.next("ksci")
+                bstr_ci = emit_load_vm(out, "i32", off_bstr_ci)
+                barr_ci = emit_load_vm(out, "i32", off_barr_ci)
+                m_bs = tg.next("ksmbs")
+                m_ba = tg.next("ksmba")
+                cls_ok = tg.next("kscok")
+                l_cls = tg.label("kscls")
+                out.extend([
+                    f"  {hdr32} = trunc i64 {hdr64} to i32",
+                    f"  {ci} = and i32 {hdr32}, 4194303",
+                    f"  {m_bs} = icmp eq i32 {ci}, {bstr_ci}",
+                    f"  {m_ba} = icmp eq i32 {ci}, {barr_ci}",
+                    f"  {cls_ok} = or i1 {m_bs}, {m_ba}",
+                    f"  br i1 {cls_ok}, label %{l_cls}, label %{fail_lbl}, !prof !0",
+                    f"{l_cls}:",
+                ])
+                cur_lbl = l_cls
+                ns, cur_lbl = emit_ns_from_hdr64(ra, hdr64, cur_lbl)
+                ns8 = tg.next("ksns8")
+                fsh = tg.next("ksfsh")
+                odd = tg.next("ksodd")
+                len_v = tg.next("ksbl")
+                out.extend([
+                    f"  {ns8} = shl i64 {ns}, 3",
+                    f"  {fsh} = lshr i64 {hdr64}, 24",
+                    f"  {odd} = and i64 {fsh}, 7",
+                    f"  {len_v} = sub i64 {ns8}, {odd}",
+                ])
+            imm = tg.next("ksimm")
+            mut = tg.next("ksmut")
+            ixn = tg.next("ksixn")
+            idx = tg.next("ksidx")
+            inb = tg.next("ksinb")
+            ok_st = tg.next("ksokst")
+            l_st = tg.label("ksst")
+            vb = tg.next("ksvb")
+            out.extend([
+                f"  {imm} = and i32 {hdr32}, 8388608",
+                f"  {mut} = icmp eq i32 {imm}, 0",
+                f"  {ixn} = ashr i64 {ixv}, 3",
+                f"  {idx} = sub i64 {ixn}, 1",
+                f"  {inb} = icmp ult i64 {idx}, {len_v}",
+                f"  {ok_st} = and i1 {mut}, {inb}",
+                f"  br i1 {ok_st}, label %{l_st}, label %{fail_lbl}, !prof !0",
+                f"{l_st}:",
+                f"  {vb} = trunc i64 {vn} to i8",
+            ])
+            ep = ah.add_i64(out, tg, ra, idx)
+            ah.st(out, tg, "i8", vb, ep, 8, 1)
+            out.extend([
+                f"  store i64 {vv}, ptr %stk.{surviving}, align 8",
+                f"  br label %{next_lbl}",
+            ])
+
+        elif kind_id == 1:  # basicAt: (1 arg)
+            r_ck = s_ckey(in_depth - 2)
+            ix_t = arg_ts[0]
+            ixv = tg.next("ksix")
+            rv = tg.next("ksr")
+            out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            emit_check_smi(ixv, ix_t)
+            ixn = tg.next("ksixn")
+            idx = tg.next("ksidx")
+            out.extend([
+                f"  {ixn} = ashr i64 {ixv}, 3",
+                f"  {idx} = sub i64 {ixn}, 1",
+            ])
+            if r_t in ("ByteString", "ByteArray", "WordArray", "Array"):
+                ra = ah.oop_to_addr(out, tg, rv)
+                if r_ck is not None:
+                    len_v = tg.next("kscl")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                else:
+                    len_v, _, cur_lbl = emit_spur_len(out, ra, r_t, cur_lbl)
+                inb = tg.next("ksinb")
+                l_ld = tg.label("ksld")
+                out.extend([
+                    f"  {inb} = icmp ult i64 {idx}, {len_v}",
+                    f"  br i1 {inb}, label %{l_ld}, label %{fail_lbl}, !prof !0",
+                    f"{l_ld}:",
+                ])
+                if r_t == "Array":
+                    bo = tg.next("ksbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 3")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    res = ah.ld(out, tg, "i64", ep, 8, 8)
+                elif r_t == "WordArray":
+                    bo = tg.next("ksbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 2")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    w32 = ah.ld(out, tg, "i32", ep, 8, 4)
+                    w64 = tg.next("ksw64")
+                    wsh = tg.next("kswsh")
+                    res = tg.next("ksres")
+                    out.extend([
+                        f"  {w64} = zext i32 {w32} to i64",
+                        f"  {wsh} = shl nuw nsw i64 {w64}, 3",
+                        f"  {res} = or i64 {wsh}, 1",
+                    ])
+                else:  # ByteString / ByteArray (basicAt: always returns SmallInteger 0..255!)
+                    ep = ah.add_i64(out, tg, ra, idx)
+                    b8 = ah.ld(out, tg, "i8", ep, 8, 1)
+                    b64 = tg.next("ksb64")
+                    bsh = tg.next("ksbsh")
+                    res = tg.next("ksres")
+                    out.extend([
+                        f"  {b64} = zext i8 {b8} to i64",
+                        f"  {bsh} = shl nuw nsw i64 {b64}, 3",
+                        f"  {res} = or i64 {bsh}, 1",
+                    ])
+                out.extend([
+                    f"  store i64 {res}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+            else:
+                rt = tg.next("ksrt")
+                rptr = tg.next("ksrp")
+                l_ptr = tg.label("ksptr")
+                out.extend([
+                    f"  {rt} = and i64 {rv}, 7",
+                    f"  {rptr} = icmp eq i64 {rt}, 0",
+                    f"  br i1 {rptr}, label %{l_ptr}, label %{fail_lbl}, !prof !0",
+                    f"{l_ptr}:",
+                ])
+                cur_lbl = l_ptr
+                ra = ah.oop_to_addr(out, tg, rv)
+                hdr64 = ah.ld(out, tg, "i64", ra, 0, 8)
+                hdr32 = tg.next("ksh32")
+                ci = tg.next("ksci")
+                out.extend([
+                    f"  {hdr32} = trunc i64 {hdr64} to i32",
+                    f"  {ci} = and i32 {hdr32}, 4194303",
+                ])
+                ns, cur_lbl = emit_ns_from_hdr64(ra, hdr64, cur_lbl)
+                arr_ci = emit_load_vm(out, "i32", off_arr_ci)
+                is_arr = tg.next("ksia")
+                l_arr = tg.label("ks_arr")
+                l_arr_ld = tg.label("ks_arr_ld")
+                l_chkb = tg.label("ks_chkb")
+                out.extend([
+                    f"  {is_arr} = icmp eq i32 {ci}, {arr_ci}",
+                    f"  br i1 {is_arr}, label %{l_arr}, label %{l_chkb}",
+                    f"{l_arr}:",
+                ])
+                ainb = tg.next("ksainb")
+                out.extend([
+                    f"  {ainb} = icmp ult i64 {idx}, {ns}",
+                    f"  br i1 {ainb}, label %{l_arr_ld}, label %{fail_lbl}, !prof !0",
+                    f"{l_arr_ld}:",
+                ])
+                abo = tg.next("ksabo")
+                out.append(f"  {abo} = shl i64 {idx}, 3")
+                aep = ah.add_i64(out, tg, ra, abo)
+                av = ah.ld(out, tg, "i64", aep, 8, 8)
+                out.extend([
+                    f"  store i64 {av}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                    f"{l_chkb}:",
+                ])
+                bstr_ci = emit_load_vm(out, "i32", off_bstr_ci)
+                barr_ci = emit_load_vm(out, "i32", off_barr_ci)
+                m_bs = tg.next("ksmbs")
+                m_ba = tg.next("ksmba")
+                is_b = tg.next("ksib")
+                l_byt = tg.label("ks_byt")
+                l_byt_ld = tg.label("ks_byt_ld")
+                l_chkw = tg.label("ks_chkw")
+                out.extend([
+                    f"  {m_bs} = icmp eq i32 {ci}, {bstr_ci}",
+                    f"  {m_ba} = icmp eq i32 {ci}, {barr_ci}",
+                    f"  {is_b} = or i1 {m_bs}, {m_ba}",
+                    f"  br i1 {is_b}, label %{l_byt}, label %{l_chkw}",
+                    f"{l_byt}:",
+                ])
+                ns8 = tg.next("ksns8")
+                fsh = tg.next("ksfsh")
+                odd = tg.next("ksodd")
+                blen = tg.next("ksbl")
+                binb = tg.next("ksbinb")
+                out.extend([
+                    f"  {ns8} = shl i64 {ns}, 3",
+                    f"  {fsh} = lshr i64 {hdr64}, 24",
+                    f"  {odd} = and i64 {fsh}, 7",
+                    f"  {blen} = sub i64 {ns8}, {odd}",
+                    f"  {binb} = icmp ult i64 {idx}, {blen}",
+                    f"  br i1 {binb}, label %{l_byt_ld}, label %{fail_lbl}, !prof !0",
+                    f"{l_byt_ld}:",
+                ])
+                bep = ah.add_i64(out, tg, ra, idx)
+                b8 = ah.ld(out, tg, "i8", bep, 8, 1)
+                b64 = tg.next("ksb64")
+                bsh = tg.next("ksbsh")
+                bv = tg.next("ksbv")
+                out.extend([
+                    f"  {b64} = zext i8 {b8} to i64",
+                    f"  {bsh} = shl nuw nsw i64 {b64}, 3",
+                    f"  {bv} = or i64 {bsh}, 1",
+                    f"  store i64 {bv}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                    f"{l_chkw}:",
+                ])
+                word_ci = emit_load_vm(out, "i32", off_word_ci)
+                is_w = tg.next("ksiw")
+                l_wrd = tg.label("ks_wrd")
+                l_wrd_ld = tg.label("ks_wrd_ld")
+                out.extend([
+                    f"  {is_w} = icmp eq i32 {ci}, {word_ci}",
+                    f"  br i1 {is_w}, label %{l_wrd}, label %{fail_lbl}",
+                    f"{l_wrd}:",
+                ])
+                ns2 = tg.next("ksns2")
+                wfsh = tg.next("kswfsh")
+                wodd = tg.next("kswodd")
+                wlen = tg.next("kswl")
+                winb = tg.next("kswinb")
+                out.extend([
+                    f"  {ns2} = shl i64 {ns}, 1",
+                    f"  {wfsh} = lshr i64 {hdr64}, 24",
+                    f"  {wodd} = and i64 {wfsh}, 1",
+                    f"  {wlen} = sub i64 {ns2}, {wodd}",
+                    f"  {winb} = icmp ult i64 {idx}, {wlen}",
+                    f"  br i1 {winb}, label %{l_wrd_ld}, label %{fail_lbl}, !prof !0",
+                    f"{l_wrd_ld}:",
+                ])
+                wbo = tg.next("kswbo")
+                out.append(f"  {wbo} = shl i64 {idx}, 2")
+                wep = ah.add_i64(out, tg, ra, wbo)
+                w32 = ah.ld(out, tg, "i32", wep, 8, 4)
+                w64 = tg.next("ksw64")
+                wsh = tg.next("kswsh")
+                wv = tg.next("kswv")
+                out.extend([
+                    f"  {w64} = zext i32 {w32} to i64",
+                    f"  {wsh} = shl nuw nsw i64 {w64}, 3",
+                    f"  {wv} = or i64 {wsh}, 1",
+                    f"  store i64 {wv}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+
+        elif kind_id == 2:  # basicAt:put: (2 args)
+            r_ck = s_ckey(in_depth - 3)
+            ix_t = arg_ts[0]
+            v_t = arg_ts[1]
+            vv = tg.next("ksv")
+            ixv = tg.next("ksix")
+            rv = tg.next("ksr")
+            out.append(f"  {vv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 3}, align 8")
+            emit_check_smi(ixv, ix_t)
+            ixn = tg.next("ksixn")
+            idx = tg.next("ksidx")
+            out.extend([
+                f"  {ixn} = ashr i64 {ixv}, 3",
+                f"  {idx} = sub i64 {ixn}, 1",
+            ])
+            if r_t in ("ByteString", "ByteArray", "WordArray", "Array"):
+                ra = ah.oop_to_addr(out, tg, rv)
+                if r_ck is not None:
+                    len_v = tg.next("kscl")
+                    hdr32 = tg.next("ksch")
+                    out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
+                    out.append(f"  {hdr32} = load i32, ptr %shdr.{r_ck}, align 4")
+                else:
+                    len_v, hdr64, cur_lbl = emit_spur_len(out, ra, r_t, cur_lbl)
+                    hdr32 = tg.next("ksh32")
+                    out.append(f"  {hdr32} = trunc i64 {hdr64} to i32")
+                imm = tg.next("ksimm")
+                mut = tg.next("ksmut")
+                inb = tg.next("ksinb")
+                ok0 = tg.next("ksok0")
+                l_ok0 = tg.label("ks_ok0")
+                out.extend([
+                    f"  {imm} = and i32 {hdr32}, 8388608",
+                    f"  {mut} = icmp eq i32 {imm}, 0",
+                    f"  {inb} = icmp ult i64 {idx}, {len_v}",
+                    f"  {ok0} = and i1 {mut}, {inb}",
+                    f"  br i1 {ok0}, label %{l_ok0}, label %{fail_lbl}, !prof !0",
+                    f"{l_ok0}:",
+                ])
+                cur_lbl = l_ok0
+                if r_t == "Array":
+                    if v_t in ("SmallInteger", "SmallFloat64"):
+                        pstart = emit_load_vm(out, "i64", OFF_PERM_START)
+                        rperm = tg.next("kspm")
+                        l_st = tg.label("ksst")
+                        out.extend([
+                            f"  {rperm} = icmp uge i64 {rv}, {pstart}",
+                            f"  br i1 {rperm}, label %{fail_lbl}, label %{l_st}, !prof !1",
+                            f"{l_st}:",
+                        ])
+                    else:
+                        wb_res, cur_lbl = emit_needs_write_barrier(out, rv, hdr32, vv, cur_lbl)
+                        wb_nz = tg.next("kswbnz")
+                        l_st = tg.label("ksst")
+                        out.extend([
+                            f"  {wb_nz} = icmp ne i32 {wb_res}, 0",
+                            f"  br i1 {wb_nz}, label %{fail_lbl}, label %{l_st}, !prof !1",
+                            f"{l_st}:",
+                        ])
+                    bo = tg.next("ksbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 3")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    ah.st(out, tg, "i64", vv, ep, 8, 8)
+                elif r_t == "WordArray":
+                    emit_check_smi(vv, v_t)
+                    vn = tg.next("ksvn")
+                    vok = tg.next("ksvok")
+                    l_st = tg.label("ksst")
+                    vw = tg.next("ksvw")
+                    out.extend([
+                        f"  {vn} = ashr i64 {vv}, 3",
+                        f"  {vok} = icmp ule i64 {vn}, 4294967295",
+                        f"  br i1 {vok}, label %{l_st}, label %{fail_lbl}, !prof !0",
+                        f"{l_st}:",
+                        f"  {vw} = trunc i64 {vn} to i32",
+                    ])
+                    bo = tg.next("ksbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 2")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    ah.st(out, tg, "i32", vw, ep, 8, 4)
+                else:  # ByteString / ByteArray (basicAt:put: takes SmallInteger 0..255!)
+                    emit_check_smi(vv, v_t)
+                    vn = tg.next("ksvn")
+                    vok = tg.next("ksvok")
+                    l_st = tg.label("ksst")
+                    vb = tg.next("ksvb")
+                    out.extend([
+                        f"  {vn} = ashr i64 {vv}, 3",
+                        f"  {vok} = icmp ult i64 {vn}, 256",
+                        f"  br i1 {vok}, label %{l_st}, label %{fail_lbl}, !prof !0",
+                        f"{l_st}:",
+                        f"  {vb} = trunc i64 {vn} to i8",
+                    ])
+                    ep = ah.add_i64(out, tg, ra, idx)
+                    ah.st(out, tg, "i8", vb, ep, 8, 1)
+                out.extend([
+                    f"  store i64 {vv}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+            else:
+                rt = tg.next("ksrt")
+                rptr = tg.next("ksrp")
+                l_ptr = tg.label("ksptr")
+                out.extend([
+                    f"  {rt} = and i64 {rv}, 7",
+                    f"  {rptr} = icmp eq i64 {rt}, 0",
+                    f"  br i1 {rptr}, label %{l_ptr}, label %{fail_lbl}, !prof !0",
+                    f"{l_ptr}:",
+                ])
+                cur_lbl = l_ptr
+                ra = ah.oop_to_addr(out, tg, rv)
+                hdr64 = ah.ld(out, tg, "i64", ra, 0, 8)
+                hdr32 = tg.next("ksh32")
+                imm = tg.next("ksimm")
+                mut = tg.next("ksmut")
+                l_mut = tg.label("ksmut_b")
+                out.extend([
+                    f"  {hdr32} = trunc i64 {hdr64} to i32",
+                    f"  {imm} = and i32 {hdr32}, 8388608",
+                    f"  {mut} = icmp eq i32 {imm}, 0",
+                    f"  br i1 {mut}, label %{l_mut}, label %{fail_lbl}, !prof !0",
+                    f"{l_mut}:",
+                ])
+                cur_lbl = l_mut
+                ci = tg.next("ksci")
+                out.append(f"  {ci} = and i32 {hdr32}, 4194303")
+                ns, cur_lbl = emit_ns_from_hdr64(ra, hdr64, cur_lbl)
+                arr_ci = emit_load_vm(out, "i32", off_arr_ci)
+                is_arr = tg.next("ksia")
+                l_arr = tg.label("ks_arr")
+                l_arr_wb = tg.label("ks_arr_wb")
+                l_arr_st = tg.label("ks_arr_st")
+                l_chkb = tg.label("ks_chkb")
+                out.extend([
+                    f"  {is_arr} = icmp eq i32 {ci}, {arr_ci}",
+                    f"  br i1 {is_arr}, label %{l_arr}, label %{l_chkb}",
+                    f"{l_arr}:",
+                ])
+                ainb = tg.next("ksainb")
+                out.extend([
+                    f"  {ainb} = icmp ult i64 {idx}, {ns}",
+                    f"  br i1 {ainb}, label %{l_arr_wb}, label %{fail_lbl}, !prof !0",
+                    f"{l_arr_wb}:",
+                ])
+                wb_res, _ = emit_needs_write_barrier(out, rv, hdr32, vv, l_arr_wb)
+                wb_nz = tg.next("kswbnz")
+                out.extend([
+                    f"  {wb_nz} = icmp ne i32 {wb_res}, 0",
+                    f"  br i1 {wb_nz}, label %{fail_lbl}, label %{l_arr_st}, !prof !1",
+                    f"{l_arr_st}:",
+                ])
+                abo = tg.next("ksabo")
+                out.append(f"  {abo} = shl i64 {idx}, 3")
+                aep = ah.add_i64(out, tg, ra, abo)
+                ah.st(out, tg, "i64", vv, aep, 8, 8)
+                out.extend([
+                    f"  store i64 {vv}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                    f"{l_chkb}:",
+                ])
+                bstr_ci = emit_load_vm(out, "i32", off_bstr_ci)
+                barr_ci = emit_load_vm(out, "i32", off_barr_ci)
+                m_bs = tg.next("ksmbs")
+                m_ba = tg.next("ksmba")
+                is_b = tg.next("ksib")
+                l_byt = tg.label("ks_byt")
+                l_byt_st = tg.label("ks_byt_st")
+                l_chkw = tg.label("ks_chkw")
+                out.extend([
+                    f"  {m_bs} = icmp eq i32 {ci}, {bstr_ci}",
+                    f"  {m_ba} = icmp eq i32 {ci}, {barr_ci}",
+                    f"  {is_b} = or i1 {m_bs}, {m_ba}",
+                    f"  br i1 {is_b}, label %{l_byt}, label %{l_chkw}",
+                    f"{l_byt}:",
+                ])
+                bvt = tg.next("ksbvt")
+                bvs = tg.next("ksbvs")
+                bvn = tg.next("ksbvn")
+                bvok = tg.next("ksbvok")
+                ns8 = tg.next("ksns8")
+                fsh = tg.next("ksfsh")
+                odd = tg.next("ksodd")
+                blen = tg.next("ksbl")
+                binb = tg.next("ksbinb")
+                bok1 = tg.next("ksbok1")
+                bok = tg.next("ksbok")
+                vb = tg.next("ksvb")
+                out.extend([
+                    f"  {bvt} = and i64 {vv}, 1",
+                    f"  {bvs} = icmp ne i64 {bvt}, 0",
+                    f"  {bvn} = ashr i64 {vv}, 3",
+                    f"  {bvok} = icmp ult i64 {bvn}, 256",
+                    f"  {ns8} = shl i64 {ns}, 3",
+                    f"  {fsh} = lshr i64 {hdr64}, 24",
+                    f"  {odd} = and i64 {fsh}, 7",
+                    f"  {blen} = sub i64 {ns8}, {odd}",
+                    f"  {binb} = icmp ult i64 {idx}, {blen}",
+                    f"  {bok1} = and i1 {bvs}, {bvok}",
+                    f"  {bok} = and i1 {bok1}, {binb}",
+                    f"  br i1 {bok}, label %{l_byt_st}, label %{fail_lbl}, !prof !0",
+                    f"{l_byt_st}:",
+                    f"  {vb} = trunc i64 {bvn} to i8",
+                ])
+                bep = ah.add_i64(out, tg, ra, idx)
+                ah.st(out, tg, "i8", vb, bep, 8, 1)
+                out.extend([
+                    f"  store i64 {vv}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                    f"{l_chkw}:",
+                ])
+                word_ci = emit_load_vm(out, "i32", off_word_ci)
+                is_w = tg.next("ksiw")
+                l_wrd = tg.label("ks_wrd")
+                l_wrd_st = tg.label("ks_wrd_st")
+                out.extend([
+                    f"  {is_w} = icmp eq i32 {ci}, {word_ci}",
+                    f"  br i1 {is_w}, label %{l_wrd}, label %{fail_lbl}",
+                    f"{l_wrd}:",
+                ])
+                wvt = tg.next("kswvt")
+                wvs = tg.next("kswvs")
+                wvn = tg.next("kswvn")
+                wvok = tg.next("kswvok")
+                ns2 = tg.next("ksns2")
+                wfsh = tg.next("kswfsh")
+                wodd = tg.next("kswodd")
+                wlen = tg.next("kswl")
+                winb = tg.next("kswinb")
+                wok1 = tg.next("kswok1")
+                wok = tg.next("kswok")
+                vw = tg.next("ksvw")
+                wbo = tg.next("kswbo")
+                out.extend([
+                    f"  {wvt} = and i64 {vv}, 1",
+                    f"  {wvs} = icmp ne i64 {wvt}, 0",
+                    f"  {wvn} = ashr i64 {vv}, 3",
+                    f"  {wvok} = icmp ule i64 {wvn}, 4294967295",
+                    f"  {ns2} = shl i64 {ns}, 1",
+                    f"  {wfsh} = lshr i64 {hdr64}, 24",
+                    f"  {wodd} = and i64 {wfsh}, 1",
+                    f"  {wlen} = sub i64 {ns2}, {wodd}",
+                    f"  {winb} = icmp ult i64 {idx}, {wlen}",
+                    f"  {wok1} = and i1 {wvs}, {wvok}",
+                    f"  {wok} = and i1 {wok1}, {winb}",
+                    f"  br i1 {wok}, label %{l_wrd_st}, label %{fail_lbl}, !prof !0",
+                    f"{l_wrd_st}:",
+                    f"  {vw} = trunc i64 {wvn} to i32",
+                    f"  {wbo} = shl i64 {idx}, 2",
+                ])
+                wep = ah.add_i64(out, tg, ra, wbo)
+                ah.st(out, tg, "i32", vw, wep, 8, 4)
+                out.extend([
+                    f"  store i64 {vv}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+
+        elif kind_id == 4:  # bitXor: (1 arg)
+            a_t = arg_ts[0]
+            av = tg.next("ksa")
+            rv = tg.next("ksr")
+            out.append(f"  {av} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            if r_t != "SmallInteger" and a_t != "SmallInteger":
+                b0 = tg.next("ksb0")
+                bt = tg.next("ksbt")
+                bok = tg.next("ksbok")
+                l_ok = tg.label("ksbx_ok")
+                out.extend([
+                    f"  {b0} = and i64 {rv}, {av}",
+                    f"  {bt} = and i64 {b0}, 1",
+                    f"  {bok} = icmp ne i64 {bt}, 0",
+                    f"  br i1 {bok}, label %{l_ok}, label %{fail_lbl}, !prof !0",
+                    f"{l_ok}:",
+                ])
+            elif r_t != "SmallInteger":
+                emit_check_smi(rv, r_t)
+            elif a_t != "SmallInteger":
+                emit_check_smi(av, a_t)
+            xv = tg.next("ksx")
+            res = tg.next("ksres")
+            out.extend([
+                f"  {xv} = xor i64 {rv}, {av}",
+                f"  {res} = or i64 {xv}, 1",
+                f"  store i64 {res}, ptr %stk.{surviving}, align 8",
+                f"  br label %{next_lbl}",
+            ])
+
+        elif kind_id in (5, 6):  # min: (5), max: (6) (1 arg)
+            a_t = arg_ts[0]
+            av = tg.next("ksa")
+            rv = tg.next("ksr")
+            out.append(f"  {av} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            ipred = "slt" if kind_id == 5 else "sgt"
+            fpred = "olt" if kind_id == 5 else "ogt"
+            if r_t == "SmallInteger" or a_t == "SmallInteger":
+                if r_t != "SmallInteger":
+                    emit_check_smi(rv, r_t)
+                if a_t != "SmallInteger":
+                    emit_check_smi(av, a_t)
+                cmp = tg.next("kscmp")
+                res = tg.next("ksres")
+                out.extend([
+                    f"  {cmp} = icmp {ipred} i64 {rv}, {av}",
+                    f"  {res} = select i1 {cmp}, i64 {rv}, i64 {av}",
+                    f"  store i64 {res}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+            elif r_t == "SmallFloat64" or a_t == "SmallFloat64":
+                if r_t != "SmallFloat64":
+                    rt = tg.next("ksrt")
+                    rok = tg.next("ksrok")
+                    l_rok = tg.label("kssf_r")
+                    out.extend([
+                        f"  {rt} = and i64 {rv}, 7",
+                        f"  {rok} = icmp eq i64 {rt}, 4",
+                        f"  br i1 {rok}, label %{l_rok}, label %{fail_lbl}, !prof !0",
+                        f"{l_rok}:",
+                    ])
+                if a_t != "SmallFloat64":
+                    at = tg.next("ksat")
+                    aok = tg.next("ksaok")
+                    l_aok = tg.label("kssf_a")
+                    out.extend([
+                        f"  {at} = and i64 {av}, 7",
+                        f"  {aok} = icmp eq i64 {at}, 4",
+                        f"  br i1 {aok}, label %{l_aok}, label %{fail_lbl}, !prof !0",
+                        f"{l_aok}:",
+                    ])
+                dr = emit_sfloat_decode(out, rv)
+                da = emit_sfloat_decode(out, av)
+                fcmp = tg.next("ksfcmp")
+                res = tg.next("ksres")
+                out.extend([
+                    f"  {fcmp} = fcmp {fpred} double {dr}, {da}",
+                    f"  {res} = select i1 {fcmp}, i64 {rv}, i64 {av}",
+                    f"  store i64 {res}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+            else:
+                b0 = tg.next("ksb0")
+                bt = tg.next("ksbt")
+                is_smi = tg.next("ksismi")
+                l_smi = tg.label("ks_smi")
+                l_chksf = tg.label("ks_chksf")
+                l_sf = tg.label("ks_sf")
+                out.extend([
+                    f"  {b0} = and i64 {rv}, {av}",
+                    f"  {bt} = and i64 {b0}, 1",
+                    f"  {is_smi} = icmp ne i64 {bt}, 0",
+                    f"  br i1 {is_smi}, label %{l_smi}, label %{l_chksf}",
+                    f"{l_smi}:",
+                ])
+                icmp_v = tg.next("kscmp")
+                ires = tg.next("ksires")
+                out.extend([
+                    f"  {icmp_v} = icmp {ipred} i64 {rv}, {av}",
+                    f"  {ires} = select i1 {icmp_v}, i64 {rv}, i64 {av}",
+                    f"  store i64 {ires}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                    f"{l_chksf}:",
+                ])
+                rt = tg.next("ksrt")
+                at = tg.next("ksat")
+                rsf = tg.next("ksrsf")
+                asf = tg.next("ksasf")
+                both_sf = tg.next("ksbsf")
+                out.extend([
+                    f"  {rt} = and i64 {rv}, 7",
+                    f"  {at} = and i64 {av}, 7",
+                    f"  {rsf} = icmp eq i64 {rt}, 4",
+                    f"  {asf} = icmp eq i64 {at}, 4",
+                    f"  {both_sf} = and i1 {rsf}, {asf}",
+                    f"  br i1 {both_sf}, label %{l_sf}, label %{fail_lbl}, !prof !0",
+                    f"{l_sf}:",
+                ])
+                dr = emit_sfloat_decode(out, rv)
+                da = emit_sfloat_decode(out, av)
+                fcmp = tg.next("ksfcmp")
+                fres = tg.next("ksfres")
+                out.extend([
+                    f"  {fcmp} = fcmp {fpred} double {dr}, {da}",
+                    f"  {fres} = select i1 {fcmp}, i64 {rv}, i64 {av}",
+                    f"  store i64 {fres}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+
+        elif kind_id == 7:  # between:and: (2 args)
+            lo_t, hi_t = arg_ts[0], arg_ts[1]
+            hiv = tg.next("kshi")
+            lov = tg.next("kslo")
+            rv = tg.next("ksr")
+            out.append(f"  {hiv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            out.append(f"  {lov} = load i64, ptr %stk.{in_depth - 2}, align 8")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 3}, align 8")
+            untyped = [v for v, t in ((rv, r_t), (lov, lo_t), (hiv, hi_t)) if t != "SmallInteger"]
+            if untyped:
+                acc = untyped[0]
+                for u in untyped[1:]:
+                    nx = tg.next("ksand")
+                    out.append(f"  {nx} = and i64 {acc}, {u}")
+                    acc = nx
+                bt = tg.next("ksbt")
+                bok = tg.next("ksbok")
+                l_ok = tg.label("ksbw_ok")
+                out.extend([
+                    f"  {bt} = and i64 {acc}, 1",
+                    f"  {bok} = icmp ne i64 {bt}, 0",
+                    f"  br i1 {bok}, label %{l_ok}, label %{fail_lbl}, !prof !0",
+                    f"{l_ok}:",
+                ])
+            c1 = tg.next("ksc1")
+            c2 = tg.next("ksc2")
+            cond = tg.next("kscond")
+            out.extend([
+                f"  {c1} = icmp sge i64 {rv}, {lov}",
+                f"  {c2} = icmp sle i64 {rv}, {hiv}",
+                f"  {cond} = and i1 {c1}, {c2}",
+            ])
+            emit_cmp_branch_or_push_i1(out, cond, ins_cur, surviving, v_prefix)
+
+        elif kind_id == 8:  # sqrt (0 args)
+            rv = tg.next("ksr")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            if r_t != "SmallFloat64":
+                rt = tg.next("ksrt")
+                rok = tg.next("ksrok")
+                l_sf = tg.label("kssq_sf")
+                out.extend([
+                    f"  {rt} = and i64 {rv}, 7",
+                    f"  {rok} = icmp eq i64 {rt}, 4",
+                    f"  br i1 {rok}, label %{l_sf}, label %{fail_lbl}, !prof !0",
+                    f"{l_sf}:",
+                ])
+            dx = emit_sfloat_decode(out, rv)
+            ge0 = tg.next("ksge0")
+            l_calc = tg.label("kssq_c")
+            l_eok = tg.label("kssq_ok")
+            sqv = tg.next("kssqv")
+            out.extend([
+                f"  {ge0} = fcmp oge double {dx}, 0.0",
+                f"  br i1 {ge0}, label %{l_calc}, label %{fail_lbl}, !prof !0",
+                f"{l_calc}:",
+                f"  {sqv} = call double @llvm.sqrt.f64(double {dx})",
+            ])
+            enc, _, _ = emit_sfloat_encode(out, sqv, l_eok, fail_lbl)
+            out.extend([
+                f"  store i64 {enc}, ptr %stk.{surviving}, align 8",
+                f"  br label %{next_lbl}",
+            ])
+
+        elif kind_id == 9:  # squared (0 args)
+            rv = tg.next("ksr")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+
+            def emit_sq_smi() -> None:
+                raw = tg.next("ksraw")
+                ov = tg.next("ksov")
+                prod = tg.next("kspr")
+                f1 = tg.next("ksf1")
+                top = tg.next("kstop")
+                tp1 = tg.next("kstp1")
+                tmsk = tg.next("ksmsk")
+                in61 = tg.next("ksin61")
+                nf1 = tg.next("ksnf1")
+                ok = tg.next("ksok")
+                l_ok = tg.label("kssq_iok")
+                sh = tg.next("kssh")
+                smi = tg.next("kssmi")
+                out.extend([
+                    f"  {raw} = ashr i64 {rv}, 3",
+                    f"  {ov} = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 {raw}, i64 {raw})",
+                    f"  {prod} = extractvalue {{ i64, i1 }} {ov}, 0",
+                    f"  {f1} = extractvalue {{ i64, i1 }} {ov}, 1",
+                    f"  {top} = lshr i64 {prod}, 60",
+                    f"  {tp1} = add i64 {top}, 1",
+                    f"  {tmsk} = and i64 {tp1}, 15",
+                    f"  {in61} = icmp ule i64 {tmsk}, 1",
+                    f"  {nf1} = xor i1 {f1}, true",
+                    f"  {ok} = and i1 {in61}, {nf1}",
+                    f"  br i1 {ok}, label %{l_ok}, label %{fail_lbl}, !prof !0",
+                    f"{l_ok}:",
+                    f"  {sh} = shl i64 {prod}, 3",
+                    f"  {smi} = or i64 {sh}, 1",
+                    f"  store i64 {smi}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+
+            def emit_sq_sf() -> None:
+                dx = emit_sfloat_decode(out, rv)
+                prod = tg.next("ksfp")
+                l_ok = tg.label("kssq_fok")
+                out.append(f"  {prod} = fmul double {dx}, {dx}")
+                enc, _, _ = emit_sfloat_encode(out, prod, l_ok, fail_lbl)
+                out.extend([
+                    f"  store i64 {enc}, ptr %stk.{surviving}, align 8",
+                    f"  br label %{next_lbl}",
+                ])
+
+            if r_t == "SmallInteger":
+                emit_sq_smi()
+            elif r_t == "SmallFloat64":
+                emit_sq_sf()
+            else:
+                rt1 = tg.next("ksrt1")
+                is_smi = tg.next("ksismi")
+                l_smi = tg.label("kssq_smi")
+                l_chksf = tg.label("kssq_csf")
+                l_sf = tg.label("kssq_sf")
+                out.extend([
+                    f"  {rt1} = and i64 {rv}, 1",
+                    f"  {is_smi} = icmp ne i64 {rt1}, 0",
+                    f"  br i1 {is_smi}, label %{l_smi}, label %{l_chksf}",
+                    f"{l_smi}:",
+                ])
+                emit_sq_smi()
+                rt7 = tg.next("ksrt7")
+                is_sf = tg.next("ksisf")
+                out.extend([
+                    f"{l_chksf}:",
+                    f"  {rt7} = and i64 {rv}, 7",
+                    f"  {is_sf} = icmp eq i64 {rt7}, 4",
+                    f"  br i1 {is_sf}, label %{l_sf}, label %{fail_lbl}, !prof !0",
+                    f"{l_sf}:",
+                ])
+                emit_sq_sf()
+
+        elif kind_id == 10:  # asFloat (0 args)
+            rv = tg.next("ksr")
+            out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 1}, align 8")
+            emit_check_smi(rv, r_t)
+            raw = tg.next("ksraw")
+            dbl = tg.next("ksdbl")
+            l_eok = tg.label("ksaf_ok")
+            out.extend([
+                f"  {raw} = ashr i64 {rv}, 3",
+                f"  {dbl} = sitofp i64 {raw} to double",
+            ])
+            enc, _, _ = emit_sfloat_encode(out, dbl, l_eok, fail_lbl)
+            out.extend([
+                f"  store i64 {enc}, ptr %stk.{surviving}, align 8",
+                f"  br label %{next_lbl}",
+            ])
+
+        else:
+            raise ValueError(f"Unknown Layer B kind_id {kind_id}")
+
+        # In generic v0, emit the canonical slow-path send at fail_lbl (in v1, fail_lbl == gen_lbl).
+        if not is_spec:
+            out.append(f"{fail_lbl}:")
+            emit_spill_temps(out)
+            sd_sp = emit_spill_stack(out, in_depth)
+            sd_ip, _sd_m = emit_cur_ip_ptr(out, ins_cur.pc + ins_cur.blen - 1)
+            res_v = tg.next("ks_sres")
+            is_bail = tg.next("ks_sbail")
+            l_b = tg.label("ks_sb")
+            l_ok = tg.label("ks_sok")
+            if na_c == 0:
+                out.append(
+                    f"  {res_v} = call i64 @llvmir_aot_send_0(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i32 %depth)"
+                )
+            else:
+                d64 = tg.next("ks_sd64")
+                meta = tg.next("ks_smeta")
+                out.append(f"  {d64} = zext i32 %depth to i64")
+                out.append(f"  {meta} = or i64 {d64}, {na_c << 8}")
+                out.append(
+                    f"  {res_v} = call i64 @llvmir_aot_send_tag(ptr %vm, ptr {sd_ip}, ptr {sd_sp}, ptr %fp_in, i64 {sel_v}, i64 {meta})"
+                )
+            out.append(f"  {is_bail} = icmp eq i64 {res_v}, {AOT_BAILOUT_SENTINEL}")
+            out.append(f"  br i1 {is_bail}, label %{l_b}, label %{l_ok}, !prof !1")
+            out.append(f"{l_b}:")
+            out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
+            out.append(f"{l_ok}:")
+            emit_reload(out, surviving)
+            out.append(f"  store i64 {res_v}, ptr %stk.{surviving}, align 8")
+            emit_after_reload_fn(ins_cur.next_pc, surviving + 1)
+
+        return True
+
     # Emit LLVM IR for generic body AND any specialized variants!
     is_collect_fast = (
         not variants
@@ -8676,6 +10244,24 @@ def lower_method_aot(
             if is_spec and state_at is not None:
                 if try_emit_specialized_insn(ins, in_depth, v_prefix, state_at[cur_pc], cur_lbl_override=cur_entry_lbl):
                     continue
+
+            if known_lit_map:
+                lit_info = decode_normal_lit_send(ins)
+                if lit_info is not None:
+                    l_idx, l_na = lit_info
+                    if l_idx in known_lit_map and known_lit_map[l_idx][2] == l_na:
+                        if emit_known_send(
+                            ins,
+                            in_depth,
+                            v_prefix,
+                            state_at[cur_pc] if (is_spec and state_at is not None) else None,
+                            l_idx,
+                            known_lit_map[l_idx][1],
+                            l_na,
+                            cur_entry_lbl,
+                            emit_after_reload_branch,
+                        ):
+                            continue
 
             # Map opcode -> canonical @bc_* function in canonical.ll
             if op not in OPCODE_TABLE:
@@ -9343,8 +10929,69 @@ define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp
   ret i64 %r
 }}""")
 
+    # Compute P2 cost-aware pinning metrics on the primary variant (v1 if specialized, else v0).
+    # Count un-inlined sends across the ENTIRE reachable method (not just loop bodies): any
+    # un-inlined send before or outside a loop forces an AOT bailout to Pass 1, and a pinned
+    # method can never promote to Pass 2 JIT.
+    back_ranges: List[Tuple[int, int]] = [
+        (ins.uncond_jump_target(), ins.pc)
+        for ins in insns
+        if ins.pc in depth_at and ins.op == 237 and ins.has_ext_b and ins.uncond_jump_target() < ins.next_pc
+    ]
+    has_back_edge = bool(back_ranges)
+    primary_state = spec_states[0] if spec_states else None
+    residual_method_sends = 0
+    for lpc in sorted(depth_at.keys()):
+        ins_l = by_pc[lpc]
+        op_l = ins_l.op
+        st_pc_l = primary_state[lpc] if primary_state is not None else None
+        in_d_l = depth_at[lpc]
+
+        def _pt(idx: int) -> Optional[str]:
+            if st_pc_l is None or idx < 0 or idx >= len(st_pc_l[2]):
+                return None
+            inf = st_pc_l[2][idx]
+            return inf[0] if inf is not None else None
+
+        lit_info = decode_normal_lit_send(ins_l)
+        if lit_info is not None:
+            l_idx, l_na = lit_info
+            if l_idx in known_lit_map and known_lit_map[l_idx][2] == l_na:
+                k_id = known_lit_map[l_idx][1]
+                if st_pc_l is None:
+                    continue
+                r_t_l = _pt(in_d_l - l_na - 1)
+                a_ts_l = [_pt(in_d_l - l_na + j) for j in range(l_na)]
+                if known_send_compatible_with_types(k_id, r_t_l, a_ts_l):
+                    continue
+            residual_method_sends += 1
+        elif op_l == 235:
+            residual_method_sends += 1
+        elif 96 <= op_l <= 127:
+            if op_l in (
+                96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+                118, 119, 120, 126, 127,
+            ):
+                continue
+            if op_l == 112:
+                if st_pc_l is not None and _pt(in_d_l - 2) in HEAP_SPEC_TYPES:
+                    continue
+                residual_method_sends += 1
+            elif op_l == 113:
+                rt13 = _pt(in_d_l - 3)
+                vt13 = _pt(in_d_l - 1)
+                if st_pc_l is not None and rt13 in HEAP_SPEC_TYPES and not (rt13 == "Float64Array" and vt13 == "SmallInteger"):
+                    continue
+                residual_method_sends += 1
+            elif op_l == 114:
+                if st_pc_l is not None and _pt(in_d_l - 1) in HEAP_SPEC_TYPES:
+                    continue
+                residual_method_sends += 1
+            else:
+                residual_method_sends += 1
+
     has_fast_loop_pin = fast_entry_lbl in ("fl_inj_chk", "fl_ado_chk", "fl_kvd_chk")
-    return "\n".join(out), bool(osr_pcs), has_fast_loop_pin
+    return "\n".join(out), bool(osr_pcs), has_fast_loop_pin, has_back_edge, residual_method_sends
 
 
 def _escape_ir_str(s: str) -> str:
@@ -9449,7 +11096,10 @@ def generate_aot_ir(
     address32: bool,
     with_jit: bool,
     debug_info: bool = False,
+    pin_policy: str = "auto",
 ) -> str:
+    if pin_policy not in ("auto", "m6", "none"):
+        raise ValueError(f"Invalid pin_policy {pin_policy!r} (expected 'auto', 'm6', or 'none')")
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_ll)
     profile = json.load(open(profile_json, "r", encoding="utf-8"))
     is_wasm = target == "wasm64"
@@ -9540,6 +11190,8 @@ def generate_aot_ir(
         f"declare i32  @llvmir_rt_aot_send_miss(ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32) cold noinline{nw}",
         f"declare i32  @llvmir_aot_try_adopt_word_ci(ptr, i32) cold noinline{nw}",
         f"declare i32  @llvmir_aot_is_bitxor_sel(ptr, i64) cold noinline{nw}",
+        f"declare i32  @llvmir_aot_verify_ksel(ptr, i64, i32) cold noinline{nw}",
+        "@llvmir_aot_ksel = external global [16 x i64], align 8",
         "",
     ])
     for decl in llvm_decls:
@@ -9548,6 +11200,7 @@ def generate_aot_ir(
         ("@llvm.sadd.with.overflow.i64", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"),
         ("@llvm.ssub.with.overflow.i64", "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"),
         ("@llvm.smul.with.overflow.i64", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)"),
+        ("@llvm.sqrt.f64", "declare double @llvm.sqrt.f64(double)"),
     ):
         if not any(intr_sym in d for d in llvm_decls):
             parts.append(intr_decl)
@@ -9568,11 +11221,13 @@ def generate_aot_ir(
     # Emit all AOT method functions
     has_osr_map: Dict[int, bool] = {}
     has_fl_map: Dict[int, bool] = {}
+    has_back_edge_map: Dict[int, bool] = {}
+    residual_sends_map: Dict[int, int] = {}
     loop_md_nodes: List[str] = []
     dbg_nodes: List[str] = []
     next_md = [8]  # !0..!1 branch_weights, !2..!7 DWARF CU/file/flags when debug_info=True
     for m_idx, m in enumerate(methods):
-        m_ir, has_osr, has_fl = lower_method_aot(
+        m_ir, has_osr, has_fl, has_back_edge, res_method_sends = lower_method_aot(
             m,
             funcs,
             prof_map,
@@ -9596,12 +11251,14 @@ def generate_aot_ir(
             )
         has_osr_map[m["id"]] = has_osr
         has_fl_map[m["id"]] = has_fl
+        has_back_edge_map[m["id"]] = has_back_edge
+        residual_sends_map[m["id"]] = res_method_sends
         parts.append(m_ir)
         parts.append("")
 
     # Emit exported AOT table (matched by FNV-1a 64-bit hash + header_oop + bc_len + memcmp!)
     tbl_entries: List[str] = []
-    for m in methods:
+    for idx_m, m in enumerate(methods):
         mid = m["id"]
         h64 = int(m["fnv1a_64"], 16)
         # Signed 64-bit representation for LLVM IR i64 literal
@@ -9622,19 +11279,33 @@ def generate_aot_ir(
             or m_name in ("Integer>>#benchFib", "Integer>>#gcd:", "SmallInteger>>#gcd:")
             or m_name.startswith("Rectangle>>#")
         )
+        if use_jit:
+            if pin_policy == "m6":
+                pin_jit = bool(has_fl_map[mid] or has_m4b_hints)
+            elif pin_policy == "none":
+                pin_jit = False
+            else:
+                pin_jit = bool(
+                    has_fl_map[mid]
+                    or (has_m4b_hints and has_back_edge_map[mid] and residual_sends_map[mid] == 0)
+                )
+        else:
+            pin_jit = False
         mflags = (
             (1 if has_osr_map[mid] else 0)
             | (2 if (has_fl_map[mid] or has_m4b_hints) else 0)
             | (4 if is_root_extra else 0)
+            | (8 if pin_jit else 0)
         )
         jit_e0_sym = f"@llvmir_aot_e0_{mid}" if use_jit else "null"
+        sep = "," if idx_m < len(methods) - 1 else ""
         tbl_entries.append(
-            f"  %struct.LLVMIRAotEntry {{ i64 {h64_s}, i64 {hd_s}, i32 {blen}, i32 {mflags}, ptr @llvmir_aot_bc_{mid}, ptr @llvmir_aot_fn_{mid}, ptr {jit_e0_sym} }}"
+            f"  %struct.LLVMIRAotEntry {{ i64 {h64_s}, i64 {hd_s}, i32 {blen}, i32 {mflags}, ptr @llvmir_aot_bc_{mid}, ptr @llvmir_aot_fn_{mid}, ptr {jit_e0_sym} }}{sep} ; pin={1 if pin_jit else 0}"
         )
 
     n_m = len(methods)
     parts.append(f"@llvmir_aot_table = dso_local constant [{n_m} x %struct.LLVMIRAotEntry] [")
-    parts.append(",\n".join(tbl_entries))
+    parts.append("\n".join(tbl_entries))
     parts.append("], align 8")
     parts.append(f"@llvmir_aot_table_count = dso_local constant i32 {n_m}, align 4")
     # Compile-time 1024-bit Bloom prefilter on (header_oop, bc_len, bc[0]) + max_bclen
@@ -9690,6 +11361,7 @@ def main() -> None:
     ap.add_argument("--os", choices=["linux", "darwin", "emscripten"], default="linux", help="Target OS ABI")
     ap.add_argument("--address32", action="store_true", help="Wasm MEMORY64=2: native i32 address locals")
     ap.add_argument("--with-jit", action="store_true", help="Native: also emit Pass 2 JIT Entry-0 wrappers")
+    ap.add_argument("--pin-policy", choices=["auto", "m6", "none"], default="auto", help="Native --with-jit AOT pin policy (bit 8)")
     ap.add_argument("--debug-info", action="store_true", help="Native: emit lightweight DWARF subprogram + bytecode-PC line metadata")
     ap.add_argument("-o", "--output", required=True, help="Output AOT LLVM IR (.ll)")
     args = ap.parse_args()
@@ -9702,6 +11374,7 @@ def main() -> None:
         address32=args.address32,
         with_jit=args.with_jit,
         debug_info=args.debug_info,
+        pin_policy=args.pin_policy,
     )
     try:
         prev = open(args.output, "r", encoding="utf-8").read()

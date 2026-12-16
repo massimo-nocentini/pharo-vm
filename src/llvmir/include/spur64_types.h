@@ -270,7 +270,10 @@ typedef struct LLVMIRHotState {
     uint32_t            aotFloat32ArrayClassIdx;/* 336 without JIT, 456 with JIT */
     uint32_t            aotFloat64ArrayClassIdx;/* 340 without JIT, 460 with JIT */
     uint32_t            aotWordArrayClassIdx;   /* 344 without JIT, 464 with JIT */
-    uint32_t            aotVecClassPad;         /* 348 without JIT, 468 with JIT */
+    uint32_t            aotSelFlags;            /* 348 without JIT, 468 with JIT */
+    int64_t             primBitXor;             /* 352 without JIT, 472 with JIT */
+    int64_t             primAsFloat;            /* 360 without JIT, 480 with JIT */
+    int64_t             primSmallFloatSqrt;     /* 368 without JIT, 488 with JIT */
 #endif
 } LLVMIRHotState;
 
