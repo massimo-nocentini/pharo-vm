@@ -1213,6 +1213,105 @@ def _is_periodic_safepoint_gate(
     return any(dst in direct_sp for dst in succs.get(blk, ()))
 
 
+_FMF_TOK = r"(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)"
+VEC_FAST_MATH_RE = re.compile(
+    rf"\b(?:fadd|fsub|fmul|fdiv|frem|fcmp|fneg|select|phi|call|fpext|fptrunc)\s+(?:{_FMF_TOK}\s+)*{_FMF_TOK}\b(?!\s*=)"
+)
+
+
+def _is_bounded_strip_mined_inner_loop(
+    fn: IRFunc,
+    scc: List[str],
+    succs: Dict[str, List[str]],
+    preds: Dict[str, List[str]],
+    direct_sp: Set[str],
+) -> bool:
+    """True iff `scc` is a single-block strip-mined inner vector loop provably bounded
+    to <= 256 iterations, with zero calls/volatile/fast-math, exiting into an outer
+    direct safepoint block."""
+    if len(scc) != 1:
+        return False
+    blk = scc[0]
+    blk_succs = succs.get(blk, [])
+    if blk not in blk_succs:
+        return False
+    exits = [d for d in blk_succs if d != blk]
+    if len(exits) != 1:
+        return False
+    ext_preds = [p for p in preds.get(blk, []) if p != blk]
+    if len(exits) != 1 or len(ext_preds) != 1:
+        return False
+
+    insns = [re.sub(r",\s*!dbg\s+!\d+$", "", x) for _, x in fn.blocks[blk]]
+    # Must contain ZERO calls, ZERO volatile loads/stores, ZERO fast-math flags
+    for x in insns:
+        if " call " in f" {x} " or " volatile " in f" {x} " or VEC_FAST_MATH_RE.search(x):
+            return False
+
+    # Verify counter induction: %k = phi i64 [ 0, %outer ], [ %kn, %blk ]
+    # and %kn = add nuw nsw i64 %k, 1 ; %cmp = icmp ult i64 %kn, %chunk ; br i1 %cmp, label %blk, label %exit
+    outer_blk = ext_preds[0]
+    k_var = None
+    kn_var = None
+    chunk_var = None
+    for x in insns:
+        m_phi = re.match(
+            rf"^(%[A-Za-z0-9_.$]+)\s*=\s*phi\s+i64\s+\[\s*0,\s*%{re.escape(outer_blk)}\s*\],\s*\[\s*(%[A-Za-z0-9_.$]+),\s*%{re.escape(blk)}\s*\]",
+            x,
+        )
+        if m_phi:
+            k_var, kn_var = m_phi.group(1), m_phi.group(2)
+            break
+    if not k_var or not kn_var:
+        return False
+    has_inc = any(
+        re.match(
+            rf"^{re.escape(kn_var)}\s*=\s*add\s+nuw\s+nsw\s+i64\s+{re.escape(k_var)},\s*1\b",
+            x,
+        )
+        for x in insns
+    )
+    if not has_inc:
+        return False
+    for x in insns:
+        m_cmp = re.match(
+            rf"^(%[A-Za-z0-9_.$]+)\s*=\s*icmp\s+ult\s+i64\s+{re.escape(kn_var)},\s*(%[A-Za-z0-9_.$]+)\b",
+            x,
+        )
+        if m_cmp:
+            chunk_var = m_cmp.group(2)
+            break
+    if not chunk_var:
+        return False
+
+    # Verify %chunk_var is bounded to <= 256 in outer_blk (`icmp ugt i64 %rem, 256` + `select i1 %gt, i64 256, i64 %rem`)
+    outer_insns = [re.sub(r",\s*!dbg\s+!\d+$", "", x) for _, x in fn.blocks.get(outer_blk, ())]
+    gt_var = None
+    rem_var = None
+    for x in outer_insns:
+        m_gt = re.match(r"^(%[A-Za-z0-9_.$]+)\s*=\s*icmp\s+ugt\s+i64\s+(%[A-Za-z0-9_.$]+),\s*256\b", x)
+        if m_gt:
+            gt_var, rem_var = m_gt.group(1), m_gt.group(2)
+            break
+    if not gt_var or not rem_var:
+        return False
+    has_sel = any(
+        re.match(
+            rf"^{re.escape(chunk_var)}\s*=\s*select\s+i1\s+{re.escape(gt_var)},\s*i64\s+256,\s*i64\s+{re.escape(rem_var)}\b",
+            x,
+        )
+        for x in outer_insns
+    )
+    if not has_sel:
+        return False
+
+    # Verify outer exit reaches a verified direct safepoint block (e.g. olatch -> poll)
+    exit_blk = exits[0]
+    if exit_blk in direct_sp:
+        return True
+    return any(d in direct_sp for d in succs.get(exit_blk, ()))
+
+
 def verify_pass3_aot(
     mod: IRModule, target: str, canonical_path: Optional[str]
 ) -> Tuple[List[str], Dict[str, int]]:
@@ -1381,8 +1480,14 @@ def verify_pass3_aot(
         periodic_sp = {b for b in fn.block_order if _is_periodic_safepoint_gate(fn, b, succs, direct_sp)}
         guarded_sp = direct_sp | periodic_sp
         safepoint_blocks_total += len(direct_sp)
+        preds: Dict[str, List[str]] = {b: [] for b in fn.block_order}
+        for b, ds in succs.items():
+            for d in ds:
+                if d in preds:
+                    preds[d].append(b)
 
-        # Delete all safepoint-guarded blocks; EVERY remaining cycle MUST be a same-PC intra-bytecode micro-loop!
+        # Delete all safepoint-guarded blocks; EVERY remaining cycle MUST be a same-PC intra-bytecode
+        # micro-loop OR a provably <=256 bounded strip-mined inner vector loop!
         remaining_nodes = set(fn.block_order) - guarded_sp
         rem_cycles = _find_cycles_tarjan(remaining_nodes, succs)
         for scc in rem_cycles:
@@ -1396,6 +1501,8 @@ def verify_pass3_aot(
                 pc_prefixes.add(im.group(1))
             if all_intra and len(pc_prefixes) == 1:
                 continue  # Bounded single-bytecode allocation/copy micro-loop (same pc_<N>)
+            if _is_bounded_strip_mined_inner_loop(fn, scc, succs, preds, direct_sp):
+                continue  # Bounded <=256 strip-mined inner vector loop guarded by outer direct_sp
             errors.append(
                 f"L{fn.line_no} (@{fn.name}): unguarded cycle without safepoint/stackLimit check: {sorted(scc)[:8]}"
             )
@@ -2201,6 +2308,78 @@ def run_self_test() -> int:
             None,
         )[0],
         "out of allowed range [1, 512]",
+    )
+    _sm_loop = (
+        "v1_pc_0_vec_outer:\n"
+        "  %vgt = icmp ugt i64 %m, 256\n"
+        "  %vchk = select i1 %vgt, i64 256, i64 %m\n"
+        "  br label %v1_pc_0_vec_inner\n"
+        "v1_pc_0_vec_inner:\n"
+        "  %vk = phi i64 [ 0, %v1_pc_0_vec_outer ], [ %vkn, %v1_pc_0_vec_inner ]\n"
+        "  %vf = fadd double 1.0, 2.0\n"
+        "  %vkn = add nuw nsw i64 %vk, 1\n"
+        "  %vkm = icmp ult i64 %vkn, %vchk\n"
+        "  br i1 %vkm, label %v1_pc_0_vec_inner, label %v1_pc_0_vec_olatch\n"
+        "v1_pc_0_vec_olatch:\n"
+        "  br label %pc_0_entry\n"
+        "bail:\n  ret i64 7"
+    )
+    p3_sm = p3_x64.replace("bail:\n  ret i64 7", _sm_loop)
+    expect_pass("p3_strip_mined_inner_ok", verify_pass3_aot(parse_ir_text(p3_sm), "x86_64", None)[0])
+    expect_fail(
+        "p3_strip_mined_inner_fast_math_reject",
+        verify_pass3_aot(parse_ir_text(p3_sm.replace("fadd double", "fadd fast double")), "x86_64", None)[0],
+        "unguarded cycle",
+    )
+    expect_fail(
+        "p3_strip_mined_inner_select_fast_reject",
+        verify_pass3_aot(
+            parse_ir_text(p3_sm.replace("%vf = fadd double 1.0, 2.0", "%vf = select fast i1 true, double 1.0, double 2.0")),
+            "x86_64",
+            None,
+        )[0],
+        "unguarded cycle",
+    )
+    expect_fail(
+        "p3_strip_mined_inner_fneg_contract_reject",
+        verify_pass3_aot(
+            parse_ir_text(p3_sm.replace("%vf = fadd double 1.0, 2.0", "%vf = fneg contract double 1.0")),
+            "x86_64",
+            None,
+        )[0],
+        "unguarded cycle",
+    )
+    expect_fail(
+        "p3_strip_mined_inner_phi_nsz_reject",
+        verify_pass3_aot(
+            parse_ir_text(p3_sm.replace("%vf = fadd double 1.0, 2.0", "%vf = phi nsz double [ 0.0, %v1_pc_0_vec_outer ], [ 1.0, %v1_pc_0_vec_inner ]")),
+            "x86_64",
+            None,
+        )[0],
+        "unguarded cycle",
+    )
+    expect_fail(
+        "p3_strip_mined_inner_fpext_nnan_reject",
+        verify_pass3_aot(
+            parse_ir_text(p3_sm.replace("%vf = fadd double 1.0, 2.0", "%vf = fpext nnan float 1.0 to double")),
+            "x86_64",
+            None,
+        )[0],
+        "unguarded cycle",
+    )
+    expect_fail(
+        "p3_strip_mined_inner_fptrunc_arcp_reject",
+        verify_pass3_aot(
+            parse_ir_text(p3_sm.replace("%vf = fadd double 1.0, 2.0", "%vf = fptrunc arcp double 1.0 to float")),
+            "x86_64",
+            None,
+        )[0],
+        "unguarded cycle",
+    )
+    expect_fail(
+        "p3_strip_mined_inner_volatile_reject",
+        verify_pass3_aot(parse_ir_text(p3_sm.replace("%vf = fadd double 1.0, 2.0", "%vf = load volatile double, ptr %vm, align 8")), "x86_64", None)[0],
+        "unguarded cycle",
     )
 
     # --- 5. simd-prims positive & negative tests ---

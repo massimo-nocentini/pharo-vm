@@ -69,6 +69,9 @@ Environment:
 	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
 	                         FONTS, MODERNMORPHIC
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
+	BATTERIES_LLVM           opt-in repository for BaselineOfLLVM (llvm.st; not loaded unless set, e.g.
+	                         tonel:///<checkout>/llvm.st/src or github://massimo-nocentini/llvm.st:master/src);
+	                         default groups #( 'default' ), overridden by BATTERIES_LLVM_GROUPS
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
 
@@ -133,6 +136,11 @@ projects := projects collect: [ :each |
 	groups := ((environment at: 'BATTERIES_' , key , '_GROUPS' ifAbsent: [ '' ]) substrings: ' ') asArray
 		ifEmpty: [ each fourth ].
 	{ key. each second. repository. groups. each size >= 5 ifTrue: [ each fifth ] ifFalse: [ nil ]. repository ~= each third } ].
+((environment at: 'BATTERIES_LLVM' ifAbsent: [ '' ]) trimBoth) ifNotEmpty: [ :llvmRepo |
+	| llvmGroups |
+	llvmGroups := ((environment at: 'BATTERIES_LLVM_GROUPS' ifAbsent: [ '' ]) substrings: ' ') asArray
+		ifEmpty: [ #( 'default' ) ].
+	projects := projects , { { 'LLVM'. 'LLVM'. llvmRepo. llvmGroups. nil. true } } ].
 
 remoteType := ((environment at: 'BATTERIES_ICEBERG_REMOTE' ifAbsent: [ '' ]) trimBoth ifEmpty: [ 'httpsUrl' ]) asSymbol.
 remoteTypeBefore := Iceberg remoteTypeSelector.
@@ -241,6 +249,11 @@ UITheme current class name = #ModernLightTheme
 			copy
 				ifNil: [ fail value: 'no MCWorkingCopy for core package ' , pkgName ]
 				ifNotNil: [ copy modified ifTrue: [ fail value: pkgName , ' is modified after ModernMorphic install' ] ] ] ].
+
+"Opt-in llvm.st (loaded only when BATTERIES_LLVM is set; zero new Undeclared verified immediately below)"
+((environment at: 'BATTERIES_LLVM' ifAbsent: [ '' ]) trimBoth) ifNotEmpty: [
+	(Smalltalk globals includesKey: #LLVMCompiler)
+		ifFalse: [ fail value: 'BATTERIES_LLVM is set but LLVMCompiler is not loaded' ] ].
 
 "Three are known, and only printed: classes of Pharo 12 that Pharo 15 has no more, in the fork of Roassal as
  upstream (RSThemedMapBuilder>>#showMenu: names ClyCommandRegistry, RSUMLPackageCalypso

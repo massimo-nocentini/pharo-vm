@@ -245,13 +245,16 @@ CURATED_METHODS: List[Tuple[str, bool, str]] = [
     ("PharoGToolkitParagraph", False, "computeLines"),
 ]
 
-# Allowed declarative <llvmAotType:as:> types and loop hint limits (M4b)
+# Allowed declarative <llvmAotType:as:> types and loop hint limits (M4b/M5)
 ALLOWED_AOT_TYPES: Tuple[str, ...] = (
     "SmallInteger",
     "SmallFloat64",
     "Array",
     "ByteArray",
     "ByteString",
+    "Float32Array",
+    "Float64Array",
+    "WordArray",
 )
 ALLOWED_AOT_TYPE_SET = frozenset(ALLOWED_AOT_TYPES)
 MIN_AOT_UNROLL = 1
@@ -758,11 +761,16 @@ def extract_from_image(
     include_curated: bool = True,
     include_pragmas: bool = True,
     target_filter: str = "all",
+    skipped_out: Optional[List[dict]] = None,
 ) -> List[dict]:
+    def _record_skip(name: str, reason: str) -> None:
+        if skipped_out is not None:
+            skipped_out.append({"name": name, "reason": reason})
+
     lines_st = [
         "| out specs seen emitMethod pragmaMethods tab allowedTypes |",
         "tab := Character tab.",
-        "allowedTypes := #( #SmallInteger #SmallFloat64 #Array #ByteArray #ByteString ).",
+        "allowedTypes := #( #SmallInteger #SmallFloat64 #Array #ByteArray #ByteString #Float32Array #Float64Array #WordArray ).",
         "out := WriteStream on: String new.",
         "seen := IdentitySet new.",
         "emitMethod := [ :cls :m :aotTarget |",
@@ -908,7 +916,13 @@ def extract_from_image(
             "                out nextPutAll: 'AOTS'; nextPut: tab;",
             "                  nextPutAll: beh name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
             "                  nextPutAll: 'invalid <llvmAot:> target '; nextPutAll: tgt printString; lf ] ] ] ] ] ]",
-            "    on: Error do: [ :ex | ] ].",
+            "    on: Error do: [ :ex |",
+            "      | msg |",
+            "      msg := [ ex description asString ] on: Error do: [ ex class name asString ].",
+            "      msg := ((msg copyReplaceAll: String cr with: ' ') copyReplaceAll: String lf with: ' ') copyReplaceAll: (String with: tab) with: ' '.",
+            "      out nextPutAll: 'AOTS'; nextPut: tab;",
+            "        nextPutAll: ([ ct name asString ] on: Error do: [ '<unknown>' ]); nextPut: tab;",
+            "        nextPutAll: 'scan error: '; nextPutAll: msg; lf ] ].",
             "pragmaMethods := pragmaMethods sorted: [ :a :b |",
             "  (a first name asString , '>>#' , a second selector asString) <= (b first name asString , '>>#' , b second selector asString) ].",
             "pragmaMethods do: [ :rec |",
@@ -941,14 +955,16 @@ def extract_from_image(
     extracted = []
     for ln in res.stdout.splitlines():
         if ln.startswith("AOTS\t"):
-            sp = ln.split("\t")
+            sp = ln.split("\t", 2)
             if len(sp) >= 3:
                 print(f"  [skip {img_tag}] {sp[1]}: {sp[2]}", file=sys.stderr)
+                _record_skip(sp[1], sp[2])
             continue
         if not ln.startswith("AOTM\t"):
             continue
         parts = ln.split("\t")
         if len(parts) not in (13, 14):
+            _record_skip("<malformed AOTM>", f"unexpected field count {len(parts)}")
             continue
         (
             _,
@@ -966,7 +982,11 @@ def extract_from_image(
             aot_target,
         ) = parts[:13]
         hints_raw = parts[13].strip() if len(parts) == 14 else ""
+        name = f"{cls_name}{' class' if is_meta == '1' else ''}>>#{sel}"
         if aot_target not in ("all", "native", "wasm"):
+            reason = f"invalid aot_target {aot_target!r}"
+            print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+            _record_skip(name, reason)
             continue
         if not _target_matches(aot_target, target_filter):
             continue
@@ -980,19 +1000,28 @@ def extract_from_image(
         bc = [int(x) for x in bc_s.split(",") if x]
         # Verify Pharo 5-byte trailer convention
         if bsz - end_pc != 5:
+            reason = f"non-5-byte trailer (basicSize={bsz}, endPC={end_pc})"
+            print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+            _record_skip(name, reason)
             continue
         header_oop = ((hd_int << 3) & 0xFFFFFFFFFFFFFFFF) | 1
         bc_start = (header_oop & 0x3FFF8) + 16
         if bc_start != init_pc + 7:
+            reason = f"bc_start mismatch (bc_start={bc_start}, initialPC={init_pc})"
+            print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+            _record_skip(name, reason)
             continue
         # Only pure Smalltalk SistaV1 methods (signFlag=1, hasPrim=0)
         if (header_oop >> 63) != 1 or (header_oop & 0x80000) != 0:
+            reason = "not pure Smalltalk SistaV1 (signFlag!=1 or hasPrim!=0)"
+            print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+            _record_skip(name, reason)
             continue
         ok, reason = decode_and_validate_sistav1(bc, nt)
         if not ok:
-            print(f"  [skip {img_tag}] {cls_name}{' class' if is_meta == '1' else ''}>>#{sel}: {reason}", file=sys.stderr)
+            print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+            _record_skip(name, reason)
             continue
-        name = f"{cls_name}{' class' if is_meta == '1' else ''}>>#{sel}"
         entry = {
             "name": name,
             "source": img_tag,
@@ -1011,10 +1040,14 @@ def extract_from_image(
             try:
                 hints = json.loads(hints_raw)
             except json.JSONDecodeError as exc:
-                print(f"  [skip {img_tag}] {name}: malformed hints JSON: {exc}", file=sys.stderr)
+                reason = f"malformed hints JSON: {exc}"
+                print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+                _record_skip(name, reason)
                 continue
             if not isinstance(hints, dict):
-                print(f"  [skip {img_tag}] {name}: hints JSON must be object", file=sys.stderr)
+                reason = "hints JSON must be object"
+                print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+                _record_skip(name, reason)
                 continue
             h_types = hints.get("types")
             h_unroll = hints.get("unroll")
@@ -1023,14 +1056,18 @@ def extract_from_image(
                 h_unroll, uerr = _validate_unroll_value(h_unroll)
                 if uerr is not None:
                     print(f"  [skip {img_tag}] {name}: {uerr}", file=sys.stderr)
+                    _record_skip(name, uerr)
                     continue
             if not isinstance(h_vec, bool):
-                print(f"  [skip {img_tag}] {name}: invalid vectorize flag {h_vec!r}", file=sys.stderr)
+                reason = f"invalid vectorize flag {h_vec!r}"
+                print(f"  [skip {img_tag}] {name}: {reason}", file=sys.stderr)
+                _record_skip(name, reason)
                 continue
             if h_types:
                 norm_types, terr = _validate_spec_types(h_types, na)
                 if terr is not None:
                     print(f"  [skip {img_tag}] {name}: {terr}", file=sys.stderr)
+                    _record_skip(name, terr)
                     continue
                 spec_rec: dict = {"types": norm_types}
                 if h_unroll is not None:

@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -89,13 +90,42 @@ OFF_AOT_EPOCH_P_NOJIT   = 304
 OFF_AOT_ARR_CI_NOJIT    = 320
 OFF_AOT_BARR_CI_NOJIT   = 324
 OFF_AOT_BSTR_CI_NOJIT   = 328
+OFF_AOT_F32_CI_NOJIT    = 336
+OFF_AOT_F64_CI_NOJIT    = 340
+OFF_AOT_WORD_CI_NOJIT   = 344
 OFF_AOT_OUT_ENTRY_JIT   = 416
 OFF_AOT_EPOCH_P_JIT     = 424
 OFF_AOT_ARR_CI_JIT      = 440
 OFF_AOT_BARR_CI_JIT     = 444
 OFF_AOT_BSTR_CI_JIT     = 448
+OFF_AOT_F32_CI_JIT      = 456
+OFF_AOT_F64_CI_JIT      = 460
+OFF_AOT_WORD_CI_JIT     = 464
 
-ALLOWED_AOT_TYPES = frozenset(("SmallInteger", "SmallFloat64", "Array", "ByteArray", "ByteString"))
+ALLOWED_AOT_TYPES = frozenset((
+    "SmallInteger",
+    "SmallFloat64",
+    "Array",
+    "ByteArray",
+    "ByteString",
+    "Float32Array",
+    "Float64Array",
+    "WordArray",
+))
+HEAP_SPEC_TYPES = (
+    "Array",
+    "ByteArray",
+    "ByteString",
+    "Float32Array",
+    "Float64Array",
+    "WordArray",
+)
+VEC_ARRAY_TYPES = frozenset(("Float32Array", "Float64Array", "WordArray", "ByteArray"))
+VEC_CHUNK_SIZE = 256
+SMI61_MIN = -(1 << 60)
+SMI61_MAX = (1 << 60) - 1
+F64_EXACT_INT_MIN = -(1 << 52)
+F64_EXACT_INT_MAX = (1 << 52) - 1
 MAX_AOT_SPECIALIZATIONS = 4
 
 # Impossible Spur64 Oop tags (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
@@ -5228,11 +5258,9 @@ def analyze_specialized_types(
 
     Returns pc -> (rcvr_info, temps_info, stack_info) where each entry is either
     (type_name, cache_key) or None (unknown/mixed). `cache_key` is 'rcvr' or 'tmp_<i>'
-    for read-only guarded Array/ByteArray/ByteString parameters whose verified length &
-    header word are cached in %slen.* / %shdr.* allocas at entry, OSR, and every reload.
+    for read-only guarded heap array parameters whose verified length & header word
+    are cached in %slen.* / %shdr.* allocas at entry, OSR, and every reload.
     """
-    HEAP_SPEC_TYPES = ("Array", "ByteArray", "ByteString")
-
     def mk_param(t: Optional[str], key: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
         if t is None:
             return None
@@ -5332,19 +5360,27 @@ def analyze_specialized_types(
                 a_t = vtype(args_v[0])
                 if r_t == "SmallInteger" and a_t == "SmallInteger":
                     res_v = ("SmallInteger", None)
-                elif r_t == "SmallFloat64" and a_t == "SmallFloat64":
+                elif (
+                    (r_t == "SmallFloat64" and a_t in ("SmallFloat64", "SmallInteger"))
+                    or (r_t == "SmallInteger" and a_t == "SmallFloat64")
+                ):
                     res_v = ("SmallFloat64", None)
             elif op == 105:
                 a_t = vtype(args_v[0])
-                if r_t == "SmallFloat64" and a_t == "SmallFloat64":
+                if (
+                    (r_t == "SmallFloat64" and a_t in ("SmallFloat64", "SmallInteger"))
+                    or (r_t == "SmallInteger" and a_t == "SmallFloat64")
+                ):
                     res_v = ("SmallFloat64", None)
             elif op in (108, 110, 111):
                 a_t = vtype(args_v[0])
                 if r_t == "SmallInteger" and a_t == "SmallInteger":
                     res_v = ("SmallInteger", None)
             elif op == 112:
-                if r_t == "ByteArray":
+                if r_t in ("ByteArray", "WordArray"):
                     res_v = ("SmallInteger", None)
+                elif r_t in ("Float32Array", "Float64Array"):
+                    res_v = ("SmallFloat64", None)
             elif op == 113:
                 if r_t in HEAP_SPEC_TYPES:
                     res_v = args_v[1]
@@ -5434,6 +5470,1075 @@ def analyze_specialized_types(
     return result
 
 
+class VExpr:
+    """Pure side-effect-free expression DAG node inside a vectorizable loop body."""
+
+    def __init__(
+        self,
+        op: str,
+        kind: str,
+        *args,
+        interval: Optional[Tuple[int, int]] = None,
+        exact_float: bool = False,
+    ):
+        self.op = op
+        self.kind = kind  # "int", "float", "bool", "iv", "inv", "nil", "discard", "arr"
+        self.args = args
+        self.interval = interval  # Inclusive [lo, hi] for proven-bounded integer expressions
+        self.exact_float = exact_float  # True ONLY for proven Smalltalk Float values (never ints/coercions)
+
+    def __repr__(self) -> str:
+        return f"VExpr({self.op}, {self.kind}, {self.args!r}, iv={self.interval}, ef={self.exact_float})"
+
+
+class VectorLoopPlan:
+    """Validated plan for strip-mined auto-vectorization of a single innermost loop."""
+
+    def __init__(
+        self,
+        hdr_pc: int,
+        exit_pc: int,
+        hdr_depth: int,
+        iv_temp: int,
+        lim_kind: str,         # "temp", "const", "lit", "size"
+        lim_arg,               # int (temp idx / const val / lit idx) or (arr_ref, arr_type)
+        is_le: bool,
+        all_arrays: Dict[str, str],          # arr_ref -> arr_type (all referenced arrays incl. size-only)
+        indexed_arrays: Set[str],            # arr_refs actually indexed via at:/at:put:
+        written_arrays: Set[str],
+        stores: List[Tuple[str, str, VExpr]],  # (arr_ref, arr_type, val_expr)
+        reductions: List[Tuple[int, str, VExpr, Optional[Tuple[int, int]]]],  # (acc_temp, op, delta_expr, delta_iv)
+        inv_roles: Dict[str, str],           # inv_ref -> "int" | "float_arith" | "float_strict"
+        inv_int_bounds: Dict[str, Tuple[int, int]],  # inv_ref -> required runtime [lo, hi]
+        inv_divisors: Set[str],              # inv_ref used as float divisor (must be != 0.0)
+        bitxor_lits: Set[int],               # method literal indices that must verify as #bitXor:
+        bitshift_lits: Dict[str, Tuple[int, int]],  # inv_ref -> allowed runtime shift count [min_sh, max_sh]
+    ):
+        self.hdr_pc = hdr_pc
+        self.exit_pc = exit_pc
+        self.hdr_depth = hdr_depth
+        self.iv_temp = iv_temp
+        self.lim_kind = lim_kind
+        self.lim_arg = lim_arg
+        self.is_le = is_le
+        self.all_arrays = all_arrays
+        self.indexed_arrays = indexed_arrays
+        self.written_arrays = written_arrays
+        self.stores = stores
+        self.reductions = reductions
+        self.inv_roles = inv_roles
+        self.inv_int_bounds = inv_int_bounds
+        self.inv_divisors = inv_divisors
+        self.bitxor_lits = bitxor_lits
+        self.bitshift_lits = bitshift_lits
+
+
+def _decode_push_temp(ins: DecodedInsn) -> Optional[int]:
+    if 64 <= ins.op <= 75:
+        return ins.op - 64
+    if ins.op == 229:
+        return ins.raw_bytes[-1]
+    return None
+
+
+def _decode_pop_store_temp(ins: DecodedInsn) -> Optional[int]:
+    if 208 <= ins.op <= 215:
+        return ins.op - 208
+    if ins.op == 242:
+        return ins.raw_bytes[-1]
+    return None
+
+
+def _decode_push_const_int(ins: DecodedInsn) -> Optional[int]:
+    if ins.op == 80:
+        return 0
+    if ins.op == 81:
+        return 1
+    if ins.op == 232:
+        val = ins.raw_bytes[-1] + ((ins.ext_b << 8) if ins.has_ext_b else 0)
+        return val
+    return None
+
+
+def _decode_push_lit(ins: DecodedInsn) -> Optional[int]:
+    if 32 <= ins.op <= 63:
+        return ins.op - 32
+    if ins.op == 228:
+        return ins.raw_bytes[-1] + ((ins.ext_a << 8) if ins.has_ext_a else 0)
+    return None
+
+
+def _insn_succs(ins: DecodedInsn, depth_at: Dict[int, int]) -> List[int]:
+    op = ins.op
+    if 88 <= op <= 94:
+        return []
+    if 176 <= op <= 183 or op == 237:
+        tgt = ins.uncond_jump_target()
+        return [tgt] if tgt in depth_at else []
+    if 184 <= op <= 199 or op in (238, 239):
+        res = []
+        if ins.next_pc in depth_at:
+            res.append(ins.next_pc)
+        tgt = ins.cond_jump_target()
+        if tgt in depth_at:
+            res.append(tgt)
+        return res
+    return [ins.next_pc] if ins.next_pc in depth_at else []
+
+
+def _compute_live_temps_at(
+    start_pc: int,
+    by_pc: Dict[int, DecodedInsn],
+    depth_at: Dict[int, int],
+) -> Set[int]:
+    """Sound backward liveness analysis returning temps that may be read at/after start_pc before overwrite."""
+    reachable: Set[int] = set()
+    work = [start_pc]
+    while work:
+        p = work.pop()
+        if p in reachable or p not in by_pc:
+            continue
+        reachable.add(p)
+        for s in _insn_succs(by_pc[p], depth_at):
+            if s not in reachable:
+                work.append(s)
+
+    use_at: Dict[int, Set[int]] = {}
+    def_at: Dict[int, Set[int]] = {}
+    for p in reachable:
+        ins = by_pc[p]
+        u: Set[int] = set()
+        d: Set[int] = set()
+        pt = _decode_push_temp(ins)
+        if pt is not None:
+            u.add(pt)
+        elif ins.op in (251, 252, 253):
+            u.add(ins.raw_bytes[-1])
+        dt = _decode_pop_store_temp(ins)
+        if dt is not None:
+            d.add(dt)
+        elif ins.op == 245:
+            d.add(ins.raw_bytes[-1])
+        use_at[p] = u
+        def_at[p] = d
+
+    live_in: Dict[int, Set[int]] = {p: set() for p in reachable}
+    changed = True
+    while changed:
+        changed = False
+        for p in reachable:
+            out_s: Set[int] = set()
+            for s in _insn_succs(by_pc[p], depth_at):
+                if s in live_in:
+                    out_s |= live_in[s]
+            new_in = use_at[p] | (out_s - def_at[p])
+            if new_in != live_in[p]:
+                live_in[p] = new_in
+                changed = True
+    return live_in.get(start_pc, set())
+
+
+def match_vectorizable_loop(
+    hdr_pc: int,
+    insns: List[DecodedInsn],
+    by_pc: Dict[int, DecodedInsn],
+    depth_at: Dict[int, int],
+    state_at: Dict[int, Tuple[Optional[Tuple[str, Optional[str]]], List[Optional[Tuple[str, Optional[str]]]], List[Optional[Tuple[str, Optional[str]]]]]],
+    num_args: int,
+    num_temps: int,
+) -> Optional[VectorLoopPlan]:
+    """Statically match a single-latch, single-exit innermost loop eligible for strip-mined vectorization."""
+    if hdr_pc not in by_pc or hdr_pc not in depth_at or hdr_pc not in state_at:
+        return None
+    hdr_depth = depth_at[hdr_pc]
+
+    # Build CFG predecessors and find back-edges targeting hdr_pc
+    preds: Dict[int, List[int]] = {pc: [] for pc in depth_at}
+    back_srcs: List[int] = []
+    for ins in insns:
+        if ins.pc not in depth_at:
+            continue
+        for s in _insn_succs(ins, depth_at):
+            preds[s].append(ins.pc)
+        if ins.op == 237 and ins.has_ext_b and ins.uncond_jump_target() == hdr_pc and hdr_pc < ins.next_pc:
+            back_srcs.append(ins.pc)
+
+    if len(back_srcs) != 1:
+        return None
+    latch_jmp_pc = back_srcs[0]
+
+    # Collect natural loop nodes via backward BFS from latch_jmp_pc stopping at hdr_pc
+    loop_nodes: Set[int] = {hdr_pc, latch_jmp_pc}
+    work = [latch_jmp_pc]
+    while work:
+        cur = work.pop()
+        if cur == hdr_pc:
+            continue
+        for p in preds.get(cur, ()):
+            if p not in loop_nodes:
+                loop_nodes.add(p)
+                work.append(p)
+
+    # 1. Match canonical header: pushTemp(iv) ; LIM ; (<= | <) ; jumpFalse exit_pc
+    ins0 = by_pc[hdr_pc]
+    iv_temp = _decode_push_temp(ins0)
+    if iv_temp is None:
+        return None
+
+    ins1 = by_pc.get(ins0.next_pc)
+    if ins1 is None or ins1.pc not in loop_nodes:
+        return None
+
+    rcvr_inf_hdr, temps_inf_hdr, _ = state_at[hdr_pc]
+
+    def slot_spec_type(ref: str) -> Optional[str]:
+        if ref == "rcvr":
+            return rcvr_inf_hdr[0] if rcvr_inf_hdr is not None else None
+        if ref.startswith("tmp_"):
+            ti = int(ref[4:])
+            tinf = temps_inf_hdr[ti]
+            return tinf[0] if tinf is not None else None
+        return None
+
+    lim_kind: Optional[str] = None
+    lim_arg = None
+    hdr_nodes: Set[int] = {ins0.pc, ins1.pc}
+    after_lim_pc = ins1.next_pc
+
+    lim_t = _decode_push_temp(ins1)
+    lim_c = _decode_push_const_int(ins1)
+    lim_l = _decode_push_lit(ins1)
+    if lim_t is not None:
+        ins_maybe_sz = by_pc.get(ins1.next_pc)
+        if ins_maybe_sz is not None and ins_maybe_sz.op == 114:
+            aref = f"tmp_{lim_t}"
+            atype = slot_spec_type(aref)
+            if atype not in VEC_ARRAY_TYPES:
+                return None
+            lim_kind = "size"
+            lim_arg = (aref, atype)
+            hdr_nodes.add(ins_maybe_sz.pc)
+            after_lim_pc = ins_maybe_sz.next_pc
+        else:
+            if lim_t == iv_temp:
+                return None
+            lim_kind = "temp"
+            lim_arg = lim_t
+    elif ins1.op == 76:  # pushReceiver + size
+        ins_maybe_sz = by_pc.get(ins1.next_pc)
+        if ins_maybe_sz is None or ins_maybe_sz.op != 114:
+            return None
+        atype = slot_spec_type("rcvr")
+        if atype not in VEC_ARRAY_TYPES:
+            return None
+        lim_kind = "size"
+        lim_arg = ("rcvr", atype)
+        hdr_nodes.add(ins_maybe_sz.pc)
+        after_lim_pc = ins_maybe_sz.next_pc
+    elif lim_c is not None:
+        lim_kind = "const"
+        lim_arg = lim_c
+    elif lim_l is not None:
+        lim_kind = "lit"
+        lim_arg = lim_l
+    else:
+        return None
+
+    ins_cmp = by_pc.get(after_lim_pc)
+    if ins_cmp is None or ins_cmp.pc not in loop_nodes or ins_cmp.op not in (98, 100):
+        return None
+    is_le = ins_cmp.op == 100
+    hdr_nodes.add(ins_cmp.pc)
+
+    ins_exit_j = by_pc.get(ins_cmp.next_pc)
+    if ins_exit_j is None or ins_exit_j.pc not in loop_nodes or not ins_exit_j.is_jump_false:
+        return None
+    hdr_nodes.add(ins_exit_j.pc)
+    exit_pc = ins_exit_j.cond_jump_target()
+    body_start_pc = ins_exit_j.next_pc
+    if exit_pc in loop_nodes or body_start_pc not in loop_nodes:
+        return None
+
+    # Ensure no interior header instruction has extra incoming edges
+    for hpc in hdr_nodes:
+        if hpc == hdr_pc:
+            continue
+        if any(p not in hdr_nodes for p in preds.get(hpc, ())):
+            return None
+
+    # 2. Match single exit across ALL loop nodes
+    for p in loop_nodes:
+        ins_p = by_pc[p]
+        if 88 <= ins_p.op <= 94:
+            return None
+        for s in _insn_succs(ins_p, depth_at):
+            if s not in loop_nodes:
+                if p != ins_exit_j.pc or s != exit_pc:
+                    return None
+
+    # 3. Match canonical latch: pushTemp(iv) ; pushOne ; send + ; popIntoTemp(iv) ; backjump hdr_pc
+    def single_loop_pred(pc: int) -> Optional[int]:
+        ps = [p for p in preds.get(pc, ()) if p in loop_nodes]
+        return ps[0] if len(ps) == 1 else None
+
+    l3_pc = single_loop_pred(latch_jmp_pc)
+    if l3_pc is None or _decode_pop_store_temp(by_pc[l3_pc]) != iv_temp:
+        return None
+    l2_pc = single_loop_pred(l3_pc)
+    if l2_pc is None or by_pc[l2_pc].op != 96:
+        return None
+    l1_pc = single_loop_pred(l2_pc)
+    if l1_pc is None or by_pc[l1_pc].op != 81:
+        return None
+    l0_pc = single_loop_pred(l1_pc)
+    if l0_pc is None or _decode_push_temp(by_pc[l0_pc]) != iv_temp:
+        return None
+    latch_start_pc = l0_pc
+    latch_nodes = {l0_pc, l1_pc, l2_pc, l3_pc, latch_jmp_pc}
+    if latch_nodes & hdr_nodes:
+        return None
+
+    body_nodes = loop_nodes - hdr_nodes - latch_nodes
+    if body_start_pc not in body_nodes:
+        return None
+
+    # 4. Scan body_nodes for forbidden ops, written temps, and DAG acyclicity
+    body_written_temps: Set[int] = set()
+    ALLOWED_SPECIAL_OPS = {
+        96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
+        108, 110, 111, 112, 113, 114, 118, 120,
+    }
+    for p in body_nodes:
+        ins = by_pc[p]
+        op = ins.op
+        if 32 <= op <= 63 or 64 <= op <= 75 or op in (76, 77, 78, 79, 80, 81, 83, 95, 216, 228, 229, 232):
+            pass
+        elif op in ALLOWED_SPECIAL_OPS:
+            pass
+        elif 144 <= op <= 159:
+            pass  # 1-arg literal send (verified at runtime as #bitXor:)
+        elif op == 234:
+            b = ins.raw_bytes[-1]
+            na = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
+            if na != 1:
+                return None
+        elif 176 <= op <= 199 or op in (237, 238, 239):
+            pass
+        elif 208 <= op <= 215 or op in (242, 245):
+            ti = (op - 208) if 208 <= op <= 215 else ins.raw_bytes[-1]
+            if ti == iv_temp:
+                return None
+            if lim_kind == "temp" and ti == lim_arg:
+                return None
+            body_written_temps.add(ti)
+        else:
+            return None
+
+    # Verify body_nodes (+ sink latch_start_pc) is a strict DAG with every path reaching latch_start_pc
+    body_succs: Dict[int, List[int]] = {}
+    for p in body_nodes:
+        ss = _insn_succs(by_pc[p], depth_at)
+        if not ss:
+            return None
+        for s in ss:
+            if s not in body_nodes and s != latch_start_pc:
+                return None
+        body_succs[p] = ss
+
+    color: Dict[int, int] = {}
+
+    def dfs_acyclic(u: int) -> bool:
+        if u == latch_start_pc:
+            return True
+        c = color.get(u, 0)
+        if c == 1:
+            return False
+        if c == 2:
+            return True
+        color[u] = 1
+        for v in body_succs.get(u, ()):
+            if not dfs_acyclic(v):
+                return False
+        color[u] = 2
+        return True
+
+    if not dfs_acyclic(body_start_pc):
+        return None
+
+    # Precompute reachability sets in body DAG for structured diamond join detection
+    reach_cache: Dict[int, Set[int]] = {}
+
+    def reach_from(u: int) -> Set[int]:
+        r = reach_cache.get(u)
+        if r is not None:
+            return r
+        if u == latch_start_pc:
+            res = {latch_start_pc}
+        else:
+            res = {u}
+            for v in body_succs[u]:
+                res |= reach_from(v)
+        reach_cache[u] = res
+        return res
+
+    # Track collected metadata during symbolic execution
+    all_arrays: Dict[str, str] = {}
+    indexed_arrays: Set[str] = set()
+    if lim_kind == "size":
+        all_arrays[lim_arg[0]] = lim_arg[1]
+    written_arrays: Set[str] = set()
+    stores: List[Tuple[str, str, VExpr]] = []
+    inv_roles: Dict[str, str] = {}
+    inv_int_bounds: Dict[str, Tuple[int, int]] = {}
+    inv_divisors: Set[str] = set()
+    bitxor_lits: Set[int] = set()
+    bitshift_lits: Dict[str, Tuple[int, int]] = {}
+
+    def require_inv_role(ref: str, role: str) -> bool:
+        cur = inv_roles.get(ref)
+        if cur is None:
+            inv_roles[ref] = role
+            return True
+        if cur == role:
+            return True
+        if {cur, role} == {"float_arith", "float_strict"}:
+            inv_roles[ref] = "float_strict"
+            return True
+        return False
+
+    def tighten_inv_int_bound(ref: str, lo: int, hi: int) -> bool:
+        if not require_inv_role(ref, "int"):
+            return False
+        cur = inv_int_bounds.get(ref)
+        if cur is None:
+            inv_int_bounds[ref] = (lo, hi)
+        else:
+            nlo = max(cur[0], lo)
+            nhi = min(cur[1], hi)
+            if nlo > nhi:
+                return False
+            inv_int_bounds[ref] = (nlo, nhi)
+        return True
+
+    def coerce_to_exact_float(e: VExpr) -> Optional[VExpr]:
+        if e.kind == "float" and e.exact_float:
+            return e
+        if e.kind == "inv":
+            ref, st = e.args[0], e.args[1]
+            if st is not None and st != "SmallFloat64":
+                return None
+            if not require_inv_role(ref, "float_strict"):
+                return None
+            return VExpr("inv_float", "float", ref, exact_float=True)
+        return None
+
+    def coerce_to_float(e: VExpr) -> Optional[VExpr]:
+        if e.kind == "float":
+            return e
+        if e.kind == "inv":
+            ref, st = e.args[0], e.args[1]
+            if e.exact_float:
+                if not require_inv_role(ref, "float_strict"):
+                    return None
+                return VExpr("inv_float", "float", ref, exact_float=True)
+            if st is not None and st not in ("SmallFloat64", "SmallInteger"):
+                return None
+            if not require_inv_role(ref, "float_arith"):
+                return None
+            return VExpr("inv_float", "float", ref, exact_float=False)
+        if e.kind == "int":
+            if e.op == "const_int":
+                v = e.args[0]
+                if F64_EXACT_INT_MIN <= v <= F64_EXACT_INT_MAX:
+                    return VExpr("const_float", "float", float(v), exact_float=False)
+                return None
+            if e.interval is not None and e.interval[0] >= F64_EXACT_INT_MIN and e.interval[1] <= F64_EXACT_INT_MAX:
+                return VExpr("sitofp", "float", e, exact_float=False)
+            return None
+        return None
+
+    def coerce_to_int(e: VExpr) -> Optional[VExpr]:
+        if e.kind == "int":
+            return e
+        if e.kind == "inv":
+            ref, st = e.args[0], e.args[1]
+            if st is not None and st != "SmallInteger":
+                return None
+            if not require_inv_role(ref, "int"):
+                return None
+            return VExpr("inv_int", "int", ref, interval=inv_int_bounds.get(ref))
+        return None
+
+    def has_acc_ref(e: VExpr) -> bool:
+        if e.op == "acc_ref":
+            return True
+        for a in e.args:
+            if isinstance(a, VExpr) and has_acc_ref(a):
+                return True
+        return False
+
+    def combine_intervals_add(iv1: Optional[Tuple[int, int]], iv2: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+        if iv1 is None or iv2 is None:
+            return None
+        lo = iv1[0] + iv2[0]
+        hi = iv1[1] + iv2[1]
+        if lo < SMI61_MIN or hi > SMI61_MAX:
+            return None
+        return (lo, hi)
+
+    def combine_intervals_sub(iv1: Optional[Tuple[int, int]], iv2: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+        if iv1 is None or iv2 is None:
+            return None
+        lo = iv1[0] - iv2[1]
+        hi = iv1[1] - iv2[0]
+        if lo < SMI61_MIN or hi > SMI61_MAX:
+            return None
+        return (lo, hi)
+
+    def combine_intervals_and(iv1: Optional[Tuple[int, int]], iv2: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+        if iv1 is not None and iv2 is not None and iv1[0] >= 0 and iv2[0] >= 0:
+            return (0, min(iv1[1], iv2[1]))
+        if iv2 is not None and iv2[0] >= 0:
+            return (0, iv2[1])
+        if iv1 is not None and iv1[0] >= 0:
+            return (0, iv1[1])
+        return None
+
+    def combine_intervals_or_xor(iv1: Optional[Tuple[int, int]], iv2: Optional[Tuple[int, int]], is_or: bool) -> Optional[Tuple[int, int]]:
+        if iv1 is not None and iv2 is not None and iv1[0] >= 0 and iv2[0] >= 0:
+            bits = max(iv1[1].bit_length(), iv2[1].bit_length())
+            hi = (1 << bits) - 1 if bits > 0 else 0
+            if hi <= SMI61_MAX:
+                lo = max(iv1[0], iv2[0]) if is_or else 0
+                return (lo, hi)
+        return None
+
+    def prove_store_int_range(val: VExpr, req_lo: int, req_hi: int) -> Optional[VExpr]:
+        """Prove val's integer value always lies in [req_lo, req_hi], tightening invariant masks if needed."""
+        iv = val.interval
+        if iv is not None and iv[0] >= req_lo and iv[1] <= req_hi:
+            return val
+        if val.op == "inv_int":
+            ref = val.args[0]
+            if tighten_inv_int_bound(ref, req_lo, req_hi):
+                return VExpr("inv_int", "int", ref, interval=(req_lo, req_hi))
+            return None
+        if val.op == "int_bin" and val.args[0] == "and":
+            lhs, rhs = val.args[1], val.args[2]
+            if rhs.op == "inv_int" and tighten_inv_int_bound(rhs.args[0], 0, req_hi):
+                nrhs = VExpr("inv_int", "int", rhs.args[0], interval=(0, req_hi))
+                return VExpr("int_bin", "int", "and", lhs, nrhs, interval=(0, req_hi))
+            if lhs.op == "inv_int" and tighten_inv_int_bound(lhs.args[0], 0, req_hi):
+                nlhs = VExpr("inv_int", "int", lhs.args[0], interval=(0, req_hi))
+                return VExpr("int_bin", "int", "and", nlhs, rhs, interval=(0, req_hi))
+            return None
+        if val.op == "select" and val.kind == "int":
+            tv = prove_store_int_range(val.args[1], req_lo, req_hi)
+            fv = prove_store_int_range(val.args[2], req_lo, req_hi)
+            if tv is not None and fv is not None:
+                return VExpr("select", "int", val.args[0], tv, fv, interval=(req_lo, req_hi))
+        return None
+
+    # Build initial symbolic temp environment at loop body entry
+    init_env: List[VExpr] = []
+    for ti in range(num_temps):
+        if ti == iv_temp:
+            init_env.append(VExpr("iv", "iv"))
+        elif ti in body_written_temps:
+            init_env.append(VExpr("acc_ref", "int", ti))
+        else:
+            ref = f"tmp_{ti}"
+            st = slot_spec_type(ref)
+            if st in VEC_ARRAY_TYPES:
+                init_env.append(VExpr("arr", "arr", ref, st))
+            else:
+                init_env.append(VExpr("inv", "inv", ref, st, exact_float=(st == "SmallFloat64")))
+
+    rcvr_st = slot_spec_type("rcvr")
+    rcvr_expr = (
+        VExpr("arr", "arr", "rcvr", rcvr_st)
+        if rcvr_st in VEC_ARRAY_TYPES
+        else VExpr("inv", "inv", "rcvr", rcvr_st, exact_float=(rcvr_st == "SmallFloat64"))
+    )
+
+    def sym_exec(
+        start_pc: int,
+        stop_pc: int,
+        stk: List[VExpr],
+        env: List[VExpr],
+        allow_stores: bool,
+        diamond_depth: int,
+    ) -> Optional[Tuple[List[VExpr], List[VExpr]]]:
+        pc = start_pc
+        steps = 0
+        while pc != stop_pc:
+            steps += 1
+            if steps > 512 or pc not in body_nodes:
+                return None
+            ins = by_pc[pc]
+            op = ins.op
+
+            pt = _decode_push_temp(ins)
+            if pt is not None:
+                stk.append(env[pt])
+                pc = ins.next_pc
+                continue
+            if op == 76:
+                stk.append(rcvr_expr)
+                pc = ins.next_pc
+                continue
+            if op == 77:
+                stk.append(VExpr("const_bool", "bool", True))
+                pc = ins.next_pc
+                continue
+            if op == 78:
+                stk.append(VExpr("const_bool", "bool", False))
+                pc = ins.next_pc
+                continue
+            if op == 79:
+                stk.append(VExpr("nil", "nil"))
+                pc = ins.next_pc
+                continue
+            ci = _decode_push_const_int(ins)
+            if ci is not None:
+                if ci < SMI61_MIN or ci > SMI61_MAX:
+                    return None
+                stk.append(VExpr("const_int", "int", ci, interval=(ci, ci)))
+                pc = ins.next_pc
+                continue
+            li = _decode_push_lit(ins)
+            if li is not None:
+                stk.append(VExpr("inv", "inv", f"lit_{li}", None))
+                pc = ins.next_pc
+                continue
+            if op == 83:  # dup
+                if not stk:
+                    return None
+                stk.append(stk[-1])
+                pc = ins.next_pc
+                continue
+            if op == 95:
+                pc = ins.next_pc
+                continue
+            if op == 216:  # pop
+                if len(stk) <= hdr_depth:
+                    return None
+                stk.pop()
+                pc = ins.next_pc
+                continue
+            dt = _decode_pop_store_temp(ins)
+            if dt is not None:
+                if len(stk) <= hdr_depth:
+                    return None
+                env[dt] = stk.pop()
+                pc = ins.next_pc
+                continue
+            if op == 245:  # storeTemp (leaves value on stack)
+                if len(stk) <= hdr_depth:
+                    return None
+                env[ins.raw_bytes[-1]] = stk[-1]
+                pc = ins.next_pc
+                continue
+            if 176 <= op <= 183 or op == 237:
+                pc = ins.uncond_jump_target()
+                continue
+            if 184 <= op <= 199 or op in (238, 239):
+                if diamond_depth >= 4 or len(stk) <= hdr_depth:
+                    return None
+                cond = stk.pop()
+                if cond.kind != "bool" or has_acc_ref(cond):
+                    return None
+                t_pc = ins.next_pc if ins.is_jump_false else ins.cond_jump_target()
+                f_pc = ins.cond_jump_target() if ins.is_jump_false else ins.next_pc
+                common = reach_from(t_pc) & reach_from(f_pc)
+                if not common:
+                    return None
+                # Immediate merge point in DAG: unique node in `common` reachable from all branches with no pred in `common`
+                # (More simply: the node in `common` that reaches every other node in `common`!)
+                join_cands = [c for c in common if common.issubset(reach_from(c))]
+                if len(join_cands) != 1:
+                    return None
+                join_pc = join_cands[0]
+                t_res = sym_exec(t_pc, join_pc, list(stk), list(env), False, diamond_depth + 1)
+                if t_res is None:
+                    return None
+                f_res = sym_exec(f_pc, join_pc, list(stk), list(env), False, diamond_depth + 1)
+                if f_res is None:
+                    return None
+                t_stk, t_env = t_res
+                f_stk, f_env = f_res
+                if len(t_stk) != len(f_stk) or len(t_stk) < hdr_depth:
+                    return None
+
+                def merge_expr(te: VExpr, fe: VExpr, allow_discard: bool) -> Optional[VExpr]:
+                    if te is fe:
+                        return te
+                    if te.kind == "nil" and fe.kind == "nil":
+                        return te
+                    if allow_discard and (te.kind in ("nil", "discard") or fe.kind in ("nil", "discard")):
+                        return VExpr("discard", "discard")
+                    if te.kind == "float" or fe.kind == "float" or te.exact_float or fe.exact_float:
+                        tf = coerce_to_exact_float(te)
+                        ff = coerce_to_exact_float(fe)
+                        if tf is None or ff is None:
+                            return None
+                        return VExpr("select", "float", cond, tf, ff, exact_float=True)
+                    if te.kind == "int" or fe.kind == "int":
+                        ti_e = coerce_to_int(te)
+                        fi_e = coerce_to_int(fe)
+                        if ti_e is None or fi_e is None:
+                            return None
+                        miv = (
+                            (min(ti_e.interval[0], fi_e.interval[0]), max(ti_e.interval[1], fi_e.interval[1]))
+                            if (ti_e.interval is not None and fi_e.interval is not None)
+                            else None
+                        )
+                        return VExpr("select", "int", cond, ti_e, fi_e, interval=miv)
+                    if te.kind == "bool" and fe.kind == "bool":
+                        return VExpr("select", "bool", cond, te, fe)
+                    return None
+
+                new_stk: List[VExpr] = []
+                for s_i in range(len(t_stk)):
+                    me = merge_expr(t_stk[s_i], f_stk[s_i], allow_discard=True)
+                    if me is None:
+                        return None
+                    new_stk.append(me)
+                new_env: List[VExpr] = []
+                for t_i in range(num_temps):
+                    me = merge_expr(t_env[t_i], f_env[t_i], allow_discard=False)
+                    if me is None:
+                        return None
+                    new_env.append(me)
+                stk = new_stk
+                env = new_env
+                pc = join_pc
+                continue
+
+            # Special & bitXor: sends
+            if op == 114:  # size
+                if len(stk) <= hdr_depth:
+                    return None
+                r = stk.pop()
+                if r.kind != "arr":
+                    return None
+                aref, atype = r.args[0], r.args[1]
+                all_arrays[aref] = atype
+                stk.append(VExpr("size", "int", aref, atype))
+                pc = ins.next_pc
+                continue
+
+            if op == 112:  # at:
+                if len(stk) < hdr_depth + 2:
+                    return None
+                idx_e = stk.pop()
+                rcvr_e = stk.pop()
+                if rcvr_e.kind != "arr" or idx_e.kind != "iv":
+                    return None
+                aref, atype = rcvr_e.args[0], rcvr_e.args[1]
+                if aref in written_arrays:
+                    # Reject load after store to the same array in the same iteration
+                    return None
+                all_arrays[aref] = atype
+                indexed_arrays.add(aref)
+                if atype in ("Float32Array", "Float64Array"):
+                    stk.append(VExpr("load", "float", aref, atype, exact_float=True))
+                elif atype == "WordArray":
+                    stk.append(VExpr("load", "int", aref, atype, interval=(0, 0xFFFFFFFF)))
+                else:  # ByteArray
+                    stk.append(VExpr("load", "int", aref, atype, interval=(0, 255)))
+                pc = ins.next_pc
+                continue
+
+            if op == 113:  # at:put:
+                if not allow_stores or len(stk) < hdr_depth + 3:
+                    return None
+                val_e = stk.pop()
+                idx_e = stk.pop()
+                rcvr_e = stk.pop()
+                if rcvr_e.kind != "arr" or idx_e.kind != "iv" or has_acc_ref(val_e):
+                    return None
+                aref, atype = rcvr_e.args[0], rcvr_e.args[1]
+                if aref in written_arrays:
+                    return None  # Reject duplicate writes to same array in one iteration
+                if atype == "Float32Array":
+                    sv = coerce_to_float(val_e)
+                    if sv is None:
+                        return None
+                elif atype == "Float64Array":
+                    sv = coerce_to_exact_float(val_e)
+                    if sv is None:
+                        return None  # Float64Array>>#at:put: requires exact Float (rejects SmallInteger!)
+                elif atype == "WordArray":
+                    iv_e = coerce_to_int(val_e)
+                    if iv_e is None:
+                        return None
+                    sv = prove_store_int_range(iv_e, 0, 0xFFFFFFFF)
+                    if sv is None:
+                        return None
+                else:  # ByteArray
+                    iv_e = coerce_to_int(val_e)
+                    if iv_e is None:
+                        return None
+                    sv = prove_store_int_range(iv_e, 0, 255)
+                    if sv is None:
+                        return None
+                all_arrays[aref] = atype
+                indexed_arrays.add(aref)
+                written_arrays.add(aref)
+                stores.append((aref, atype, sv))
+                stk.append(val_e)
+                pc = ins.next_pc
+                continue
+
+            if op in (96, 97, 104, 105):  # +, -, *, /
+                if len(stk) < hdr_depth + 2:
+                    return None
+                rhs = stk.pop()
+                lhs = stk.pop()
+                has_exact_float = lhs.exact_float or rhs.exact_float
+                if op == 105:
+                    if not has_exact_float:
+                        return None  # SmallInteger / SmallInteger produces Fraction/Integer, never fdiv!
+                    is_float = True
+                else:
+                    is_float = has_exact_float
+                if is_float:
+                    if has_acc_ref(lhs) or has_acc_ref(rhs):
+                        return None  # REJECT float reductions (bit-exactness rule!)
+                    fl = coerce_to_float(lhs)
+                    fr = coerce_to_float(rhs)
+                    if fl is None or fr is None:
+                        return None
+                    if op == 105:
+                        # '/' only allowed when divisor is a loop-invariant scalar!
+                        if fr.op == "const_float":
+                            if fr.args[0] == 0.0:
+                                return None
+                        elif fr.op == "inv_float":
+                            inv_divisors.add(fr.args[0])
+                        else:
+                            return None
+                    fop = {96: "fadd", 97: "fsub", 104: "fmul", 105: "fdiv"}[op]
+                    stk.append(VExpr("float_bin", "float", fop, fl, fr, exact_float=True))
+                else:
+                    if op == 104:
+                        return None  # Integer multiply inside vector body: not in v1 allowed integer ops
+                    il = coerce_to_int(lhs)
+                    ir = coerce_to_int(rhs)
+                    if il is None or ir is None:
+                        return None
+                    iop = "add" if op == 96 else "sub"
+                    if has_acc_ref(il) or has_acc_ref(ir):
+                        # Only allowed as top-level reduction step `acc + delta` (never `sub`)
+                        if iop != "add":
+                            return None
+                        stk.append(VExpr("int_bin", "int", "add", il, ir, interval=None))
+                    else:
+                        iv = combine_intervals_add(il.interval, ir.interval) if iop == "add" else combine_intervals_sub(il.interval, ir.interval)
+                        if iv is None:
+                            return None  # Cannot prove non-overflowing 61-bit SmallInteger!
+                        stk.append(VExpr("int_bin", "int", iop, il, ir, interval=iv))
+                pc = ins.next_pc
+                continue
+
+            if op in (110, 111) or (144 <= op <= 159) or op == 234:  # bitAnd:, bitOr:, bitXor:
+                if len(stk) < hdr_depth + 2:
+                    return None
+                rhs = stk.pop()
+                lhs = stk.pop()
+                il = coerce_to_int(lhs)
+                ir = coerce_to_int(rhs)
+                if il is None or ir is None:
+                    return None
+                if op == 110:
+                    iop = "and"
+                    iv = None if (has_acc_ref(il) or has_acc_ref(ir)) else combine_intervals_and(il.interval, ir.interval)
+                elif op == 111:
+                    iop = "or"
+                    iv = None if (has_acc_ref(il) or has_acc_ref(ir)) else combine_intervals_or_xor(il.interval, ir.interval, True)
+                else:
+                    lit_idx = (op - 144) if 144 <= op <= 159 else ((ins.raw_bytes[-1] >> 3) + ((ins.ext_a << 5) if ins.has_ext_a else 0))
+                    bitxor_lits.add(lit_idx)
+                    iop = "xor"
+                    iv = None if (has_acc_ref(il) or has_acc_ref(ir)) else combine_intervals_or_xor(il.interval, ir.interval, False)
+                stk.append(VExpr("int_bin", "int", iop, il, ir, interval=iv))
+                pc = ins.next_pc
+                continue
+
+            if op == 108:  # bitShift:
+                if len(stk) < hdr_depth + 2:
+                    return None
+                rhs = stk.pop()
+                lhs = stk.pop()
+                il = coerce_to_int(lhs)
+                if il is None or has_acc_ref(il) or il.interval is None:
+                    return None
+                lo_l, hi_l = il.interval
+                if rhs.op == "const_int":
+                    k = rhs.args[0]
+                    if k < -61 or k > 60:
+                        return None
+                    if k <= 0:
+                        iv_out = (lo_l >> (-k), hi_l >> (-k))
+                    else:
+                        nlo, nhi = lo_l << k, hi_l << k
+                        if nlo < SMI61_MIN or nhi > SMI61_MAX:
+                            return None
+                        iv_out = (nlo, nhi)
+                    stk.append(VExpr("int_bin", "int", "bitshift", il, rhs, interval=iv_out))
+                elif rhs.kind == "inv" and rhs.args[0].startswith("lit_"):
+                    lref = rhs.args[0]
+                    if not require_inv_role(lref, "int"):
+                        return None
+                    # Compute safe positive shift upper bound so lhs << k never overflows 61-bit SMI
+                    max_abs = max(abs(lo_l), abs(hi_l))
+                    max_pos = 59 - max_abs.bit_length() if max_abs > 0 else 60
+                    max_pos = max(0, min(60, max_pos))
+                    prev_sh = bitshift_lits.get(lref)
+                    req_min, req_max = (-61, max_pos)
+                    if prev_sh is not None:
+                        req_min = max(prev_sh[0], req_min)
+                        req_max = min(prev_sh[1], req_max)
+                        if req_min > req_max:
+                            return None
+                    bitshift_lits[lref] = (req_min, req_max)
+                    # Conservative output interval (handles any k in [req_min, req_max])
+                    nlo = min(lo_l, lo_l << req_max) if lo_l < 0 else 0
+                    nhi = max(hi_l, hi_l << req_max) if hi_l > 0 else 0
+                    ir = VExpr("inv_int", "int", lref)
+                    stk.append(VExpr("int_bin", "int", "bitshift", il, ir, interval=(nlo, nhi)))
+                else:
+                    return None
+                pc = ins.next_pc
+                continue
+
+            if op in (98, 99, 100, 101, 102, 103, 118, 120):  # comparisons
+                if len(stk) < hdr_depth + 2:
+                    return None
+                rhs = stk.pop()
+                lhs = stk.pop()
+                if has_acc_ref(lhs) or has_acc_ref(rhs):
+                    return None
+                is_float = lhs.exact_float or rhs.exact_float
+                if is_float:
+                    if op in (118, 120):
+                        return None  # NEVER lower == / ~~ on Floats!
+                    fl = coerce_to_float(lhs)
+                    fr = coerce_to_float(rhs)
+                    if fl is None or fr is None:
+                        return None
+                    fpred = {98: "olt", 99: "ogt", 100: "ole", 101: "oge", 102: "oeq", 103: "une"}[op]
+                    stk.append(VExpr("cmp", "bool", "float", fpred, fl, fr))
+                else:
+                    il = coerce_to_int(lhs)
+                    ir = coerce_to_int(rhs)
+                    if il is None or ir is None:
+                        return None
+                    ipred = {
+                        98: "slt", 99: "sgt", 100: "sle", 101: "sge",
+                        102: "eq", 103: "ne", 118: "eq", 120: "ne",
+                    }[op]
+                    stk.append(VExpr("cmp", "bool", "int", ipred, il, ir))
+                pc = ins.next_pc
+                continue
+
+            return None
+
+        return stk, env
+
+    init_stk = [VExpr("outer_stk", "nil", s) for s in range(hdr_depth)]
+    res = sym_exec(body_start_pc, latch_start_pc, list(init_stk), list(init_env), True, 0)
+    if res is None:
+        return None
+    end_stk, end_env = res
+    if len(end_stk) != hdr_depth:
+        return None
+    if not all_arrays or (not stores and not body_written_temps):
+        return None
+
+    # 5. Classify every body-written temp as either a valid integer reduction or dead body-local temp
+    live_at_exit = _compute_live_temps_at(exit_pc, by_pc, depth_at)
+    reductions: List[Tuple[int, str, VExpr, Optional[Tuple[int, int]]]] = []
+
+    def extract_reduction(acc_t: int, expr: VExpr) -> Optional[Tuple[str, VExpr]]:
+        """Match acc := acc (op) delta OR select(cond, acc (op) delta, acc) -> (op, delta)."""
+        if expr.op == "select" and expr.kind == "int":
+            cond, tv, fv = expr.args[0], expr.args[1], expr.args[2]
+            if fv.op == "acc_ref" and fv.args[0] == acc_t:
+                inner = extract_reduction(acc_t, tv)
+                if inner is None:
+                    return None
+                rop, rdelta = inner
+                ident = -1 if rop == "and" else 0
+                id_e = VExpr("const_int", "int", ident, interval=(ident, ident))
+                miv = (
+                    (min(rdelta.interval[0], ident), max(rdelta.interval[1], ident))
+                    if rdelta.interval is not None
+                    else None
+                )
+                return rop, VExpr("select", "int", cond, rdelta, id_e, interval=miv)
+            if tv.op == "acc_ref" and tv.args[0] == acc_t:
+                inner = extract_reduction(acc_t, fv)
+                if inner is None:
+                    return None
+                rop, rdelta = inner
+                ident = -1 if rop == "and" else 0
+                id_e = VExpr("const_int", "int", ident, interval=(ident, ident))
+                miv = (
+                    (min(rdelta.interval[0], ident), max(rdelta.interval[1], ident))
+                    if rdelta.interval is not None
+                    else None
+                )
+                return rop, VExpr("select", "int", cond, id_e, rdelta, interval=miv)
+            return None
+        if expr.op == "int_bin" and expr.args[0] in ("add", "or", "and", "xor"):
+            rop, lhs, rhs = expr.args[0], expr.args[1], expr.args[2]
+            if lhs.op == "acc_ref" and lhs.args[0] == acc_t and not has_acc_ref(rhs):
+                return rop, rhs
+            if rhs.op == "acc_ref" and rhs.args[0] == acc_t and not has_acc_ref(lhs):
+                return rop, lhs
+        return None
+
+    for ti in sorted(body_written_temps):
+        final_e = end_env[ti]
+        if has_acc_ref(final_e):
+            red = extract_reduction(ti, final_e)
+            if red is None:
+                return None
+            rop, delta_e = red
+            if rop == "add" and delta_e.interval is None:
+                return None  # Need static delta bounds to prove non-overflow in preheader!
+            reductions.append((ti, rop, delta_e, delta_e.interval))
+        else:
+            # Pure body-local temp: must NOT be live after loop exit
+            if ti in live_at_exit:
+                return None
+
+    if not stores and not reductions:
+        return None
+
+    return VectorLoopPlan(
+        hdr_pc=hdr_pc,
+        exit_pc=exit_pc,
+        hdr_depth=hdr_depth,
+        iv_temp=iv_temp,
+        lim_kind=lim_kind,
+        lim_arg=lim_arg,
+        is_le=is_le,
+        all_arrays=all_arrays,
+        indexed_arrays=indexed_arrays,
+        written_arrays=written_arrays,
+        stores=stores,
+        reductions=reductions,
+        inv_roles=inv_roles,
+        inv_int_bounds=inv_int_bounds,
+        inv_divisors=inv_divisors,
+        bitxor_lits=bitxor_lits,
+        bitshift_lits=bitshift_lits,
+    )
+
+
 def lower_method_aot(
     m: dict,
     funcs: Dict[str, CanonicalFunc],
@@ -5466,10 +6571,16 @@ def lower_method_aot(
     off_arr_ci = OFF_AOT_ARR_CI_JIT if use_jit_offs else OFF_AOT_ARR_CI_NOJIT
     off_barr_ci = OFF_AOT_BARR_CI_JIT if use_jit_offs else OFF_AOT_BARR_CI_NOJIT
     off_bstr_ci = OFF_AOT_BSTR_CI_JIT if use_jit_offs else OFF_AOT_BSTR_CI_NOJIT
+    off_f32_ci = OFF_AOT_F32_CI_JIT if use_jit_offs else OFF_AOT_F32_CI_NOJIT
+    off_f64_ci = OFF_AOT_F64_CI_JIT if use_jit_offs else OFF_AOT_F64_CI_NOJIT
+    off_word_ci = OFF_AOT_WORD_CI_JIT if use_jit_offs else OFF_AOT_WORD_CI_NOJIT
     cls_ci_off = {
         "Array": off_arr_ci,
         "ByteArray": off_barr_ci,
         "ByteString": off_bstr_ci,
+        "Float32Array": off_f32_ci,
+        "Float64Array": off_f64_ci,
+        "WordArray": off_word_ci,
     }
 
     # Validate & normalize optional M4b specialization / loop hint fields
@@ -5523,7 +6634,7 @@ def lower_method_aot(
     cached_heap_keys: Set[str] = set()
     for _, sp in variants:
         for k, v in sp["types"].items():
-            if v in ("Array", "ByteArray", "ByteString"):
+            if v in HEAP_SPEC_TYPES:
                 if k == "self":
                     cached_heap_keys.add("rcvr")
                 else:
@@ -5623,7 +6734,7 @@ def lower_method_aot(
     def emit_spur_len(
         dst_lines: List[str], r_a: str, kind: str, cur_lbl: str
     ) -> Tuple[str, str, str]:
-        """Compute Spur64 logical element count and 64-bit header for known Array/ByteArray/ByteString."""
+        """Compute Spur64 logical element count and 64-bit header for known heap array types."""
         hdr64 = ah.ld(dst_lines, tg, "i64", r_a, 0, 8)
         ns_raw = tg.next("spns")
         is_ovf = tg.next("spovf")
@@ -5644,8 +6755,20 @@ def lower_method_aot(
             f"{l_join}:",
             f"  {ns} = phi i64 [ {ns_raw}, %{cur_lbl} ], [ {ns_ovf}, %{l_ovf} ]",
         ])
-        if kind == "Array":
+        if kind in ("Array", "Float64Array"):
             return ns, hdr64, l_join
+        if kind in ("Float32Array", "WordArray"):
+            ns2 = tg.next("spw2")
+            fsh = tg.next("spfsh")
+            odd = tg.next("spodd")
+            wlen_v = tg.next("spwl")
+            dst_lines.extend([
+                f"  {ns2} = shl i64 {ns}, 1",
+                f"  {fsh} = lshr i64 {hdr64}, 24",
+                f"  {odd} = and i64 {fsh}, 1",
+                f"  {wlen_v} = sub i64 {ns2}, {odd}",
+            ])
+            return wlen_v, hdr64, l_join
         ns8 = tg.next("spb8")
         fsh = tg.next("spfsh")
         odd = tg.next("spodd")
@@ -5696,7 +6819,7 @@ def lower_method_aot(
                 dst_lines.append(f"  {ok} = icmp eq i64 {tag}, 4")
                 dst_lines.append(f"  br i1 {ok}, label %{nxt_ok}, label %{fail_lbl}, !prof !0{br_suf}")
             else:
-                # Array / ByteArray / ByteString: non-immediate ptr + exact reflectivity-safe verified classIndex
+                # Heap array type: non-immediate ptr + exact reflectivity-safe verified classIndex
                 tag = tg.next("tt")
                 is_ptr = tg.next("tptr")
                 l_hdr = tg.label("thdr")
@@ -5714,7 +6837,33 @@ def lower_method_aot(
                 dst_lines.append(f"  {vp} = getelementptr inbounds i8, ptr %vm, i64 {cls_ci_off[tname]}")
                 dst_lines.append(f"  {exp_ci} = load i32, ptr {vp}, align 4")
                 dst_lines.append(f"  {ok} = icmp eq i32 {ci}, {exp_ci}")
-                if cache_key is not None and cache_key in cached_heap_keys:
+                if tname == "WordArray":
+                    # Lazy Reflectivity-safe WordArray adoption on cold miss when exp_ci == 0xFFFFFFFF
+                    l_wmiss = tg.label("twmiss")
+                    l_wadopt = tg.label("twadopt")
+                    has_cache = cache_key is not None and cache_key in cached_heap_keys
+                    l_ok_tgt = tg.label("tlen") if has_cache else (tg.label("twok") if br_suf else nxt_ok)
+                    dst_lines.append(f"  br i1 {ok}, label %{l_ok_tgt}, label %{l_wmiss}, !prof !0")
+                    dst_lines.append(f"{l_wmiss}:")
+                    is_unres = tg.next("twun")
+                    dst_lines.append(f"  {is_unres} = icmp eq i32 {exp_ci}, -1")
+                    dst_lines.append(f"  br i1 {is_unres}, label %{l_wadopt}, label %{fail_lbl}, !prof !1")
+                    dst_lines.append(f"{l_wadopt}:")
+                    adopted = tg.next("twad")
+                    ok2 = tg.next("twok2")
+                    dst_lines.append(f"  {adopted} = call i32 @llvmir_aot_try_adopt_word_ci(ptr %vm, i32 {ci})")
+                    dst_lines.append(f"  {ok2} = icmp eq i32 {ci}, {adopted}")
+                    dst_lines.append(f"  br i1 {ok2}, label %{l_ok_tgt}, label %{fail_lbl}, !prof !0")
+                    if has_cache:
+                        dst_lines.append(f"{l_ok_tgt}:")
+                        len_v, _, _ = emit_spur_len(dst_lines, va, tname, l_ok_tgt)
+                        dst_lines.append(f"  store i64 {len_v}, ptr %slen.{cache_key}, align 8")
+                        dst_lines.append(f"  store i32 {hdr32}, ptr %shdr.{cache_key}, align 4")
+                        dst_lines.append(f"  br label %{nxt_ok}{br_suf}")
+                    elif br_suf:
+                        dst_lines.append(f"{l_ok_tgt}:")
+                        dst_lines.append(f"  br label %{nxt_ok}{br_suf}")
+                elif cache_key is not None and cache_key in cached_heap_keys:
                     l_fill = tg.label("tlen")
                     dst_lines.append(f"  br i1 {ok}, label %{l_fill}, label %{fail_lbl}, !prof !0")
                     dst_lines.append(f"{l_fill}:")
@@ -6053,6 +7202,772 @@ def lower_method_aot(
             dst_lines.append(f"  store i64 {bval}, ptr %stk.{out_depth}, align 8")
             dst_lines.append(f"  br label %{v_prefix}pc_{ins_cur.next_pc}_entry")
 
+    def emit_unbox_float_runtime(
+        dst_lines: List[str],
+        oop_v: str,
+        allow_smi: bool,
+        check_smi_exact: bool,
+        fail_lbl: str,
+    ) -> Tuple[str, str]:
+        """Unbox SmallFloat64 / BoxedFloat64 (and optionally SmallInteger) to IEEE-754 double."""
+        tag = tg.next("uft")
+        is_sf = tg.next("ufsf")
+        l_sf = tg.label("uf_sf")
+        l_notsf = tg.label("uf_nsf")
+        l_bchk = tg.label("uf_bchk")
+        l_box = tg.label("uf_box")
+        l_done = tg.label("uf_dn")
+        dst_lines.extend([
+            f"  {tag} = and i64 {oop_v}, 7",
+            f"  {is_sf} = icmp eq i64 {tag}, 4",
+            f"  br i1 {is_sf}, label %{l_sf}, label %{l_notsf}, !prof !0",
+            f"{l_sf}:",
+        ])
+        d_sf = emit_sfloat_decode(dst_lines, oop_v)
+        dst_lines.extend([
+            f"  br label %{l_done}",
+            f"{l_notsf}:",
+        ])
+        is_ptr = tg.next("ufptr")
+        dst_lines.append(f"  {is_ptr} = icmp eq i64 {tag}, 0")
+        l_smichk = tg.label("uf_schk") if allow_smi else fail_lbl
+        dst_lines.append(f"  br i1 {is_ptr}, label %{l_bchk}, label %{l_smichk}, !prof !0")
+        dst_lines.append(f"{l_bchk}:")
+        ba = ah.oop_to_addr(dst_lines, tg, oop_v)
+        bhdr = ah.ld(dst_lines, tg, "i32", ba, 0, 4)
+        bci = tg.next("ufbci")
+        is_bf = tg.next("ufbf")
+        dst_lines.extend([
+            f"  {bci} = and i32 {bhdr}, 4194303",
+            f"  {is_bf} = icmp eq i32 {bci}, 34",
+            f"  br i1 {is_bf}, label %{l_box}, label %{fail_lbl}, !prof !0",
+            f"{l_box}:",
+        ])
+        d_box = ah.ld(dst_lines, tg, "double", ba, 8, 8)
+        dst_lines.append(f"  br label %{l_done}")
+        phi_arms = [f"[ {d_sf}, %{l_sf} ]", f"[ {d_box}, %{l_box} ]"]
+        if allow_smi:
+            l_smi = tg.label("uf_smi")
+            is_smi = tg.next("ufsmi")
+            kv = tg.next("ufkv")
+            dst_lines.extend([
+                f"{l_smichk}:",
+                f"  {is_smi} = icmp eq i64 {tag}, 1",
+                f"  br i1 {is_smi}, label %{l_smi}, label %{fail_lbl}, !prof !0",
+                f"{l_smi}:",
+                f"  {kv} = ashr i64 {oop_v}, 3",
+            ])
+            smi_end_lbl = l_smi
+            if check_smi_exact:
+                koff = tg.next("ufko")
+                kok = tg.next("ufkok")
+                l_scv = tg.label("uf_scv")
+                dst_lines.extend([
+                    f"  {koff} = add i64 {kv}, 4503599627370496",
+                    f"  {kok} = icmp ult i64 {koff}, 9007199254740992",
+                    f"  br i1 {kok}, label %{l_scv}, label %{fail_lbl}, !prof !0",
+                    f"{l_scv}:",
+                ])
+                smi_end_lbl = l_scv
+            d_smi = tg.next("ufds")
+            dst_lines.extend([
+                f"  {d_smi} = sitofp i64 {kv} to double",
+                f"  br label %{l_done}",
+            ])
+            phi_arms.append(f"[ {d_smi}, %{smi_end_lbl} ]")
+        res_d = tg.next("ufd")
+        dst_lines.extend([
+            f"{l_done}:",
+            f"  {res_d} = phi double {', '.join(phi_arms)}",
+        ])
+        return res_d, l_done
+
+    def alloc_vec_inner_md() -> int:
+        vid = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f'!{vid} = !{{!"llvm.loop.vectorize.enable", i1 true}}')
+        mpid = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f'!{mpid} = !{{!"llvm.loop.mustprogress"}}')
+        lid = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f"!{lid} = distinct !{{!{lid}, !{vid}, !{mpid}}}")
+        return lid
+
+    def alloc_vec_outer_md() -> int:
+        vid = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f'!{vid} = !{{!"llvm.loop.vectorize.enable", i1 false}}')
+        uid = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f'!{uid} = !{{!"llvm.loop.unroll.disable"}}')
+        lid = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f"!{lid} = distinct !{{!{lid}, !{vid}, !{uid}}}")
+        return lid
+
+    def alloc_alias_scopes(
+        arr_refs: List[str], guarded_pairs: Set[Tuple[str, str]]
+    ) -> Tuple[Dict[str, str], Dict[str, str]]:
+        """Allocate LLVM !alias.scope / !noalias metadata suffixes for arrays with proven disjointness."""
+        if not guarded_pairs or len(arr_refs) < 2:
+            return {}, {}
+        dom_id = next_md[0]
+        next_md[0] += 1
+        loop_md_nodes.append(f'!{dom_id} = distinct !{{!{dom_id}, !"aot_vec_dom_{mid}_{dom_id}"}}')
+        scope_id: Dict[str, int] = {}
+        scope_list_id: Dict[str, int] = {}
+        for aref in arr_refs:
+            sid = next_md[0]
+            next_md[0] += 1
+            loop_md_nodes.append(f'!{sid} = distinct !{{!{sid}, !{dom_id}, !"arr_{aref}"}}')
+            slid = next_md[0]
+            next_md[0] += 1
+            loop_md_nodes.append(f"!{slid} = !{{!{sid}}}")
+            scope_id[aref] = sid
+            scope_list_id[aref] = slid
+        as_suf: Dict[str, str] = {}
+        na_suf: Dict[str, str] = {}
+        for aref in arr_refs:
+            others = [
+                scope_id[o]
+                for o in arr_refs
+                if o != aref and ((aref, o) in guarded_pairs or (o, aref) in guarded_pairs)
+            ]
+            if others:
+                nlid = next_md[0]
+                next_md[0] += 1
+                elems = ", ".join(f"!{oid}" for oid in others)
+                loop_md_nodes.append(f"!{nlid} = !{{{elems}}}")
+                as_suf[aref] = f", !alias.scope !{scope_list_id[aref]}"
+                na_suf[aref] = f", !noalias !{nlid}"
+        return as_suf, na_suf
+
+    def emit_strip_mined_vector_loop(
+        plan: VectorLoopPlan, v_prefix: str, on_poll_stay
+    ) -> None:
+        """Emit preheader guards + strip-mined outer/inner auto-vectorizable loop."""
+        hdr_pc = plan.hdr_pc
+        vp = f"{v_prefix}pc_{hdr_pc}_vec_"
+        entry_lbl = f"{v_prefix}pc_{hdr_pc}_entry"
+        scalar_hdr = f"{v_prefix}pc_{hdr_pc}_scalar"
+        exit_lbl = f"{v_prefix}pc_{plan.exit_pc}_entry"
+
+        out.append(f"{entry_lbl}:")
+        cur_lbl = entry_lbl
+
+        def load_slot_oop(ref: str) -> str:
+            v = tg.next("vso")
+            if ref == "rcvr":
+                out.append(f"  {v} = load i64, ptr %rcvr.slot, align 8")
+            elif ref.startswith("tmp_"):
+                out.append(f"  {v} = load i64, ptr %tmp.{ref[4:]}, align 8")
+            elif ref.startswith("lit_"):
+                li = int(ref[4:])
+                mv = tg.next("vlm")
+                out.append(f"  {mv} = load i64, ptr %method.slot, align 8")
+                ma = ah.oop_to_addr(out, tg, mv)
+                ah.ld(out, tg, "i64", ma, 16 + li * 8, 8, dst=v)
+            else:
+                raise ValueError(f"Unknown inv ref {ref!r}")
+            return v
+
+        # 1. Verify any #bitXor: literal selectors once per loop entry (Reflectivity-safe!)
+        for lit_idx in sorted(plan.bitxor_lits):
+            sel_v = load_slot_oop(f"lit_{lit_idx}")
+            bx_ok = tg.next("vbx")
+            bx_c = tg.next("vbxc")
+            l_nxt = tg.label("vbx_ok")
+            out.extend([
+                f"  {bx_ok} = call i32 @llvmir_aot_is_bitxor_sel(ptr %vm, i64 {sel_v})",
+                f"  {bx_c} = icmp ne i32 {bx_ok}, 0",
+                f"  br i1 {bx_c}, label %{l_nxt}, label %{scalar_hdr}, !prof !0",
+                f"{l_nxt}:",
+            ])
+            cur_lbl = l_nxt
+
+        # 2. Load & validate induction variable i0 (SmallInteger, >= 1)
+        i0_oop = tg.next("vi0o")
+        i0_tag = tg.next("vi0t")
+        i0_smi = tg.next("vi0s")
+        l_i0_ok = tg.label("vi0_ok")
+        out.extend([
+            f"  {i0_oop} = load i64, ptr %tmp.{plan.iv_temp}, align 8",
+            f"  {i0_tag} = and i64 {i0_oop}, 1",
+            f"  {i0_smi} = icmp ne i64 {i0_tag}, 0",
+            f"  br i1 {i0_smi}, label %{l_i0_ok}, label %{scalar_hdr}, !prof !0",
+            f"{l_i0_ok}:",
+        ])
+        cur_lbl = l_i0_ok
+        i0_val = tg.next("vi0")
+        i0_ge1 = tg.next("vi0g1")
+        l_i0_g1 = tg.label("vi0_g1")
+        out.extend([
+            f"  {i0_val} = ashr i64 {i0_oop}, 3",
+            f"  {i0_ge1} = icmp sge i64 {i0_val}, 1",
+            f"  br i1 {i0_ge1}, label %{l_i0_g1}, label %{scalar_hdr}, !prof !0",
+            f"{l_i0_g1}:",
+        ])
+        cur_lbl = l_i0_g1
+
+        # 3. Load array metadata (oop, len, hdr32, data_ptr) before limit check if limit uses array size
+        arr_oop: Dict[str, str] = {}
+        arr_len: Dict[str, str] = {}
+        arr_hdr32: Dict[str, str] = {}
+        arr_data_ptr: Dict[str, str] = {}
+        sorted_arrs = sorted(plan.all_arrays.keys())
+        sorted_indexed = sorted(plan.indexed_arrays)
+        for aref in sorted_arrs:
+            atype = plan.all_arrays[aref]
+            oo = load_slot_oop(aref)
+            arr_oop[aref] = oo
+            oa = ah.oop_to_addr(out, tg, oo)
+            if aref in cached_heap_keys:
+                lv = tg.next("valen")
+                hv = tg.next("vahdr")
+                out.append(f"  {lv} = load i64, ptr %slen.{aref}, align 8")
+                out.append(f"  {hv} = load i32, ptr %shdr.{aref}, align 4")
+                arr_len[aref] = lv
+                arr_hdr32[aref] = hv
+            else:
+                lv, h64, cur_lbl = emit_spur_len(out, oa, atype, cur_lbl)
+                hv = tg.next("vah32")
+                out.append(f"  {hv} = trunc i64 {h64} to i32")
+                arr_len[aref] = lv
+                arr_hdr32[aref] = hv
+            if aref in plan.indexed_arrays:
+                arr_data_ptr[aref] = ah.to_ptr(out, tg, oa, 8)
+
+        # 4. Compute loop upper bound `n` and guard i0 <= n
+        if plan.lim_kind == "temp":
+            lo_oop = load_slot_oop(f"tmp_{plan.lim_arg}")
+            lo_t = tg.next("vlt")
+            lo_s = tg.next("vls")
+            l_lok = tg.label("vl_ok")
+            out.extend([
+                f"  {lo_t} = and i64 {lo_oop}, 1",
+                f"  {lo_s} = icmp ne i64 {lo_t}, 0",
+                f"  br i1 {lo_s}, label %{l_lok}, label %{scalar_hdr}, !prof !0",
+                f"{l_lok}:",
+            ])
+            cur_lbl = l_lok
+            lim_val = tg.next("vlim")
+            out.append(f"  {lim_val} = ashr i64 {lo_oop}, 3")
+        elif plan.lim_kind == "lit":
+            lo_oop = load_slot_oop(f"lit_{plan.lim_arg}")
+            lo_t = tg.next("vlt")
+            lo_s = tg.next("vls")
+            l_lok = tg.label("vl_ok")
+            out.extend([
+                f"  {lo_t} = and i64 {lo_oop}, 1",
+                f"  {lo_s} = icmp ne i64 {lo_t}, 0",
+                f"  br i1 {lo_s}, label %{l_lok}, label %{scalar_hdr}, !prof !0",
+                f"{l_lok}:",
+            ])
+            cur_lbl = l_lok
+            lim_val = tg.next("vlim")
+            out.append(f"  {lim_val} = ashr i64 {lo_oop}, 3")
+        elif plan.lim_kind == "const":
+            lim_val = str(plan.lim_arg)
+        else:  # "size"
+            lim_val = arr_len[plan.lim_arg[0]]
+
+        if plan.is_le:
+            n_val = lim_val
+        else:
+            n_val = tg.next("vn")
+            out.append(f"  {n_val} = sub i64 {lim_val}, 1")
+
+        i0_le_n = tg.next("vle")
+        l_nonempty = tg.label("vne")
+        out.extend([
+            f"  {i0_le_n} = icmp sle i64 {i0_val}, {n_val}",
+            f"  br i1 {i0_le_n}, label %{l_nonempty}, label %{scalar_hdr}, !prof !0",
+            f"{l_nonempty}:",
+        ])
+        cur_lbl = l_nonempty
+
+        # 5. Array bounds (n <= len) & immutability (for written arrays) guards — indexed arrays only!
+        for aref in sorted_indexed:
+            n_inb = tg.next("vab")
+            l_ab = tg.label("vab_ok")
+            out.extend([
+                f"  {n_inb} = icmp sle i64 {n_val}, {arr_len[aref]}",
+                f"  br i1 {n_inb}, label %{l_ab}, label %{scalar_hdr}, !prof !0",
+                f"{l_ab}:",
+            ])
+            cur_lbl = l_ab
+            if aref in plan.written_arrays:
+                imm = tg.next("vaim")
+                mut = tg.next("vamt")
+                l_mut = tg.label("vam_ok")
+                out.extend([
+                    f"  {imm} = and i32 {arr_hdr32[aref]}, 8388608",
+                    f"  {mut} = icmp eq i32 {imm}, 0",
+                    f"  br i1 {mut}, label %{l_mut}, label %{scalar_hdr}, !prof !0",
+                    f"{l_mut}:",
+                ])
+                cur_lbl = l_mut
+
+        # 6. Aliasing guards for every written array vs every other distinct indexed array
+        guarded_pairs: Set[Tuple[str, str]] = set()
+        for i_idx, a1 in enumerate(sorted_indexed):
+            for a2 in sorted_indexed[i_idx + 1:]:
+                if a1 in plan.written_arrays or a2 in plan.written_arrays:
+                    guarded_pairs.add((a1, a2))
+                    ne = tg.next("vna")
+                    l_na = tg.label("vna_ok")
+                    out.extend([
+                        f"  {ne} = icmp ne i64 {arr_oop[a1]}, {arr_oop[a2]}",
+                        f"  br i1 {ne}, label %{l_na}, label %{scalar_hdr}, !prof !0",
+                        f"{l_na}:",
+                    ])
+                    cur_lbl = l_na
+        as_suf, na_suf = alloc_alias_scopes(sorted_indexed, guarded_pairs)
+
+        # 7. Unbox & guard all invariant scalars
+        inv_ssa: Dict[str, str] = {}
+        inv_shift_info: Dict[str, Tuple[str, str, str]] = {}  # ref -> (is_neg_i1, rsh_i64, lsh_i64)
+        for ref, role in sorted(plan.inv_roles.items()):
+            oo = load_slot_oop(ref)
+            if role in ("float_arith", "float_strict"):
+                dv, cur_lbl = emit_unbox_float_runtime(
+                    out,
+                    oo,
+                    allow_smi=(role == "float_arith"),
+                    check_smi_exact=True,
+                    fail_lbl=scalar_hdr,
+                )
+                if ref in plan.inv_divisors:
+                    nz = tg.next("vdnz")
+                    l_nz = tg.label("vdnz_ok")
+                    out.extend([
+                        f"  {nz} = fcmp une double {dv}, 0.0",
+                        f"  br i1 {nz}, label %{l_nz}, label %{scalar_hdr}, !prof !0",
+                        f"{l_nz}:",
+                    ])
+                    cur_lbl = l_nz
+                inv_ssa[ref] = dv
+            else:  # "int"
+                it = tg.next("vit")
+                is_s = tg.next("vis")
+                l_is = tg.label("vis_ok")
+                out.extend([
+                    f"  {it} = and i64 {oo}, 1",
+                    f"  {is_s} = icmp ne i64 {it}, 0",
+                    f"  br i1 {is_s}, label %{l_is}, label %{scalar_hdr}, !prof !0",
+                    f"{l_is}:",
+                ])
+                cur_lbl = l_is
+                iv = tg.next("viv")
+                out.append(f"  {iv} = ashr i64 {oo}, 3")
+                if ref in plan.inv_int_bounds:
+                    rlo, rhi = plan.inv_int_bounds[ref]
+                    c1 = tg.next("vib1")
+                    c2 = tg.next("vib2")
+                    cb = tg.next("vib")
+                    l_ib = tg.label("vib_ok")
+                    out.extend([
+                        f"  {c1} = icmp sge i64 {iv}, {rlo}",
+                        f"  {c2} = icmp sle i64 {iv}, {rhi}",
+                        f"  {cb} = and i1 {c1}, {c2}",
+                        f"  br i1 {cb}, label %{l_ib}, label %{scalar_hdr}, !prof !0",
+                        f"{l_ib}:",
+                    ])
+                    cur_lbl = l_ib
+                if ref in plan.bitshift_lits:
+                    smin, smax = plan.bitshift_lits[ref]
+                    sc1 = tg.next("vsh1")
+                    sc2 = tg.next("vsh2")
+                    scb = tg.next("vshb")
+                    l_sh = tg.label("vsh_ok")
+                    out.extend([
+                        f"  {sc1} = icmp sge i64 {iv}, {smin}",
+                        f"  {sc2} = icmp sle i64 {iv}, {smax}",
+                        f"  {scb} = and i1 {sc1}, {sc2}",
+                        f"  br i1 {scb}, label %{l_sh}, label %{scalar_hdr}, !prof !0",
+                        f"{l_sh}:",
+                    ])
+                    cur_lbl = l_sh
+                    sneg = tg.next("vshn")
+                    snegv = tg.next("vshnv")
+                    sr = tg.next("vshr")
+                    sl = tg.next("vshl")
+                    out.extend([
+                        f"  {sneg} = icmp slt i64 {iv}, 0",
+                        f"  {snegv} = sub i64 0, {iv}",
+                        f"  {sr} = select i1 {sneg}, i64 {snegv}, i64 0",
+                        f"  {sl} = select i1 {sneg}, i64 0, i64 {iv}",
+                    ])
+                    inv_shift_info[ref] = (sneg, sr, sl)
+                inv_ssa[ref] = iv
+
+        # 8. Unbox & overflow-guard all integer reduction accumulators
+        cnt_m1 = tg.next("vcnt0")
+        cnt_v = tg.next("vcnt")
+        out.append(f"  {cnt_m1} = sub i64 {n_val}, {i0_val}")
+        out.append(f"  {cnt_v} = add i64 {cnt_m1}, 1")
+
+        acc0_ssa: List[str] = []
+        red_use_i32: List[bool] = []
+        for acc_t, rop, _delta_e, delta_iv in plan.reductions:
+            ao = tg.next("vao")
+            at = tg.next("vat")
+            asmi = tg.next("vas")
+            l_aok = tg.label("va_ok")
+            out.extend([
+                f"  {ao} = load i64, ptr %tmp.{acc_t}, align 8",
+                f"  {at} = and i64 {ao}, 1",
+                f"  {asmi} = icmp ne i64 {at}, 0",
+                f"  br i1 {asmi}, label %{l_aok}, label %{scalar_hdr}, !prof !0",
+                f"{l_aok}:",
+            ])
+            cur_lbl = l_aok
+            a0 = tg.next("va0")
+            out.append(f"  {a0} = ashr i64 {ao}, 3")
+            acc0_ssa.append(a0)
+
+            use_i32 = False
+            if rop == "add":
+                assert delta_iv is not None
+                dlo, dhi = delta_iv
+                bounds_to_check = [dhi] if dlo == dhi else [dhi, dlo]
+                for bval in bounds_to_check:
+                    if bval == 0:
+                        continue
+                    mo = tg.next("vamo")
+                    mp = tg.next("vamp")
+                    mf1 = tg.next("vamf")
+                    so = tg.next("vaso")
+                    ss = tg.next("vass")
+                    sf2 = tg.next("vasf")
+                    top = tg.next("vatop")
+                    tp1 = tg.next("vatp1")
+                    tmsk = tg.next("vamsk")
+                    in61 = tg.next("vai61")
+                    any_ov = tg.next("vaov")
+                    no_ov = tg.next("vanov")
+                    ok = tg.next("vaok")
+                    l_ovok = tg.label("vaov_ok")
+                    out.extend([
+                        f"  {mo} = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 {cnt_v}, i64 {bval})",
+                        f"  {mp} = extractvalue {{ i64, i1 }} {mo}, 0",
+                        f"  {mf1} = extractvalue {{ i64, i1 }} {mo}, 1",
+                        f"  {so} = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 {a0}, i64 {mp})",
+                        f"  {ss} = extractvalue {{ i64, i1 }} {so}, 0",
+                        f"  {sf2} = extractvalue {{ i64, i1 }} {so}, 1",
+                        f"  {top} = lshr i64 {ss}, 60",
+                        f"  {tp1} = add i64 {top}, 1",
+                        f"  {tmsk} = and i64 {tp1}, 15",
+                        f"  {in61} = icmp ule i64 {tmsk}, 1",
+                        f"  {any_ov} = or i1 {mf1}, {sf2}",
+                        f"  {no_ov} = xor i1 {any_ov}, true",
+                        f"  {ok} = and i1 {in61}, {no_ov}",
+                        f"  br i1 {ok}, label %{l_ovok}, label %{scalar_hdr}, !prof !0",
+                        f"{l_ovok}:",
+                    ])
+                    cur_lbl = l_ovok
+                if VEC_CHUNK_SIZE * dlo >= -(1 << 30) and VEC_CHUNK_SIZE * dhi <= (1 << 30) - 1:
+                    use_i32 = True
+            red_use_i32.append(use_i32)
+
+        # 9. Strip-mined outer + inner loops!
+        l_outer = f"{vp}outer"
+        l_inner = f"{vp}inner"
+        l_olatch = f"{vp}olatch"
+        l_exit = f"{vp}exit"
+        l_poll = f"{vp}poll"
+        l_ev = f"{vp}ev"
+        l_ev_stay = f"{vp}ev_stay"
+        l_ev_bail = f"{vp}ev_bail"
+
+        inner_md = alloc_vec_inner_md()
+        outer_md = alloc_vec_outer_md()
+
+        vi = tg.next("vi")
+        vi_next = tg.next("vin")
+        vacc_outer: List[str] = [tg.next(f"vao_{r}") for r in range(len(plan.reductions))]
+        vacc_next: List[str] = [tg.next(f"van_{r}") for r in range(len(plan.reductions))]
+
+        out.append(f"  br label %{l_outer}")
+        out.append(f"{l_outer}:")
+        out.append(f"  {vi} = phi i64 [ {i0_val}, %{cur_lbl} ], [ {vi_next}, %{l_poll} ]")
+        for r_i in range(len(plan.reductions)):
+            out.append(
+                f"  {vacc_outer[r_i]} = phi i64 [ {acc0_ssa[r_i]}, %{cur_lbl} ], [ {vacc_next[r_i]}, %{l_poll} ]"
+            )
+        vrem0 = tg.next("vrm0")
+        vrem = tg.next("vrm")
+        vgt = tg.next("vgt")
+        vchunk = tg.next("vchk")
+        voff0 = tg.next("voff")
+        out.extend([
+            f"  {vrem0} = sub i64 {n_val}, {vi}",
+            f"  {vrem} = add i64 {vrem0}, 1",
+            f"  {vgt} = icmp ugt i64 {vrem}, {VEC_CHUNK_SIZE}",
+            f"  {vchunk} = select i1 {vgt}, i64 {VEC_CHUNK_SIZE}, i64 {vrem}",
+            f"  {voff0} = sub i64 {vi}, 1",
+        ])
+
+        ELEM_TY_MAP = {
+            "Float32Array": ("float", 4),
+            "Float64Array": ("double", 8),
+            "WordArray": ("i32", 4),
+            "ByteArray": ("i8", 1),
+        }
+        chunk_base: Dict[str, str] = {}
+        for aref in sorted_indexed:
+            ety, _ = ELEM_TY_MAP[plan.all_arrays[aref]]
+            cb = tg.next("vcb")
+            out.append(f"  {cb} = getelementptr inbounds {ety}, ptr {arr_data_ptr[aref]}, i64 {voff0}")
+            chunk_base[aref] = cb
+
+        out.append(f"  br label %{l_inner}")
+        out.append(f"{l_inner}:")
+        vk = tg.next("vk")
+        vk_next = tg.next("vkn")
+        out.append(f"  {vk} = phi i64 [ 0, %{l_outer} ], [ {vk_next}, %{l_inner} ]")
+        vri_cur: List[str] = []
+        vri_next: List[str] = []
+        for r_i in range(len(plan.reductions)):
+            rc = tg.next(f"vri_{r_i}")
+            rn = tg.next(f"vrin_{r_i}")
+            vri_cur.append(rc)
+            vri_next.append(rn)
+            if red_use_i32[r_i]:
+                out.append(f"  {rc} = phi i32 [ 0, %{l_outer} ], [ {rn}, %{l_inner} ]")
+            else:
+                out.append(f"  {rc} = phi i64 [ {vacc_outer[r_i]}, %{l_outer} ], [ {rn}, %{l_inner} ]")
+
+        # Emit pure inner body DAG (zero volatile, zero fast-math flags, zero bounds checks!)
+        expr_cache: Dict[int, str] = {}
+        load_cache: Dict[str, str] = {}
+
+        def fmt_double_const(val: float) -> str:
+            bits = struct.unpack(">Q", struct.pack(">d", val))[0]
+            return f"0x{bits:016X}"
+
+        def emit_expr(e: VExpr) -> str:
+            eid = id(e)
+            cached = expr_cache.get(eid)
+            if cached is not None:
+                return cached
+            op_e = e.op
+            if op_e == "const_int":
+                res = str(e.args[0])
+            elif op_e == "const_float":
+                res = fmt_double_const(e.args[0])
+            elif op_e == "const_bool":
+                res = "true" if e.args[0] else "false"
+            elif op_e in ("inv_int", "inv_float"):
+                res = inv_ssa[e.args[0]]
+            elif op_e == "size":
+                res = arr_len[e.args[0]]
+            elif op_e == "load":
+                aref, atype = e.args[0], e.args[1]
+                if aref in load_cache:
+                    res = load_cache[aref]
+                else:
+                    ety, eal = ELEM_TY_MAP[atype]
+                    ep = tg.next("vep")
+                    raw = tg.next("vld")
+                    md_s = as_suf.get(aref, "") + na_suf.get(aref, "")
+                    out.append(f"  {ep} = getelementptr inbounds {ety}, ptr {chunk_base[aref]}, i64 {vk}")
+                    out.append(f"  {raw} = load {ety}, ptr {ep}, align {eal}{md_s}")
+                    if atype == "Float32Array":
+                        res = tg.next("vfex")
+                        out.append(f"  {res} = fpext float {raw} to double")
+                    elif atype == "Float64Array":
+                        res = raw
+                    elif atype == "WordArray":
+                        res = tg.next("vwzx")
+                        out.append(f"  {res} = zext i32 {raw} to i64")
+                    else:  # ByteArray
+                        res = tg.next("vbzx")
+                        out.append(f"  {res} = zext i8 {raw} to i64")
+                    load_cache[aref] = res
+            elif op_e == "sitofp":
+                iv_v = emit_expr(e.args[0])
+                res = tg.next("vsf")
+                out.append(f"  {res} = sitofp i64 {iv_v} to double")
+            elif op_e == "float_bin":
+                fop, lhs_e, rhs_e = e.args[0], e.args[1], e.args[2]
+                lv = emit_expr(lhs_e)
+                rv = emit_expr(rhs_e)
+                res = tg.next("vfb")
+                out.append(f"  {res} = {fop} double {lv}, {rv}")
+            elif op_e == "int_bin":
+                iop, lhs_e, rhs_e = e.args[0], e.args[1], e.args[2]
+                lv = emit_expr(lhs_e)
+                if iop == "bitshift":
+                    if rhs_e.op == "const_int":
+                        k = rhs_e.args[0]
+                        res = tg.next("vbs")
+                        if k < 0:
+                            out.append(f"  {res} = ashr i64 {lv}, {-k}")
+                        elif k > 0:
+                            out.append(f"  {res} = shl i64 {lv}, {k}")
+                        else:
+                            res = lv
+                    else:
+                        sneg, sr, sl = inv_shift_info[rhs_e.args[0]]
+                        vr = tg.next("vbsr")
+                        vl = tg.next("vbsl")
+                        res = tg.next("vbs")
+                        out.extend([
+                            f"  {vr} = ashr i64 {lv}, {sr}",
+                            f"  {vl} = shl i64 {lv}, {sl}",
+                            f"  {res} = select i1 {sneg}, i64 {vr}, i64 {vl}",
+                        ])
+                else:
+                    rv = emit_expr(rhs_e)
+                    res = tg.next("vib")
+                    out.append(f"  {res} = {iop} i64 {lv}, {rv}")
+            elif op_e == "cmp":
+                cty, pred, lhs_e, rhs_e = e.args[0], e.args[1], e.args[2], e.args[3]
+                lv = emit_expr(lhs_e)
+                rv = emit_expr(rhs_e)
+                res = tg.next("vcmp")
+                if cty == "float":
+                    out.append(f"  {res} = fcmp {pred} double {lv}, {rv}")
+                else:
+                    out.append(f"  {res} = icmp {pred} i64 {lv}, {rv}")
+            elif op_e == "select":
+                cond_e, tv_e, fv_e = e.args[0], e.args[1], e.args[2]
+                cv = emit_expr(cond_e)
+                tv = emit_expr(tv_e)
+                fv = emit_expr(fv_e)
+                res = tg.next("vsel")
+                lty = {"float": "double", "int": "i64", "bool": "i1"}[e.kind]
+                out.append(f"  {res} = select i1 {cv}, {lty} {tv}, {lty} {fv}")
+            else:
+                raise ValueError(f"Unexpected VExpr op {op_e!r}")
+            expr_cache[eid] = res
+            return res
+
+        for aref, atype, val_e in plan.stores:
+            vv = emit_expr(val_e)
+            ety, eal = ELEM_TY_MAP[atype]
+            ep = tg.next("vsep")
+            md_s = as_suf.get(aref, "") + na_suf.get(aref, "")
+            out.append(f"  {ep} = getelementptr inbounds {ety}, ptr {chunk_base[aref]}, i64 {vk}")
+            if atype == "Float32Array":
+                sv = tg.next("vftr")
+                out.append(f"  {sv} = fptrunc double {vv} to float")
+            elif atype == "Float64Array":
+                sv = vv
+            elif atype == "WordArray":
+                sv = tg.next("vwtr")
+                out.append(f"  {sv} = trunc i64 {vv} to i32")
+            else:  # ByteArray
+                sv = tg.next("vbtr")
+                out.append(f"  {sv} = trunc i64 {vv} to i8")
+            out.append(f"  store {ety} {sv}, ptr {ep}, align {eal}{md_s}")
+
+        for r_i, (_acc_t, rop, delta_e, _div) in enumerate(plan.reductions):
+            dv = emit_expr(delta_e)
+            if red_use_i32[r_i]:
+                d32 = tg.next("vrd32")
+                out.append(f"  {d32} = trunc i64 {dv} to i32")
+                out.append(f"  {vri_next[r_i]} = add i32 {vri_cur[r_i]}, {d32}")
+            else:
+                out.append(f"  {vri_next[r_i]} = {rop} i64 {vri_cur[r_i]}, {dv}")
+
+        vk_more = tg.next("vkm")
+        out.extend([
+            f"  {vk_next} = add nuw nsw i64 {vk}, 1",
+            f"  {vk_more} = icmp ult i64 {vk_next}, {vchunk}",
+            f"  br i1 {vk_more}, label %{l_inner}, label %{l_olatch}, !llvm.loop !{inner_md}",
+            f"{l_olatch}:",
+            f"  {vi_next} = add i64 {vi}, {vchunk}",
+        ])
+        for r_i in range(len(plan.reductions)):
+            if red_use_i32[r_i]:
+                d64 = tg.next("vrd64")
+                out.append(f"  {d64} = sext i32 {vri_next[r_i]} to i64")
+                out.append(f"  {vacc_next[r_i]} = add i64 {vacc_outer[r_i]}, {d64}")
+            else:
+                out.append(f"  {vacc_next[r_i]} = add i64 {vri_next[r_i]}, 0")
+
+        vdone = tg.next("vdn")
+        out.extend([
+            f"  {vdone} = icmp sgt i64 {vi_next}, {n_val}",
+            f"  br i1 {vdone}, label %{l_exit}, label %{l_poll}, !prof !1",
+            f"{l_exit}:",
+        ])
+
+        def emit_store_tagged_state() -> None:
+            ish = tg.next("vish")
+            ismi = tg.next("vismi")
+            out.extend([
+                f"  {ish} = shl i64 {vi_next}, 3",
+                f"  {ismi} = or i64 {ish}, 1",
+                f"  store i64 {ismi}, ptr %tmp.{plan.iv_temp}, align 8",
+            ])
+            for r_i, (acc_t, _rop, _de, _div) in enumerate(plan.reductions):
+                ash = tg.next("vash")
+                asmi = tg.next("vasmi")
+                out.extend([
+                    f"  {ash} = shl i64 {vacc_next[r_i]}, 3",
+                    f"  {asmi} = or i64 {ash}, 1",
+                    f"  store i64 {asmi}, ptr %tmp.{acc_t}, align 8",
+                ])
+
+        emit_store_tagged_state()
+        out.append(f"  br label %{exit_lbl}")
+
+        # Outer loop poll (once per 256-element chunk!)
+        out.append(f"{l_poll}:")
+        sp_cur_a = ah.add_const(out, tg, sp_base_a, -plan.hdr_depth * 8)
+        sp_cur_p = ah.to_ptr(out, tg, sp_cur_a, 0)
+        if is_wasm:
+            hbc = tg.next("vhbc")
+            hbd = tg.next("vhbd")
+            hbdue = tg.next("vhbdue")
+            lim = tg.next("vlim")
+            ovf = tg.next("vovf")
+            chk = tg.next("vevchk")
+            out.extend([
+                f"  {hbc} = load i32, ptr @ioHeartbeatPollCountdown, align 4",
+                f"  {hbd} = sub i32 {hbc}, 1",
+                f"  store i32 {hbd}, ptr @ioHeartbeatPollCountdown, align 4",
+                f"  {hbdue} = icmp slt i32 {hbd}, 0",
+                f"  {lim} = load ptr, ptr %vm_limp, align 8",
+                f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
+                f"  {chk} = or i1 {hbdue}, {ovf}",
+                f"  br i1 {chk}, label %{l_ev}, label %{l_outer}, !prof !1, !llvm.loop !{outer_md}",
+            ])
+        else:
+            lim = tg.next("vlim")
+            ovf = tg.next("vovf")
+            out.extend([
+                f"  {lim} = load volatile ptr, ptr %vm_limp, align 8",
+                f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
+                f"  br i1 {ovf}, label %{l_ev}, label %{l_outer}, !prof !1, !llvm.loop !{outer_md}",
+            ])
+
+        out.append(f"{l_ev}:")
+        emit_store_tagged_state()
+        emit_spill_temps(out)
+        ev_sp_p = emit_spill_stack(out, plan.hdr_depth)
+        ev_ip_p, ev_m = emit_cur_ip_ptr(out, hdr_pc)
+        ev_rc = tg.next("vevrc")
+        ev_ok = tg.next("vevok")
+        out.extend([
+            f"  {ev_rc} = call i32 @llvmir_rt_aot_events(ptr %vm, ptr {ev_ip_p}, ptr {ev_sp_p}, ptr %fp_in, i64 {ev_m}, i32 {bc_start + hdr_pc})",
+            f"  {ev_ok} = icmp ne i32 {ev_rc}, 0",
+            f"  br i1 {ev_ok}, label %{l_ev_stay}, label %{l_ev_bail}, !prof !0",
+            f"{l_ev_stay}:",
+        ])
+        emit_reload(out, plan.hdr_depth)
+        # Re-verify specialized guards and refresh %slen/%shdr after any interrupt/GC,
+        # resuming in the scalar specialized header (never re-entering vector loop after poll!).
+        on_poll_stay(hdr_pc, plan.hdr_depth, prefer_scalar_hdr=True)
+        out.extend([
+            f"{l_ev_bail}:",
+            f"  ret i64 {AOT_BAILOUT_SENTINEL}",
+        ])
+
     def try_emit_specialized_insn(
         ins_cur: DecodedInsn,
         in_depth: int,
@@ -6062,6 +7977,7 @@ def lower_method_aot(
             List[Optional[Tuple[str, Optional[str]]]],
             List[Optional[Tuple[str, Optional[str]]]],
         ],
+        cur_lbl_override: Optional[str] = None,
     ) -> bool:
         """Emit fast reflectivity-safe specialized IR for known-typed ops; return True if handled."""
         op_c = ins_cur.op
@@ -6069,7 +7985,7 @@ def lower_method_aot(
         _, _, stk_inf = st_pc
         gen_lbl = f"pc_{cur_pc}_entry"
         next_lbl = f"{v_prefix}pc_{ins_cur.next_pc}_entry"
-        cur_lbl = f"{v_prefix}pc_{cur_pc}_entry"
+        cur_lbl = cur_lbl_override or f"{v_prefix}pc_{cur_pc}_entry"
 
         def s_type(idx: int) -> Optional[str]:
             inf = stk_inf[idx]
@@ -6079,11 +7995,11 @@ def lower_method_aot(
             inf = stk_inf[idx]
             return inf[1] if (inf is not None and inf[1] in cached_heap_keys) else None
 
-        # 1. Direct reflectivity-safe size (op 114) on verified Array / ByteArray / ByteString
+        # 1. Direct reflectivity-safe size (op 114) on verified heap array types
         if op_c == 114:
             r_t = s_type(in_depth - 1)
             r_ck = s_ckey(in_depth - 1)
-            if r_t in ("Array", "ByteArray", "ByteString"):
+            if r_t in HEAP_SPEC_TYPES:
                 if r_ck is not None:
                     len_v = tg.next("szcl")
                     out.append(f"  {len_v} = load i64, ptr %slen.{r_ck}, align 8")
@@ -6103,12 +8019,12 @@ def lower_method_aot(
                 return True
             return False
 
-        # 2. Direct reflectivity-safe at: (op 112) on verified Array / ByteArray / ByteString
+        # 2. Direct reflectivity-safe at: (op 112) on verified heap array types
         if op_c == 112:
             r_t = s_type(in_depth - 2)
             r_ck = s_ckey(in_depth - 2)
             ix_t = s_type(in_depth - 1)
-            if r_t in ("Array", "ByteArray", "ByteString"):
+            if r_t in HEAP_SPEC_TYPES:
                 ixv = tg.next("atix")
                 rv = tg.next("atr")
                 out.append(f"  {ixv} = load i64, ptr %stk.{in_depth - 1}, align 8")
@@ -6159,7 +8075,7 @@ def lower_method_aot(
                         f"  {bsh} = shl nuw nsw i64 {b64}, 3",
                         f"  {val} = or i64 {bsh}, 1",
                     ])
-                else:  # ByteString
+                elif r_t == "ByteString":
                     ep = ah.add_i64(out, tg, ra, idx)
                     b8 = ah.ld(out, tg, "i8", ep, 8, 1)
                     b64 = tg.next("atb64")
@@ -6170,6 +8086,35 @@ def lower_method_aot(
                         f"  {bsh} = shl nuw nsw i64 {b64}, 3",
                         f"  {val} = or i64 {bsh}, 2",
                     ])
+                elif r_t == "WordArray":
+                    bo = tg.next("atbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 2")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    w32 = ah.ld(out, tg, "i32", ep, 8, 4)
+                    w64 = tg.next("atw64")
+                    wsh = tg.next("atwsh")
+                    val = tg.next("atval")
+                    out.extend([
+                        f"  {w64} = zext i32 {w32} to i64",
+                        f"  {wsh} = shl nuw nsw i64 {w64}, 3",
+                        f"  {val} = or i64 {wsh}, 1",
+                    ])
+                elif r_t == "Float32Array":
+                    bo = tg.next("atbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 2")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    f32 = ah.ld(out, tg, "float", ep, 8, 4)
+                    f64 = tg.next("atf64")
+                    l_eok = tg.label("atfok")
+                    out.append(f"  {f64} = fpext float {f32} to double")
+                    val, _, _ = emit_sfloat_encode(out, f64, l_eok, gen_lbl)
+                else:  # Float64Array
+                    bo = tg.next("atbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 3")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    f64 = ah.ld(out, tg, "double", ep, 8, 8)
+                    l_eok = tg.label("atfok")
+                    val, _, _ = emit_sfloat_encode(out, f64, l_eok, gen_lbl)
                 out.extend([
                     f"  store i64 {val}, ptr %stk.{in_depth - 2}, align 8",
                     f"  br label %{next_lbl}",
@@ -6177,13 +8122,15 @@ def lower_method_aot(
                 return True
             return False
 
-        # 3. Direct reflectivity-safe at:put: (op 113) on verified Array / ByteArray / ByteString
+        # 3. Direct reflectivity-safe at:put: (op 113) on verified heap array types
         if op_c == 113:
             r_t = s_type(in_depth - 3)
             r_ck = s_ckey(in_depth - 3)
             ix_t = s_type(in_depth - 2)
             v_t = s_type(in_depth - 1)
-            if r_t in ("Array", "ByteArray", "ByteString"):
+            if r_t in HEAP_SPEC_TYPES:
+                if r_t == "Float64Array" and v_t == "SmallInteger":
+                    return False  # Float64Array>>#at:put: rejects SmallInteger -> generic
                 vv = tg.next("apv")
                 ixv = tg.next("apix")
                 rv = tg.next("apr")
@@ -6278,6 +8225,61 @@ def lower_method_aot(
                     ])
                     ep = ah.add_i64(out, tg, ra, idx)
                     ah.st(out, tg, "i8", vb, ep, 8, 1)
+                elif r_t == "WordArray":
+                    if v_t != "SmallInteger":
+                        vt = tg.next("apvt")
+                        vsmi = tg.next("apvsmi")
+                        l_vs = tg.label("apvs")
+                        out.extend([
+                            f"  {vt} = and i64 {vv}, 1",
+                            f"  {vsmi} = icmp ne i64 {vt}, 0",
+                            f"  br i1 {vsmi}, label %{l_vs}, label %{gen_lbl}, !prof !0",
+                            f"{l_vs}:",
+                        ])
+                    vn = tg.next("apvn")
+                    vok = tg.next("apvok")
+                    l_st = tg.label("apst")
+                    vw = tg.next("apvw")
+                    out.extend([
+                        f"  {vn} = ashr i64 {vv}, 3",
+                        f"  {vok} = icmp ule i64 {vn}, 4294967295",
+                        f"  br i1 {vok}, label %{l_st}, label %{gen_lbl}, !prof !0",
+                        f"{l_st}:",
+                        f"  {vw} = trunc i64 {vn} to i32",
+                    ])
+                    bo = tg.next("apbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 2")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    ah.st(out, tg, "i32", vw, ep, 8, 4)
+                elif r_t == "Float32Array":
+                    if v_t == "SmallFloat64":
+                        dv = emit_sfloat_decode(out, vv)
+                    elif v_t == "SmallInteger":
+                        vn = tg.next("apvn")
+                        dv = tg.next("apfd")
+                        out.append(f"  {vn} = ashr i64 {vv}, 3")
+                        out.append(f"  {dv} = sitofp i64 {vn} to double")
+                    else:
+                        dv, cur_lbl = emit_unbox_float_runtime(
+                            out, vv, allow_smi=True, check_smi_exact=False, fail_lbl=gen_lbl
+                        )
+                    fv = tg.next("apfv")
+                    bo = tg.next("apbo")
+                    out.append(f"  {fv} = fptrunc double {dv} to float")
+                    out.append(f"  {bo} = shl i64 {idx}, 2")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    ah.st(out, tg, "float", fv, ep, 8, 4)
+                elif r_t == "Float64Array":
+                    if v_t == "SmallFloat64":
+                        dv = emit_sfloat_decode(out, vv)
+                    else:
+                        dv, cur_lbl = emit_unbox_float_runtime(
+                            out, vv, allow_smi=False, check_smi_exact=False, fail_lbl=gen_lbl
+                        )
+                    bo = tg.next("apbo")
+                    out.append(f"  {bo} = shl i64 {idx}, 3")
+                    ep = ah.add_i64(out, tg, ra, bo)
+                    ah.st(out, tg, "double", dv, ep, 8, 8)
                 else:  # Array
                     if v_t in ("SmallInteger", "SmallFloat64"):
                         pstart = emit_load_vm(out, "i64", OFF_PERM_START)
@@ -6457,21 +8459,54 @@ def lower_method_aot(
                     ])
                     return True
 
-            if r_t == "SmallFloat64" and a_t == "SmallFloat64" and op_c in (96, 97, 98, 99, 100, 101, 102, 103, 104, 105):
+            if (
+                (r_t == "SmallFloat64" and a_t in ("SmallFloat64", "SmallInteger"))
+                or (r_t == "SmallInteger" and a_t == "SmallFloat64")
+            ) and op_c in (96, 97, 98, 99, 100, 101, 102, 103, 104, 105):
                 av = tg.next("sfa")
                 rv = tg.next("sfr")
                 out.append(f"  {av} = load i64, ptr %stk.{in_depth - 1}, align 8")
                 out.append(f"  {rv} = load i64, ptr %stk.{in_depth - 2}, align 8")
+                if r_t == "SmallFloat64":
+                    dx = emit_sfloat_decode(out, rv)
+                else:
+                    rk = tg.next("sfmk")
+                    rko = tg.next("sfmko")
+                    rkok = tg.next("sfmkok")
+                    l_rok = tg.label("sfmok")
+                    dx = tg.next("sfmd")
+                    out.extend([
+                        f"  {rk} = ashr i64 {rv}, 3",
+                        f"  {rko} = add i64 {rk}, 4503599627370496",
+                        f"  {rkok} = icmp ult i64 {rko}, 9007199254740992",
+                        f"  br i1 {rkok}, label %{l_rok}, label %{gen_lbl}, !prof !0",
+                        f"{l_rok}:",
+                        f"  {dx} = sitofp i64 {rk} to double",
+                    ])
+                if a_t == "SmallFloat64":
+                    dy = emit_sfloat_decode(out, av)
+                else:
+                    ak = tg.next("sfak")
+                    ako = tg.next("sfako")
+                    akok = tg.next("sfakok")
+                    l_aok = tg.label("sfaok")
+                    dy = tg.next("sfad")
+                    out.extend([
+                        f"  {ak} = ashr i64 {av}, 3",
+                        f"  {ako} = add i64 {ak}, 4503599627370496",
+                        f"  {akok} = icmp ult i64 {ako}, 9007199254740992",
+                        f"  br i1 {akok}, label %{l_aok}, label %{gen_lbl}, !prof !0",
+                        f"{l_aok}:",
+                        f"  {dy} = sitofp i64 {ak} to double",
+                    ])
                 if op_c == 105:
                     nz = tg.next("sfdnz")
                     l_nz = tg.label("sfdnz_b")
                     out.extend([
-                        f"  {nz} = icmp ugt i64 {av}, 15",
+                        f"  {nz} = fcmp une double {dy}, 0.0",
                         f"  br i1 {nz}, label %{l_nz}, label %{gen_lbl}, !prof !0",
                         f"{l_nz}:",
                     ])
-                dx = emit_sfloat_decode(out, rv)
-                dy = emit_sfloat_decode(out, av)
                 if 98 <= op_c <= 103:
                     fpred = {98: "olt", 99: "ogt", 100: "ole", 101: "oge", 102: "oeq", 103: "une"}[op_c]
                     fc = tg.next("sfcmp")
@@ -6508,23 +8543,40 @@ def lower_method_aot(
         state_at: Optional[Dict[int, Tuple[Optional[str], List[Optional[str]], List[Optional[str]]]]],
     ) -> None:
         is_spec = bool(v_prefix)
-        loop_md_by_hdr: Dict[int, int] = {}
-        if loop_unroll is not None or loop_vectorize:
+        vec_plans: Dict[int, VectorLoopPlan] = {}
+        if is_spec and loop_vectorize and state_at is not None:
             for hdr in sorted(innermost_headers):
-                loop_md_by_hdr[hdr] = alloc_loop_md(loop_unroll, loop_vectorize)
+                vp_plan = match_vectorizable_loop(
+                    hdr, insns, by_pc, depth_at, state_at, num_args, num_temps
+                )
+                if vp_plan is not None:
+                    vec_plans[hdr] = vp_plan
+
+        loop_md_by_hdr: Dict[int, int] = {}
+        if loop_unroll is not None:
+            for hdr in sorted(innermost_headers):
+                loop_md_by_hdr[hdr] = alloc_loop_md(loop_unroll, False)
 
         def emit_after_reload_branch(
-            resume_pc: int, max_stack: int, pass_loop_md: Optional[int] = None
+            resume_pc: int,
+            max_stack: int,
+            pass_loop_md: Optional[int] = None,
+            prefer_scalar_hdr: bool = False,
         ) -> None:
             if not is_spec or state_at is None:
                 loop_suf = f", !llvm.loop !{pass_loop_md}" if pass_loop_md is not None else ""
                 out.append(f"  br label %pc_{resume_pc}_entry{loop_suf}")
             else:
                 checks_r = state_checks_for_pc(state_at[resume_pc], max_stack=max_stack)
+                ok_lbl = (
+                    f"{v_prefix}pc_{resume_pc}_scalar"
+                    if (prefer_scalar_hdr and resume_pc in vec_plans)
+                    else f"{v_prefix}pc_{resume_pc}_entry"
+                )
                 emit_type_checks(
                     out,
                     checks_r,
-                    f"{v_prefix}pc_{resume_pc}_entry",
+                    ok_lbl,
                     f"pc_{resume_pc}_entry",
                     pass_loop_md=pass_loop_md,
                 )
@@ -6538,7 +8590,13 @@ def lower_method_aot(
             prefix = f"{v_prefix}pc_{cur_pc}_"
             if not is_spec and is_collect_fast and cur_pc == 12:
                 emit_aot_collect_loop_fast_path(ah, is_wasm, tg, bc_start, out)
-            out.append(f"{prefix}entry:")
+            if cur_pc in vec_plans:
+                emit_strip_mined_vector_loop(vec_plans[cur_pc], v_prefix, emit_after_reload_branch)
+                cur_entry_lbl = f"{prefix}scalar"
+                out.append(f"{cur_entry_lbl}:")
+            else:
+                cur_entry_lbl = f"{prefix}entry"
+                out.append(f"{cur_entry_lbl}:")
 
             # Handle extended pushInt (extB + 232) and extended jumps (extB + 237/238/239) cleanly!
             if op == 232 and ins.has_ext_b:
@@ -6558,6 +8616,11 @@ def lower_method_aot(
                     # Back-edge safepoint: check stackLimit (and Emscripten heartbeat on Wasm)
                     lmd = loop_md_by_hdr.get(target_pc)
                     loop_suf = f", !llvm.loop !{lmd}" if lmd is not None else ""
+                    back_tgt_lbl = (
+                        f"{v_prefix}pc_{target_pc}_scalar"
+                        if target_pc in vec_plans
+                        else f"{v_prefix}pc_{target_pc}_entry"
+                    )
                     sp_cur_a = ah.add_const(out, tg, sp_base_a, -in_depth * 8)
                     sp_cur_p = ah.to_ptr(out, tg, sp_cur_a, 0)
                     l_ev = tg.label("ev")
@@ -6578,7 +8641,7 @@ def lower_method_aot(
                             f"  {lim} = load ptr, ptr %vm_limp, align 8",
                             f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
                             f"  {chk} = or i1 {hbdue}, {ovf}",
-                            f"  br i1 {chk}, label %{l_ev}, label %{v_prefix}pc_{target_pc}_entry, !prof !1{loop_suf}",
+                            f"  br i1 {chk}, label %{l_ev}, label %{back_tgt_lbl}, !prof !1{loop_suf}",
                         ])
                     else:
                         lim = tg.next("lim")
@@ -6586,7 +8649,7 @@ def lower_method_aot(
                         out.extend([
                             f"  {lim} = load volatile ptr, ptr %vm_limp, align 8",
                             f"  {ovf} = icmp ult ptr {sp_cur_p}, {lim}",
-                            f"  br i1 {ovf}, label %{l_ev}, label %{v_prefix}pc_{target_pc}_entry, !prof !1{loop_suf}",
+                            f"  br i1 {ovf}, label %{l_ev}, label %{back_tgt_lbl}, !prof !1{loop_suf}",
                         ])
                     out.append(f"{l_ev}:")
                     emit_spill_temps(out)
@@ -6601,13 +8664,13 @@ def lower_method_aot(
                     out.append(f"  br i1 {ev_ok}, label %{l_stay}, label %{l_bail}, !prof !0")
                     out.append(f"{l_stay}:")
                     emit_reload(out, in_depth)
-                    emit_after_reload_branch(target_pc, in_depth, pass_loop_md=lmd)
+                    emit_after_reload_branch(target_pc, in_depth, pass_loop_md=lmd, prefer_scalar_hdr=True)
                     out.append(f"{l_bail}:")
                     out.append(f"  ret i64 {AOT_BAILOUT_SENTINEL}")
                 continue
 
             if is_spec and state_at is not None:
-                if try_emit_specialized_insn(ins, in_depth, v_prefix, state_at[cur_pc]):
+                if try_emit_specialized_insn(ins, in_depth, v_prefix, state_at[cur_pc], cur_lbl_override=cur_entry_lbl):
                     continue
 
             # Map opcode -> canonical @bc_* function in canonical.ll
@@ -7457,6 +9520,8 @@ def generate_aot_ir(
         f"declare i32  @llvmir_rt_aot_events(ptr, ptr, ptr, ptr, i64, i32) cold noinline{nw}",
         f"declare i32  @llvmir_rt_aot_prim(ptr, ptr, ptr, ptr, i64, ptr, i32) cold noinline{nw}",
         f"declare i32  @llvmir_rt_aot_send_miss(ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32) cold noinline{nw}",
+        f"declare i32  @llvmir_aot_try_adopt_word_ci(ptr, i32) cold noinline{nw}",
+        f"declare i32  @llvmir_aot_is_bitxor_sel(ptr, i64) cold noinline{nw}",
         "",
     ])
     for decl in llvm_decls:

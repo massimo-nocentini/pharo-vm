@@ -469,7 +469,7 @@ if(LLVM_IR_INTERP)
         add_custom_command(
             OUTPUT "${LLVMIR_AOT_WASM_OBJ}"
             COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
-                    ${_llvmir_wasm_aot_unroll_flags}
+                    ${_llvmir_wasm_simd_flag} -ffp-contract=off -fno-fast-math ${_llvmir_wasm_aot_unroll_flags}
                     -c "${LLVMIR_AOT_WASM_LL}" -o "${LLVMIR_AOT_WASM_OBJ}"
             DEPENDS "${LLVMIR_AOT_WASM_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
@@ -552,7 +552,7 @@ if(LLVM_IR_INTERP)
             add_custom_command(
                 OUTPUT "${LLVMIR_AOT_WASM_WEB_OBJ}"
                 COMMAND "${CMAKE_C_COMPILER}" -m64 ${PHARO_WASM_SJLJ_FLAGS} ${_llvmir_wasm_opt_flag}
-                        ${_llvmir_wasm_aot_unroll_flags}
+                        ${_llvmir_wasm_simd_flag} -ffp-contract=off -fno-fast-math ${_llvmir_wasm_aot_unroll_flags}
                         -c "${LLVMIR_AOT_WASM_WEB_LL}" -o "${LLVMIR_AOT_WASM_WEB_OBJ}"
                 DEPENDS "${LLVMIR_AOT_WASM_WEB_LL}"
                         "${LLVMIR_WASM_CONFIG_STAMP}"

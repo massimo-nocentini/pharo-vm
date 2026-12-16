@@ -1266,11 +1266,22 @@ jobs:
           python3 -I src/llvmir/tools/stress_runtime.py \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$img"
+          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
+            LLVMIR_OPT="$(command -v opt)" \
+            LLVMIR_LLC="$(command -v llc)" \
+            python3 -I src/llvmir/tools/test_m4_aot_spec.py
+          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
+            LLVMIR_OPT="$(command -v opt)" \
+            LLVMIR_LLC="$(command -v llc)" \
+            python3 -I src/llvmir/tools/test_m5_aot_vectorize.py
+          LLVMIR_VM="$RUNNER_TEMP/vm-llvmir/pharo" \
+            LLVMIR_IMAGE="$img" \
+            python3 -I src/llvmir/tools/test_aot_profile_drift.py
           python3 -I src/llvmir/tools/check_aot_profile_drift.py \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --profile src/llvmir/profiles/aot_core_profile.json \
             --image "vmmaker=$img" \
-            --workload --min-match-rate 95.0
+            --workload --check-pragmas --min-match-rate 95.0
 
       - uses: actions/upload-artifact@v7
         with:
@@ -1549,11 +1560,22 @@ jobs:
           python3 -I src/llvmir/tools/stress_runtime.py \
             --vm "$hybrid_vm" \
             --image "$img"
+          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
+            LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
+            LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
+            python3 -I src/llvmir/tools/test_m4_aot_spec.py
+          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
+            LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
+            LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
+            python3 -I src/llvmir/tools/test_m5_aot_vectorize.py
+          LLVMIR_VM="$hybrid_vm" \
+            LLVMIR_IMAGE="$img" \
+            python3 -I src/llvmir/tools/test_aot_profile_drift.py
           python3 -I src/llvmir/tools/check_aot_profile_drift.py \
             --vm "$hybrid_vm" \
             --profile src/llvmir/profiles/aot_core_profile.json \
             --image "vmmaker=$img" \
-            --workload --min-match-rate 95.0
+            --workload --check-pragmas --min-match-rate 95.0
 
       - uses: actions/upload-artifact@v7
         with:

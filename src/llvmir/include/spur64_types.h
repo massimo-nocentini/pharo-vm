@@ -57,6 +57,8 @@ typedef uint64_t UOop;
 
 #define SPUR_CLASS_POINT_SPL_IDX     12
 #define SPUR_SPECIAL_SELECTORS_IDX   23
+#define SPUR_CLASS_FLOAT32ARRAY_SPL_IDX 31
+#define SPUR_CLASS_FLOAT64ARRAY_SPL_IDX 32
 #define SPUR_MAX_QUICK_PRIM_INDEX    519
 
 #define SPUR_METHOD_HAS_PRIM_FLAG    0x80000ULL
@@ -261,10 +263,14 @@ typedef struct LLVMIRHotState {
     uint32_t            aotOutPc;
     uint32_t            aotPad;
     /* Reflectivity-safe verified exact classIndex slots (0xFFFFFFFF if redefined/invalid) */
-    uint32_t            aotArrayClassIdx;      /* 320 without JIT, 440 with JIT */
-    uint32_t            aotByteArrayClassIdx;  /* 324 without JIT, 444 with JIT */
-    uint32_t            aotByteStringClassIdx; /* 328 without JIT, 448 with JIT */
-    uint32_t            aotClassPad;           /* 332 without JIT, 452 with JIT */
+    uint32_t            aotArrayClassIdx;       /* 320 without JIT, 440 with JIT */
+    uint32_t            aotByteArrayClassIdx;   /* 324 without JIT, 444 with JIT */
+    uint32_t            aotByteStringClassIdx;  /* 328 without JIT, 448 with JIT */
+    uint32_t            aotClassPad;            /* 332 without JIT, 452 with JIT */
+    uint32_t            aotFloat32ArrayClassIdx;/* 336 without JIT, 456 with JIT */
+    uint32_t            aotFloat64ArrayClassIdx;/* 340 without JIT, 460 with JIT */
+    uint32_t            aotWordArrayClassIdx;   /* 344 without JIT, 464 with JIT */
+    uint32_t            aotVecClassPad;         /* 348 without JIT, 468 with JIT */
 #endif
 } LLVMIRHotState;
 

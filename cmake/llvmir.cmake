@@ -652,7 +652,7 @@ if(LLVM_IR_AOT)
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_OBJ}"
         COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} ${_llvmir_aot_opt_flags} "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
-        COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -relocation-model=pic -filetype=obj
+        COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -fp-contract=off -relocation-model=pic -filetype=obj
                 "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
         DEPENDS "${LLVMIR_AOT_LL}"
                 "${LLVMIR_CONFIG_STAMP}"

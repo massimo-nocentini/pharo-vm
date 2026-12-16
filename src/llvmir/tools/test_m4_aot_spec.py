@@ -170,13 +170,26 @@ LOOP_WITH_SEND_BC = [
 
 
 def find_canonical_ll() -> str:
-    cand = os.path.join(REPO_ROOT, "build", "stack-llvm-jit-aot", "llvmir", "canonical.ll")
-    if os.path.exists(cand):
-        return cand
+    env_p = os.environ.get("LLVMIR_CANONICAL_LL", "")
+    if env_p:
+        if not os.path.isfile(env_p):
+            raise RuntimeError(f"LLVMIR_CANONICAL_LL is set but does not exist: {env_p}")
+        return env_p
+    for cand in (
+        os.path.join(REPO_ROOT, "build", "stack-llvm-jit-aot", "llvmir", "canonical.ll"),
+        os.path.join(REPO_ROOT, "build-llvmir-hybrid", "llvmir", "canonical.ll"),
+    ):
+        if os.path.isfile(cand):
+            return cand
     return ""
 
 
 def find_opt_bin() -> str:
+    env_p = os.environ.get("LLVMIR_OPT", "")
+    if env_p:
+        if not (os.path.isfile(env_p) and os.access(env_p, os.X_OK)):
+            raise RuntimeError(f"LLVMIR_OPT is set but is not an executable file: {env_p}")
+        return env_p
     for p in (
         os.path.expanduser("~/.local/opt/llvm/bin/opt"),
         "/usr/local/opt/llvm/bin/opt",
@@ -185,6 +198,10 @@ def find_opt_bin() -> str:
         if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return ""
+
+
+CANONICAL_LL = find_canonical_ll()
+OPT_BIN = find_opt_bin()
 
 
 # C1 regression: ^ bytes at: self idx   (args: bytes(0); temps: bytes(0))
@@ -617,7 +634,7 @@ class TestM4bSchemaAndMerge(unittest.TestCase):
 
     def test_cap_at_4_specializations(self):
         specs = [{"types": {"0": t}, "sources": [f"s_{t}"]} for t in eap.ALLOWED_AOT_TYPES]
-        self.assertEqual(len(specs), 5)
+        self.assertEqual(len(specs), 8)
         e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, specializations=specs)
         stderr_buf = io.StringIO()
         with contextlib.redirect_stderr(stderr_buf):
@@ -708,7 +725,7 @@ class TestM4bIRAndOptUnroll(unittest.TestCase):
             json.dump(prof, f, indent=2)
         return pp
 
-    @unittest.skipUnless(bool(find_canonical_ll()) and bool(find_opt_bin()), "canonical.ll or opt not built")
+    @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
     def test_ir_golden_all_targets_and_debug_info(self):
         canon_ll = find_canonical_ll()
         opt_bin = find_opt_bin()
@@ -736,8 +753,11 @@ class TestM4bIRAndOptUnroll(unittest.TestCase):
                     debug_info=dbg,
                 )
 
-                # 1. Zero mustprogress anywhere!
-                self.assertNotIn("mustprogress", ir_text, f"{tag}: forbidden mustprogress found")
+                # 1. Zero function-level mustprogress anywhere (only bounded <=256 strip-mined inner loops carry llvm.loop.mustprogress)!
+                self.assertFalse(
+                    re.search(r"^define\b[^\n]*\bmustprogress\b", ir_text, re.MULTILINE),
+                    f"{tag}: forbidden function-level mustprogress found",
+                )
 
                 # 2. Zero ret i64 15 (AOT_DECLINE_SENTINEL) inside any @llvmir_aot_fn_*!
                 mod = vir.parse_ir_text(ir_text)
@@ -766,16 +786,17 @@ class TestM4bIRAndOptUnroll(unittest.TestCase):
                 self.assertIn("v1_pc_0_entry", fn_bs.blocks, tag)
                 self.assertIn("v2_pc_0_entry", fn_bs.blocks, tag)
 
-                # 4. Verify BOTH latches of v1_pc_4_entry share the EXACT SAME !llvm.loop !Lk!
-                latch_mds = []
-                for blk in fn_bs.block_order:
-                    for _, ins in fn_bs.blocks[blk]:
-                        if "label %v1_pc_4_entry" in ins and "!llvm.loop !" in ins:
-                            m_md = re.search(r"!llvm\.loop\s+!(\d+)", ins)
-                            self.assertIsNotNone(m_md, f"{tag}: missing loop md in {ins}")
-                            latch_mds.append(int(m_md.group(1)))
-                self.assertEqual(len(latch_mds), 2, f"{tag}: expected 2 latches with !llvm.loop on v1_pc_4_entry, got {latch_mds}")
-                self.assertEqual(latch_mds[0], latch_mds[1], f"{tag}: latch metadata IDs differ: {latch_mds}")
+                # 4. Verify BOTH latches of v1_pc_4_scalar (and v2_pc_4_entry) share the EXACT SAME !llvm.loop !Lk!
+                for hdr_lbl in ("v1_pc_4_scalar", "v2_pc_4_entry"):
+                    latch_mds = []
+                    for blk in fn_bs.block_order:
+                        for _, ins in fn_bs.blocks[blk]:
+                            if f"label %{hdr_lbl}" in ins and "!llvm.loop !" in ins:
+                                m_md = re.search(r"!llvm\.loop\s+!(\d+)", ins)
+                                self.assertIsNotNone(m_md, f"{tag}: missing loop md in {ins}")
+                                latch_mds.append(int(m_md.group(1)))
+                    self.assertEqual(len(latch_mds), 2, f"{tag}: expected 2 latches with !llvm.loop on {hdr_lbl}, got {latch_mds}")
+                    self.assertEqual(latch_mds[0], latch_mds[1], f"{tag}: latch metadata IDs differ on {hdr_lbl}: {latch_mds}")
 
                 # 5. Verify nested loop only attaches !llvm.loop to INNER header (pc_11_entry), NOT outer (pc_4_entry)!
                 fn_nest = mod.funcs["llvmir_aot_fn_m002_Bench_nested"]
@@ -857,7 +878,7 @@ class TestM4bIRAndOptUnroll(unittest.TestCase):
                 )
                 self.assertEqual(vres.returncode, 0, f"{tag}: opt -passes=verify failed:\n{vres.stderr}")
 
-    @unittest.skipUnless(bool(find_canonical_ll()) and bool(find_opt_bin()), "canonical.ll or opt not built")
+    @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
     def test_opt_actually_unrolls_hinted_loop(self):
         canon_ll = find_canonical_ll()
         opt_bin = find_opt_bin()

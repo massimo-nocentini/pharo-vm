@@ -28,8 +28,10 @@ tests of a few packages pass:
 	        which put the theme and standard fonts back after each test): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
-	        FontsST-Noto-Tests when BATTERIES_FONTS_GROUPS has not NotoTests, and ModernMorphic-Tests when
-	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, and the package is not there;
+	        FontsST-Noto-Tests when BATTERIES_FONTS_GROUPS has not NotoTests, ModernMorphic-Tests when
+	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, and the package is not there, and
+	        LLVM-Compiler-Tests when LLVMCompiler was loaded via opt-in BATTERIES_LLVM (skipped when
+	        BATTERIES_LLVM_GROUPS has neither Tests nor default);
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
 	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite, TreeSitter and Zstd must find their plugins.
@@ -224,6 +226,23 @@ UITheme current class name = #ModernLightTheme
 "(the Zinc adapter is loaded, not installed)"
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
+"(opt-in llvm.st: present only when load.st was given BATTERIES_LLVM)"
+(Smalltalk globals at: #LLVMCompiler ifAbsent: [ nil ]) ifNotNil: [ :llvm |
+	| anon cm elig compiled |
+	#( #LLVMTailRecursionPlugin #LLVMAOTPragmaPlugin #LLVMJitPragmaPlugin #LLVMInlineSelfPlugin
+		#LLVMAOTEligibility #LLVMAOTProfileExporter ) do: [ :name |
+			(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
+	anon := Object newAnonymousSubclass.
+	anon compile: 'smokeSum: n | s | s := 0. 1 to: n do: [ :i | s := s + i ]. ^ s'.
+	cm := anon >> #smokeSum:.
+	elig := llvm aotEligibilityFor: cm.
+	elig isEligible ifFalse: [ problems add: 'LLVMCompiler aotEligibilityFor: pure-Smalltalk helper is not eligible' ].
+	compiled := llvm
+		compile: 'smokeSumTo: n acc: a <llvmTailRecursive> ^ n <= 0 ifTrue: [ a ] ifFalse: [ self smokeSumTo: n - 1 acc: a + n ]'
+		in: Object.
+	(compiled isCompiledMethod and: [ (compiled valueWithReceiver: Object new arguments: #( 10 0 )) = 55 ])
+		ifFalse: [ problems add: 'LLVMCompiler compile:in: did not execute tail-recursive method cleanly' ] ].
+
 "3. the tests"
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
@@ -232,7 +251,9 @@ suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Test
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
-"(the groups of CMark, TreeSitter and MaterialIcons that load.st was given may leave out their tests: the package of tests, and
+(Smalltalk globals includesKey: #LLVMCompiler) ifTrue: [
+	suites := suites , #( 'LLVM-Compiler-Tests' ) ].
+"(the groups of CMark, TreeSitter, MaterialIcons, Fonts, ModernMorphic and opt-in LLVM that load.st was given may leave out their tests: the package of tests, and
  the variable whose groups lack its group)"
 optional := Dictionary new.
 #( #( 'BATTERIES_TREESITTER_GROUPS' 'tests' 'TreeSitter-Tests' )
@@ -240,7 +261,8 @@ optional := Dictionary new.
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsTests' 'MaterialSymbols-Tests' )
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' )
 	#( 'BATTERIES_FONTS_GROUPS' 'NotoTests' 'FontsST-Noto-Tests' )
-	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' ) ) do: [ :each |
+	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' )
+	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Compiler-Tests' ) ) do: [ :each |
 		| groups |
 		groups := (environment at: each first ifAbsent: [ '' ]) substrings: ' '.
 		(groups notEmpty and: [ (groups includes: each second) not and: [ (groups includes: 'default') not ] ])
