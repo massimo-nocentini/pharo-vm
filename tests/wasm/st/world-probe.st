@@ -26,14 +26,15 @@
 	               for the standard fonts default, code, menu and windowTitle, and for
 	               the first item of the menubar (menubar, or null), the family of
 	               the default font (family) and of the code font (codeFamily), the active
-	               set of fonts.st (inUse: 'GoogleSans' in the batteries image, or null),
+	               set of fonts.st (inUse: 'NotoSansFonts' in the batteries image, or null),
 	               and the sets of families of fonts.st that the image has (sets: the names
 	               of the classes, FontsFamilySet allSets; [] without fonts.st)
 	glyphs         whether the font that draws the default font has glyphs for a lambda
-	               and a right arrow (U+03BB and U+2192), which the embedded TrueType
+	               and a horizontal ellipsis (U+03BB and U+2026), which the embedded TrueType
 	               fonts of the image have and its bitmap fonts do not: FreeType answers
 	               its glyph indices (FT_Get_Char_Index), a StrikeFont its table
-	codeGlyphs     the same for the font that draws the code font
+	codeGlyphs     whether the font that draws the code font has glyphs for a lambda
+	               and a right arrow (U+03BB and U+2192)
 	scene          what the last scene asked for opened, or null: {name, request, done, error,
 	               absent, windows}, with request the number of the request, done whether
 	               it ran, error what it raised, absent whether the class it opens is not
@@ -68,7 +69,7 @@ text := [ :morph | morph contents asString ].
 Smalltalk globals
 	at: #WorldProbe
 	put: ([
-		| seq rect point labelled drawing glyphs hasGlyphs scene requests baseline open sceneWindow |
+		| seq rect point labelled drawing uiGlyphs codeGlyphChars hasGlyphs scene requests baseline open sceneWindow |
 		seq := 0.
 		requests := 0.
 		rect := [ :r | { r left. r top. r right. r bottom } collect: [ :n | n rounded ] ].
@@ -84,15 +85,16 @@ Smalltalk globals
 				((font respondsTo: #realFont)
 					 ifTrue: [ font realFont ]
 					 ifFalse: [ font ]) ] ].
-		glyphs := String with: (Character value: 16r3BB) with: (Character value: 16r2192).
-		hasGlyphs := [ :font |
+		uiGlyphs := String with: (Character value: 16r3BB) with: (Character value: 16r2026).
+		codeGlyphChars := String with: (Character value: 16r3BB) with: (Character value: 16r2192).
+		hasGlyphs := [ :font :chars |
 			(font isKindOf: FreeTypeFont)
 				ifTrue: [
 					font face isValid and: [
-						glyphs allSatisfy: [ :character | (font face ffiGetCharIndex: character asInteger) ~= 0 ] ] ]
+						chars allSatisfy: [ :character | (font face ffiGetCharIndex: character asInteger) ~= 0 ] ] ]
 				ifFalse: [
 					(font respondsTo: #hasGlyphOf:) and: [
-						glyphs allSatisfy: [ :character | font hasGlyphOf: character ] ] ] ].
+						chars allSatisfy: [ :character | font hasGlyphOf: character ] ] ] ].
 		"(a scene, in the UI process: name, and the Dictionary that says how it went)"
 		open := [ :name :result |
 			[
@@ -233,8 +235,8 @@ Smalltalk globals
 								  ifNotNil: [ :stamps | stamps isCairoAvailable ]);
 						 at: 'problems' put: mm verify;
 						 yourself ]).
-		state at: 'glyphs' put: (hasGlyphs value: (drawing value: StandardFonts defaultFont)).
-		state at: 'codeGlyphs' put: (hasGlyphs value: (drawing value: StandardFonts codeFont)).
+		state at: 'glyphs' put: (hasGlyphs value: (drawing value: StandardFonts defaultFont) value: uiGlyphs).
+		state at: 'codeGlyphs' put: (hasGlyphs value: (drawing value: StandardFonts codeFont) value: codeGlyphChars).
 		state at: 'scene' put: (scene ifNotNil: [
 				 scene copy
 					 at: 'windows' put: ((World systemWindows reject: [ :window | baseline isNil or: [ baseline includes: window ] ]) asArray
