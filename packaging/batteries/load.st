@@ -23,8 +23,8 @@
 	ContainersEssentials github://massimo-nocentini/Containers-Essentials:master default (Containers-Array2D of pharo-containers too)
 	ContainersCategory   github://massimo-nocentini/Containers-Category:master/src default
 	Delimcc              github://massimo-nocentini/delimcc.st:master            default (FileTree, at the root of the repository)
-	MaterialIcons        github://massimo-nocentini/material-icons.st:master/src SymbolsRoundedSmall SymbolsThemePack SymbolsTests
-	                     SymbolsProtocols SymbolsProtocolsTests,
+	MaterialIcons        github://massimo-nocentini/material-icons.st:master/src SymbolsThemePack SymbolsTests
+	                     SymbolsProtocols SymbolsProtocolsTests (default: UI theme pack + 150 protocol symbols, without full 3944 catalog),
 	                     then MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.
 	FontsST              github://massimo-nocentini/fonts.st:master/src          default (GoogleSans and Tests),
 	                     then GoogleSans useAsDefault.
@@ -42,10 +42,11 @@ CMark comes next: its renderer uses only the Roassal API of the stock images, an
 ContainersEssentials and ContainersCategory, which Delimcc needs, come before it for the same reason as LibPangoCairo:
 BaselineOfContainersEssentials names RoassalMN, VMPluginsPrimitives, LibPangoCairo and LibPoppler by the repositories
 above, which their locks hold (so a BATTERIES_<KEY> repository is the one they get, and Roassal is loaded once, by
-BaselineOfRoassalMN: nothing loads BaselineOfRoassal).  MaterialIcons comes next, with the Material Symbols at 16, 24
-and 32 pixels, their pack of Pharo's icons, the symbols of the common method protocols in the browsers
-(MaterialProtocolSymbols) and their tests (not their 192-pixel masters, nor the Material Icons, nor the filled
-symbols), and the expression after it makes the pack the icons of the UI, every key in gray,
+BaselineOfRoassalMN: nothing loads BaselineOfRoassal).  MaterialIcons comes next, with its pack of Pharo's UI icons
+(375 mapped keys in MaterialSymbolsThemeIconsArt), the 150 symbols of the common method protocols in the browsers
+(MaterialProtocolSymbols + MaterialProtocolSymbolsArt) and their tests — without the full 3944-symbol catalog
+(SymbolsRoundedSmall), their 192-pixel masters, Material Icons Rounded, or the filled symbols — and the expression
+after it makes the pack the icons of the UI, every key in gray,
 the status keys of tests, errors and warnings too (monochrome): the image is saved with it.  FontsST
 comes next, with Google Sans (for the UI) and Google Sans Code (for code) enriched with the glyphs of Noto
 Sans, Noto Sans Mono, Noto Sans Symbols, Noto Sans Math and Noto Sans Symbols 2 that they lack (SIL Open Font License 1.1, their name tables record the change),
@@ -121,7 +122,7 @@ projects := {
 	{ 'CONTAINERSCATEGORY'. 'ContainersCategory'. 'github://massimo-nocentini/Containers-Category:master/src'. #( 'default' ) }.
 	{ 'DELIMCC'. 'Delimcc'. 'github://massimo-nocentini/delimcc.st:master'. #( 'default' ) }.
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
-		#( 'SymbolsRoundedSmall' 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
+		#( 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
 	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'default' ). 'Smalltalk globals at: #GoogleSans ifPresent: [ :fonts | fonts useAsDefault ].' }.
 	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installLight. ModernCairoStamps flushCache ].' } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
