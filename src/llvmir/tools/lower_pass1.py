@@ -2835,6 +2835,7 @@ define internal ghccc i64 @llvmir_jit_thunk_compile(ptr %vm, ptr %ip, ptr %sp, p
 go_jit:
   %p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
   %je = load ptr, ptr %p_je, align 8
+  store ptr null, ptr %p_je, align 8
   %rj = musttail call ghccc i64 %je(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
   ret i64 %rj
 go_p1:
@@ -2853,6 +2854,7 @@ define internal ghccc i64 @llvmir_jit_thunk_compile_block(ptr %vm, ptr %ip, ptr 
 go_jit:
   %p_je = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
   %je = load ptr, ptr %p_je, align 8
+  store ptr null, ptr %p_je, align 8
   %rj = musttail call ghccc i64 %je(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
   ret i64 %rj
 go_p1:
@@ -2890,11 +2892,13 @@ define dso_local ghccc i64 @llvmir_jit_prim_fallback_slow_dispatch(ptr %vm, ptr 
 m_jit_s0:
   %p_je0 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
   %je0 = load ptr, ptr %p_je0, align 8
+  store ptr null, ptr %p_je0, align 8
   %rj0 = musttail call ghccc i64 %je0(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)
   ret i64 %rj0
 m_jit_s1:
   %p_je1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}
   %je1 = load ptr, ptr %p_je1, align 8
+  store ptr null, ptr %p_je1, align 8
   %p_t1 = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}
   %nt1 = load i64, ptr %p_t1, align 8
   %rj1 = musttail call ghccc i64 %je1(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %nt1, i64 %nm)
@@ -3066,6 +3070,7 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
             "  %has_je = icmp ne ptr %je, null\n"
             "  br i1 %has_je, label %go_jit, label %go_p1, !prof !0\n"
             "go_jit:\n"
+            "  store ptr null, ptr %p_je, align 8\n"
             + tos_ir +
             f"  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 {tos_arg}, i64 %nm)\n"
             "  ret i64 %rj\n"
@@ -3091,6 +3096,7 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
         "ret_jit0:\n"
         f"  %p_je_am = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}\n"
         "  %je_am = load ptr, ptr %p_je_am, align 8\n"
+        "  store ptr null, ptr %p_je_am, align 8\n"
         "  %rjam = musttail call ghccc i64 %je_am(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 0, i64 %nm)\n"
         "  ret i64 %rjam\n"
     )
@@ -3116,6 +3122,7 @@ def transform_shared_runtime_for_jit(ir: str) -> str:
         "  %has_je = icmp ne ptr %je, null\n"
         "  br i1 %has_je, label %go_jit, label %go_p1\n"
         "go_jit:\n"
+        "  store ptr null, ptr %p_je, align 8\n"
         f"  %p_ot = getelementptr inbounds i8, ptr %vm, i64 {OFF_OUT_TOS}\n"
         "  %ot = load i64, ptr %p_ot, align 8\n"
         "  %rj = musttail call ghccc i64 %je(ptr %vm, ptr %nip, ptr %nsp, ptr %nfp, i64 %ot, i64 %nm)\n"
@@ -5982,12 +5989,18 @@ bail_p1:
   %ofn = load ptr, ptr %oslot, align 8
   %or = musttail call ghccc i64 %ofn(ptr %vm, ptr %oip, ptr %osp, ptr %ofp, i64 0, i64 %om)
   ret i64 %or"""
+    entry_clear = (
+        f"  %p_cje = getelementptr inbounds i8, ptr %vm, i64 {OFF_JIT_OUTENT}\n"
+        "  store ptr null, ptr %p_cje, align 8\n"
+        if jit
+        else ""
+    )
     return f"""
 ; Pass 3 Offline Whole-Method AOT Entry-0 Runner (invokes ccc @aot_fn, pops frame on fast return,
 ; or reloads State 0 from LLVMIRHotState on tag-7 bailout).
 define dso_local ghccc i64 @llvmir_aot_exec_e0(ptr %vm, ptr %aot_fn, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
 entry:
-  %dpc = trunc i64 %tos to i32
+{entry_clear}  %dpc = trunc i64 %tos to i32
   %ares = call i64 %aot_fn(ptr %vm, ptr %sp, ptr %fp, i64 %method, i32 %dpc)
   %is_bail = icmp eq i64 %ares, 7
   br i1 %is_bail, label %bail, label %ret_ok, !prof !1
@@ -6357,6 +6370,7 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
                 f"  ldr x25, [x20, #{OFF_OUT_METHOD}]",
                 f"  ldr x24, [x20, #{OFF_OUT_TOS}]",
                 f"  ldr x16, [x20, #{OFF_JIT_OUTENT}]",
+                f"  str xzr, [x20, #{OFF_JIT_OUTENT}]",
                 "  ldp x29, x30, [sp], #16",
                 "  br x16",
                 f"{'L' if is_darwin else '.L'}pm_slow:",
@@ -6481,6 +6495,7 @@ define dso_local i64 @llvmir_trampoline_run(ptr %vm, ptr %ip, ptr %sp, ptr %fp, 
                 f"  movq {OFF_OUT_METHOD}(%r13), %rsi",
                 f"  movq {OFF_OUT_TOS}(%r13), %r14",
                 f"  movq {OFF_JIT_OUTENT}(%r13), %rax",
+                f"  movq $0, {OFF_JIT_OUTENT}(%r13)",
                 "  movq %r15, %rsp",
                 "  popq %r15",
                 "  jmpq *%rax",

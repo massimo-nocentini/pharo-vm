@@ -342,9 +342,11 @@ def decode_and_validate_sistav1(bc: List[int], num_temps: int) -> Tuple[bool, st
             if op in (235, 249):
                 return False, f"extA on op {op}"
         if has_ext_b:
-            # Allow extB on 232 (pushInt), 237 (jump), 238 (jumpTrue), 239 (jumpFalse), 240/243 (ivar store)
-            if op not in (232, 237, 238, 239):
+            # Allow extB on 232 (pushInt), 234 (extSend, extB in 0..31), 237 (jump), 238 (jumpTrue), 239 (jumpFalse)
+            if op not in (232, 234, 237, 238, 239):
                 return False, f"extB on op {op}"
+            if op == 234 and not (0 <= ext_b <= 31):
+                return False, f"extB ({ext_b}) out of range 0..31 on op 234"
 
         insns[start_pc] = (op, blen, f"{ext_a}:{ext_b}:{int(has_ext_a)}:{int(has_ext_b)}", start_pc + blen, raw_args)
         pc = start_pc + blen
@@ -434,6 +436,8 @@ def decode_and_validate_sistav1(bc: List[int], num_temps: int) -> Tuple[bool, st
         elif op in (234, 235):
             if int(heb_s) and ext_b < 0:
                 return False, f"negative extB ({ext_b}) on ext send {op}"
+            if op == 234 and int(heb_s) and ext_b > 31:
+                return False, f"extB ({ext_b}) > 31 on ext send 234"
             if op == 235 and int(heb_s) and ext_b >= 64:
                 return False, f"directedSuperclassSend (extB={ext_b}) unsupported"
             b = rargs[0]

@@ -3074,6 +3074,7 @@ llvmir_rt_aot_tierup_jit(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *a
     st->out_sp      = sp2;
     st->out_fp      = new_fp;
     st->out_method  = callee_m;
+    st->out_tos     = 0;
     st->jitOutEntry = jm->code;
     return 0;
 }

@@ -918,5 +918,232 @@ class TestM4bIRAndOptUnroll(unittest.TestCase):
             )
 
 
+class TestM6ExtSendWithExtB(unittest.TestCase):
+    # Method: ^ self m8: a1 b: a2 c: a3 d: a4 e: a5 f: a6 g: a7 h: a8
+    # args: 8 (temps 0..7); pushes self (76) + temps 0..7 (64..71), extB=1 (225, 1), extSend lit=0 nargs_lo=0 (234, 0), returnTop (92)
+    EXT_SEND_8_BC = [
+        76, 64, 65, 66, 67, 68, 69, 70, 71,
+        225, 1, 234, (0 << 3) | 0,
+        92,
+    ]
+    # Method: ^ self m10: a1 ... j: a10  (nargs = 10 = (1 << 3) + 2, litIdx = 1)
+    EXT_SEND_10_BC = [
+        76, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
+        225, 1, 234, (1 << 3) | 2,
+        92,
+    ]
+    # Combined extA=1 + extB=1 on op 234: litIdx = 2 + (1 << 5) = 34, nargs = 2 + (1 << 3) = 10
+    EXT_SEND_10_EXTA_BC = [
+        76, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
+        224, 1, 225, 1, 234, (2 << 3) | 2,
+        92,
+    ]
+
+    def test_decode_and_validate_ext_send_ext_b(self):
+        ok8, msg8 = eap.decode_and_validate_sistav1(self.EXT_SEND_8_BC, 8)
+        self.assertTrue(ok8, f"8-arg extSend should be valid, got: {msg8}")
+
+        ok10, msg10 = eap.decode_and_validate_sistav1(self.EXT_SEND_10_BC, 10)
+        self.assertTrue(ok10, f"10-arg extSend should be valid, got: {msg10}")
+
+        ok10a, msg10a = eap.decode_and_validate_sistav1(self.EXT_SEND_10_EXTA_BC, 10)
+        self.assertTrue(ok10a, f"10-arg extA+extB extSend should be valid, got: {msg10a}")
+
+        # Negative extB (-1 = 255 signed) on op 234 MUST be rejected
+        neg_bc = [76, 64, 225, 255, 234, 0, 92]
+        ok_neg, msg_neg = eap.decode_and_validate_sistav1(neg_bc, 1)
+        self.assertFalse(ok_neg)
+        self.assertIn("out of range", msg_neg)
+        insns_neg, by_pc_neg = lp3.decode_method_bytecodes(neg_bc)
+        with self.assertRaises(ValueError):
+            lp3.compute_stack_depths(insns_neg, by_pc_neg, len(neg_bc))
+
+        # extB = 32 (> 31, would overflow 8-bit nargs field in meta) MUST be rejected
+        big_bc = [76, 64, 225, 32, 234, 0, 92]
+        ok_big, msg_big = eap.decode_and_validate_sistav1(big_bc, 1)
+        self.assertFalse(ok_big)
+        self.assertIn("out of range", msg_big)
+        insns_big, by_pc_big = lp3.decode_method_bytecodes(big_bc)
+        with self.assertRaises(ValueError):
+            lp3.compute_stack_depths(insns_big, by_pc_big, len(big_bc))
+
+        # Stack depths match expected: 8-arg -> peak 9, 10-arg -> peak 11
+        insns8, by_pc8 = lp3.decode_method_bytecodes(self.EXT_SEND_8_BC)
+        depths8, max_d8 = lp3.compute_stack_depths(insns8, by_pc8, len(self.EXT_SEND_8_BC))
+        self.assertEqual(depths8[9], 9)
+        self.assertEqual(depths8[13], 1)
+        self.assertEqual(max_d8, 9)
+
+        insns10, by_pc10 = lp3.decode_method_bytecodes(self.EXT_SEND_10_BC)
+        depths10, max_d10 = lp3.compute_stack_depths(insns10, by_pc10, len(self.EXT_SEND_10_BC))
+        self.assertEqual(depths10[11], 11)
+        self.assertEqual(depths10[15], 1)
+        self.assertEqual(max_d10, 11)
+
+    @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
+    def test_ext_send_ext_b_ir_golden_and_verify(self):
+        canon_ll = find_canonical_ll()
+        opt_bin = find_opt_bin()
+        with tempfile.TemporaryDirectory() as td:
+            prof = {
+                "format_version": 1,
+                "methods": [
+                    make_entry("ExtSendBench>>#send8:", self.EXT_SEND_8_BC, 8, 8, num_lits=4, id="m000_ExtSendBench_send8"),
+                    make_entry("ExtSendBench>>#send10:", self.EXT_SEND_10_BC, 10, 10, num_lits=4, id="m001_ExtSendBench_send10"),
+                    make_entry("ExtSendBench>>#send10ExtA:", self.EXT_SEND_10_EXTA_BC, 10, 10, num_lits=40, id="m002_ExtSendBench_send10ExtA"),
+                    make_entry("ExtSendBench>>#smiSum:", SMI_SUM_BC, 1, 3, id="m003_ExtSendBench_smiSum"),
+                ],
+            }
+            prof_path = os.path.join(td, "ext_send_profile.json")
+            with open(prof_path, "w", encoding="utf-8") as f:
+                json.dump(prof, f)
+
+            for target, target_os, addr32, with_jit in [
+                ("x86_64", "linux", False, True),
+                ("aarch64", "linux", False, False),
+                ("wasm64", "emscripten", True, False),
+            ]:
+                tag = f"{target}_{'jit' if with_jit else 'nojit'}"
+                ir_text = lp3.generate_aot_ir(
+                    canon_ll,
+                    prof_path,
+                    target=target,
+                    target_os=target_os,
+                    address32=addr32,
+                    with_jit=with_jit,
+                )
+                mod = vir.parse_ir_text(ir_text)
+
+                # Verify meta = zext(%depth) | (8 << 8 = 2048) for 8-arg extSend
+                fn8 = mod.funcs["llvmir_aot_fn_m000_ExtSendBench_send8"]
+                ir8 = "\n".join(ins for b in fn8.block_order for _, ins in fn8.blocks[b])
+                self.assertRegex(ir8, r"or i64 %\S+, 2048\b", f"{tag}: expected meta or 2048 for 8-arg extSend")
+                self.assertIn("@llvmir_aot_send_tag(", ir8, tag)
+
+                # Verify meta = zext(%depth) | (10 << 8 = 2560) for 10-arg extSend
+                fn10 = mod.funcs["llvmir_aot_fn_m001_ExtSendBench_send10"]
+                ir10 = "\n".join(ins for b in fn10.block_order for _, ins in fn10.blocks[b])
+                self.assertRegex(ir10, r"or i64 %\S+, 2560\b", f"{tag}: expected meta or 2560 for 10-arg extSend")
+                self.assertIn("@llvmir_aot_send_tag(", ir10, tag)
+
+                # Verify combined extA=1 + extB=1: literal offset 16 + 34*8 = 288 and meta or 2560
+                fn10a = mod.funcs["llvmir_aot_fn_m002_ExtSendBench_send10ExtA"]
+                ir10a = "\n".join(ins for b in fn10a.block_order for _, ins in fn10a.blocks[b])
+                self.assertRegex(ir10a, r"or i64 %\S+, 2560\b", f"{tag}: expected meta or 2560 for extA+extB extSend")
+                self.assertIn("288", ir10a, f"{tag}: expected literal byte offset 288 (litIdx=34) for extA=1 extSend")
+
+                # Verify with verify_ir --mode pass3-aot
+                errs, _ = vir.verify_pass3_aot(mod, target, canon_ll)
+                self.assertEqual(errs, [], f"{tag}: verify_pass3_aot failed: {errs}")
+
+                # Verify with LLVM opt -passes=verify
+                ll_path = os.path.join(td, f"ext_send_{tag}.ll")
+                with open(ll_path, "w", encoding="utf-8") as f:
+                    f.write(ir_text)
+                vres = subprocess.run(
+                    [opt_bin, "-passes=verify", "-disable-output", ll_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(vres.returncode, 0, f"{tag}: opt -passes=verify failed:\n{vres.stderr}")
+
+                # M6 hybrid regression: Entry-0 stubs must always pass i64 0 (never %tos)
+                if with_jit:
+                    e0_fn = mod.funcs["llvmir_aot_e0_m000_ExtSendBench_send8"]
+                    e0_ir = "\n".join(ins for b in e0_fn.block_order for _, ins in e0_fn.blocks[b])
+                    self.assertIn(
+                        "@llvmir_aot_exec_e0(ptr %vm, ptr @llvmir_aot_fn_m000_ExtSendBench_send8, ptr %sp, ptr %fp, i64 0, i64 %method)",
+                        e0_ir,
+                        tag,
+                    )
+
+    @unittest.skipUnless(bool(CANONICAL_LL), "canonical.ll not built")
+    def test_hybrid_jit_out_entry_cleared_and_aot_e0_zero_dpc(self):
+        """Regression for Hybrid JIT+AOT stale jitOutEntry across AOT bailouts."""
+        import lower_pass1 as lp1
+
+        canon_ll = find_canonical_ll()
+        p1_ir = lp1.generate_pass1_ir(canon_ll, jit=True, arch="x86_64", target_os="linux", aot=True)
+        mod = vir.parse_ir_text(p1_ir)
+
+        # @llvmir_aot_exec_e0(_impl) must clear OFF_JIT_OUTENT on entry before calling %aot_fn
+        e0_exec = mod.funcs.get("llvmir_aot_exec_e0_impl") or mod.funcs["llvmir_aot_exec_e0"]
+        entry_insns = [ins for _, ins in e0_exec.blocks["entry"]]
+        self.assertTrue(
+            any("store ptr null, ptr %p_cje" in ins for ins in entry_insns),
+            "llvmir_aot_exec_e0 entry must clear st->jitOutEntry",
+        )
+        # Every Pass 1 thunk consuming OFF_JIT_OUTENT must clear it to null
+        for fn_name in (
+            "llvmir_jit_thunk_compile",
+            "llvmir_jit_thunk_compile_block",
+            "llvmir_jit_prim_fallback_slow_dispatch",
+            "llvmir_thunk_arith_mixed_s0",
+            "llvmir_thunk_call_prim",
+        ):
+            fn = mod.funcs.get(fn_name + "_impl") or mod.funcs[fn_name]
+            all_ins = "\n".join(ins for b in fn.block_order for _, ins in fn.blocks[b])
+            self.assertIn("store ptr null, ptr %p_je", all_ins, f"{fn_name} must clear jitOutEntry")
+        # x86-64 mode-5 asm wrapper must also clear OFF_JIT_OUTENT
+        self.assertIn(f"movq $0, {lp1.OFF_JIT_OUTENT}(%r13)", p1_ir)
+        # AArch64 mode-5 asm wrapper must also clear OFF_JIT_OUTENT (and entry clear in _impl)
+        p1_arm64 = lp1.generate_pass1_ir(canon_ll, jit=True, arch="aarch64", target_os="linux", aot=True)
+        self.assertIn(f"str xzr, [x20, #{lp1.OFF_JIT_OUTENT}]", p1_arm64)
+        mod_arm64 = vir.parse_ir_text(p1_arm64)
+        e0_arm64 = mod_arm64.funcs.get("llvmir_aot_exec_e0_impl") or mod_arm64.funcs["llvmir_aot_exec_e0"]
+        self.assertTrue(
+            any("store ptr null, ptr %p_cje" in ins for _, ins in e0_arm64.blocks["entry"]),
+            "AArch64 llvmir_aot_exec_e0_impl entry must clear st->jitOutEntry",
+        )
+
+    @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
+    def test_push_new_array_pop_into_array_stack_depth(self):
+        """Regression for op 231 (pushNewArrayWith: popIntoArray > 127) merge-block stack depth.
+
+        When n_arr > 127 (e.g. `{ a. b }` -> [64, 65, 231, 130, 92]), the dead n_arr <= 127
+        branch skips vm_stack_drop_dyn and reaches the merge block earlier in BFS; the lowered
+        IR must store the newly allocated Array into %stk.0 (not %stk.2) so `returnTop` reads
+        the Array rather than the stale first element!
+        """
+        canon_ll = find_canonical_ll()
+        opt_bin = find_opt_bin()
+        # Method: `pair: a with: b ^ { a. b }` -> pushTemp0, pushTemp1, pushNewArray(pop=1,n=2), returnTop
+        pair_bc = [64, 65, 231, 130, 92]
+        with tempfile.TemporaryDirectory() as td:
+            prof = {
+                "format_version": 1,
+                "methods": [
+                    make_entry("ArrayPairBench>>#pair:with:", pair_bc, 2, 2, num_lits=2, id="m000_ArrayPairBench_pair_with"),
+                ],
+            }
+            prof_path = os.path.join(td, "pair_profile.json")
+            with open(prof_path, "w", encoding="utf-8") as f:
+                json.dump(prof, f)
+            ir_text = lp3.generate_aot_ir(canon_ll, prof_path, target="x86_64", target_os="linux", address32=False, with_jit=True)
+            mod = vir.parse_ir_text(ir_text)
+            fn = mod.funcs["llvmir_aot_fn_m000_ArrayPairBench_pair_with"]
+            ret_insns = "\n".join(ins for _, ins in fn.blocks["pc_4_b_0"])
+            self.assertIn("load i64, ptr %stk.0", ret_insns)
+            # Find the merge block of pc_2 (op 231) that stores the newly allocated array
+            pc2_stores = [
+                ins
+                for b in fn.block_order
+                if b.startswith("pc_2_b_")
+                for _, ins in fn.blocks[b]
+                if "store i64 %pc_2_" in ins and ", ptr %stk." in ins
+            ]
+            self.assertTrue(pc2_stores, "Expected store of new array into %stk slot")
+            self.assertTrue(
+                all(", ptr %stk.0," in s for s in pc2_stores),
+                f"Expected op 231 popIntoArray=130 to store into %stk.0, got: {pc2_stores}",
+            )
+            ll_path = os.path.join(td, "pair.ll")
+            with open(ll_path, "w", encoding="utf-8") as f:
+                f.write(ir_text)
+            vres = subprocess.run([opt_bin, "-passes=verify", "-disable-output", ll_path], capture_output=True, text=True, check=False)
+            self.assertEqual(vres.returncode, 0, vres.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

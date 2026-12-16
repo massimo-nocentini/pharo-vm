@@ -406,10 +406,14 @@ def compute_stack_depths(
         elif op in (234, 235):
             if ins.has_ext_b and ins.ext_b < 0:
                 raise ValueError(f"Negative extB ({ins.ext_b}) on ext send op {op} at pc {cur}")
+            if op == 234 and ins.has_ext_b and ins.ext_b > 31:
+                raise ValueError(f"extB ({ins.ext_b}) out of range 0..31 on ext send op 234 at pc {cur}")
             if op == 235 and ins.has_ext_b and ins.ext_b >= 64:
                 raise ValueError(f"Unsupported directedSuperclassSend (extB={ins.ext_b}) at pc {cur}")
             b = ins.raw_bytes[-1]
             na = (b & 7) + ((ins.ext_b << 3) if ins.has_ext_b else 0)
+            if d < na + 1:
+                raise ValueError(f"Stack underflow on ext send op {op} (depth={d}, nargs={na}) at pc {cur}")
             d_out = d - na
             succs = [ins.next_pc]
         elif op in (243, 245, 252):
@@ -8743,7 +8747,21 @@ def lower_method_aot(
                         if s not in block_in_depth:
                             block_in_depth[s] = cur_d
                             block_flushed_depth[s] = cur_fl
-                        q.append(s)
+                            q.append(s)
+                        elif op == 231 and ins.raw_bytes[-1] > 127 and cur_d < block_in_depth[s]:
+                            # For op 231 (pushNewArrayWith:) with popIntoArray (bit 7 = 1),
+                            # the dead n_arr <= 127 branch skips vm_stack_drop_dyn and reaches
+                            # the merge block earlier in BFS with un-dropped depth; overwrite
+                            # with the live post-drop depth and re-propagate.
+                            block_in_depth[s] = cur_d
+                            block_flushed_depth[s] = cur_fl
+                            reachable_cf.discard(s)
+                            q.append(s)
+                        elif block_in_depth[s] != cur_d and not (op == 231 and ins.raw_bytes[-1] > 127):
+                            raise ValueError(
+                                f"Conflicting intra-bytecode merge stack depth in {m['name']} "
+                                f"op={op} block={s}: existing={block_in_depth[s]} vs incoming={cur_d}"
+                            )
 
             out.append(f"  br label %{prefix}b_{entry_lbl}")
 
@@ -9321,7 +9339,7 @@ def lower_method_aot(
         cc = "ghccc" if target == "x86_64" else "preserve_nonecc"
         out.append(f"""
 define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
-  %r = musttail call {cc} i64 @llvmir_aot_exec_e0(ptr %vm, ptr @llvmir_aot_fn_{mid}, ptr %sp, ptr %fp, i64 %tos, i64 %method)
+  %r = musttail call {cc} i64 @llvmir_aot_exec_e0(ptr %vm, ptr @llvmir_aot_fn_{mid}, ptr %sp, ptr %fp, i64 0, i64 %method)
   ret i64 %r
 }}""")
 

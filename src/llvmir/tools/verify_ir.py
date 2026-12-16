@@ -1533,6 +1533,25 @@ def verify_pass3_aot(
     if events_calls_checked == 0:
         errors.append("Expected > 0 `@llvmir_rt_aot_events` call sites checked, found 0")
 
+    # 4b. Verify every @llvmir_aot_e0_* Entry-0 stub passes i64 0 (never %tos!) as dpc to @llvmir_aot_exec_e0
+    e0_stubs_checked = 0
+    for fn in mod.funcs.values():
+        if not fn.name.startswith("llvmir_aot_e0_"):
+            continue
+        e0_stubs_checked += 1
+        found_zero_dpc = False
+        for blk in fn.block_order:
+            for lineno, ins in fn.blocks[blk]:
+                if "@llvmir_aot_exec_e0(" in ins:
+                    if re.search(r",\s*i64\s+0,\s*i64\s+%method\)", ins):
+                        found_zero_dpc = True
+                    else:
+                        errors.append(
+                            f"L{lineno} (@{fn.name}): Entry-0 stub must pass `i64 0` (not %tos) to @llvmir_aot_exec_e0: {ins}"
+                        )
+        if not found_zero_dpc:
+            errors.append(f"L{fn.line_no} (@{fn.name}): Entry-0 stub missing `i64 0` @llvmir_aot_exec_e0 call")
+
     # 5. Verify AOT table size <= 512
     aot_table_n = None
     if "llvmir_aot_table" in mod.globals_raw:
