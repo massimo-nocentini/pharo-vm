@@ -5241,7 +5241,8 @@ def lower_method_aot(
 
     tg = TempGen(f"a_{mid}_")
     out: List[str] = []
-    out.append(f"; AOT method: {m['name']} (bc_len={bc_len}, args={num_args}, temps={num_temps}, osr={osr_pcs})")
+    safe_name = str(m["name"]).replace("\r", " ").replace("\n", " ")
+    out.append(f"; AOT method: {safe_name} (bc_len={bc_len}, args={num_args}, temps={num_temps}, osr={osr_pcs})")
     out.append(
         f"define internal i64 @llvmir_aot_fn_{mid}(ptr noalias %vm, ptr %sp_in, ptr %fp_in, i64 %method_in, i32 %depth_pc){nw} {{"
     )
@@ -6263,12 +6264,20 @@ def generate_aot_ir(
 ) -> str:
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_ll)
     profile = json.load(open(profile_json, "r", encoding="utf-8"))
-    methods = profile["methods"]
+    is_wasm = target == "wasm64"
+    active_target = "wasm" if is_wasm else "native"
+    raw_methods = profile["methods"]
+    methods = []
+    for m in raw_methods:
+        m_tgt = m.get("aot_target", "all")
+        if m_tgt not in ("all", "native", "wasm"):
+            raise ValueError(f"Invalid aot_target {m_tgt!r} for method {m.get('name')}")
+        if m_tgt in ("all", active_target):
+            methods.append(m)
     if len(methods) > 512:
         raise ValueError(
-            f"AOT profile has {len(methods)} methods (limit is 512 for 1024-slot g_aot_htab and 12-bit aidx)"
+            f"AOT profile has {len(methods)} methods for {active_target} (limit is 512 for 1024-slot g_aot_htab and 12-bit aidx)"
         )
-    is_wasm = target == "wasm64"
     if debug_info and is_wasm:
         raise ValueError("--debug-info is native-only (use -DWASM_LLVM_IR_NAMES=ON for WebAssembly)")
     nw = "" if is_wasm else " nounwind"

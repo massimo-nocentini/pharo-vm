@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # Curated hot method list: (ClassName, isClassSide, Selector)
 # Covers:
@@ -485,40 +485,178 @@ def decode_and_validate_sistav1(bc: List[int], num_temps: int) -> Tuple[bool, st
     return True, "ok"
 
 
-def extract_from_image(vm_path: str, image_path: str, img_tag: str) -> List[dict]:
+def _target_matches(declared: str, requested: str) -> bool:
+    if requested == "all":
+        return True
+    return declared == "all" or declared == requested
+
+
+def _merge_targets(existing: str, incoming: str) -> str:
+    if existing == incoming:
+        return existing
+    return "all"
+
+
+def _validate_and_normalize_entry(it: dict) -> Tuple[Optional[dict], Optional[str]]:
+    """Validate a profile JSON entry against its header_oop and bytecodes, returning a normalized copy."""
+    try:
+        raw_hd = it["header_oop"]
+        header_oop = int(raw_hd, 16) if isinstance(raw_hd, str) else int(raw_hd)
+        bc = [int(b) for b in it["bytecodes"]]
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, f"malformed header_oop/bytecodes: {exc}"
+
+    if header_oop < 0 or header_oop > 0xFFFFFFFFFFFFFFFF:
+        return None, f"header_oop out of u64 range: {header_oop:#x}"
+    if (header_oop & 7) != 1:
+        return None, f"header_oop missing Spur64 SmallInteger tag: {header_oop:#x}"
+    if (header_oop >> 63) != 1:
+        return None, "header_oop signFlag != 1 (not SistaV1)"
+    if (header_oop & 0x80000) != 0:
+        return None, "header_oop has primitive bit set"
+    if any(b < 0 or b > 255 for b in bc):
+        return None, "bytecode value outside 0..255"
+
+    exp_args = (header_oop >> 27) & 0xF
+    exp_temps = (header_oop >> 21) & 0x3F
+    exp_lits = (header_oop >> 3) & 0x7FFF
+    exp_bc_start = (header_oop & 0x3FFF8) + 16
+    exp_bc_len = len(bc)
+    exp_hash = f"0x{fnv1a_64(header_oop, bc):016x}"
+    exp_hd_hex = f"0x{header_oop:016x}"
+
+    for field, expected in (
+        ("num_args", exp_args),
+        ("num_temps", exp_temps),
+        ("num_literals", exp_lits),
+        ("bc_start", exp_bc_start),
+        ("bc_len", exp_bc_len),
+    ):
+        if field in it and int(it[field]) != expected:
+            return None, f"{field} mismatch: got {it[field]}, expected {expected} from header_oop"
+    if "fnv1a_64" in it:
+        try:
+            got_hash_int = int(str(it["fnv1a_64"]), 16)
+        except ValueError:
+            return None, f"invalid fnv1a_64: {it['fnv1a_64']!r}"
+        if f"0x{got_hash_int:016x}" != exp_hash:
+            return None, f"fnv1a_64 mismatch: got {it['fnv1a_64']}, expected {exp_hash}"
+
+    aot_target = it.get("aot_target", "all")
+    if aot_target not in ("all", "native", "wasm"):
+        return None, f"invalid aot_target: {aot_target!r}"
+
+    ok, reason = decode_and_validate_sistav1(bc, exp_temps)
+    if not ok:
+        return None, reason
+
+    norm = dict(it)
+    norm["header_oop"] = exp_hd_hex
+    norm["num_args"] = exp_args
+    norm["num_temps"] = exp_temps
+    norm["num_literals"] = exp_lits
+    norm["bc_start"] = exp_bc_start
+    norm["bc_len"] = exp_bc_len
+    norm["fnv1a_64"] = exp_hash
+    norm["bytecodes"] = bc
+    if aot_target == "all":
+        norm.pop("aot_target", None)
+    else:
+        norm["aot_target"] = aot_target
+    return norm, None
+
+
+def extract_from_image(
+    vm_path: str,
+    image_path: str,
+    img_tag: str,
+    include_curated: bool = True,
+    include_pragmas: bool = True,
+    target_filter: str = "all",
+) -> List[dict]:
     lines_st = [
-        "| specs out |",
-        "specs := {",
-    ]
-    for cls_name, is_meta, sel in CURATED_METHODS:
-        sel_esc = sel.replace("'", "''")
-        meta_str = "true" if is_meta else "false"
-        lines_st.append(f"  {{ '{cls_name}'. {meta_str}. '{sel_esc}' }}.")
-    lines_st.extend([
-        "}.",
+        "| out specs seen emitMethod pragmaMethods tab |",
+        "tab := Character tab.",
         "out := WriteStream on: String new.",
-        "specs do: [ :sp |",
-        "  | cls m |",
-        "  cls := Smalltalk at: sp first asSymbol ifAbsent: [ nil ].",
-        "  cls ifNotNil: [",
-        "    sp second ifTrue: [ cls := cls class ].",
-        "    m := cls compiledMethodAt: sp third asSymbol ifAbsent: [ nil ].",
-        "    (m notNil and: [ m primitive = 0 ]) ifTrue: [",
-        "      out nextPutAll: 'AOTM|';",
-        "        nextPutAll: sp first; nextPut: $|;",
-        "        nextPutAll: (sp second ifTrue: ['1'] ifFalse: ['0']); nextPut: $|;",
-        "        nextPutAll: sp third; nextPut: $|;",
-        "        nextPutAll: m header asString; nextPut: $|;",
-        "        nextPutAll: m numArgs asString; nextPut: $|;",
-        "        nextPutAll: m numTemps asString; nextPut: $|;",
-        "        nextPutAll: m numLiterals asString; nextPut: $|;",
-        "        nextPutAll: m initialPC asString; nextPut: $|;",
-        "        nextPutAll: m endPC asString; nextPut: $|;",
-        "        nextPutAll: m basicSize asString; nextPut: $|.",
-        "      m initialPC to: m endPC do: [ :i |",
-        "        i > m initialPC ifTrue: [ out nextPut: $, ].",
-        "        out nextPutAll: (m at: i) asString ].",
-        "      out lf ] ] ].",
+        "seen := IdentitySet new.",
+        "emitMethod := [ :cls :m :aotTarget |",
+        "  (m notNil and: [ (seen includes: m) not ]) ifTrue: [",
+        "    m primitive = 0",
+        "      ifTrue: [",
+        "        | isMeta clsName |",
+        "        seen add: m.",
+        "        isMeta := cls isMeta.",
+        "        clsName := cls instanceSide name asString.",
+        "        out nextPutAll: 'AOTM'; nextPut: tab;",
+        "          nextPutAll: clsName; nextPut: tab;",
+        "          nextPutAll: (isMeta ifTrue: ['1'] ifFalse: ['0']); nextPut: tab;",
+        "          nextPutAll: m selector asString; nextPut: tab;",
+        "          nextPutAll: m header asString; nextPut: tab;",
+        "          nextPutAll: m numArgs asString; nextPut: tab;",
+        "          nextPutAll: m numTemps asString; nextPut: tab;",
+        "          nextPutAll: m numLiterals asString; nextPut: tab;",
+        "          nextPutAll: m initialPC asString; nextPut: tab;",
+        "          nextPutAll: m endPC asString; nextPut: tab;",
+        "          nextPutAll: m basicSize asString; nextPut: tab.",
+        "        m initialPC to: m endPC do: [ :i |",
+        "          i > m initialPC ifTrue: [ out nextPut: $, ].",
+        "          out nextPutAll: (m at: i) asString ].",
+        "        out nextPut: tab; nextPutAll: aotTarget; lf ]",
+        "      ifFalse: [",
+        "        out nextPutAll: 'AOTS'; nextPut: tab;",
+        "          nextPutAll: cls name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
+        "          nextPutAll: 'primitive '; nextPutAll: m primitive asString; lf ] ] ].",
+    ]
+    if include_curated:
+        lines_st.append("specs := {")
+        for cls_name, is_meta, sel in CURATED_METHODS:
+            sel_esc = sel.replace("'", "''")
+            meta_str = "true" if is_meta else "false"
+            lines_st.append(f"  {{ '{cls_name}'. {meta_str}. '{sel_esc}' }}.")
+        lines_st.extend([
+            "}.",
+            "specs do: [ :sp |",
+            "  | cls m |",
+            "  cls := Smalltalk at: sp first asSymbol ifAbsent: [ nil ].",
+            "  cls ifNotNil: [",
+            "    sp second ifTrue: [ cls := cls class ].",
+            "    m := cls compiledMethodAt: sp third asSymbol ifAbsent: [ nil ].",
+            "    (m notNil and: [ m primitive = 0 ]) ifTrue: [",
+            "      emitMethod value: cls value: m value: 'all' ] ] ].",
+            "Stdio stdout nextPutAll: out contents; flush.",
+            "out := WriteStream on: String new.",
+        ])
+    if include_pragmas:
+        lines_st.extend([
+            "pragmaMethods := OrderedCollection new.",
+            "Smalltalk globals allClassesAndTraits do: [ :ct |",
+            "  [ { ct. ct classSide } do: [ :beh |",
+            "    beh localMethods do: [ :m |",
+            "      | ps |",
+            "      ps := m pragmas select: [ :p | p selector == #llvmAot or: [ p selector == #llvmAot: ] ].",
+            "      ps notEmpty ifTrue: [",
+            "        ps size > 1",
+            "          ifTrue: [",
+            "            out nextPutAll: 'AOTS'; nextPut: tab;",
+            "              nextPutAll: beh name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
+            "              nextPutAll: 'duplicate <llvmAot> pragma'; lf ]",
+            "          ifFalse: [",
+            "            | p tgt |",
+            "            p := ps first.",
+            "            tgt := p selector == #llvmAot ifTrue: [ #all ] ifFalse: [ p arguments first ].",
+            "            (#( #all #native #wasm ) includes: tgt)",
+            "              ifTrue: [ pragmaMethods add: { beh. m. tgt asString } ]",
+            "              ifFalse: [",
+            "                out nextPutAll: 'AOTS'; nextPut: tab;",
+            "                  nextPutAll: beh name asString; nextPutAll: '>>#'; nextPutAll: m selector asString; nextPut: tab;",
+            "                  nextPutAll: 'invalid <llvmAot:> target '; nextPutAll: tgt printString; lf ] ] ] ] ] ]",
+            "    on: Error do: [ :ex | ] ].",
+            "pragmaMethods := pragmaMethods sorted: [ :a :b |",
+            "  (a first name asString , '>>#' , a second selector asString) <= (b first name asString , '>>#' , b second selector asString) ].",
+            "pragmaMethods do: [ :rec |",
+            "  emitMethod value: rec first value: rec second value: rec third ].",
+        ])
+    lines_st.extend([
         "Stdio stdout nextPutAll: out contents; flush.",
         "Smalltalk snapshot: false andQuit: true.",
     ])
@@ -538,14 +676,27 @@ def extract_from_image(vm_path: str, image_path: str, img_tag: str) -> List[dict
     finally:
         os.unlink(st_path)
 
+    if res.returncode != 0:
+        err_tail = (res.stderr or res.stdout or "").strip()[-400:]
+        raise RuntimeError(f"VM extraction failed for {img_tag} (rc={res.returncode}): {err_tail}")
+
     extracted = []
     for ln in res.stdout.splitlines():
-        if not ln.startswith("AOTM|"):
+        if ln.startswith("AOTS\t"):
+            sp = ln.split("\t")
+            if len(sp) >= 3:
+                print(f"  [skip {img_tag}] {sp[1]}: {sp[2]}", file=sys.stderr)
             continue
-        parts = ln.split("|")
-        if len(parts) != 12:
+        if not ln.startswith("AOTM\t"):
             continue
-        _, cls_name, is_meta, sel, hd_s, na_s, nt_s, nl_s, init_pc_s, end_pc_s, bsz_s, bc_s = parts
+        parts = ln.split("\t")
+        if len(parts) != 13:
+            continue
+        _, cls_name, is_meta, sel, hd_s, na_s, nt_s, nl_s, init_pc_s, end_pc_s, bsz_s, bc_s, aot_target = parts
+        if aot_target not in ("all", "native", "wasm"):
+            continue
+        if not _target_matches(aot_target, target_filter):
+            continue
         hd_int = int(hd_s)
         na = int(na_s)
         nt = int(nt_s)
@@ -569,7 +720,7 @@ def extract_from_image(vm_path: str, image_path: str, img_tag: str) -> List[dict
             print(f"  [skip {img_tag}] {cls_name}{' class' if is_meta == '1' else ''}>>#{sel}: {reason}", file=sys.stderr)
             continue
         name = f"{cls_name}{' class' if is_meta == '1' else ''}>>#{sel}"
-        extracted.append({
+        entry = {
             "name": name,
             "source": img_tag,
             "header_oop": f"0x{header_oop:016x}",
@@ -580,7 +731,10 @@ def extract_from_image(vm_path: str, image_path: str, img_tag: str) -> List[dict
             "bc_len": len(bc),
             "fnv1a_64": f"0x{fnv1a_64(header_oop, bc):016x}",
             "bytecodes": bc,
-        })
+        }
+        if aot_target != "all":
+            entry["aot_target"] = aot_target
+        extracted.append(entry)
     return extracted
 
 
@@ -589,42 +743,109 @@ def sanitize_id(name: str, idx: int) -> str:
     return f"m{idx:03d}_{s[:48]}"
 
 
+def _merge_entry(
+    by_key: Dict[Tuple[str, Tuple[int, ...]], dict],
+    order: List[Tuple[str, Tuple[int, ...]]],
+    it: dict,
+    sources: List[str],
+    aliases: List[str],
+) -> None:
+    key = (it["header_oop"], tuple(it["bytecodes"]))
+    incoming_tgt = it.get("aot_target", "all")
+    if key not in by_key:
+        entry = dict(it)
+        entry["sources"] = list(sources)
+        entry["aliases"] = list(aliases)
+        entry.pop("source", None)
+        if incoming_tgt == "all":
+            entry.pop("aot_target", None)
+        else:
+            entry["aot_target"] = incoming_tgt
+        by_key[key] = entry
+        order.append(key)
+    else:
+        e = by_key[key]
+        for tag in sources:
+            if tag not in e["sources"]:
+                e["sources"].append(tag)
+        for al in aliases:
+            if al not in e["aliases"]:
+                e["aliases"].append(al)
+        merged_tgt = _merge_targets(e.get("aot_target", "all"), incoming_tgt)
+        if merged_tgt == "all":
+            e.pop("aot_target", None)
+        else:
+            e["aot_target"] = merged_tgt
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Extract curated hot methods for Pass 3 Offline AOT")
-    ap.add_argument("--vm", required=True, help="Path to native Pharo VM binary")
-    ap.add_argument("--image", action="append", required=True, help="tag=path/to/Pharo.image")
+    ap = argparse.ArgumentParser(description="Extract curated and <llvmAot>-annotated hot methods for Pass 3 Offline AOT")
+    ap.add_argument("--vm", default=None, help="Path to native Pharo VM binary (required when --image is given)")
+    ap.add_argument("--image", action="append", default=[], help="tag=path/to/Pharo.image")
+    ap.add_argument("--merge-profile", action="append", default=[], help="Existing AOT profile JSON to merge (e.g. exported from llvm.st)")
+    ap.add_argument("--no-pragmas", action="store_true", help="Disable declarative <llvmAot>/<llvmAot:> pragma discovery")
+    ap.add_argument("--pragmas-only", action="store_true", help="Extract only <llvmAot>/<llvmAot:> pragma methods (skip CURATED_METHODS)")
+    ap.add_argument("--target", choices=["all", "native", "wasm"], default="all", help="Filter <llvmAot:> target (default: all)")
     ap.add_argument("-o", "--output", required=True, help="Output profile JSON path")
     args = ap.parse_args()
+
+    if not args.image and not args.merge_profile:
+        ap.error("At least one --image or --merge-profile is required")
+    if args.image and not args.vm:
+        ap.error("--vm is required when --image is provided")
+    if args.no_pragmas and args.pragmas_only:
+        ap.error("--no-pragmas and --pragmas-only are mutually exclusive")
 
     by_key: Dict[Tuple[str, Tuple[int, ...]], dict] = {}
     order: List[Tuple[str, Tuple[int, ...]]] = []
 
+    # Process --image sources FIRST so curated canonical names/ids (used by lower_pass3_aot fast paths) are never overridden by merged aliases
     for spec in args.image:
         tag, path = spec.split("=", 1)
         print(f"Extracting from {tag} ({path})...", file=sys.stderr)
-        items = extract_from_image(args.vm, path, tag)
+        items = extract_from_image(
+            args.vm,
+            path,
+            tag,
+            include_curated=not args.pragmas_only,
+            include_pragmas=not args.no_pragmas,
+            target_filter=args.target,
+        )
         print(f"  extracted {len(items)} valid pure-Smalltalk methods from {tag}", file=sys.stderr)
         for it in items:
-            key = (it["header_oop"], tuple(it["bytecodes"]))
-            if key not in by_key:
-                entry = dict(it)
-                entry["sources"] = [tag]
-                entry["aliases"] = [it["name"]]
-                del entry["source"]
-                by_key[key] = entry
-                order.append(key)
-            else:
-                e = by_key[key]
-                if tag not in e["sources"]:
-                    e["sources"].append(tag)
-                if it["name"] not in e["aliases"]:
-                    e["aliases"].append(it["name"])
+            _merge_entry(by_key, order, it, [tag], [it["name"]])
+
+    for prof_path in args.merge_profile:
+        with open(prof_path, "r", encoding="utf-8") as f:
+            prof = json.load(f)
+        for it in prof.get("methods", []):
+            norm, err = _validate_and_normalize_entry(it)
+            if err is not None:
+                print(f"  [skip merge {prof_path}] {it.get('name', '<unnamed>')}: {err}", file=sys.stderr)
+                continue
+            it_tgt = norm.get("aot_target", "all")
+            if not _target_matches(it_tgt, args.target):
+                continue
+            _merge_entry(
+                by_key,
+                order,
+                norm,
+                norm.get("sources", [os.path.basename(prof_path)]),
+                norm.get("aliases", [norm["name"]]),
+            )
 
     methods = []
     for idx, key in enumerate(order):
         e = by_key[key]
         e["id"] = sanitize_id(e["name"], idx)
         methods.append(e)
+
+    native_count = sum(1 for m in methods if m.get("aot_target", "all") in ("all", "native"))
+    wasm_count = sum(1 for m in methods if m.get("aot_target", "all") in ("all", "wasm"))
+    if native_count > 512 or wasm_count > 512:
+        raise SystemExit(
+            f"ERROR: AOT profile exceeds 512-method table cap (native={native_count}, wasm={wasm_count})"
+        )
 
     profile = {
         "format_version": 1,

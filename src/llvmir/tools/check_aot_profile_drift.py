@@ -398,7 +398,7 @@ def main() -> int:
             return 2
 
         try:
-            extracted = extract_from_image(args.vm, img_path, tag)
+            extracted = extract_from_image(args.vm, img_path, tag, include_pragmas=False)
         except (subprocess.TimeoutExpired, RuntimeError) as exc:
             print(f"FAIL [{tag}]: extraction failed: {exc}", file=sys.stderr)
             report["images"][tag] = {"path": img_path, "error": str(exc)}
