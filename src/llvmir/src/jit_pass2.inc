@@ -237,6 +237,8 @@ static uint64_t g_jit_method_inval_gen = 0;
 static uint64_t g_jit_stat_scav_scans = 0;
 static uint64_t g_jit_stat_pic_misses = 0;
 static uint64_t g_jit_stat_osr_entries = 0;
+static uint64_t g_jit_stat_hint_eager = 0;
+static uint64_t g_jit_stat_hint_no_osr = 0;
 static uint32_t g_jit_lat_samples[LLVMIR_JIT_LAT_SAMPLES];
 static uint32_t g_jit_lat_count = 0;
 
@@ -546,10 +548,139 @@ llvmir_jit_perf_map_write_method(Oop m, int is_block, const void *alloc_base, ui
     fflush(g_jit_perf_map_file);
 }
 
+/* =========================================================================
+ * Pass 2 JIT Pragma Hints (<llvmJit: #eager>, <llvmJit: #never>, <llvmJitNoOSR>)
+ * Zero-allocation Spur64 reader; >99% of methods exit on the penultimate
+ * literal format check (ByteSymbol fmt >= 16 != AdditionalMethodState fmt 3).
+ * ========================================================================= */
+static inline Oop
+llvmir_jit_follow_fwd(Oop o)
+{
+    for (int hop = 0; hop < 4 && OOP_IS_PTR(o); hop++) {
+        uint32_t h = *(uint32_t *)(uintptr_t)o;
+        if ((h & 0x3FFFFFU) != 8U) break;
+        o = *(Oop *)((char *)(uintptr_t)o + 8);
+    }
+    return o;
+}
+
+static inline uint64_t
+llvmir_jit_obj_nslots(Oop o)
+{
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)o + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)o - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    return ns;
+}
+
+static inline int
+llvmir_jit_bytes_eq(Oop o, const char *lit, size_t len)
+{
+    o = llvmir_jit_follow_fwd(o);
+    if (!OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & 0x3FFFFFU;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (ci == 0U || ci == 8U || fmt < 16U || fmt > 23U) return 0;
+    uint64_t nslots = llvmir_jit_obj_nslots(o);
+    uint64_t nbytes = nslots * 8ULL - (uint64_t)(fmt & 7U);
+    if (nbytes != (uint64_t)len) return 0;
+    return memcmp((const char *)(uintptr_t)o + 8, lit, len) == 0;
+}
+
+static uint32_t
+llvmir_jit_method_hints(Oop m)
+{
+    Oop home = llvmir_jit_follow_fwd(m);
+    if (!OOP_IS_PTR(home)) return 0U;
+    uint32_t hh = *(uint32_t *)(uintptr_t)home;
+    uint32_t hci = hh & 0x3FFFFFU;
+    uint32_t hfmt = (hh >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (hci == 0U || hci == 8U || hfmt < SPUR_FMT_FIRST_METHOD) return 0U;
+
+    /* Walk outerCode literals (up to 8 levels) if m is a CompiledBlock */
+    for (int depth = 0; depth < 8; depth++) {
+        uint64_t hd = *(uint64_t *)((char *)(uintptr_t)home + 8);
+        uint32_t nlits = (uint32_t)((hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+        if (nlits == 0U) return 0U;
+        if ((uint64_t)nlits + 1ULL > llvmir_jit_obj_nslots(home)) return 0U;
+        Oop last_lit = llvmir_jit_follow_fwd(*(Oop *)((char *)(uintptr_t)home + 16U + (size_t)(nlits - 1U) * 8U));
+        if (!OOP_IS_PTR(last_lit)) break;
+        uint32_t lh = *(uint32_t *)(uintptr_t)last_lit;
+        uint32_t lci = lh & 0x3FFFFFU;
+        uint32_t lfmt = (lh >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+        if (lci == 0U || lci == 8U || lfmt < SPUR_FMT_FIRST_METHOD) break;
+        home = last_lit;
+    }
+
+    uint64_t hd = *(uint64_t *)((char *)(uintptr_t)home + 8);
+    uint32_t nlits = (uint32_t)((hd >> 3) & SPUR_METHOD_NUMLITS_MASK);
+    if (nlits < 2U) return 0U;
+    if ((uint64_t)nlits + 1ULL > llvmir_jit_obj_nslots(home)) return 0U;
+
+    Oop penult = llvmir_jit_follow_fwd(*(Oop *)((char *)(uintptr_t)home + 16U + (size_t)(nlits - 2U) * 8U));
+    if (!OOP_IS_PTR(penult)) return 0U;
+    uint32_t ph = *(uint32_t *)(uintptr_t)penult;
+    uint32_t pci = ph & 0x3FFFFFU;
+    uint32_t pfmt = (ph >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (pci == 0U || pci == 8U || pfmt != 3U) return 0U;
+
+    uint64_t pns = llvmir_jit_obj_nslots(penult);
+    if (pns < 3ULL) return 0U;
+    Oop ams_method = llvmir_jit_follow_fwd(*(Oop *)((char *)(uintptr_t)penult + 8U));
+    if (ams_method != home) return 0U;
+
+    uint32_t hints = 0U;
+    uint64_t max_slots = pns > 66ULL ? 66ULL : pns;
+    for (uint64_t i = 2ULL; i < max_slots; i++) {
+        Oop item = llvmir_jit_follow_fwd(*(Oop *)((char *)(uintptr_t)penult + 8U + (size_t)i * 8U));
+        if (!OOP_IS_PTR(item)) continue;
+        uint32_t ih = *(uint32_t *)(uintptr_t)item;
+        uint32_t ici = ih & 0x3FFFFFU;
+        uint32_t ifmt = (ih >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+        if (ici == 0U || ici == 8U || ifmt != 1U) continue;
+        if (llvmir_jit_obj_nslots(item) != 4ULL) continue;
+        Oop p_method = llvmir_jit_follow_fwd(*(Oop *)((char *)(uintptr_t)item + 8U + 3U * 8U));
+        if (p_method != home) continue;
+
+        Oop p_sel = *(Oop *)((char *)(uintptr_t)item + 8U);
+        if (llvmir_jit_bytes_eq(p_sel, "llvmJitNoOSR", 12U)) {
+            hints |= LLVMIR_JIT_HINT_NO_OSR;
+            continue;
+        }
+        if (llvmir_jit_bytes_eq(p_sel, "llvmJit:", 8U)) {
+            Oop p_args = llvmir_jit_follow_fwd(*(Oop *)((char *)(uintptr_t)item + 16U));
+            if (!OOP_IS_PTR(p_args)) continue;
+            uint32_t ah = *(uint32_t *)(uintptr_t)p_args;
+            uint32_t aci = ah & 0x3FFFFFU;
+            uint32_t afmt = (ah >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+            if (aci == 0U || aci == 8U || afmt != 2U) continue;
+            if (llvmir_jit_obj_nslots(p_args) != 1ULL) continue;
+            Oop arg0 = *(Oop *)((char *)(uintptr_t)p_args + 8U);
+            if (llvmir_jit_bytes_eq(arg0, "eager", 5U)) {
+                hints |= LLVMIR_JIT_HINT_EAGER;
+            } else if (llvmir_jit_bytes_eq(arg0, "never", 5U)) {
+                hints |= LLVMIR_JIT_HINT_NEVER;
+            }
+        }
+    }
+    return hints;
+}
+
+static uint32_t
+llvmir_jit_initial_threshold(Oop m)
+{
+    uint32_t jh = llvmir_jit_method_hints(m);
+    if ((jh & LLVMIR_JIT_HINT_NEVER) != 0U) return (uint32_t)-1;
+    if ((jh & LLVMIR_JIT_HINT_EAGER) != 0U) return 1U;
+    return (uint32_t)LLVMIR_JIT_THRESHOLD;
+}
+
 static void
 llvmir_jit_print_stats(void)
 {
-    if (!g_jit_stat_compiles && !g_jit_stat_declined) return;
+    if (!g_jit_stat_compiles && !g_jit_stat_declined && !g_jit_stat_hint_never && !g_jit_stat_hint_no_osr) return;
     double mean_us = g_jit_stat_compiles
         ? ((double)g_jit_stat_compile_ns / 1000.0) / (double)g_jit_stat_compiles
         : 0.0;
@@ -562,7 +693,8 @@ llvmir_jit_print_stats(void)
     fprintf(stderr,
         "[LLVM-IR Pass 2 JIT] compiled=%llu declined=%llu code_bytes=%llu (hot=%llu cold=%llu) "
         "latency(us): mean=%.2f median=%.2f p95=%.2f max=%.2f "
-        "pic_misses=%llu osr=%llu flushes=%llu scav_scans=%llu\n",
+        "pic_misses=%llu osr=%llu flushes=%llu scav_scans=%llu "
+        "hints(eager=%llu never=%llu no_osr=%llu)\n",
         (unsigned long long)g_jit_stat_compiles,
         (unsigned long long)g_jit_stat_declined,
         (unsigned long long)g_jit_stat_code_bytes,
@@ -572,7 +704,10 @@ llvmir_jit_print_stats(void)
         (unsigned long long)g_jit_stat_pic_misses,
         (unsigned long long)g_jit_stat_osr_entries,
         (unsigned long long)g_jit_stat_flushes,
-        (unsigned long long)g_jit_stat_scav_scans);
+        (unsigned long long)g_jit_stat_scav_scans,
+        (unsigned long long)g_jit_stat_hint_eager,
+        (unsigned long long)g_jit_stat_hint_never,
+        (unsigned long long)g_jit_stat_hint_no_osr);
     if (!g_jit_prof_enabled) return;
     fprintf(stderr,
         "  [PROF] pic_miss breakdown: pure_fill=%llu pure_poly=%llu quick<=295=%llu quick>295=%llu c_prim=%llu mc_miss=%llu\n",
@@ -1159,7 +1294,7 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
             GIV(methodCache)[i + 7] = 0;
-            ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
+            ((uint32_t *)&GIV(methodCache)[i])[13] = llvmir_jit_initial_threshold((Oop)methodOop);
         }
     }
     /* Also clear g_jit_mtbl in case a Pass-2-declined AOT method was cached there
@@ -1208,7 +1343,7 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
             GIV(methodCache)[i + 7] = 0;
-            ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
+            ((uint32_t *)&GIV(methodCache)[i])[13] = llvmir_jit_initial_threshold(m);
             found = 1;
         }
     }
@@ -2915,6 +3050,12 @@ llvmir_jit_compile_method(Oop m)
     uint32_t fmt = (hdr >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
     if (fmt < SPUR_FMT_FIRST_METHOD) return NULL;
 
+    uint32_t jhints = llvmir_jit_method_hints(m);
+    if ((jhints & LLVMIR_JIT_HINT_NEVER) != 0U) {
+        g_jit_stat_hint_never++;
+        return NULL;
+    }
+
     uint64_t hd = *(uint64_t *)((char *)(uintptr_t)m + 8);
     if (hd & SPUR_METHOD_HAS_PRIM_FLAG) {
         /* Allow marker primitives 198 (ensure:/ifCurtailed:) and 199 (on:do:) whose
@@ -3479,6 +3620,9 @@ llvmir_jit_compile_method(Oop m)
     uint64_t dt_ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL
                    + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
     g_jit_stat_compiles++;
+    if ((jhints & LLVMIR_JIT_HINT_EAGER) != 0U) {
+        g_jit_stat_hint_eager++;
+    }
     g_jit_stat_compile_ns += dt_ns;
     if (dt_ns > g_jit_stat_compile_ns_max) g_jit_stat_compile_ns_max = dt_ns;
     g_jit_stat_hot_bytes  += hot_alloc_bytes;
@@ -3584,31 +3728,69 @@ llvmir_rt_jit_return_miss(LLVMIRHotState *st, char *arg_next_ip, Oop arg_caller_
     return NULL;
 }
 
+static void
+llvmir_jit_try_eager_on_send_miss(LLVMIRHotState *st, char *arg_fp)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (st->out_fp == arg_fp) return;
+    Oop m = st->out_method;
+    uint32_t jh = llvmir_jit_method_hints(m);
+    if ((jh & LLVMIR_JIT_HINT_EAGER) == 0U || (jh & LLVMIR_JIT_HINT_NEVER) != 0U) return;
+    sqInt p = GIV(lastMethodCacheProbeWrite);
+    int has_mc = (p >= 0 && p < MethodCacheSize
+                  && GIV(methodCache)[p + MethodCacheMethod] == (sqInt)m);
+    if (has_mc) {
+        if (GIV(methodCache)[p + MethodCachePrimFunction] != 0) return;
+        if (((int32_t *)&GIV(methodCache)[p])[13] == -1) return;
+    }
+    uint64_t fg = g_jit_stat_flushes;
+    LLVMIRJitMethod *jm = llvmir_jit_compile_method(m);
+    if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
+    if (has_mc && GIV(methodCache)[p + MethodCacheMethod] == (sqInt)m) {
+        if (jm) {
+            GIV(methodCache)[p + 7] = (sqIntptr_t)jm->code;
+            ((uint32_t *)&GIV(methodCache)[p])[13] = 0U;
+        } else if (GIV(methodCache)[p + 7] == 0) {
+            /* Declined: mark cache entry so subsequent misses/hits do not retry compilation */
+            ((int32_t *)&GIV(methodCache)[p])[13] = -1;
+        }
+    }
+}
+
 /* Try OSR into JIT after heartbeat/stack-overflow check (State 0 only!) */
 static void
 llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
 {
     st->jitOutEntry = NULL;
     Oop m = st->out_method;
-    /* Ultra-fast O(1) g_jit_mtbl lookup for method-entry OSR (covers ~99% of stack-overflow OSRs!) */
+    uint32_t jhints = llvmir_jit_method_hints(m);
+    if ((jhints & LLVMIR_JIT_HINT_NEVER) != 0U) return;
+    int is_method_entry = 0;
     if (OOP_IS_PTR(m)) {
         uint64_t hd = *(uint64_t *)((char *)(uintptr_t)m + 8);
         char *entry_ip = (char *)(uintptr_t)m + ((hd & 262136ULL) + 16ULL);
-        if (st->out_ip == entry_ip) {
-            uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
-            if (g_jit_mtbl[mt_ix].method == m) {
-                uintptr_t raw = (uintptr_t)g_jit_mtbl[mt_ix].code & ~(uintptr_t)3U;
-                if (raw >= (uintptr_t)g_jit_code_base
-                    && raw < (uintptr_t)g_jit_code_base + (uintptr_t)LLVMIR_JIT_CODE_BYTES) {
-                    st->jitOutEntry = (void *)raw;
-                    g_jit_stat_osr_entries++;
-                    return;
-                }
+        is_method_entry = (st->out_ip == entry_ip);
+    }
+    if ((jhints & LLVMIR_JIT_HINT_NO_OSR) != 0U && !is_method_entry) {
+        /* Disable mid-method / back-edge heartbeat OSR while keeping normal PC-0 entry-point JIT tier-up intact. */
+        g_jit_stat_hint_no_osr++;
+        return;
+    }
+    /* Ultra-fast O(1) g_jit_mtbl lookup for method-entry OSR (covers ~99% of stack-overflow OSRs!) */
+    if (is_method_entry) {
+        uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
+        if (g_jit_mtbl[mt_ix].method == m) {
+            uintptr_t raw = (uintptr_t)g_jit_mtbl[mt_ix].code & ~(uintptr_t)3U;
+            if (raw >= (uintptr_t)g_jit_code_base
+                && raw < (uintptr_t)g_jit_code_base + (uintptr_t)LLVMIR_JIT_CODE_BYTES) {
+                st->jitOutEntry = (void *)raw;
+                g_jit_stat_osr_entries++;
+                return;
             }
         }
     }
     LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
-    if (!jm && allow_compile) {
+    if (!jm && (allow_compile || (is_method_entry && (jhints & LLVMIR_JIT_HINT_EAGER) != 0U))) {
         uint64_t fg = g_jit_stat_flushes;
         jm = llvmir_jit_compile_method(m);
         if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
@@ -3964,10 +4146,14 @@ llvmir_rt_jit_prim_fallback(LLVMIRHotState *st, char *arg_caller_ip, char *arg_s
                 int allow_blk_comp = 0;
                 if (prim_idx == 209U || prim_idx == 83U || prim_idx == 84U) {
                     Oop bm = st->out_method;
-                    uint32_t bix = (uint32_t)(((uint64_t)bm >> 4) & LLVMIR_BLK_CNT_MASK);
-                    if (++g_jit_blk_cnts[bix] >= (uint32_t)LLVMIR_JIT_THRESHOLD) {
-                        g_jit_blk_cnts[bix] = 0U;
-                        allow_blk_comp = 1;
+                    uint32_t bh = llvmir_jit_method_hints(bm);
+                    if ((bh & LLVMIR_JIT_HINT_NEVER) == 0U) {
+                        uint32_t bix = (uint32_t)(((uint64_t)bm >> 4) & LLVMIR_BLK_CNT_MASK);
+                        if ((bh & LLVMIR_JIT_HINT_EAGER) != 0U
+                            || ++g_jit_blk_cnts[bix] >= (uint32_t)LLVMIR_JIT_THRESHOLD) {
+                            g_jit_blk_cnts[bix] = 0U;
+                            allow_blk_comp = 1;
+                        }
                     }
                 }
                 llvmir_jit_try_osr(st, allow_blk_comp);
