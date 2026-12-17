@@ -25,10 +25,16 @@ import verify_ir as vir
 
 
 def find_canonical_ll():
+    env_p = os.environ.get("LLVMIR_CANONICAL_LL", "")
+    if env_p:
+        if not os.path.isfile(env_p):
+            raise RuntimeError(f"LLVMIR_CANONICAL_LL is set but does not exist: {env_p}")
+        return env_p
     candidates = [
         os.path.join(REPO_ROOT, "build", "stack-llvm-jit-aot", "llvmir", "canonical.ll"),
         os.path.join(REPO_ROOT, "build", "stack-llvm-aot", "llvmir", "canonical.ll"),
-        os.path.join(REPO_ROOT, "build-wasm", "llvmir", "canonical.ll"),
+        os.path.join(REPO_ROOT, "build-llvmir-hybrid", "llvmir", "canonical.ll"),
+        os.path.join(REPO_ROOT, "build-wasm", "cmake", "llvmir", "canonical.ll"),
     ]
     for p in candidates:
         if os.path.isfile(p):
@@ -37,8 +43,14 @@ def find_canonical_ll():
 
 
 def find_opt_bin():
+    env_p = os.environ.get("LLVMIR_OPT", "")
+    if env_p:
+        if not (os.path.isfile(env_p) and os.access(env_p, os.X_OK)):
+            raise RuntimeError(f"LLVMIR_OPT is set but is not an executable file: {env_p}")
+        return env_p
     for cand in (
         os.path.expanduser("~/.local/opt/llvm/bin/opt"),
+        "/usr/local/opt/llvm/bin/opt",
         shutil.which("opt"),
         shutil.which("opt-19"),
         shutil.which("opt-18"),
@@ -312,20 +324,35 @@ class TestM7GoldenIRAndOpt(unittest.TestCase):
                 json.dump({"format_version": 1, "methods": methods}, f)
 
             configs = [
-                ("x86_64", "linux", False, True, 468, 472, 480, 488),
-                ("x86_64", "linux", False, False, 348, 352, 360, 368),
-                ("aarch64", "linux", False, True, 468, 472, 480, 488),
-                ("wasm64", "emscripten", True, False, 348, 352, 360, 368),
+                ("x86_64", "linux", False, True, 468, 472, 480, 488, 496, 504),
+                ("x86_64", "linux", False, False, 348, 352, 360, 368, 376, 384),
+                ("aarch64", "linux", False, True, 468, 472, 480, 488, 496, 504),
+                ("wasm64", "emscripten", True, False, 348, 352, 360, 368, 376, 384),
             ]
-            for target, os_name, addr32, with_jit, off_sf, off_bx, off_af, off_sq in configs:
+            for target, os_name, addr32, with_jit, off_sf, off_bx, off_af, off_sq, off_ia, off_iap in configs:
                 ir_text = lp3.generate_aot_ir(
                     CANONICAL_LL, prof_path, target=target, target_os=os_name, address32=addr32, with_jit=with_jit
                 )
                 # Layer A anchors in @llvmir_aot_send_tag and @llvmir_aot_send_0
-                for lbl in ("chk_pat:", "chk_patput:", "chk_pbitxor:", "chk_pasfloat:", "chk_psfsqrt:", "chk_hp0:", "chk_hp0_sq:"):
+                for lbl in (
+                    "chk_pat:",
+                    "chk_patput:",
+                    "chk_pintat:",
+                    "chk_pintatput:",
+                    "chk_pbitxor:",
+                    "chk_pasfloat:",
+                    "chk_psfsqrt:",
+                    "chk_hp0:",
+                    "chk_hp0_sq:",
+                ):
                     self.assertIn(lbl, ir_text, f"Missing Layer A block {lbl} on {target}/jit={with_jit}")
-                for off in (160, 176, off_bx, off_af, off_sq):
+                for off in (160, 176, off_bx, off_af, off_sq, off_ia, off_iap):
                     self.assertIn(f"getelementptr inbounds i8, ptr %vm, i64 {off}", ir_text)
+                # Layer A IntegerArray signed 32-bit sign-extension & range-check anchors
+                self.assertIn("%pia_s64 = sext i32 ", ir_text)
+                self.assertIn("%piap_v32 = trunc i64 %piap_vn to i32", ir_text)
+                self.assertIn("%piap_v64 = sext i32 %piap_v32 to i64", ir_text)
+                self.assertIn("%piap_vok = icmp eq i64 %piap_v64, %piap_vn", ir_text)
                 # Layer B anchors
                 self.assertIn("@llvmir_aot_ksel = external global [16 x i64], align 8", ir_text)
                 self.assertIn("@llvmir_aot_verify_ksel(", ir_text)
@@ -419,7 +446,7 @@ class TestM7P2CostAwarePinning(unittest.TestCase):
         with open(M6_PROFILE, "r", encoding="utf-8") as f:
             prof = json.load(f)
         methods = prof["methods"]
-        self.assertEqual(len(methods), 179)
+        self.assertEqual(len(methods), 180)
 
         # Compute expected M6 bits 0..2 directly from profile + bytecode properties
         ir_wasm = lp3.generate_aot_ir(
@@ -440,8 +467,8 @@ class TestM7P2CostAwarePinning(unittest.TestCase):
         m6_tbl = self._parse_table_flags(ir_jit_m6)
         none_tbl = self._parse_table_flags(ir_jit_none)
 
-        self.assertEqual(len(wasm_tbl), 179)
-        self.assertEqual(len(nojit_tbl), 179)
+        self.assertEqual(len(wasm_tbl), 180)
+        self.assertEqual(len(nojit_tbl), 180)
         for (mid_w, fl_w, pin_w), (mid_n, fl_n, pin_n), (mid_m6, fl_m6, pin_m6), (mid_no, fl_no, pin_no) in zip(
             wasm_tbl, nojit_tbl, m6_tbl, none_tbl
         ):
@@ -465,58 +492,108 @@ class TestM7P2CostAwarePinning(unittest.TestCase):
 
     @unittest.skipUnless(bool(CANONICAL_LL) and os.path.isfile(M6_PROFILE), "deps missing")
     def test_auto_pin_policy_hilbert_and_fast_loops_vs_leaf_and_send_heavy(self):
-        """Under --with-jit --pin-policy auto, bit 8 is set for zero-send loops & fast-loops, NOT leaf/send-heavy."""
+        """Under --with-jit --pin-policy auto, bit 8 is set for zero-send loops, FP leaves & fast-loops, NOT int leaves/send-heavy."""
         with open(M6_PROFILE, "r", encoding="utf-8") as f:
             prof = json.load(f)
-        methods = [dict(m) for m in prof["methods"]]
-        # Attach M7 known_send_literals for Hilbert & integerFrom
-        ksel_patch = {
-            "RTPackedTreeCollection>>#hilbertX:y:": [[2, "bitXor:"]],
-            "RTreeCollection>>#hilbertX:y:order:": [[1, "bitXor:"]],
-            "SimdCSVNumbers class>>#integerFrom:": [[2, "byteAt:"], [7, "between:and:"]],
+        methods = prof["methods"]
+        id_to_name = {m["id"]: m["name"] for m in methods}
+
+        ir_auto = lp3.generate_aot_ir(
+            CANONICAL_LL, M6_PROFILE, target="x86_64", target_os="linux", address32=False, with_jit=True, pin_policy="auto"
+        )
+        tbl = self._parse_table_flags(ir_auto)
+        by_name = {id_to_name[mid]: (fl, pin) for mid, fl, pin in tbl}
+
+        # MUST be pinned (bit 8 == 8, pin == 1): zero whole-method un-inlined sends + loops
+        # within AOT_PIN_MAX_BC_LEN (256 B), fast-loops, specialized zero-send FP leaf, or
+        # reachable zero-send outermost loop w/ <=1 unary guard send
+        expected_pinned = {
+            "RTPackedTreeCollection>>#hilbertX:y:",
+            "RTreeCollection>>#hilbertX:y:order:",
+            "SimdCSVSmalltalk>>#integer",
+            "Collection>>#inject:into:",
+            "Dictionary>>#associationsDo:",
+            "Dictionary>>#keysAndValuesDo:",
+            "ModernCairoStamps class>>#segmentDistanceX:y:x1:y1:x2:y2:",
+            "FzfNormalizer class>>#isPureAscii:",
         }
-        id_to_name = {}
-        for m in methods:
-            id_to_name[m["id"]] = m["name"]
-            if m["name"] in ksel_patch:
-                m["known_send_literals"] = ksel_patch[m["name"]]
+        actual_pinned = {name for name, (_fl, pin) in by_name.items() if pin == 1}
+        self.assertEqual(len(actual_pinned), 8, f"Expected exactly 8 pinned methods under auto, got {sorted(actual_pinned)}")
+        self.assertEqual(actual_pinned, expected_pinned)
+        for name in expected_pinned:
+            fl, pin = by_name[name]
+            self.assertEqual(pin, 1, f"Expected pin=1 for {name}, got flags={fl}")
+            self.assertNotEqual(fl & 8, 0, f"Expected bit 8 set for {name}, got flags={fl}")
 
-        with tempfile.TemporaryDirectory(prefix="m7_pin_") as td:
-            prof_path = os.path.join(td, "m7_patched.json")
+        # MUST NOT be pinned (bit 8 == 0, pin == 0): oversized (>256 B) multi-loop methods,
+        # integer leaf methods, & send-heavy loops!
+        for name in (
+            "SimdCSVNumbers class>>#integerFrom:",
+            "ModernCairoStamps class>>#premultipliedWordAlpha:red:green:blue:",
+            "FzfAlgorithm>>#fuzzyMatchV2:pattern:caseSensitive:normalize:forward:withPositions:slab:",
+            "FzfAlgorithm>>#fuzzyMatchV2MatrixAndBacktracePattern:h0:c0:b:f:t:firstIdx:lastIdx:forward:withPositions:slab:",
+            "FzfAlgorithm>>#asciiFuzzyBoundsFor:pattern:caseSensitive:normalize:",
+            "FzfAlgorithm>>#calculateScore:pattern:start:end:caseSensitive:normalize:withPositions:",
+            "SimdCSVSmalltalk>>#scan",
+        ):
+            fl, pin = by_name[name]
+            self.assertEqual(pin, 0, f"Expected pin=0 for {name}, got flags={fl}")
+            self.assertEqual(fl & 8, 0, f"Expected bit 8 clear for {name}, got flags={fl}")
+
+
+class TestM8aBytecodeCapAndFinishers(unittest.TestCase):
+    @staticmethod
+    def _make_valid_bc(length: int) -> list:
+        """Build a valid SistaV1 bytecode stream of exact length >= 2 (ext_nop* + returnSelf)."""
+        assert length >= 1
+        return [95] * (length - 1) + [88]
+
+    def test_1024_byte_cap_accepts_514_and_1024_rejects_1025(self):
+        for ok_len in (513, 514, 1024):
+            bc = self._make_valid_bc(ok_len)
+            ok, reason = eap.decode_and_validate_sistav1(bc, num_temps=1)
+            self.assertTrue(ok, f"Expected bc_len={ok_len} to pass validation, got {reason}")
+            entry = make_entry(f"M8Cap>>#len{ok_len}", bc, 0, 1, num_lits=4)
+            norm, err = eap._validate_and_normalize_entry(entry)
+            self.assertIsNone(err, f"Expected bc_len={ok_len} entry valid, got {err}")
+            self.assertEqual(norm["bc_len"], ok_len)
+
+        bc_1025 = self._make_valid_bc(1025)
+        ok, reason = eap.decode_and_validate_sistav1(bc_1025, num_temps=1)
+        self.assertFalse(ok, "Expected bc_len=1025 to be rejected")
+        self.assertIn("len=1025", reason)
+        entry_1025 = make_entry("M8Cap>>#len1025", bc_1025, 0, 1, num_lits=4)
+        _norm, err = eap._validate_and_normalize_entry(entry_1025)
+        self.assertIsNotNone(err)
+
+    @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
+    def test_514_byte_method_lowers_and_verifies(self):
+        # 514-byte method with a back-edge loop at the tail (tests OSR > 512 B too!)
+        # 490 ext_nop bytes + P1_BYTE_LOOP_BC (24 bytes) = 514 bytes
+        bc_514 = [95] * (514 - len(P1_BYTE_LOOP_BC)) + list(P1_BYTE_LOOP_BC)
+        self.assertEqual(len(bc_514), 514)
+        entry = make_entry("M8Cap>>#m514", bc_514, 3, 4, num_lits=4, id="m000_M8Cap_m514")
+        with tempfile.TemporaryDirectory(prefix="m8_514_") as td:
+            prof_path = os.path.join(td, "m514.json")
             with open(prof_path, "w", encoding="utf-8") as f:
-                json.dump({"format_version": 1, "methods": methods}, f)
-            ir_auto = lp3.generate_aot_ir(
-                CANONICAL_LL, prof_path, target="x86_64", target_os="linux", address32=False, with_jit=True, pin_policy="auto"
+                json.dump({"format_version": 1, "methods": [entry]}, f)
+            ir_text = lp3.generate_aot_ir(
+                CANONICAL_LL, prof_path, target="x86_64", target_os="linux", address32=False, with_jit=True
             )
-            tbl = self._parse_table_flags(ir_auto)
-            by_name = {id_to_name[mid]: (fl, pin) for mid, fl, pin in tbl}
-
-            # MUST be pinned (bit 8 == 8, pin == 1): zero whole-method un-inlined sends + loops, or fast-loops
-            for name in (
-                "RTPackedTreeCollection>>#hilbertX:y:",
-                "RTreeCollection>>#hilbertX:y:order:",
-                "SimdCSVSmalltalk>>#integer",
-                "Collection>>#inject:into:",
-                "Dictionary>>#associationsDo:",
-                "Dictionary>>#keysAndValuesDo:",
-            ):
-                fl, pin = by_name[name]
-                self.assertEqual(pin, 1, f"Expected pin=1 for {name}, got flags={fl}")
-                self.assertNotEqual(fl & 8, 0, f"Expected bit 8 set for {name}, got flags={fl}")
-
-            # MUST NOT be pinned (bit 8 == 0, pin == 0): leaf methods, send-heavy loops, & pre-loop-send methods!
-            for name in (
-                "SimdCSVNumbers class>>#integerFrom:",
-                "ModernCairoStamps class>>#segmentDistanceX:y:x1:y1:x2:y2:",
-                "ModernCairoStamps class>>#premultipliedWordAlpha:red:green:blue:",
-                "FzfAlgorithm>>#fuzzyMatchV2:pattern:caseSensitive:normalize:forward:withPositions:slab:",
-                "FzfAlgorithm>>#asciiFuzzyBoundsFor:pattern:caseSensitive:normalize:",
-                "FzfAlgorithm>>#calculateScore:pattern:start:end:caseSensitive:normalize:withPositions:",
-                "SimdCSVSmalltalk>>#scan",
-            ):
-                fl, pin = by_name[name]
-                self.assertEqual(pin, 0, f"Expected pin=0 for {name}, got flags={fl}")
-                self.assertEqual(fl & 8, 0, f"Expected bit 8 clear for {name}, got flags={fl}")
+            self.assertIn("@llvmir_aot_max_bclen = dso_local constant i32 514, align 4", ir_text)
+            mod = vir.parse_ir_text(ir_text)
+            errs, _ = vir.verify_pass3_aot(mod, target="x86_64", canonical_path=None)
+            self.assertEqual(errs, [], f"verify_ir failed on 514B method: {errs}")
+            ll_path = os.path.join(td, "m514.ll")
+            with open(ll_path, "w", encoding="utf-8") as f:
+                f.write(ir_text)
+            vres = subprocess.run(
+                [OPT_BIN, "-passes=verify", "-disable-output", ll_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(vres.returncode, 0, vres.stderr)
 
 
 if __name__ == "__main__":

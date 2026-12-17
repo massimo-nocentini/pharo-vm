@@ -274,6 +274,8 @@ typedef struct LLVMIRHotState {
     int64_t             primBitXor;             /* 352 without JIT, 472 with JIT */
     int64_t             primAsFloat;            /* 360 without JIT, 480 with JIT */
     int64_t             primSmallFloatSqrt;     /* 368 without JIT, 488 with JIT */
+    int64_t             primIntegerAt;          /* 376 without JIT, 496 with JIT */
+    int64_t             primIntegerAtPut;       /* 384 without JIT, 504 with JIT */
 #endif
 } LLVMIRHotState;
 

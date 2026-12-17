@@ -305,7 +305,7 @@ def fnv1a_64(header_oop: int, bc_bytes: List[int]) -> int:
 def decode_and_validate_sistav1(bc: List[int], num_temps: int) -> Tuple[bool, str]:
     """Validate SistaV1 bytecode stream is closed, supported, and has consistent stack depth."""
     n = len(bc)
-    if n == 0 or n > 512:
+    if n == 0 or n > 1024:
         return False, f"len={n}"
 
     # Decode into instructions

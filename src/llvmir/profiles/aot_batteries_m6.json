@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "description": "Curated core + benchmark + Collections/Strings/Kernel + GToolkit/Bloc hot methods for Pass 3 Offline Whole-Method AOT",
-  "method_count": 179,
+  "method_count": 180,
   "methods": [
     {
       "name": "FzfAlgorithm>>#asciiFuzzyBoundsFor:pattern:caseSensitive:normalize:",
@@ -299,7 +299,7 @@
         89
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "FzfAlgorithm>>#asciiFuzzyBoundsFor:pattern:caseSensitive:normalize:"
@@ -312,7 +312,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -627,7 +627,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "FzfAlgorithm>>#calculateScore:pattern:start:end:caseSensitive:normalize:withPositions:"
@@ -642,7 +642,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -875,7 +875,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "FzfAlgorithm>>#fuzzyMatchV2:pattern:caseSensitive:normalize:forward:withPositions:slab:"
@@ -887,7 +887,7 @@
             "1": "ByteString"
           },
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -898,6 +898,555 @@
         ]
       ],
       "id": "m002_FzfAlgorithm_fuzzyMatchV2_pattern_caseSensitive_"
+    },
+    {
+      "name": "FzfAlgorithm>>#fuzzyMatchV2MatrixAndBacktracePattern:h0:c0:b:f:t:firstIdx:lastIdx:forward:withPositions:slab:",
+      "header_oop": "0x800000005c7000a9",
+      "num_args": 11,
+      "num_temps": 35,
+      "num_literals": 21,
+      "bc_start": 184,
+      "bc_len": 514,
+      "fnv1a_64": "0xae8364714cdc5e2d",
+      "bytecodes": [
+        64,
+        114,
+        242,
+        11,
+        68,
+        81,
+        112,
+        242,
+        12,
+        71,
+        229,
+        12,
+        97,
+        81,
+        96,
+        242,
+        13,
+        74,
+        229,
+        13,
+        75,
+        104,
+        144,
+        242,
+        14,
+        74,
+        229,
+        13,
+        75,
+        104,
+        145,
+        242,
+        15,
+        229,
+        13,
+        242,
+        18,
+        81,
+        245,
+        19,
+        229,
+        19,
+        229,
+        18,
+        100,
+        239,
+        40,
+        229,
+        14,
+        229,
+        19,
+        65,
+        229,
+        12,
+        229,
+        19,
+        96,
+        81,
+        97,
+        112,
+        113,
+        216,
+        229,
+        15,
+        229,
+        19,
+        66,
+        229,
+        12,
+        229,
+        19,
+        96,
+        81,
+        97,
+        112,
+        113,
+        216,
+        229,
+        19,
+        81,
+        96,
+        242,
+        19,
+        225,
+        255,
+        237,
+        209,
+        216,
+        80,
+        242,
+        16,
+        229,
+        12,
+        242,
+        17,
+        75,
+        242,
+        20,
+        34,
+        245,
+        26,
+        229,
+        26,
+        229,
+        20,
+        100,
+        225,
+        1,
+        239,
+        100,
+        79,
+        242,
+        21,
+        79,
+        242,
+        22,
+        79,
+        242,
+        23,
+        79,
+        242,
+        24,
+        79,
+        242,
+        25,
+        68,
+        229,
+        26,
+        112,
+        242,
+        21,
+        64,
+        229,
+        26,
+        112,
+        131,
+        242,
+        22,
+        229,
+        26,
+        81,
+        97,
+        229,
+        13,
+        104,
+        229,
+        12,
+        97,
+        81,
+        96,
+        242,
+        23,
+        229,
+        26,
+        34,
+        97,
+        229,
+        13,
+        104,
+        229,
+        12,
+        97,
+        81,
+        96,
+        242,
+        24,
+        78,
+        242,
+        25,
+        229,
+        14,
+        229,
+        23,
+        229,
+        21,
+        96,
+        81,
+        97,
+        80,
+        113,
+        216,
+        229,
+        21,
+        245,
+        32,
+        229,
+        32,
+        71,
+        100,
+        225,
+        1,
+        239,
+        6,
+        79,
+        242,
+        27,
+        79,
+        242,
+        28,
+        79,
+        242,
+        29,
+        79,
+        242,
+        30,
+        79,
+        242,
+        31,
+        229,
+        14,
+        229,
+        23,
+        229,
+        32,
+        96,
+        81,
+        97,
+        112,
+        242,
+        30,
+        229,
+        25,
+        196,
+        229,
+        30,
+        81,
+        97,
+        179,
+        229,
+        30,
+        36,
+        97,
+        242,
+        28,
+        80,
+        242,
+        27,
+        80,
+        242,
+        29,
+        69,
+        229,
+        32,
+        112,
+        229,
+        22,
+        102,
+        239,
+        112,
+        229,
+        14,
+        229,
+        24,
+        229,
+        32,
+        96,
+        81,
+        97,
+        112,
+        37,
+        96,
+        242,
+        27,
+        67,
+        229,
+        32,
+        112,
+        242,
+        33,
+        229,
+        15,
+        229,
+        24,
+        229,
+        32,
+        96,
+        81,
+        97,
+        112,
+        81,
+        96,
+        242,
+        29,
+        229,
+        29,
+        81,
+        99,
+        239,
+        39,
+        67,
+        229,
+        32,
+        229,
+        29,
+        97,
+        81,
+        96,
+        112,
+        242,
+        34,
+        229,
+        33,
+        38,
+        101,
+        197,
+        229,
+        33,
+        229,
+        34,
+        99,
+        176,
+        78,
+        196,
+        81,
+        245,
+        29,
+        237,
+        9,
+        229,
+        33,
+        39,
+        152,
+        229,
+        34,
+        152,
+        245,
+        33,
+        176,
+        79,
+        216,
+        229,
+        27,
+        229,
+        33,
+        96,
+        229,
+        28,
+        98,
+        239,
+        13,
+        229,
+        27,
+        67,
+        229,
+        32,
+        112,
+        96,
+        242,
+        27,
+        80,
+        245,
+        29,
+        182,
+        229,
+        27,
+        229,
+        33,
+        96,
+        245,
+        27,
+        176,
+        79,
+        216,
+        229,
+        15,
+        229,
+        23,
+        229,
+        32,
+        96,
+        229,
+        29,
+        113,
+        216,
+        229,
+        27,
+        229,
+        28,
+        98,
+        242,
+        25,
+        229,
+        27,
+        229,
+        28,
+        152,
+        80,
+        152,
+        242,
+        31,
+        229,
+        26,
+        75,
+        102,
+        239,
+        24,
+        72,
+        197,
+        229,
+        31,
+        229,
+        16,
+        99,
+        176,
+        78,
+        194,
+        77,
+        237,
+        10,
+        72,
+        137,
+        197,
+        229,
+        31,
+        229,
+        16,
+        101,
+        176,
+        78,
+        176,
+        78,
+        239,
+        9,
+        229,
+        31,
+        242,
+        16,
+        229,
+        32,
+        245,
+        17,
+        176,
+        79,
+        216,
+        229,
+        14,
+        229,
+        23,
+        229,
+        32,
+        96,
+        229,
+        31,
+        113,
+        216,
+        229,
+        32,
+        81,
+        96,
+        242,
+        32,
+        225,
+        254,
+        237,
+        242,
+        216,
+        229,
+        26,
+        81,
+        96,
+        242,
+        26,
+        225,
+        254,
+        237,
+        147,
+        216,
+        73,
+        194,
+        79,
+        237,
+        19,
+        26,
+        70,
+        229,
+        12,
+        96,
+        81,
+        97,
+        70,
+        229,
+        17,
+        96,
+        81,
+        97,
+        229,
+        16,
+        79,
+        234,
+        92,
+        92,
+        216,
+        76,
+        229,
+        14,
+        229,
+        15,
+        68,
+        75,
+        229,
+        12,
+        229,
+        13,
+        71,
+        70,
+        229,
+        16,
+        229,
+        17,
+        225,
+        1,
+        234,
+        98,
+        92
+      ],
+      "sources": [
+        "p15-m8"
+      ],
+      "aliases": [
+        "FzfAlgorithm>>#fuzzyMatchV2MatrixAndBacktracePattern:h0:c0:b:f:t:firstIdx:lastIdx:forward:withPositions:slab:"
+      ],
+      "specializations": [
+        {
+          "types": {
+            "0": "ByteString"
+          },
+          "sources": [
+            "p15-m8"
+          ]
+        }
+      ],
+      "known_send_literals": [
+        [
+          8,
+          "max:"
+        ]
+      ],
+      "id": "m003_FzfAlgorithm_fuzzyMatchV2MatrixAndBacktracePatte"
     },
     {
       "name": "FzfAlgorithm>>#fuzzyMatchV2Phase2:pattern:firstIdx:maxIdx:caseSensitive:normalize:forward:withPositions:slab:",
@@ -1406,7 +1955,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "FzfAlgorithm>>#fuzzyMatchV2Phase2:pattern:firstIdx:maxIdx:caseSensitive:normalize:forward:withPositions:slab:"
@@ -1418,7 +1967,7 @@
             "1": "ByteString"
           },
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -1432,7 +1981,7 @@
           "max:"
         ]
       ],
-      "id": "m003_FzfAlgorithm_fuzzyMatchV2Phase2_pattern_firstIdx"
+      "id": "m004_FzfAlgorithm_fuzzyMatchV2Phase2_pattern_firstIdx"
     },
     {
       "name": "FzfNormalizer class>>#isPureAscii:",
@@ -1513,7 +2062,7 @@
         89
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "FzfNormalizer class>>#isPureAscii:"
@@ -1525,7 +2074,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -1535,7 +2084,7 @@
           "byteAt:"
         ]
       ],
-      "id": "m004_FzfNormalizer_class_isPureAscii"
+      "id": "m005_FzfNormalizer_class_isPureAscii"
     },
     {
       "name": "FzfTopKHeap>>#siftDown:",
@@ -1644,7 +2193,7 @@
         88
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "FzfTopKHeap>>#siftDown:"
@@ -1655,11 +2204,11 @@
             "0": "SmallInteger"
           },
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
-      "id": "m005_FzfTopKHeap_siftDown"
+      "id": "m006_FzfTopKHeap_siftDown"
     },
     {
       "name": "ModernCairoStamps class>>#premultipliedWordAlpha:red:green:blue:",
@@ -1746,7 +2295,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "ModernCairoStamps class>>#premultipliedWordAlpha:red:green:blue:"
@@ -1760,7 +2309,7 @@
             "3": "SmallInteger"
           },
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -1770,7 +2319,7 @@
           "min:"
         ]
       ],
-      "id": "m006_ModernCairoStamps_class_premultipliedWordAlpha_r"
+      "id": "m007_ModernCairoStamps_class_premultipliedWordAlpha_r"
     },
     {
       "name": "ModernCairoStamps class>>#renderCornerCoverageFallbackSize:cornerIndex:borderWidth:",
@@ -2186,7 +2735,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "ModernCairoStamps class>>#renderCornerCoverageFallbackSize:cornerIndex:borderWidth:"
@@ -2200,7 +2749,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -2214,7 +2763,7 @@
           "max:"
         ]
       ],
-      "id": "m007_ModernCairoStamps_class_renderCornerCoverageFall"
+      "id": "m008_ModernCairoStamps_class_renderCornerCoverageFall"
     },
     {
       "name": "ModernCairoStamps class>>#segmentDistanceX:y:x1:y1:x2:y2:",
@@ -2304,7 +2853,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "ModernCairoStamps class>>#segmentDistanceX:y:x1:y1:x2:y2:"
@@ -2320,7 +2869,7 @@
             "5": "SmallFloat64"
           },
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -2342,7 +2891,7 @@
           "sqrt"
         ]
       ],
-      "id": "m008_ModernCairoStamps_class_segmentDistanceX_y_x1_y1"
+      "id": "m009_ModernCairoStamps_class_segmentDistanceX_y_x1_y1"
     },
     {
       "name": "ModernCairoStamps class>>#unpremultiplyForm:",
@@ -2489,7 +3038,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "ModernCairoStamps class>>#unpremultiplyForm:"
@@ -2501,7 +3050,7 @@
           "min:"
         ]
       ],
-      "id": "m009_ModernCairoStamps_class_unpremultiplyForm"
+      "id": "m010_ModernCairoStamps_class_unpremultiplyForm"
     },
     {
       "name": "ModernCornerRounder class>>#blendCornerUnder:over:outerAlphas:borderAlphas:borderColor:size:",
@@ -2889,7 +3438,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "ModernCornerRounder class>>#blendCornerUnder:over:outerAlphas:borderAlphas:borderColor:size:"
@@ -2902,7 +3451,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -2912,7 +3461,7 @@
           "min:"
         ]
       ],
-      "id": "m010_ModernCornerRounder_class_blendCornerUnder_over_"
+      "id": "m011_ModernCornerRounder_class_blendCornerUnder_over_"
     },
     {
       "name": "RTGridCollection>>#keysFor:",
@@ -3201,13 +3750,13 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "RTGridCollection>>#keysFor:"
       ],
       "aot_unroll": 4,
-      "id": "m011_RTGridCollection_keysFor"
+      "id": "m012_RTGridCollection_keysFor"
     },
     {
       "name": "RTPackedTreeCollection>>#hilbertX:y:",
@@ -3309,7 +3858,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "RTPackedTreeCollection>>#hilbertX:y:"
@@ -3322,7 +3871,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -3332,7 +3881,7 @@
           "bitXor:"
         ]
       ],
-      "id": "m012_RTPackedTreeCollection_hilbertX_y"
+      "id": "m013_RTPackedTreeCollection_hilbertX_y"
     },
     {
       "name": "RTreeCollection>>#hilbertX:y:order:",
@@ -3446,7 +3995,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "RTreeCollection>>#hilbertX:y:order:"
@@ -3460,7 +4009,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -3470,25 +4019,125 @@
           "bitXor:"
         ]
       ],
-      "id": "m013_RTreeCollection_hilbertX_y_order"
+      "id": "m014_RTreeCollection_hilbertX_y_order"
     },
     {
       "name": "SimdCSVNumbers class>>#integerFrom:",
-      "header_oop": "0x8000000009600099",
+      "header_oop": "0x800000000a500099",
       "num_args": 1,
-      "num_temps": 11,
+      "num_temps": 18,
       "num_literals": 19,
       "bc_start": 168,
-      "bc_len": 161,
-      "fnv1a_64": "0x186ced8be38c46f9",
+      "bc_len": 269,
+      "fnv1a_64": "0xd2d031a19599987b",
       "bytecodes": [
-        76,
         64,
+        242,
+        8,
+        79,
+        242,
+        9,
+        79,
+        242,
+        10,
+        79,
+        242,
+        11,
+        81,
+        242,
+        9,
+        72,
+        114,
+        242,
+        10,
+        73,
+        74,
+        100,
+        239,
+        15,
+        72,
+        73,
         144,
+        242,
+        11,
+        75,
+        33,
+        102,
+        193,
+        77,
+        178,
+        75,
+        34,
+        102,
+        176,
+        78,
+        239,
+        9,
+        73,
+        81,
+        96,
+        242,
+        9,
+        225,
+        255,
+        237,
+        224,
+        73,
         209,
-        76,
         64,
-        145,
+        242,
+        12,
+        79,
+        242,
+        13,
+        79,
+        242,
+        14,
+        229,
+        12,
+        114,
+        242,
+        13,
+        229,
+        13,
+        81,
+        101,
+        239,
+        19,
+        229,
+        12,
+        229,
+        13,
+        144,
+        242,
+        14,
+        229,
+        14,
+        33,
+        102,
+        193,
+        77,
+        179,
+        229,
+        14,
+        34,
+        102,
+        176,
+        78,
+        239,
+        10,
+        229,
+        13,
+        81,
+        97,
+        242,
+        13,
+        225,
+        255,
+        237,
+        218,
+        229,
+        13,
         210,
         65,
         66,
@@ -3499,7 +4148,7 @@
         216,
         64,
         65,
-        146,
+        144,
         35,
         102,
         212,
@@ -3509,7 +4158,7 @@
         180,
         64,
         65,
-        146,
+        144,
         36,
         102,
         197,
@@ -3538,29 +4187,33 @@
         215,
         66,
         242,
-        8,
+        15,
         65,
         245,
-        10,
-        74,
-        72,
+        17,
+        229,
+        17,
+        229,
+        15,
         100,
         239,
-        82,
+        87,
         79,
         242,
-        9,
+        16,
         64,
-        74,
-        146,
+        229,
+        17,
+        144,
         37,
         97,
         242,
-        9,
-        73,
+        16,
+        229,
+        16,
         80,
-        38,
-        167,
+        34,
+        166,
         193,
         79,
         176,
@@ -3571,8 +4224,9 @@
         99,
         193,
         77,
-        178,
-        73,
+        179,
+        229,
+        16,
         80,
         99,
         197,
@@ -3585,24 +4239,25 @@
         79,
         216,
         67,
-        40,
+        39,
         99,
         192,
         91,
         79,
         216,
         70,
-        41,
+        40,
         104,
-        73,
+        229,
+        16,
         96,
         214,
         71,
-        41,
+        40,
         104,
         215,
         71,
-        42,
+        41,
         102,
         239,
         12,
@@ -3620,15 +4275,16 @@
         176,
         79,
         216,
-        74,
+        229,
+        17,
         81,
         96,
         242,
-        10,
+        17,
         225,
         255,
         237,
-        169,
+        162,
         216,
         69,
         71,
@@ -3637,15 +4293,16 @@
         96,
         213,
         68,
-        194,
+        195,
+        80,
         69,
-        139,
+        97,
         176,
         69,
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "SimdCSVNumbers class>>#integerFrom:"
@@ -3657,21 +4314,21 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
       "known_send_literals": [
         [
-          2,
+          0,
           "basicAt:"
         ],
         [
-          7,
+          6,
           "between:and:"
         ]
       ],
-      "id": "m014_SimdCSVNumbers_class_integerFrom"
+      "id": "m015_SimdCSVNumbers_class_integerFrom"
     },
     {
       "name": "SimdCSVSmalltalk>>#decodeUTF8:from:to:",
@@ -3929,7 +4586,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "SimdCSVSmalltalk>>#decodeUTF8:from:to:"
@@ -3942,7 +4599,7 @@
           },
           "unroll": 4,
           "sources": [
-            "p15-m6"
+            "p15-m8"
           ]
         }
       ],
@@ -3956,7 +4613,7 @@
           "between:and:"
         ]
       ],
-      "id": "m015_SimdCSVSmalltalk_decodeUTF8_from_to"
+      "id": "m016_SimdCSVSmalltalk_decodeUTF8_from_to"
     },
     {
       "name": "SimdCSVSmalltalk>>#integer",
@@ -4151,7 +4808,7 @@
         92
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "SimdCSVSmalltalk>>#integer"
@@ -4167,7 +4824,7 @@
           "between:and:"
         ]
       ],
-      "id": "m016_SimdCSVSmalltalk_integer"
+      "id": "m017_SimdCSVSmalltalk_integer"
     },
     {
       "name": "SimdCSVSmalltalk>>#scan",
@@ -4559,7 +5216,7 @@
         88
       ],
       "sources": [
-        "p15-m6"
+        "p15-m8"
       ],
       "aliases": [
         "SimdCSVSmalltalk>>#scan"
@@ -4571,7 +5228,7 @@
           "basicAt:"
         ]
       ],
-      "id": "m017_SimdCSVSmalltalk_scan"
+      "id": "m018_SimdCSVSmalltalk_scan"
     },
     {
       "name": "Integer>>#benchmark",
@@ -4680,7 +5337,7 @@
       "aliases": [
         "Integer>>#benchmark"
       ],
-      "id": "m018_Integer_benchmark"
+      "id": "m019_Integer_benchmark"
     },
     {
       "name": "Integer>>#benchFib",
@@ -4721,7 +5378,7 @@
       "aliases": [
         "Integer>>#benchFib"
       ],
-      "id": "m019_Integer_benchFib"
+      "id": "m020_Integer_benchFib"
     },
     {
       "name": "Integer>>#timesRepeat:",
@@ -4762,7 +5419,7 @@
       "aliases": [
         "Integer>>#timesRepeat:"
       ],
-      "id": "m020_Integer_timesRepeat"
+      "id": "m021_Integer_timesRepeat"
     },
     {
       "name": "Integer>>#gcd:",
@@ -4964,7 +5621,7 @@
       "aliases": [
         "Integer>>#gcd:"
       ],
-      "id": "m021_Integer_gcd"
+      "id": "m022_Integer_gcd"
     },
     {
       "name": "Number>>#to:do:",
@@ -5006,7 +5663,7 @@
       "aliases": [
         "Number>>#to:do:"
       ],
-      "id": "m022_Number_to_do"
+      "id": "m023_Number_to_do"
     },
     {
       "name": "Number>>#asPoint",
@@ -5032,7 +5689,7 @@
       "aliases": [
         "Number>>#asPoint"
       ],
-      "id": "m023_Number_asPoint"
+      "id": "m024_Number_asPoint"
     },
     {
       "name": "Number>>#abs",
@@ -5063,7 +5720,7 @@
       "aliases": [
         "Number>>#abs"
       ],
-      "id": "m024_Number_abs"
+      "id": "m025_Number_abs"
     },
     {
       "name": "Number>>#negated",
@@ -5089,7 +5746,7 @@
       "aliases": [
         "Number>>#negated"
       ],
-      "id": "m025_Number_negated"
+      "id": "m026_Number_negated"
     },
     {
       "name": "Magnitude>>#max:",
@@ -5119,7 +5776,7 @@
       "aliases": [
         "Magnitude>>#max:"
       ],
-      "id": "m026_Magnitude_max"
+      "id": "m027_Magnitude_max"
     },
     {
       "name": "Magnitude>>#min:",
@@ -5149,7 +5806,7 @@
       "aliases": [
         "Magnitude>>#min:"
       ],
-      "id": "m027_Magnitude_min"
+      "id": "m028_Magnitude_min"
     },
     {
       "name": "Magnitude>>#min:max:",
@@ -5177,7 +5834,7 @@
       "aliases": [
         "Magnitude>>#min:max:"
       ],
-      "id": "m028_Magnitude_min_max"
+      "id": "m029_Magnitude_min_max"
     },
     {
       "name": "Magnitude>>#between:and:",
@@ -5209,7 +5866,7 @@
       "aliases": [
         "Magnitude>>#between:and:"
       ],
-      "id": "m029_Magnitude_between_and"
+      "id": "m030_Magnitude_between_and"
     },
     {
       "name": "SmallInteger>>#gcd:",
@@ -5253,7 +5910,7 @@
       "aliases": [
         "SmallInteger>>#gcd:"
       ],
-      "id": "m030_SmallInteger_gcd"
+      "id": "m031_SmallInteger_gcd"
     },
     {
       "name": "Float>>#abs",
@@ -5285,7 +5942,7 @@
       "aliases": [
         "Float>>#abs"
       ],
-      "id": "m031_Float_abs"
+      "id": "m032_Float_abs"
     },
     {
       "name": "Float>>#negated",
@@ -5311,7 +5968,7 @@
       "aliases": [
         "Float>>#negated"
       ],
-      "id": "m032_Float_negated"
+      "id": "m033_Float_negated"
     },
     {
       "name": "Object>>#=",
@@ -5337,7 +5994,7 @@
       "aliases": [
         "Object>>#="
       ],
-      "id": "m033_Object"
+      "id": "m034_Object"
     },
     {
       "name": "Object>>#~=",
@@ -5365,7 +6022,7 @@
       "aliases": [
         "Object>>#~="
       ],
-      "id": "m034_Object"
+      "id": "m035_Object"
     },
     {
       "name": "UndefinedObject>>#ifNil:",
@@ -5390,7 +6047,7 @@
       "aliases": [
         "UndefinedObject>>#ifNil:"
       ],
-      "id": "m035_UndefinedObject_ifNil"
+      "id": "m036_UndefinedObject_ifNil"
     },
     {
       "name": "UndefinedObject>>#ifNotNil:",
@@ -5413,7 +6070,7 @@
       "aliases": [
         "UndefinedObject>>#ifNotNil:"
       ],
-      "id": "m036_UndefinedObject_ifNotNil"
+      "id": "m037_UndefinedObject_ifNotNil"
     },
     {
       "name": "Character>>#<",
@@ -5441,7 +6098,7 @@
       "aliases": [
         "Character>>#<"
       ],
-      "id": "m037_Character"
+      "id": "m038_Character"
     },
     {
       "name": "Character>>#>",
@@ -5469,7 +6126,7 @@
       "aliases": [
         "Character>>#>"
       ],
-      "id": "m038_Character"
+      "id": "m039_Character"
     },
     {
       "name": "Character>>#isDigit",
@@ -5501,7 +6158,7 @@
         "Character>>#isLowercase",
         "Character>>#isUppercase"
       ],
-      "id": "m039_Character_isDigit"
+      "id": "m040_Character_isDigit"
     },
     {
       "name": "Character>>#isSeparator",
@@ -5557,7 +6214,7 @@
       "aliases": [
         "Character>>#isSeparator"
       ],
-      "id": "m040_Character_isSeparator"
+      "id": "m041_Character_isSeparator"
     },
     {
       "name": "Character>>#isAlphaNumeric",
@@ -5587,7 +6244,7 @@
       "aliases": [
         "Character>>#isAlphaNumeric"
       ],
-      "id": "m041_Character_isAlphaNumeric"
+      "id": "m042_Character_isAlphaNumeric"
     },
     {
       "name": "Point>>#+",
@@ -5630,7 +6287,7 @@
       "aliases": [
         "Point>>#+"
       ],
-      "id": "m042_Point"
+      "id": "m043_Point"
     },
     {
       "name": "Point>>#-",
@@ -5673,7 +6330,7 @@
       "aliases": [
         "Point>>#-"
       ],
-      "id": "m043_Point"
+      "id": "m044_Point"
     },
     {
       "name": "Point>>#*",
@@ -5716,7 +6373,7 @@
       "aliases": [
         "Point>>#*"
       ],
-      "id": "m044_Point"
+      "id": "m045_Point"
     },
     {
       "name": "Point>>#/",
@@ -5759,7 +6416,7 @@
       "aliases": [
         "Point>>#/"
       ],
-      "id": "m045_Point"
+      "id": "m046_Point"
     },
     {
       "name": "Point>>#=",
@@ -5802,7 +6459,7 @@
       "aliases": [
         "Point>>#="
       ],
-      "id": "m046_Point"
+      "id": "m047_Point"
     },
     {
       "name": "Point>>#<",
@@ -5836,7 +6493,7 @@
       "aliases": [
         "Point>>#<"
       ],
-      "id": "m047_Point"
+      "id": "m048_Point"
     },
     {
       "name": "Point>>#<=",
@@ -5870,7 +6527,7 @@
       "aliases": [
         "Point>>#<="
       ],
-      "id": "m048_Point"
+      "id": "m049_Point"
     },
     {
       "name": "Point>>#>",
@@ -5904,7 +6561,7 @@
       "aliases": [
         "Point>>#>"
       ],
-      "id": "m049_Point"
+      "id": "m050_Point"
     },
     {
       "name": "Point>>#>=",
@@ -5938,7 +6595,7 @@
       "aliases": [
         "Point>>#>="
       ],
-      "id": "m050_Point"
+      "id": "m051_Point"
     },
     {
       "name": "Point>>#max:",
@@ -5971,7 +6628,7 @@
         "Point>>#max:",
         "Point>>#min:"
       ],
-      "id": "m051_Point_max"
+      "id": "m052_Point_max"
     },
     {
       "name": "Point>>#abs",
@@ -5999,7 +6656,7 @@
       "aliases": [
         "Point>>#abs"
       ],
-      "id": "m052_Point_abs"
+      "id": "m053_Point_abs"
     },
     {
       "name": "Point>>#negated",
@@ -6029,7 +6686,7 @@
       "aliases": [
         "Point>>#negated"
       ],
-      "id": "m053_Point_negated"
+      "id": "m054_Point_negated"
     },
     {
       "name": "Point>>#rounded",
@@ -6064,7 +6721,7 @@
         "Point>>#rounded",
         "Point>>#truncated"
       ],
-      "id": "m054_Point_rounded"
+      "id": "m055_Point_rounded"
     },
     {
       "name": "Point>>#setX:setY:",
@@ -6092,7 +6749,7 @@
         "Association>>#key:value:",
         "Point>>#setX:setY:"
       ],
-      "id": "m055_Point_setX_setY"
+      "id": "m056_Point_setX_setY"
     },
     {
       "name": "Point>>#corner:",
@@ -6120,7 +6777,7 @@
         "Point>>#corner:",
         "Point>>#extent:"
       ],
-      "id": "m056_Point_corner"
+      "id": "m057_Point_corner"
     },
     {
       "name": "Point>>#asMargin",
@@ -6147,7 +6804,7 @@
         "Number>>#asMargin",
         "Point>>#asMargin"
       ],
-      "id": "m057_Point_asMargin"
+      "id": "m058_Point_asMargin"
     },
     {
       "name": "Point>>#dotProduct:",
@@ -6179,7 +6836,7 @@
       "aliases": [
         "Point>>#dotProduct:"
       ],
-      "id": "m058_Point_dotProduct"
+      "id": "m059_Point_dotProduct"
     },
     {
       "name": "Point>>#hash",
@@ -6209,7 +6866,7 @@
       "aliases": [
         "Point>>#hash"
       ],
-      "id": "m059_Point_hash"
+      "id": "m060_Point_hash"
     },
     {
       "name": "Point>>#isZero",
@@ -6239,7 +6896,7 @@
       "aliases": [
         "Point>>#isZero"
       ],
-      "id": "m060_Point_isZero"
+      "id": "m061_Point_isZero"
     },
     {
       "name": "Point class>>#x:y:",
@@ -6269,7 +6926,7 @@
         "Point class>>#x:y:",
         "Rectangle class>>#origin:corner:"
       ],
-      "id": "m061_Point_class_x_y"
+      "id": "m062_Point_class_x_y"
     },
     {
       "name": "Rectangle>>#setPoint:point:",
@@ -6316,7 +6973,7 @@
       "aliases": [
         "Rectangle>>#setPoint:point:"
       ],
-      "id": "m062_Rectangle_setPoint_point"
+      "id": "m063_Rectangle_setPoint_point"
     },
     {
       "name": "Rectangle>>#left",
@@ -6341,7 +6998,7 @@
       "aliases": [
         "Rectangle>>#left"
       ],
-      "id": "m063_Rectangle_left"
+      "id": "m064_Rectangle_left"
     },
     {
       "name": "Rectangle>>#right",
@@ -6366,7 +7023,7 @@
       "aliases": [
         "Rectangle>>#right"
       ],
-      "id": "m064_Rectangle_right"
+      "id": "m065_Rectangle_right"
     },
     {
       "name": "Rectangle>>#top",
@@ -6391,7 +7048,7 @@
       "aliases": [
         "Rectangle>>#top"
       ],
-      "id": "m065_Rectangle_top"
+      "id": "m066_Rectangle_top"
     },
     {
       "name": "Rectangle>>#bottom",
@@ -6416,7 +7073,7 @@
       "aliases": [
         "Rectangle>>#bottom"
       ],
-      "id": "m066_Rectangle_bottom"
+      "id": "m067_Rectangle_bottom"
     },
     {
       "name": "Margin class>>#fromNumber:",
@@ -6447,7 +7104,7 @@
         "Margin class>>#fromNumber:",
         "Margin class>>#fromPoint:"
       ],
-      "id": "m067_Margin_class_fromNumber"
+      "id": "m068_Margin_class_fromNumber"
     },
     {
       "name": "Margin>>#fromPoint:",
@@ -6482,7 +7139,7 @@
       "aliases": [
         "Margin>>#fromPoint:"
       ],
-      "id": "m068_Margin_fromPoint"
+      "id": "m069_Margin_fromPoint"
     },
     {
       "name": "Margin>>#expandRectangle:",
@@ -6528,7 +7185,7 @@
       "aliases": [
         "Margin>>#expandRectangle:"
       ],
-      "id": "m069_Margin_expandRectangle"
+      "id": "m070_Margin_expandRectangle"
     },
     {
       "name": "Margin>>#insetRectangle:",
@@ -6586,7 +7243,7 @@
       "aliases": [
         "Margin>>#insetRectangle:"
       ],
-      "id": "m070_Margin_insetRectangle"
+      "id": "m071_Margin_insetRectangle"
     },
     {
       "name": "Rectangle class>>#left:right:top:bottom:",
@@ -6617,7 +7274,7 @@
       "aliases": [
         "Rectangle class>>#left:right:top:bottom:"
       ],
-      "id": "m071_Rectangle_class_left_right_top_bottom"
+      "id": "m072_Rectangle_class_left_right_top_bottom"
     },
     {
       "name": "Rectangle>>#width",
@@ -6645,7 +7302,7 @@
       "aliases": [
         "Rectangle>>#width"
       ],
-      "id": "m072_Rectangle_width"
+      "id": "m073_Rectangle_width"
     },
     {
       "name": "Rectangle>>#height",
@@ -6673,7 +7330,7 @@
       "aliases": [
         "Rectangle>>#height"
       ],
-      "id": "m073_Rectangle_height"
+      "id": "m074_Rectangle_height"
     },
     {
       "name": "Rectangle>>#extent",
@@ -6699,7 +7356,7 @@
       "aliases": [
         "Rectangle>>#extent"
       ],
-      "id": "m074_Rectangle_extent"
+      "id": "m075_Rectangle_extent"
     },
     {
       "name": "Rectangle>>#containsPoint:",
@@ -6731,7 +7388,7 @@
       "aliases": [
         "Rectangle>>#containsPoint:"
       ],
-      "id": "m075_Rectangle_containsPoint"
+      "id": "m076_Rectangle_containsPoint"
     },
     {
       "name": "Rectangle>>#intersects:",
@@ -6796,7 +7453,7 @@
       "aliases": [
         "Rectangle>>#intersects:"
       ],
-      "id": "m076_Rectangle_intersects"
+      "id": "m077_Rectangle_intersects"
     },
     {
       "name": "Rectangle>>#intersect:",
@@ -6824,7 +7481,7 @@
       "aliases": [
         "Rectangle>>#intersect:"
       ],
-      "id": "m077_Rectangle_intersect"
+      "id": "m078_Rectangle_intersect"
     },
     {
       "name": "Rectangle>>#merge:",
@@ -6857,7 +7514,7 @@
       "aliases": [
         "Rectangle>>#merge:"
       ],
-      "id": "m078_Rectangle_merge"
+      "id": "m079_Rectangle_merge"
     },
     {
       "name": "Rectangle>>#translateBy:",
@@ -6888,7 +7545,7 @@
       "aliases": [
         "Rectangle>>#translateBy:"
       ],
-      "id": "m079_Rectangle_translateBy"
+      "id": "m080_Rectangle_translateBy"
     },
     {
       "name": "Rectangle>>#insetBy:",
@@ -6916,7 +7573,7 @@
         "Rectangle>>#expandBy:",
         "Rectangle>>#insetBy:"
       ],
-      "id": "m080_Rectangle_insetBy"
+      "id": "m081_Rectangle_insetBy"
     },
     {
       "name": "Rectangle>>#=",
@@ -6959,7 +7616,7 @@
       "aliases": [
         "Rectangle>>#="
       ],
-      "id": "m081_Rectangle"
+      "id": "m082_Rectangle"
     },
     {
       "name": "Rectangle class>>#origin:extent:",
@@ -7001,7 +7658,7 @@
       "aliases": [
         "Rectangle class>>#origin:extent:"
       ],
-      "id": "m082_Rectangle_class_origin_extent"
+      "id": "m083_Rectangle_class_origin_extent"
     },
     {
       "name": "Association>>#value:",
@@ -7026,7 +7683,7 @@
       "aliases": [
         "Association>>#value:"
       ],
-      "id": "m083_Association_value"
+      "id": "m084_Association_value"
     },
     {
       "name": "Association>>#=",
@@ -7060,7 +7717,7 @@
       "aliases": [
         "Association>>#="
       ],
-      "id": "m084_Association"
+      "id": "m085_Association"
     },
     {
       "name": "HashedCollection>>#findElementOrNil:",
@@ -7099,7 +7756,7 @@
       "aliases": [
         "HashedCollection>>#findElementOrNil:"
       ],
-      "id": "m085_HashedCollection_findElementOrNil"
+      "id": "m086_HashedCollection_findElementOrNil"
     },
     {
       "name": "HashedCollection>>#fullCheck",
@@ -7139,7 +7796,7 @@
       "aliases": [
         "HashedCollection>>#fullCheck"
       ],
-      "id": "m086_HashedCollection_fullCheck"
+      "id": "m087_HashedCollection_fullCheck"
     },
     {
       "name": "HashedCollection>>#atNewIndex:put:",
@@ -7174,7 +7831,7 @@
       "aliases": [
         "HashedCollection>>#atNewIndex:put:"
       ],
-      "id": "m087_HashedCollection_atNewIndex_put"
+      "id": "m088_HashedCollection_atNewIndex_put"
     },
     {
       "name": "Dictionary>>#scanFor:",
@@ -7285,7 +7942,7 @@
       "aliases": [
         "Dictionary>>#scanFor:"
       ],
-      "id": "m088_Dictionary_scanFor"
+      "id": "m089_Dictionary_scanFor"
     },
     {
       "name": "Dictionary>>#at:",
@@ -7315,7 +7972,7 @@
       "aliases": [
         "Dictionary>>#at:"
       ],
-      "id": "m089_Dictionary_at"
+      "id": "m090_Dictionary_at"
     },
     {
       "name": "Dictionary>>#at:ifAbsent:",
@@ -7352,7 +8009,7 @@
       "aliases": [
         "Dictionary>>#at:ifAbsent:"
       ],
-      "id": "m090_Dictionary_at_ifAbsent"
+      "id": "m091_Dictionary_at_ifAbsent"
     },
     {
       "name": "Dictionary>>#at:ifPresent:",
@@ -7391,7 +8048,7 @@
       "aliases": [
         "Dictionary>>#at:ifPresent:"
       ],
-      "id": "m091_Dictionary_at_ifPresent"
+      "id": "m092_Dictionary_at_ifPresent"
     },
     {
       "name": "Dictionary>>#at:ifAbsentPut:",
@@ -7422,7 +8079,7 @@
       "aliases": [
         "Dictionary>>#at:ifAbsentPut:"
       ],
-      "id": "m092_Dictionary_at_ifAbsentPut"
+      "id": "m093_Dictionary_at_ifAbsentPut"
     },
     {
       "name": "Dictionary>>#at:put:",
@@ -7470,7 +8127,7 @@
       "aliases": [
         "Dictionary>>#at:put:"
       ],
-      "id": "m093_Dictionary_at_put"
+      "id": "m094_Dictionary_at_put"
     },
     {
       "name": "Dictionary>>#includesKey:",
@@ -7501,7 +8158,7 @@
         "Dictionary>>#includesKey:",
         "Set>>#includes:"
       ],
-      "id": "m094_Dictionary_includesKey"
+      "id": "m095_Dictionary_includesKey"
     },
     {
       "name": "Dictionary>>#associationsDo:",
@@ -7538,7 +8195,7 @@
       "aliases": [
         "Dictionary>>#associationsDo:"
       ],
-      "id": "m095_Dictionary_associationsDo"
+      "id": "m096_Dictionary_associationsDo"
     },
     {
       "name": "Dictionary>>#keysAndValuesDo:",
@@ -7567,7 +8224,7 @@
       "aliases": [
         "Dictionary>>#keysAndValuesDo:"
       ],
-      "id": "m096_Dictionary_keysAndValuesDo"
+      "id": "m097_Dictionary_keysAndValuesDo"
     },
     {
       "name": "Dictionary>>#valuesDo:",
@@ -7634,7 +8291,7 @@
       "aliases": [
         "Dictionary>>#valuesDo:"
       ],
-      "id": "m097_Dictionary_valuesDo"
+      "id": "m098_Dictionary_valuesDo"
     },
     {
       "name": "Dictionary>>#do:",
@@ -7661,7 +8318,7 @@
         "Dictionary>>#do:",
         "OrderedCollection>>#add:"
       ],
-      "id": "m098_Dictionary_do"
+      "id": "m099_Dictionary_do"
     },
     {
       "name": "IdentityDictionary>>#scanFor:",
@@ -7772,7 +8429,7 @@
       "aliases": [
         "IdentityDictionary>>#scanFor:"
       ],
-      "id": "m099_IdentityDictionary_scanFor"
+      "id": "m100_IdentityDictionary_scanFor"
     },
     {
       "name": "Set>>#scanFor:",
@@ -7844,7 +8501,7 @@
       "aliases": [
         "Set>>#scanFor:"
       ],
-      "id": "m100_Set_scanFor"
+      "id": "m101_Set_scanFor"
     },
     {
       "name": "Set>>#add:",
@@ -7886,7 +8543,7 @@
       "aliases": [
         "Set>>#add:"
       ],
-      "id": "m101_Set_add"
+      "id": "m102_Set_add"
     },
     {
       "name": "Set>>#do:",
@@ -7953,7 +8610,7 @@
       "aliases": [
         "Set>>#do:"
       ],
-      "id": "m102_Set_do"
+      "id": "m103_Set_do"
     },
     {
       "name": "Collection>>#inject:into:",
@@ -7994,7 +8651,7 @@
       "aliases": [
         "Collection>>#inject:into:"
       ],
-      "id": "m103_Collection_inject_into"
+      "id": "m104_Collection_inject_into"
     },
     {
       "name": "SequenceableCollection>>#atAllPut:",
@@ -8056,7 +8713,7 @@
       "aliases": [
         "SequenceableCollection>>#atAllPut:"
       ],
-      "id": "m104_SequenceableCollection_atAllPut"
+      "id": "m105_SequenceableCollection_atAllPut"
     },
     {
       "name": "SequenceableCollection>>#from:to:put:",
@@ -8135,7 +8792,7 @@
       "aliases": [
         "SequenceableCollection>>#from:to:put:"
       ],
-      "id": "m105_SequenceableCollection_from_to_put"
+      "id": "m106_SequenceableCollection_from_to_put"
     },
     {
       "name": "SequenceableCollection>>#do:",
@@ -8184,7 +8841,7 @@
       "aliases": [
         "SequenceableCollection>>#do:"
       ],
-      "id": "m106_SequenceableCollection_do"
+      "id": "m107_SequenceableCollection_do"
     },
     {
       "name": "SequenceableCollection>>#withIndexDo:",
@@ -8234,7 +8891,7 @@
       "aliases": [
         "SequenceableCollection>>#withIndexDo:"
       ],
-      "id": "m107_SequenceableCollection_withIndexDo"
+      "id": "m108_SequenceableCollection_withIndexDo"
     },
     {
       "name": "SequenceableCollection>>#collect:",
@@ -8293,7 +8950,7 @@
       "aliases": [
         "SequenceableCollection>>#collect:"
       ],
-      "id": "m108_SequenceableCollection_collect"
+      "id": "m109_SequenceableCollection_collect"
     },
     {
       "name": "SequenceableCollection>>#indexOf:startingAt:ifAbsent:",
@@ -8348,7 +9005,7 @@
       "aliases": [
         "SequenceableCollection>>#indexOf:startingAt:ifAbsent:"
       ],
-      "id": "m109_SequenceableCollection_indexOf_startingAt_ifAbse"
+      "id": "m110_SequenceableCollection_indexOf_startingAt_ifAbse"
     },
     {
       "name": "SequenceableCollection>>#includes:",
@@ -8376,7 +9033,7 @@
       "aliases": [
         "SequenceableCollection>>#includes:"
       ],
-      "id": "m110_SequenceableCollection_includes"
+      "id": "m111_SequenceableCollection_includes"
     },
     {
       "name": "SequenceableCollection>>#first",
@@ -8402,7 +9059,7 @@
       "aliases": [
         "SequenceableCollection>>#first"
       ],
-      "id": "m111_SequenceableCollection_first"
+      "id": "m112_SequenceableCollection_first"
     },
     {
       "name": "SequenceableCollection>>#last",
@@ -8429,7 +9086,7 @@
       "aliases": [
         "SequenceableCollection>>#last"
       ],
-      "id": "m112_SequenceableCollection_last"
+      "id": "m113_SequenceableCollection_last"
     },
     {
       "name": "SequenceableCollection>>#copyFrom:to:",
@@ -8468,7 +9125,7 @@
       "aliases": [
         "SequenceableCollection>>#copyFrom:to:"
       ],
-      "id": "m113_SequenceableCollection_copyFrom_to"
+      "id": "m114_SequenceableCollection_copyFrom_to"
     },
     {
       "name": "SequenceableCollection>>#=",
@@ -8511,7 +9168,7 @@
       "aliases": [
         "SequenceableCollection>>#="
       ],
-      "id": "m114_SequenceableCollection"
+      "id": "m115_SequenceableCollection"
     },
     {
       "name": "OrderedCollection>>#addLast:",
@@ -8552,7 +9209,7 @@
       "aliases": [
         "OrderedCollection>>#addLast:"
       ],
-      "id": "m115_OrderedCollection_addLast"
+      "id": "m116_OrderedCollection_addLast"
     },
     {
       "name": "OrderedCollection>>#at:",
@@ -8604,7 +9261,7 @@
       "aliases": [
         "OrderedCollection>>#at:"
       ],
-      "id": "m116_OrderedCollection_at"
+      "id": "m117_OrderedCollection_at"
     },
     {
       "name": "OrderedCollection>>#at:put:",
@@ -8657,7 +9314,7 @@
       "aliases": [
         "OrderedCollection>>#at:put:"
       ],
-      "id": "m117_OrderedCollection_at_put"
+      "id": "m118_OrderedCollection_at_put"
     },
     {
       "name": "OrderedCollection>>#size",
@@ -8685,7 +9342,7 @@
       "aliases": [
         "OrderedCollection>>#size"
       ],
-      "id": "m118_OrderedCollection_size"
+      "id": "m119_OrderedCollection_size"
     },
     {
       "name": "OrderedCollection>>#do:",
@@ -8733,7 +9390,7 @@
       "aliases": [
         "OrderedCollection>>#do:"
       ],
-      "id": "m119_OrderedCollection_do"
+      "id": "m120_OrderedCollection_do"
     },
     {
       "name": "OrderedCollection>>#resetTo:",
@@ -8762,7 +9419,7 @@
       "aliases": [
         "OrderedCollection>>#resetTo:"
       ],
-      "id": "m120_OrderedCollection_resetTo"
+      "id": "m121_OrderedCollection_resetTo"
     },
     {
       "name": "Interval>>#do:",
@@ -8813,7 +9470,7 @@
       "aliases": [
         "Interval>>#do:"
       ],
-      "id": "m121_Interval_do"
+      "id": "m122_Interval_do"
     },
     {
       "name": "Interval>>#size",
@@ -8869,7 +9526,7 @@
       "aliases": [
         "Interval>>#size"
       ],
-      "id": "m122_Interval_size"
+      "id": "m123_Interval_size"
     },
     {
       "name": "Interval>>#at:",
@@ -8910,7 +9567,7 @@
       "aliases": [
         "Interval>>#at:"
       ],
-      "id": "m123_Interval_at"
+      "id": "m124_Interval_at"
     },
     {
       "name": "String>>#=",
@@ -8954,7 +9611,7 @@
       "aliases": [
         "String>>#="
       ],
-      "id": "m124_String"
+      "id": "m125_String"
     },
     {
       "name": "String>>#beginsWith:",
@@ -9019,7 +9676,7 @@
       "aliases": [
         "String>>#beginsWith:"
       ],
-      "id": "m125_String_beginsWith"
+      "id": "m126_String_beginsWith"
     },
     {
       "name": "String>>#endsWith:",
@@ -9090,7 +9747,7 @@
       "aliases": [
         "String>>#endsWith:"
       ],
-      "id": "m126_String_endsWith"
+      "id": "m127_String_endsWith"
     },
     {
       "name": "String>>#findString:startingAt:caseSensitive:",
@@ -9170,7 +9827,7 @@
       "aliases": [
         "String>>#findString:startingAt:caseSensitive:"
       ],
-      "id": "m127_String_findString_startingAt_caseSensitive"
+      "id": "m128_String_findString_startingAt_caseSensitive"
     },
     {
       "name": "String>>#indexOf:startingAt:ifAbsent:",
@@ -9219,7 +9876,7 @@
       "aliases": [
         "String>>#indexOf:startingAt:ifAbsent:"
       ],
-      "id": "m128_String_indexOf_startingAt_ifAbsent"
+      "id": "m129_String_indexOf_startingAt_ifAbsent"
     },
     {
       "name": "PositionableStream>>#atEnd",
@@ -9245,7 +9902,7 @@
       "aliases": [
         "PositionableStream>>#atEnd"
       ],
-      "id": "m129_PositionableStream_atEnd"
+      "id": "m130_PositionableStream_atEnd"
     },
     {
       "name": "PositionableStream>>#peek",
@@ -9282,7 +9939,7 @@
       "aliases": [
         "PositionableStream>>#peek"
       ],
-      "id": "m130_PositionableStream_peek"
+      "id": "m131_PositionableStream_peek"
     },
     {
       "name": "PositionableStream>>#position:",
@@ -9317,7 +9974,7 @@
       "aliases": [
         "PositionableStream>>#position:"
       ],
-      "id": "m131_PositionableStream_position"
+      "id": "m132_PositionableStream_position"
     },
     {
       "name": "ReadStream>>#next",
@@ -9353,7 +10010,7 @@
       "aliases": [
         "ReadStream>>#next"
       ],
-      "id": "m132_ReadStream_next"
+      "id": "m133_ReadStream_next"
     },
     {
       "name": "WriteStream>>#nextPut:",
@@ -9392,7 +10049,7 @@
       "aliases": [
         "WriteStream>>#nextPut:"
       ],
-      "id": "m133_WriteStream_nextPut"
+      "id": "m134_WriteStream_nextPut"
     },
     {
       "name": "WriteStream>>#nextPutAll:",
@@ -9459,7 +10116,7 @@
       "aliases": [
         "WriteStream>>#nextPutAll:"
       ],
-      "id": "m134_WriteStream_nextPutAll"
+      "id": "m135_WriteStream_nextPutAll"
     },
     {
       "name": "WriteStream>>#contents",
@@ -9490,7 +10147,7 @@
       "aliases": [
         "WriteStream>>#contents"
       ],
-      "id": "m135_WriteStream_contents"
+      "id": "m136_WriteStream_contents"
     },
     {
       "name": "Rectangle>>#intersect:",
@@ -9514,7 +10171,7 @@
       "aliases": [
         "Rectangle>>#intersect:"
       ],
-      "id": "m136_Rectangle_intersect"
+      "id": "m137_Rectangle_intersect"
     },
     {
       "name": "Dictionary>>#scanFor:",
@@ -9623,7 +10280,7 @@
       "aliases": [
         "Dictionary>>#scanFor:"
       ],
-      "id": "m137_Dictionary_scanFor"
+      "id": "m138_Dictionary_scanFor"
     },
     {
       "name": "IdentityDictionary>>#scanFor:",
@@ -9732,7 +10389,7 @@
       "aliases": [
         "IdentityDictionary>>#scanFor:"
       ],
-      "id": "m138_IdentityDictionary_scanFor"
+      "id": "m139_IdentityDictionary_scanFor"
     },
     {
       "name": "BlBounds>>#left:top:right:bottom:",
@@ -9760,7 +10417,7 @@
       "aliases": [
         "BlBounds>>#left:top:right:bottom:"
       ],
-      "id": "m139_BlBounds_left_top_right_bottom"
+      "id": "m140_BlBounds_left_top_right_bottom"
     },
     {
       "name": "BlBounds>>#origin:extent:",
@@ -9798,7 +10455,7 @@
       "aliases": [
         "BlBounds>>#origin:extent:"
       ],
-      "id": "m140_BlBounds_origin_extent"
+      "id": "m141_BlBounds_origin_extent"
     },
     {
       "name": "BlBounds>>#origin:corner:",
@@ -9830,7 +10487,7 @@
       "aliases": [
         "BlBounds>>#origin:corner:"
       ],
-      "id": "m141_BlBounds_origin_corner"
+      "id": "m142_BlBounds_origin_corner"
     },
     {
       "name": "BlBounds>>#width",
@@ -9853,7 +10510,7 @@
       "aliases": [
         "BlBounds>>#width"
       ],
-      "id": "m142_BlBounds_width"
+      "id": "m143_BlBounds_width"
     },
     {
       "name": "BlBounds>>#height",
@@ -9876,7 +10533,7 @@
       "aliases": [
         "BlBounds>>#height"
       ],
-      "id": "m143_BlBounds_height"
+      "id": "m144_BlBounds_height"
     },
     {
       "name": "BlBounds>>#extent",
@@ -9903,7 +10560,7 @@
       "aliases": [
         "BlBounds>>#extent"
       ],
-      "id": "m144_BlBounds_extent"
+      "id": "m145_BlBounds_extent"
     },
     {
       "name": "BlBounds>>#origin",
@@ -9926,7 +10583,7 @@
       "aliases": [
         "BlBounds>>#origin"
       ],
-      "id": "m145_BlBounds_origin"
+      "id": "m146_BlBounds_origin"
     },
     {
       "name": "BlBounds>>#corner",
@@ -9949,7 +10606,7 @@
       "aliases": [
         "BlBounds>>#corner"
       ],
-      "id": "m146_BlBounds_corner"
+      "id": "m147_BlBounds_corner"
     },
     {
       "name": "BlBounds>>#translateBy:",
@@ -9976,7 +10633,7 @@
       "aliases": [
         "BlBounds>>#translateBy:"
       ],
-      "id": "m147_BlBounds_translateBy"
+      "id": "m148_BlBounds_translateBy"
     },
     {
       "name": "BlBounds>>#translateX:Y:",
@@ -10012,7 +10669,7 @@
       "aliases": [
         "BlBounds>>#translateX:Y:"
       ],
-      "id": "m148_BlBounds_translateX_Y"
+      "id": "m149_BlBounds_translateX_Y"
     },
     {
       "name": "BlBounds>>#expandBy:",
@@ -10058,7 +10715,7 @@
       "aliases": [
         "BlBounds>>#expandBy:"
       ],
-      "id": "m149_BlBounds_expandBy"
+      "id": "m150_BlBounds_expandBy"
     },
     {
       "name": "BlBounds>>#expandByNumber:",
@@ -10094,7 +10751,7 @@
       "aliases": [
         "BlBounds>>#expandByNumber:"
       ],
-      "id": "m150_BlBounds_expandByNumber"
+      "id": "m151_BlBounds_expandByNumber"
     },
     {
       "name": "BlBounds>>#expandByPoint:",
@@ -10134,7 +10791,7 @@
       "aliases": [
         "BlBounds>>#expandByPoint:"
       ],
-      "id": "m151_BlBounds_expandByPoint"
+      "id": "m152_BlBounds_expandByPoint"
     },
     {
       "name": "BlBounds>>#expandByMargin:",
@@ -10174,7 +10831,7 @@
       "aliases": [
         "BlBounds>>#expandByMargin:"
       ],
-      "id": "m152_BlBounds_expandByMargin"
+      "id": "m153_BlBounds_expandByMargin"
     },
     {
       "name": "BlBounds>>#merge:",
@@ -10271,7 +10928,7 @@
       "aliases": [
         "BlBounds>>#merge:"
       ],
-      "id": "m153_BlBounds_merge"
+      "id": "m154_BlBounds_merge"
     },
     {
       "name": "BlBounds>>#intersects:",
@@ -10331,7 +10988,7 @@
       "aliases": [
         "BlBounds>>#intersects:"
       ],
-      "id": "m154_BlBounds_intersects"
+      "id": "m155_BlBounds_intersects"
     },
     {
       "name": "BlBounds>>#containsPoint:",
@@ -10362,7 +11019,7 @@
       "aliases": [
         "BlBounds>>#containsPoint:"
       ],
-      "id": "m155_BlBounds_containsPoint"
+      "id": "m156_BlBounds_containsPoint"
     },
     {
       "name": "BlBounds>>#asRectangle",
@@ -10389,7 +11046,7 @@
       "aliases": [
         "BlBounds>>#asRectangle"
       ],
-      "id": "m156_BlBounds_asRectangle"
+      "id": "m157_BlBounds_asRectangle"
     },
     {
       "name": "BlBounds>>#bounds:",
@@ -10421,7 +11078,7 @@
       "aliases": [
         "BlBounds>>#bounds:"
       ],
-      "id": "m157_BlBounds_bounds"
+      "id": "m158_BlBounds_bounds"
     },
     {
       "name": "BlBounds>>#=",
@@ -10482,7 +11139,7 @@
       "aliases": [
         "BlBounds>>#="
       ],
-      "id": "m158_BlBounds"
+      "id": "m159_BlBounds"
     },
     {
       "name": "BlInsets>>#width",
@@ -10505,7 +11162,7 @@
       "aliases": [
         "BlInsets>>#width"
       ],
-      "id": "m159_BlInsets_width"
+      "id": "m160_BlInsets_width"
     },
     {
       "name": "BlInsets>>#height",
@@ -10528,7 +11185,7 @@
       "aliases": [
         "BlInsets>>#height"
       ],
-      "id": "m160_BlInsets_height"
+      "id": "m161_BlInsets_height"
     },
     {
       "name": "BlInsets>>#expand:",
@@ -10578,7 +11235,7 @@
       "aliases": [
         "BlInsets>>#expand:"
       ],
-      "id": "m161_BlInsets_expand"
+      "id": "m162_BlInsets_expand"
     },
     {
       "name": "BlInsets>>#inset:",
@@ -10628,7 +11285,7 @@
       "aliases": [
         "BlInsets>>#inset:"
       ],
-      "id": "m162_BlInsets_inset"
+      "id": "m163_BlInsets_inset"
     },
     {
       "name": "BlInsets>>#top:right:bottom:left:",
@@ -10688,7 +11345,7 @@
       "aliases": [
         "BlInsets>>#top:right:bottom:left:"
       ],
-      "id": "m163_BlInsets_top_right_bottom_left"
+      "id": "m164_BlInsets_top_right_bottom_left"
     },
     {
       "name": "BlMatrix2D>>#transformBounds:",
@@ -10801,7 +11458,7 @@
       "aliases": [
         "BlMatrix2D>>#transformBounds:"
       ],
-      "id": "m164_BlMatrix2D_transformBounds"
+      "id": "m165_BlMatrix2D_transformBounds"
     },
     {
       "name": "BlMatrix2D>>#transformX:Y:",
@@ -10844,7 +11501,7 @@
       "aliases": [
         "BlMatrix2D>>#transformX:Y:"
       ],
-      "id": "m165_BlMatrix2D_transformX_Y"
+      "id": "m166_BlMatrix2D_transformX_Y"
     },
     {
       "name": "BlMatrix2D>>#multiplyBy:",
@@ -10942,7 +11599,7 @@
       "aliases": [
         "BlMatrix2D>>#multiplyBy:"
       ],
-      "id": "m166_BlMatrix2D_multiplyBy"
+      "id": "m167_BlMatrix2D_multiplyBy"
     },
     {
       "name": "BlMatrix2D>>#isIdentity",
@@ -10999,7 +11656,7 @@
       "aliases": [
         "BlMatrix2D>>#isIdentity"
       ],
-      "id": "m167_BlMatrix2D_isIdentity"
+      "id": "m168_BlMatrix2D_isIdentity"
     },
     {
       "name": "BlMeasurementSpec>>#isExact",
@@ -11025,7 +11682,7 @@
         "BlMeasurementSpec>>#isExact",
         "BlMeasurementSpec>>#isUnspecified"
       ],
-      "id": "m168_BlMeasurementSpec_isExact"
+      "id": "m169_BlMeasurementSpec_isExact"
     },
     {
       "name": "BlMeasurementSpec>>#=",
@@ -11072,7 +11729,7 @@
       "aliases": [
         "BlMeasurementSpec>>#="
       ],
-      "id": "m169_BlMeasurementSpec"
+      "id": "m170_BlMeasurementSpec"
     },
     {
       "name": "BlChildrenArray>>#do:",
@@ -11096,7 +11753,7 @@
       "aliases": [
         "BlChildrenArray>>#do:"
       ],
-      "id": "m170_BlChildrenArray_do"
+      "id": "m171_BlChildrenArray_do"
     },
     {
       "name": "BlElement>>#childrenDo:",
@@ -11121,7 +11778,7 @@
       "aliases": [
         "BlElement>>#childrenDo:"
       ],
-      "id": "m171_BlElement_childrenDo"
+      "id": "m172_BlElement_childrenDo"
     },
     {
       "name": "BlElement>>#hasChildren",
@@ -11145,7 +11802,7 @@
       "aliases": [
         "BlElement>>#hasChildren"
       ],
-      "id": "m172_BlElement_hasChildren"
+      "id": "m173_BlElement_hasChildren"
     },
     {
       "name": "BlElement>>#isAttachedToSceneGraph",
@@ -11167,7 +11824,7 @@
       "aliases": [
         "BlElement>>#isAttachedToSceneGraph"
       ],
-      "id": "m173_BlElement_isAttachedToSceneGraph"
+      "id": "m174_BlElement_isAttachedToSceneGraph"
     },
     {
       "name": "BlElement>>#styles",
@@ -11194,7 +11851,7 @@
       "aliases": [
         "BlElement>>#styles"
       ],
-      "id": "m174_BlElement_styles"
+      "id": "m175_BlElement_styles"
     },
     {
       "name": "BlElement>>#userData",
@@ -11224,7 +11881,7 @@
       "aliases": [
         "BlElement>>#userData"
       ],
-      "id": "m175_BlElement_userData"
+      "id": "m176_BlElement_userData"
     },
     {
       "name": "BlElement>>#extent",
@@ -11251,7 +11908,7 @@
       "aliases": [
         "BlElement>>#extent"
       ],
-      "id": "m176_BlElement_extent"
+      "id": "m177_BlElement_extent"
     },
     {
       "name": "BlElement>>#width",
@@ -11274,7 +11931,7 @@
       "aliases": [
         "BlElement>>#width"
       ],
-      "id": "m177_BlElement_width"
+      "id": "m178_BlElement_width"
     },
     {
       "name": "BlElement>>#height",
@@ -11297,7 +11954,7 @@
       "aliases": [
         "BlElement>>#height"
       ],
-      "id": "m178_BlElement_height"
+      "id": "m179_BlElement_height"
     }
   ]
 }

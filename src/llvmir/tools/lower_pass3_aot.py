@@ -97,9 +97,11 @@ OFF_AOT_F32_CI_NOJIT    = 336
 OFF_AOT_F64_CI_NOJIT    = 340
 OFF_AOT_WORD_CI_NOJIT   = 344
 OFF_AOT_SEL_FLAGS_NOJIT = 348
-OFF_PRIM_BITXOR_NOJIT   = 352
-OFF_PRIM_ASFLOAT_NOJIT  = 360
-OFF_PRIM_SF_SQRT_NOJIT  = 368
+OFF_PRIM_BITXOR_NOJIT    = 352
+OFF_PRIM_ASFLOAT_NOJIT   = 360
+OFF_PRIM_SF_SQRT_NOJIT   = 368
+OFF_PRIM_INT_AT_NOJIT    = 376
+OFF_PRIM_INT_ATPUT_NOJIT = 384
 OFF_AOT_OUT_ENTRY_JIT   = 416
 OFF_AOT_EPOCH_P_JIT     = 424
 OFF_AOT_ARR_CI_JIT      = 440
@@ -112,6 +114,13 @@ OFF_AOT_SEL_FLAGS_JIT   = 468
 OFF_PRIM_BITXOR_JIT     = 472
 OFF_PRIM_ASFLOAT_JIT    = 480
 OFF_PRIM_SF_SQRT_JIT    = 488
+OFF_PRIM_INT_AT_JIT     = 496
+OFF_PRIM_INT_ATPUT_JIT  = 504
+
+# Maximum bytecode length for non-fast-loop P2 auto pinning (avoids pinning
+# large multi-loop / heavily unrolled methods where Pass 2 JIT beats AOT
+# dispatch overhead and I-cache footprint).
+AOT_PIN_MAX_BC_LEN = 256
 
 ALLOWED_AOT_TYPES = frozenset((
     "SmallInteger",
@@ -691,6 +700,8 @@ def emit_shared_helpers(
     off_prim_bitxor = OFF_PRIM_BITXOR_JIT if use_jit else OFF_PRIM_BITXOR_NOJIT
     off_prim_asfloat = OFF_PRIM_ASFLOAT_JIT if use_jit else OFF_PRIM_ASFLOAT_NOJIT
     off_prim_sf_sqrt = OFF_PRIM_SF_SQRT_JIT if use_jit else OFF_PRIM_SF_SQRT_NOJIT
+    off_prim_int_at = OFF_PRIM_INT_AT_JIT if use_jit else OFF_PRIM_INT_AT_NOJIT
+    off_prim_int_atput = OFF_PRIM_INT_ATPUT_JIT if use_jit else OFF_PRIM_INT_ATPUT_NOJIT
     out: List[str] = []
 
     def emit_load_vm(tg: TempGen, ty: str, off: int, dst: Optional[str] = None) -> str:
@@ -1677,7 +1688,7 @@ bail_push:
         f"  %is_pap0 = icmp eq i64 {pf_v}, {pap_v}",
         "  %is_pap1 = and i1 %is_pap0, %is_ac2",
         "  %is_pap = and i1 %is_pap1, %pn_rptr",
-        "  br i1 %is_pap, label %try_patput, label %chk_pbitxor",
+        "  br i1 %is_pap, label %try_patput, label %chk_pintat",
         "try_patput:",
         "  %pap_val = load i64, ptr %sp, align 8",
         "  %pap_ixp = getelementptr inbounds i8, ptr %sp, i64 8",
@@ -1782,6 +1793,133 @@ bail_push:
     ah.st(out, tg, "i64", "%pap_val", pap_ap, 8, 8)
     out.extend([
         "  ret i64 %pap_val",
+        # 10b) primitiveIntegerAt (165, 1 arg: 32-bit signed word format 10..11 -> SmallInteger)
+        "chk_pintat:",
+    ])
+    pintat_v = emit_load_vm(tg, "i64", off_prim_int_at)
+    out.extend([
+        f"  %is_pia0 = icmp eq i64 {pf_v}, {pintat_v}",
+        "  %is_pia1 = and i1 %is_pia0, %is_ac1",
+        "  %is_pia = and i1 %is_pia1, %pn_rptr",
+        "  br i1 %is_pia, label %try_pintat, label %chk_pintatput",
+        "try_pintat:",
+        "  %pia_ix0 = load i64, ptr %sp, align 8",
+        "  %pia_ixt = and i64 %pia_ix0, 1",
+        "  %pia_ixs = icmp ne i64 %pia_ixt, 0",
+        "  br i1 %pia_ixs, label %pia_hdr, label %c_prim, !prof !0",
+        "pia_hdr:",
+    ])
+    pia_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    pia_h = ah.ld(out, tg, "i32", pia_ra, 0, 4)
+    out.extend([
+        f"  %pia_f0 = lshr i32 {pia_h}, 24",
+        "  %pia_fmt = and i32 %pia_f0, 31",
+        "  %pia_whi = and i32 %pia_fmt, -2",
+        "  %pia_isw = icmp eq i32 %pia_whi, 10",
+        "  br i1 %pia_isw, label %pia_ns0, label %c_prim, !prof !0",
+        "pia_ns0:",
+    ])
+    pia_ns8 = ah.ld(out, tg, "i8", pia_ra, 7, 1)
+    out.extend([
+        f"  %pia_ov = icmp eq i8 {pia_ns8}, -1",
+        "  br i1 %pia_ov, label %pia_ovb, label %pia_smb, !prof !1",
+        "pia_ovb:",
+    ])
+    pia_ov_raw = ah.ld(out, tg, "i64", pia_ra, -8, 8)
+    out.extend([
+        f"  %pia_big = and i64 {pia_ov_raw}, 72057594037927935",
+        "  br label %pia_have",
+        "pia_smb:",
+        f"  %pia_sm = zext i8 {pia_ns8} to i64",
+        "  br label %pia_have",
+        "pia_have:",
+        "  %pia_ns = phi i64 [ %pia_big, %pia_ovb ], [ %pia_sm, %pia_smb ]",
+        "  %pia_ixn = ashr i64 %pia_ix0, 3",
+        "  %pia_idx = sub i64 %pia_ixn, 1",
+        "  %pia_ns2x = shl i64 %pia_ns, 1",
+        "  %pia_wlo = and i32 %pia_fmt, 1",
+        "  %pia_wlo64 = zext i32 %pia_wlo to i64",
+        "  %pia_wlen = sub i64 %pia_ns2x, %pia_wlo64",
+        "  %pia_inb = icmp ult i64 %pia_idx, %pia_wlen",
+        "  br i1 %pia_inb, label %pia_ld, label %c_prim, !prof !0",
+        "pia_ld:",
+        "  %pia_wix4 = shl i64 %pia_idx, 2",
+    ])
+    pia_wp = ah.add_i64(out, tg, pia_ra, "%pia_wix4")
+    pia_w32 = ah.ld(out, tg, "i32", pia_wp, 8, 4)
+    out.extend([
+        f"  %pia_s64 = sext i32 {pia_w32} to i64",
+        "  %pia_sh = shl nsw i64 %pia_s64, 3",
+        "  %pia_res = or i64 %pia_sh, 1",
+        "  ret i64 %pia_res",
+        # 10c) primitiveIntegerAtPut (166, 2 args: mutable 32-bit word format 10..11, signed int32 val)
+        "chk_pintatput:",
+    ])
+    pintap_v = emit_load_vm(tg, "i64", off_prim_int_atput)
+    out.extend([
+        f"  %is_piap0 = icmp eq i64 {pf_v}, {pintap_v}",
+        "  %is_piap1 = and i1 %is_piap0, %is_ac2",
+        "  %is_piap = and i1 %is_piap1, %pn_rptr",
+        "  br i1 %is_piap, label %try_pintatput, label %chk_pbitxor",
+        "try_pintatput:",
+        "  %piap_val = load i64, ptr %sp, align 8",
+        "  %piap_ixp = getelementptr inbounds i8, ptr %sp, i64 8",
+        "  %piap_ix0 = load i64, ptr %piap_ixp, align 8",
+        "  %piap_both = and i64 %piap_ix0, %piap_val",
+        "  %piap_st = and i64 %piap_both, 1",
+        "  %piap_smi = icmp ne i64 %piap_st, 0",
+        "  br i1 %piap_smi, label %piap_vchk, label %c_prim, !prof !0",
+        "piap_vchk:",
+        "  %piap_vn = ashr i64 %piap_val, 3",
+        "  %piap_v32 = trunc i64 %piap_vn to i32",
+        "  %piap_v64 = sext i32 %piap_v32 to i64",
+        "  %piap_vok = icmp eq i64 %piap_v64, %piap_vn",
+        "  br i1 %piap_vok, label %piap_hdr, label %c_prim, !prof !0",
+        "piap_hdr:",
+    ])
+    piap_ra = ah.oop_to_addr(out, tg, "%rcvr")
+    piap_h = ah.ld(out, tg, "i32", piap_ra, 0, 4)
+    out.extend([
+        f"  %piap_imm = and i32 {piap_h}, 8388608",
+        "  %piap_mut = icmp eq i32 %piap_imm, 0",
+        f"  %piap_f0 = lshr i32 {piap_h}, 24",
+        "  %piap_fmt = and i32 %piap_f0, 31",
+        "  %piap_whi = and i32 %piap_fmt, -2",
+        "  %piap_isw = icmp eq i32 %piap_whi, 10",
+        "  %piap_hok = and i1 %piap_mut, %piap_isw",
+        "  br i1 %piap_hok, label %piap_ns0, label %c_prim, !prof !0",
+        "piap_ns0:",
+    ])
+    piap_ns8 = ah.ld(out, tg, "i8", piap_ra, 7, 1)
+    out.extend([
+        f"  %piap_ov = icmp eq i8 {piap_ns8}, -1",
+        "  br i1 %piap_ov, label %piap_ovb, label %piap_smb, !prof !1",
+        "piap_ovb:",
+    ])
+    piap_ov_raw = ah.ld(out, tg, "i64", piap_ra, -8, 8)
+    out.extend([
+        f"  %piap_big = and i64 {piap_ov_raw}, 72057594037927935",
+        "  br label %piap_have",
+        "piap_smb:",
+        f"  %piap_sm = zext i8 {piap_ns8} to i64",
+        "  br label %piap_have",
+        "piap_have:",
+        "  %piap_ns = phi i64 [ %piap_big, %piap_ovb ], [ %piap_sm, %piap_smb ]",
+        "  %piap_ixn = ashr i64 %piap_ix0, 3",
+        "  %piap_idx = sub i64 %piap_ixn, 1",
+        "  %piap_ns2x = shl i64 %piap_ns, 1",
+        "  %piap_wlo = and i32 %piap_fmt, 1",
+        "  %piap_wlo64 = zext i32 %piap_wlo to i64",
+        "  %piap_wlen = sub i64 %piap_ns2x, %piap_wlo64",
+        "  %piap_inb = icmp ult i64 %piap_idx, %piap_wlen",
+        "  br i1 %piap_inb, label %piap_store, label %c_prim, !prof !0",
+        "piap_store:",
+        "  %piap_wix4 = shl i64 %piap_idx, 2",
+    ])
+    piap_wp = ah.add_i64(out, tg, piap_ra, "%piap_wix4")
+    ah.st(out, tg, "i32", "%piap_v32", piap_wp, 8, 4)
+    out.extend([
+        "  ret i64 %piap_val",
         # 11) primitiveBitXor (16, 1 arg: SmallInteger ^ SmallInteger)
         "chk_pbitxor:",
     ])
@@ -6645,7 +6783,7 @@ def match_vectorizable_loop(
         steps = 0
         while pc != stop_pc:
             steps += 1
-            if steps > 512 or pc not in body_nodes:
+            if steps > 1024 or pc not in body_nodes:
                 return None
             ins = by_pc[pc]
             op = ins.op
@@ -7120,7 +7258,7 @@ def lower_method_aot(
     with_jit: bool,
     next_md: Optional[List[int]] = None,
     loop_md_nodes: Optional[List[str]] = None,
-) -> Tuple[str, bool, bool]:
+) -> Tuple[str, bool, bool, bool, int, bool, bool]:
     """Lower a single Pharo SistaV1 CompiledMethod from canonical.ll to whole-method LLVM IR."""
     ah = AddrHelper(address32)
     is_wasm = target == "wasm64"
@@ -10940,7 +11078,18 @@ define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp
     ]
     has_back_edge = bool(back_ranges)
     primary_state = spec_states[0] if spec_states else None
-    residual_method_sends = 0
+    has_sfloat_ops = bool(
+        (variants and "SmallFloat64" in variants[0][1]["types"].values())
+        or (
+            primary_state is not None
+            and any(
+                inf is not None and inf[0] == "SmallFloat64"
+                for _, temps, stk in primary_state.values()
+                for inf in (temps + stk)
+            )
+        )
+    )
+    res_sends: List[Tuple[int, int]] = []
     for lpc in sorted(depth_at.keys()):
         ins_l = by_pc[lpc]
         op_l = ins_l.op
@@ -10964,9 +11113,10 @@ define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp
                 a_ts_l = [_pt(in_d_l - l_na + j) for j in range(l_na)]
                 if known_send_compatible_with_types(k_id, r_t_l, a_ts_l):
                     continue
-            residual_method_sends += 1
+            res_sends.append((lpc, l_na))
         elif op_l == 235:
-            residual_method_sends += 1
+            sup_na = (ins_l.raw_bytes[-1] & 7) + ((ins_l.ext_b << 3) if ins_l.has_ext_b else 0)
+            res_sends.append((lpc, sup_na))
         elif 96 <= op_l <= 127:
             if op_l in (
                 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
@@ -10976,22 +11126,79 @@ define internal {cc} i64 @llvmir_aot_e0_{mid}(ptr %vm, ptr %ip, ptr %sp, ptr %fp
             if op_l == 112:
                 if st_pc_l is not None and _pt(in_d_l - 2) in HEAP_SPEC_TYPES:
                     continue
-                residual_method_sends += 1
+                res_sends.append((lpc, 1))
             elif op_l == 113:
                 rt13 = _pt(in_d_l - 3)
                 vt13 = _pt(in_d_l - 1)
                 if st_pc_l is not None and rt13 in HEAP_SPEC_TYPES and not (rt13 == "Float64Array" and vt13 == "SmallInteger"):
                     continue
-                residual_method_sends += 1
+                res_sends.append((lpc, 2))
             elif op_l == 114:
                 if st_pc_l is not None and _pt(in_d_l - 1) in HEAP_SPEC_TYPES:
                     continue
-                residual_method_sends += 1
+                res_sends.append((lpc, 0))
             else:
-                residual_method_sends += 1
+                res_sends.append((lpc, SPECIAL_NARGS[op_l - 96]))
+
+    residual_method_sends = len(res_sends)
+    # Check whether an outermost back-edge loop has 0 residual sends, is reachable from pc=0
+    # without traversing any send-bearing outermost loop, and at most 1 unary (0-arg) residual
+    # send exists outside loops (e.g. aString isByteString before a zero-send ByteString loop).
+    outer_back_ranges = [
+        (lo, hi)
+        for (lo, hi) in back_ranges
+        if not any(
+            lo2 <= lo and hi <= hi2 and (lo2, hi2) != (lo, hi)
+            for (lo2, hi2) in back_ranges
+        )
+    ]
+    zero_send_outer_headers = {
+        lo for (lo, hi) in outer_back_ranges if not any(lo <= rpc <= hi for rpc, _ in res_sends)
+    }
+    send_outer_ranges = [
+        (lo, hi) for (lo, hi) in outer_back_ranges if any(lo <= rpc <= hi for rpc, _ in res_sends)
+    ]
+    outside_sends = [
+        (rpc, rna)
+        for rpc, rna in res_sends
+        if not any(lo <= rpc <= hi for lo, hi in back_ranges)
+    ]
+    zero_send_outer_reachable = False
+    if zero_send_outer_headers and len(outside_sends) <= 1 and all(rna == 0 for _, rna in outside_sends):
+        vis_p2: Set[int] = set()
+        work_p2 = [0]
+        while work_p2:
+            cur_p2 = work_p2.pop()
+            if cur_p2 in vis_p2 or cur_p2 not in by_pc:
+                continue
+            if any(slo <= cur_p2 <= shi for slo, shi in send_outer_ranges):
+                continue
+            vis_p2.add(cur_p2)
+            if cur_p2 in zero_send_outer_headers:
+                zero_send_outer_reachable = True
+                break
+            ins_p2 = by_pc[cur_p2]
+            op_p2 = ins_p2.op
+            if 88 <= op_p2 <= 92:
+                continue
+            elif 176 <= op_p2 <= 183 or op_p2 == 237:
+                work_p2.append(ins_p2.uncond_jump_target())
+            elif 184 <= op_p2 <= 199 or op_p2 in (238, 239):
+                work_p2.append(ins_p2.next_pc)
+                work_p2.append(ins_p2.cond_jump_target())
+            else:
+                work_p2.append(ins_p2.next_pc)
 
     has_fast_loop_pin = fast_entry_lbl in ("fl_inj_chk", "fl_ado_chk", "fl_kvd_chk")
-    return "\n".join(out), bool(osr_pcs), has_fast_loop_pin, has_back_edge, residual_method_sends
+    return (
+        "\n".join(out),
+        bool(osr_pcs),
+        has_fast_loop_pin,
+        has_back_edge,
+        residual_method_sends,
+        has_sfloat_ops,
+        zero_send_outer_reachable,
+    )
 
 
 def _escape_ir_str(s: str) -> str:
@@ -11223,11 +11430,21 @@ def generate_aot_ir(
     has_fl_map: Dict[int, bool] = {}
     has_back_edge_map: Dict[int, bool] = {}
     residual_sends_map: Dict[int, int] = {}
+    has_sfloat_ops_map: Dict[int, bool] = {}
+    zero_send_outer_map: Dict[int, bool] = {}
     loop_md_nodes: List[str] = []
     dbg_nodes: List[str] = []
     next_md = [8]  # !0..!1 branch_weights, !2..!7 DWARF CU/file/flags when debug_info=True
     for m_idx, m in enumerate(methods):
-        m_ir, has_osr, has_fl, has_back_edge, res_method_sends = lower_method_aot(
+        (
+            m_ir,
+            has_osr,
+            has_fl,
+            has_back_edge,
+            res_method_sends,
+            has_sfloat_ops,
+            zero_send_outer,
+        ) = lower_method_aot(
             m,
             funcs,
             prof_map,
@@ -11253,6 +11470,8 @@ def generate_aot_ir(
         has_fl_map[m["id"]] = has_fl
         has_back_edge_map[m["id"]] = has_back_edge
         residual_sends_map[m["id"]] = res_method_sends
+        has_sfloat_ops_map[m["id"]] = has_sfloat_ops
+        zero_send_outer_map[m["id"]] = zero_send_outer
         parts.append(m_ir)
         parts.append("")
 
@@ -11287,7 +11506,17 @@ def generate_aot_ir(
             else:
                 pin_jit = bool(
                     has_fl_map[mid]
-                    or (has_m4b_hints and has_back_edge_map[mid] and residual_sends_map[mid] == 0)
+                    or (
+                        has_m4b_hints
+                        and blen <= AOT_PIN_MAX_BC_LEN
+                        and (
+                            (
+                                residual_sends_map[mid] == 0
+                                and (has_back_edge_map[mid] or has_sfloat_ops_map[mid])
+                            )
+                            or zero_send_outer_map[mid]
+                        )
+                    )
                 )
         else:
             pin_jit = False

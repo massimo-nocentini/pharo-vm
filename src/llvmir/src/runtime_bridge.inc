@@ -202,6 +202,8 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotSelFlags), 468);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primBitXor), 472);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primAsFloat), 480);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primSmallFloatSqrt), 488);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAt), 496);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAtPut), 504);
 #else
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 296);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 304);
@@ -216,6 +218,8 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotSelFlags), 348);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primBitXor), 352);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primAsFloat), 360);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primSmallFloatSqrt), 368);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAt), 376);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAtPut), 384);
 #endif
 #endif
 
@@ -735,7 +739,7 @@ llvmir_aot_check_osr(LLVMIRHotState *st)
     uintptr_t bc0_u = (uintptr_t)nm + (uintptr_t)bc_start;
     if (ip_u < bc0_u) return;
     uintptr_t rel_pc = ip_u - bc0_u;
-    if (rel_pc > 512U) return;
+    if (rel_pc >= (uintptr_t)llvmir_aot_max_bclen) return;
     int32_t aidx = llvmir_aot_lookup_index(nm);
     if (aidx >= 0 && (llvmir_aot_table[aidx].flags & 1U) != 0U
         && rel_pc < (uintptr_t)llvmir_aot_table[aidx].bc_len) {
@@ -2252,6 +2256,8 @@ llvmir_fill_hot_state_full(LLVMIRHotState *st)
     st->primBitXor              = (int64_t)(intptr_t)primitiveBitXor;
     st->primAsFloat             = (int64_t)(intptr_t)primitiveAsFloat;
     st->primSmallFloatSqrt      = (int64_t)(intptr_t)primitiveSmallFloatSquareRoot;
+    st->primIntegerAt           = (int64_t)(intptr_t)primitiveIntegerAt;
+    st->primIntegerAtPut        = (int64_t)(intptr_t)primitiveIntegerAtPut;
 #endif
 }
 

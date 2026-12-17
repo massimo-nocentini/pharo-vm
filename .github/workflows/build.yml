@@ -1274,6 +1274,28 @@ jobs:
             LLVMIR_OPT="$(command -v opt)" \
             LLVMIR_LLC="$(command -v llc)" \
             python3 -I src/llvmir/tools/test_m5_aot_vectorize.py
+          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
+            LLVMIR_OPT="$(command -v opt)" \
+            LLVMIR_LLC="$(command -v llc)" \
+            python3 -I src/llvmir/tools/test_m7_known_sends.py
+          for spec in "x86_64:linux:--with-jit:-relocation-model=pic" "aarch64:linux::-relocation-model=pic" "wasm64:emscripten:--address32:-mattr=+simd128"; do
+            IFS=: read -r a_tgt a_os a_extra a_llc <<< "$spec"
+            a_ll="$RUNNER_TEMP/aot_batteries_${a_tgt}_${a_os}.ll"
+            a_bc="$RUNNER_TEMP/aot_batteries_${a_tgt}_${a_os}.bc"
+            a_o="$RUNNER_TEMP/aot_batteries_${a_tgt}_${a_os}.o"
+            python3 -I src/llvmir/tools/lower_pass3_aot.py \
+              build-llvmir-hybrid/llvmir/canonical.ll \
+              src/llvmir/profiles/aot_batteries_m6.json \
+              --target "$a_tgt" --os "$a_os" $a_extra \
+              -o "$a_ll"
+            python3 -I src/llvmir/tools/verify_ir.py --mode pass3-aot --target "$a_tgt" \
+              --canonical build-llvmir-hybrid/llvmir/canonical.ll "$a_ll"
+            opt -passes=verify -disable-output "$a_ll"
+            opt -O3 "$a_ll" -o "$a_bc"
+            llc -O3 $a_llc -filetype=obj "$a_bc" -o "$a_o"
+            test -s "$a_o"
+            rm -f "$a_ll" "$a_bc" "$a_o"
+          done
           LLVMIR_VM="$RUNNER_TEMP/vm-llvmir/pharo" \
             LLVMIR_IMAGE="$img" \
             python3 -I src/llvmir/tools/test_aot_profile_drift.py
@@ -1568,6 +1590,25 @@ jobs:
             LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
             LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
             python3 -I src/llvmir/tools/test_m5_aot_vectorize.py
+          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
+            LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
+            LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
+            python3 -I src/llvmir/tools/test_m7_known_sends.py
+          a_ll="$RUNNER_TEMP/aot_batteries_aarch64_darwin.ll"
+          a_bc="$RUNNER_TEMP/aot_batteries_aarch64_darwin.bc"
+          a_o="$RUNNER_TEMP/aot_batteries_aarch64_darwin.o"
+          python3 -I src/llvmir/tools/lower_pass3_aot.py \
+            build-llvmir-hybrid/llvmir/canonical.ll \
+            src/llvmir/profiles/aot_batteries_m6.json \
+            --target aarch64 --os darwin --with-jit \
+            -o "$a_ll"
+          python3 -I src/llvmir/tools/verify_ir.py --mode pass3-aot --target aarch64 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll "$a_ll"
+          "$BREW_LLVM_BIN/opt" -passes=verify -disable-output "$a_ll"
+          "$BREW_LLVM_BIN/opt" -O3 "$a_ll" -o "$a_bc"
+          "$BREW_LLVM_BIN/llc" -O3 -relocation-model=pic -filetype=obj "$a_bc" -o "$a_o"
+          test -s "$a_o"
+          rm -f "$a_ll" "$a_bc" "$a_o"
           LLVMIR_VM="$hybrid_vm" \
             LLVMIR_IMAGE="$img" \
             python3 -I src/llvmir/tools/test_aot_profile_drift.py
