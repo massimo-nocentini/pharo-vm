@@ -33,8 +33,8 @@
 #     changing nothing); cmake is given -UWASM_SDL2 and -UWASM_FAST_INTERP,
 #     which drop them from the cache of a tree configured with them;
 #   - wasm-check-browser fails without Playwright, runs page.spec.mjs and
-#     then notebook.spec.mjs, webfetch.spec.mjs and websocket.spec.mjs on
-#     every build,
+#     then notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs,
+#     main-thread.spec.mjs and pwa.spec.mjs on every build,
 #     world.spec.mjs and channel.spec.mjs only for a build with the image
 #     of the world,
 #     ffi.spec.mjs only for one with the FFI,
@@ -238,6 +238,7 @@ echo 'console.log("notebook.spec.mjs " + process.argv[2])' >"$src/tests/wasm/not
 echo 'console.log("webfetch.spec.mjs " + process.argv[2])' >"$src/tests/wasm/webfetch.spec.mjs"
 echo 'console.log("websocket.spec.mjs " + process.argv[2])' >"$src/tests/wasm/websocket.spec.mjs"
 echo 'console.log("main-thread.spec.mjs " + process.argv[2])' >"$src/tests/wasm/main-thread.spec.mjs"
+echo 'console.log("pwa.spec.mjs " + process.argv[2])' >"$src/tests/wasm/pwa.spec.mjs"
 echo 'console.log("world.spec.mjs " + process.argv[2])' >"$src/tests/wasm/world.spec.mjs"
 echo 'console.log("channel.spec.mjs " + process.argv[2])' >"$src/tests/wasm/channel.spec.mjs"
 echo 'console.log("ffi.spec.mjs " + process.argv[2])' >"$src/tests/wasm/ffi.spec.mjs"
@@ -616,7 +617,8 @@ grep -q "^notebook.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail
 grep -q "^webfetch.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: webfetch.spec.mjs did not run"; }
 grep -q "^websocket.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: websocket.spec.mjs did not run"; }
 grep -q "^main-thread.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: main-thread.spec.mjs did not run"; }
-test "$(grep -E -o '^(page|notebook|webfetch|websocket|main-thread)\.spec\.mjs' "$T/make.out" | tr '\n' ' ')" = "page.spec.mjs notebook.spec.mjs webfetch.spec.mjs websocket.spec.mjs main-thread.spec.mjs " ||
+grep -q "^pwa.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: pwa.spec.mjs did not run"; }
+test "$(grep -E -o '^(page|notebook|webfetch|websocket|main-thread|pwa)\.spec\.mjs' "$T/make.out" | tr '\n' ' ')" = "page.spec.mjs notebook.spec.mjs webfetch.spec.mjs websocket.spec.mjs main-thread.spec.mjs pwa.spec.mjs " ||
     { cat "$T/make.out"; fail "$step: the specs did not run in their order"; }
 if grep -q "^world.spec.mjs" "$T/make.out" || ! grep -q "^skip world.spec.mjs" "$T/make.out"; then
     cat "$T/make.out"
@@ -658,7 +660,7 @@ fi
 step="wasm-check-browser, with the image of the world, the FFI, libgit2, Pango and the upstream interpreter"
 printf '{\n  "world": true,\n  "ffi": true,\n  "git": true,\n  "libraries": [\n    "libcairo.so.2",\n    "libpango-1.0.so.0"\n  ],\n  "stockModule": "pharo-web-stock.js"\n}\n' >"$W/web/manifest.json"
 PLAYWRIGHT_MODULE=$T/playwright wmake -o wasm wasm-check-browser
-for spec in page notebook webfetch websocket main-thread world channel ffi git interpreter pango; do
+for spec in page notebook webfetch websocket main-thread pwa world channel ffi git interpreter pango; do
     grep -q "^$spec.spec.mjs $W/web\$" "$T/make.out" || { cat "$T/make.out"; fail "$step: $spec.spec.mjs did not run"; }
 done
 if grep -q "^skip " "$T/make.out"; then cat "$T/make.out"; fail "$step: a spec was skipped"; fi

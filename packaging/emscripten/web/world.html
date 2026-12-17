@@ -33,6 +33,11 @@
 <title>Pharo World</title>
 <!-- the avatar of the pharo-project organization on GitHub (favicon.png, 60x60) -->
 <link rel="icon" type="image/png" sizes="60x60" href="favicon.png?v=@BUILD@">
+<link rel="apple-touch-icon" sizes="192x192" href="icon-192.png?v=@BUILD@">
+<link rel="manifest" href="app.webmanifest?v=@BUILD@">
+<meta name="theme-color" content="#f4f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1216" media="(prefers-color-scheme: dark)">
+<script src="pwa.js?v=@BUILD@"></script>
 <style>
 :root {
   --bg: #f4f6f8;
@@ -462,6 +467,9 @@ button { font: inherit; color: inherit; }
       </button>
     </div>
     <span class="grow"></span>
+    <button class="btn ghost" id="install" type="button" aria-label="Install app" title="Install Pharo as an app" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M12 7v5M9.5 10l2.5 2.5L14.5 10"/></svg><span class="label">Install</span>
+    </button>
     <a class="btn console" id="console" href="index.html" title="The Console: a Smalltalk REPL on this image">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg><span class="label">Console</span>
     </a>

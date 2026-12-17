@@ -1356,10 +1356,27 @@
       if (j !== null) { e.preventDefault(); selectTab(tabs[j], true); }
     });
   }
-  // The tab of the last visit.  Its event goes once the scripts after this
-  // one (notebook.js) listen.
-  const lastTab = tabs.find(t => tabName(t) === store.get('tab', 'console'));
-  if (lastTab && lastTab !== tabs[0]) selectTab(lastTab, false, true);
+  // The tab of the URL query (?tab=console / ?tab=notebook), or of the last
+  // visit.  Its event goes once the scripts after this one (notebook.js) listen.
+  const tabQuery = new URLSearchParams(location.search);
+  const tabParam = (tabQuery.get('tab') || '').toLowerCase();
+  const requestedTab = tabs.find(t => tabName(t) === tabParam);
+  if (requestedTab) {
+    if (requestedTab !== tabs[0]) selectTab(requestedTab, false, true);
+    store.set('tab', tabName(requestedTab));
+    tabQuery.delete('tab');
+    const rest = tabQuery.toString();
+    try {
+      window.history.replaceState(
+        window.history.state,
+        '',
+        location.pathname + (rest ? '?' + rest : '') + location.hash
+      );
+    } catch (e) { /* (a sandboxed page) */ }
+  } else {
+    const savedTab = tabs.find(t => tabName(t) === store.get('tab', 'console'));
+    if (savedTab && savedTab !== tabs[0]) selectTab(savedTab, false, true);
+  }
   document.addEventListener('DOMContentLoaded', () => {
     dispatchEvent(new CustomEvent('pharo:tab', { detail: { tab: activeTab() } }));
   });

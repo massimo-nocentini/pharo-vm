@@ -200,6 +200,16 @@ export async function run(spec) {
     let browser = null;
     try {
       browser = await pw[name].launch();
+      // Playwright's page.route() (used by dropFiles) and Firefox's
+      // context.route() are bypassed by active Service Workers; block SWs by
+      // default so non-PWA specs stay deterministic, while pwa.spec.mjs opts
+      // in explicitly with { serviceWorkers: 'allow' }.
+      const rawNewContext = browser.newContext.bind(browser);
+      browser.newContext = opts => {
+        const merged = Object.assign({}, opts);
+        if (merged.serviceWorkers === undefined) merged.serviceWorkers = 'block';
+        return rawNewContext(merged);
+      };
       const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
       const requests = [];
       await context.route('**/*', route => {

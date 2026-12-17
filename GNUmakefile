@@ -587,8 +587,10 @@ wasm-check: wasm
 # fails without either.  page.spec.mjs and notebook.spec.mjs, the Console page
 # and its Notebook tab, webfetch.spec.mjs, the fetch of the image in the
 # pages (with the suites of the package WebFetch when WEB_FETCH_DIR names a
-# checkout of it), and websocket.spec.mjs, its WebSockets (with the suite of
-# WebFetch-WebSocket), run on every build.  world.spec.mjs needs the image of
+# checkout of it), websocket.spec.mjs, its WebSockets (with the suite of
+# WebFetch-WebSocket), main-thread.spec.mjs, main-thread embedding, and
+# pwa.spec.mjs, the PWA manifest, install prompt and offline shell, run on
+# every build.  world.spec.mjs needs the image of
 # the world, which a build without one (WASM_WORLD=OFF, or no host Pharo)
 # skips, as lane 80 does, and so does channel.spec.mjs, the command channel
 # (in the world, the Console and its Notebook), ffi.spec.mjs the FFI, which a
@@ -605,7 +607,7 @@ wasm-check-browser: wasm
 	    $(NODE) -e 'require.resolve("playwright")') >/dev/null 2>&1; then \
 	  echo "make wasm-check-browser: the browser specs need Playwright: set PLAYWRIGHT_MODULE (and BROWSERS), e.g." >&2; \
 	  echo "  PLAYWRIGHT_MODULE=/path/to/node_modules/playwright BROWSERS=chromium,firefox make wasm-check-browser" >&2; \
-	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, main-thread.spec.mjs, world.spec.mjs, channel.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
+	  echo "(the specs are tests/wasm/page.spec.mjs, notebook.spec.mjs, webfetch.spec.mjs, websocket.spec.mjs, main-thread.spec.mjs, pwa.spec.mjs, world.spec.mjs, channel.spec.mjs, ffi.spec.mjs, git.spec.mjs, pango.spec.mjs and interpreter.spec.mjs)" >&2; \
 	  exit 1; \
 	fi
 	$(NODE) $(SRCDIR)/tests/wasm/page.spec.mjs $(W)/web
@@ -613,6 +615,7 @@ wasm-check-browser: wasm
 	$(NODE) $(SRCDIR)/tests/wasm/webfetch.spec.mjs $(W)/web
 	$(NODE) $(SRCDIR)/tests/wasm/websocket.spec.mjs $(W)/web
 	$(NODE) $(SRCDIR)/tests/wasm/main-thread.spec.mjs $(W)/web
+	$(NODE) $(SRCDIR)/tests/wasm/pwa.spec.mjs $(W)/web
 	@if grep -q '"world": *true' $(W)/web/manifest.json; then \
 	  echo "$(NODE) $(SRCDIR)/tests/wasm/world.spec.mjs $(W)/web"; \
 	  $(NODE) $(SRCDIR)/tests/wasm/world.spec.mjs $(W)/web; \
