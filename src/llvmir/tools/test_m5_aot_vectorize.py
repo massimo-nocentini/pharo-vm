@@ -16,7 +16,6 @@ REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, "..", "..", ".."))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-import extract_aot_profile as eap
 import lower_pass3_aot as lp3
 import verify_ir as vir
 
@@ -37,6 +36,7 @@ def make_entry(
     hd_hex = make_header_oop(num_args, num_temps, num_lits)
     hd_int = int(hd_hex, 16)
     entry = {
+        "id": "m000_test",
         "name": name,
         "header_oop": hd_hex,
         "num_args": num_args,
@@ -44,7 +44,7 @@ def make_entry(
         "num_literals": num_lits,
         "bc_start": (hd_int & 0x3FFF8) + 16,
         "bc_len": len(bc),
-        "fnv1a_64": f"0x{eap.fnv1a_64(hd_int, bc):016x}",
+        "fnv1a_64": f"0x{lp3.fnv1a_64(hd_int, bc):016x}",
         "bytecodes": list(bc),
     }
     entry.update(extra)
@@ -207,8 +207,10 @@ SIZE_ONLY_SUM_BC = [
 
 
 def find_canonical_ll() -> str:
-    env_p = os.environ.get("LLVMIR_CANONICAL_LL", "")
-    if env_p:
+    if "LLVMIR_CANONICAL_LL" in os.environ:
+        env_p = os.environ["LLVMIR_CANONICAL_LL"]
+        if not env_p:
+            return ""
         if not os.path.isfile(env_p):
             raise RuntimeError(f"LLVMIR_CANONICAL_LL is set but does not exist: {env_p}")
         return env_p
@@ -245,20 +247,23 @@ LLC_BIN = find_llvm_tool("llc")
 
 class TestM5SchemaAndMatching(unittest.TestCase):
     def test_m5_types_in_allowed_schema(self):
-        for t in ("Float32Array", "Float64Array", "WordArray"):
-            self.assertIn(t, eap.ALLOWED_AOT_TYPES)
+        for idx, t in enumerate(("Float32Array", "Float64Array", "WordArray")):
             self.assertIn(t, lp3.ALLOWED_AOT_TYPES)
-            e = make_entry(
-                f"M5>>#test_{t}:",
-                INT_SUM_BC,
-                1,
-                4,
-                specializations=[{"types": {"0": t}, "vectorize": True, "sources": ["m5"]}],
+            self.assertIn(t, lp3.VEC_ARRAY_TYPES)
+            entry = make_entry(
+                f"M5Schema>>#vec_{t}:and:into:",
+                F_ADD_BC,
+                3,
+                5,
+                id=f"m{idx:03d}_schema_{t}",
+                specializations=[{"types": {"0": t, "1": t, "2": t}, "vectorize": True}],
             )
-            norm, err = eap._validate_and_normalize_entry(e)
-            self.assertIsNone(err, f"Failed for {t}: {err}")
-            self.assertEqual(norm["specializations"][0]["types"], {"0": t})
-            self.assertTrue(norm["specializations"][0]["vectorize"])
+            gen_u, gen_v, specs = lp3.validate_profile_entry_schema(entry)
+            self.assertIsNone(gen_u)
+            self.assertFalse(gen_v)
+            self.assertEqual(len(specs), 1)
+            self.assertEqual(specs[0]["types"], {"0": t, "1": t, "2": t})
+            self.assertTrue(specs[0]["vectorize"])
 
 
 class TestM5VectorizationAndCrossISA(unittest.TestCase):

@@ -4,7 +4,6 @@
 """
 import contextlib
 import io
-import itertools
 import json
 import os
 import re
@@ -19,14 +18,15 @@ REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, "..", "..", ".."))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-import extract_aot_profile as eap
 import lower_pass3_aot as lp3
 import verify_ir as vir
 
 
 def find_canonical_ll():
-    env_p = os.environ.get("LLVMIR_CANONICAL_LL", "")
-    if env_p:
+    if "LLVMIR_CANONICAL_LL" in os.environ:
+        env_p = os.environ["LLVMIR_CANONICAL_LL"]
+        if not env_p:
+            return None
         if not os.path.isfile(env_p):
             raise RuntimeError(f"LLVMIR_CANONICAL_LL is set but does not exist: {env_p}")
         return env_p
@@ -84,6 +84,7 @@ def make_entry(
     hd_hex = make_header_oop(num_args, num_temps, num_lits)
     hd_int = int(hd_hex, 16)
     entry = {
+        "id": "m000_test",
         "name": name,
         "header_oop": hd_hex,
         "num_args": num_args,
@@ -91,7 +92,7 @@ def make_entry(
         "num_literals": num_lits,
         "bc_start": (hd_int & 0x3FFF8) + 16,
         "bc_len": len(bc),
-        "fnv1a_64": f"0x{eap.fnv1a_64(hd_int, bc):016x}",
+        "fnv1a_64": f"0x{lp3.fnv1a_64(hd_int, bc):016x}",
         "bytecodes": list(bc),
     }
     entry.update(extra)
@@ -174,87 +175,144 @@ class TestM7SchemaAndEnumParity(unittest.TestCase):
             else:
                 self.assertTrue(sel, f"Missing selector comment for {cname} in runtime_bridge.inc")
                 c_by_sel[sel] = val
-        self.assertEqual(c_count, len(eap.KNOWN_SEND_KINDS))
-        self.assertEqual(len(c_by_sel), len(eap.KNOWN_SEND_KINDS))
-        for sel, (kind_id, nargs) in eap.KNOWN_SEND_KINDS.items():
+        self.assertEqual(c_count, len(lp3.KNOWN_SEND_KINDS))
+        self.assertEqual(len(c_by_sel), len(lp3.KNOWN_SEND_KINDS))
+        for sel, (kind_id, nargs) in lp3.KNOWN_SEND_KINDS.items():
             self.assertIn(sel, c_by_sel, f"Selector {sel!r} missing in runtime_bridge.inc enum")
             self.assertEqual(c_by_sel[sel], kind_id, f"Enum ID mismatch for {sel!r}")
             self.assertEqual(sel.count(":"), nargs, f"Arity mismatch for {sel!r}")
 
-    def test_known_send_literals_normalization_and_malformed_drop(self):
-        # Valid unsorted with duplicate -> sorted deduplicated
-        e = make_entry(
-            "M7Norm>>#a:b:c:",
+    def test_known_send_literals_parsing_unconditional(self):
+        """Unconditional (no canonical.ll required) unit tests for known_send_literals validation/parsing."""
+        # Absent -> empty map, no warning
+        e_absent = make_entry("M7Uncond>>#absent:", P3_INT_OPS_BC, 3, 3, num_lits=6, id="m000_absent")
+        lp3.validate_profile_entry_schema(e_absent)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            parsed = lp3.parse_known_send_literals(e_absent, 6)
+        self.assertEqual(parsed, {})
+        self.assertNotIn("WARNING:", buf.getvalue())
+
+        # Valid unsorted with duplicates -> normalized map, no warning
+        e_valid = make_entry(
+            "M7Uncond>>#valid:",
             P3_INT_OPS_BC,
             3,
             3,
             num_lits=6,
+            id="m001_valid",
             known_send_literals=[[3, "between:and:"], [0, "bitXor:"], [0, "bitXor:"], [1, "min:"]],
         )
-        norm, err = eap._validate_and_normalize_entry(e)
-        self.assertIsNone(err)
-        self.assertEqual(norm["known_send_literals"], [[0, "bitXor:"], [1, "min:"], [3, "between:and:"]])
+        lp3.validate_profile_entry_schema(e_valid)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            parsed = lp3.parse_known_send_literals(e_valid, 6)
+        self.assertEqual(
+            parsed,
+            {
+                0: ("bitXor:", 4, 1),
+                1: ("min:", 5, 1),
+                3: ("between:and:", 7, 2),
+            },
+        )
+        self.assertNotIn("WARNING:", buf.getvalue())
 
-        # Empty list -> field omitted
-        e_empty = make_entry("M7Norm>>#empty:", P3_INT_OPS_BC, 3, 3, num_lits=6, known_send_literals=[])
-        norm_e, err = eap._validate_and_normalize_entry(e_empty)
-        self.assertIsNone(err)
-        self.assertNotIn("known_send_literals", norm_e)
+        # Empty list -> empty map, no warning
+        e_empty = make_entry(
+            "M7Uncond>>#empty:", P3_INT_OPS_BC, 3, 3, num_lits=6, id="m002_empty", known_send_literals=[]
+        )
+        lp3.validate_profile_entry_schema(e_empty)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            parsed = lp3.parse_known_send_literals(e_empty, 6)
+        self.assertEqual(parsed, {})
+        self.assertNotIn("WARNING:", buf.getvalue())
 
-        # Malformed shapes -> warn to stderr and drop field cleanly
+        # Malformed shapes -> warn to stderr and return empty map
         bad_cases = [
             "not-a-list",
             [[0]],
             [[True, "bitXor:"]],
             [[-1, "bitXor:"]],
-            [[6, "bitXor:"]],  # out of range for num_lits=6
+            [[6, "bitXor:"]],
             [[0, "notWhitelisted:"]],
-            [[0, "bitXor:"], [0, "min:"]],  # conflicting selector at same index
+            [[0, "bitXor:"], [0, "min:"]],
         ]
-        for bad in bad_cases:
-            eb = make_entry("M7Bad>>#x:y:z:", P3_INT_OPS_BC, 3, 3, num_lits=6, known_send_literals=bad)
+        for idx, bad in enumerate(bad_cases):
+            eb = make_entry(
+                "M7Uncond>>#bad:", P3_INT_OPS_BC, 3, 3, num_lits=6, id=f"m01{idx}_bad", known_send_literals=bad
+            )
             buf = io.StringIO()
             with contextlib.redirect_stderr(buf):
-                nb, err = eap._validate_and_normalize_entry(eb)
-            self.assertIsNone(err, f"Malformed known_send_literals should drop field, not reject entry: {bad!r}")
-            self.assertNotIn("known_send_literals", nb, f"Should drop malformed field: {bad!r}")
-            self.assertIn("[warn]", buf.getvalue(), f"Expected warning on stderr for {bad!r}")
+                parsed = lp3.parse_known_send_literals(eb, 6)
+            self.assertEqual(parsed, {}, f"Expected empty map for malformed {bad!r}")
+            self.assertIn("WARNING: dropping malformed known_send_literals", buf.getvalue())
 
-    def test_intersection_merge_all_6_permutations_byte_identical(self):
-        """Intersection merge across [A, B, C] (including absent = no opinion) is permutation-invariant."""
-        base_a = make_entry(
-            "M7Merge>>#k:a:b:",
-            P3_INT_OPS_BC,
-            3,
-            3,
-            num_lits=8,
-            known_send_literals=[[0, "bitXor:"], [1, "min:"], [2, "max:"]],
-        )
-        base_b = make_entry(
-            "M7Merge>>#k:a:b:",
-            P3_INT_OPS_BC,
-            3,
-            3,
-            num_lits=8,
-            known_send_literals=[[0, "bitXor:"], [2, "max:"], [3, "between:and:"]],
-        )
-        # C has no known_send_literals (legacy/no-opinion image!)
-        base_c = make_entry("M7Merge>>#k:a:b:", P3_INT_OPS_BC, 3, 3, num_lits=8)
-        items = [("imgA", base_a), ("imgB", base_b), ("imgC", base_c)]
-        outputs = []
-        for perm in itertools.permutations(items):
-            by_key = {}
-            order = []
-            for tag, raw in perm:
-                norm, err = eap._validate_and_normalize_entry(raw)
-                self.assertIsNone(err)
-                eap._merge_entry(by_key, order, norm, [tag], [norm["name"]], from_image=True)
-            finalized = [eap._finalize_entry(dict(by_key[k])) for k in order]
-            self.assertEqual(len(finalized), 1)
-            self.assertEqual(finalized[0]["known_send_literals"], [[0, "bitXor:"], [2, "max:"]])
-            outputs.append(json.dumps(finalized[0], sort_keys=True))
-        for o in outputs[1:]:
-            self.assertEqual(o, outputs[0], "Merge output must be byte-identical across all 6 permutations")
+    @unittest.skipUnless(bool(CANONICAL_LL), "canonical.ll not built")
+    def test_known_send_literals_malformed_drop_in_lowerer(self):
+        # Valid unsorted with duplicate -> lowers with Layer B templates and no warning
+        with tempfile.TemporaryDirectory(prefix="m7_ksel_") as td:
+            e = make_entry(
+                "M7Norm>>#a:b:c:",
+                P3_INT_OPS_BC,
+                3,
+                3,
+                num_lits=6,
+                id="m000_M7Norm_abc",
+                known_send_literals=[[3, "between:and:"], [0, "bitXor:"], [0, "bitXor:"], [1, "min:"]],
+            )
+            pp = os.path.join(td, "valid.json")
+            with open(pp, "w", encoding="utf-8") as f:
+                json.dump({"format_version": 1, "methods": [e]}, f)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                ir_text = lp3.generate_aot_ir(
+                    CANONICAL_LL, pp, target="x86_64", target_os="linux", address32=False, with_jit=True
+                )
+            self.assertNotIn("WARNING:", buf.getvalue())
+            self.assertIn("call i32 @llvmir_aot_verify_ksel(", ir_text)
+
+            # Empty list -> lowers cleanly with no warning and no @llvmir_aot_verify_ksel call
+            e_empty = make_entry(
+                "M7Norm>>#empty:", P3_INT_OPS_BC, 3, 3, num_lits=6, id="m000_M7Norm_empty", known_send_literals=[]
+            )
+            pp_e = os.path.join(td, "empty.json")
+            with open(pp_e, "w", encoding="utf-8") as f:
+                json.dump({"format_version": 1, "methods": [e_empty]}, f)
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                ir_e = lp3.generate_aot_ir(
+                    CANONICAL_LL, pp_e, target="x86_64", target_os="linux", address32=False, with_jit=True
+                )
+            self.assertNotIn("WARNING:", buf.getvalue())
+            self.assertNotIn("call i32 @llvmir_aot_verify_ksel(", ir_e)
+
+            # Malformed shapes -> warn to stderr, drop field cleanly (lowering still succeeds),
+            # and MUST NOT emit any call to @llvmir_aot_verify_ksel in generated IR!
+            bad_cases = [
+                "not-a-list",
+                [[0]],
+                [[True, "bitXor:"]],
+                [[-1, "bitXor:"]],
+                [[6, "bitXor:"]],  # out of range for num_lits=6
+                [[0, "notWhitelisted:"]],
+                [[0, "bitXor:"], [0, "min:"]],  # conflicting selector at same index
+            ]
+            for idx, bad in enumerate(bad_cases):
+                eb = make_entry(
+                    "M7Bad>>#x:y:z:", P3_INT_OPS_BC, 3, 3, num_lits=6, id=f"m{idx:03d}_M7Bad", known_send_literals=bad
+                )
+                pp_b = os.path.join(td, f"bad_{idx}.json")
+                with open(pp_b, "w", encoding="utf-8") as f:
+                    json.dump({"format_version": 1, "methods": [eb]}, f)
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    ir_b = lp3.generate_aot_ir(
+                        CANONICAL_LL, pp_b, target="x86_64", target_os="linux", address32=False, with_jit=True
+                    )
+                self.assertIn("WARNING: dropping malformed known_send_literals", buf.getvalue(), f"Expected warning for {bad!r}")
+                self.assertIn(f"@llvmir_aot_fn_m{idx:03d}_M7Bad", ir_b)
+                self.assertNotIn("call i32 @llvmir_aot_verify_ksel(", ir_b, f"Malformed {bad!r} must NOT emit @llvmir_aot_verify_ksel call")
 
     def test_backward_compat_existing_profiles(self):
         """Existing profiles without known_send_literals remain 100% valid."""
@@ -265,8 +323,21 @@ class TestM7SchemaAndEnumParity(unittest.TestCase):
                 prof = json.load(f)
             self.assertGreater(len(prof["methods"]), 0)
             for m in prof["methods"]:
-                norm, err = eap._validate_and_normalize_entry(m)
-                self.assertIsNone(err, f"Existing entry failed validation in {ppath}: {m['name']}: {err}")
+                hd_int = int(m["header_oop"], 16)
+                bc = m["bytecodes"]
+                self.assertEqual(hd_int & 7, 1, f"{m['name']}: missing Smi tag 1")
+                self.assertEqual(hd_int >> 63, 1, f"{m['name']}: missing SistaV1 signFlag=1")
+                self.assertEqual(hd_int & 0x80000, 0, f"{m['name']}: unexpected hasPrim!=0")
+                self.assertEqual(m["num_args"], (hd_int >> 27) & 0xF, m["name"])
+                self.assertEqual(m["num_temps"], (hd_int >> 21) & 0x3F, m["name"])
+                self.assertEqual(m["num_literals"], (hd_int >> 3) & 0x7FFF, m["name"])
+                self.assertEqual(m["bc_start"], (hd_int & 0x3FFF8) + 16, m["name"])
+                self.assertEqual(m["bc_len"], len(bc))
+                self.assertLessEqual(len(bc), lp3.AOT_MAX_BC_LEN)
+                self.assertEqual(m["fnv1a_64"].lower(), f"0x{lp3.fnv1a_64(hd_int, bc):016x}")
+                lp3.validate_profile_entry_schema(m)
+                insns, by_pc = lp3.decode_method_bytecodes(bc)
+                lp3.compute_stack_depths(insns, by_pc, len(bc))
 
 
 class TestM7GoldenIRAndOpt(unittest.TestCase):
@@ -549,22 +620,42 @@ class TestM8aBytecodeCapAndFinishers(unittest.TestCase):
         return [95] * (length - 1) + [88]
 
     def test_1024_byte_cap_accepts_514_and_1024_rejects_1025(self):
+        self.assertEqual(lp3.AOT_MAX_BC_LEN, 1024)
         for ok_len in (513, 514, 1024):
             bc = self._make_valid_bc(ok_len)
-            ok, reason = eap.decode_and_validate_sistav1(bc, num_temps=1)
-            self.assertTrue(ok, f"Expected bc_len={ok_len} to pass validation, got {reason}")
-            entry = make_entry(f"M8Cap>>#len{ok_len}", bc, 0, 1, num_lits=4)
-            norm, err = eap._validate_and_normalize_entry(entry)
-            self.assertIsNone(err, f"Expected bc_len={ok_len} entry valid, got {err}")
-            self.assertEqual(norm["bc_len"], ok_len)
+            entry = make_entry(f"M8Cap>>#len{ok_len}", bc, 0, 1, num_lits=4, id=f"m000_len{ok_len}")
+            lp3.validate_profile_entry_schema(entry)
+            insns, by_pc = lp3.decode_method_bytecodes(bc)
+            lp3.compute_stack_depths(insns, by_pc, len(bc))
 
+        # Unconditionally verify 1025-byte rejection even when canonical.ll is not built
         bc_1025 = self._make_valid_bc(1025)
-        ok, reason = eap.decode_and_validate_sistav1(bc_1025, num_temps=1)
-        self.assertFalse(ok, "Expected bc_len=1025 to be rejected")
-        self.assertIn("len=1025", reason)
-        entry_1025 = make_entry("M8Cap>>#len1025", bc_1025, 0, 1, num_lits=4)
-        _norm, err = eap._validate_and_normalize_entry(entry_1025)
-        self.assertIsNotNone(err)
+        entry_1025 = make_entry("M8Cap>>#len1025", bc_1025, 0, 1, num_lits=4, id="m000_len1025")
+        with self.assertRaises(ValueError) as ctx:
+            lp3.validate_profile_entry_schema(entry_1025)
+        self.assertIn("1025", str(ctx.exception))
+
+        if CANONICAL_LL:
+            with tempfile.TemporaryDirectory(prefix="m8_cap_") as td:
+                for ok_len in (513, 514, 1024):
+                    bc = self._make_valid_bc(ok_len)
+                    entry = make_entry(f"M8Cap>>#len{ok_len}", bc, 0, 1, num_lits=4, id=f"m000_len{ok_len}")
+                    pp = os.path.join(td, f"len{ok_len}.json")
+                    with open(pp, "w", encoding="utf-8") as f:
+                        json.dump({"format_version": 1, "methods": [entry]}, f)
+                    ir_text = lp3.generate_aot_ir(
+                        CANONICAL_LL, pp, target="x86_64", target_os="linux", address32=False, with_jit=True
+                    )
+                    self.assertIn(f"@llvmir_aot_max_bclen = dso_local constant i32 {ok_len}, align 4", ir_text)
+
+                pp_1025 = os.path.join(td, "len1025.json")
+                with open(pp_1025, "w", encoding="utf-8") as f:
+                    json.dump({"format_version": 1, "methods": [entry_1025]}, f)
+                with self.assertRaises(ValueError) as ctx_ir:
+                    lp3.generate_aot_ir(
+                        CANONICAL_LL, pp_1025, target="x86_64", target_os="linux", address32=False, with_jit=True
+                    )
+                self.assertIn("1025", str(ctx_ir.exception))
 
     @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
     def test_514_byte_method_lowers_and_verifies(self):

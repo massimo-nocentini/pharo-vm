@@ -1296,13 +1296,14 @@ jobs:
             test -s "$a_o"
             rm -f "$a_ll" "$a_bc" "$a_o"
           done
-          LLVMIR_VM="$RUNNER_TEMP/vm-llvmir/pharo" \
-            LLVMIR_IMAGE="$img" \
-            python3 -I src/llvmir/tools/test_aot_profile_drift.py
-          python3 -I src/llvmir/tools/check_aot_profile_drift.py \
+          bash scripts/test-check-aot-profile-drift.sh \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$img" \
+            --profile src/llvmir/profiles/aot_core_profile.json
+          bash scripts/check-aot-profile-drift.sh \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --profile src/llvmir/profiles/aot_core_profile.json \
-            --image "vmmaker=$img" \
+            --image "$img" \
             --workload --check-pragmas --min-match-rate 95.0
 
       - uses: actions/upload-artifact@v7
@@ -1609,13 +1610,14 @@ jobs:
           "$BREW_LLVM_BIN/llc" -O3 -relocation-model=pic -filetype=obj "$a_bc" -o "$a_o"
           test -s "$a_o"
           rm -f "$a_ll" "$a_bc" "$a_o"
-          LLVMIR_VM="$hybrid_vm" \
-            LLVMIR_IMAGE="$img" \
-            python3 -I src/llvmir/tools/test_aot_profile_drift.py
-          python3 -I src/llvmir/tools/check_aot_profile_drift.py \
+          bash scripts/test-check-aot-profile-drift.sh \
+            --vm "$hybrid_vm" \
+            --image "$img" \
+            --profile src/llvmir/profiles/aot_core_profile.json
+          bash scripts/check-aot-profile-drift.sh \
             --vm "$hybrid_vm" \
             --profile src/llvmir/profiles/aot_core_profile.json \
-            --image "vmmaker=$img" \
+            --image "$img" \
             --workload --check-pragmas --min-match-rate 95.0
 
       - uses: actions/upload-artifact@v7

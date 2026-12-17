@@ -85,7 +85,6 @@ from lower_pass1 import (
     parse_args,
     parse_canonical_ll,
 )
-from extract_aot_profile import KNOWN_SEND_KINDS
 
 # Pass 3 AOT HotState offsets (must match spur64_types.h & runtime_bridge.inc)
 OFF_AOT_OUT_ENTRY_NOJIT = 296
@@ -122,6 +121,9 @@ OFF_PRIM_INT_ATPUT_JIT  = 504
 # dispatch overhead and I-cache footprint).
 AOT_PIN_MAX_BC_LEN = 256
 
+# Maximum bytecode length supported by Pass 3 AOT (must be <= LLVMIR_AOT_MAX_BCLEN_CAP (4096U) in spur64_types.h).
+AOT_MAX_BC_LEN = 1024
+
 ALLOWED_AOT_TYPES = frozenset((
     "SmallInteger",
     "SmallFloat64",
@@ -132,6 +134,37 @@ ALLOWED_AOT_TYPES = frozenset((
     "Float64Array",
     "WordArray",
 ))
+# M7 whitelisted known-send selectors: selector -> (kind_id, expected_nargs).
+# Must stay in exact sync with LLVMIR_KSEL_* enum in src/llvmir/src/runtime_bridge.inc!
+KNOWN_SEND_KINDS: Dict[str, Tuple[int, int]] = {
+    "byteAt:": (0, 1),
+    "basicAt:": (1, 1),
+    "basicAt:put:": (2, 2),
+    "byteAt:put:": (3, 2),
+    "bitXor:": (4, 1),
+    "min:": (5, 1),
+    "max:": (6, 1),
+    "between:and:": (7, 2),
+    "sqrt": (8, 0),
+    "squared": (9, 0),
+    "asFloat": (10, 0),
+}
+
+
+def fnv1a_64(header_oop: int, bc_bytes: List[int]) -> int:
+    """Compute FNV-1a 64-bit content hash over (header_oop LE64, bc_len LE32, bc_bytes)."""
+    h = 0xCBF29CE484222325
+    prime = 0x100000001B3
+    mask = 0xFFFFFFFFFFFFFFFF
+    for b in header_oop.to_bytes(8, "little"):
+        h = ((h ^ b) * prime) & mask
+    for b in len(bc_bytes).to_bytes(4, "little"):
+        h = ((h ^ b) * prime) & mask
+    for b in bc_bytes:
+        h = ((h ^ b) * prime) & mask
+    return h
+
+
 HEAP_SPEC_TYPES = (
     "Array",
     "ByteArray",
@@ -147,6 +180,219 @@ SMI61_MAX = (1 << 60) - 1
 F64_EXACT_INT_MIN = -(1 << 52)
 F64_EXACT_INT_MAX = (1 << 52) - 1
 MAX_AOT_SPECIALIZATIONS = 4
+ALLOWED_AOT_TARGETS = frozenset(("all", "native", "wasm"))
+ALLOWED_AOT_UNROLL = range(1, 33)
+ALLOWED_SPEC_KEYS = frozenset(("types", "unroll", "vectorize", "sources"))
+_AOT_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def parse_known_send_literals(m: dict, num_literals: int) -> Dict[int, Tuple[str, int, int]]:
+    """Validate and parse optional M7 known_send_literals: lit_idx -> (sel_name, kind_id, exp_nargs).
+
+    All-or-nothing validation: if any entry is malformed or has a conflicting duplicate
+    literal index, emit a warning to stderr and drop the entire field (returning {}).
+    """
+    raw_ksels = m.get("known_send_literals")
+    if raw_ksels is None:
+        return {}
+    ksel_ok = isinstance(raw_ksels, list)
+    parsed_ksels: Dict[int, Tuple[str, int, int]] = {}
+    if ksel_ok:
+        for item in raw_ksels:
+            if (
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and not isinstance(item[0], bool)
+                and isinstance(item[0], int)
+                and 0 <= item[0] < num_literals
+                and isinstance(item[1], str)
+                and item[1] in KNOWN_SEND_KINDS
+            ):
+                lidx, sname = item[0], item[1]
+                if lidx in parsed_ksels and parsed_ksels[lidx][0] != sname:
+                    ksel_ok = False
+                    break
+                k_id, exp_na = KNOWN_SEND_KINDS[sname]
+                parsed_ksels[lidx] = (sname, k_id, exp_na)
+            else:
+                ksel_ok = False
+                break
+    if ksel_ok:
+        return parsed_ksels
+    m_label = m.get("name") or m.get("id") or "<unnamed>"
+    print(
+        f"WARNING: dropping malformed known_send_literals in {m_label}: {raw_ksels!r}",
+        file=sys.stderr,
+    )
+    return {}
+
+
+def _parse_uint64_field(raw: object, field_name: str, m_label: str) -> int:
+    if isinstance(raw, str):
+        s = raw.strip()
+        try:
+            val = int(s, 16)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field_name} {raw!r} in {m_label}") from exc
+    elif not isinstance(raw, bool) and isinstance(raw, int):
+        val = raw
+    else:
+        raise ValueError(f"Invalid {field_name} {raw!r} in {m_label}")
+    if not (0 <= val <= 0xFFFFFFFFFFFFFFFF):
+        raise ValueError(f"{field_name} out of uint64 range ({raw!r}) in {m_label}")
+    return val
+
+
+def validate_profile_entry_schema(m: dict) -> Tuple[Optional[int], bool, List[dict]]:
+    """Strictly validate a Pass 3 AOT profile method entry schema.
+
+    Returns (gen_unroll, gen_vectorize, validated_specializations[:MAX_AOT_SPECIALIZATIONS]).
+    Raises ValueError on any schema or header/bytecode consistency violation.
+    """
+    if not isinstance(m, dict):
+        raise ValueError(f"Profile method entry must be a dict, got {type(m).__name__}")
+    m_label = m.get("name") or m.get("id") or "<unnamed>"
+
+    # 0. Required identity fields: name (non-empty str) and id (^[A-Za-z0-9_]+$)
+    if "name" not in m or not isinstance(m["name"], str) or not m["name"].strip():
+        raise ValueError(f"Missing or invalid name {m.get('name')!r} in {m_label}")
+    if "id" not in m or not isinstance(m["id"], str) or not _AOT_ID_RE.match(m["id"]):
+        raise ValueError(f"Missing or invalid id {m.get('id')!r} in {m_label} (must match ^[A-Za-z0-9_]+$)")
+
+    # 1. bytecodes & bc_len: 1 <= len(bc) <= AOT_MAX_BC_LEN, ints 0..255
+    if "bytecodes" not in m or not isinstance(m["bytecodes"], list):
+        raise ValueError(f"Missing or non-list bytecodes in {m_label}")
+    bc = m["bytecodes"]
+    bc_len = len(bc)
+    if bc_len == 0 or bc_len > AOT_MAX_BC_LEN:
+        raise ValueError(
+            f"Invalid bytecode length {bc_len} in {m_label} (must be 1..{AOT_MAX_BC_LEN})"
+        )
+    for idx_b, b in enumerate(bc):
+        if isinstance(b, bool) or not isinstance(b, int) or not (0 <= b <= 255):
+            raise ValueError(f"Invalid bytecode value {b!r} at index {idx_b} in {m_label}")
+    if "bc_len" in m:
+        raw_bclen = m["bc_len"]
+        if isinstance(raw_bclen, bool) or not isinstance(raw_bclen, int) or raw_bclen != bc_len:
+            raise ValueError(f"Inconsistent bc_len {raw_bclen!r} (expected {bc_len}) in {m_label}")
+
+    # 2. header_oop & consistency with num_args, num_temps, num_literals, bc_start, fnv1a_64
+    if "header_oop" not in m:
+        raise ValueError(f"Missing header_oop in {m_label}")
+    header_oop = _parse_uint64_field(m["header_oop"], "header_oop", m_label)
+    if (header_oop & 7) != 1 or (header_oop >> 63) != 1 or (header_oop & 0x80000) != 0:
+        raise ValueError(
+            f"Invalid Spur64 pure SistaV1 header_oop {m['header_oop']!r} in {m_label} "
+            f"(need Smi tag=1, signFlag=1, hasPrim=0)"
+        )
+    exp_num_args = (header_oop >> 27) & 0xF
+    exp_num_temps = (header_oop >> 21) & 0x3F
+    exp_num_lits = (header_oop >> 3) & 0x7FFF
+    exp_bc_start = (header_oop & 0x3FFF8) + 16
+
+    if "num_args" in m:
+        na = m["num_args"]
+        if isinstance(na, bool) or not isinstance(na, int) or na != exp_num_args:
+            raise ValueError(f"Inconsistent num_args {na!r} (header_oop has {exp_num_args}) in {m_label}")
+    num_args = exp_num_args
+    if "num_temps" in m:
+        nt = m["num_temps"]
+        if isinstance(nt, bool) or not isinstance(nt, int) or nt != exp_num_temps:
+            raise ValueError(f"Inconsistent num_temps {nt!r} (header_oop has {exp_num_temps}) in {m_label}")
+    if "num_literals" in m:
+        nl = m["num_literals"]
+        if isinstance(nl, bool) or not isinstance(nl, int) or nl != exp_num_lits:
+            raise ValueError(f"Inconsistent num_literals {nl!r} (header_oop has {exp_num_lits}) in {m_label}")
+    if "bc_start" in m:
+        bs = m["bc_start"]
+        if isinstance(bs, bool) or not isinstance(bs, int) or bs != exp_bc_start:
+            raise ValueError(f"Inconsistent bc_start {bs!r} (header_oop has {exp_bc_start}) in {m_label}")
+    if "fnv1a_64" not in m:
+        raise ValueError(f"Missing fnv1a_64 in {m_label}")
+    h64 = _parse_uint64_field(m["fnv1a_64"], "fnv1a_64", m_label)
+    exp_h64 = fnv1a_64(header_oop, bc)
+    if h64 != exp_h64:
+        raise ValueError(
+            f"Inconsistent fnv1a_64 {m['fnv1a_64']!r} (expected 0x{exp_h64:016x}) in {m_label}"
+        )
+
+    # 3. aot_target (if present): must be str in ("all", "native", "wasm"), never None/int/bool
+    if "aot_target" in m:
+        m_tgt = m["aot_target"]
+        if not isinstance(m_tgt, str) or m_tgt not in ALLOWED_AOT_TARGETS:
+            raise ValueError(f"Invalid aot_target {m_tgt!r} for method {m_label}")
+
+    # 4. aot_unroll (if present): strict non-bool int in ALLOWED_AOT_UNROLL (1..32)
+    gen_unroll: Optional[int] = None
+    if "aot_unroll" in m:
+        gen_unroll = m["aot_unroll"]
+        if isinstance(gen_unroll, bool) or not isinstance(gen_unroll, int) or gen_unroll not in ALLOWED_AOT_UNROLL:
+            raise ValueError(f"Invalid aot_unroll {gen_unroll!r} in {m_label}")
+
+    # 5. aot_vectorize (if present): strict bool (NOT int 1, NOT str "true"/"false")
+    gen_vectorize = False
+    if "aot_vectorize" in m:
+        raw_vec = m["aot_vectorize"]
+        if not isinstance(raw_vec, bool):
+            raise ValueError(f"Invalid aot_vectorize {raw_vec!r} in {m_label} (must be bool)")
+        gen_vectorize = raw_vec
+
+    # 6. specializations (if present): list of dicts with strict keys, non-empty types, strict arg keys & types
+    validated_specs: List[dict] = []
+    if "specializations" in m:
+        raw_specs = m["specializations"]
+        if not isinstance(raw_specs, list):
+            raise ValueError(f"Invalid specializations {raw_specs!r} in {m_label} (must be list)")
+        for sp_idx, sp in enumerate(raw_specs):
+            if not isinstance(sp, dict):
+                raise ValueError(f"Invalid specialization[{sp_idx}] {sp!r} in {m_label} (must be dict)")
+            extra_keys = set(sp.keys()) - ALLOWED_SPEC_KEYS
+            if extra_keys:
+                raise ValueError(
+                    f"Unknown keys {sorted(extra_keys)} in specialization[{sp_idx}] of {m_label}"
+                )
+            if "types" not in sp or not isinstance(sp["types"], dict) or not sp["types"]:
+                raise ValueError(
+                    f"specialization[{sp_idx}] must have non-empty dict 'types' in {m_label}"
+                )
+            for k, v in sp["types"].items():
+                if not isinstance(k, str):
+                    raise ValueError(f"Invalid specialization key {k!r} in {m_label} (must be str)")
+                if not isinstance(v, str) or v not in ALLOWED_AOT_TYPES:
+                    raise ValueError(f"Invalid specialization type {v!r} in {m_label}")
+                if k != "self":
+                    if not (k.isascii() and k.isdigit() and k == str(int(k))):
+                        raise ValueError(
+                            f"Invalid specialization arg index {k!r} in {m_label} "
+                            f"(must be canonical ASCII decimal integer)"
+                        )
+                    ai = int(k)
+                    if ai < 0 or ai >= num_args:
+                        raise ValueError(
+                            f"Invalid specialization arg index {k!r} in {m_label} (num_args={num_args})"
+                        )
+            if "unroll" in sp:
+                sp_u = sp["unroll"]
+                if isinstance(sp_u, bool) or not isinstance(sp_u, int) or sp_u not in ALLOWED_AOT_UNROLL:
+                    raise ValueError(f"Invalid specialization unroll {sp_u!r} in {m_label}")
+            if "vectorize" in sp:
+                sp_v = sp["vectorize"]
+                if not isinstance(sp_v, bool):
+                    raise ValueError(
+                        f"Invalid specialization vectorize {sp_v!r} in {m_label} (must be bool)"
+                    )
+            if "sources" in sp:
+                sp_s = sp["sources"]
+                if not isinstance(sp_s, list) or not all(isinstance(x, str) for x in sp_s):
+                    raise ValueError(
+                        f"Invalid specialization sources {sp_s!r} in {m_label} (must be list of str)"
+                    )
+            validated_specs.append(sp)
+
+    if len(validated_specs) > MAX_AOT_SPECIALIZATIONS:
+        validated_specs = validated_specs[:MAX_AOT_SPECIALIZATIONS]
+
+    return gen_unroll, gen_vectorize, validated_specs
 
 # Impossible Spur64 Oop tags (valid Spur64 tags are ONLY 0=ptr, 1=Smi, 2=Char, 4=SFloat)
 AOT_BAILOUT_SENTINEL = 7
@@ -7274,14 +7520,15 @@ def lower_method_aot(
     loop_md_nodes: Optional[List[str]] = None,
 ) -> Tuple[str, bool, bool, bool, int, bool, bool]:
     """Lower a single Pharo SistaV1 CompiledMethod from canonical.ll to whole-method LLVM IR."""
+    gen_unroll, gen_vectorize, raw_specs = validate_profile_entry_schema(m)
     ah = AddrHelper(address32)
     is_wasm = target == "wasm64"
     nw = "" if is_wasm else " nounwind"
     mid = m["id"]
-    header_oop = int(m["header_oop"], 16)
-    num_args = int(m["num_args"])
-    num_temps = int(m["num_temps"])
-    bc_start = int(m["bc_start"])
+    header_oop = _parse_uint64_field(m["header_oop"], "header_oop", m.get("name", mid))
+    num_args = int(m["num_args"]) if "num_args" in m else ((header_oop >> 27) & 0xF)
+    num_temps = int(m["num_temps"]) if "num_temps" in m else ((header_oop >> 21) & 0x3F)
+    bc_start = int(m["bc_start"]) if "bc_start" in m else ((header_oop & 0x3FFF8) + 16)
     bc: List[int] = m["bytecodes"]
     bc_len = len(bc)
     num_nils = max(0, num_temps - num_args)
@@ -7309,69 +7556,16 @@ def lower_method_aot(
     }
 
     # Build optional M7 known_send_literals map: lit_idx -> (sel_name, kind_id, exp_nargs).
-    # Match extract_aot_profile.py's all-or-nothing validation: if any entry is malformed
-    # or has a conflicting duplicate literal index, drop the entire field with a warning.
-    known_lit_map: Dict[int, Tuple[str, int, int]] = {}
     num_literals = (header_oop >> 3) & 0x7FFF
-    raw_ksels = m.get("known_send_literals")
-    if raw_ksels is not None:
-        ksel_ok = isinstance(raw_ksels, list)
-        parsed_ksels: Dict[int, Tuple[str, int, int]] = {}
-        if ksel_ok:
-            for item in raw_ksels:
-                if (
-                    isinstance(item, (list, tuple))
-                    and len(item) == 2
-                    and not isinstance(item[0], bool)
-                    and isinstance(item[0], int)
-                    and 0 <= item[0] < num_literals
-                    and isinstance(item[1], str)
-                    and item[1] in KNOWN_SEND_KINDS
-                ):
-                    lidx, sname = item[0], item[1]
-                    if lidx in parsed_ksels and parsed_ksels[lidx][0] != sname:
-                        ksel_ok = False
-                        break
-                    k_id, exp_na = KNOWN_SEND_KINDS[sname]
-                    parsed_ksels[lidx] = (sname, k_id, exp_na)
-                else:
-                    ksel_ok = False
-                    break
-        if ksel_ok:
-            known_lit_map = parsed_ksels
-        else:
-            print(
-                f"WARNING: dropping malformed known_send_literals in {m['name']}: {raw_ksels!r}",
-                file=sys.stderr,
-            )
+    known_lit_map = parse_known_send_literals(m, num_literals)
 
-    # Validate & normalize optional M4b specialization / loop hint fields
-    gen_unroll: Optional[int] = m.get("aot_unroll")
-    if gen_unroll is not None:
-        if isinstance(gen_unroll, bool) or not isinstance(gen_unroll, int) or not (1 <= gen_unroll <= 32):
-            raise ValueError(f"Invalid aot_unroll {gen_unroll!r} in {m['name']}")
-    gen_vectorize: bool = bool(m.get("aot_vectorize", False))
-
-    raw_specs = m.get("specializations") or []
-    if len(raw_specs) > MAX_AOT_SPECIALIZATIONS:
-        raw_specs = raw_specs[:MAX_AOT_SPECIALIZATIONS]
+    # Build specialization variants from schema-validated raw_specs
     variants: List[Tuple[str, dict]] = []
     guarded_arg_indices: Set[int] = set()
     for v_idx, sp in enumerate(raw_specs, start=1):
-        sp_types = sp.get("types") or {}
-        if not sp_types:
-            continue
-        for k, v in sp_types.items():
-            if v not in ALLOWED_AOT_TYPES:
-                raise ValueError(f"Invalid specialization type {v!r} in {m['name']}")
+        for k in sp["types"]:
             if k != "self":
-                ai = int(k)
-                if ai < 0 or ai >= num_args:
-                    raise ValueError(f"Invalid specialization arg index {k!r} in {m['name']} (num_args={num_args})")
-                guarded_arg_indices.add(ai)
-        sp_u = sp.get("unroll")
-        if sp_u is not None and (isinstance(sp_u, bool) or not isinstance(sp_u, int) or not (1 <= sp_u <= 32)):
-            raise ValueError(f"Invalid specialization unroll {sp_u!r} in {m['name']}")
+                guarded_arg_indices.add(int(k))
         variants.append((f"v{v_idx}_", sp))
 
     insns, by_pc = decode_method_bytecodes(bc)
@@ -11322,16 +11516,25 @@ def generate_aot_ir(
     if pin_policy not in ("auto", "m6", "none"):
         raise ValueError(f"Invalid pin_policy {pin_policy!r} (expected 'auto', 'm6', or 'none')")
     funcs, prof_map, llvm_decls = parse_canonical_ll(canonical_ll)
-    profile = json.load(open(profile_json, "r", encoding="utf-8"))
+    with open(profile_json, "r", encoding="utf-8") as pf:
+        profile = json.load(pf)
+    if not isinstance(profile, dict):
+        raise ValueError("AOT profile JSON root must be an object")
+    raw_methods = profile.get("methods")
+    if not isinstance(raw_methods, list):
+        raise ValueError("AOT profile JSON 'methods' must be a list")
     is_wasm = target == "wasm64"
     use_jit = with_jit and not is_wasm
     active_target = "wasm" if is_wasm else "native"
-    raw_methods = profile["methods"]
+    seen_ids: Set[str] = set()
     methods = []
     for m in raw_methods:
+        validate_profile_entry_schema(m)
+        mid = m["id"]
+        if mid in seen_ids:
+            raise ValueError(f"Duplicate AOT method id {mid!r} in profile")
+        seen_ids.add(mid)
         m_tgt = m.get("aot_target", "all")
-        if m_tgt not in ("all", "native", "wasm"):
-            raise ValueError(f"Invalid aot_target {m_tgt!r} for method {m.get('name')}")
         if m_tgt in ("all", active_target):
             methods.append(m)
     if len(methods) > 512:
@@ -11494,10 +11697,10 @@ def generate_aot_ir(
     tbl_entries: List[str] = []
     for idx_m, m in enumerate(methods):
         mid = m["id"]
-        h64 = int(m["fnv1a_64"], 16)
+        h64 = _parse_uint64_field(m["fnv1a_64"], "fnv1a_64", m.get("name", mid))
         # Signed 64-bit representation for LLVM IR i64 literal
         h64_s = h64 - (1 << 64) if h64 >= (1 << 63) else h64
-        hd = int(m["header_oop"], 16)
+        hd = _parse_uint64_field(m["header_oop"], "header_oop", m.get("name", mid))
         hd_s = hd - (1 << 64) if hd >= (1 << 63) else hd
         blen = len(m["bytecodes"])
         bc_m = m["bytecodes"]
@@ -11562,7 +11765,7 @@ def generate_aot_ir(
         blen = len(bc)
         if blen > max_bclen:
             max_bclen = blen
-        hd_u = int(m["header_oop"], 16) & u64_mask
+        hd_u = _parse_uint64_field(m["header_oop"], "header_oop", m.get("name", "")) & u64_mask
         b0 = bc[0] if blen > 0 else 0
         bk = (hd_u ^ (blen << 32) ^ (b0 << 48)) & u64_mask
         bb1 = ((bk * 0x9E3779B97F4A7C15) & u64_mask) >> 54

@@ -2,9 +2,6 @@
 """Unit, IR golden, verifier, and LLVM opt unroll tests for Milestone M4b:
   <llvmAotType:as:>, <llvmAotUnroll:>, <llvmAotVectorize>
 """
-import contextlib
-import io
-import itertools
 import json
 import os
 import re
@@ -19,7 +16,6 @@ REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, "..", "..", ".."))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-import extract_aot_profile as eap
 import lower_pass3_aot as lp3
 import verify_ir as vir
 
@@ -40,6 +36,7 @@ def make_entry(
     hd_hex = make_header_oop(num_args, num_temps, num_lits)
     hd_int = int(hd_hex, 16)
     entry = {
+        "id": "m000_test",
         "name": name,
         "header_oop": hd_hex,
         "num_args": num_args,
@@ -47,7 +44,7 @@ def make_entry(
         "num_literals": num_lits,
         "bc_start": (hd_int & 0x3FFF8) + 16,
         "bc_len": len(bc),
-        "fnv1a_64": f"0x{eap.fnv1a_64(hd_int, bc):016x}",
+        "fnv1a_64": f"0x{lp3.fnv1a_64(hd_int, bc):016x}",
         "bytecodes": list(bc),
     }
     entry.update(extra)
@@ -170,8 +167,10 @@ LOOP_WITH_SEND_BC = [
 
 
 def find_canonical_ll() -> str:
-    env_p = os.environ.get("LLVMIR_CANONICAL_LL", "")
-    if env_p:
+    if "LLVMIR_CANONICAL_LL" in os.environ:
+        env_p = os.environ["LLVMIR_CANONICAL_LL"]
+        if not env_p:
+            return ""
         if not os.path.isfile(env_p):
             raise RuntimeError(f"LLVMIR_CANONICAL_LL is set but does not exist: {env_p}")
         return env_p
@@ -241,21 +240,37 @@ C1_TEMP_ALIAS_LOOP_BC = [
 ]
 
 
-class TestM4bSchemaAndMerge(unittest.TestCase):
+class TestM4bLowererValidation(unittest.TestCase):
     def test_existing_core_profile_valid(self):
         prof_path = os.path.join(REPO_ROOT, "src", "llvmir", "profiles", "aot_core_profile.json")
         with open(prof_path, "r", encoding="utf-8") as f:
             prof = json.load(f)
         self.assertGreater(len(prof["methods"]), 100)
         for it in prof["methods"]:
-            norm, err = eap._validate_and_normalize_entry(it)
-            self.assertIsNone(err, f"Failed on {it['name']}: {err}")
-            self.assertNotIn("specializations", norm)
-            self.assertNotIn("aot_unroll", norm)
-            self.assertNotIn("aot_vectorize", norm)
+            hd_int = int(it["header_oop"], 16)
+            bc = it["bytecodes"]
+            self.assertEqual(hd_int & 7, 1, f"{it['name']}: missing Smi tag 1")
+            self.assertEqual(hd_int >> 63, 1, f"{it['name']}: missing SistaV1 signFlag=1")
+            self.assertEqual(hd_int & 0x80000, 0, f"{it['name']}: unexpected hasPrim!=0")
+            self.assertEqual(it["num_args"], (hd_int >> 27) & 0xF, it["name"])
+            self.assertEqual(it["num_temps"], (hd_int >> 21) & 0x3F, it["name"])
+            self.assertEqual(it["num_literals"], (hd_int >> 3) & 0x7FFF, it["name"])
+            self.assertEqual(it["bc_start"], (hd_int & 0x3FFF8) + 16, it["name"])
+            self.assertEqual(it["bc_len"], len(bc))
+            self.assertLessEqual(len(bc), lp3.AOT_MAX_BC_LEN)
+            self.assertEqual(it["fnv1a_64"].lower(), f"0x{lp3.fnv1a_64(hd_int, bc):016x}")
+            gen_u, gen_v, specs = lp3.validate_profile_entry_schema(it)
+            self.assertIsNone(gen_u)
+            self.assertFalse(gen_v)
+            self.assertEqual(specs, [])
+            insns, by_pc = lp3.decode_method_bytecodes(bc)
+            lp3.compute_stack_depths(insns, by_pc, len(bc))
+            self.assertNotIn("specializations", it)
+            self.assertNotIn("aot_unroll", it)
+            self.assertNotIn("aot_vectorize", it)
 
     def test_valid_specializations_and_loop_hints(self):
-        for t in eap.ALLOWED_AOT_TYPES:
+        for t in lp3.ALLOWED_AOT_TYPES:
             e = make_entry(
                 "MyBench>>#sum:",
                 BYTE_SUM_BC,
@@ -263,27 +278,36 @@ class TestM4bSchemaAndMerge(unittest.TestCase):
                 3,
                 specializations=[{"types": {"self": t, "0": t}, "unroll": 4, "vectorize": True, "sources": ["p15"]}],
             )
-            norm, err = eap._validate_and_normalize_entry(e)
-            self.assertIsNone(err, f"Type {t} rejected: {err}")
-            self.assertEqual(list(norm["specializations"][0]["types"].items()), [("self", t), ("0", t)])
-            self.assertEqual(norm["specializations"][0]["unroll"], 4)
-            self.assertTrue(norm["specializations"][0]["vectorize"])
+            gen_u, gen_v, specs = lp3.validate_profile_entry_schema(e)
+            self.assertIsNone(gen_u)
+            self.assertFalse(gen_v)
+            self.assertEqual(len(specs), 1)
+            self.assertEqual(specs[0]["types"], {"self": t, "0": t})
+            self.assertEqual(specs[0]["unroll"], 4)
+            self.assertTrue(specs[0]["vectorize"])
 
-        # Top-level generic unroll=1 (disable) and unroll=32 (max)
         for u in (1, 2, 16, 32):
-            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, aot_unroll=u, aot_vectorize=True)
-            norm, err = eap._validate_and_normalize_entry(e)
-            self.assertIsNone(err)
-            self.assertEqual(norm["aot_unroll"], u)
-            self.assertTrue(norm["aot_vectorize"])
+            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, aot_unroll=u, aot_vectorize=True, aot_target="native")
+            gen_u, gen_v, specs = lp3.validate_profile_entry_schema(e)
+            self.assertEqual(gen_u, u)
+            self.assertTrue(gen_v)
+            self.assertEqual(specs, [])
 
-        # aot_vectorize=False omitted
-        e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, aot_vectorize=False)
-        norm, err = eap._validate_and_normalize_entry(e)
-        self.assertIsNone(err)
-        self.assertNotIn("aot_vectorize", norm)
+        e_false = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, aot_vectorize=False, aot_target="all")
+        gen_u, gen_v, specs = lp3.validate_profile_entry_schema(e_false)
+        self.assertIsNone(gen_u)
+        self.assertFalse(gen_v)
+        self.assertEqual(specs, [])
 
-    def test_reject_invalid_schema(self):
+    def test_cap_at_4_specializations(self):
+        specs_in = [{"types": {"0": t}, "sources": [f"s_{t}"]} for t in sorted(lp3.ALLOWED_AOT_TYPES)]
+        self.assertEqual(len(specs_in), 8)
+        e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, specializations=specs_in)
+        _gen_u, _gen_v, specs_out = lp3.validate_profile_entry_schema(e)
+        self.assertEqual(len(specs_out), lp3.MAX_AOT_SPECIALIZATIONS)
+        self.assertEqual(specs_out, specs_in[:4])
+
+    def test_lowerer_rejects_invalid_schema(self):
         bad_cases = [
             # Invalid type name
             {"specializations": [{"types": {"0": "Float"}}]},
@@ -297,7 +321,7 @@ class TestM4bSchemaAndMerge(unittest.TestCase):
             {"specializations": [{"types": {"-1": "SmallInteger"}}]},
             {"specializations": [{"types": {"00": "SmallInteger"}}]},
             {"specializations": [{"types": {"x": "SmallInteger"}}]},
-            # Minor #1: non-ASCII Unicode digits must be rejected cleanly without ValueError
+            # Non-ASCII Unicode digits must be rejected cleanly
             {"specializations": [{"types": {"\u00b2": "SmallInteger"}}]},
             {"specializations": [{"types": {"\u0661": "SmallInteger"}}]},
             # Unroll out of 1..32 or wrong type
@@ -307,341 +331,68 @@ class TestM4bSchemaAndMerge(unittest.TestCase):
             {"aot_unroll": True},
             {"aot_unroll": False},
             {"aot_unroll": "4"},
+            {"aot_unroll": None},
             {"specializations": [{"types": {"0": "ByteArray"}, "unroll": 0}]},
             {"specializations": [{"types": {"0": "ByteArray"}, "unroll": 33}]},
             {"specializations": [{"types": {"0": "ByteArray"}, "unroll": True}]},
-            # Vectorize wrong type
+            # Vectorize wrong type (strict bool only!)
             {"aot_vectorize": 1},
             {"aot_vectorize": "true"},
+            {"aot_vectorize": "false"},
+            {"aot_vectorize": None},
             {"specializations": [{"types": {"0": "ByteArray"}, "vectorize": 1}]},
-            # Unknown key
+            # Unknown key in specialization dict
             {"specializations": [{"types": {"0": "ByteArray"}, "extra_bogus": 1}]},
+            # Invalid aot_target / specializations container
+            {"aot_target": None},
+            {"aot_target": 123},
+            {"aot_target": "bogus"},
+            {"specializations": None},
+            {"specializations": "not-a-list"},
         ]
-        for extra in bad_cases:
-            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, **extra)
-            norm, err = eap._validate_and_normalize_entry(e)
-            self.assertIsNone(norm, f"Expected rejection for {extra}")
-            self.assertIsNotNone(err, f"Expected error message for {extra}")
+        for idx, extra in enumerate(bad_cases):
+            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, id=f"m{idx:03d}_bad", **extra)
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {extra}"):
+                lp3.validate_profile_entry_schema(e)
 
-    def test_dedup_twin_and_all_6_permutations_byte_identical(self):
-        # 3 profiles sharing identical (header_oop, bytecodes) with overlapping & conflicting hints
-        p1 = {
-            "format_version": 1,
-            "methods": [
-                make_entry(
-                    "KernelA>>#sum:",
-                    BYTE_SUM_BC,
-                    1,
-                    3,
-                    aot_unroll=4,
-                    aot_vectorize=True,
-                    specializations=[
-                        {"types": {"0": "ByteArray"}, "unroll": 4, "vectorize": True, "sources": ["p1"]},
-                        {"types": {"0": "Array"}, "unroll": 2, "sources": ["p1"]},
-                    ],
-                    sources=["p1"],
-                    aliases=["KernelA>>#sum:"],
-                ),
-            ],
-        }
-        p2 = {
-            "format_version": 1,
-            "methods": [
-                make_entry(
-                    "KernelB>>#sum:",
-                    BYTE_SUM_BC,
-                    1,
-                    3,
-                    aot_unroll=8,  # conflicts with 4 -> must drop across ALL 6 permutations!
-                    aot_vectorize=False,  # conflicts with True -> must drop across ALL 6 permutations!
-                    specializations=[
-                        {"types": {"0": "ByteArray"}, "unroll": 4, "vectorize": True, "sources": ["p2"]},  # agrees!
-                        {"types": {"0": "Array"}, "unroll": 8, "sources": ["p2"]},  # conflicts (2 vs 8) -> drop unroll!
-                        {"types": {"0": "ByteString", "self": "SmallInteger"}, "unroll": 4, "sources": ["p2"]},
-                    ],
-                    sources=["p2"],
-                    aliases=["KernelB>>#sum:"],
-                ),
-            ],
-        }
-        p3 = {
-            "format_version": 1,
-            "methods": [
-                make_entry(
-                    "KernelC>>#sum:",
-                    BYTE_SUM_BC,
-                    1,
-                    3,
-                    aot_unroll=4,  # agrees with p1, conflicts with p2 -> still MUST stay dropped!
-                    aot_vectorize=True,
-                    specializations=[
-                        {"types": {"0": "ByteArray"}, "unroll": 4, "vectorize": True, "sources": ["p3"]},
-                        {"types": {"0": "Array"}, "unroll": 2, "sources": ["p3"]},  # conflicts with p2 -> stays dropped!
-                    ],
-                    sources=["p3"],
-                    aliases=["KernelC>>#sum:"],
-                ),
-            ],
-        }
+        # Required identity/hash fields: id, name, fnv1a_64 (raise ValueError, never KeyError)
+        for req_key in ("id", "name", "fnv1a_64"):
+            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, id="m000_req")
+            del e[req_key]
+            with self.assertRaises(ValueError, msg=f"Expected ValueError when {req_key!r} is missing"):
+                lp3.validate_profile_entry_schema(e)
+        for bad_id in ("", "bad-id", "has space", "a.b", 123, None):
+            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, id=bad_id)
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for invalid id {bad_id!r}"):
+                lp3.validate_profile_entry_schema(e)
+        for bad_name in ("", "   ", 123, None):
+            e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, id="m000_badname")
+            e["name"] = bad_name
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for invalid name {bad_name!r}"):
+                lp3.validate_profile_entry_schema(e)
 
-        canon_ll = find_canonical_ll()
-        with tempfile.TemporaryDirectory() as td:
-            paths = []
-            for idx, prof in enumerate((p1, p2, p3), start=1):
-                pp = os.path.join(td, f"p{idx}.json")
-                with open(pp, "w", encoding="utf-8") as f:
-                    json.dump(prof, f)
-                paths.append(pp)
-
-            json_outputs = []
-            ir_outputs = []
-            for perm_i, perm in enumerate(itertools.permutations(paths)):
-                out_json = os.path.join(td, f"merged_{perm_i}.json")
-                res = subprocess.run(
-                    [
-                        sys.executable,
-                        os.path.join(TOOLS_DIR, "extract_aot_profile.py"),
-                        "--merge-profile", perm[0],
-                        "--merge-profile", perm[1],
-                        "--merge-profile", perm[2],
-                        "-o", out_json,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertIn("conflicting", res.stderr)
-                with open(out_json, "r", encoding="utf-8") as rf:
-                    raw_json = rf.read()
-                json_outputs.append(raw_json)
-                if canon_ll:
-                    ir_text = lp3.generate_aot_ir(
-                        canon_ll, out_json, target="x86_64", target_os="linux", address32=False, with_jit=True
-                    )
-                    ir_outputs.append(ir_text)
-
-            # All 6 permutations MUST produce byte-identical JSON AND byte-identical IR!
-            for i in range(1, 6):
-                self.assertEqual(json_outputs[0], json_outputs[i], f"JSON diverged on permutation {i}")
-                if ir_outputs:
-                    self.assertEqual(ir_outputs[0], ir_outputs[i], f"IR diverged on permutation {i}")
-
-            merged = json.loads(json_outputs[0])
-            self.assertEqual(len(merged["methods"]), 1)
-            m = merged["methods"][0]
-            self.assertEqual(m["name"], "KernelA>>#sum:")
-            self.assertEqual(m["sources"], ["p1", "p2", "p3"])
-            self.assertEqual(m["aliases"], ["KernelA>>#sum:", "KernelB>>#sum:", "KernelC>>#sum:"])
-            # Conflicting generic unroll (4 vs 8 vs 4) dropped; opt-in vectorize (True | False | True) preserved!
-            self.assertNotIn("aot_unroll", m)
-            self.assertTrue(m["aot_vectorize"])
-            # 3 specs ordered by (-len(types), canonical (self-first, numeric) key order)
-            specs = m["specializations"]
-            self.assertEqual(len(specs), 3)
-            # Most specific first (2 typed params) with "self" before "0"
-            self.assertEqual(list(specs[0]["types"].items()), [("self", "SmallInteger"), ("0", "ByteString")])
-            self.assertEqual(specs[0]["unroll"], 4)
-            # Array spec: conflicting unroll (2 vs 8) dropped
-            self.assertEqual(specs[1]["types"], {"0": "Array"})
-            self.assertNotIn("unroll", specs[1])
-            self.assertEqual(specs[1]["sources"], ["p1", "p2", "p3"])
-            # ByteArray spec: identical unroll=4, vectorize=True preserved!
-            self.assertEqual(specs[2]["types"], {"0": "ByteArray"})
-            self.assertEqual(specs[2]["unroll"], 4)
-            self.assertTrue(specs[2]["vectorize"])
-            self.assertEqual(specs[2]["sources"], ["p1", "p2", "p3"])
-
-    def test_merge_absent_no_opinion_and_3way_conflict_all_permutations(self):
-        # Moderate #2: absent (None / omitted vectorize) means "no opinion", NEVER a conflict!
-        # Test unhinted + hinted + unhinted across all 6 permutations for BOTH generic and per-spec hints.
-        p_unhinted1 = {
-            "format_version": 1,
-            "methods": [
-                make_entry(
-                    "Core>>#sum:",
-                    BYTE_SUM_BC,
-                    1,
-                    3,
-                    specializations=[{"types": {"0": "ByteArray"}, "sources": ["core1"]}],
-                    sources=["core1"],
-                    aliases=["Core>>#sum:"],
-                )
-            ],
-        }
-        p_hinted = {
-            "format_version": 1,
-            "methods": [
-                make_entry(
-                    "Core>>#sum:",
-                    BYTE_SUM_BC,
-                    1,
-                    3,
-                    aot_unroll=4,
-                    aot_vectorize=True,
-                    specializations=[
-                        {"types": {"0": "ByteArray"}, "unroll": 4, "vectorize": True, "sources": ["app"]}
-                    ],
-                    sources=["app"],
-                    aliases=["Core>>#sum:"],
-                )
-            ],
-        }
-        p_unhinted2 = {
-            "format_version": 1,
-            "methods": [
-                make_entry(
-                    "Core>>#sum:",
-                    BYTE_SUM_BC,
-                    1,
-                    3,
-                    sources=["core2"],
-                    aliases=["Core>>#sum:"],
-                )
-            ],
-        }
-        with tempfile.TemporaryDirectory() as td:
-            paths = []
-            for idx, prof in enumerate((p_unhinted1, p_hinted, p_unhinted2), start=1):
-                pp = os.path.join(td, f"u{idx}.json")
-                with open(pp, "w", encoding="utf-8") as f:
-                    json.dump(prof, f)
-                paths.append(pp)
-
-            outs = []
-            for pi, perm in enumerate(itertools.permutations(paths)):
-                out_json = os.path.join(td, f"out_u_{pi}.json")
-                res = subprocess.run(
-                    [
-                        sys.executable,
-                        os.path.join(TOOLS_DIR, "extract_aot_profile.py"),
-                        "--merge-profile", perm[0],
-                        "--merge-profile", perm[1],
-                        "--merge-profile", perm[2],
-                        "-o", out_json,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertNotIn("conflicting", res.stderr)
-                with open(out_json, "r", encoding="utf-8") as rf:
-                    outs.append(rf.read())
-            for i in range(1, len(outs)):
-                self.assertEqual(outs[0], outs[i], f"Unhinted+hinted merge diverged on perm {i}")
-            m = json.loads(outs[0])["methods"][0]
-            self.assertEqual(m["aot_unroll"], 4)
-            self.assertTrue(m["aot_vectorize"])
-            self.assertEqual(m["specializations"][0]["unroll"], 4)
-            self.assertTrue(m["specializations"][0]["vectorize"])
-
-        # Now test 4 + 8 + None (conflict even with absent entry) AND 4 + 8 + 4 across all 6 permutations!
-        for label, vals in (("4_8_none", (4, 8, None)), ("4_8_4", (4, 8, 4))):
+        # Also verify end-to-end rejection through generate_aot_ir when canonical.ll is available
+        if CANONICAL_LL:
             with tempfile.TemporaryDirectory() as td:
-                paths = []
-                for idx, uv in enumerate(vals, start=1):
-                    extra_m = {"aot_unroll": uv} if uv is not None else {}
-                    sp = {"types": {"0": "ByteArray"}, "sources": [f"s{idx}"]}
-                    if uv is not None:
-                        sp["unroll"] = uv
-                    prof = {
-                        "format_version": 1,
-                        "methods": [
-                            make_entry(
-                                "Core>>#sum:",
-                                BYTE_SUM_BC,
-                                1,
-                                3,
-                                specializations=[sp],
-                                sources=[f"s{idx}"],
-                                aliases=["Core>>#sum:"],
-                                **extra_m,
-                            )
-                        ],
-                    }
-                    pp = os.path.join(td, f"{label}_{idx}.json")
+                for idx, extra in enumerate(bad_cases[:6]):
+                    e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, id=f"m{idx:03d}_bad", **extra)
+                    pp = os.path.join(td, f"bad_{idx}.json")
                     with open(pp, "w", encoding="utf-8") as f:
-                        json.dump(prof, f)
-                    paths.append(pp)
-
-                outs = []
-                for pi, perm in enumerate(itertools.permutations(paths)):
-                    out_json = os.path.join(td, f"{label}_out_{pi}.json")
-                    res = subprocess.run(
-                        [
-                            sys.executable,
-                            os.path.join(TOOLS_DIR, "extract_aot_profile.py"),
-                            "--merge-profile", perm[0],
-                            "--merge-profile", perm[1],
-                            "--merge-profile", perm[2],
-                            "-o", out_json,
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=True,
+                        json.dump({"format_version": 1, "methods": [e]}, f)
+                    with self.assertRaises(ValueError, msg=f"Expected generate_aot_ir ValueError for {extra}"):
+                        lp3.generate_aot_ir(
+                            CANONICAL_LL, pp, target="x86_64", target_os="linux", address32=False, with_jit=True
+                        )
+                # Duplicate id must raise ValueError cleanly
+                e1 = make_entry("MyBench>>#sum1:", BYTE_SUM_BC, 1, 3, id="m000_dup")
+                e2 = make_entry("MyBench>>#sum2:", SMI_SUM_BC, 1, 3, id="m000_dup")
+                pp_dup = os.path.join(td, "dup_id.json")
+                with open(pp_dup, "w", encoding="utf-8") as f:
+                    json.dump({"format_version": 1, "methods": [e1, e2]}, f)
+                with self.assertRaises(ValueError, msg="Expected ValueError on duplicate id"):
+                    lp3.generate_aot_ir(
+                        CANONICAL_LL, pp_dup, target="x86_64", target_os="linux", address32=False, with_jit=True
                     )
-                    self.assertIn("conflicting", res.stderr)
-                    with open(out_json, "r", encoding="utf-8") as rf:
-                        outs.append(rf.read())
-                for i in range(1, len(outs)):
-                    self.assertEqual(outs[0], outs[i], f"{label} merge diverged on perm {i}")
-                m = json.loads(outs[0])["methods"][0]
-                self.assertNotIn("aot_unroll", m, label)
-                self.assertNotIn("unroll", m["specializations"][0], label)
-
-    def test_canonical_types_key_order_and_spec_sorting(self):
-        # Verify exact parity with llvm.st LLVMAOTProfileExporter:
-        # - "self" comes before numeric keys; numeric keys sort numerically ("2" before "10")
-        # - {self: Array, 0: SmallInteger} sorts BEFORE {self: ByteArray, 0: Array}
-        # - {2: SmallInteger} sorts BEFORE {10: SmallInteger}
-        # Method with 11 args (indices 0..10), simple ^ self (bc = [88])
-        e = make_entry(
-            "ManyArgs>>#m:",
-            [88],
-            11,
-            11,
-            specializations=[
-                {"types": {"0": "Array", "self": "ByteArray"}, "sources": ["s1"]},
-                {"types": {"10": "SmallInteger"}, "sources": ["s2"]},
-                {"types": {"0": "SmallInteger", "self": "Array"}, "sources": ["s3"]},
-                {"types": {"2": "SmallInteger"}, "sources": ["s4"]},
-            ],
-        )
-        norm, err = eap._validate_and_normalize_entry(e)
-        self.assertIsNone(err)
-        specs = norm["specializations"]
-        self.assertEqual(len(specs), 4)
-        self.assertEqual(list(specs[0]["types"].items()), [("self", "Array"), ("0", "SmallInteger")])
-        self.assertEqual(list(specs[1]["types"].items()), [("self", "ByteArray"), ("0", "Array")])
-        self.assertEqual(list(specs[2]["types"].items()), [("2", "SmallInteger")])
-        self.assertEqual(list(specs[3]["types"].items()), [("10", "SmallInteger")])
-
-        # Also check single-spec key order with self, 10, 2, 0
-        e2 = make_entry(
-            "ManyArgs>>#m2:",
-            [88],
-            11,
-            11,
-            specializations=[
-                {"types": {"10": "Array", "2": "ByteArray", "0": "SmallInteger", "self": "ByteString"}}
-            ],
-        )
-        norm2, err2 = eap._validate_and_normalize_entry(e2)
-        self.assertIsNone(err2)
-        self.assertEqual(
-            list(norm2["specializations"][0]["types"].keys()),
-            ["self", "0", "2", "10"],
-        )
-
-    def test_cap_at_4_specializations(self):
-        specs = [{"types": {"0": t}, "sources": [f"s_{t}"]} for t in eap.ALLOWED_AOT_TYPES]
-        self.assertEqual(len(specs), 8)
-        e = make_entry("MyBench>>#sum:", BYTE_SUM_BC, 1, 3, specializations=specs)
-        stderr_buf = io.StringIO()
-        with contextlib.redirect_stderr(stderr_buf):
-            norm, err = eap._validate_and_normalize_entry(e)
-        self.assertIsNone(err)
-        self.assertEqual(len(norm["specializations"]), 4)
-        self.assertIn("capping specializations", stderr_buf.getvalue())
 
 
 class TestM4bIRAndOptUnroll(unittest.TestCase):
@@ -940,29 +691,14 @@ class TestM6ExtSendWithExtB(unittest.TestCase):
     ]
 
     def test_decode_and_validate_ext_send_ext_b(self):
-        ok8, msg8 = eap.decode_and_validate_sistav1(self.EXT_SEND_8_BC, 8)
-        self.assertTrue(ok8, f"8-arg extSend should be valid, got: {msg8}")
-
-        ok10, msg10 = eap.decode_and_validate_sistav1(self.EXT_SEND_10_BC, 10)
-        self.assertTrue(ok10, f"10-arg extSend should be valid, got: {msg10}")
-
-        ok10a, msg10a = eap.decode_and_validate_sistav1(self.EXT_SEND_10_EXTA_BC, 10)
-        self.assertTrue(ok10a, f"10-arg extA+extB extSend should be valid, got: {msg10a}")
-
         # Negative extB (-1 = 255 signed) on op 234 MUST be rejected
         neg_bc = [76, 64, 225, 255, 234, 0, 92]
-        ok_neg, msg_neg = eap.decode_and_validate_sistav1(neg_bc, 1)
-        self.assertFalse(ok_neg)
-        self.assertIn("out of range", msg_neg)
         insns_neg, by_pc_neg = lp3.decode_method_bytecodes(neg_bc)
         with self.assertRaises(ValueError):
             lp3.compute_stack_depths(insns_neg, by_pc_neg, len(neg_bc))
 
         # extB = 32 (> 31, would overflow 8-bit nargs field in meta) MUST be rejected
         big_bc = [76, 64, 225, 32, 234, 0, 92]
-        ok_big, msg_big = eap.decode_and_validate_sistav1(big_bc, 1)
-        self.assertFalse(ok_big)
-        self.assertIn("out of range", msg_big)
         insns_big, by_pc_big = lp3.decode_method_bytecodes(big_bc)
         with self.assertRaises(ValueError):
             lp3.compute_stack_depths(insns_big, by_pc_big, len(big_bc))
@@ -979,6 +715,12 @@ class TestM6ExtSendWithExtB(unittest.TestCase):
         self.assertEqual(depths10[11], 11)
         self.assertEqual(depths10[15], 1)
         self.assertEqual(max_d10, 11)
+
+        insns10a, by_pc10a = lp3.decode_method_bytecodes(self.EXT_SEND_10_EXTA_BC)
+        depths10a, max_d10a = lp3.compute_stack_depths(insns10a, by_pc10a, len(self.EXT_SEND_10_EXTA_BC))
+        self.assertEqual(depths10a[11], 11)
+        self.assertEqual(depths10a[17], 1)
+        self.assertEqual(max_d10a, 11)
 
     @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
     def test_ext_send_ext_b_ir_golden_and_verify(self):
