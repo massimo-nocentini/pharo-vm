@@ -1172,13 +1172,23 @@ jobs:
           if [ "$cross" = "aarch64" ]; then
             llc_extra=(-mattr=+reserve-x18)
           fi
-          python3 -I src/llvmir/tools/lower_pass2.py build-llvmir-hybrid/llvmir/canonical.ll --target "$cross" \
+          bash scripts/compile-aot-profile.sh \
+            --mode lower-pass2 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --target "$cross" \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
             -o "$RUNNER_TEMP/stencils_${cross}.ll"
           opt -O3 "$RUNNER_TEMP/stencils_${cross}.ll" -o "$RUNNER_TEMP/stencils_${cross}.bc"
           llc -mtriple="${cross}-unknown-linux-gnu" -relocation-model=pic -code-model=small -function-sections -O3 \
             "${llc_extra[@]}" -filetype=obj "$RUNNER_TEMP/stencils_${cross}.bc" -o "$RUNNER_TEMP/stencils_${cross}.o"
-          python3 -I src/llvmir/tools/extract_stencils.py "$RUNNER_TEMP/stencils_${cross}.o" \
-            --arch "$cross" --objdump "$(command -v llvm-objdump)" \
+          bash scripts/compile-aot-profile.sh \
+            --mode extract-stencils \
+            --object "$RUNNER_TEMP/stencils_${cross}.o" \
+            --arch "$cross" \
+            --annotate-machine-code \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
             -o "$RUNNER_TEMP/stencils_${cross}.h" | tee "$RUNNER_TEMP/${cross}-stencils.txt"
           grep -Eq "extract_stencils \[$cross\]: [1-9][0-9]* stencils" "$RUNNER_TEMP/${cross}-stencils.txt"
           # Phase 6: verify WebAssembly Pass 1 lowering (both --address32 and 64-bit) from the EXACT SAME canonical.ll

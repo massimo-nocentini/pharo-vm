@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# compile-aot-profile.sh - Zero-Python, Pharo-native Pass 3 Offline Whole-Method AOT
-#                          IR compiler driver and SUnit test runner (`llvm.st`).
+# compile-aot-profile.sh - Zero-Python, Pharo-native LLVM-IR VM backend compiler
+#                          driver (Pass 1 interp bridge, Pass 2 stencils & ELF64
+#                          extractor, Pass 3 Offline Whole-Method AOT) and SUnit
+#                          test runner (`llvm.st`).
 #
 # Operates on a content-addressed cached Pharo image (built safely under a
 # portable mkdir lock) copied into a disposable mktemp directory per invocation
@@ -82,26 +84,37 @@ hash_file() {
 usage() {
   cat <<'EOF'
 Usage:
-  compile-aot-profile.sh [canonical.ll] <profile.json> --target <x86_64|aarch64|wasm64> [options]
+  compile-aot-profile.sh [--mode aot-profile] [canonical.ll] <profile.json> --target <x86_64|aarch64|wasm64> [options]
+  compile-aot-profile.sh --mode prepare-interp --interp <interp.c> --bridge-dir <dir> [--with-jit] [--with-aot] -o <out.c> [options]
+  compile-aot-profile.sh --mode lower-pass2 --canonical <canonical.ll> --target <x86_64|aarch64> -o <stencils.ll> [options]
+  compile-aot-profile.sh --mode extract-stencils --object <stencils.o> [--arch <x86_64|aarch64>] [--annotate-machine-code|--objdump <path>] -o <stencils.h> [options]
   compile-aot-profile.sh --run-tests [options]
 
 Options:
-  --canonical <path>            Optional canonical.ll to adopt matching target datalayout/triple
-  --profile <path>              Pass 3 AOT profile JSON path
-  --target <arch>               Target architecture: x86_64 | aarch64 | wasm64
+  --mode <mode>                 Subcommand mode: aot-profile (default) | prepare-interp | lower-pass2 | extract-stencils
+  --canonical <path>            canonical.ll input (required for lower-pass2; optional for aot-profile & --run-tests)
+  --profile <path>              Pass 3 AOT profile JSON path (--mode aot-profile)
+  --interp <path>               Generated StackInterpreter interp.c input (--mode prepare-interp)
+  --bridge-dir <dir>            src/llvmir/src directory containing runtime_bridge.inc (--mode prepare-interp)
+  --object <path>               Compiled ELF64 stencils .o input (--mode extract-stencils)
+  --arch <arch>                 Expected ELF64 architecture for extract-stencils: x86_64 | aarch64
+  --annotate-machine-code       Compute pure-Smalltalk x86-64 JCC masks & AArch64 RSB/x18 machine-code checks
+  --objdump <path>              Compatibility alias enabling --annotate-machine-code when non-empty
+  --target <arch>               Target architecture: x86_64 | aarch64 | wasm64 (x86_64 | aarch64 for lower-pass2)
   --os <os>                     Target OS ABI: linux | darwin | emscripten
   --address32                   Wasm MEMORY64=2 (i32 address locals)
-  --with-jit                    Native: emit Pass 2 JIT Entry-0 wrappers
+  --with-jit, --jit             Enable Pass 2 JIT hooks (prepare-interp) or Entry-0 wrappers (aot-profile)
+  --with-aot, --aot             Enable Pass 3 AOT hooks (prepare-interp)
   --pin-policy <policy>         Native --with-jit pin policy: auto | m6 | none (default: auto)
   --debug-info                  Native: emit DWARF subprogram & bytecode-PC line metadata
-  -o, --output <path>           Output LLVM IR file (.ll); writes to stdout if omitted
+  -o, --output <path>           Output file path (required for prepare-interp, lower-pass2, extract-stencils)
   --vm <path>                   Pharo headless VM executable (env: LLVMIR_PHARO_VM)
   --image <path>                Pharo base .image file (env: LLVMIR_PHARO_IMAGE / LLVMIR_VMMAKER_IMAGE)
   --llvm-st <dir>               llvm.st repository root containing src/BaselineOfLLVM (env: LLVM_ST_DIR)
   --opt <path>                  Path to LLVM opt binary (exported as LLVMIR_OPT for --run-tests)
   --llc <path>                  Path to LLVM llc binary (exported as LLVMIR_LLC for --run-tests)
   --no-llvm-tools               Skip opt/llc/llvm-dwarfdump verification in --run-tests (offline emergencies)
-  --run-tests                   Run all LLVM-Compiler-Tests & LLVM-Orc-Tests SUnit suites + LLVM IR/ISA gates
+  --run-tests                   Run all LLVM-Compiler-Tests, LLVM-Orc-Tests & LLVM-VMBackend-Tests SUnit suites + LLVM IR/ISA gates
   -h, --help                    Show this help
 EOF
 }
@@ -109,12 +122,19 @@ EOF
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+MODE="aot-profile"
 CANONICAL=""
 PROFILE=""
+INTERP_FILE=""
+BRIDGE_DIR=""
+OBJECT_FILE=""
+EXPECTED_ARCH=""
+ANNOTATE_MACHINE_CODE=0
 TARGET=""
 TARGET_OS=""
 ADDRESS32=0
 WITH_JIT=0
+WITH_AOT=0
 PIN_POLICY="auto"
 DEBUG_INFO=0
 OUT_FILE=""
@@ -137,6 +157,11 @@ while [ $# -gt 0 ]; do
       shift
       set -- "$_opt" "$_val" "$@"
       ;;
+    --mode)
+      [ $# -ge 2 ] || { echo "ERROR: --mode requires an argument" >&2; exit 2; }
+      MODE="$2"
+      shift 2
+      ;;
     --canonical)
       [ $# -ge 2 ] || { echo "ERROR: --canonical requires an argument" >&2; exit 2; }
       CANONICAL="$2"
@@ -145,6 +170,37 @@ while [ $# -gt 0 ]; do
     --profile)
       [ $# -ge 2 ] || { echo "ERROR: --profile requires an argument" >&2; exit 2; }
       PROFILE="$2"
+      shift 2
+      ;;
+    --interp)
+      [ $# -ge 2 ] || { echo "ERROR: --interp requires an argument" >&2; exit 2; }
+      INTERP_FILE="$2"
+      shift 2
+      ;;
+    --bridge-dir)
+      [ $# -ge 2 ] || { echo "ERROR: --bridge-dir requires an argument" >&2; exit 2; }
+      BRIDGE_DIR="$2"
+      shift 2
+      ;;
+    --object)
+      [ $# -ge 2 ] || { echo "ERROR: --object requires an argument" >&2; exit 2; }
+      OBJECT_FILE="$2"
+      shift 2
+      ;;
+    --arch)
+      [ $# -ge 2 ] || { echo "ERROR: --arch requires an argument" >&2; exit 2; }
+      EXPECTED_ARCH="$2"
+      shift 2
+      ;;
+    --annotate-machine-code)
+      ANNOTATE_MACHINE_CODE=1
+      shift
+      ;;
+    --objdump)
+      [ $# -ge 2 ] || { echo "ERROR: --objdump requires an argument" >&2; exit 2; }
+      if [ -n "$2" ]; then
+        ANNOTATE_MACHINE_CODE=1
+      fi
       shift 2
       ;;
     --target)
@@ -161,8 +217,12 @@ while [ $# -gt 0 ]; do
       ADDRESS32=1
       shift
       ;;
-    --with-jit)
+    --with-jit|--jit)
       WITH_JIT=1
+      shift
+      ;;
+    --with-aot|--aot)
+      WITH_AOT=1
       shift
       ;;
     --pin-policy)
@@ -235,73 +295,156 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "${#POS_ARGS[@]}" -eq 1 ]; then
-  if [ -z "$PROFILE" ]; then
-    PROFILE="${POS_ARGS[0]}"
-  elif [ -z "$CANONICAL" ]; then
-    CANONICAL="${POS_ARGS[0]}"
-  else
-    echo "ERROR: unexpected positional argument: ${POS_ARGS[0]}" >&2
-    usage >&2
-    exit 2
-  fi
-elif [ "${#POS_ARGS[@]}" -eq 2 ]; then
-  if [ -n "$CANONICAL" ] || [ -n "$PROFILE" ]; then
-    echo "ERROR: cannot mix two positional arguments with --canonical/--profile" >&2
-    usage >&2
-    exit 2
-  fi
-  CANONICAL="${POS_ARGS[0]}"
-  PROFILE="${POS_ARGS[1]}"
-elif [ "${#POS_ARGS[@]}" -gt 2 ]; then
-  echo "ERROR: too many positional arguments" >&2
-  usage >&2
-  exit 2
-fi
-
-if [ "$RUN_TESTS" -eq 0 ] && [ -z "$PROFILE" ]; then
-  echo "ERROR: --profile <profile.json> is required (unless --run-tests is set)" >&2
-  usage >&2
-  exit 2
-fi
-
-if [ -n "$PROFILE" ] && [ -z "$TARGET" ]; then
-  echo "ERROR: --target <x86_64|aarch64|wasm64> is required when compiling a profile" >&2
-  usage >&2
-  exit 2
-fi
-
-if [ -n "$TARGET" ]; then
-  case "$TARGET" in
-    x86_64|aarch64|wasm64) ;;
-    *)
-      echo "ERROR: invalid --target '$TARGET' (expected x86_64, aarch64, or wasm64)" >&2
-      exit 2
-      ;;
-  esac
-  if [ -z "$TARGET_OS" ]; then
-    if [ "$TARGET" = "wasm64" ]; then
-      TARGET_OS="emscripten"
-    else
-      TARGET_OS="linux"
-    fi
-  fi
-  case "$TARGET_OS" in
-    linux|darwin|emscripten) ;;
-    *)
-      echo "ERROR: invalid --os '$TARGET_OS' (expected linux, darwin, or emscripten)" >&2
-      exit 2
-      ;;
-  esac
-fi
-
-case "$PIN_POLICY" in
-  auto|m6|none) ;;
+case "$MODE" in
+  aot-profile|prepare-interp|lower-pass2|extract-stencils) ;;
   *)
-    echo "ERROR: invalid --pin-policy '$PIN_POLICY' (expected auto, m6, or none)" >&2
+    echo "ERROR: invalid --mode '$MODE' (expected aot-profile, prepare-interp, lower-pass2, or extract-stencils)" >&2
+    usage >&2
     exit 2
     ;;
 esac
+
+if [ "$MODE" = "aot-profile" ]; then
+  if [ "${#POS_ARGS[@]}" -eq 1 ]; then
+    if [ -z "$PROFILE" ]; then
+      PROFILE="${POS_ARGS[0]}"
+    elif [ -z "$CANONICAL" ]; then
+      CANONICAL="${POS_ARGS[0]}"
+    else
+      echo "ERROR: unexpected positional argument: ${POS_ARGS[0]}" >&2
+      usage >&2
+      exit 2
+    fi
+  elif [ "${#POS_ARGS[@]}" -eq 2 ]; then
+    if [ -n "$CANONICAL" ] || [ -n "$PROFILE" ]; then
+      echo "ERROR: cannot mix two positional arguments with --canonical/--profile" >&2
+      usage >&2
+      exit 2
+    fi
+    CANONICAL="${POS_ARGS[0]}"
+    PROFILE="${POS_ARGS[1]}"
+  elif [ "${#POS_ARGS[@]}" -gt 2 ]; then
+    echo "ERROR: too many positional arguments" >&2
+    usage >&2
+    exit 2
+  fi
+
+  if [ "$RUN_TESTS" -eq 0 ] && [ -z "$PROFILE" ]; then
+    echo "ERROR: --profile <profile.json> is required (unless --run-tests is set)" >&2
+    usage >&2
+    exit 2
+  fi
+
+  if [ -n "$PROFILE" ] && [ -z "$TARGET" ]; then
+    echo "ERROR: --target <x86_64|aarch64|wasm64> is required when compiling a profile" >&2
+    usage >&2
+    exit 2
+  fi
+
+  if [ -n "$TARGET" ]; then
+    case "$TARGET" in
+      x86_64|aarch64|wasm64) ;;
+      *)
+        echo "ERROR: invalid --target '$TARGET' (expected x86_64, aarch64, or wasm64)" >&2
+        exit 2
+        ;;
+    esac
+    if [ -z "$TARGET_OS" ]; then
+      if [ "$TARGET" = "wasm64" ]; then
+        TARGET_OS="emscripten"
+      else
+        TARGET_OS="linux"
+      fi
+    fi
+    case "$TARGET_OS" in
+      linux|darwin|emscripten) ;;
+      *)
+        echo "ERROR: invalid --os '$TARGET_OS' (expected linux, darwin, or emscripten)" >&2
+        exit 2
+        ;;
+    esac
+  fi
+
+  case "$PIN_POLICY" in
+    auto|m6|none) ;;
+    *)
+      echo "ERROR: invalid --pin-policy '$PIN_POLICY' (expected auto, m6, or none)" >&2
+      exit 2
+      ;;
+  esac
+elif [ "$MODE" = "prepare-interp" ]; then
+  if [ "${#POS_ARGS[@]}" -eq 3 ] && [ -z "$INTERP_FILE" ] && [ -z "$OUT_FILE" ] && [ -z "$BRIDGE_DIR" ]; then
+    INTERP_FILE="${POS_ARGS[0]}"
+    OUT_FILE="${POS_ARGS[1]}"
+    BRIDGE_DIR="${POS_ARGS[2]}"
+  elif [ "${#POS_ARGS[@]}" -gt 0 ]; then
+    echo "ERROR: unexpected positional arguments for --mode prepare-interp" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ -z "$INTERP_FILE" ] || [ -z "$BRIDGE_DIR" ] || [ -z "$OUT_FILE" ]; then
+    echo "ERROR: --mode prepare-interp requires --interp <path>, --bridge-dir <dir>, and -o <out.c>" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ ! -f "$INTERP_FILE" ] || [ ! -r "$INTERP_FILE" ]; then
+    echo "ERROR: --interp not a readable file: $INTERP_FILE" >&2
+    exit 2
+  fi
+  INTERP_FILE="$(abs_path "$INTERP_FILE")"
+  if [ ! -d "$BRIDGE_DIR" ]; then
+    echo "ERROR: --bridge-dir not an existing directory: $BRIDGE_DIR" >&2
+    exit 2
+  fi
+  BRIDGE_DIR="$(cd "$BRIDGE_DIR" && pwd)"
+elif [ "$MODE" = "lower-pass2" ]; then
+  if [ "${#POS_ARGS[@]}" -eq 1 ] && [ -z "$CANONICAL" ]; then
+    CANONICAL="${POS_ARGS[0]}"
+  elif [ "${#POS_ARGS[@]}" -gt 0 ]; then
+    echo "ERROR: unexpected positional arguments for --mode lower-pass2" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ -z "$CANONICAL" ] || [ -z "$TARGET" ] || [ -z "$OUT_FILE" ]; then
+    echo "ERROR: --mode lower-pass2 requires --canonical <canonical.ll>, --target <x86_64|aarch64>, and -o <out.ll>" >&2
+    usage >&2
+    exit 2
+  fi
+  case "$TARGET" in
+    x86_64|aarch64) ;;
+    *)
+      echo "ERROR: invalid --target '$TARGET' for --mode lower-pass2 (expected x86_64 or aarch64)" >&2
+      exit 2
+      ;;
+  esac
+elif [ "$MODE" = "extract-stencils" ]; then
+  if [ "${#POS_ARGS[@]}" -eq 1 ] && [ -z "$OBJECT_FILE" ]; then
+    OBJECT_FILE="${POS_ARGS[0]}"
+  elif [ "${#POS_ARGS[@]}" -gt 0 ]; then
+    echo "ERROR: unexpected positional arguments for --mode extract-stencils" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ -z "$OBJECT_FILE" ] || [ -z "$OUT_FILE" ]; then
+    echo "ERROR: --mode extract-stencils requires --object <stencils.o> and -o <stencils.h>" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ ! -f "$OBJECT_FILE" ] || [ ! -r "$OBJECT_FILE" ]; then
+    echo "ERROR: --object not a readable file: $OBJECT_FILE" >&2
+    exit 2
+  fi
+  OBJECT_FILE="$(abs_path "$OBJECT_FILE")"
+  if [ -n "$EXPECTED_ARCH" ]; then
+    case "$EXPECTED_ARCH" in
+      x86_64|aarch64) ;;
+      *)
+        echo "ERROR: invalid --arch '$EXPECTED_ARCH' for --mode extract-stencils (expected x86_64 or aarch64)" >&2
+        exit 2
+        ;;
+    esac
+  fi
+fi
 
 if [ -n "$CANONICAL" ]; then
   if [ ! -f "$CANONICAL" ] || [ ! -r "$CANONICAL" ]; then
@@ -770,7 +913,8 @@ llvmStDir := env at: 'AOT_LLVM_ST_DIR'.
       do: [ :n | n resume: true ] ]
     on: Warning
     do: [ :w | w resume ].
-  #( #LLVMTargetLayout #LLVMAOTMethodSpec #LLVMAOTProfileCompiler ) do: [ :reqSym |
+  #( #LLVMTargetLayout #LLVMAOTMethodSpec #LLVMAOTProfileCompiler
+     #LLVMInterpPreparer #LLVMPass2StencilCompiler #LLVMElf64StencilExtractor ) do: [ :reqSym |
     (Smalltalk globals includesKey: reqSym) ifFalse: [
       self error: 'BaselineOfLLVM load missing required class ' , reqSym asString ] ].
   (Undeclared keys select: [ :k | k asString beginsWith: 'LLVM' ]) ifNotEmpty: [ :undecl |
@@ -839,7 +983,7 @@ prepare_cached_image() {
       cat "$rel"
     done | hash_stdin
   )"
-  cache_key="$(printf 'm9c-v2\n%s\n%s\n%s\n' "$PHARO_IMAGE_ABS" "$img_hash" "$src_hash" | hash_stdin)"
+  cache_key="$(printf 'm9d1-v1\n%s\n%s\n%s\n' "$PHARO_IMAGE_ABS" "$img_hash" "$src_hash" | hash_stdin)"
 
   local cache_entry="${cache_root}/${cache_key}"
   local ready_marker="${cache_entry}/.ready"
@@ -1115,7 +1259,101 @@ verify_dumped_test_ir() {
     done
   fi
 
-  echo "LLVM IR/ISA gates (${verified_count} modules): opt verify, M4 unroll4 + DWARF, M5 SSE2/NEON/SIMD128, M7 Hilbert + cross-ISA codegen OK"
+  # 6. M9d.1 Pass 2 stencil lowering + opt -O3 + llc ELF64 + extract-stencils --annotate-machine-code gate
+  local p2_canon="" p2_full_canon=0 clang_bin="" p2_arches=(x86_64) p2_arch
+  if [ -n "$CANONICAL" ] && [ -f "$CANONICAL" ]; then
+    p2_canon="$CANONICAL"
+    p2_full_canon=1
+  else
+    clang_bin="$(discover_llvm_tool clang "$OPT_BIN" || true)"
+    if [ -n "$clang_bin" ] && [ -x "$clang_bin" ] && [ -f "${REPO_ROOT}/src/llvmir/src/bytecodes.c" ]; then
+      "$clang_bin" --target=x86_64-unknown-linux-gnu -O2 -ffreestanding -fno-stack-protector \
+        -ffp-contract=off -fno-inline-functions -emit-llvm -S \
+        -I "${REPO_ROOT}/src/llvmir/include" \
+        "${REPO_ROOT}/src/llvmir/src/bytecodes.c" \
+        -o "${WORK_DIR}/p2_test_canonical.ll"
+      p2_canon="${WORK_DIR}/p2_test_canonical.ll"
+      p2_full_canon=1
+    else
+      cat > "${WORK_DIR}/p2_test_canonical.ll" <<'MIN_CANON_LL'
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+define dso_local i64 @bc_push_rcvr() local_unnamed_addr {
+  %1 = tail call i64 @vm_get_receiver()
+  tail call void @vm_stack_push(i64 %1)
+  %2 = tail call i64 @vm_dispatch_next(i64 1)
+  ret i64 %2
+}
+
+define dso_local i64 @bc_jit_cold_fallback() local_unnamed_addr {
+  %1 = tail call i64 @vm_cold_generic()
+  ret i64 %1
+}
+
+declare i64 @vm_get_receiver()
+declare void @vm_stack_push(i64)
+declare i64 @vm_dispatch_next(i64)
+declare i64 @vm_cold_generic()
+MIN_CANON_LL
+      p2_canon="${WORK_DIR}/p2_test_canonical.ll"
+    fi
+  fi
+  if [ "$has_aarch64" -eq 1 ]; then
+    p2_arches+=(aarch64)
+  fi
+  for p2_arch in "${p2_arches[@]}"; do
+    local p2_ll="${WORK_DIR}/p2_stencils_${p2_arch}.ll"
+    local p2_bc="${WORK_DIR}/p2_stencils_${p2_arch}.bc"
+    local p2_obj="${WORK_DIR}/p2_stencils_${p2_arch}.o"
+    local p2_hdr="${WORK_DIR}/p2_stencils_${p2_arch}.h"
+    local p2_llc_extra=()
+    if [ "$p2_arch" = "aarch64" ]; then
+      p2_llc_extra=(-mattr=+reserve-x18)
+    fi
+    "${SCRIPT_DIR}/compile-aot-profile.sh" \
+      --mode lower-pass2 \
+      --canonical "$p2_canon" \
+      --target "$p2_arch" \
+      --vm "$PHARO_VM_ABS" \
+      --image "$PHARO_IMAGE_ABS" \
+      --llvm-st "$LLVM_ST_ABS" \
+      -o "$p2_ll"
+    "$OPT_BIN" -passes=verify -disable-output "$p2_ll"
+    verified_count=$((verified_count + 1))
+    "$OPT_BIN" -O3 "$p2_ll" -o "$p2_bc"
+    "$LLC_BIN" -mtriple="${p2_arch}-unknown-linux-gnu" -relocation-model=pic \
+      -code-model=small -function-sections -O3 ${p2_llc_extra[@]+"${p2_llc_extra[@]}"} \
+      -filetype=obj "$p2_bc" -o "$p2_obj"
+    [ -s "$p2_obj" ] || { echo "ERROR: Pass 2 llc produced empty ELF64 object for ${p2_arch}" >&2; exit 1; }
+    "${SCRIPT_DIR}/compile-aot-profile.sh" \
+      --mode extract-stencils \
+      --object "$p2_obj" \
+      --arch "$p2_arch" \
+      --annotate-machine-code \
+      --vm "$PHARO_VM_ABS" \
+      --image "$PHARO_IMAGE_ABS" \
+      --llvm-st "$LLVM_ST_ABS" \
+      -o "$p2_hdr" >/dev/null
+    [ -s "$p2_hdr" ] || { echo "ERROR: Pass 2 extract-stencils produced empty header for ${p2_arch}" >&2; exit 1; }
+    if [ "$p2_full_canon" -eq 1 ]; then
+      if ! grep -Eq "ST_(X86_64|AARCH64)_COUNT = 562" "$p2_hdr"; then
+        echo "ERROR: Pass 2 header for ${p2_arch} missing expected 562 stencils" >&2
+        exit 1
+      fi
+      if [ "$p2_arch" = "x86_64" ] && ! grep -Eq "0x[0-9a-f]*[1-9a-f][0-9a-f]*U," "$p2_hdr"; then
+        echo "ERROR: Pass 2 x86_64 header missing non-zero Intel JCC-erratum masks under --annotate-machine-code" >&2
+        exit 1
+      fi
+    else
+      if ! grep -Eq "ST_(X86_64|AARCH64)_COUNT = [1-9][0-9]*" "$p2_hdr"; then
+        echo "ERROR: Pass 2 header for ${p2_arch} missing stencil count enum" >&2
+        exit 1
+      fi
+    fi
+  done
+
+  echo "LLVM IR/ISA gates (${verified_count} modules): opt verify, M4 unroll4 + DWARF, M5 SSE2/NEON/SIMD128, M7 Hilbert + cross-ISA codegen, M9d.1 Pass 2 ELF64 stencils (${p2_arches[*]}) OK"
 }
 
 if [ "$RUN_TESTS" -eq 1 ]; then
@@ -1123,7 +1361,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
   mkdir -p "$IR_DUMP_DIR"
 
   cat > "${WORK_DIR}/run_tests.st" <<'SMALLTALK_TESTS'
-| out errOut testClasses suite result |
+| out errOut testClasses suite result vmBackendRunCount |
 out := Stdio stdout.
 errOut := Stdio stderr.
 [
@@ -1131,11 +1369,11 @@ errOut := Stdio stderr.
     cls isAbstract not and: [
       cls package
         ifNil: [ false ]
-        ifNotNil: [ :pkg | #( 'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' ) includes: pkg name asString ] ] ])
+        ifNotNil: [ :pkg | #( 'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' ) includes: pkg name asString ] ] ])
     asArray sorted: [ :a :b | a name <= b name ].
 
   testClasses isEmpty ifTrue: [
-    errOut nextPutAll: 'ERROR: no test classes found in LLVM-Compiler-Tests or LLVM-Orc-Tests'; lf; flush.
+    errOut nextPutAll: 'ERROR: no test classes found in LLVM-Compiler-Tests, LLVM-Orc-Tests, or LLVM-VMBackend-Tests'; lf; flush.
     Smalltalk exit: 1 ].
 
   suite := TestSuite named: 'llvm.st SUnit Suite'.
@@ -1145,10 +1383,15 @@ errOut := Stdio stderr.
     Smalltalk exit: 1 ].
 
   result := suite run.
+  vmBackendRunCount := result passed count: [ :tc |
+    tc class package
+      ifNil: [ false ]
+      ifNotNil: [ :pkg | pkg name asString = 'LLVM-VMBackend-Tests' ] ].
   out
     nextPutAll: 'SUnit ('; print: testClasses size; nextPutAll: ' classes): ';
     print: result runCount; nextPutAll: ' run (';
-    print: suite tests size; nextPutAll: ' total), ';
+    print: suite tests size; nextPutAll: ' total, LLVM-VMBackend-Tests: ';
+    print: vmBackendRunCount; nextPutAll: ' run), ';
     print: result passedCount; nextPutAll: ' passed, ';
     print: result skippedCount; nextPutAll: ' skipped, ';
     print: result failureCount; nextPutAll: ' failures, ';
@@ -1180,10 +1423,16 @@ errOut := Stdio stderr.
     reportBad value: 'ERROR' value: result errors.
     Smalltalk exit: 1 ].
 
-  result runCount > 150 ifFalse: [
+  result runCount >= 215 ifFalse: [
     errOut
-      nextPutAll: 'ERROR: expected > 150 non-skipped tests run, got ';
+      nextPutAll: 'ERROR: expected >= 215 non-skipped tests run, got ';
       print: result runCount; lf; flush.
+    Smalltalk exit: 1 ].
+
+  vmBackendRunCount >= 50 ifFalse: [
+    errOut
+      nextPutAll: 'ERROR: expected >= 50 non-skipped tests run in LLVM-VMBackend-Tests, got ';
+      print: vmBackendRunCount; lf; flush.
     Smalltalk exit: 1 ].
 
   Smalltalk snapshot: false andQuit: true
@@ -1222,7 +1471,182 @@ SMALLTALK_TESTS
   fi
 fi
 
-if [ -n "$PROFILE" ]; then
+install_output_preserving_mtime() {
+  local src_file="$1"
+  local dst_file="$2"
+  local out_parent out_dir out_abs
+  out_parent="$(dirname "$dst_file")"
+  ( umask "$ORIG_UMASK"; mkdir -p "$out_parent" )
+  out_dir="$(cd "$out_parent" && pwd)"
+  out_abs="${out_dir}/$(basename "$dst_file")"
+  if [ -f "$out_abs" ] && cmp -s "$src_file" "$out_abs"; then
+    return 0
+  fi
+  TMP_OUT="${out_dir}/.$(basename "$dst_file").tmp.$$"
+  ( umask "$ORIG_UMASK"; cat "$src_file" > "$TMP_OUT" )
+  mv "$TMP_OUT" "$out_abs"
+  TMP_OUT=""
+}
+
+if [ "$MODE" = "prepare-interp" ]; then
+  cat > "${WORK_DIR}/prepare_interp.st" <<'SMALLTALK_PREPARE_INTERP'
+[
+  | env interpPath bridgeDir withJit withAot outPath preparerCls |
+  env := OSEnvironment current.
+  interpPath := env at: 'AOT_INTERP_PATH'.
+  bridgeDir := env at: 'AOT_BRIDGE_DIR'.
+  withJit := (env at: 'AOT_WITH_JIT' ifAbsent: [ '0' ]) = '1'.
+  withAot := (env at: 'AOT_WITH_AOT' ifAbsent: [ '0' ]) = '1'.
+  outPath := env at: 'AOT_OUT_PATH'.
+
+  preparerCls := Smalltalk globals at: #LLVMInterpPreparer.
+  preparerCls
+    prepareInterpFile: interpPath
+    to: outPath
+    bridgeDir: bridgeDir
+    withJIT: withJit
+    withAOT: withAot.
+  Smalltalk snapshot: false andQuit: true
+] on: Error do: [ :ex |
+  | stack |
+  Stdio stderr nextPutAll: 'PREPARE INTERP ERROR: ' , ex description asString; lf.
+  stack := ex signalerContext stack.
+  (stack first: (25 min: stack size)) do: [ :ctx |
+    Stdio stderr nextPutAll: '  '; nextPutAll: ctx printString; lf ].
+  Stdio stderr flush.
+  Smalltalk exit: 1 ].
+SMALLTALK_PREPARE_INTERP
+
+  PREP_GEN_OUT="${WORK_DIR}/interp_llvmir.c"
+  rc=0
+  (
+    cd "$WORK_DIR"
+    AOT_INTERP_PATH="$INTERP_FILE" \
+    AOT_BRIDGE_DIR="$BRIDGE_DIR" \
+    AOT_WITH_JIT="$WITH_JIT" \
+    AOT_WITH_AOT="$WITH_AOT" \
+    AOT_OUT_PATH="$PREP_GEN_OUT" \
+      run_with_timeout "$PHARO_TIMEOUT" \
+        "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+        st "${WORK_DIR}/prepare_interp.st"
+  ) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+      echo "ERROR: prepare-interp timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    exit "$rc"
+  fi
+  if [ ! -s "$PREP_GEN_OUT" ]; then
+    echo "ERROR: LLVMInterpPreparer produced empty output" >&2
+    exit 1
+  fi
+  install_output_preserving_mtime "$PREP_GEN_OUT" "$OUT_FILE"
+elif [ "$MODE" = "lower-pass2" ]; then
+  cat > "${WORK_DIR}/lower_pass2.st" <<'SMALLTALK_LOWER_PASS2'
+[
+  | env canonicalPath targetStr outPath compilerCls |
+  env := OSEnvironment current.
+  canonicalPath := env at: 'AOT_CANONICAL_PATH'.
+  targetStr := env at: 'AOT_TARGET'.
+  outPath := env at: 'AOT_OUT_PATH'.
+
+  compilerCls := Smalltalk globals at: #LLVMPass2StencilCompiler.
+  compilerCls
+    compileCanonicalFile: canonicalPath
+    target: targetStr
+    to: outPath.
+  Smalltalk snapshot: false andQuit: true
+] on: Error do: [ :ex |
+  | stack |
+  Stdio stderr nextPutAll: 'LOWER PASS2 ERROR: ' , ex description asString; lf.
+  stack := ex signalerContext stack.
+  (stack first: (25 min: stack size)) do: [ :ctx |
+    Stdio stderr nextPutAll: '  '; nextPutAll: ctx printString; lf ].
+  Stdio stderr flush.
+  Smalltalk exit: 1 ].
+SMALLTALK_LOWER_PASS2
+
+  PASS2_GEN_OUT="${WORK_DIR}/stencils.ll"
+  rc=0
+  (
+    cd "$WORK_DIR"
+    AOT_CANONICAL_PATH="$CANONICAL" \
+    AOT_TARGET="$TARGET" \
+    AOT_OUT_PATH="$PASS2_GEN_OUT" \
+      run_with_timeout "$PHARO_TIMEOUT" \
+        "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+        st "${WORK_DIR}/lower_pass2.st"
+  ) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+      echo "ERROR: lower-pass2 timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    exit "$rc"
+  fi
+  if [ ! -s "$PASS2_GEN_OUT" ]; then
+    echo "ERROR: LLVMPass2StencilCompiler produced empty IR output" >&2
+    exit 1
+  fi
+  install_output_preserving_mtime "$PASS2_GEN_OUT" "$OUT_FILE"
+elif [ "$MODE" = "extract-stencils" ]; then
+  cat > "${WORK_DIR}/extract_stencils.st" <<'SMALLTALK_EXTRACT_STENCILS'
+[
+  | env objPath expArch annotate outPath dispOut extractorCls extractor elfBytes hdr outFile |
+  env := OSEnvironment current.
+  objPath := env at: 'AOT_OBJECT_PATH'.
+  expArch := env at: 'AOT_EXPECTED_ARCH' ifAbsent: [ '' ].
+  expArch isEmpty ifTrue: [ expArch := nil ].
+  annotate := (env at: 'AOT_ANNOTATE_MC' ifAbsent: [ '0' ]) = '1'.
+  outPath := env at: 'AOT_OUT_PATH'.
+  dispOut := env at: 'AOT_DISPLAY_OUT' ifAbsent: [ outPath ].
+
+  extractorCls := Smalltalk globals at: #LLVMElf64StencilExtractor.
+  elfBytes := objPath asFileReference binaryReadStreamDo: [ :s | s contents ].
+  extractor := extractorCls new
+    expectedArch: expArch;
+    annotateMachineCode: annotate;
+    yourself.
+  hdr := extractor extractFromBytes: elfBytes.
+  outFile := outPath asFileReference.
+  outFile ensureDelete.
+  outFile binaryWriteStreamDo: [ :ws | ws nextPutAll: hdr utf8Encoded ].
+  Stdio stdout nextPutAll: (extractor formatSummaryForOutput: dispOut); lf; flush.
+  Smalltalk snapshot: false andQuit: true
+] on: Error do: [ :ex |
+  | stack |
+  Stdio stderr nextPutAll: 'EXTRACT STENCILS ERROR: ' , ex description asString; lf.
+  stack := ex signalerContext stack.
+  (stack first: (25 min: stack size)) do: [ :ctx |
+    Stdio stderr nextPutAll: '  '; nextPutAll: ctx printString; lf ].
+  Stdio stderr flush.
+  Smalltalk exit: 1 ].
+SMALLTALK_EXTRACT_STENCILS
+
+  STENCILS_GEN_OUT="${WORK_DIR}/stencils.h"
+  rc=0
+  (
+    cd "$WORK_DIR"
+    AOT_OBJECT_PATH="$OBJECT_FILE" \
+    AOT_EXPECTED_ARCH="$EXPECTED_ARCH" \
+    AOT_ANNOTATE_MC="$ANNOTATE_MACHINE_CODE" \
+    AOT_OUT_PATH="$STENCILS_GEN_OUT" \
+    AOT_DISPLAY_OUT="$OUT_FILE" \
+      run_with_timeout "$PHARO_TIMEOUT" \
+        "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+        st "${WORK_DIR}/extract_stencils.st"
+  ) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+      echo "ERROR: extract-stencils timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    exit "$rc"
+  fi
+  if [ ! -s "$STENCILS_GEN_OUT" ]; then
+    echo "ERROR: LLVMElf64StencilExtractor produced empty header output" >&2
+    exit 1
+  fi
+  install_output_preserving_mtime "$STENCILS_GEN_OUT" "$OUT_FILE"
+elif [ -n "$PROFILE" ]; then
   cat > "${WORK_DIR}/compile_aot.st" <<'SMALLTALK_COMPILE'
 [
   | env profilePath canonicalPath targetSym osSym addr32 withJit pinPolicy debugInfo outPath

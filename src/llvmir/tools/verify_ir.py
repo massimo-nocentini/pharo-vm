@@ -521,33 +521,57 @@ REQUIRED_JIT_OUTENT_THUNKS: Tuple[str, ...] = (
 
 
 def verify_prepare_interp_exta(prep_text: str, errors: List[str]) -> None:
-    """Verify prepare_interp.py keeps extABytecode (op 224) looping to llvmirGenericExt inside
+    """Verify LLVMInterpPreparer keeps extABytecode (op 224) looping to llvmirGenericExt inside
     interpretGeneric so op 224 + op 249 (bc_push_full_closure) always execute atomically
     together before returning to Pass 1 (ensuring Pass 1 never enters op 249 with extA != 0)."""
     uncommented_lines: List[str] = []
     for raw in prep_text.splitlines():
         s = raw.lstrip()
-        if s.startswith("#"):
+        if s.startswith("#") and not s.startswith("#("):
             continue
         uncommented_lines.append(raw)
     active = "\n".join(uncommented_lines)
-    if not re.search(r"""\(\s*["']extABytecode["']\s*,\s*["']case 225:["']\s*\)""", active):
+    if not re.search(r"""(?:\(|#\(\s*)\s*["']extABytecode["']\s*,?\s*["']case 225:["']\s*\)""", active):
         errors.append(
-            'prepare_interp.py missing `("extABytecode", "case 225:")` rewrite guard (op 224 extA + op 249 pushFullClosure atomicity)'
+            'LLVMInterpPreparer missing `("extABytecode", "case 225:")` rewrite guard (op 224 extA + op 249 pushFullClosure atomicity)'
         )
     if "llvmirGenericExt:" not in active or "goto llvmirGenericExt;" not in active:
         errors.append(
-            "prepare_interp.py missing `llvmirGenericExt:` / `goto llvmirGenericExt;` loop so extA (224) never leaks into Pass 1 op 249"
+            "LLVMInterpPreparer missing `llvmirGenericExt:` / `goto llvmirGenericExt;` loop so extA (224) never leaks into Pass 1 op 249"
         )
 
 
-def _check_prepare_interp_file_if_present(canonical_path: Optional[str], errors: List[str]) -> None:
+def _check_prepare_interp_file_if_present(
+    canonical_path: Optional[str],
+    errors: List[str],
+    repo_root: Optional[str] = None,
+    stderr_stream=None,
+) -> None:
     if not canonical_path:
         return
-    prep_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prepare_interp.py")
-    if os.path.isfile(prep_path):
+    if repo_root is None:
+        repo_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+    if stderr_stream is None:
+        stderr_stream = sys.stderr
+    rel_prep = os.path.join("src", "LLVM-VMBackend", "LLVMInterpPreparer.class.st")
+    candidates: List[str] = []
+    env_llvm_st = os.environ.get("LLVMIR_LLVM_ST_DIR")
+    if env_llvm_st:
+        candidates.append(os.path.join(env_llvm_st, rel_prep))
+    candidates.append(os.path.join(repo_root, "plugins", "LLVMOrcPlugin", "llvm.st", rel_prep))
+    candidates.append(os.path.normpath(os.path.join(repo_root, "..", "llvm.st", rel_prep)))
+
+    prep_path = next((cand for cand in candidates if os.path.isfile(cand)), None)
+    if prep_path is not None:
         with open(prep_path, "r", encoding="utf-8") as pf:
             verify_prepare_interp_exta(pf.read(), errors)
+    else:
+        print(
+            "verify_ir WARNING: LLVMInterpPreparer.class.st not found in "
+            + ", ".join(candidates)
+            + "; skipping extA preparer source check",
+            file=stderr_stream,
+        )
     # Also verify canonical.ll defines @bc_push_full_closure without inline extA consumption
     if os.path.isfile(canonical_path):
         with open(canonical_path, "r", encoding="utf-8") as cf:
@@ -2444,6 +2468,45 @@ def run_self_test() -> int:
     prep_bad_goto_errs: List[str] = []
     verify_prepare_interp_exta('for lab, nxt in (("extABytecode", "case 225:")):\n    break;\n', prep_bad_goto_errs)
     expect_fail("p1_c4_prepare_interp_missing_goto", prep_bad_goto_errs, "llvmirGenericExt")
+    import io
+    import tempfile
+    with tempfile.TemporaryDirectory() as _td:
+        _fake_repo = os.path.join(_td, "sub", "pharo-vm")
+        os.makedirs(_fake_repo, exist_ok=True)
+        _fake_canon = os.path.join(_fake_repo, "canonical.ll")
+        with open(_fake_canon, "w", encoding="utf-8") as _cf:
+            _cf.write("define dso_local i64 @bc_push_full_closure() {\n  ret i64 0\n}\n")
+        _old_env = os.environ.pop("LLVMIR_LLVM_ST_DIR", None)
+        try:
+            # 1. None of the candidate paths exist -> emits warning on stderr
+            _warn_buf = io.StringIO()
+            _res_errs: List[str] = []
+            _check_prepare_interp_file_if_present(_fake_canon, _res_errs, repo_root=_fake_repo, stderr_stream=_warn_buf)
+            expect_pass("p1_m2_prepare_interp_missing_warns_not_fails", _res_errs)
+            assert "WARNING: LLVMInterpPreparer.class.st not found" in _warn_buf.getvalue()
+            # 2. ../llvm.st fallback is found automatically
+            _sib_prep = os.path.join(_td, "sub", "llvm.st", "src", "LLVM-VMBackend", "LLVMInterpPreparer.class.st")
+            os.makedirs(os.path.dirname(_sib_prep), exist_ok=True)
+            with open(_sib_prep, "w", encoding="utf-8") as _pf:
+                _pf.write("broken preparer\n")
+            _sib_errs: List[str] = []
+            _check_prepare_interp_file_if_present(_fake_canon, _sib_errs, repo_root=_fake_repo, stderr_stream=io.StringIO())
+            expect_fail("p1_m2_prepare_interp_sibling_fallback", _sib_errs, "extABytecode")
+            # 3. LLVMIR_LLVM_ST_DIR overrides sibling & submodule
+            _env_st = os.path.join(_td, "custom_llvm_st")
+            _env_prep = os.path.join(_env_st, "src", "LLVM-VMBackend", "LLVMInterpPreparer.class.st")
+            os.makedirs(os.path.dirname(_env_prep), exist_ok=True)
+            with open(_env_prep, "w", encoding="utf-8") as _pf:
+                _pf.write(prep_good)
+            os.environ["LLVMIR_LLVM_ST_DIR"] = _env_st
+            _env_errs: List[str] = []
+            _check_prepare_interp_file_if_present(_fake_canon, _env_errs, repo_root=_fake_repo, stderr_stream=io.StringIO())
+            expect_pass("p1_m2_prepare_interp_env_override", _env_errs)
+        finally:
+            if _old_env is None:
+                os.environ.pop("LLVMIR_LLVM_ST_DIR", None)
+            else:
+                os.environ["LLVMIR_LLVM_ST_DIR"] = _old_env
 
     # C4 Hybrid Pass 1 st->jitOutEntry clearing guards (x86_64 & aarch64)
     p1_hyb_x64 = _make_minimal_pass1_hybrid("x86_64")

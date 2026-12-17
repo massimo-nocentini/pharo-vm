@@ -2,8 +2,8 @@
  *                      (interp_llvmir.c) and the LLVM-IR Pass 1 threaded
  *                      interpreter (interp_pass1.o).
  *
- * Included by src/llvmir/tools/prepare_interp.py directly into interp_llvmir.c
- * just ahead of interpretGeneric().
+ * Included by LLVMInterpPreparer (`scripts/compile-aot-profile.sh --mode prepare-interp`)
+ * directly into interp_llvmir.c just ahead of interpretGeneric().
  */
 #include "spur64_types.h"
 #include "llvmir_orc_abi.h"

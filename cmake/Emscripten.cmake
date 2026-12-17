@@ -299,73 +299,79 @@ if(LLVM_IR_INTERP)
         set(_llvmir_wasm_addr_flag "--address32")
     endif()
     set(_llvmir_wasm_aot_flag)
+    set(_llvmir_wasm_prep_aot_flag)
     set(_llvmir_wasm_aot_vm_args)
     set(_llvmir_wasm_aot_st_deps)
+    set(LLVMIR_AOT_COMPILE_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile-aot-profile.sh")
+    if(NOT EXISTS "${LLVMIR_AOT_COMPILE_SCRIPT}")
+        message(FATAL_ERROR "LLVM_IR_INTERP=ON (Emscripten): LLVM-IR Smalltalk compiler driver not found: ${LLVMIR_AOT_COMPILE_SCRIPT}")
+    endif()
+    set(_llvmir_wasm_llvm_st_resolved "${LLVMIR_LLVM_ST_DIR}")
+    if(NOT _llvmir_wasm_llvm_st_resolved AND DEFINED ENV{LLVM_ST_DIR} AND NOT "$ENV{LLVM_ST_DIR}" STREQUAL "")
+        set(_llvmir_wasm_llvm_st_resolved "$ENV{LLVM_ST_DIR}")
+    endif()
+    if(_llvmir_wasm_llvm_st_resolved)
+        get_filename_component(_llvmir_wasm_llvm_st_resolved "${_llvmir_wasm_llvm_st_resolved}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    else()
+        foreach(_llvmir_wasm_st_cand
+            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/LLVMOrcPlugin/llvm.st"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../llvm.st"
+        )
+            get_filename_component(_llvmir_wasm_st_cand_abs "${_llvmir_wasm_st_cand}" ABSOLUTE)
+            if(IS_DIRECTORY "${_llvmir_wasm_st_cand_abs}/src/BaselineOfLLVM")
+                set(_llvmir_wasm_llvm_st_resolved "${_llvmir_wasm_st_cand_abs}")
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(NOT _llvmir_wasm_llvm_st_resolved OR NOT IS_DIRECTORY "${_llvmir_wasm_llvm_st_resolved}/src/BaselineOfLLVM")
+        message(FATAL_ERROR
+            "LLVM_IR_INTERP=ON (Emscripten): llvm.st repository (containing src/BaselineOfLLVM) not found. "
+            "Initialize the submodule (`git submodule update --init -- plugins/LLVMOrcPlugin/llvm.st`) "
+            "or pass -DLLVMIR_LLVM_ST_DIR=<path/to/llvm.st>.")
+    endif()
+    set(LLVMIR_LLVM_ST_DIR "${_llvmir_wasm_llvm_st_resolved}")
+    if(NOT CMAKE_VERSION VERSION_LESS "3.12")
+        file(GLOB_RECURSE _llvmir_wasm_aot_st_deps CONFIGURE_DEPENDS
+            "${LLVMIR_LLVM_ST_DIR}/src/*.st"
+            "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
+        )
+    else()
+        file(GLOB_RECURSE _llvmir_wasm_aot_st_deps
+            "${LLVMIR_LLVM_ST_DIR}/src/*.st"
+            "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
+        )
+    endif()
+    if(LLVMIR_PHARO_VM)
+        get_filename_component(_llvmir_wasm_vm_abs "${LLVMIR_PHARO_VM}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+        list(APPEND _llvmir_wasm_aot_vm_args --vm "${_llvmir_wasm_vm_abs}")
+    elseif(WASM_HOST_PHARO AND EXISTS "${WASM_HOST_PHARO}")
+        list(APPEND _llvmir_wasm_aot_vm_args --vm "${WASM_HOST_PHARO}")
+    elseif(EXISTS "${WASM_STAGE_DIR}/host/build/vmmaker/vm/pharo")
+        list(APPEND _llvmir_wasm_aot_vm_args --vm "${WASM_STAGE_DIR}/host/build/vmmaker/vm/pharo")
+    elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/build/vmmaker/vm/pharo")
+        list(APPEND _llvmir_wasm_aot_vm_args --vm "${GENERATED_SOURCE_DIR}/build/vmmaker/vm/pharo")
+    endif()
+    if(LLVMIR_PHARO_IMAGE)
+        get_filename_component(_llvmir_wasm_img_abs "${LLVMIR_PHARO_IMAGE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+        list(APPEND _llvmir_wasm_aot_vm_args --image "${_llvmir_wasm_img_abs}")
+    elseif(WASM_HOST_IMAGE AND EXISTS "${WASM_HOST_IMAGE}")
+        list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_HOST_IMAGE}")
+    elseif(EXISTS "${WASM_STAGE_DIR}/host/build/vmmaker/image/VMMaker.image")
+        list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_STAGE_DIR}/host/build/vmmaker/image/VMMaker.image")
+    elseif(EXISTS "${WASM_STAGE_DIR}/host/vmmaker-image/VMMaker.image")
+        list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_STAGE_DIR}/host/vmmaker-image/VMMaker.image")
+    elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/build/vmmaker/image/VMMaker.image")
+        list(APPEND _llvmir_wasm_aot_vm_args --image "${GENERATED_SOURCE_DIR}/build/vmmaker/image/VMMaker.image")
+    elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/vmmaker-image/VMMaker.image")
+        list(APPEND _llvmir_wasm_aot_vm_args --image "${GENERATED_SOURCE_DIR}/vmmaker-image/VMMaker.image")
+    endif()
     if(LLVM_IR_AOT)
         if(NOT EXISTS "${LLVM_IR_AOT_PROFILE}")
             message(FATAL_ERROR "LLVM_IR_AOT=ON: profile file not found: ${LLVM_IR_AOT_PROFILE}")
         endif()
-        set(LLVMIR_AOT_COMPILE_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile-aot-profile.sh")
-        if(NOT EXISTS "${LLVMIR_AOT_COMPILE_SCRIPT}")
-            message(FATAL_ERROR "LLVM_IR_AOT=ON (Emscripten): Pass 3 AOT compiler driver not found: ${LLVMIR_AOT_COMPILE_SCRIPT}")
-        endif()
-        set(_llvmir_wasm_llvm_st_resolved "${LLVMIR_LLVM_ST_DIR}")
-        if(NOT _llvmir_wasm_llvm_st_resolved AND DEFINED ENV{LLVM_ST_DIR} AND NOT "$ENV{LLVM_ST_DIR}" STREQUAL "")
-            set(_llvmir_wasm_llvm_st_resolved "$ENV{LLVM_ST_DIR}")
-        endif()
-        if(_llvmir_wasm_llvm_st_resolved)
-            get_filename_component(_llvmir_wasm_llvm_st_resolved "${_llvmir_wasm_llvm_st_resolved}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
-        else()
-            foreach(_llvmir_wasm_st_cand
-                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/LLVMOrcPlugin/llvm.st"
-                "${CMAKE_CURRENT_SOURCE_DIR}/../llvm.st"
-            )
-                get_filename_component(_llvmir_wasm_st_cand_abs "${_llvmir_wasm_st_cand}" ABSOLUTE)
-                if(IS_DIRECTORY "${_llvmir_wasm_st_cand_abs}/src/BaselineOfLLVM")
-                    set(_llvmir_wasm_llvm_st_resolved "${_llvmir_wasm_st_cand_abs}")
-                    break()
-                endif()
-            endforeach()
-        endif()
-        if(NOT _llvmir_wasm_llvm_st_resolved OR NOT IS_DIRECTORY "${_llvmir_wasm_llvm_st_resolved}/src/BaselineOfLLVM")
-            message(FATAL_ERROR
-                "LLVM_IR_AOT=ON (Emscripten): llvm.st repository (containing src/BaselineOfLLVM) not found. "
-                "Initialize the submodule (`git submodule update --init -- plugins/LLVMOrcPlugin/llvm.st`) "
-                "or pass -DLLVMIR_LLVM_ST_DIR=<path/to/llvm.st>.")
-        endif()
-        set(LLVMIR_LLVM_ST_DIR "${_llvmir_wasm_llvm_st_resolved}")
-        if(NOT CMAKE_VERSION VERSION_LESS "3.12")
-            file(GLOB_RECURSE _llvmir_wasm_aot_st_deps CONFIGURE_DEPENDS
-                "${LLVMIR_LLVM_ST_DIR}/src/*.st"
-                "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
-            )
-        else()
-            file(GLOB_RECURSE _llvmir_wasm_aot_st_deps
-                "${LLVMIR_LLVM_ST_DIR}/src/*.st"
-                "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
-            )
-        endif()
-        if(LLVMIR_PHARO_VM)
-            get_filename_component(_llvmir_wasm_vm_abs "${LLVMIR_PHARO_VM}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
-            list(APPEND _llvmir_wasm_aot_vm_args --vm "${_llvmir_wasm_vm_abs}")
-        elseif(WASM_HOST_PHARO AND EXISTS "${WASM_HOST_PHARO}")
-            list(APPEND _llvmir_wasm_aot_vm_args --vm "${WASM_HOST_PHARO}")
-        elseif(EXISTS "${WASM_STAGE_DIR}/host/build/vmmaker/vm/pharo")
-            list(APPEND _llvmir_wasm_aot_vm_args --vm "${WASM_STAGE_DIR}/host/build/vmmaker/vm/pharo")
-        elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/build/vmmaker/vm/pharo")
-            list(APPEND _llvmir_wasm_aot_vm_args --vm "${GENERATED_SOURCE_DIR}/build/vmmaker/vm/pharo")
-        endif()
-        if(LLVMIR_PHARO_IMAGE)
-            get_filename_component(_llvmir_wasm_img_abs "${LLVMIR_PHARO_IMAGE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
-            list(APPEND _llvmir_wasm_aot_vm_args --image "${_llvmir_wasm_img_abs}")
-        elseif(WASM_HOST_IMAGE AND EXISTS "${WASM_HOST_IMAGE}")
-            list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_HOST_IMAGE}")
-        elseif(EXISTS "${WASM_STAGE_DIR}/host/build/vmmaker/image/VMMaker.image")
-            list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_STAGE_DIR}/host/build/vmmaker/image/VMMaker.image")
-        elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/build/vmmaker/image/VMMaker.image")
-            list(APPEND _llvmir_wasm_aot_vm_args --image "${GENERATED_SOURCE_DIR}/build/vmmaker/image/VMMaker.image")
-        endif()
         set(_llvmir_wasm_aot_flag "--aot")
+        set(_llvmir_wasm_prep_aot_flag "--with-aot")
         set(LLVMIR_AOT_WASM_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.ll")
         set(LLVMIR_AOT_WASM_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_aot_pass3_wasm.stamp")
         list(APPEND LLVMIR_VERIFY_STAMPS "${LLVMIR_AOT_WASM_VERIFY_STAMP}")
@@ -416,13 +422,19 @@ if(LLVM_IR_INTERP)
     message(STATUS "LLVM_IR_INTERP=ON (Emscripten): build-time canonical LLVM IR Pass 1 WebAssembly br_table interpreter enabled")
     add_custom_command(
         OUTPUT "${LLVMIR_INTERP_C}"
-        COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/prepare_interp.py"
-                ${_llvmir_wasm_aot_flag}
-                "${VMSOURCEFILES}" "${LLVMIR_INTERP_C}" "${LLVMIR_ROOT}/src"
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --mode prepare-interp
+                --interp "${VMSOURCEFILES}"
+                --bridge-dir "${LLVMIR_ROOT}/src"
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_wasm_aot_vm_args}
+                ${_llvmir_wasm_prep_aot_flag}
+                -o "${LLVMIR_INTERP_C}"
         COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_INTERP_C}"
         DEPENDS "${VMSOURCEFILES}"
                 "${LLVMIR_WASM_CONFIG_STAMP}"
-                "${LLVMIR_ROOT}/tools/prepare_interp.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_wasm_aot_st_deps}
                 "${LLVMIR_ROOT}/src/runtime_bridge.inc"
                 "${LLVMIR_ROOT}/include/spur64_types.h"
                 "${LLVMIR_ROOT}/include/simd_prims.h"
@@ -516,6 +528,7 @@ if(LLVM_IR_INTERP)
                     --llvm-st "${LLVMIR_LLVM_ST_DIR}"
                     ${_llvmir_wasm_aot_vm_args}
                     -o "${LLVMIR_AOT_WASM_LL}"
+            COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_AOT_WASM_LL}"
             DEPENDS "${LLVMIR_CANONICAL_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
                     "${LLVM_IR_AOT_PROFILE}"
@@ -602,6 +615,7 @@ if(LLVM_IR_INTERP)
                         --llvm-st "${LLVMIR_LLVM_ST_DIR}"
                         ${_llvmir_wasm_aot_vm_args}
                         -o "${LLVMIR_AOT_WASM_WEB_LL}"
+                COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_AOT_WASM_WEB_LL}"
                 DEPENDS "${LLVMIR_CANONICAL_LL}"
                         "${LLVMIR_WASM_CONFIG_STAMP}"
                         "${LLVM_IR_AOT_PROFILE}"
