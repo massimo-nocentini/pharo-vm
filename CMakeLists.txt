@@ -84,6 +84,8 @@ option(LLVM_IR_JIT
 								"Use the build-time LLVM-IR Pass 2 Copy-and-Patch JIT for StackVM"		OFF)
 option(LLVM_IR_AOT
 								"Use the build-time LLVM-IR Pass 3 Offline Whole-Method AOT compiler"	OFF)
+option(LLVMIR_RUNTIME_ORC
+								"Build the optional external LLVMOrcPlugin (in-process LLVM 23.1.7 ORC JIT for Pass 3 AOT)" OFF)
 option(LLVM_IR_DEBUG_INFO
 								"Emit lightweight DWARF subprogram metadata for native Pass 3 AOT functions" OFF)
 set(LLVM_IR_AOT_PROFILE			"${CMAKE_CURRENT_SOURCE_DIR}/src/llvmir/profiles/aot_core_profile.json"
@@ -640,6 +642,10 @@ target_link_libraries(${VM_EXECUTABLE_NAME} ${VM_LIBRARY_NAME})
 add_required_libs_per_platform()
 
 include(cmake/plugins.cmake)
+
+if(LLVMIR_RUNTIME_ORC)
+    include(cmake/llvmorc.cmake)
+endif()
 
 # The library of the FFI tests.  Emscripten builds have no FFI, and
 # ffiTestLibrary/CMakeLists.txt includes cmake/macros.cmake again, which would

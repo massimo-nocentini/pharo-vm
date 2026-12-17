@@ -6,6 +6,7 @@
  * just ahead of interpretGeneric().
  */
 #include "spur64_types.h"
+#include "llvmir_orc_abi.h"
 #include "simd_prims.h"
 #include <string.h>
 #ifdef LLVM_IR_AOT
@@ -188,6 +189,11 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, jitMegaCache), 408);
 LLVMIR_CHECK_IS(sizeof(LLVMIRAotEntry), 48);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, aot_fn), 32);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotEntry, jit_e0), 40);
+LLVMIR_CHECK_IS(sizeof(LLVMIRAotSlot), 64);
+LLVMIR_CHECK_IS(offsetof(LLVMIRAotSlot, e), 0);
+LLVMIR_CHECK_IS(offsetof(LLVMIRAotSlot, e.aot_fn), 32);
+_Static_assert(LLVMIR_AOT_MAX_SLOTS <= 65536U && (LLVMIR_AOT_MAX_SLOTS - 1U) <= LLVMIR_AOT_W13_IDX_MASK,
+               "AOT slot cap must fit 256x256 chunk table and w[13] index mask");
 #ifdef LLVM_IR_JIT
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 416);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 424);
@@ -204,6 +210,7 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primAsFloat), 480);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primSmallFloatSqrt), 488);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAt), 496);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAtPut), 504);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEpoch), 512);
 #else
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEntry), 296);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotEpochPtr), 304);
@@ -220,6 +227,7 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primAsFloat), 360);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primSmallFloatSqrt), 368);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAt), 376);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, primIntegerAtPut), 384);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, aotOutEpoch), 392);
 #endif
 #endif
 
@@ -309,8 +317,16 @@ extern void emscriptenRegisterExitHook(void (*fn)(void));
 static inline void llvmir_jit_mark_seen(Oop m);
 #endif
 
-#define LLVMIR_AOT_HTAB_SIZE 1024U
-#define LLVMIR_AOT_HTAB_MASK (LLVMIR_AOT_HTAB_SIZE - 1U)
+#define LLVMIR_AOT_INIT_HTAB_SIZE 1024U
+
+/* Exported mutable chunked AOT slot registry (256 chunks x 256 x 64B slots = 65,536 max).
+ * Direct GEP/load from aot_pass3.o (Hybrid w[13] 24-bit aidx) and dynamic ORC entries. */
+LLVMIRAotSlot *llvmir_aot_chunks[LLVMIR_AOT_MAX_CHUNKS] = { 0 };
+#define LLVMIR_AOT_SLOT(i) \
+    (&llvmir_aot_chunks[(uint32_t)(i) >> LLVMIR_AOT_CHUNK_SHIFT][(uint32_t)(i) & LLVMIR_AOT_CHUNK_MASK])
+
+/* Optional test flag exported to ORC-compiled code for deterministic bailout stress testing. */
+int32_t llvmir_aot_force_bail = 0;
 
 /* Exported known-selector Oop cache (direct GEP/load from aot_pass3.o; zeroed on FullGC/invalidation). */
 uint64_t llvmir_aot_ksel[16] = { 0 };
@@ -399,7 +415,21 @@ llvmir_aot_sync_bloom_gc(void)
     g_aot_bloom_scav = GIV(statScavenges);
     g_aot_bloom_fgc  = GIV(statFullGCs);
 }
-static int32_t  g_aot_htab[LLVMIR_AOT_HTAB_SIZE];
+static int32_t *g_aot_htab      = NULL;
+static uint32_t g_aot_htab_size = 0U;
+static uint32_t g_aot_htab_mask = 0U;
+static uint32_t g_aot_live      = 0U;
+static uint32_t g_aot_tomb      = 0U;
+static uint32_t g_aot_count     = 0U;
+static uint32_t g_aot_static_count  = 0U;
+static uint32_t g_aot_live_count    = 0U;
+static uint32_t g_aot_retired_count = 0U;
+static uint32_t g_aot_max_bclen = 0U;
+static uint64_t g_aot_bloom[64] __attribute__((aligned(64)));
+static int32_t *g_aot_shadowed_chunks[LLVMIR_AOT_MAX_CHUNKS] = { 0 };
+static int32_t *g_aot_free_slots = NULL;
+static uint32_t g_aot_free_count = 0U;
+static uint32_t g_aot_free_cap   = 0U;
 static uint8_t  g_aot_htab_ready = 0;
 static uint8_t  g_aot_stats_registered = 0;
 static uint8_t  g_aot_stats_printed = 0;
@@ -416,6 +446,220 @@ static uint64_t g_aot_stat_miss_stays = 0;
 static uint64_t g_aot_stat_miss_bails = 0;
 static uint64_t g_aot_stat_invals = 0;
 
+/* Safe bailout stub installed in retired AOT slots: writes exact Pass 1 State 0
+ * resumption state into st->out_* and returns AOT_BAILOUT_SENTINEL (7). */
+int64_t
+llvmir_aot_retired_stub(LLVMIRHotState *st, char *arg_sp, char *arg_fp, Oop arg_method, uint32_t dpc)
+{
+    uint64_t hd = *(uint64_t *)((char *)(uintptr_t)arg_method + 8U);
+    uint32_t bcs = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
+    uint32_t pc_off = (dpc >> 8);
+    if (pc_off > 0U) pc_off -= 1U;
+    st->out_ip     = (char *)(uintptr_t)arg_method + bcs + pc_off;
+    st->out_sp     = arg_sp;
+    st->out_fp     = arg_fp;
+    st->out_method = arg_method;
+    st->out_tos    = 0;
+#ifdef LLVM_IR_JIT
+    st->jitOutEntry = NULL;
+#endif
+    st->aotOutEntry = NULL;
+    st->aotOutPc    = 0U;
+    st->aotOutEpoch = 0ULL;
+    return 7;
+}
+
+static inline void
+llvmir_aot_bloom_bits(uint64_t hd, uint32_t bc_len, uint8_t bc0, uint32_t *b1_out, uint32_t *b2_out)
+{
+    uint64_t bk = hd ^ ((uint64_t)bc_len << 32) ^ ((uint64_t)bc0 << 48);
+    *b1_out = (uint32_t)((bk * 0x9E3779B97F4A7C15ULL) >> 52);
+    *b2_out = (uint32_t)(((bk ^ (bk >> 29)) * 0xBF58476D1CE4E5B9ULL) >> 52);
+}
+
+static inline void
+llvmir_aot_bloom_add(uint64_t hd, uint32_t bc_len, uint8_t bc0)
+{
+    uint32_t b1, b2;
+    llvmir_aot_bloom_bits(hd, bc_len, bc0, &b1, &b2);
+    g_aot_bloom[b1 >> 6] |= (1ULL << (b1 & 63U));
+    g_aot_bloom[b2 >> 6] |= (1ULL << (b2 & 63U));
+}
+
+static inline int
+llvmir_aot_bloom_test(uint64_t hd, uint32_t bc_len, uint8_t bc0)
+{
+    uint32_t b1, b2;
+    llvmir_aot_bloom_bits(hd, bc_len, bc0, &b1, &b2);
+    return ((((g_aot_bloom[b1 >> 6] >> (b1 & 63U))
+              & (g_aot_bloom[b2 >> 6] >> (b2 & 63U))) & 1ULL) != 0ULL);
+}
+
+static void
+llvmir_aot_bloom_rebuild(void)
+{
+    memset(g_aot_bloom, 0, sizeof(g_aot_bloom));
+    if (!g_aot_htab) return;
+    for (uint32_t i = 0; i < g_aot_htab_size; i++) {
+        int32_t idx = g_aot_htab[i];
+        if (idx >= 0) {
+            const LLVMIRAotSlot *s = LLVMIR_AOT_SLOT((uint32_t)idx);
+            if ((s->state == LLVMIR_AOT_SLOT_STATIC || s->state == LLVMIR_AOT_SLOT_LIVE)
+                && s->e.bc_bytes != NULL && s->e.bc_len > 0U) {
+                llvmir_aot_bloom_add(s->e.header_oop, s->e.bc_len, s->e.bc_bytes[0]);
+            }
+        }
+    }
+}
+
+static inline int32_t
+llvmir_aot_get_shadowed_static(int32_t slot_idx)
+{
+    if (slot_idx < 0 || (uint32_t)slot_idx >= LLVMIR_AOT_MAX_SLOTS) return -1;
+    uint32_t u = (uint32_t)slot_idx;
+    int32_t *chunk = g_aot_shadowed_chunks[u >> LLVMIR_AOT_CHUNK_SHIFT];
+    return chunk ? chunk[u & LLVMIR_AOT_CHUNK_MASK] : -1;
+}
+
+static inline void
+llvmir_aot_set_shadowed_static(int32_t slot_idx, int32_t static_idx)
+{
+    if (slot_idx < 0 || (uint32_t)slot_idx >= LLVMIR_AOT_MAX_SLOTS) return;
+    uint32_t u = (uint32_t)slot_idx;
+    int32_t *chunk = g_aot_shadowed_chunks[u >> LLVMIR_AOT_CHUNK_SHIFT];
+    if (chunk) {
+        chunk[u & LLVMIR_AOT_CHUNK_MASK] = static_idx;
+    }
+}
+
+static LLVMIRAotSlot *
+llvmir_aot_alloc_slot(int32_t *slot_idx_out, int32_t *err_out)
+{
+    if (err_out) *err_out = 0;
+    if (g_aot_free_count > 0U) {
+        uint32_t idx = (uint32_t)g_aot_free_slots[--g_aot_free_count];
+        llvmir_aot_set_shadowed_static((int32_t)idx, -1);
+        *slot_idx_out = (int32_t)idx;
+        return LLVMIR_AOT_SLOT(idx);
+    }
+    if (g_aot_count >= LLVMIR_AOT_MAX_SLOTS) {
+        if (err_out) *err_out = LLVMIR_ORC_ERR_SLOTS_EXHAUSTED;
+        return NULL;
+    }
+    uint32_t idx = g_aot_count;
+    uint32_t ci = idx >> LLVMIR_AOT_CHUNK_SHIFT;
+    if (!llvmir_aot_chunks[ci]) {
+        LLVMIRAotSlot *chunk = (LLVMIRAotSlot *)calloc(LLVMIR_AOT_CHUNK_SIZE, sizeof(LLVMIRAotSlot));
+        if (!chunk) {
+            if (err_out) *err_out = LLVMIR_ORC_ERR_OOM;
+            return NULL;
+        }
+        int32_t *schunk = (int32_t *)malloc(LLVMIR_AOT_CHUNK_SIZE * sizeof(int32_t));
+        if (!schunk) {
+            free(chunk);
+            if (err_out) *err_out = LLVMIR_ORC_ERR_OOM;
+            return NULL;
+        }
+        for (uint32_t j = 0; j < LLVMIR_AOT_CHUNK_SIZE; j++) {
+            schunk[j] = -1;
+        }
+        llvmir_aot_chunks[ci] = chunk;
+        g_aot_shadowed_chunks[ci] = schunk;
+    }
+    g_aot_count = idx + 1U;
+    *slot_idx_out = (int32_t)idx;
+    return LLVMIR_AOT_SLOT(idx);
+}
+
+static void
+llvmir_aot_htab_insert_raw(int32_t *htab, uint32_t mask, uint32_t size, int32_t slot_idx)
+{
+    uint64_t h = LLVMIR_AOT_SLOT((uint32_t)slot_idx)->e.hash;
+    uint32_t start = (uint32_t)(h & mask);
+    for (uint32_t step = 0; step < size; step++) {
+        uint32_t pos = (start + step) & mask;
+        if (htab[pos] < 0) {
+            if (htab[pos] == -2 && htab == g_aot_htab && g_aot_tomb > 0U) {
+                g_aot_tomb--;
+            }
+            htab[pos] = slot_idx;
+            return;
+        }
+    }
+}
+
+static int
+llvmir_aot_htab_rehash(uint32_t new_size)
+{
+    int32_t *ntab = (int32_t *)malloc((size_t)new_size * sizeof(int32_t));
+    if (!ntab) return 0;
+    for (uint32_t i = 0; i < new_size; i++) {
+        ntab[i] = -1;
+    }
+    uint32_t nmask = new_size - 1U;
+    uint32_t nlive = 0U;
+    if (g_aot_htab) {
+        for (uint32_t i = 0; i < g_aot_htab_size; i++) {
+            int32_t idx = g_aot_htab[i];
+            if (idx >= 0) {
+                const LLVMIRAotSlot *s = LLVMIR_AOT_SLOT((uint32_t)idx);
+                if (s->state == LLVMIR_AOT_SLOT_STATIC || s->state == LLVMIR_AOT_SLOT_LIVE) {
+                    llvmir_aot_htab_insert_raw(ntab, nmask, new_size, idx);
+                    nlive++;
+                }
+            }
+        }
+        free(g_aot_htab);
+    }
+    g_aot_htab      = ntab;
+    g_aot_htab_size = new_size;
+    g_aot_htab_mask = nmask;
+    g_aot_live      = nlive;
+    g_aot_tomb      = 0U;
+    llvmir_aot_bloom_rebuild();
+    return 1;
+}
+
+static int32_t
+llvmir_aot_htab_find_pos(uint64_t h, uint64_t hd, uint32_t bc_len, const uint8_t *bc)
+{
+    if (!g_aot_htab || g_aot_htab_size == 0U) return -1;
+    uint32_t start = (uint32_t)(h & g_aot_htab_mask);
+    for (uint32_t step = 0; step < g_aot_htab_size; step++) {
+        uint32_t pos = (start + step) & g_aot_htab_mask;
+        int32_t idx = g_aot_htab[pos];
+        if (idx == -1) return -1;
+        if (idx == -2) continue;
+        const LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)idx);
+        if ((as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE)
+            && as->e.hash == h && as->e.header_oop == hd && as->e.bc_len == bc_len
+            && as->e.bc_bytes != NULL && memcmp(bc, as->e.bc_bytes, bc_len) == 0) {
+            return (int32_t)pos;
+        }
+    }
+    return -1;
+}
+
+static int
+llvmir_aot_htab_remove_slot(int32_t target_slot)
+{
+    if (!g_aot_htab || g_aot_htab_size == 0U || target_slot < 0) return 0;
+    uint64_t h = LLVMIR_AOT_SLOT((uint32_t)target_slot)->e.hash;
+    uint32_t start = (uint32_t)(h & g_aot_htab_mask);
+    for (uint32_t step = 0; step < g_aot_htab_size; step++) {
+        uint32_t pos = (start + step) & g_aot_htab_mask;
+        int32_t idx = g_aot_htab[pos];
+        if (idx == -1) return 0;
+        if (idx == target_slot) {
+            g_aot_htab[pos] = -2;
+            if (g_aot_live > 0U) g_aot_live--;
+            g_aot_tomb++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void
 llvmir_aot_print_stats(void)
 {
@@ -424,8 +668,9 @@ llvmir_aot_print_stats(void)
     fprintf(stderr,
         "[LLVM-IR Pass 3 AOT] table=%u matches=%llu first_calls=%llu osr=%llu "
         "prim_stay=%llu prim_bail=%llu(sw=%llu fail=%llu ep=%llu ip=%llu) "
-        "miss_stay=%llu miss_bail=%llu invals=%llu fast_flags=0x%x sel_flags=0x%x clean_ci=%u\n",
-        llvmir_aot_table_count,
+        "miss_stay=%llu miss_bail=%llu invals=%llu fast_flags=0x%x sel_flags=0x%x clean_ci=%u "
+        "static=%u live=%u retired=%u\n",
+        (unsigned int)g_aot_count,
         (unsigned long long)g_aot_stat_matches,
         (unsigned long long)g_aot_stat_first_calls,
         (unsigned long long)g_aot_stat_osr_entries,
@@ -440,7 +685,10 @@ llvmir_aot_print_stats(void)
         (unsigned long long)g_aot_stat_invals,
         (unsigned int)g_aot_fast_flags,
         (unsigned int)g_aot_sel_flags,
-        (unsigned int)g_clean_closure_ci);
+        (unsigned int)g_clean_closure_ci,
+        (unsigned int)g_aot_static_count,
+        (unsigned int)g_aot_live_count,
+        (unsigned int)g_aot_retired_count);
     fflush(stderr);
 }
 
@@ -448,22 +696,46 @@ static void
 llvmir_aot_init_htab(void)
 {
     if (g_aot_htab_ready) return;
+    uint32_t n = llvmir_aot_table_count;
+    if (n > LLVMIR_AOT_MAX_SLOTS) {
+        n = LLVMIR_AOT_MAX_SLOTS;
+    }
+    uint32_t init_size = LLVMIR_AOT_INIT_HTAB_SIZE;
+    while ((n + 1U) * 2U >= init_size && init_size < (LLVMIR_AOT_MAX_SLOTS * 4U)) {
+        init_size *= 2U;
+    }
+    int32_t *htab = (int32_t *)malloc((size_t)init_size * sizeof(int32_t));
+    if (!htab) {
+        g_aot_htab      = NULL;
+        g_aot_htab_size = 0U;
+        g_aot_htab_mask = 0U;
+        return;
+    }
+    g_aot_htab       = htab;
+    g_aot_htab_size  = init_size;
+    g_aot_htab_mask  = init_size - 1U;
     g_aot_htab_ready = 1;
-    for (uint32_t i = 0; i < LLVMIR_AOT_HTAB_SIZE; i++) {
+    for (uint32_t i = 0; i < init_size; i++) {
         g_aot_htab[i] = -1;
     }
-    uint32_t n = llvmir_aot_table_count;
-    assert(n <= 512U && "AOT table count exceeds 512 (half of 1024-slot g_aot_htab)");
-    if (n > LLVMIR_AOT_HTAB_SIZE - 1U) {
-        n = LLVMIR_AOT_HTAB_SIZE - 1U;
-    }
+    memset(g_aot_bloom, 0, sizeof(g_aot_bloom));
+    g_aot_max_bclen = llvmir_aot_max_bclen;
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t slot = (uint32_t)(llvmir_aot_table[i].hash & LLVMIR_AOT_HTAB_MASK);
-        for (uint32_t step = 0; step < LLVMIR_AOT_HTAB_SIZE; step++) {
-            uint32_t pos = (slot + step) & LLVMIR_AOT_HTAB_MASK;
-            if (g_aot_htab[pos] == -1) {
-                g_aot_htab[pos] = (int32_t)i;
-                break;
+        int32_t slot_idx = -1;
+        int32_t alloc_err = 0;
+        LLVMIRAotSlot *slot = llvmir_aot_alloc_slot(&slot_idx, &alloc_err);
+        if (!slot) break;
+        slot->e     = llvmir_aot_table[i];
+        slot->state = LLVMIR_AOT_SLOT_STATIC;
+        slot->unit  = 0U;
+        slot->hits  = 0ULL;
+        llvmir_aot_htab_insert_raw(g_aot_htab, g_aot_htab_mask, g_aot_htab_size, slot_idx);
+        g_aot_live++;
+        g_aot_static_count++;
+        if (slot->e.bc_bytes != NULL && slot->e.bc_len > 0U) {
+            llvmir_aot_bloom_add(slot->e.header_oop, slot->e.bc_len, slot->e.bc_bytes[0]);
+            if (slot->e.bc_len > g_aot_max_bclen) {
+                g_aot_max_bclen = slot->e.bc_len;
             }
         }
     }
@@ -500,19 +772,18 @@ llvmir_aot_fnv1a_64(uint64_t hd, uint32_t bc_len, const uint8_t *bc)
     return h;
 }
 
-static int32_t
-llvmir_aot_lookup_index(Oop m)
+static inline int
+llvmir_aot_extract_method_meta(uintptr_t method_oop, uint64_t *hd_out,
+                               uint32_t *bc_len_out, const uint8_t **bc_out)
 {
-    if (!g_aot_htab_ready) {
-        llvmir_aot_init_htab();
-    }
-    if (llvmir_aot_table_count == 0U || !OOP_IS_PTR(m)) return -1;
+    Oop m = (Oop)method_oop;
+    if (!m || !OOP_IS_PTR(m)) return 0;
     uint32_t hdr0 = *(uint32_t *)(uintptr_t)m;
     uint32_t fmt = (hdr0 >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
-    if (fmt < SPUR_FMT_FIRST_METHOD) return -1;
+    if (fmt < SPUR_FMT_FIRST_METHOD) return 0;
     uint64_t hd = *(uint64_t *)((char *)(uintptr_t)m + 8);
     /* Must be SistaV1 (signFlag=1) and pure Smalltalk (hasPrimitive=0) */
-    if ((hd >> 63) == 0ULL || (hd & SPUR_METHOD_HAS_PRIM_FLAG) != 0ULL) return -1;
+    if ((hd >> 63) == 0ULL || (hd & SPUR_METHOD_HAS_PRIM_FLAG) != 0ULL) return 0;
     uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)m + 7);
     if (ns == 255ULL) {
         ns = (*(uint64_t *)((char *)(uintptr_t)m - 8)) & 0x00FFFFFFFFFFFFFFULL;
@@ -520,42 +791,73 @@ llvmir_aot_lookup_index(Oop m)
     uint64_t mbytes = 8ULL + ns * 8ULL - (uint64_t)(fmt & 7U);
     uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
     /* Pharo CompiledMethod has a 5-byte trailer */
-    if (mbytes <= (uint64_t)bc_start + 5ULL) return -1;
+    if (mbytes <= (uint64_t)bc_start + 5ULL) return 0;
     uint32_t bc_len = (uint32_t)(mbytes - (uint64_t)bc_start - 5ULL);
-    if (bc_len == 0U || bc_len > llvmir_aot_max_bclen) return -1;
-    const uint8_t *bc = (const uint8_t *)(uintptr_t)m + bc_start;
-    /* 1024-bit compile-time Bloom prefilter on (header_oop, bc_len, bc[0]):
-     * rejects >97% of non-AOT methods in 4 ALU ops before hashing bc_len bytes. */
-    uint64_t bk = hd ^ ((uint64_t)bc_len << 32) ^ ((uint64_t)bc[0] << 48);
-    uint32_t bb1 = (uint32_t)((bk * 0x9E3779B97F4A7C15ULL) >> 54);
-    uint32_t bb2 = (uint32_t)(((bk ^ (bk >> 29)) * 0xBF58476D1CE4E5B9ULL) >> 54);
-    if ((((llvmir_aot_bloom[bb1 >> 6] >> (bb1 & 63U))
-          & (llvmir_aot_bloom[bb2 >> 6] >> (bb2 & 63U))) & 1ULL) == 0ULL) {
+    if (bc_len == 0U || bc_len > LLVMIR_AOT_MAX_BCLEN_CAP) return 0;
+    *hd_out     = hd;
+    *bc_len_out = bc_len;
+    *bc_out     = (const uint8_t *)(uintptr_t)m + bc_start;
+    return 1;
+}
+
+static int
+llvmir_aot_compute_key_impl(uintptr_t method_oop, LLVMIRAotMethodKey *out)
+{
+    if (!out) return 0;
+    uint64_t hd = 0ULL;
+    uint32_t bc_len = 0U;
+    const uint8_t *bc = NULL;
+    if (!llvmir_aot_extract_method_meta(method_oop, &hd, &bc_len, &bc)) {
+        return 0;
+    }
+    out->header_oop = hd;
+    out->bc_len     = bc_len;
+    out->bc_bytes   = bc;
+    out->hash       = llvmir_aot_fnv1a_64(hd, bc_len, bc);
+    return 1;
+}
+
+static int32_t
+llvmir_aot_lookup_index_ro(Oop m)
+{
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (!g_aot_htab || g_aot_live == 0U || !m || !OOP_IS_PTR(m)) return -1;
+    uint64_t hd = 0ULL;
+    uint32_t bc_len = 0U;
+    const uint8_t *bc = NULL;
+    if (!llvmir_aot_extract_method_meta((uintptr_t)m, &hd, &bc_len, &bc)) return -1;
+    if (bc_len > g_aot_max_bclen) return -1;
+    /* 4096-bit mutable Bloom prefilter on (header_oop, bc_len, bc[0]):
+     * rejects >99% of non-AOT methods in 4 ALU ops before hashing bc_len bytes. */
+    if (!llvmir_aot_bloom_test(hd, bc_len, bc[0])) {
         return -1;
     }
     uint64_t h = llvmir_aot_fnv1a_64(hd, bc_len, bc);
-    uint32_t slot = (uint32_t)(h & LLVMIR_AOT_HTAB_MASK);
-    for (uint32_t step = 0; step < LLVMIR_AOT_HTAB_SIZE; step++) {
-        int32_t idx = g_aot_htab[(slot + step) & LLVMIR_AOT_HTAB_MASK];
-        if (idx == -1) return -1;
-        const LLVMIRAotEntry *ae = &llvmir_aot_table[idx];
-        if (ae->hash == h && ae->header_oop == hd && ae->bc_len == bc_len
-            && memcmp(bc, ae->bc_bytes, bc_len) == 0) {
-            DECL_MAYBE_SQ_GLOBAL_STRUCT;
-            g_aot_stat_matches++;
-            llvmir_aot_mark_seen(m);
-            if ((usqInt)m >= GIV(memoryMap)->newSpaceStart
-                && (usqInt)m < GIV(memoryMap)->newSpaceEnd) {
-                g_aot_newspace_matched = 1U;
-                g_aot_newspace_fgc = GIV(statFullGCs);
-            }
-#ifdef LLVM_IR_JIT
-            llvmir_jit_mark_seen(m);
-#endif
-            return idx;
+    int32_t pos = llvmir_aot_htab_find_pos(h, hd, bc_len, bc);
+    if (pos < 0) return -1;
+    return g_aot_htab[pos];
+}
+
+static int32_t
+llvmir_aot_lookup_index(Oop m)
+{
+    int32_t idx = llvmir_aot_lookup_index_ro(m);
+    if (idx >= 0) {
+        DECL_MAYBE_SQ_GLOBAL_STRUCT;
+        g_aot_stat_matches++;
+        llvmir_aot_mark_seen(m);
+        if ((usqInt)m >= GIV(memoryMap)->newSpaceStart
+            && (usqInt)m < GIV(memoryMap)->newSpaceEnd) {
+            g_aot_newspace_matched = 1U;
+            g_aot_newspace_fgc = GIV(statFullGCs);
         }
+#ifdef LLVM_IR_JIT
+        llvmir_jit_mark_seen(m);
+#endif
     }
-    return -1;
+    return idx;
 }
 
 static inline void
@@ -711,10 +1013,16 @@ llvmir_aot_check_first_call(LLVMIRHotState *st, char *caller_fp)
     uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
     if (GIV(instructionPointer) != (char *)(uintptr_t)nm + bc_start) return;
     int32_t aidx = llvmir_aot_lookup_index(nm);
-    if (aidx >= 0 && (llvmir_aot_table[aidx].flags & 7U) != 0U) {
-        st->aotOutEntry = llvmir_aot_table[aidx].aot_fn;
-        st->aotOutPc = 0U;
-        g_aot_stat_first_calls++;
+    if (aidx >= 0) {
+        LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)aidx);
+        if ((as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE)
+            && (as->e.flags & 7U) != 0U && as->e.aot_fn != NULL) {
+            as->hits++;
+            st->aotOutEntry = as->e.aot_fn;
+            st->aotOutPc = 0U;
+            st->aotOutEpoch = g_aot_epoch;
+            g_aot_stat_first_calls++;
+        }
     }
 }
 
@@ -728,6 +1036,9 @@ llvmir_aot_check_first_call(LLVMIRHotState *st, char *caller_fp)
 static void
 llvmir_aot_check_osr(LLVMIRHotState *st)
 {
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
     char *nfp = st->out_fp;
     if (!nfp) return;
     if (*(uint8_t *)(nfp - 21) != 0U) return; /* must not be a block frame */
@@ -739,13 +1050,19 @@ llvmir_aot_check_osr(LLVMIRHotState *st)
     uintptr_t bc0_u = (uintptr_t)nm + (uintptr_t)bc_start;
     if (ip_u < bc0_u) return;
     uintptr_t rel_pc = ip_u - bc0_u;
-    if (rel_pc >= (uintptr_t)llvmir_aot_max_bclen) return;
+    if (rel_pc >= (uintptr_t)g_aot_max_bclen) return;
     int32_t aidx = llvmir_aot_lookup_index(nm);
-    if (aidx >= 0 && (llvmir_aot_table[aidx].flags & 1U) != 0U
-        && rel_pc < (uintptr_t)llvmir_aot_table[aidx].bc_len) {
-        st->aotOutEntry = llvmir_aot_table[aidx].aot_fn;
-        st->aotOutPc = (uint32_t)rel_pc;
-        g_aot_stat_osr_entries++;
+    if (aidx >= 0) {
+        LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)aidx);
+        if ((as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE)
+            && (as->e.flags & 1U) != 0U && as->e.aot_fn != NULL
+            && rel_pc < (uintptr_t)as->e.bc_len) {
+            as->hits++;
+            st->aotOutEntry = as->e.aot_fn;
+            st->aotOutPc = (uint32_t)rel_pc;
+            st->aotOutEpoch = g_aot_epoch;
+            g_aot_stat_osr_entries++;
+        }
     }
 }
 #endif
@@ -2075,17 +2392,19 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
             w[13] = 0U;
         } else {
             int32_t aidx = llvmir_aot_lookup_index((Oop)m);
-            if (aidx >= 0) {
-                assert(aidx < 4096 && "AOT index overflows 12-bit methodCache[+52] field");
-                e[7] = (sqIntptr_t)llvmir_aot_table[aidx].jit_e0;
+            LLVMIRAotSlot *as = (aidx >= 0) ? LLVMIR_AOT_SLOT((uint32_t)aidx) : NULL;
+            if (as && (as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE) && as->e.jit_e0 != NULL) {
+                assert((uint32_t)aidx < LLVMIR_AOT_MAX_SLOTS && "AOT index overflows 24-bit methodCache[+52] field");
+                e[7] = (sqIntptr_t)as->e.jit_e0;
                 if (jhints & LLVMIR_JIT_HINT_NEVER) {
                     /* Keep Pass 3 AOT active with cnt=0 (never promote to Pass 2 JIT) */
-                    w[13] = 0x80000000U | ((uint32_t)aidx & 0xFFFU);
+                    w[13] = LLVMIR_AOT_W13_FLAG | ((uint32_t)aidx & LLVMIR_AOT_W13_IDX_MASK);
                     g_jit_stat_hint_never++;
                 } else {
                     uint32_t aot_cnt = (jhints & LLVMIR_JIT_HINT_EAGER) ? 1U : 32U;
-                    /* bit31=1, bits[12..30]=tier-up countdown, bits[0..11]=aidx */
-                    w[13] = 0x80000000U | (aot_cnt << 12) | ((uint32_t)aidx & 0xFFFU);
+                    /* bit31=1, bits[24..30]=7-bit tier-up countdown, bits[0..23]=24-bit aidx */
+                    w[13] = LLVMIR_AOT_W13_FLAG | (aot_cnt << LLVMIR_AOT_W13_CNT_SHIFT)
+                          | ((uint32_t)aidx & LLVMIR_AOT_W13_IDX_MASK);
                 }
             } else {
                 e[7] = 0;
@@ -2110,13 +2429,14 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
 #elif defined(LLVM_IR_AOT)
     if (nn != 255U && e[MethodCachePrimFunction] == 0) {
         int32_t aidx = llvmir_aot_lookup_index((Oop)m);
-        if (aidx >= 0) {
-            e[7] = (sqIntptr_t)llvmir_aot_table[aidx].aot_fn;
+        LLVMIRAotSlot *as = (aidx >= 0) ? LLVMIR_AOT_SLOT((uint32_t)aidx) : NULL;
+        if (as && (as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE) && as->e.aot_fn != NULL) {
+            e[7] = (sqIntptr_t)as->e.aot_fn;
             /* AOT roots (loops, fast-loops, recursive, Point/Rectangle: flags & 7 != 0) get
              * w[13] = -4 (4 consecutive bailouts before demoting this Pass-1 entry to 0, while
              * keeping e[7] intact for AOT->AOT calls!). Short non-looping helpers get w[13] = 0
              * so Pass 1 executes them inline without boundary churn while AOT->AOT still uses e[7]. */
-            ((int32_t *)w)[13] = (llvmir_aot_table[aidx].flags & 7U) ? -4 : 0;
+            ((int32_t *)w)[13] = (as->e.flags & 7U) ? -4 : 0;
         } else {
             e[7] = 0;
             w[13] = 0U;
@@ -2258,6 +2578,7 @@ llvmir_fill_hot_state_full(LLVMIRHotState *st)
     st->primSmallFloatSqrt      = (int64_t)(intptr_t)primitiveSmallFloatSquareRoot;
     st->primIntegerAt           = (int64_t)(intptr_t)primitiveIntegerAt;
     st->primIntegerAtPut        = (int64_t)(intptr_t)primitiveIntegerAtPut;
+    st->aotOutEpoch             = 0ULL;
 #endif
 }
 
@@ -2377,6 +2698,7 @@ llvmir_write_out_state(LLVMIRHotState *st, int ip_delta)
 #ifdef LLVM_IR_AOT
     st->aotOutEntry = NULL;
     st->aotOutPc    = 0U;
+    st->aotOutEpoch = 0ULL;
 #endif
 }
 
@@ -2735,10 +3057,14 @@ fallback_send: {
             if (nn < 254U && mc_na == 1U) {
                 LLVMIRAotFn fn = NULL;
 #ifdef LLVM_IR_JIT
-                if ((w[13] & 0x80000000U) != 0U) {
-                    uint32_t aidx = w[13] & 0xFFFU;
-                    if (aidx < llvmir_aot_table_count) {
-                        fn = (LLVMIRAotFn)llvmir_aot_table[aidx].aot_fn;
+                if ((w[13] & LLVMIR_AOT_W13_FLAG) != 0U) {
+                    uint32_t aidx = w[13] & LLVMIR_AOT_W13_IDX_MASK;
+                    if (aidx < g_aot_count) {
+                        LLVMIRAotSlot *as = LLVMIR_AOT_SLOT(aidx);
+                        if (as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE) {
+                            fn = (LLVMIRAotFn)as->e.aot_fn;
+                            as->hits++;
+                        }
                     }
                 }
 #else
@@ -3114,36 +3440,42 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
             if (GIV(instructionPointer) == (char *)(uintptr_t)nm + bc_start) {
                 int32_t aidx = llvmir_aot_lookup_index(nm);
                 if (aidx >= 0) {
-                    llvmir_sync_hot_state_fast(st);
-                    LLVMIRAotFn fn = (LLVMIRAotFn)llvmir_aot_table[aidx].aot_fn;
-                    int64_t ares = fn(st, GIV(stackPointer), nfp, nm, arg_depth + 1U);
-                    if (ares != 7 && g_aot_epoch == ep0) {
+                    LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)aidx);
+                    if ((as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE)
+                        && as->e.aot_fn != NULL) {
                         llvmir_sync_hot_state_fast(st);
-                        st->out_tos = (Oop)ares;
-                        g_aot_stat_miss_stays++;
-                        return 1;
-                    }
-                    if (ares == 7) {
-                        /* Callee already wrote st->out_* */
+                        as->hits++;
+                        LLVMIRAotFn fn = (LLVMIRAotFn)as->e.aot_fn;
+                        int64_t ares = fn(st, GIV(stackPointer), nfp, nm, arg_depth + 1U);
+                        if (ares != 7 && g_aot_epoch == ep0) {
+                            llvmir_sync_hot_state_fast(st);
+                            st->out_tos = (Oop)ares;
+                            g_aot_stat_miss_stays++;
+                            return 1;
+                        }
+                        if (ares == 7) {
+                            /* Callee already wrote st->out_* */
+                            g_aot_stat_miss_bails++;
+                            return 0;
+                        }
+                        /* Callee succeeded but epoch changed -> resume caller in Pass 1 State 0 */
+                        char *cip = *(char **)(nfp + 8);
+                        Oop cm = *(Oop *)(arg_fp - 8);
+                        *(Oop *)savedSP = (Oop)ares;
+                        llvmir_sync_hot_state_fast(st);
+#ifdef LLVM_IR_JIT
+                        st->jitOutEntry = NULL;
+#endif
+                        st->out_ip = cip + 1;
+                        st->out_sp = savedSP;
+                        st->out_fp = arg_fp;
+                        st->out_method = cm;
+                        st->aotOutEntry = NULL;
+                        st->aotOutPc = 0U;
+                        st->aotOutEpoch = 0ULL;
                         g_aot_stat_miss_bails++;
                         return 0;
                     }
-                    /* Callee succeeded but epoch changed -> resume caller in Pass 1 State 0 */
-                    char *cip = *(char **)(nfp + 8);
-                    Oop cm = *(Oop *)(arg_fp - 8);
-                    *(Oop *)savedSP = (Oop)ares;
-                    llvmir_sync_hot_state_fast(st);
-#ifdef LLVM_IR_JIT
-                    st->jitOutEntry = NULL;
-#endif
-                    st->out_ip = cip + 1;
-                    st->out_sp = savedSP;
-                    st->out_fp = arg_fp;
-                    st->out_method = cm;
-                    st->aotOutEntry = NULL;
-                    st->aotOutPc = 0U;
-                    g_aot_stat_miss_bails++;
-                    return 0;
                 }
             }
         }
@@ -3286,6 +3618,474 @@ llvmir_rt_aot_tierup_jit(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *a
     return 0;
 }
 #endif
+
+#ifndef __EMSCRIPTEN__
+/* =========================================================================
+ * Milestone M9a: Exported Dynamic ORC JIT VM Interface (llvmir_orc_abi.h)
+ * ========================================================================= */
+#ifdef LLVM_IR_AOT
+extern void llvmir_aot_exec_e0(void);
+
+static void
+llvmir_aot_flush_vm_caches(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    for (sqInt i = 1; i <= MethodCacheSize; i += 1) {
+        GIV(methodCache)[i] = 0;
+    }
+    GIV(lastMethodCacheProbeWrite) = 0;
+    for (sqInt i = 1; i <= AtCacheTotalSize; i += 1) {
+        GIV(atCache)[i] = 0;
+    }
+    llvmir_aot_invalidate_all();
+#ifdef LLVM_IR_JIT
+    llvmir_jit_flush_all();
+#endif
+}
+
+static int
+llvmir_aot_free_list_reserve(uint32_t extra)
+{
+    if (extra == 0U) return 1;
+    if (g_aot_free_count > LLVMIR_AOT_MAX_SLOTS - extra) return 0;
+    uint32_t needed = g_aot_free_count + extra;
+    if (needed <= g_aot_free_cap) return 1;
+    uint32_t new_cap = (g_aot_free_cap == 0U) ? 64U : g_aot_free_cap;
+    while (new_cap < needed && new_cap < LLVMIR_AOT_MAX_SLOTS) {
+        new_cap = (new_cap <= LLVMIR_AOT_MAX_SLOTS / 2U) ? (new_cap * 2U) : LLVMIR_AOT_MAX_SLOTS;
+    }
+    if (new_cap < needed) return 0;
+    int32_t *nbuf = (int32_t *)realloc(g_aot_free_slots, (size_t)new_cap * sizeof(int32_t));
+    if (!nbuf) return 0;
+    g_aot_free_slots = nbuf;
+    g_aot_free_cap   = new_cap;
+    return 1;
+}
+
+static int
+llvmir_aot_free_list_push(int32_t slot_idx)
+{
+    if (!llvmir_aot_free_list_reserve(1U)) return 0;
+    g_aot_free_slots[g_aot_free_count++] = slot_idx;
+    return 1;
+}
+
+static void
+llvmir_aot_restore_shadowed_static(int32_t live_slot_idx)
+{
+    int32_t static_idx = llvmir_aot_get_shadowed_static(live_slot_idx);
+    llvmir_aot_set_shadowed_static(live_slot_idx, -1);
+    if (static_idx < 0 || (uint32_t)static_idx >= g_aot_count || !g_aot_htab) {
+        return;
+    }
+    const LLVMIRAotSlot *ss = LLVMIR_AOT_SLOT((uint32_t)static_idx);
+    if (ss->state != LLVMIR_AOT_SLOT_STATIC) {
+        return;
+    }
+    if (ss->e.bc_bytes != NULL && ss->e.bc_len > 0U
+        && llvmir_aot_htab_find_pos(ss->e.hash, ss->e.header_oop, ss->e.bc_len, ss->e.bc_bytes) < 0) {
+        if ((g_aot_live + g_aot_tomb + 1U) * 2U >= g_aot_htab_size) {
+            uint32_t new_size = g_aot_htab_size;
+            if ((g_aot_live + 1U) * 2U >= g_aot_htab_size && new_size < (LLVMIR_AOT_MAX_SLOTS * 4U)) {
+                new_size *= 2U;
+            }
+            if (!llvmir_aot_htab_rehash(new_size)) {
+                return;
+            }
+        }
+        llvmir_aot_htab_insert_raw(g_aot_htab, g_aot_htab_mask, g_aot_htab_size, static_idx);
+        g_aot_live++;
+        llvmir_aot_bloom_add(ss->e.header_oop, ss->e.bc_len, ss->e.bc_bytes[0]);
+    }
+}
+
+static void
+llvmir_orc_get_layout(LLVMIRVMLayoutInfo *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->abi_version               = LLVMIR_ORC_ABI_VERSION;
+    out->ptr_size                  = (uint32_t)sizeof(void *);
+#ifdef LLVM_IR_JIT
+    out->has_jit                   = 1U;
+#else
+    out->has_jit                   = 0U;
+#endif
+    out->has_aot                   = 1U;
+    out->hot_state_size            = (uint32_t)sizeof(LLVMIRHotState);
+    out->aot_entry_size            = (uint32_t)sizeof(LLVMIRAotEntry);
+    out->aot_slot_size             = (uint32_t)sizeof(LLVMIRAotSlot);
+    out->off_stackLimitPtr         = (uint32_t)offsetof(LLVMIRHotState, stackLimitPtr);
+    out->off_nilObj                = (uint32_t)offsetof(LLVMIRHotState, nilObj);
+    out->off_falseObj              = (uint32_t)offsetof(LLVMIRHotState, falseObj);
+    out->off_trueObj               = (uint32_t)offsetof(LLVMIRHotState, trueObj);
+    out->off_methodCache           = (uint32_t)offsetof(LLVMIRHotState, methodCache);
+    out->off_classTableFirstPage   = (uint32_t)offsetof(LLVMIRHotState, hiddenRootsObj);
+    out->off_out_ip                = (uint32_t)offsetof(LLVMIRHotState, out_ip);
+    out->off_out_sp                = (uint32_t)offsetof(LLVMIRHotState, out_sp);
+    out->off_out_fp                = (uint32_t)offsetof(LLVMIRHotState, out_fp);
+    out->off_out_method            = (uint32_t)offsetof(LLVMIRHotState, out_method);
+    out->off_out_tos               = (uint32_t)offsetof(LLVMIRHotState, out_tos);
+    out->off_aotOutEntry           = (uint32_t)offsetof(LLVMIRHotState, aotOutEntry);
+    out->off_aotEpochPtr           = (uint32_t)offsetof(LLVMIRHotState, aotEpochPtr);
+    out->off_aotOutPc              = (uint32_t)offsetof(LLVMIRHotState, aotOutPc);
+    out->off_aotArrayClassIdx      = (uint32_t)offsetof(LLVMIRHotState, aotArrayClassIdx);
+    out->off_aotByteArrayClassIdx  = (uint32_t)offsetof(LLVMIRHotState, aotByteArrayClassIdx);
+    out->off_aotByteStringClassIdx = (uint32_t)offsetof(LLVMIRHotState, aotByteStringClassIdx);
+    out->off_aotFloat32ArrayClassIdx = (uint32_t)offsetof(LLVMIRHotState, aotFloat32ArrayClassIdx);
+    out->off_aotFloat64ArrayClassIdx = (uint32_t)offsetof(LLVMIRHotState, aotFloat64ArrayClassIdx);
+    out->off_aotWordArrayClassIdx  = (uint32_t)offsetof(LLVMIRHotState, aotWordArrayClassIdx);
+    out->off_aotFastFlagsPtr       = (uint32_t)offsetof(LLVMIRHotState, aotFastFlags);
+    out->off_aotSelFlagsPtr        = (uint32_t)offsetof(LLVMIRHotState, aotSelFlags);
+    /* No Int32Array/IntegerArray classIndex slot exists in LLVMIRHotState; IntegerArray uses primIntegerAt/Put. */
+    out->off_aotInt32ArrayClassIdx = 0xFFFFFFFFU;
+    out->aot_bailout_sentinel      = 7U;
+    out->aot_max_depth             = 64U;
+
+    const uint8_t *bytes = (const uint8_t *)out;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < sizeof(*out); i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 1099511628211ULL;
+    }
+    out->layout_hash = h;
+}
+
+static int
+llvmir_orc_compute_method_key(uintptr_t method_oop, LLVMIRAotMethodKey *out)
+{
+    return llvmir_aot_compute_key_impl(method_oop, out);
+}
+
+static int32_t
+llvmir_orc_register_entry(uintptr_t method_oop, uint32_t flags, void *aot_fn,
+                          void *jit_e0, uint32_t unit_id, int32_t *out_displaced_slot)
+{
+    if (out_displaced_slot) {
+        *out_displaced_slot = -1;
+    }
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (!g_aot_htab) return LLVMIR_ORC_ERR_OOM;
+    if (!aot_fn) return LLVMIR_ORC_ERR_GENERIC;
+    LLVMIRAotMethodKey key;
+    if (!llvmir_aot_compute_key_impl(method_oop, &key)) return LLVMIR_ORC_ERR_GENERIC;
+    if (g_aot_count >= LLVMIR_AOT_MAX_SLOTS && g_aot_free_count == 0U) {
+        return LLVMIR_ORC_ERR_SLOTS_EXHAUSTED;
+    }
+
+    uint8_t *bc_copy = (uint8_t *)malloc((size_t)key.bc_len);
+    if (!bc_copy) return LLVMIR_ORC_ERR_OOM;
+    memcpy(bc_copy, key.bc_bytes, (size_t)key.bc_len);
+
+    if ((g_aot_live + g_aot_tomb + 1U) * 2U >= g_aot_htab_size) {
+        uint32_t new_size = g_aot_htab_size;
+        if ((g_aot_live + 1U) * 2U >= g_aot_htab_size) {
+            if (new_size >= (LLVMIR_AOT_MAX_SLOTS * 4U)) {
+                free(bc_copy);
+                return LLVMIR_ORC_ERR_SLOTS_EXHAUSTED;
+            }
+            new_size *= 2U;
+        }
+        if (!llvmir_aot_htab_rehash(new_size)) {
+            free(bc_copy);
+            return LLVMIR_ORC_ERR_OOM;
+        }
+    }
+
+    int32_t new_slot_idx = -1;
+    int32_t alloc_err = LLVMIR_ORC_ERR_GENERIC;
+    LLVMIRAotSlot *slot = llvmir_aot_alloc_slot(&new_slot_idx, &alloc_err);
+    if (!slot) {
+        free(bc_copy);
+        return alloc_err ? alloc_err : LLVMIR_ORC_ERR_GENERIC;
+    }
+
+    /* If an identical (hash, header_oop, bc_len, bc_bytes) entry is already in g_aot_htab,
+     * tombstone it:
+     *  - LIVE: retire it, report old slot in *out_displaced_slot, and transfer any
+     *    shadowed static slot to new_slot_idx.
+     *  - STATIC: leave static slot intact (never retired), record it as shadowed by
+     *    new_slot_idx so retiring new_slot_idx restores it, and leave *out_displaced_slot == -1. */
+    int32_t inherited_static = -1;
+    int32_t existing_pos = llvmir_aot_htab_find_pos(key.hash, key.header_oop, key.bc_len, key.bc_bytes);
+    if (existing_pos >= 0) {
+        int32_t old_idx = g_aot_htab[existing_pos];
+        LLVMIRAotSlot *old_s = LLVMIR_AOT_SLOT((uint32_t)old_idx);
+        g_aot_htab[existing_pos] = -2;
+        if (g_aot_live > 0U) g_aot_live--;
+        g_aot_tomb++;
+        if (old_s->state == LLVMIR_AOT_SLOT_LIVE) {
+            inherited_static = llvmir_aot_get_shadowed_static(old_idx);
+            llvmir_aot_set_shadowed_static(old_idx, -1);
+            old_s->state      = LLVMIR_AOT_SLOT_RETIRED;
+            old_s->e.aot_fn   = (void *)(uintptr_t)&llvmir_aot_retired_stub;
+            old_s->e.jit_e0   = NULL;
+            free((void *)old_s->e.bc_bytes);
+            old_s->e.bc_bytes = NULL;
+            if (g_aot_live_count > 0U) g_aot_live_count--;
+            g_aot_retired_count++;
+            if (out_displaced_slot) {
+                *out_displaced_slot = old_idx;
+            }
+        } else if (old_s->state == LLVMIR_AOT_SLOT_STATIC) {
+            inherited_static = old_idx;
+        }
+    }
+
+    slot->e.hash       = key.hash;
+    slot->e.header_oop = key.header_oop;
+    slot->e.bc_len     = key.bc_len;
+    slot->e.flags      = flags;
+    slot->e.bc_bytes   = bc_copy;
+    slot->e.aot_fn     = aot_fn;
+    slot->e.jit_e0     = jit_e0;
+    slot->state        = LLVMIR_AOT_SLOT_LIVE;
+    slot->unit         = unit_id;
+    slot->hits         = 0ULL;
+    llvmir_aot_set_shadowed_static(new_slot_idx, inherited_static);
+
+    llvmir_aot_htab_insert_raw(g_aot_htab, g_aot_htab_mask, g_aot_htab_size, new_slot_idx);
+    g_aot_live++;
+    g_aot_live_count++;
+    llvmir_aot_bloom_add(key.header_oop, key.bc_len, bc_copy[0]);
+    if (key.bc_len > g_aot_max_bclen) {
+        g_aot_max_bclen = key.bc_len;
+    }
+
+    llvmir_aot_flush_vm_caches();
+    return new_slot_idx;
+}
+
+static int
+llvmir_orc_retire_slot(int32_t slot_idx)
+{
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (!g_aot_htab) return LLVMIR_ORC_ERR_OOM;
+    if (slot_idx < 0 || (uint32_t)slot_idx >= g_aot_count) return LLVMIR_ORC_ERR_GENERIC;
+    LLVMIRAotSlot *s = LLVMIR_AOT_SLOT((uint32_t)slot_idx);
+    if (s->state == LLVMIR_AOT_SLOT_STATIC) {
+        return LLVMIR_ORC_ERR_STATIC_SLOT;
+    }
+    if (s->state == LLVMIR_AOT_SLOT_RETIRED || s->state == LLVMIR_AOT_SLOT_EMPTY) {
+        return 0;
+    }
+    llvmir_aot_htab_remove_slot(slot_idx);
+    free((void *)s->e.bc_bytes);
+    if (g_aot_live_count > 0U) g_aot_live_count--;
+    s->e.bc_bytes = NULL;
+    s->e.aot_fn   = (void *)(uintptr_t)&llvmir_aot_retired_stub;
+    s->e.jit_e0   = NULL;
+    s->state      = LLVMIR_AOT_SLOT_RETIRED;
+    g_aot_retired_count++;
+
+    llvmir_aot_restore_shadowed_static(slot_idx);
+
+    if (g_aot_tomb * 4U >= g_aot_htab_size) {
+        llvmir_aot_htab_rehash(g_aot_htab_size);
+    } else {
+        llvmir_aot_bloom_rebuild();
+    }
+    llvmir_aot_flush_vm_caches();
+    return 1;
+}
+
+static int32_t
+llvmir_orc_retire_unit(uint32_t unit_id)
+{
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (!g_aot_htab || unit_id == 0U) return 0;
+    int32_t retired = 0;
+    for (uint32_t i = 0; i < g_aot_count; i++) {
+        LLVMIRAotSlot *s = LLVMIR_AOT_SLOT(i);
+        if (s->state == LLVMIR_AOT_SLOT_LIVE && s->unit == unit_id) {
+            llvmir_aot_htab_remove_slot((int32_t)i);
+            free((void *)s->e.bc_bytes);
+            s->e.bc_bytes = NULL;
+            s->e.aot_fn   = (void *)(uintptr_t)&llvmir_aot_retired_stub;
+            s->e.jit_e0   = NULL;
+            s->state      = LLVMIR_AOT_SLOT_RETIRED;
+            if (g_aot_live_count > 0U) g_aot_live_count--;
+            g_aot_retired_count++;
+            llvmir_aot_restore_shadowed_static((int32_t)i);
+            retired++;
+        }
+    }
+    if (retired > 0) {
+        if (g_aot_tomb * 4U >= g_aot_htab_size) {
+            llvmir_aot_htab_rehash(g_aot_htab_size);
+        } else {
+            llvmir_aot_bloom_rebuild();
+        }
+        llvmir_aot_flush_vm_caches();
+    }
+    return retired;
+}
+
+static int32_t
+llvmir_orc_slot_for_method(uintptr_t method_oop)
+{
+    return llvmir_aot_lookup_index_ro((Oop)method_oop);
+}
+
+static int
+llvmir_orc_slot_stats(int32_t slot_idx, LLVMIRAotSlotStats *out)
+{
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (!out || slot_idx < 0 || (uint32_t)slot_idx >= g_aot_count) return 0;
+    const LLVMIRAotSlot *s = LLVMIR_AOT_SLOT((uint32_t)slot_idx);
+    out->state      = s->state;
+    out->unit_id    = s->unit;
+    out->flags      = s->e.flags;
+    out->bc_len     = s->e.bc_len;
+    out->hits       = s->hits;
+    out->hash       = s->e.hash;
+    out->header_oop = s->e.header_oop;
+    return 1;
+}
+
+static void
+llvmir_orc_registry_stats(LLVMIRAotRegistryStats *out)
+{
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (!out) return;
+    out->static_count  = g_aot_static_count;
+    out->live_count    = g_aot_live_count;
+    out->retired_count = g_aot_retired_count;
+    out->total_slots   = g_aot_count;
+    out->htab_size     = g_aot_htab_size;
+    out->max_bclen     = g_aot_max_bclen;
+    out->aot_epoch     = g_aot_epoch;
+    out->total_matches = g_aot_stat_matches;
+}
+
+static int
+llvmir_orc_set_option(uint32_t key, int64_t val)
+{
+    if (key == LLVMIR_ORC_OPT_FORCE_BAIL_EVERY_PC) {
+        llvmir_aot_force_bail = (val != 0) ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static uint64_t
+llvmir_orc_get_aot_epoch(void)
+{
+    return g_aot_epoch;
+}
+
+static uint32_t
+llvmir_orc_reclaim_unit_slots(uint32_t unit_id)
+{
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    if (unit_id == 0U) return 0U;
+    uint32_t needed = 0U;
+    for (uint32_t i = 0; i < g_aot_count; i++) {
+        const LLVMIRAotSlot *s = LLVMIR_AOT_SLOT(i);
+        if (s->state == LLVMIR_AOT_SLOT_RETIRED && s->unit == unit_id) {
+            needed++;
+        }
+    }
+    if (needed == 0U || !llvmir_aot_free_list_reserve(needed)) {
+        return 0U;
+    }
+    uint32_t reclaimed = 0U;
+    for (uint32_t i = 0; i < g_aot_count; i++) {
+        LLVMIRAotSlot *s = LLVMIR_AOT_SLOT(i);
+        if (s->state == LLVMIR_AOT_SLOT_RETIRED && s->unit == unit_id) {
+            llvmir_aot_free_list_push((int32_t)i);
+            s->e.hash       = 0ULL;
+            s->e.header_oop = 0ULL;
+            s->e.bc_len     = 0U;
+            s->e.flags      = 0U;
+            s->e.bc_bytes   = NULL;
+            s->e.aot_fn     = (void *)(uintptr_t)&llvmir_aot_retired_stub;
+            s->e.jit_e0     = NULL;
+            s->state        = LLVMIR_AOT_SLOT_EMPTY;
+            s->unit         = 0U;
+            s->hits         = 0ULL;
+            llvmir_aot_set_shadowed_static((int32_t)i, -1);
+            if (g_aot_retired_count > 0U) g_aot_retired_count--;
+            reclaimed++;
+        }
+    }
+    return reclaimed;
+}
+
+static const LLVMIRNamedSymbol g_orc_vm_symbols[] = {
+    { "llvmir_rt_generic",             (void *)(uintptr_t)&llvmir_rt_generic },
+    { "llvmir_rt_exec_method",         (void *)(uintptr_t)&llvmir_rt_exec_method },
+    { "llvmir_rt_overflow",            (void *)(uintptr_t)&llvmir_rt_overflow },
+    { "llvmir_rt_return",              (void *)(uintptr_t)&llvmir_rt_return },
+    { "llvmir_rt_arith_mixed",         (void *)(uintptr_t)&llvmir_rt_arith_mixed },
+    { "llvmir_rt_float_box",           (void *)(uintptr_t)&llvmir_rt_float_box },
+    { "llvmir_rt_marry_this_context",  (void *)(uintptr_t)&llvmir_rt_marry_this_context },
+    { "llvmir_rt_marry_for_closure",   (void *)(uintptr_t)&llvmir_rt_marry_for_closure },
+    { "llvmir_rt_context_ivar",        (void *)(uintptr_t)&llvmir_rt_context_ivar },
+    { "llvmir_rt_aot_events",          (void *)(uintptr_t)&llvmir_rt_aot_events },
+    { "llvmir_rt_aot_prim",            (void *)(uintptr_t)&llvmir_rt_aot_prim },
+    { "llvmir_rt_aot_send_miss",       (void *)(uintptr_t)&llvmir_rt_aot_send_miss },
+    { "llvmir_aot_try_adopt_word_ci",  (void *)(uintptr_t)&llvmir_aot_try_adopt_word_ci },
+    { "llvmir_aot_is_bitxor_sel",      (void *)(uintptr_t)&llvmir_aot_is_bitxor_sel },
+    { "llvmir_aot_verify_ksel",        (void *)(uintptr_t)&llvmir_aot_verify_ksel },
+    { "llvmir_aot_exec_e0",            (void *)(uintptr_t)&llvmir_aot_exec_e0 },
+#ifdef LLVM_IR_JIT
+    { "llvmir_rt_aot_tierup_jit",      (void *)(uintptr_t)&llvmir_rt_aot_tierup_jit },
+#endif
+    { "llvmir_aot_retired_stub",       (void *)(uintptr_t)&llvmir_aot_retired_stub },
+    { "llvmir_aot_ksel",               (void *)llvmir_aot_ksel },
+    { "llvmir_aot_chunks",             (void *)llvmir_aot_chunks },
+    { "llvmir_aot_force_bail",         (void *)&llvmir_aot_force_bail }
+};
+
+static const LLVMIRVMOrcInterface g_orc_vm_interface = {
+    LLVMIR_ORC_ABI_VERSION,
+    (uint32_t)(sizeof(g_orc_vm_symbols) / sizeof(g_orc_vm_symbols[0])),
+    g_orc_vm_symbols,
+    llvmir_orc_get_layout,
+    llvmir_orc_compute_method_key,
+    llvmir_orc_register_entry,
+    llvmir_orc_retire_slot,
+    llvmir_orc_retire_unit,
+    llvmir_orc_slot_for_method,
+    llvmir_orc_slot_stats,
+    llvmir_orc_registry_stats,
+    llvmir_orc_set_option,
+    llvmir_orc_get_aot_epoch,
+    llvmir_orc_reclaim_unit_slots
+};
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
+const LLVMIRVMOrcInterface *
+llvmir_orc_vm_interface(uint32_t abi_version)
+{
+#ifdef LLVM_IR_AOT
+    if (abi_version != LLVMIR_ORC_ABI_VERSION) return NULL;
+    if (!g_aot_htab_ready) {
+        llvmir_aot_init_htab();
+    }
+    return &g_orc_vm_interface;
+#else
+    (void)abi_version;
+    return NULL;
+#endif
+}
+#endif /* !__EMSCRIPTEN__ */
 
 /* =========================================================================
  * Stage 3: Single-Source Auto-Vectorized SIMD Named Primitive Wrappers
@@ -3791,11 +4591,17 @@ interpret(void)
     local_state.out_fp = start_fp;
     local_state.out_method = start_m;
     llvmir_aot_check_osr(&local_state);
+    if (local_state.aotOutEntry && local_state.aotOutEpoch != g_aot_epoch) {
+        local_state.aotOutEntry = NULL;
+        local_state.aotOutPc    = 0U;
+        local_state.aotOutEpoch = 0ULL;
+    }
     if (local_state.aotOutEntry) {
         void *fn_p = local_state.aotOutEntry;
         uint32_t pc = local_state.aotOutPc;
         local_state.aotOutEntry = NULL;
-        local_state.aotOutPc = 0U;
+        local_state.aotOutPc    = 0U;
+        local_state.aotOutEpoch = 0ULL;
 #ifdef __EMSCRIPTEN__
         if (llvmir_rt_wasm_aot_enter(&local_state, fn_p, start_sp, start_fp, start_m, ((pc + 1U) << 8), NULL)) {
             char *sp_push = local_state.out_sp - 8;
@@ -3835,11 +4641,12 @@ interpret(void)
 #endif
     }
 #endif
-    return (sqInt)llvmir_trampoline_run(
+    sqInt interp_res = (sqInt)llvmir_trampoline_run(
         &local_state,
         start_ip,
         start_sp,
         start_fp,
         0,
         start_m);
+    return interp_res;
 }

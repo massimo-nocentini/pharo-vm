@@ -1,0 +1,37 @@
+{
+  global:
+    getModuleName;
+    setInterpreter;
+    initialiseModule;
+    shutdownModule;
+    primitiveInfo;
+    primitiveInfoAccessorDepth;
+    primitiveVMLayout;
+    primitiveVMLayoutAccessorDepth;
+    primitiveEnable;
+    primitiveEnableAccessorDepth;
+    primitiveCompile;
+    primitiveCompileAccessorDepth;
+    primitiveCompileBitcode;
+    primitiveCompileBitcodeAccessorDepth;
+    primitiveLastError;
+    primitiveLastErrorAccessorDepth;
+    primitiveRegister;
+    primitiveRegisterAccessorDepth;
+    primitiveRetireSlot;
+    primitiveRetireSlotAccessorDepth;
+    primitiveRetireUnit;
+    primitiveRetireUnitAccessorDepth;
+    primitiveReclaim;
+    primitiveReclaimAccessorDepth;
+    primitiveSlotFor;
+    primitiveSlotForAccessorDepth;
+    primitiveSlotStats;
+    primitiveSlotStatsAccessorDepth;
+    primitiveRegistryStats;
+    primitiveRegistryStatsAccessorDepth;
+    primitiveSetOption;
+    primitiveSetOptionAccessorDepth;
+  local:
+    *;
+};

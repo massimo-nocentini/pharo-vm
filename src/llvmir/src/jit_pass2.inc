@@ -1309,8 +1309,15 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
         }
         if (GIV(methodCache)[i + 7]) {
 #ifdef LLVM_IR_AOT
-            if (!bump_aot_epoch && (((uint32_t *)&GIV(methodCache)[i])[13] & 0x80000000U) != 0U) {
-                continue;
+            uint32_t w13 = ((uint32_t *)&GIV(methodCache)[i])[13];
+            if (!bump_aot_epoch && (w13 & LLVMIR_AOT_W13_FLAG) != 0U) {
+                uint32_t aidx = w13 & LLVMIR_AOT_W13_IDX_MASK;
+                if (aidx < g_aot_count) {
+                    uint32_t st_s = LLVMIR_AOT_SLOT(aidx)->state;
+                    if (st_s == LLVMIR_AOT_SLOT_STATIC || st_s == LLVMIR_AOT_SLOT_LIVE) {
+                        continue;
+                    }
+                }
             }
 #endif
             GIV(methodCache)[i + 7] = 0;
@@ -3141,7 +3148,7 @@ llvmir_jit_compile_method(Oop m)
         if (aidx >= 0) {
             uint8_t pin_mode = llvmir_jit_get_aot_pin_mode();
             uint32_t pin_mask = (pin_mode == 0U) ? 8U : ((pin_mode == 1U) ? 2U : 0U);
-            if (pin_mask != 0U && (llvmir_aot_table[aidx].flags & pin_mask) != 0U) {
+            if (pin_mask != 0U && (LLVMIR_AOT_SLOT((uint32_t)aidx)->e.flags & pin_mask) != 0U) {
                 g_jit_stat_aot_pin_declines++;
                 return NULL;
             }
@@ -4356,7 +4363,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
              * tierup_stub + pcMap-bsearch trampoline on every tiny call).
              * If Pass 2 JIT declines the method, keep Pass 3 AOT active! */
             void *aot_e0 = (((int32_t *)w)[13] < -1) ? (void *)mc_hit[7] : NULL;
-            if (aot_e0 && ((w[13] & 0x7FFFF000U) != 0U)) {
+            if (aot_e0 && ((w[13] & LLVMIR_AOT_W13_CNT_MASK) != 0U)) {
                 LLVMIRJitMethod *jm_up = llvmir_jit_compile_method(callee_m);
                 if (g_jit_stat_flushes != flush_gen) llvmir_sync_hot_state(st);
                 if (jm_up && jm_up->code) {
@@ -4365,7 +4372,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                     aot_e0 = NULL;
                 } else {
                     /* Pinned or declined AOT method: zero countdown so subsequent misses don't re-probe! */
-                    w[13] = 0x80000000U | (w[13] & 0xFFFU);
+                    w[13] = LLVMIR_AOT_W13_FLAG | (w[13] & LLVMIR_AOT_W13_IDX_MASK);
                 }
             }
             if (aot_e0) {

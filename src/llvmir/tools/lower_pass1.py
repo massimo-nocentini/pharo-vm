@@ -2560,20 +2560,20 @@ def emit_send_helper(name: str, fixed_nargs: Optional[int], is_super: bool = Fal
         if aot:
             out.append("  br i1 %has_je, label %go_jit_chk, label %chk_tierup, !prof !0")
             out.append("go_jit_chk:")
-            # In hybrid JIT+AOT, w[13] < -1 encodes Pass 3 AOT: bit31=1, bits[12..30]=tierup cnt, bits[0..11]=aidx.
+            # In hybrid JIT+AOT, w[13] < -1 encodes Pass 3 AOT: bit31=1, bits[24..30]=7-bit tierup cnt, bits[0..23]=aidx.
             # Decrement cnt on each Pass-1 call and promote to Pass 2 JIT once hot (keeping AOT if Pass 2 declines).
             out.append("  %p_ahc = getelementptr inbounds i8, ptr %entry, i64 52")
             out.append("  %ahc = load i32, ptr %p_ahc, align 4")
             out.append("  %is_aot_cnt = icmp slt i32 %ahc, -1")
             out.append("  br i1 %is_aot_cnt, label %aot_tick, label %go_jit, !prof !1")
             out.append("aot_tick:")
-            out.append("  %acnt = and i32 %ahc, 2147479552")
+            out.append("  %acnt = and i32 %ahc, 2130706432")
             out.append("  %has_acnt = icmp ne i32 %acnt, 0")
             out.append("  br i1 %has_acnt, label %aot_dec, label %go_jit, !prof !1")
             out.append("aot_dec:")
-            out.append("  %ahc_new = sub i32 %ahc, 4096")
+            out.append("  %ahc_new = sub i32 %ahc, 16777216")
             out.append("  store i32 %ahc_new, ptr %p_ahc, align 4")
-            out.append("  %acnt_new = and i32 %ahc_new, 2147479552")
+            out.append("  %acnt_new = and i32 %ahc_new, 2130706432")
             out.append("  %aot_promote = icmp eq i32 %acnt_new, 0")
             out.append("  br i1 %aot_promote, label %go_compile, label %go_jit, !prof !1")
         else:

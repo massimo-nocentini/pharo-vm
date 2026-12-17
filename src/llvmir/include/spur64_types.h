@@ -152,6 +152,38 @@ typedef struct LLVMIRAotEntry {
     void          *aot_fn;      /* 32: ccc AOT function pointer */
     void          *jit_e0;      /* 40: optional VM-CC Entry-0 wrapper (when LLVM_IR_JIT=1) */
 } LLVMIRAotEntry;
+
+/* Mutable chunked AOT registry slot (64 bytes = 1 cache line, e at offset 0).
+ * 256 chunks x 256 slots = 65,536 total slots (16-bit usable indices 0..65535),
+ * stored inside the 24-bit aidx field (LLVMIR_AOT_W13_IDX_MASK) of w[13]. */
+#define LLVMIR_AOT_MAX_CHUNKS        256U
+#define LLVMIR_AOT_CHUNK_SHIFT       8U
+#define LLVMIR_AOT_CHUNK_SIZE        256U
+#define LLVMIR_AOT_CHUNK_MASK        255U
+#define LLVMIR_AOT_MAX_SLOTS         (LLVMIR_AOT_MAX_CHUNKS * LLVMIR_AOT_CHUNK_SIZE)
+#define LLVMIR_AOT_MAX_BCLEN_CAP     4096U
+
+/* Hybrid w[13] bit layout: bit31=AOT flag, bits[24..30]=7-bit countdown,
+ * bits[0..23]=24-bit aidx field (usable indices 0..65535 for 256x256 chunk table). */
+#define LLVMIR_AOT_W13_FLAG          0x80000000U
+#define LLVMIR_AOT_W13_CNT_SHIFT     24U
+#define LLVMIR_AOT_W13_CNT_MASK      0x7F000000U
+#define LLVMIR_AOT_W13_IDX_MASK      0x00FFFFFFU
+
+#if defined(__cplusplus)
+static_assert(LLVMIR_AOT_MAX_SLOTS <= 65536U && (LLVMIR_AOT_MAX_SLOTS - 1U) <= LLVMIR_AOT_W13_IDX_MASK,
+              "AOT slot cap must fit 256x256 chunk table and w[13] index mask");
+#else
+_Static_assert(LLVMIR_AOT_MAX_SLOTS <= 65536U && (LLVMIR_AOT_MAX_SLOTS - 1U) <= LLVMIR_AOT_W13_IDX_MASK,
+               "AOT slot cap must fit 256x256 chunk table and w[13] index mask");
+#endif
+
+typedef struct LLVMIRAotSlot {
+    LLVMIRAotEntry e;           /*  0..47: exact AOT entry (aot_fn at +32, jit_e0 at +40) */
+    uint32_t       state;       /* 48: LLVMIR_AOT_SLOT_{EMPTY,STATIC,LIVE,RETIRED} */
+    uint32_t       unit;        /* 52: 0 for static, >0 for dynamic ORC unit id */
+    uint64_t       hits;        /* 56: dispatch counter */
+} LLVMIRAotSlot;
 #endif
 
 /* AtCache word offsets (byte offsets from entry base) */
@@ -276,6 +308,7 @@ typedef struct LLVMIRHotState {
     int64_t             primSmallFloatSqrt;     /* 368 without JIT, 488 with JIT */
     int64_t             primIntegerAt;          /* 376 without JIT, 496 with JIT */
     int64_t             primIntegerAtPut;       /* 384 without JIT, 504 with JIT */
+    uint64_t            aotOutEpoch;            /* 392 without JIT, 512 with JIT: g_aot_epoch when aotOutEntry was set */
 #endif
 } LLVMIRHotState;
 

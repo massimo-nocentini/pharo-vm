@@ -1,0 +1,2440 @@
+/* LLVMOrcPlugin.cpp -- Optional external Pharo VM plugin hosting an in-process
+ *                      LLVM 23.1.7 ORC LLJIT for dynamic Pass 3 AOT compilation.
+ *
+ * Trust Model:
+ *   - LLVM IR / bitcode compiled by LLVMOrcPlugin runs in-process as native
+ *     machine code with direct access to the Spur64 heap and VM state. It has
+ *     the SAME trust boundary as FFI calls and native VM plugins: callers MUST
+ *     treat compiled IR as trusted native code.
+ *   - validateModuleSecurity() is defense-in-depth against malformed,
+ *     accidental, or ABI-mismatched IR (blocking inline asm, ctors/dtors, TLS,
+ *     custom sections, aliases, prologue/prefix/personality data, unknown
+ *     external symbols, and mismatched helper prototypes), NOT a security
+ *     sandbox against adversarial IR.
+ *
+ * Isolation & Safety guarantees:
+ *   - Built as an independent shared library (libLLVMOrcPlugin.so / .dylib)
+ *     with -fvisibility=hidden, version script / exported_symbols_list, and
+ *     zero link-time dependency on libPharoVMCore or pharo.
+ *   - Discovers the VM runtime ABI dynamically via dlsym(RTLD_DEFAULT,
+ *     "llvmir_orc_vm_interface") in initialiseModule(); fails cleanly if loaded
+ *     on a VM built without LLVM_IR_AOT.
+ *   - Single-threaded InPlaceTaskDispatcher (zero background compile threads),
+ *     JITLink ObjectLinkingLayer, no DynamicLibrarySearchGenerator (explicit
+ *     symbol allowlist only: VM symbols + memcpy/memmove/memset/fmod/sqrt).
+ *   - Strict IR/bitcode validation before optimization + plugin-injected
+ *     active-invocation refcount & hit-counter wrappers + deferred safe
+ *     reclamation via ResourceTracker::remove() only when active == 0.
+ *   - All extern "C" entry points catch C++ exceptions and LLVM fatal errors
+ *     at the plugin boundary so errors fail the primitive instead of aborting
+ *     the VM.
+ */
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dlfcn.h>
+#include <exception>
+#include <memory>
+#include <new>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/CGSCCPassManager.h"
+#include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
+#include "llvm/ExecutionEngine/Orc/Core.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/ExecutionEngine/Orc/LLJIT.h"
+#include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/Orc/ObjectTransformLayer.h"
+#include "llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h"
+#include "llvm/ExecutionEngine/Orc/TaskDispatch.h"
+#include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
+#include "llvm/IR/Attributes.h"
+#include "llvm/IR/CallingConv.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Metadata.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/IR/Type.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Passes/OptimizationLevel.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CodeGen.h"
+#include "llvm/Support/Error.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
+
+/* Pharo VM headers (include/pharovm/common is supplied via -iquote in
+ * cmake/llvmorc.cmake so common/assert.h never shadows system <assert.h>,
+ * keeping NDEBUG aligned with LLVM_ENABLE_ASSERTIONS and ensuring logAssert
+ * from libPharoVMCore is never referenced). */
+extern "C" {
+#include "sqConfig.h"
+#include "virtualMachine.h"
+#include "sqPlatformSpecific.h"
+#include "llvmir_orc_abi.h"
+}
+
+#ifndef LLVMORC_LLVM_VERSION
+# define LLVMORC_LLVM_VERSION LLVM_VERSION_STRING
+#endif
+
+#define ORC_EXPORT(retType) extern "C" __attribute__((visibility("default"))) retType
+#define ORC_ACCESSOR_DEPTH(name) \
+    extern "C" __attribute__((visibility("default"))) signed char name##AccessorDepth = 0
+
+namespace {
+
+static struct VirtualMachine *interpreterProxy = nullptr;
+static const char *const kModuleName = "LLVMOrcPlugin (e)";
+
+using GetVMInterfaceFn = const LLVMIRVMOrcInterface *(*)(uint32_t);
+
+/* Handle packing: 58 bits total (always non-negative Spur64 SmallInteger < 2^60):
+ *   [session:14 (bits 44..57) | gen:16 (bits 28..43) | index:24 (bits 4..27) | kind:4 (bits 0..3)]
+ */
+enum HandleKind : uint32_t {
+    HANDLE_UNIT = 1U,
+    HANDLE_SLOT = 2U
+};
+
+struct UnitCounters {
+    alignas(64) uint64_t active = 0;
+    std::unique_ptr<uint64_t[]> hits;
+    size_t num_entries = 0;
+
+    explicit UnitCounters(size_t n)
+        : active(0), hits(new uint64_t[n]()), num_entries(n) {}
+};
+
+struct UnitEntry {
+    std::string fn_name;
+    uint64_t header_oop = 0;
+    uint64_t hash = 0;
+    uint32_t bc_len = 0;
+    void *fn_ptr = nullptr;
+    void *e0_ptr = nullptr;
+};
+
+struct UnitRecord {
+    bool in_use = false;
+    bool retired = false;
+    bool reclaimed = false;
+    uint16_t gen = 1;
+    uint32_t unit_id = 0;
+    uint32_t live_slot_count = 0;
+    std::string name;
+    llvm::orc::ResourceTrackerSP rt;
+    std::unique_ptr<UnitCounters> counters;
+    std::vector<UnitEntry> entries;
+};
+
+struct SlotHandleRecord {
+    bool in_use = false;
+    uint16_t gen = 1;
+    int32_t raw_slot = -1;
+    uint32_t unit_idx = 0;
+    uint32_t unit_id = 0;
+    uint32_t entry_idx = 0;
+};
+
+struct RawSlotEntryRef {
+    uint32_t unit_idx = 0;
+    uint32_t unit_id = 0;
+    uint32_t entry_idx = 0;
+    uint32_t slot_handle_idx = 0;
+};
+
+static const LLVMIRVMOrcInterface *g_vm_iface = nullptr;
+static LLVMIRVMLayoutInfo g_layout = {};
+
+static bool g_llvm_targets_initialized = false;
+static bool g_fatal_handler_installed = false;
+static bool g_enabled = false;
+static bool g_verify_each = false;
+static bool g_dump_obj = false;
+
+static uint16_t g_session_id = 0;
+static uint32_t g_session_counter = 0;
+static uint32_t g_next_unit_id = 1;
+
+static std::string g_host_triple;
+static std::string g_host_cpu;
+static std::string g_host_features_str;
+static std::vector<std::string> g_host_features_vec;
+
+static std::unique_ptr<llvm::orc::LLJIT> g_jit;
+static std::optional<llvm::orc::JITTargetMachineBuilder> g_jtmb;
+static std::unordered_set<std::string> g_allowed_extern_syms;
+
+static std::vector<UnitRecord> g_units;
+static std::vector<SlotHandleRecord> g_slot_handles;
+static std::unordered_map<int32_t, RawSlotEntryRef> g_raw_slot_to_entry;
+
+static std::string g_last_error;
+static bool g_llvm_poisoned = false;
+
+struct LLVMFatalErrorException : public std::runtime_error {
+    explicit LLVMFatalErrorException(const char *msg)
+        : std::runtime_error(msg ? msg : "LLVM fatal error") {}
+};
+
+static void orcFatalErrorHandler(void * /*userData*/,
+                                 const char *reason,
+                                 bool /*genCrashDiag*/) {
+    g_llvm_poisoned = true;
+    g_enabled = false;
+    const char *msg = (reason && *reason) ? reason : "LLVM fatal error";
+    g_last_error = std::string("LLVM fatal error: ") + msg;
+    throw LLVMFatalErrorException(g_last_error.c_str());
+}
+
+static inline uint16_t nextGen(uint16_t g) {
+    if (++g == 0U) {
+        g = 1U;
+    }
+    return g;
+}
+
+static inline int64_t packHandle(uint16_t session, uint16_t gen, uint32_t index, HandleKind kind) {
+    uint64_t h = (static_cast<uint64_t>(session & 0x3FFFU) << 44)
+               | (static_cast<uint64_t>(gen & 0xFFFFU) << 28)
+               | (static_cast<uint64_t>(index & 0xFFFFFFU) << 4)
+               | (static_cast<uint64_t>(kind & 0xFU));
+    return static_cast<int64_t>(h);
+}
+
+static inline bool unpackHandle(int64_t raw, HandleKind expectedKind,
+                                uint32_t &outIndex, uint16_t &outGen) {
+    if (raw < 0) {
+        g_last_error = "invalid negative handle";
+        return false;
+    }
+    uint64_t h = static_cast<uint64_t>(raw);
+    if ((h >> 58) != 0ULL) {
+        g_last_error = "invalid handle (out of 58-bit range)";
+        return false;
+    }
+    uint16_t session = static_cast<uint16_t>((h >> 44) & 0x3FFFU);
+    uint16_t gen = static_cast<uint16_t>((h >> 28) & 0xFFFFU);
+    uint32_t index = static_cast<uint32_t>((h >> 4) & 0xFFFFFFU);
+    uint32_t kind = static_cast<uint32_t>(h & 0xFU);
+
+    if (session != g_session_id) {
+        g_last_error = "stale handle (session mismatch; image restarted?)";
+        return false;
+    }
+    if (kind != static_cast<uint32_t>(expectedKind)) {
+        g_last_error = "handle kind mismatch";
+        return false;
+    }
+    outIndex = index;
+    outGen = gen;
+    return true;
+}
+
+static inline sqInt failWith(sqInt errCode, const std::string &msg) {
+    g_last_error = msg;
+    return interpreterProxy->primitiveFailFor(errCode);
+}
+
+static inline sqInt failWithCurrent(sqInt errCode) {
+    return interpreterProxy->primitiveFailFor(errCode);
+}
+
+template <typename Fn>
+static sqInt runPrimitiveGuarded(Fn &&fn) {
+    try {
+        return fn();
+    } catch (const LLVMFatalErrorException &ex) {
+        g_llvm_poisoned = true;
+        g_enabled = false;
+        try {
+            g_last_error = (ex.what() && *ex.what())
+                ? ex.what()
+                : "LLVM fatal error in LLVMOrcPlugin (plugin poisoned)";
+        } catch (...) {
+        }
+        return interpreterProxy->primitiveFailFor(PrimErrGenericFailure);
+    } catch (const std::bad_alloc &) {
+        try {
+            g_last_error = "out of memory (std::bad_alloc) in LLVMOrcPlugin";
+        } catch (...) {
+        }
+        return interpreterProxy->primitiveFailFor(PrimErrNoMemory);
+    } catch (const std::exception &ex) {
+        try {
+            g_last_error = (ex.what() && *ex.what())
+                ? ex.what()
+                : "C++ exception in LLVMOrcPlugin";
+        } catch (...) {
+        }
+        return interpreterProxy->primitiveFailFor(PrimErrGenericFailure);
+    } catch (...) {
+        try {
+            g_last_error = "Unhandled C++ exception in LLVMOrcPlugin";
+        } catch (...) {
+        }
+        return interpreterProxy->primitiveFailFor(PrimErrGenericFailure);
+    }
+}
+
+static sqInt makeByteString(const char *bytes, size_t len) {
+    sqInt oop = interpreterProxy->instantiateClassindexableSize(
+        interpreterProxy->classString(), static_cast<sqInt>(len));
+    if (!oop) {
+        return 0;
+    }
+    if (len > 0) {
+        std::memcpy(interpreterProxy->firstIndexableField(oop), bytes, len);
+    }
+    return oop;
+}
+
+static sqInt makeByteString(const std::string &s) {
+    return makeByteString(s.data(), s.size());
+}
+
+static sqInt makeHex64String(uint64_t v) {
+    char buf[24];
+    int n = std::snprintf(buf, sizeof(buf), "0x%016llx",
+                          static_cast<unsigned long long>(v));
+    if (n < 0) n = 0;
+    return makeByteString(buf, static_cast<size_t>(n));
+}
+
+static sqInt makeUInt64(uint64_t value) {
+    static constexpr uint64_t kMaxSpur64SmallInt = 0x0FFFFFFFFFFFFFFFULL;
+    if (value <= kMaxSpur64SmallInt) {
+        return interpreterProxy->integerObjectOf(static_cast<sqInt>(value));
+    }
+    /* On Spur64, any value > MaxSmallInteger (2^60 - 1) has non-zero top byte,
+     * so an 8-byte LargePositiveInteger is always normalized. */
+    sqInt oop = interpreterProxy->instantiateClassindexableSize(
+        interpreterProxy->classLargePositiveInteger(), 8);
+    if (!oop) {
+        return 0;
+    }
+    auto *bytes = static_cast<uint8_t *>(interpreterProxy->firstIndexableField(oop));
+    for (int i = 0; i < 8; i++) {
+        bytes[i] = static_cast<uint8_t>((value >> (8 * i)) & 0xFFU);
+    }
+    return oop;
+}
+
+static bool extractBytes(sqInt oop, std::string &out) {
+    if (interpreterProxy->isImmediate(oop) || !interpreterProxy->isBytes(oop)) {
+        return false;
+    }
+    sqInt sz = interpreterProxy->byteSizeOf(oop);
+    if (sz < 0) {
+        return false;
+    }
+    void *ptr = interpreterProxy->firstIndexableField(oop);
+    /* CompiledMethod has isBytes == true, but firstIndexableField returns NULL. */
+    if (sz > 0 && !ptr) {
+        return false;
+    }
+    out.assign(static_cast<const char *>(ptr), static_cast<size_t>(sz));
+    return true;
+}
+
+static bool parseHex64(llvm::StringRef s, uint64_t &out) {
+    s = s.trim();
+    if (s.starts_with_insensitive("0x")) {
+        s = s.drop_front(2);
+    }
+    if (s.empty() || s.size() > 16) {
+        return false;
+    }
+    uint64_t val = 0;
+    for (char c : s) {
+        uint64_t digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = static_cast<uint64_t>(10 + (c - 'a'));
+        } else if (c >= 'A' && c <= 'F') {
+            digit = static_cast<uint64_t>(10 + (c - 'A'));
+        } else {
+            return false;
+        }
+        val = (val << 4) | digit;
+    }
+    out = val;
+    return true;
+}
+
+static uint32_t tryReclaimRetired() {
+    if (g_llvm_poisoned) {
+        return 0;
+    }
+    uint32_t reclaimed = 0;
+    for (UnitRecord &u : g_units) {
+        if (!u.in_use || !u.retired || u.reclaimed) {
+            continue;
+        }
+        if (u.counters && u.counters->active != 0ULL) {
+            continue;
+        }
+        bool removeOk = true;
+        if (u.rt) {
+            llvm::Error err = u.rt->remove();
+            if (err) {
+                removeOk = false;
+                /* Best-effort: consume error without crashing. */
+                llvm::consumeError(std::move(err));
+            }
+            u.rt.reset();
+        }
+        if (removeOk && g_vm_iface && g_vm_iface->reclaim_unit_slots) {
+            g_vm_iface->reclaim_unit_slots(u.unit_id);
+        }
+        u.counters.reset();
+        u.entries.clear();
+        u.name.clear();
+        u.live_slot_count = 0U;
+        u.reclaimed = true;
+        u.in_use = false;
+        u.retired = false;
+        u.gen = nextGen(u.gen);
+        reclaimed++;
+    }
+    return reclaimed;
+}
+
+static void initHostInfo() {
+    g_host_triple = llvm::sys::getProcessTriple();
+    g_host_cpu = llvm::sys::getHostCPUName().str();
+    if (g_host_cpu.empty()) {
+        g_host_cpu = "generic";
+    }
+    g_host_features_vec.clear();
+    g_host_features_str.clear();
+    llvm::StringMap<bool, llvm::MallocAllocator> feats = llvm::sys::getHostCPUFeatures();
+    std::vector<std::string> enabledFeats;
+    for (const auto &kv : feats) {
+        std::string f = (kv.getValue() ? "+" : "-") + kv.getKey().str();
+        g_host_features_vec.push_back(f);
+        if (kv.getValue()) {
+            enabledFeats.push_back("+" + kv.getKey().str());
+        }
+    }
+    std::sort(enabledFeats.begin(), enabledFeats.end());
+    for (size_t i = 0; i < enabledFeats.size(); i++) {
+        if (i > 0) g_host_features_str.push_back(',');
+        g_host_features_str += enabledFeats[i];
+    }
+}
+
+static bool ensureJIT() {
+    if (g_llvm_poisoned) {
+        g_last_error = "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM";
+        return false;
+    }
+    if (g_jit) {
+        return true;
+    }
+    if (!g_vm_iface) {
+        g_last_error = "VM ORC interface not initialized";
+        return false;
+    }
+
+    auto epcExp = llvm::orc::SelfExecutorProcessControl::Create(
+        nullptr, std::make_unique<llvm::orc::InPlaceTaskDispatcher>());
+    if (!epcExp) {
+        g_last_error = "SelfExecutorProcessControl::Create failed: " +
+                       llvm::toString(epcExp.takeError());
+        return false;
+    }
+
+    auto jtmbExp = llvm::orc::JITTargetMachineBuilder::detectHost();
+    if (!jtmbExp) {
+        g_last_error = "JITTargetMachineBuilder::detectHost failed: " +
+                       llvm::toString(jtmbExp.takeError());
+        return false;
+    }
+
+    llvm::orc::JITTargetMachineBuilder jtmb = std::move(*jtmbExp);
+    jtmb.setCPU(g_host_cpu);
+    if (!g_host_features_vec.empty()) {
+        jtmb.addFeatures(g_host_features_vec);
+    }
+    jtmb.setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
+
+    /* Keep a copy of JTMB for constructing host TargetMachine during PassBuilder. */
+    g_jtmb = jtmb;
+
+    auto jitExp = llvm::orc::LLJITBuilder()
+        .setExecutorProcessControl(std::move(*epcExp))
+        .setJITTargetMachineBuilder(std::move(jtmb))
+        .setLinkProcessSymbolsByDefault(false)
+        .setSupportConcurrentCompilation(false)
+        .setPlatformSetUp(llvm::orc::setUpInactivePlatform)
+        .setObjectLinkingLayerCreator(
+            [](llvm::orc::ExecutionSession &ES,
+               llvm::jitlink::JITLinkMemoryManager &MemMgr)
+                -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
+              return std::make_unique<llvm::orc::ObjectLinkingLayer>(ES, MemMgr);
+            })
+        .create();
+    if (!jitExp) {
+        g_jtmb.reset();
+        g_last_error = "LLJITBuilder::create failed: " +
+                       llvm::toString(jitExp.takeError());
+        return false;
+    }
+
+    std::unique_ptr<llvm::orc::LLJIT> J = std::move(*jitExp);
+
+    /* Optional object dump transform (controlled by primitiveSetOption 'dumpObj').
+     * Uses mkstemp() in TMPDIR (falling back to /tmp) to avoid predictable paths
+     * and symlink races. */
+    J->getObjTransformLayer().setTransform(
+        [](std::unique_ptr<llvm::MemoryBuffer> Obj)
+            -> llvm::Expected<std::unique_ptr<llvm::MemoryBuffer>> {
+          if (g_dump_obj && Obj) {
+            const char *tmpDir = std::getenv("TMPDIR");
+            std::string dir = (tmpDir && *tmpDir) ? std::string(tmpDir) : std::string("/tmp");
+            while (dir.size() > 1 && dir.back() == '/') {
+              dir.pop_back();
+            }
+            std::string tmpl = dir + "/llvmorc_unit_XXXXXX";
+            std::vector<char> pathBuf(tmpl.begin(), tmpl.end());
+            pathBuf.push_back('\0');
+            int fd = mkstemp(pathBuf.data());
+            if (fd >= 0) {
+              llvm::raw_fd_ostream OS(fd, /*shouldClose=*/true);
+              OS.write(Obj->getBufferStart(), Obj->getBufferSize());
+            }
+          }
+          return std::move(Obj);
+        });
+
+    /* Explicitly define ONLY the VM symbol table + strict C runtime allowlist.
+     * No DynamicLibrarySearchGenerator is attached! */
+    llvm::orc::SymbolMap syms;
+    g_allowed_extern_syms.clear();
+
+    auto addSym = [&](const char *name, void *addr) {
+        if (!name || !*name || !addr) {
+            return;
+        }
+        syms[J->mangleAndIntern(name)] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(addr),
+            llvm::JITSymbolFlags::Exported);
+        g_allowed_extern_syms.insert(name);
+    };
+
+    for (uint32_t i = 0; i < g_vm_iface->num_symbols; i++) {
+        addSym(g_vm_iface->symbols[i].name, g_vm_iface->symbols[i].addr);
+    }
+
+    using MemcpyFn  = void *(*)(void *, const void *, size_t);
+    using MemmoveFn = void *(*)(void *, const void *, size_t);
+    using MemsetFn  = void *(*)(void *, int, size_t);
+    using FmodFn    = double (*)(double, double);
+    using SqrtFn    = double (*)(double);
+
+    addSym("memcpy",  reinterpret_cast<void *>(static_cast<MemcpyFn>(&std::memcpy)));
+    addSym("memmove", reinterpret_cast<void *>(static_cast<MemmoveFn>(&std::memmove)));
+    addSym("memset",  reinterpret_cast<void *>(static_cast<MemsetFn>(&std::memset)));
+    addSym("fmod",    reinterpret_cast<void *>(static_cast<FmodFn>(&std::fmod)));
+    addSym("sqrt",    reinterpret_cast<void *>(static_cast<SqrtFn>(&std::sqrt)));
+
+    if (void *p = dlsym(RTLD_DEFAULT, "bzero")) {
+        addSym("bzero", p);
+    }
+    if (void *p = dlsym(RTLD_DEFAULT, "__bzero")) {
+        addSym("__bzero", p);
+    }
+
+    if (llvm::Error err = J->getMainJITDylib().define(
+            llvm::orc::absoluteSymbols(std::move(syms)))) {
+        g_jtmb.reset();
+        g_last_error = "Failed to define allowed symbols in MainJITDylib: " +
+                       llvm::toString(std::move(err));
+        return false;
+    }
+
+    g_jit = std::move(J);
+    return true;
+}
+
+static bool isAllowedIntrinsic(llvm::StringRef name) {
+    static const char *const kAllowedExactOrPrefix[] = {
+        "llvm.sadd.with.overflow.",
+        "llvm.ssub.with.overflow.",
+        "llvm.smul.with.overflow.",
+        "llvm.uadd.with.overflow.",
+        "llvm.usub.with.overflow.",
+        "llvm.expect.",
+        "llvm.assume",
+        "llvm.fabs.",
+        "llvm.sqrt.",
+        "llvm.fma.",
+        "llvm.fmuladd.",
+        "llvm.minnum.",
+        "llvm.maxnum.",
+        "llvm.smin.",
+        "llvm.smax.",
+        "llvm.umin.",
+        "llvm.umax.",
+        "llvm.bswap.",
+        "llvm.ctlz.",
+        "llvm.cttz.",
+        "llvm.ctpop.",
+        "llvm.fshl.",
+        "llvm.fshr.",
+        "llvm.memcpy.",
+        "llvm.memmove.",
+        "llvm.memset.",
+        "llvm.lifetime.start.",
+        "llvm.lifetime.end.",
+        "llvm.vector.reduce.",
+        "llvm.dbg."
+    };
+    for (const char *pat : kAllowedExactOrPrefix) {
+        llvm::StringRef pref(pat);
+        if (pref.ends_with(".")) {
+            if (name.starts_with(pref)) {
+                return true;
+            }
+        } else {
+            if (name == pref || name.starts_with(pref.str() + ".")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool isAllowedType(const llvm::Type *ty,
+                          std::unordered_set<const llvm::Type *> &visited,
+                          std::string &errOut) {
+    if (!ty) {
+        return true;
+    }
+    if (ty->isVoidTy() || ty->isLabelTy() || ty->isMetadataTy() || ty->isTokenTy()) {
+        return true;
+    }
+    if (ty->isFloatTy() || ty->isDoubleTy() || ty->isPointerTy()) {
+        return true;
+    }
+    if (auto *intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+        unsigned bw = intTy->getBitWidth();
+        if (bw == 1 || bw == 8 || bw == 16 || bw == 32 || bw == 64 || bw == 128) {
+            return true;
+        }
+        errOut = "unsupported integer bit width: i" + std::to_string(bw);
+        return false;
+    }
+    if (auto *vecTy = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+        const llvm::Type *elem = vecTy->getElementType();
+        if (!isAllowedType(elem, visited, errOut)) {
+            return false;
+        }
+        uint64_t elemBits = elem->getPrimitiveSizeInBits().getFixedValue();
+        if (elem->isPointerTy()) {
+            elemBits = 64;
+        }
+        uint64_t totalBits = elemBits * vecTy->getNumElements();
+        if (elemBits == 0 || totalBits > 512) {
+            errOut = "unsupported vector width (> 512 bits)";
+            return false;
+        }
+        return true;
+    }
+    if (llvm::isa<llvm::ScalableVectorType>(ty)) {
+        errOut = "scalable vector types are not supported";
+        return false;
+    }
+    if (!visited.insert(ty).second) {
+        return true;
+    }
+    if (auto *arrTy = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        return isAllowedType(arrTy->getElementType(), visited, errOut);
+    }
+    if (auto *stTy = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (unsigned i = 0; i < stTy->getNumElements(); i++) {
+            if (!isAllowedType(stTy->getElementType(i), visited, errOut)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (auto *fnTy = llvm::dyn_cast<llvm::FunctionType>(ty)) {
+        if (!isAllowedType(fnTy->getReturnType(), visited, errOut)) {
+            return false;
+        }
+        for (const llvm::Type *paramTy : fnTy->params()) {
+            if (!isAllowedType(paramTy, visited, errOut)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    std::string tyStr;
+    llvm::raw_string_ostream os(tyStr);
+    ty->print(os);
+    os.flush();
+    errOut = "unsupported LLVM type: " + tyStr;
+    return false;
+}
+
+static bool isExactAotFnSignature(const llvm::FunctionType *ft) {
+    if (!ft || ft->isVarArg()) {
+        return false;
+    }
+    if (!ft->getReturnType()->isIntegerTy(64)) {
+        return false;
+    }
+    if (ft->getNumParams() != 5) {
+        return false;
+    }
+    return ft->getParamType(0)->isPointerTy()
+        && ft->getParamType(1)->isPointerTy()
+        && ft->getParamType(2)->isPointerTy()
+        && ft->getParamType(3)->isIntegerTy(64)
+        && ft->getParamType(4)->isIntegerTy(32);
+}
+
+static bool isExactE0FnSignature(const llvm::FunctionType *ft) {
+    if (!ft || ft->isVarArg()) {
+        return false;
+    }
+    if (!ft->getReturnType()->isIntegerTy(64)) {
+        return false;
+    }
+    if (ft->getNumParams() != 6) {
+        return false;
+    }
+    return ft->getParamType(0)->isPointerTy()
+        && ft->getParamType(1)->isPointerTy()
+        && ft->getParamType(2)->isPointerTy()
+        && ft->getParamType(3)->isPointerTy()
+        && ft->getParamType(4)->isIntegerTy(64)
+        && ft->getParamType(5)->isIntegerTy(64);
+}
+
+enum class HelperArgTy : uint8_t {
+    Void,
+    Ptr,
+    I32,
+    I64,
+    Double
+};
+
+static bool matchesHelperTy(const llvm::Type *ty, HelperArgTy expected) {
+    if (!ty) {
+        return false;
+    }
+    switch (expected) {
+        case HelperArgTy::Void:   return ty->isVoidTy();
+        case HelperArgTy::Ptr:    return ty->isPointerTy();
+        case HelperArgTy::I32:    return ty->isIntegerTy(32);
+        case HelperArgTy::I64:    return ty->isIntegerTy(64);
+        case HelperArgTy::Double: return ty->isDoubleTy();
+    }
+    return false;
+}
+
+struct AllowedHelperProto {
+    const char *name;
+    bool useE0CC;
+    HelperArgTy ret;
+    uint8_t numParams;
+    HelperArgTy params[9];
+};
+
+static bool isAllowedExternalGlobal(llvm::StringRef name) {
+    return name == "llvmir_aot_ksel"
+        || name == "llvmir_aot_chunks"
+        || name == "llvmir_aot_force_bail";
+}
+
+static bool verifyAllowedHelperPrototype(const llvm::Function &F,
+                                         llvm::CallingConv::ID e0CC,
+                                         std::string &errOut) {
+    using T = HelperArgTy;
+    static const AllowedHelperProto kProtos[] = {
+        { "llvmir_rt_aot_events",         false, T::I32,    6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
+        { "llvmir_rt_aot_send_miss",      false, T::I32,    9, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I64, T::I32, T::I32, T::I32 } },
+        { "llvmir_rt_return",             false, T::Void,   7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I64, T::I32 } },
+        { "llvmir_rt_generic",            false, T::Void,   5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
+        { "llvmir_rt_overflow",           false, T::Void,   5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
+        { "llvmir_rt_arith_mixed",        false, T::I32,    5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
+        { "llvmir_rt_float_box",          false, T::Void,   6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Double } },
+        { "llvmir_rt_marry_this_context", false, T::Void,   5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
+        { "llvmir_rt_marry_for_closure",  false, T::Void,   6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
+        { "llvmir_rt_context_ivar",       false, T::Void,   6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
+        { "llvmir_rt_aot_prim",           false, T::I32,    7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Ptr, T::I32 } },
+        { "llvmir_rt_exec_method",        false, T::Void,   7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Ptr, T::I32 } },
+        { "llvmir_rt_aot_tierup_jit",     false, T::I32,    7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Ptr, T::I32 } },
+        { "llvmir_aot_exec_e0",           true,  T::I64,    6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I64 } },
+        { "llvmir_aot_try_adopt_word_ci", false, T::I32,    2, { T::Ptr, T::I32 } },
+        { "llvmir_aot_is_bitxor_sel",     false, T::I32,    2, { T::Ptr, T::I64 } },
+        { "llvmir_aot_verify_ksel",       false, T::I32,    3, { T::Ptr, T::I64, T::I32 } },
+        { "llvmir_aot_retired_stub",      false, T::I64,    5, { T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
+        { "memcpy",                       false, T::Ptr,    3, { T::Ptr, T::Ptr, T::I64 } },
+        { "memmove",                      false, T::Ptr,    3, { T::Ptr, T::Ptr, T::I64 } },
+        { "memset",                       false, T::Ptr,    3, { T::Ptr, T::I32, T::I64 } },
+        { "fmod",                         false, T::Double, 2, { T::Double, T::Double } },
+        { "sqrt",                         false, T::Double, 1, { T::Double } },
+        { "bzero",                        false, T::Void,   2, { T::Ptr, T::I64 } },
+        { "__bzero",                      false, T::Void,   2, { T::Ptr, T::I64 } }
+    };
+
+    llvm::StringRef name = F.getName();
+    for (const AllowedHelperProto &p : kProtos) {
+        if (name != p.name) {
+            continue;
+        }
+        llvm::CallingConv::ID expectedCC = p.useE0CC ? e0CC : llvm::CallingConv::C;
+        if (F.getCallingConv() != expectedCC) {
+            errOut = "external helper '" + name.str() + "' has invalid calling convention";
+            return false;
+        }
+        const llvm::FunctionType *ft = F.getFunctionType();
+        if (!ft || ft->isVarArg()
+         || !matchesHelperTy(ft->getReturnType(), p.ret)
+         || ft->getNumParams() != p.numParams) {
+            errOut = "external helper '" + name.str() + "' has mismatched prototype";
+            return false;
+        }
+        for (unsigned i = 0; i < p.numParams; i++) {
+            if (!matchesHelperTy(ft->getParamType(i), p.params[i])) {
+                errOut = "external helper '" + name.str() + "' has mismatched parameter " +
+                         std::to_string(i) + " type";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    errOut = "external symbol '" + name.str() + "' is not a callable allowed helper";
+    return false;
+}
+
+static bool validateModuleSecurity(const llvm::Module &M,
+                                   llvm::CallingConv::ID e0CC,
+                                   std::string &errOut) {
+    if (!M.getModuleInlineAsm().empty()) {
+        errOut = "module inline assembly is forbidden";
+        return false;
+    }
+    if (!M.ifuncs().empty()) {
+        errOut = "GlobalIFunc is forbidden";
+        return false;
+    }
+    if (!M.alias_empty()) {
+        errOut = "GlobalAlias is forbidden";
+        return false;
+    }
+
+    std::unordered_set<const llvm::Type *> visitedTypes;
+
+    for (const llvm::GlobalVariable &GV : M.globals()) {
+        llvm::StringRef name = GV.getName();
+        if (name == "llvm.global_ctors" || name == "llvm.global_dtors") {
+            errOut = "forbidden global: " + name.str();
+            return false;
+        }
+        if (GV.isThreadLocal()) {
+            errOut = "thread-local global is forbidden: " + name.str();
+            return false;
+        }
+        if (GV.hasSection()) {
+            errOut = "global variable with explicit section is forbidden: " + name.str();
+            return false;
+        }
+        if (GV.isDeclaration()) {
+            if (g_allowed_extern_syms.count(name.str()) == 0
+             || !isAllowedExternalGlobal(name)) {
+                errOut = "forbidden external global declaration: " + name.str();
+                return false;
+            }
+        }
+        if (!isAllowedType(GV.getValueType(), visitedTypes, errOut)) {
+            return false;
+        }
+    }
+
+    for (const llvm::Function &F : M) {
+        if (F.hasPrologueData()) {
+            errOut = "function prologue data is forbidden: " + F.getName().str();
+            return false;
+        }
+        if (F.hasPrefixData()) {
+            errOut = "function prefix data is forbidden: " + F.getName().str();
+            return false;
+        }
+        if (F.hasPersonalityFn()) {
+            errOut = "function personality routine is forbidden: " + F.getName().str();
+            return false;
+        }
+        if (F.hasSection()) {
+            errOut = "function with explicit section is forbidden: " + F.getName().str();
+            return false;
+        }
+        if (!isAllowedType(F.getFunctionType(), visitedTypes, errOut)) {
+            return false;
+        }
+        if (F.isDeclaration()) {
+            if (F.isIntrinsic()) {
+                if (!isAllowedIntrinsic(F.getName())) {
+                    errOut = "forbidden intrinsic: " + F.getName().str();
+                    return false;
+                }
+            } else {
+                if (g_allowed_extern_syms.count(F.getName().str()) == 0) {
+                    errOut = "forbidden external symbol: " + F.getName().str();
+                    return false;
+                }
+                if (!verifyAllowedHelperPrototype(F, e0CC, errOut)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (F.getName() == "llvmir_aot_exec_e0") {
+            errOut = "llvmir_aot_exec_e0 must be an external declaration, not defined in module";
+            return false;
+        }
+        for (const llvm::BasicBlock &BB : F) {
+            for (const llvm::Instruction &I : BB) {
+                if (!isAllowedType(I.getType(), visitedTypes, errOut)) {
+                    return false;
+                }
+                for (const llvm::Value *op : I.operands()) {
+                    if (op && !isAllowedType(op->getType(), visitedTypes, errOut)) {
+                        return false;
+                    }
+                }
+                if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+                    const llvm::Value *calleeOp = CB->getCalledOperand();
+                    if (!calleeOp || llvm::isa<llvm::InlineAsm>(calleeOp)) {
+                        errOut = "inline assembly call is forbidden";
+                        return false;
+                    }
+                    const llvm::Value *stripped = calleeOp->stripPointerCasts();
+                    if (const llvm::Function *callee = llvm::dyn_cast<llvm::Function>(stripped)) {
+                        if (!callee->isIntrinsic()) {
+                            if (CB->getFunctionType() != callee->getFunctionType()) {
+                                errOut = "call to '" + callee->getName().str() +
+                                         "' has mismatched function type at call site";
+                                return false;
+                            }
+                            if (CB->getCallingConv() != callee->getCallingConv()) {
+                                errOut = "call to '" + callee->getName().str() +
+                                         "' has mismatched calling convention";
+                                return false;
+                            }
+                        }
+                    } else {
+                        const llvm::FunctionType *cft = CB->getFunctionType();
+                        bool okAot = isExactAotFnSignature(cft)
+                                  && CB->getCallingConv() == llvm::CallingConv::C;
+                        bool okE0  = isExactE0FnSignature(cft)
+                                  && CB->getCallingConv() == e0CC;
+                        if (!okAot && !okE0) {
+                            errOut = "indirect call has unsupported signature or calling convention";
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool extractMDString(const llvm::Metadata *md, std::string &out) {
+    auto *mds = llvm::dyn_cast_or_null<llvm::MDString>(md);
+    if (!mds) {
+        return false;
+    }
+    out = mds->getString().str();
+    return true;
+}
+
+static bool extractMDUInt32(const llvm::Metadata *md, uint32_t &out) {
+    auto *cmd = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(md);
+    if (!cmd) {
+        return false;
+    }
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(cmd->getValue());
+    if (!ci) {
+        return false;
+    }
+    uint64_t val = ci->getZExtValue();
+    if (val > 0xFFFFFFFFULL) {
+        return false;
+    }
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+static bool parseEntryMDNode(const llvm::MDNode *node,
+                             const llvm::Module &M,
+                             bool allowImplicitFn,
+                             UnitEntry &outEntry,
+                             std::string &errOut) {
+    if (!node) {
+        errOut = "null metadata entry node";
+        return false;
+    }
+    unsigned nOps = node->getNumOperands();
+    unsigned idx = 0;
+    if (nOps == 4) {
+        if (!extractMDString(node->getOperand(0).get(), outEntry.fn_name)) {
+            errOut = "entry metadata operand 0 must be function name MDString";
+            return false;
+        }
+        idx = 1;
+    } else if (nOps == 3 && allowImplicitFn) {
+        const llvm::Function *onlyFn = nullptr;
+        size_t defCount = 0;
+        for (const llvm::Function &F : M) {
+            if (!F.isDeclaration()) {
+                onlyFn = &F;
+                defCount++;
+            }
+        }
+        if (defCount != 1 || !onlyFn) {
+            errOut = "3-operand !llvmir.aot.key requires exactly 1 defined function in module";
+            return false;
+        }
+        outEntry.fn_name = onlyFn->getName().str();
+        idx = 0;
+    } else {
+        errOut = "entry metadata node must have 4 operands (fn_name, header_oop_hex, hash_hex, bc_len)";
+        return false;
+    }
+
+    std::string headerHex, hashHex;
+    if (!extractMDString(node->getOperand(idx).get(), headerHex)
+     || !parseHex64(headerHex, outEntry.header_oop)) {
+        errOut = "invalid header_oop_hex in entry metadata";
+        return false;
+    }
+    if (!extractMDString(node->getOperand(idx + 1).get(), hashHex)
+     || !parseHex64(hashHex, outEntry.hash)) {
+        errOut = "invalid hash_hex in entry metadata";
+        return false;
+    }
+    if (!extractMDUInt32(node->getOperand(idx + 2).get(), outEntry.bc_len)) {
+        errOut = "invalid bc_len in entry metadata";
+        return false;
+    }
+    return true;
+}
+
+static bool extractEntriesMetadata(const llvm::Module &M,
+                                   std::vector<UnitEntry> &entries,
+                                   std::string &errOut) {
+    entries.clear();
+    if (const llvm::NamedMDNode *nmd = M.getNamedMetadata("llvmir.aot.entries")) {
+        if (nmd->getNumOperands() == 0) {
+            errOut = "!llvmir.aot.entries metadata is empty";
+            return false;
+        }
+        for (unsigned i = 0; i < nmd->getNumOperands(); i++) {
+            UnitEntry e;
+            if (!parseEntryMDNode(nmd->getOperand(i), M, /*allowImplicitFn=*/false, e, errOut)) {
+                return false;
+            }
+            entries.push_back(std::move(e));
+        }
+    } else if (const llvm::NamedMDNode *kmd = M.getNamedMetadata("llvmir.aot.key")) {
+        if (kmd->getNumOperands() != 1) {
+            errOut = "!llvmir.aot.key must have exactly 1 operand node";
+            return false;
+        }
+        UnitEntry e;
+        if (!parseEntryMDNode(kmd->getOperand(0), M, /*allowImplicitFn=*/true, e, errOut)) {
+            return false;
+        }
+        entries.push_back(std::move(e));
+    } else {
+        errOut = "missing !llvmir.aot.entries (or !llvmir.aot.key) module metadata";
+        return false;
+    }
+
+    for (const UnitEntry &e : entries) {
+        const llvm::Function *F = M.getFunction(e.fn_name);
+        if (!F || F->isDeclaration()) {
+            errOut = "entry function not defined in module: " + e.fn_name;
+            return false;
+        }
+        if (!isExactAotFnSignature(F->getFunctionType())) {
+            errOut = "entry function '" + e.fn_name +
+                     "' must have signature i64 (ptr, ptr, ptr, i64, i32)";
+            return false;
+        }
+        if (F->getCallingConv() != llvm::CallingConv::C) {
+            errOut = "AOT entry function must use C calling convention";
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool runOptimizationPasses(llvm::Module &M, int optLevel, std::string &errOut) {
+    auto tmExp = g_jtmb->createTargetMachine();
+    if (!tmExp) {
+        errOut = "createTargetMachine failed: " + llvm::toString(tmExp.takeError());
+        return false;
+    }
+    std::unique_ptr<llvm::TargetMachine> TM = std::move(*tmExp);
+
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+
+    llvm::PassBuilder PB(TM.get());
+    FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    llvm::ModulePassManager MPM;
+    switch (optLevel) {
+        case 0:
+            MPM = PB.buildO0DefaultPipeline(llvm::OptimizationLevel::O0);
+            break;
+        case 1:
+            MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1);
+            break;
+        case 2:
+            MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+            break;
+        case 3:
+            MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
+            break;
+        default:
+            errOut = "invalid optLevel (expected 0..3)";
+            return false;
+    }
+
+    MPM.run(M, MAM);
+    return true;
+}
+
+static sqInt compileModuleImpl(bool isBitcode) {
+    tryReclaimRetired();
+
+    if (interpreterProxy->methodArgumentCount() != 3) {
+        return failWith(PrimErrBadNumArgs, "Bad argument count");
+    }
+    if (!g_enabled) {
+        return failWith(PrimErrNoModification,
+                        "LLVMOrcPlugin disabled (call primitiveEnable: true or set PHARO_LLVM_ORC=1)");
+    }
+
+    sqInt srcOop = interpreterProxy->stackValue(2);
+    sqInt nameOop = interpreterProxy->stackValue(1);
+    sqInt optOop = interpreterProxy->stackValue(0);
+
+    std::string srcBytes, unitName;
+    if (!extractBytes(srcOop, srcBytes) || !extractBytes(nameOop, unitName)) {
+        return failWith(PrimErrBadArgument, "source and name must be byte objects");
+    }
+    if (!interpreterProxy->isIntegerObject(optOop)) {
+        return failWith(PrimErrBadArgument, "optLevel must be a SmallInteger (0..3)");
+    }
+    sqInt optLevel = interpreterProxy->integerValueOf(optOop);
+    if (optLevel < 0 || optLevel > 3) {
+        return failWith(PrimErrBadArgument, "optLevel must be in range 0..3");
+    }
+    if (unitName.empty()) {
+        unitName = "orc_unit";
+    }
+
+    if (g_llvm_poisoned) {
+        return failWith(PrimErrUnsupported,
+                        "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM");
+    }
+
+    if (!ensureJIT()) {
+        return failWithCurrent(PrimErrGenericFailure);
+    }
+
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    std::unique_ptr<llvm::Module> M;
+
+    if (isBitcode) {
+        llvm::MemoryBufferRef mbRef(llvm::StringRef(srcBytes.data(), srcBytes.size()),
+                                    llvm::StringRef(unitName));
+        auto mExp = llvm::parseBitcodeFile(mbRef, *ctx);
+        if (!mExp) {
+            return failWith(PrimErrBadArgument,
+                            "bitcode parse failed: " + llvm::toString(mExp.takeError()));
+        }
+        M = std::move(*mExp);
+    } else {
+        llvm::SMDiagnostic diag;
+        M = llvm::parseAssemblyString(llvm::StringRef(srcBytes.data(), srcBytes.size()),
+                                      diag, *ctx);
+        if (!M) {
+            std::string diagStr;
+            llvm::raw_string_ostream os(diagStr);
+            diag.print(unitName.c_str(), os, /*ShowColors=*/false);
+            os.flush();
+            return failWith(PrimErrBadArgument, diagStr);
+        }
+    }
+
+    M->setModuleIdentifier(unitName);
+
+    llvm::CallingConv::ID e0CC = g_jit->getTargetTriple().isAArch64()
+        ? llvm::CallingConv::PreserveNone
+        : llvm::CallingConv::GHC;
+
+    /* 1. Security & allowlist checks BEFORE any transformation. */
+    std::string errMsg;
+    if (!validateModuleSecurity(*M, e0CC, errMsg)) {
+        return failWith(PrimErrBadArgument, errMsg);
+    }
+
+    /* 2. Extract and validate !llvmir.aot.entries / !llvmir.aot.key metadata. */
+    std::vector<UnitEntry> entries;
+    if (!extractEntriesMetadata(*M, entries, errMsg)) {
+        return failWith(PrimErrBadArgument, errMsg);
+    }
+
+    /* 3. Verify input IR module BEFORE transformation. */
+    {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            return failWith(PrimErrBadArgument, "input IR verification failed: " + verStr);
+        }
+    }
+
+    /* 4. Set target triple and data layout from LLJIT. */
+    M->setTargetTriple(g_jit->getTargetTriple());
+    M->setDataLayout(g_jit->getDataLayout());
+
+    /* 5. Internalize all user-defined functions & globals so units cannot
+     *    cross-reference each other in the Main JITDylib. */
+    for (llvm::Function &F : *M) {
+        if (!F.isDeclaration()) {
+            F.setLinkage(llvm::GlobalValue::InternalLinkage);
+            F.setVisibility(llvm::GlobalValue::DefaultVisibility);
+        }
+    }
+    for (llvm::GlobalVariable &GV : M->globals()) {
+        if (!GV.isDeclaration()) {
+            GV.setLinkage(llvm::GlobalValue::InternalLinkage);
+            GV.setVisibility(llvm::GlobalValue::DefaultVisibility);
+        }
+    }
+
+    /* 6. Allocate unit counters & inject safe active-refcount + hit-counter wrappers. */
+    uint32_t unitId = g_next_unit_id++;
+    if (unitId == 0U) {
+        unitId = g_next_unit_id++;
+    }
+    auto counters = std::make_unique<UnitCounters>(entries.size());
+
+    llvm::Type *i64Ty = llvm::Type::getInt64Ty(*ctx);
+    llvm::Type *i32Ty = llvm::Type::getInt32Ty(*ctx);
+    llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(*ctx);
+    llvm::FunctionType *aotFnTy = llvm::FunctionType::get(
+        i64Ty, {ptrTy, ptrTy, ptrTy, i64Ty, i32Ty}, /*isVarArg=*/false);
+
+    bool emitE0 = (g_layout.has_jit != 0U);
+    llvm::FunctionType *e0FnTy = llvm::FunctionType::get(
+        i64Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, /*isVarArg=*/false);
+
+    llvm::Function *execE0Decl = nullptr;
+    if (emitE0) {
+        if (llvm::GlobalValue *existingGV = M->getNamedValue("llvmir_aot_exec_e0")) {
+            execE0Decl = llvm::dyn_cast<llvm::Function>(existingGV);
+            if (!execE0Decl) {
+                return failWith(PrimErrBadArgument,
+                                "llvmir_aot_exec_e0 must be an external function declaration");
+            }
+            if (!execE0Decl->isDeclaration()) {
+                return failWith(PrimErrBadArgument,
+                                "llvmir_aot_exec_e0 must be an external declaration, not defined in module");
+            }
+            if (execE0Decl->getCallingConv() != e0CC) {
+                return failWith(PrimErrBadArgument,
+                                "llvmir_aot_exec_e0 has wrong calling convention for target");
+            }
+            if (execE0Decl->getFunctionType() != e0FnTy) {
+                return failWith(PrimErrBadArgument,
+                                "llvmir_aot_exec_e0 must have signature i64 (ptr, ptr, ptr, ptr, i64, i64)");
+            }
+        } else {
+            execE0Decl = llvm::Function::Create(
+                e0FnTy, llvm::GlobalValue::ExternalLinkage,
+                "llvmir_aot_exec_e0", M.get());
+            execE0Decl->setCallingConv(e0CC);
+            execE0Decl->addFnAttr(llvm::Attribute::NoUnwind);
+        }
+    }
+
+    llvm::Constant *activePtrConst = llvm::ConstantExpr::getIntToPtr(
+        llvm::ConstantInt::get(i64Ty, reinterpret_cast<uintptr_t>(&counters->active)),
+        ptrTy);
+    llvm::Constant *one64 = llvm::ConstantInt::get(i64Ty, 1ULL);
+    llvm::Constant *zero64 = llvm::ConstantInt::get(i64Ty, 0ULL);
+
+    std::vector<std::string> wrapperNames;
+    std::vector<std::string> e0WrapperNames;
+    wrapperNames.reserve(entries.size());
+    if (emitE0) e0WrapperNames.reserve(entries.size());
+
+    for (size_t k = 0; k < entries.size(); k++) {
+        llvm::Function *userFn = M->getFunction(entries[k].fn_name);
+        std::string wName = "__u" + std::to_string(unitId) + "_entry_" + std::to_string(k);
+        wrapperNames.push_back(wName);
+
+        llvm::Function *wrapper = llvm::Function::Create(
+            aotFnTy, llvm::GlobalValue::ExternalLinkage, wName, M.get());
+        wrapper->addFnAttr(llvm::Attribute::NoUnwind);
+        wrapper->addFnAttr(llvm::Attribute::NoInline);
+
+        llvm::BasicBlock *bb = llvm::BasicBlock::Create(*ctx, "entry", wrapper);
+        llvm::IRBuilder<> B(bb);
+
+        /* Increment active counter (volatile so optimizer never eliminates inc/dec). */
+        llvm::Value *a0 = B.CreateLoad(i64Ty, activePtrConst, /*isVolatile=*/true);
+        llvm::Value *a1 = B.CreateAdd(a0, one64);
+        B.CreateStore(a1, activePtrConst, /*isVolatile=*/true);
+
+        /* Increment per-entry hit counter. */
+        llvm::Constant *hitsPtrConst = llvm::ConstantExpr::getIntToPtr(
+            llvm::ConstantInt::get(i64Ty, reinterpret_cast<uintptr_t>(&counters->hits[k])),
+            ptrTy);
+        llvm::Value *h0 = B.CreateLoad(i64Ty, hitsPtrConst, /*isVolatile=*/false);
+        llvm::Value *h1 = B.CreateAdd(h0, one64);
+        B.CreateStore(h1, hitsPtrConst, /*isVolatile=*/false);
+
+        /* Call user function (non-tail so active decrement runs on return). */
+        llvm::SmallVector<llvm::Value *, 5> args;
+        for (llvm::Argument &arg : wrapper->args()) {
+            args.push_back(&arg);
+        }
+        llvm::CallInst *res = B.CreateCall(userFn, args);
+        res->setTailCallKind(llvm::CallInst::TCK_None);
+
+        /* Decrement active counter. */
+        llvm::Value *a2 = B.CreateLoad(i64Ty, activePtrConst, /*isVolatile=*/true);
+        llvm::Value *a3 = B.CreateSub(a2, one64);
+        B.CreateStore(a3, activePtrConst, /*isVolatile=*/true);
+
+        B.CreateRet(res);
+
+        if (emitE0) {
+            std::string e0Name = "__u" + std::to_string(unitId) + "_e0_" + std::to_string(k);
+            e0WrapperNames.push_back(e0Name);
+
+            llvm::Function *e0Fn = llvm::Function::Create(
+                e0FnTy, llvm::GlobalValue::ExternalLinkage, e0Name, M.get());
+            e0Fn->setCallingConv(e0CC);
+            e0Fn->addFnAttr(llvm::Attribute::NoUnwind);
+
+            llvm::BasicBlock *e0bb = llvm::BasicBlock::Create(*ctx, "entry", e0Fn);
+            llvm::IRBuilder<> EB(e0bb);
+            /* args: (%vm, %ip, %sp, %fp, %tos, %method)
+             * tail call @llvmir_aot_exec_e0(%vm, @__u<N>_entry_<k>, %sp, %fp, 0, %method) */
+            llvm::Value *vmArg     = e0Fn->getArg(0);
+            llvm::Value *spArg     = e0Fn->getArg(2);
+            llvm::Value *fpArg     = e0Fn->getArg(3);
+            llvm::Value *methodArg = e0Fn->getArg(5);
+
+            llvm::CallInst *tc = EB.CreateCall(
+                execE0Decl, {vmArg, wrapper, spArg, fpArg, zero64, methodArg});
+            tc->setCallingConv(e0CC);
+            tc->setTailCallKind(llvm::CallInst::TCK_MustTail);
+            EB.CreateRet(tc);
+        }
+    }
+
+    /* 7. Verify module after wrapper injection. */
+    {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            return failWith(PrimErrGenericFailure,
+                            "post-wrapper IR verification failed: " + verStr);
+        }
+    }
+
+    /* 8. Run New Pass Manager optimization pipeline at requested optLevel. */
+    if (!runOptimizationPasses(*M, static_cast<int>(optLevel), errMsg)) {
+        return failWith(PrimErrGenericFailure, errMsg);
+    }
+
+    if (g_verify_each) {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            return failWith(PrimErrGenericFailure,
+                            "post-opt IR verification failed: " + verStr);
+        }
+    }
+
+    /* 9. Add module to LLJIT with fresh ResourceTracker & eagerly materialize. */
+    llvm::orc::ResourceTrackerSP rt = g_jit->getMainJITDylib().createResourceTracker();
+    if (llvm::Error err = g_jit->addIRModule(
+            rt, llvm::orc::ThreadSafeModule(std::move(M), std::move(ctx)))) {
+        llvm::consumeError(rt->remove());
+        return failWith(PrimErrGenericFailure,
+                        "LLJIT::addIRModule failed: " + llvm::toString(std::move(err)));
+    }
+
+    for (size_t k = 0; k < entries.size(); k++) {
+        auto addrExp = g_jit->lookup(wrapperNames[k]);
+        if (!addrExp) {
+            llvm::consumeError(rt->remove());
+            return failWith(PrimErrGenericFailure,
+                            "LLJIT::lookup('" + wrapperNames[k] + "') failed: " +
+                            llvm::toString(addrExp.takeError()));
+        }
+        entries[k].fn_ptr = addrExp->toPtr<void *>();
+
+        if (emitE0) {
+            auto e0Exp = g_jit->lookup(e0WrapperNames[k]);
+            if (!e0Exp) {
+                llvm::consumeError(rt->remove());
+                return failWith(PrimErrGenericFailure,
+                                "LLJIT::lookup('" + e0WrapperNames[k] + "') failed: " +
+                                llvm::toString(e0Exp.takeError()));
+            }
+            entries[k].e0_ptr = e0Exp->toPtr<void *>();
+        }
+    }
+
+    /* 10. Allocate a UnitRecord slot and return its packed SmallInteger handle. */
+    uint32_t unitIdx = static_cast<uint32_t>(g_units.size());
+    for (uint32_t i = 0; i < g_units.size(); i++) {
+        if (!g_units[i].in_use) {
+            unitIdx = i;
+            break;
+        }
+    }
+    if (unitIdx == g_units.size()) {
+        if (g_units.size() >= 0xFFFFFFU) {
+            llvm::consumeError(rt->remove());
+            return failWith(PrimErrNoMemory, "unit handle table exhausted");
+        }
+        g_units.emplace_back();
+    }
+
+    UnitRecord &rec = g_units[unitIdx];
+    rec.in_use = true;
+    rec.retired = false;
+    rec.reclaimed = false;
+    rec.gen = nextGen(rec.gen);
+    rec.unit_id = unitId;
+    rec.live_slot_count = 0U;
+    rec.name = std::move(unitName);
+    rec.rt = std::move(rt);
+    rec.counters = std::move(counters);
+    rec.entries = std::move(entries);
+
+    g_last_error.clear();
+    int64_t handle = packHandle(g_session_id, rec.gen, unitIdx, HANDLE_UNIT);
+    return interpreterProxy->methodReturnInteger(static_cast<sqInt>(handle));
+}
+
+} // anonymous namespace
+
+
+/* =========================================================================
+ * Pharo VM Plugin Lifecycle Entry Points
+ * ========================================================================= */
+
+ORC_EXPORT(const char *)
+getModuleName(void) {
+    return kModuleName;
+}
+
+ORC_EXPORT(sqInt)
+setInterpreter(struct VirtualMachine *anInterpreter) {
+    try {
+        interpreterProxy = anInterpreter;
+        return interpreterProxy->majorVersion() == VM_PROXY_MAJOR
+            && interpreterProxy->minorVersion() >= VM_PROXY_MINOR;
+    } catch (...) {
+        return 0;
+    }
+}
+
+ORC_EXPORT(sqInt)
+initialiseModule(void) {
+    try {
+        g_last_error.clear();
+        g_vm_iface = nullptr;
+        std::memset(&g_layout, 0, sizeof(g_layout));
+
+        /* Dynamic lookup so plugin has zero hard link dependency on libPharoVMCore
+         * and fails cleanly when loaded on a non-AOT VM. */
+        auto getIface = reinterpret_cast<GetVMInterfaceFn>(
+            dlsym(RTLD_DEFAULT, "llvmir_orc_vm_interface"));
+        if (!getIface) {
+            g_last_error = "llvmir_orc_vm_interface not found (VM built without LLVM_IR_AOT)";
+            return 0;
+        }
+
+        const LLVMIRVMOrcInterface *iface = getIface(LLVMIR_ORC_ABI_VERSION);
+        if (!iface || iface->abi_version != LLVMIR_ORC_ABI_VERSION) {
+            g_last_error = "llvmir_orc_vm_interface ABI version mismatch";
+            return 0;
+        }
+
+        LLVMIRVMLayoutInfo layout = {};
+        iface->get_layout(&layout);
+        if (layout.abi_version != LLVMIR_ORC_ABI_VERSION || layout.has_aot == 0U) {
+            g_last_error = "VM AOT layout unavailable or ABI mismatch";
+            return 0;
+        }
+
+        g_vm_iface = iface;
+        g_layout = layout;
+
+        if (!g_fatal_handler_installed) {
+            llvm::install_fatal_error_handler(orcFatalErrorHandler, nullptr);
+            g_fatal_handler_installed = true;
+        }
+
+        if (!g_llvm_targets_initialized) {
+            llvm::InitializeNativeTarget();
+            llvm::InitializeNativeTargetAsmPrinter();
+            llvm::InitializeNativeTargetAsmParser();
+            g_llvm_targets_initialized = true;
+        }
+
+        initHostInfo();
+
+        /* Non-zero 14-bit session ID mixed from 32-bit random/pid/time/counter
+         * so handles from saved snapshots or prior sessions fail cleanly. */
+        uint16_t prevSession = g_session_id;
+        uint32_t rnd = 0U;
+        try {
+            std::random_device rd;
+            rnd = rd();
+        } catch (...) {
+            rnd = 0x9E3779B9U;
+        }
+        uint32_t mix = rnd
+                     ^ static_cast<uint32_t>(std::time(nullptr))
+                     ^ (static_cast<uint32_t>(getpid()) << 5)
+                     ^ (static_cast<uint32_t>(++g_session_counter) * 2654435761U);
+        g_session_id = static_cast<uint16_t>((mix ^ (mix >> 14) ^ (mix >> 28)) & 0x3FFFU);
+        if (g_session_id == 0U || g_session_id == prevSession) {
+            g_session_id = static_cast<uint16_t>((prevSession + 1U) & 0x3FFFU);
+            if (g_session_id == 0U) {
+                g_session_id = 1U;
+            }
+        }
+
+        const char *env = std::getenv("PHARO_LLVM_ORC");
+        g_enabled = (env != nullptr && std::strcmp(env, "1") == 0);
+        g_verify_each = false;
+        g_dump_obj = false;
+
+        return 1;
+    } catch (const std::exception &ex) {
+        try {
+            g_last_error = (ex.what() && *ex.what()) ? ex.what() : "exception in initialiseModule";
+        } catch (...) {
+        }
+    } catch (...) {
+        try {
+            g_last_error = "Unhandled C++ exception in initialiseModule";
+        } catch (...) {
+        }
+    }
+    if (g_fatal_handler_installed) {
+        llvm::remove_fatal_error_handler();
+        g_fatal_handler_installed = false;
+    }
+    g_vm_iface = nullptr;
+    return 0;
+}
+
+ORC_EXPORT(sqInt)
+shutdownModule(void) {
+    try {
+        if (g_vm_iface) {
+            for (UnitRecord &u : g_units) {
+                if (u.in_use && !u.retired) {
+                    g_vm_iface->retire_unit(u.unit_id);
+                    u.live_slot_count = 0U;
+                    u.retired = true;
+                    u.gen = nextGen(u.gen);
+                }
+            }
+        }
+        tryReclaimRetired();
+
+        bool anyPending = false;
+        for (const UnitRecord &u : g_units) {
+            if (u.in_use) {
+                anyPending = true;
+                break;
+            }
+        }
+        if (!anyPending && !g_llvm_poisoned) {
+            g_jit.reset();
+            g_jtmb.reset();
+            g_units.clear();
+            g_allowed_extern_syms.clear();
+        }
+        g_slot_handles.clear();
+        g_raw_slot_to_entry.clear();
+        g_enabled = false;
+    } catch (const std::exception &ex) {
+        try {
+            g_last_error = (ex.what() && *ex.what()) ? ex.what() : "exception in shutdownModule";
+        } catch (...) {
+        }
+    } catch (...) {
+        try {
+            g_last_error = "Unhandled C++ exception in shutdownModule";
+        } catch (...) {
+        }
+    }
+    if (g_fatal_handler_installed) {
+        llvm::remove_fatal_error_handler();
+        g_fatal_handler_installed = false;
+    }
+    g_vm_iface = nullptr;
+    return 1;
+}
+
+
+/* =========================================================================
+ * 14 Named Primitives
+ * ========================================================================= */
+
+/* 1. primitiveInfo (0 args) -> #(abiVersion llvmVersion hostTriple hostCpu hostFeatures enabledBool) */
+ORC_EXPORT(sqInt)
+primitiveInfo(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        tryReclaimRetired();
+
+        sqInt arr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 6);
+        if (!arr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(
+            0, arr, interpreterProxy->integerObjectOf(LLVMIR_ORC_ABI_VERSION));
+        interpreterProxy->storePointerofObjectwithValue(
+            5, arr, g_enabled ? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt llvmVer = makeByteString(LLVMORC_LLVM_VERSION, std::strlen(LLVMORC_LLVM_VERSION));
+        arr = interpreterProxy->popRemappableOop();
+        if (!llvmVer) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(1, arr, llvmVer);
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt triple = makeByteString(g_host_triple);
+        arr = interpreterProxy->popRemappableOop();
+        if (!triple) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(2, arr, triple);
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt cpu = makeByteString(g_host_cpu);
+        arr = interpreterProxy->popRemappableOop();
+        if (!cpu) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(3, arr, cpu);
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt features = makeByteString(g_host_features_str);
+        arr = interpreterProxy->popRemappableOop();
+        if (!features) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(4, arr, features);
+
+        return interpreterProxy->methodReturnValue(arr);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveInfo);
+
+/* 2. primitiveVMLayout (0 args) -> #(layoutIntsArray symbolNamesArray) */
+ORC_EXPORT(sqInt)
+primitiveVMLayout(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+        tryReclaimRetired();
+
+        g_vm_iface->get_layout(&g_layout);
+
+        const uint64_t fields[33] = {
+            g_layout.abi_version,
+            g_layout.ptr_size,
+            g_layout.has_jit,
+            g_layout.has_aot,
+            g_layout.layout_hash,
+            g_layout.hot_state_size,
+            g_layout.aot_entry_size,
+            g_layout.aot_slot_size,
+            g_layout.off_stackLimitPtr,
+            g_layout.off_nilObj,
+            g_layout.off_falseObj,
+            g_layout.off_trueObj,
+            g_layout.off_methodCache,
+            g_layout.off_classTableFirstPage,
+            g_layout.off_out_ip,
+            g_layout.off_out_sp,
+            g_layout.off_out_fp,
+            g_layout.off_out_method,
+            g_layout.off_out_tos,
+            g_layout.off_aotOutEntry,
+            g_layout.off_aotEpochPtr,
+            g_layout.off_aotOutPc,
+            g_layout.off_aotArrayClassIdx,
+            g_layout.off_aotByteArrayClassIdx,
+            g_layout.off_aotByteStringClassIdx,
+            g_layout.off_aotFloat32ArrayClassIdx,
+            g_layout.off_aotFloat64ArrayClassIdx,
+            g_layout.off_aotWordArrayClassIdx,
+            g_layout.off_aotFastFlagsPtr,
+            g_layout.off_aotSelFlagsPtr,
+            g_layout.off_aotInt32ArrayClassIdx,
+            g_layout.aot_bailout_sentinel,
+            g_layout.aot_max_depth
+        };
+
+        sqInt outer = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 2);
+        if (!outer) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        interpreterProxy->pushRemappableOop(outer);
+        sqInt layoutArr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 33);
+        outer = interpreterProxy->popRemappableOop();
+        if (!layoutArr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(0, outer, layoutArr);
+
+        interpreterProxy->pushRemappableOop(outer);
+        sqInt symArr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), static_cast<sqInt>(g_vm_iface->num_symbols));
+        outer = interpreterProxy->popRemappableOop();
+        if (!symArr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(1, outer, symArr);
+
+        for (sqInt i = 0; i < 33; i++) {
+            interpreterProxy->pushRemappableOop(outer);
+            sqInt v = makeUInt64(fields[i]);
+            outer = interpreterProxy->popRemappableOop();
+            if (!v) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            layoutArr = interpreterProxy->fetchPointerofObject(0, outer);
+            interpreterProxy->storePointerofObjectwithValue(i, layoutArr, v);
+        }
+
+        for (uint32_t i = 0; i < g_vm_iface->num_symbols; i++) {
+            const char *sname = g_vm_iface->symbols[i].name ? g_vm_iface->symbols[i].name : "";
+            interpreterProxy->pushRemappableOop(outer);
+            sqInt s = makeByteString(sname, std::strlen(sname));
+            outer = interpreterProxy->popRemappableOop();
+            if (!s) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            symArr = interpreterProxy->fetchPointerofObject(1, outer);
+            interpreterProxy->storePointerofObjectwithValue(static_cast<sqInt>(i), symArr, s);
+        }
+
+        return interpreterProxy->methodReturnValue(outer);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveVMLayout);
+
+/* 3. primitiveEnable (1 arg: bool) -> bool */
+ORC_EXPORT(sqInt)
+primitiveEnable(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        tryReclaimRetired();
+
+        sqInt arg = interpreterProxy->stackValue(0);
+        if (arg != interpreterProxy->trueObject() && arg != interpreterProxy->falseObject()) {
+            return failWith(PrimErrBadArgument, "primitiveEnable expects a Boolean");
+        }
+        bool wantEnable = (arg == interpreterProxy->trueObject());
+        if (wantEnable && g_llvm_poisoned) {
+            return failWith(PrimErrUnsupported,
+                            "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM");
+        }
+        g_enabled = wantEnable;
+        return interpreterProxy->methodReturnBool(g_enabled ? 1 : 0);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveEnable);
+
+/* 4. primitiveCompile (3 args: irString, nameString, optLevel) -> unitHandle */
+ORC_EXPORT(sqInt)
+primitiveCompile(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        return compileModuleImpl(/*isBitcode=*/false);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveCompile);
+
+/* 5. primitiveCompileBitcode (3 args: bcBytes, nameString, optLevel) -> unitHandle */
+ORC_EXPORT(sqInt)
+primitiveCompileBitcode(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        return compileModuleImpl(/*isBitcode=*/true);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveCompileBitcode);
+
+/* 6. primitiveLastError (0 args) -> ByteString */
+ORC_EXPORT(sqInt)
+primitiveLastError(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        sqInt str = makeByteString(g_last_error);
+        if (!str) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        return interpreterProxy->methodReturnValue(str);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveLastError);
+
+/* 7. primitiveRegister (4 args: unitHandle, entryIdx, aCompiledMethod, flags) -> slotHandle */
+ORC_EXPORT(sqInt)
+primitiveRegister(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        tryReclaimRetired();
+
+        if (interpreterProxy->methodArgumentCount() != 4) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+        if (!g_enabled) {
+            return failWith(PrimErrNoModification,
+                            "LLVMOrcPlugin disabled (call primitiveEnable: true or set PHARO_LLVM_ORC=1)");
+        }
+
+        sqInt unitHandleOop = interpreterProxy->stackValue(3);
+        sqInt entryIdxOop   = interpreterProxy->stackValue(2);
+        sqInt methodOop     = interpreterProxy->stackValue(1);
+        sqInt flagsOop      = interpreterProxy->stackValue(0);
+
+        if (!interpreterProxy->isIntegerObject(unitHandleOop)
+         || !interpreterProxy->isIntegerObject(entryIdxOop)
+         || !interpreterProxy->isIntegerObject(flagsOop)
+         || interpreterProxy->isImmediate(methodOop)) {
+            return failWith(PrimErrBadArgument, "invalid arguments to primitiveRegister");
+        }
+
+        uint32_t unitIdx = 0;
+        uint16_t unitGen = 0;
+        if (!unpackHandle(static_cast<int64_t>(interpreterProxy->integerValueOf(unitHandleOop)),
+                          HANDLE_UNIT, unitIdx, unitGen)) {
+            return failWithCurrent(PrimErrBadArgument);
+        }
+        if (unitIdx >= g_units.size()
+         || !g_units[unitIdx].in_use
+         || g_units[unitIdx].retired
+         || g_units[unitIdx].gen != unitGen) {
+            return failWith(PrimErrBadArgument, "invalid or retired unit handle");
+        }
+
+        UnitRecord &unit = g_units[unitIdx];
+        sqInt entryIdx = interpreterProxy->integerValueOf(entryIdxOop);
+        if (entryIdx < 0 || static_cast<size_t>(entryIdx) >= unit.entries.size()) {
+            return failWith(PrimErrBadIndex, "entryIdx out of bounds for unit");
+        }
+        sqInt flagsVal = interpreterProxy->integerValueOf(flagsOop);
+        if (flagsVal < 0 || static_cast<uint64_t>(flagsVal) > 0xFFFFFFFFULL) {
+            return failWith(PrimErrBadArgument, "flags must be a non-negative 32-bit integer");
+        }
+
+        const UnitEntry &entry = unit.entries[static_cast<size_t>(entryIdx)];
+
+        LLVMIRAotMethodKey key = {};
+        int keyOk = g_vm_iface->compute_method_key(static_cast<uintptr_t>(methodOop), &key);
+        if (!keyOk) {
+            return failWith(PrimErrBadArgument,
+                            "compute_method_key failed (argument is not a valid CompiledMethod)");
+        }
+
+        if (key.header_oop != entry.header_oop
+         || key.hash != entry.hash
+         || key.bc_len != entry.bc_len) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "method key mismatch for '%s': expected (hdr=0x%016llx hash=0x%016llx len=%u) "
+                          "got (hdr=0x%016llx hash=0x%016llx len=%u)",
+                          entry.fn_name.c_str(),
+                          static_cast<unsigned long long>(entry.header_oop),
+                          static_cast<unsigned long long>(entry.hash),
+                          entry.bc_len,
+                          static_cast<unsigned long long>(key.header_oop),
+                          static_cast<unsigned long long>(key.hash),
+                          key.bc_len);
+            return failWith(PrimErrBadArgument, buf);
+        }
+
+        int32_t displacedSlot = -1;
+        int32_t rawSlot = g_vm_iface->register_entry(
+            static_cast<uintptr_t>(methodOop),
+            static_cast<uint32_t>(flagsVal),
+            entry.fn_ptr,
+            entry.e0_ptr,
+            unit.unit_id,
+            &displacedSlot);
+        if (rawSlot < 0) {
+            if (rawSlot == LLVMIR_ORC_ERR_SLOTS_EXHAUSTED) {
+                return failWith(PrimErrNoMemory,
+                                "VM AOT slot table exhausted (all 65536 slots in use)");
+            }
+            if (rawSlot == LLVMIR_ORC_ERR_OOM) {
+                return failWith(PrimErrNoMemory, "VM register_entry out of memory");
+            }
+            return failWith(PrimErrGenericFailure,
+                            "VM register_entry failed (rc=" + std::to_string(rawSlot) + ")");
+        }
+
+        /* M1: Invalidate displaced LIVE slot handle & decrement old unit's live count. */
+        bool displacedSameUnit = false;
+        bool needReclaim = false;
+        if (displacedSlot >= 0) {
+            auto it = g_raw_slot_to_entry.find(displacedSlot);
+            if (it != g_raw_slot_to_entry.end()) {
+                RawSlotEntryRef oldRef = it->second;
+                g_raw_slot_to_entry.erase(it);
+                if (oldRef.slot_handle_idx < g_slot_handles.size()) {
+                    SlotHandleRecord &oldRec = g_slot_handles[oldRef.slot_handle_idx];
+                    if (oldRec.in_use && oldRec.raw_slot == displacedSlot) {
+                        oldRec.in_use = false;
+                        oldRec.raw_slot = -1;
+                        oldRec.gen = nextGen(oldRec.gen);
+                    }
+                }
+                if (oldRef.unit_idx < g_units.size()) {
+                    UnitRecord &oldUnit = g_units[oldRef.unit_idx];
+                    if (oldUnit.in_use && oldUnit.unit_id == oldRef.unit_id) {
+                        if (oldUnit.live_slot_count > 0U) {
+                            oldUnit.live_slot_count--;
+                        }
+                        if (oldRef.unit_idx == unitIdx) {
+                            displacedSameUnit = true;
+                        } else if (!oldUnit.retired && oldUnit.live_slot_count == 0U) {
+                            oldUnit.retired = true;
+                            oldUnit.gen = nextGen(oldUnit.gen);
+                            needReclaim = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        uint32_t slotHIdx = static_cast<uint32_t>(g_slot_handles.size());
+        for (uint32_t i = 0; i < g_slot_handles.size(); i++) {
+            if (!g_slot_handles[i].in_use) {
+                slotHIdx = i;
+                break;
+            }
+        }
+        if (slotHIdx == g_slot_handles.size()) {
+            if (g_slot_handles.size() >= 0xFFFFFFU) {
+                g_vm_iface->retire_slot(rawSlot);
+                if (displacedSameUnit && !unit.retired && unit.live_slot_count == 0U) {
+                    unit.retired = true;
+                    unit.gen = nextGen(unit.gen);
+                    needReclaim = true;
+                }
+                if (needReclaim) {
+                    tryReclaimRetired();
+                }
+                return failWith(PrimErrNoMemory, "slot handle table exhausted");
+            }
+            g_slot_handles.emplace_back();
+        }
+
+        SlotHandleRecord &srec = g_slot_handles[slotHIdx];
+        srec.in_use = true;
+        srec.gen = nextGen(srec.gen);
+        srec.raw_slot = rawSlot;
+        srec.unit_idx = unitIdx;
+        srec.unit_id = unit.unit_id;
+        srec.entry_idx = static_cast<uint32_t>(entryIdx);
+
+        g_raw_slot_to_entry[rawSlot] = RawSlotEntryRef{
+            unitIdx, unit.unit_id, static_cast<uint32_t>(entryIdx), slotHIdx
+        };
+        unit.live_slot_count++;
+
+        if (needReclaim) {
+            tryReclaimRetired();
+        }
+
+        g_last_error.clear();
+        int64_t handle = packHandle(g_session_id, srec.gen, slotHIdx, HANDLE_SLOT);
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(handle));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveRegister);
+
+/* 8. primitiveRetireSlot (1 arg: slotHandle) -> bool */
+ORC_EXPORT(sqInt)
+primitiveRetireSlot(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+
+        sqInt hOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(hOop)) {
+            return failWith(PrimErrBadArgument, "slotHandle must be a SmallInteger");
+        }
+
+        uint32_t slotHIdx = 0;
+        uint16_t slotGen = 0;
+        if (!unpackHandle(static_cast<int64_t>(interpreterProxy->integerValueOf(hOop)),
+                          HANDLE_SLOT, slotHIdx, slotGen)) {
+            return failWithCurrent(PrimErrBadArgument);
+        }
+        if (slotHIdx >= g_slot_handles.size()) {
+            return failWith(PrimErrBadArgument, "slot handle index out of range");
+        }
+        SlotHandleRecord &srec = g_slot_handles[slotHIdx];
+        if (!srec.in_use || srec.gen != slotGen) {
+            return failWith(PrimErrBadArgument, "stale or already retired slot handle");
+        }
+
+        int32_t rawSlot = srec.raw_slot;
+        uint32_t unitIdx = srec.unit_idx;
+        uint32_t unitId = srec.unit_id;
+
+        int rc = g_vm_iface->retire_slot(rawSlot);
+        if (rc == LLVMIR_ORC_ERR_STATIC_SLOT) {
+            return failWith(PrimErrBadArgument, "Cannot retire static AOT slot");
+        }
+        if (rc < 0) {
+            return failWith(PrimErrBadArgument,
+                            "VM retire_slot failed (rc=" + std::to_string(rc) + ")");
+        }
+
+        /* M2 + M3: rc == 1 (newly retired) or rc == 0 (already retired):
+         * invalidate handle, decrement unit live count, auto-retire unit at 0. */
+        g_raw_slot_to_entry.erase(rawSlot);
+        srec.in_use = false;
+        srec.raw_slot = -1;
+        srec.gen = nextGen(srec.gen);
+
+        if (unitIdx < g_units.size()) {
+            UnitRecord &unit = g_units[unitIdx];
+            if (unit.in_use && unit.unit_id == unitId) {
+                if (unit.live_slot_count > 0U) {
+                    unit.live_slot_count--;
+                }
+                if (!unit.retired && unit.live_slot_count == 0U) {
+                    unit.retired = true;
+                    unit.gen = nextGen(unit.gen);
+                }
+            }
+        }
+
+        tryReclaimRetired();
+        g_last_error.clear();
+        return interpreterProxy->methodReturnBool(rc == 1 ? 1 : 0);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveRetireSlot);
+
+/* 9. primitiveRetireUnit (1 arg: unitHandle) -> SmallInteger (count of slots retired) */
+ORC_EXPORT(sqInt)
+primitiveRetireUnit(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+
+        sqInt hOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(hOop)) {
+            return failWith(PrimErrBadArgument, "unitHandle must be a SmallInteger");
+        }
+
+        uint32_t unitIdx = 0;
+        uint16_t unitGen = 0;
+        if (!unpackHandle(static_cast<int64_t>(interpreterProxy->integerValueOf(hOop)),
+                          HANDLE_UNIT, unitIdx, unitGen)) {
+            return failWithCurrent(PrimErrBadArgument);
+        }
+        if (unitIdx >= g_units.size()) {
+            return failWith(PrimErrBadArgument, "unit handle index out of range");
+        }
+        UnitRecord &unit = g_units[unitIdx];
+        if (!unit.in_use || unit.retired || unit.gen != unitGen) {
+            return failWith(PrimErrBadArgument, "invalid, stale, or already retired unit handle");
+        }
+
+        uint32_t unitId = unit.unit_id;
+        int32_t retiredSlots = g_vm_iface->retire_unit(unitId);
+        if (retiredSlots < 0) {
+            return failWith(PrimErrGenericFailure,
+                            "VM retire_unit failed (rc=" + std::to_string(retiredSlots) + ")");
+        }
+
+        for (SlotHandleRecord &srec : g_slot_handles) {
+            if (srec.in_use && srec.unit_id == unitId) {
+                g_raw_slot_to_entry.erase(srec.raw_slot);
+                srec.in_use = false;
+                srec.raw_slot = -1;
+                srec.gen = nextGen(srec.gen);
+            }
+        }
+
+        unit.live_slot_count = 0U;
+        unit.retired = true;
+        unit.gen = nextGen(unit.gen);
+
+        tryReclaimRetired();
+
+        g_last_error.clear();
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(retiredSlots));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveRetireUnit);
+
+/* 10. primitiveReclaim (0 args) -> SmallInteger (count of retired units freed) */
+ORC_EXPORT(sqInt)
+primitiveReclaim(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        uint32_t freed = tryReclaimRetired();
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(freed));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveReclaim);
+
+/* 11. primitiveSlotFor (1 arg: aCompiledMethod) -> SmallInteger raw slot index or nil */
+ORC_EXPORT(sqInt)
+primitiveSlotFor(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+
+        sqInt methodOop = interpreterProxy->stackValue(0);
+        if (interpreterProxy->isImmediate(methodOop)) {
+            return interpreterProxy->methodReturnValue(interpreterProxy->nilObject());
+        }
+        int32_t slot = g_vm_iface->slot_for_method(static_cast<uintptr_t>(methodOop));
+        if (slot < 0) {
+            return interpreterProxy->methodReturnValue(interpreterProxy->nilObject());
+        }
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(slot));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveSlotFor);
+
+/* 12. primitiveSlotStats (1 arg: slotHandleOrRawIndex) ->
+ *     #(state unitId flags bcLen hits hashHex headerHex) */
+ORC_EXPORT(sqInt)
+primitiveSlotStats(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+
+        sqInt argOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(argOop)) {
+            return failWith(PrimErrBadArgument, "slot handle or raw index must be a SmallInteger");
+        }
+        int64_t val = static_cast<int64_t>(interpreterProxy->integerValueOf(argOop));
+        if (val < 0) {
+            return failWith(PrimErrBadArgument, "slot index must be non-negative");
+        }
+
+        int32_t rawSlot = -1;
+        if ((static_cast<uint64_t>(val) >> 44) != 0ULL) {
+            /* Packed handle. */
+            uint32_t slotHIdx = 0;
+            uint16_t slotGen = 0;
+            if (!unpackHandle(val, HANDLE_SLOT, slotHIdx, slotGen)) {
+                return failWithCurrent(PrimErrBadArgument);
+            }
+            if (slotHIdx >= g_slot_handles.size()
+             || !g_slot_handles[slotHIdx].in_use
+             || g_slot_handles[slotHIdx].gen != slotGen) {
+                return failWith(PrimErrBadArgument, "invalid or retired slot handle");
+            }
+            rawSlot = g_slot_handles[slotHIdx].raw_slot;
+        } else {
+            if (val > 0x7FFFFFFFLL) {
+                return failWith(PrimErrBadIndex, "raw slot index out of range");
+            }
+            rawSlot = static_cast<int32_t>(val);
+        }
+
+        LLVMIRAotSlotStats st = {};
+        int ok = g_vm_iface->slot_stats(rawSlot, &st);
+        if (!ok) {
+            return failWith(PrimErrBadIndex,
+                            "slot_stats failed for slot " + std::to_string(rawSlot));
+        }
+
+        uint64_t hits = st.hits;
+        if (st.state == LLVMIR_AOT_SLOT_LIVE) {
+            auto it = g_raw_slot_to_entry.find(rawSlot);
+            if (it != g_raw_slot_to_entry.end()) {
+                const RawSlotEntryRef &ref = it->second;
+                if (ref.unit_idx < g_units.size()) {
+                    const UnitRecord &u = g_units[ref.unit_idx];
+                    if (u.in_use && u.unit_id == st.unit_id && u.counters
+                     && ref.entry_idx < u.counters->num_entries) {
+                        hits = std::max(hits, u.counters->hits[ref.entry_idx]);
+                    }
+                }
+            }
+        }
+
+        sqInt arr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 7);
+        if (!arr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        interpreterProxy->storePointerofObjectwithValue(
+            0, arr, interpreterProxy->integerObjectOf(static_cast<sqInt>(st.state)));
+        interpreterProxy->storePointerofObjectwithValue(
+            1, arr, interpreterProxy->integerObjectOf(static_cast<sqInt>(st.unit_id)));
+        interpreterProxy->storePointerofObjectwithValue(
+            2, arr, interpreterProxy->integerObjectOf(static_cast<sqInt>(st.flags)));
+        interpreterProxy->storePointerofObjectwithValue(
+            3, arr, interpreterProxy->integerObjectOf(static_cast<sqInt>(st.bc_len)));
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt hitsOop = makeUInt64(hits);
+        arr = interpreterProxy->popRemappableOop();
+        if (!hitsOop) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(4, arr, hitsOop);
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt hashHex = makeHex64String(st.hash);
+        arr = interpreterProxy->popRemappableOop();
+        if (!hashHex) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(5, arr, hashHex);
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt headerHex = makeHex64String(st.header_oop);
+        arr = interpreterProxy->popRemappableOop();
+        if (!headerHex) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(6, arr, headerHex);
+
+        return interpreterProxy->methodReturnValue(arr);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveSlotStats);
+
+/* 13. primitiveRegistryStats (0 args) ->
+ *     #(staticCount liveCount retiredCount totalSlots htabSize maxBcLen
+ *       aotEpoch totalMatches activeUnits retiredPendingUnits) */
+ORC_EXPORT(sqInt)
+primitiveRegistryStats(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+
+        LLVMIRAotRegistryStats rs = {};
+        g_vm_iface->registry_stats(&rs);
+
+        uint64_t activeUnits = 0;
+        uint64_t retiredPendingUnits = 0;
+        for (const UnitRecord &u : g_units) {
+            if (!u.in_use) continue;
+            if (u.retired) {
+                if (!u.reclaimed) retiredPendingUnits++;
+            } else {
+                activeUnits++;
+            }
+        }
+
+        const uint64_t vals[10] = {
+            rs.static_count,
+            rs.live_count,
+            rs.retired_count,
+            rs.total_slots,
+            rs.htab_size,
+            rs.max_bclen,
+            rs.aot_epoch,
+            rs.total_matches,
+            activeUnits,
+            retiredPendingUnits
+        };
+
+        sqInt arr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 10);
+        if (!arr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        for (sqInt i = 0; i < 10; i++) {
+            interpreterProxy->pushRemappableOop(arr);
+            sqInt v = makeUInt64(vals[i]);
+            arr = interpreterProxy->popRemappableOop();
+            if (!v) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(i, arr, v);
+        }
+        return interpreterProxy->methodReturnValue(arr);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveRegistryStats);
+
+/* 14. primitiveSetOption (2 args: keyString, value) -> bool */
+ORC_EXPORT(sqInt)
+primitiveSetOption(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 2) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface) {
+            return failWith(PrimErrUnsupported, "VM ORC interface not available");
+        }
+        tryReclaimRetired();
+
+        sqInt keyOop = interpreterProxy->stackValue(1);
+        sqInt valOop = interpreterProxy->stackValue(0);
+
+        std::string key;
+        if (!extractBytes(keyOop, key)) {
+            return failWith(PrimErrBadArgument, "option key must be a String");
+        }
+
+        int64_t val = 0;
+        if (valOop == interpreterProxy->trueObject()) {
+            val = 1;
+        } else if (valOop == interpreterProxy->falseObject()) {
+            val = 0;
+        } else if (interpreterProxy->isIntegerObject(valOop)) {
+            val = static_cast<int64_t>(interpreterProxy->integerValueOf(valOop));
+        } else {
+            return failWith(PrimErrBadArgument, "option value must be a Boolean or SmallInteger");
+        }
+
+        if (key == "forceBailEveryPc") {
+            int ok = g_vm_iface->set_option(LLVMIR_ORC_OPT_FORCE_BAIL_EVERY_PC, val);
+            if (!ok) {
+                return failWith(PrimErrGenericFailure,
+                                "VM set_option(forceBailEveryPc) failed");
+            }
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+        if (key == "verifyEach") {
+            g_verify_each = (val != 0);
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+        if (key == "dumpObj") {
+            g_dump_obj = (val != 0);
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+
+        return failWith(PrimErrBadArgument, "unknown option: " + key);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveSetOption);

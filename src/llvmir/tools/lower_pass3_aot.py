@@ -975,22 +975,22 @@ bail_push:
     ])
     if use_jit:
         # With Pass 2 JIT enabled, methodCache[+52] (hitCount) < -1 encodes:
-        #   bit 31 = 1 (AOT), bits[12..30] = Pass 2 tier-up countdown, bits[0..11] = aidx!
+        #   bit 31 = 1 (AOT), bits[24..30] = 7-bit Pass 2 tier-up countdown, bits[0..23] = 24-bit aidx!
         hc_v = ah.ld(out, tg, "i32", "%ent", 52, 4)
         ent_ptr_tu = ah.to_ptr(out, tg, "%ent", 0)
         out.extend([
             f"  %is_aot = icmp slt i32 {hc_v}, -1",
             "  br i1 %is_aot, label %chk_tu, label %exec_bail, !prof !0",
             "chk_tu:",
-            f"  %tu_cnt = and i32 {hc_v}, 2147479552",
+            f"  %tu_cnt = and i32 {hc_v}, 2130706432",
             "  %has_tu = icmp ne i32 %tu_cnt, 0",
             "  br i1 %has_tu, label %dec_tu, label %load_aot_tbl, !prof !1",
             "dec_tu:",
-            f"  %hc_new = sub i32 {hc_v}, 4096",
+            f"  %hc_new = sub i32 {hc_v}, 16777216",
         ])
         ah.st(out, tg, "i32", "%hc_new", "%ent", 52, 4)
         out.extend([
-            "  %tu_rem = and i32 %hc_new, 2147479552",
+            "  %tu_rem = and i32 %hc_new, 2130706432",
             "  %do_tu = icmp eq i32 %tu_rem, 0",
             "  br i1 %do_tu, label %call_tu, label %load_aot_tbl, !prof !1",
             "call_tu:",
@@ -998,9 +998,16 @@ bail_push:
             "  %tu_stay = icmp ne i32 %tu_rc, 0",
             "  br i1 %tu_stay, label %load_aot_tbl, label %bail, !prof !1",
             "load_aot_tbl:",
-            f"  %aidx = and i32 {hc_v}, 4095",
-            "  %aidx64 = zext i32 %aidx to i64",
-            "  %afn_p = getelementptr inbounds %struct.LLVMIRAotEntry, ptr @llvmir_aot_table, i64 %aidx64, i32 5",
+            f"  %aidx = and i32 {hc_v}, 16777215",
+            "  %achunk_i = lshr i32 %aidx, 8",
+            "  %achunk_i64 = zext i32 %achunk_i to i64",
+            "  %achunk_pp = getelementptr inbounds [256 x ptr], ptr @llvmir_aot_chunks, i64 0, i64 %achunk_i64",
+            "  %achunk = load ptr, ptr %achunk_pp, align 8",
+            "  %aslot_i = and i32 %aidx, 255",
+            "  %aslot_i64 = zext i32 %aslot_i to i64",
+            "  %aslot_off0 = shl nuw nsw i64 %aslot_i64, 6",
+            "  %aslot_off = add nuw nsw i64 %aslot_off0, 32",
+            "  %afn_p = getelementptr inbounds i8, ptr %achunk, i64 %aslot_off",
             "  %aot_fn = load ptr, ptr %afn_p, align 8",
             "  br label %push_aot_frame",
         ])
@@ -2133,15 +2140,15 @@ bail_push:
             f"  %is_aot0 = icmp slt i32 {hc0_v}, -1",
             "  br i1 %is_aot0, label %chk_tu0, label %slow, !prof !0",
             "chk_tu0:",
-            f"  %tu0_cnt = and i32 {hc0_v}, 2147479552",
+            f"  %tu0_cnt = and i32 {hc0_v}, 2130706432",
             "  %has_tu0 = icmp ne i32 %tu0_cnt, 0",
             "  br i1 %has_tu0, label %dec_tu0, label %ld_fn0, !prof !1",
             "dec_tu0:",
-            f"  %hc0_new = sub i32 {hc0_v}, 4096",
+            f"  %hc0_new = sub i32 {hc0_v}, 16777216",
         ])
         ah.st(out, tg0, "i32", "%hc0_new", e0_a, 52, 4)
         out.extend([
-            "  %tu0_rem = and i32 %hc0_new, 2147479552",
+            "  %tu0_rem = and i32 %hc0_new, 2130706432",
             "  %do_tu0 = icmp eq i32 %tu0_rem, 0",
             "  br i1 %do_tu0, label %call_tu0, label %ld_fn0, !prof !1",
             "call_tu0:",
@@ -2153,9 +2160,16 @@ bail_push:
             "tu0_bail:",
             f"  ret i64 {AOT_BAILOUT_SENTINEL}",
             "ld_fn0:",
-            f"  %aidx0 = and i32 {hc0_v}, 4095",
-            "  %aidx0_64 = zext i32 %aidx0 to i64",
-            "  %afn0_p = getelementptr inbounds %struct.LLVMIRAotEntry, ptr @llvmir_aot_table, i64 %aidx0_64, i32 5",
+            f"  %aidx0 = and i32 {hc0_v}, 16777215",
+            "  %achunk0_i = lshr i32 %aidx0, 8",
+            "  %achunk0_i64 = zext i32 %achunk0_i to i64",
+            "  %achunk0_pp = getelementptr inbounds [256 x ptr], ptr @llvmir_aot_chunks, i64 0, i64 %achunk0_i64",
+            "  %achunk0 = load ptr, ptr %achunk0_pp, align 8",
+            "  %aslot0_i = and i32 %aidx0, 255",
+            "  %aslot0_i64 = zext i32 %aslot0_i to i64",
+            "  %aslot0_off0 = shl nuw nsw i64 %aslot0_i64, 6",
+            "  %aslot0_off = add nuw nsw i64 %aslot0_off0, 32",
+            "  %afn0_p = getelementptr inbounds i8, ptr %achunk0, i64 %aslot0_off",
             "  %aot_fn0 = load ptr, ptr %afn0_p, align 8",
             "  br label %push_fast",
         ])
@@ -11381,6 +11395,7 @@ def generate_aot_ir(
         parts.append(
             f"declare i32 @llvmir_rt_aot_tierup_jit(ptr, ptr, ptr, ptr, i64, ptr, i32) cold noinline{nw}"
         )
+        parts.append("@llvmir_aot_chunks = external global [256 x ptr], align 8")
 
     parts.extend([
         f"declare void @llvmir_rt_generic(ptr, ptr, ptr, ptr, i64) cold noinline{nw}",
