@@ -3234,7 +3234,7 @@ llvmir_rt_context_ivar_leaf(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char
  * AOT loops (e.g. Integer>>benchmark, String>>findString:) hit bc_send_at / bc_send_at_put
  * 100% inline in SSA registers with zero C calls! */
 static inline void
-llvmir_aot_populate_at_cache(Oop rcvr, Oop sel, sqIntptr_t pf)
+llvmir_aot_populate_at_cache(Oop rcvr, Oop sel, sqIntptr_t pf, uint32_t lookup_class_tag)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     int is_put = 0, is_str = 0;
@@ -3251,8 +3251,9 @@ llvmir_aot_populate_at_cache(Oop rcvr, Oop sel, sqIntptr_t pf)
     }
     /* atCache is keyed solely by receiver oop and used exclusively by bytecodePrimAt (#at:)
      * and bytecodePrimAtPut (#at:put:). NEVER populate it from #basicAt:, #byteAt:, or any
-     * other selector that happens to bind to primitiveAt/primitiveAtPut, otherwise ByteStrings
-     * or subclasses overriding #at:/#at:put: would get poisoned! */
+     * other selector that happens to bind to primitiveAt/primitiveAtPut, or from a super send
+     * whose lookup_class_tag differs from rcvr's class index, otherwise ByteStrings or
+     * subclasses overriding #at:/#at:put: (e.g. ColorArray>>at: ^ super at: i) would get poisoned! */
     Oop ssel = (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop) + 8 + SpecialSelectors * 8));
     Oop expected_sel = *(Oop *)((char *)(uintptr_t)ssel + 8 + (size_t)(is_put ? 17U : 16U) * 16U);
     if (sel != expected_sel) return;
@@ -3260,7 +3261,7 @@ llvmir_aot_populate_at_cache(Oop rcvr, Oop sel, sqIntptr_t pf)
     uint32_t h0 = *(uint32_t *)(uintptr_t)rcvr;
     if (is_put && (h0 & SPUR_IMMUTABLE_BIT) != 0U) return;
     uint32_t ci = h0 & SPUR_CLASS_INDEX_MASK;
-    if (ci == 0U || ci == SPUR_FWD_PUN || ci == SPUR_CLASS_CONTEXT_IDX) return;
+    if (ci == 0U || ci == SPUR_FWD_PUN || ci == SPUR_CLASS_CONTEXT_IDX || ci != lookup_class_tag) return;
     uint32_t fmt = (h0 >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
     uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)rcvr + 7);
     if (ns == 255ULL) {
@@ -3338,6 +3339,7 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
     ptrdiff_t ip_off = arg_ip - (char *)(uintptr_t)arg_method;
     sqIntptr_t pf = arg_mc_entry[MethodCachePrimFunction];
     Oop sel_before = (Oop)arg_mc_entry[MethodCacheSelector];
+    uint32_t class_before = (uint32_t)arg_mc_entry[MethodCacheClass];
     Oop rcvr_before = *(Oop *)(arg_sp + (uintptr_t)arg_nargs * 8);
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip;
@@ -3366,7 +3368,7 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
             && *(Oop *)(savedFP - 8) == (Oop)GIV(method)
             && g_aot_epoch == ep0) {
             if (GIV(statScavenges) == sc0 && GIV(statFullGCs) == gc0) {
-                llvmir_aot_populate_at_cache(rcvr_before, sel_before, pf);
+                llvmir_aot_populate_at_cache(rcvr_before, sel_before, pf, class_before);
             }
             llvmir_sync_hot_state_fast(st);
             st->out_tos = *(Oop *)savedSP;
@@ -3420,7 +3422,7 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
         && *(Oop *)(arg_fp - 8) == (Oop)GIV(method)
         && g_aot_epoch == ep0) {
         if (GIV(statScavenges) == sc0 && GIV(statFullGCs) == gc0) {
-            llvmir_aot_populate_at_cache(rcvr_before, arg_selector, (sqIntptr_t)primitiveFunctionPointer);
+            llvmir_aot_populate_at_cache(rcvr_before, arg_selector, (sqIntptr_t)primitiveFunctionPointer, arg_class_tag);
         }
         llvmir_sync_hot_state_fast(st);
         st->out_tos = *(Oop *)savedSP;

@@ -204,6 +204,17 @@ def build_targeted_cases() -> List[FuzzCase]:
         a do: [ :x | sum := sum + x ].
         ^ { a size. col. sum }
     """)
+    add("t06b_subclass_array_super_at_and_atput", "aot_subclass", """
+        | a sum |
+        a := DiffFuzzArrayPut new: 4.
+        1 to: 4 do: [ :i | a basicAt: i put: i * 10 ].
+        sum := 0.
+        1 to: 8 do: [ :round |
+            1 to: 4 do: [ :i |
+                a at: i put: (a at: i) + round.
+                sum := sum + (a at: i) ] ].
+        ^ { sum. a at: 1. a at: 4. a basicAt: 1. a basicAt: 4 }
+    """, iters=30)
     add("t07_subclass_dict_custom_assoc", "aot_subclass", """
         | d s1 s2 ks |
         d := Dictionary new.
@@ -518,6 +529,25 @@ def build_targeted_cases() -> List[FuzzCase]:
         sum := 0.
 {lit_stmts}
         ^ sum
+    """, iters=25)
+    # Build >265 distinct literals BEFORE a FullBlockClosure capturing copied + remote outer temps
+    # (forces extA 224 + pushFullClosure 249 with literal index >= 256 and outer-context marriage)
+    lit_stmts_cl = "\n".join(f"        sum := sum + ('cl_lit_{i:03d}' size)." for i in range(270))
+    add("t34b_extA_over_256_literals_full_closure", "ext_remote_closures", f"""
+        | sum copied remote blk hasExtAFcl m |
+        sum := 0.
+{lit_stmts_cl}
+        copied := 7.
+        remote := 10.
+        blk := [ :x |
+            remote := remote + x.
+            copied + remote + (thisContext sender tempAt: 1) ].
+        1 to: 5 do: [ :i | sum := sum + (blk value: i) ].
+        m := thisContext method.
+        hasExtAFcl := (m initialPC to: m endPC - 2) anySatisfy: [ :pc |
+            (m at: pc) = 224 and: [ (m at: pc + 2) = 249 ] ].
+        hasExtAFcl ifFalse: [ self error: 'Expected extA+pushFullClosure opcode pair (224 + 249)' ].
+        ^ {{ sum. remote. hasExtAFcl }}
     """, iters=25)
     # Build a long jump (>260 bytecode bytes)
     long_branch_body = "\n".join(f"            x := x + {i % 7 + 1}." for i in range(95))
@@ -1427,7 +1457,7 @@ def _st_escape_string(s: str) -> str:
 
 
 PHARO_SETUP_PRELUDE = r"""
-| mkClass installOn fuzzCls subCls arrCls dictCls assocCls weirdCls dnuCls out inst runOne |
+| mkClass installOn fuzzCls subCls arrCls arrPutCls dictCls assocCls weirdCls dnuCls out inst runOne |
 (Smalltalk at: #EpMonitor ifAbsent: [ nil ]) ifNotNil: [ :ep | ep current disable ].
 (SourceFiles respondsTo: #close) ifTrue: [ SourceFiles close ].
 mkClass := [ :superCls :clsName :slotNames :isVar |
@@ -1451,12 +1481,15 @@ installOn := [ :cls :src |
 fuzzCls := mkClass value: Object value: #DiffFuzzCase value: #(iv1 iv2 iv3) value: false.
 subCls := mkClass value: fuzzCls value: #DiffFuzzSub value: #() value: false.
 arrCls := mkClass value: Array value: #DiffFuzzArray value: #() value: true.
+arrPutCls := mkClass value: Array value: #DiffFuzzArrayPut value: #() value: true.
 dictCls := mkClass value: Dictionary value: #DiffFuzzDict value: #() value: false.
 assocCls := mkClass value: Association value: #DiffFuzzAssoc value: #() value: false.
 weirdCls := mkClass value: Object value: #DiffFuzzWeirdEq value: #() value: false.
 dnuCls := mkClass value: Object value: #DiffFuzzDNU value: #() value: false.
 
 installOn value: arrCls value: 'at: i ^ (super at: i) * 2'.
+installOn value: arrPutCls value: 'at: i ^ (super at: i) + 100'.
+installOn value: arrPutCls value: 'at: i put: v ^ super at: i put: v + 1'.
 installOn value: dictCls value: 'keysAndValuesDo: aBlock ^ super keysAndValuesDo: [ :k :v | aBlock value: k value: v + 100 ]'.
 installOn value: assocCls value: 'value ^ super value + 1000'.
 installOn value: weirdCls value: '= other ^ 42'.

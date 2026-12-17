@@ -887,5 +887,134 @@ class TestM6ExtSendWithExtB(unittest.TestCase):
             self.assertEqual(vres.returncode, 0, vres.stderr)
 
 
+class TestM9bExtAClosureAndAtCacheGuard(unittest.TestCase):
+    # pushTemp 0 (64), extA=1 (224, 1) + pushFullClosure lit=258 (249, 2, 1 [nc=1, ignoreContext=0]),
+    # send #value (121), returnTop (92)
+    EXTA_FULL_CLOSURE_BC = [64, 224, 1, 249, 2, 1, 121, 92]
+
+    def test_pass1_never_enters_bc_push_full_closure_with_extA(self):
+        import lower_pass1 as lp1
+
+        # Opcode 224 (extA) MUST stay unmapped in Pass 1 (both native and Wasm share OPCODE_TABLE)
+        # so Pass 1 routes 224 -> @llvmir_thunk_generic_s{0,1} -> interpretGeneric.
+        self.assertNotIn(224, lp1.OPCODE_TABLE)
+        self.assertEqual(lp1.OPCODE_TABLE[249], ("bc_push_full_closure", 0))
+
+        # prepare_interp.py must loop extABytecode (224) back to llvmirGenericExt inside
+        # interpretGeneric so 224 + 249 always execute together before returning to Pass 1.
+        with open(os.path.join(TOOLS_DIR, "prepare_interp.py"), "r", encoding="utf-8") as f:
+            prep_src = f.read()
+        self.assertIn('("extABytecode", "case 225:")', prep_src)
+        self.assertIn("goto llvmirGenericExt;", prep_src)
+
+    @unittest.skipUnless(bool(CANONICAL_LL) and bool(OPT_BIN), "canonical.ll or opt not built")
+    def test_aot_extA_push_full_closure_over_256_lits_and_bailout(self):
+        canon_ll = find_canonical_ll()
+        opt_bin = find_opt_bin()
+        insns, by_pc = lp3.decode_method_bytecodes(self.EXTA_FULL_CLOSURE_BC)
+        self.assertEqual([ins.pc for ins in insns], [0, 1, 6, 7])
+        ins_cl = by_pc[1]
+        self.assertEqual(ins_cl.op, 249)
+        self.assertTrue(ins_cl.has_ext_a)
+        self.assertEqual(ins_cl.ext_a, 1)
+        self.assertEqual(ins_cl.blen, 5)
+        self.assertEqual(ins_cl.next_pc, 6)
+        depths, max_d = lp3.compute_stack_depths(insns, by_pc, len(self.EXTA_FULL_CLOSURE_BC))
+        self.assertEqual(depths[1], 1)
+        self.assertEqual(depths[6], 1)
+        self.assertEqual(max_d, 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            entry = make_entry(
+                "ExtAClosureBench>>#makeAndRun:",
+                self.EXTA_FULL_CLOSURE_BC,
+                1,
+                1,
+                num_lits=265,
+                id="m000_ExtAClosureBench_makeAndRun",
+            )
+            bc_start = entry["bc_start"]
+            prof_path = os.path.join(td, "exta_closure_profile.json")
+            with open(prof_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "format_version": 1,
+                        "methods": [
+                            entry,
+                            make_entry("ExtAClosureBench>>#smiSum:", SMI_SUM_BC, 1, 3, id="m001_ExtAClosureBench_smiSum"),
+                        ],
+                    },
+                    f,
+                )
+
+            for target, target_os, addr32, with_jit in [
+                ("x86_64", "linux", False, True),
+                ("aarch64", "linux", False, False),
+                ("wasm64", "emscripten", True, False),
+            ]:
+                tag = f"{target}_{'jit' if with_jit else 'nojit'}"
+                ir_text = lp3.generate_aot_ir(
+                    canon_ll,
+                    prof_path,
+                    target=target,
+                    target_os=target_os,
+                    address32=addr32,
+                    with_jit=with_jit,
+                )
+                mod = vir.parse_ir_text(ir_text)
+                fn = mod.funcs["llvmir_aot_fn_m000_ExtAClosureBench_makeAndRun"]
+
+                # Literal index must be (ext_a << 8) | litLo = (1 << 8) | 2 = 258
+                pc1_ir = "\n".join(
+                    ins for b in fn.block_order if b.startswith("pc_1_") for _, ins in fn.blocks[b]
+                )
+                self.assertIn("add i32 258, 0", pc1_ir, f"{tag}: expected extended literal index 258")
+                self.assertIn("br label %pc_6_entry", pc1_ir, f"{tag}: expected dispatch to pc_6_entry")
+
+                # Both bailouts (unmarried frame marriage & generic/Eden full) must resume at cur_pc=1 (the 224 prefix!)
+                # so Pass 1 executes 224+249 together in interpretGeneric.
+                expected_ip_off = bc_start + 1
+                self.assertRegex(
+                    pc1_ir,
+                    rf"getelementptr i8, ptr %\S+, i64 {expected_ip_off}\s+call void @llvmir_aot_bail_generic\(",
+                    f"{tag}: expected @llvmir_aot_bail_generic to pass IP offset bc_start+1={expected_ip_off} (224 prefix)",
+                )
+                self.assertRegex(
+                    pc1_ir,
+                    rf"getelementptr i8, ptr %\S+, i64 {expected_ip_off}\s+call void @llvmir_aot_bail_marry_cl\(",
+                    f"{tag}: expected @llvmir_aot_bail_marry_cl to pass IP offset bc_start+1={expected_ip_off} (224 prefix)",
+                )
+
+                errs, _ = vir.verify_pass3_aot(mod, target, canon_ll)
+                self.assertEqual(errs, [], f"{tag}: verify_pass3_aot failed: {errs}")
+
+                ll_path = os.path.join(td, f"exta_cl_{tag}.ll")
+                with open(ll_path, "w", encoding="utf-8") as f:
+                    f.write(ir_text)
+                vres = subprocess.run(
+                    [opt_bin, "-passes=verify", "-disable-output", ll_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(vres.returncode, 0, f"{tag}: opt -passes=verify failed:\n{vres.stderr}")
+
+    def test_runtime_bridge_at_cache_guards_lookup_class_tag(self):
+        rb_path = os.path.join(REPO_ROOT, "src", "llvmir", "src", "runtime_bridge.inc")
+        with open(rb_path, "r", encoding="utf-8") as f:
+            rb = f.read()
+        self.assertRegex(
+            rb,
+            r"llvmir_aot_populate_at_cache\(Oop rcvr,\s*Oop sel,\s*sqIntptr_t pf,\s*uint32_t lookup_class_tag\)",
+        )
+        self.assertIn("ci != lookup_class_tag", rb)
+        self.assertIn("uint32_t class_before = (uint32_t)arg_mc_entry[MethodCacheClass];", rb)
+        self.assertIn("llvmir_aot_populate_at_cache(rcvr_before, sel_before, pf, class_before);", rb)
+        self.assertIn(
+            "llvmir_aot_populate_at_cache(rcvr_before, arg_selector, (sqIntptr_t)primitiveFunctionPointer, arg_class_tag);",
+            rb,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
