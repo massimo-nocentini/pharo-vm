@@ -25,11 +25,13 @@ tests of a few packages pass:
 	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers), FontsST-Noto-Tests (Noto
 	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), ModernMorphic-Tests
 	        (ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded HiDPI overrides,
-	        which put the theme and standard fonts back after each test): CMark-Calypso-Tests
+	        which put the theme and standard fonts back after each test), Fzf-Tests (pure Smalltalk fuzzy matching engine
+	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
 	        FontsST-Noto-Tests when BATTERIES_FONTS_GROUPS has not NotoTests, ModernMorphic-Tests when
-	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, and the package is not there, and
+	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, Fzf-Tests when BATTERIES_FZF_GROUPS has
+	        neither Tests nor default, and the package is not there, and
 	        LLVM-Compiler-Tests when LLVMCompiler was loaded via opt-in BATTERIES_LLVM (skipped when
 	        BATTERIES_LLVM_GROUPS has neither Tests nor default);
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
@@ -61,7 +63,7 @@ classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedT
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
 	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #NotoFonts #NotoSansFonts #NotoSansMonoFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme
-	#ModernCairoStamps #ModernMorphicOverrides #PharoBatteriesWelcome ).
+	#ModernCairoStamps #ModernMorphicOverrides #FzfAlgorithm #FzfMatcher #FzfSpotter #FzfSpotterPresenter #PharoBatteriesWelcome ).
 classes do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
 (MCWorkingCopy allWorkingCopies select: [ :copy | copy packageName beginsWith: 'RTree' ]) do: [ :copy |
@@ -80,7 +82,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
 		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'treesitter.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
-		'Containers-Category' 'fonts.st' 'modern-morphic.st' ) do: [ :name |
+		'Containers-Category' 'fonts.st' 'modern-morphic.st' 'fzf.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
 	canvas := RSCanvas new extent: 760 @ 620; yourself.
@@ -223,6 +225,12 @@ UITheme current class name = #ModernLightTheme
 			([ (Smalltalk globals at: #TSLanguage) json. false ] on: (Smalltalk globals at: #TSUnavailable) do: [ :error | error return: true ])
 				ifFalse: [ problems add: 'TreeSitter without the plugin does not signal TSUnavailable' ] ] ].
 
+"(fzf.st fuzzy matcher is pure Smalltalk; FzfSpotter is loaded, opt-in via FzfSpotter installAsSpotter)"
+(((Smalltalk globals at: #FzfMatcher) filter: #( 'OrderedCollection' 'Array' 'Dictionary' 'IdentityDictionary' ) query: 'idict') collect: #item) first = 'IdentityDictionary'
+	ifFalse: [ problems add: 'FzfMatcher filter:query: did not rank IdentityDictionary first' ].
+((Smalltalk globals at: #FzfSpotter) isInstalledAsSpotter)
+	ifTrue: [ problems add: 'FzfSpotter is installed over stock Spotter by default' ].
+
 "(the Zinc adapter is loaded, not installed)"
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
@@ -247,7 +255,7 @@ UITheme current class name = #ModernLightTheme
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
-	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' ).
+	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'Fzf-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
@@ -262,6 +270,7 @@ optional := Dictionary new.
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' )
 	#( 'BATTERIES_FONTS_GROUPS' 'NotoTests' 'FontsST-Noto-Tests' )
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' )
+	#( 'BATTERIES_FZF_GROUPS' 'Tests' 'Fzf-Tests' )
 	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Compiler-Tests' ) ) do: [ :each |
 		| groups |
 		groups := (environment at: each first ifAbsent: [ '' ]) substrings: ' '.

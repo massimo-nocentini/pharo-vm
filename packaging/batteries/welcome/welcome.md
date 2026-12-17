@@ -51,6 +51,7 @@ Open this page again with **Help > Batteries**.
 | [Delimcc](https://github.com/massimo-nocentini/delimcc.st) | Multi-prompt delimited continuations, and fixes of Pharo's Continuation |
 | [Containers-Essentials](https://github.com/massimo-nocentini/Containers-Essentials), [Containers-Category](https://github.com/massimo-nocentini/Containers-Category) | The collections that Delimcc builds on |
 | [TreeSitter](https://github.com/massimo-nocentini/treesitter.st) | Incremental CST parsing, flat-tape ASTs, S-expression queries, syntax highlighting, and structural Find & Replace across 16 languages (including first-party Pharo Smalltalk & Tonel) with Spec2 browsers (`TSCodeSearchPresenter`, `TSPlaygroundPresenter`) |
+| [Fzf](https://github.com/massimo-nocentini/fzf.st) | Pure Smalltalk port of `junegunn/fzf` (Smith-Waterman V2 fuzzy matching, extended search syntax, tiebreak ranking, incremental cache) and `FzfSpotter` (`FzfSpotter open`, or `FzfSpotter installAsSpotter` to replace Spotter / `Shift+Enter` across classes, methods, packages, pragmas, globals, settings and live objects) |
 
 The tests of the projects are in the image too. Some things to evaluate:
 
@@ -62,6 +63,7 @@ SimdCSV rowsFrom: (String lf join: { 'a,b' . '1,2' }).
 'due 2026-12-02' pcre2Substitute: '(\d+)-(\d+)-(\d+)' with: '$3/$2/$1'.
 SQLite open: ':memory:' do: [ :db | db valueOf: 'SELECT sum(value) FROM json_each(''[1, 2, 39]'')' ].
 TSLanguage smalltalk parse: 'add: a to: b ^ a + b' namedOnly: true.
+(FzfMatcher filter: #( 'OrderedCollection' 'Dictionary' 'IdentityDictionary' ) query: 'idict') collect: #item.
 ```
 
 ## The VM
