@@ -755,7 +755,11 @@ if(FEATURE_PLUGIN_TREESITTER)
         ${ts_dir}/src/engine/tsEngine.c)
     target_compile_definitions(TreeSitterPlugin PRIVATE PHARO_TREESITTER_VERSION="${PHARO_TREESITTER_VERSION}")
     target_link_libraries(TreeSitterPlugin PRIVATE pharo_tree_sitter)
-    if((UNIX AND NOT APPLE OR MINGW) AND NOT EMSCRIPTEN)
+    # On ELF, hide static archive symbols from the dynamic symbol table. On
+    # Windows (MinGW), EXPORT(...) marks only the VM entry points dllexport and
+    # pharo_tree_sitter defines TREE_SITTER_HIDE_SYMBOLS, so no extra linker
+    # flag is needed (and MSYS2 CLANGARM64's lld rejects --exclude-libs).
+    if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
         target_link_options(TreeSitterPlugin PRIVATE "LINKER:--exclude-libs,ALL")
     elseif(APPLE)
         target_link_options(TreeSitterPlugin PRIVATE
