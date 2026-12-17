@@ -1088,6 +1088,8 @@ jobs:
             -DLLVM_IR_INTERP=ON \
             -DLLVM_IR_JIT=ON \
             -DLLVM_IR_AOT=ON \
+            -DLLVMIR_PHARO_VM="$PWD/build-llvmir-stock/build/vm/pharo" \
+            -DLLVMIR_PHARO_IMAGE="$PWD/build/build/vmmaker/image/VMMaker.image" \
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
@@ -1194,8 +1196,13 @@ jobs:
           for spec in "x86_64:linux::x86_64-unknown-linux-gnu" "aarch64:linux::aarch64-unknown-linux-gnu" "wasm64:emscripten:--address32:wasm64-unknown-emscripten"; do
             IFS=: read -r a_tgt a_os a_extra a_triple <<< "$spec"
             a_tag="${a_tgt}_${a_os}"
-            python3 -I src/llvmir/tools/lower_pass3_aot.py build-llvmir-hybrid/llvmir/canonical.ll "$aot_profile" \
-              --target "$a_tgt" --os "$a_os" $a_extra -o "$RUNNER_TEMP/aot_${a_tag}.ll"
+            bash scripts/compile-aot-profile.sh \
+              --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+              --profile "$aot_profile" \
+              --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+              --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
+              --target "$a_tgt" --os "$a_os" $a_extra \
+              -o "$RUNNER_TEMP/aot_${a_tag}.ll"
             opt -O3 "$RUNNER_TEMP/aot_${a_tag}.ll" -o "$RUNNER_TEMP/aot_${a_tag}.bc"
             llc -mtriple="$a_triple" -O3 -filetype=obj \
               "$RUNNER_TEMP/aot_${a_tag}.bc" -o "$RUNNER_TEMP/aot_${a_tag}.o"
@@ -1234,6 +1241,8 @@ jobs:
               -DLLVM_IR_INTERP=ON \
               -DLLVM_IR_JIT="$f_jit" \
               -DLLVM_IR_AOT="$f_aot" \
+              -DLLVMIR_PHARO_VM="$PWD/build-llvmir-stock/build/vm/pharo" \
+              -DLLVMIR_PHARO_IMAGE="$PWD/build/build/vmmaker/image/VMMaker.image" \
               -DGENERATE_SOURCES=OFF \
               -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
               -DBUILD_WITH_GRAPHVIZ=OFF \
@@ -1266,26 +1275,23 @@ jobs:
           python3 -I src/llvmir/tools/stress_runtime.py \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$img"
-          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
-            LLVMIR_OPT="$(command -v opt)" \
-            LLVMIR_LLC="$(command -v llc)" \
-            python3 -I src/llvmir/tools/test_m4_aot_spec.py
-          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
-            LLVMIR_OPT="$(command -v opt)" \
-            LLVMIR_LLC="$(command -v llc)" \
-            python3 -I src/llvmir/tools/test_m5_aot_vectorize.py
-          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
-            LLVMIR_OPT="$(command -v opt)" \
-            LLVMIR_LLC="$(command -v llc)" \
-            python3 -I src/llvmir/tools/test_m7_known_sends.py
+          bash scripts/compile-aot-profile.sh \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$img" \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --opt "$(command -v opt)" \
+            --llc "$(command -v llc)" \
+            --run-tests
           for spec in "x86_64:linux:--with-jit:-relocation-model=pic" "aarch64:linux::-relocation-model=pic" "wasm64:emscripten:--address32:-mattr=+simd128"; do
             IFS=: read -r a_tgt a_os a_extra a_llc <<< "$spec"
             a_ll="$RUNNER_TEMP/aot_batteries_${a_tgt}_${a_os}.ll"
             a_bc="$RUNNER_TEMP/aot_batteries_${a_tgt}_${a_os}.bc"
             a_o="$RUNNER_TEMP/aot_batteries_${a_tgt}_${a_os}.o"
-            python3 -I src/llvmir/tools/lower_pass3_aot.py \
-              build-llvmir-hybrid/llvmir/canonical.ll \
-              src/llvmir/profiles/aot_batteries_m6.json \
+            bash scripts/compile-aot-profile.sh \
+              --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+              --image "$img" \
+              --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+              --profile src/llvmir/profiles/aot_batteries_m6.json \
               --target "$a_tgt" --os "$a_os" $a_extra \
               -o "$a_ll"
             python3 -I src/llvmir/tools/verify_ir.py --mode pass3-aot --target "$a_tgt" \
@@ -1459,6 +1465,8 @@ jobs:
             -DLLVM_IR_INTERP=ON \
             -DLLVM_IR_JIT=ON \
             -DLLVM_IR_AOT=ON \
+            -DLLVMIR_PHARO_VM="$PWD/build-llvmir-stock/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo" \
+            -DLLVMIR_PHARO_IMAGE="$PWD/build/build/vmmaker/image/VMMaker.image" \
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
@@ -1583,24 +1591,21 @@ jobs:
           python3 -I src/llvmir/tools/stress_runtime.py \
             --vm "$hybrid_vm" \
             --image "$img"
-          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
-            LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
-            LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
-            python3 -I src/llvmir/tools/test_m4_aot_spec.py
-          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
-            LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
-            LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
-            python3 -I src/llvmir/tools/test_m5_aot_vectorize.py
-          LLVMIR_CANONICAL_LL=build-llvmir-hybrid/llvmir/canonical.ll \
-            LLVMIR_OPT="$BREW_LLVM_BIN/opt" \
-            LLVMIR_LLC="$BREW_LLVM_BIN/llc" \
-            python3 -I src/llvmir/tools/test_m7_known_sends.py
+          bash scripts/compile-aot-profile.sh \
+            --vm "$hybrid_vm" \
+            --image "$img" \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --opt "$BREW_LLVM_BIN/opt" \
+            --llc "$BREW_LLVM_BIN/llc" \
+            --run-tests
           a_ll="$RUNNER_TEMP/aot_batteries_aarch64_darwin.ll"
           a_bc="$RUNNER_TEMP/aot_batteries_aarch64_darwin.bc"
           a_o="$RUNNER_TEMP/aot_batteries_aarch64_darwin.o"
-          python3 -I src/llvmir/tools/lower_pass3_aot.py \
-            build-llvmir-hybrid/llvmir/canonical.ll \
-            src/llvmir/profiles/aot_batteries_m6.json \
+          bash scripts/compile-aot-profile.sh \
+            --vm "$hybrid_vm" \
+            --image "$img" \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --profile src/llvmir/profiles/aot_batteries_m6.json \
             --target aarch64 --os darwin --with-jit \
             -o "$a_ll"
           python3 -I src/llvmir/tools/verify_ir.py --mode pass3-aot --target aarch64 \

@@ -277,12 +277,87 @@ if(LLVM_IR_JIT)
         "${LLVMIR_STENCILS_H}"
     )
 endif()
+set(LLVMIR_LLVM_ST_DIR "" CACHE PATH "Path to llvm.st repository root containing src/BaselineOfLLVM (Pass 3 AOT compiler)")
+set(LLVMIR_PHARO_VM "" CACHE FILEPATH "Optional Pharo headless VM executable for build-time Pass 3 AOT compilation")
+set(LLVMIR_PHARO_IMAGE "" CACHE FILEPATH "Optional Pharo .image file for build-time Pass 3 AOT compilation")
+set(_llvmir_aot_vm_args)
+set(_llvmir_aot_vmmaker_deps)
+set(_llvmir_aot_st_deps)
 if(LLVM_IR_AOT)
     if(NOT EXISTS "${LLVM_IR_AOT_PROFILE}")
         message(FATAL_ERROR "LLVM_IR_AOT=ON: profile file not found: ${LLVM_IR_AOT_PROFILE}")
     endif()
+    set(LLVMIR_AOT_COMPILE_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile-aot-profile.sh")
+    if(NOT EXISTS "${LLVMIR_AOT_COMPILE_SCRIPT}")
+        message(FATAL_ERROR "LLVM_IR_AOT=ON: Pass 3 AOT compiler driver not found: ${LLVMIR_AOT_COMPILE_SCRIPT}")
+    endif()
+    set(_llvmir_llvm_st_resolved "${LLVMIR_LLVM_ST_DIR}")
+    if(NOT _llvmir_llvm_st_resolved AND DEFINED ENV{LLVM_ST_DIR} AND NOT "$ENV{LLVM_ST_DIR}" STREQUAL "")
+        set(_llvmir_llvm_st_resolved "$ENV{LLVM_ST_DIR}")
+    endif()
+    if(_llvmir_llvm_st_resolved)
+        get_filename_component(_llvmir_llvm_st_resolved "${_llvmir_llvm_st_resolved}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    else()
+        foreach(_llvmir_st_cand
+            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/LLVMOrcPlugin/llvm.st"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../llvm.st"
+        )
+            get_filename_component(_llvmir_st_cand_abs "${_llvmir_st_cand}" ABSOLUTE)
+            if(IS_DIRECTORY "${_llvmir_st_cand_abs}/src/BaselineOfLLVM")
+                set(_llvmir_llvm_st_resolved "${_llvmir_st_cand_abs}")
+                break()
+            endif()
+        endforeach()
+    endif()
+    if(NOT _llvmir_llvm_st_resolved OR NOT IS_DIRECTORY "${_llvmir_llvm_st_resolved}/src/BaselineOfLLVM")
+        message(FATAL_ERROR
+            "LLVM_IR_AOT=ON: llvm.st repository (containing src/BaselineOfLLVM) not found. "
+            "Initialize the submodule (`git submodule update --init -- plugins/LLVMOrcPlugin/llvm.st`) "
+            "or pass -DLLVMIR_LLVM_ST_DIR=<path/to/llvm.st>.")
+    endif()
+    set(LLVMIR_LLVM_ST_DIR "${_llvmir_llvm_st_resolved}")
+    if(NOT CMAKE_VERSION VERSION_LESS "3.12")
+        file(GLOB_RECURSE _llvmir_aot_st_deps CONFIGURE_DEPENDS
+            "${LLVMIR_LLVM_ST_DIR}/src/*.st"
+            "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
+        )
+    else()
+        file(GLOB_RECURSE _llvmir_aot_st_deps
+            "${LLVMIR_LLVM_ST_DIR}/src/*.st"
+            "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
+        )
+    endif()
+    if(GENERATE_SOURCES)
+        if(LLVMIR_PHARO_VM)
+            get_filename_component(_llvmir_aot_vm_abs "${LLVMIR_PHARO_VM}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+            list(APPEND _llvmir_aot_vm_args --vm "${_llvmir_aot_vm_abs}")
+        else()
+            list(APPEND _llvmir_aot_vm_args --vm "${VMMAKER_VM}")
+            list(APPEND _llvmir_aot_vmmaker_deps vmmaker_vm "${VMMAKER_VM}")
+        endif()
+        if(LLVMIR_PHARO_IMAGE)
+            get_filename_component(_llvmir_aot_img_abs "${LLVMIR_PHARO_IMAGE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+            list(APPEND _llvmir_aot_vm_args --image "${_llvmir_aot_img_abs}")
+        else()
+            list(APPEND _llvmir_aot_vm_args --image "${VMMAKER_IMAGE}")
+            list(APPEND _llvmir_aot_vmmaker_deps vmmaker "${VMMAKER_IMAGE}")
+        endif()
+    else()
+        if(LLVMIR_PHARO_VM)
+            get_filename_component(_llvmir_aot_vm_abs "${LLVMIR_PHARO_VM}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+            list(APPEND _llvmir_aot_vm_args --vm "${_llvmir_aot_vm_abs}")
+        endif()
+        if(LLVMIR_PHARO_IMAGE)
+            get_filename_component(_llvmir_aot_img_abs "${LLVMIR_PHARO_IMAGE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+            list(APPEND _llvmir_aot_vm_args --image "${_llvmir_aot_img_abs}")
+        endif()
+        if(NOT LLVMIR_PHARO_VM AND NOT LLVMIR_PHARO_IMAGE)
+            message(STATUS "LLVM_IR_AOT=ON: LLVMIR_PHARO_VM/LLVMIR_PHARO_IMAGE not set; scripts/compile-aot-profile.sh will auto-discover a version-paired host VM and image")
+        endif()
+    endif()
     message(STATUS "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, ${LLVMIR_ARCH}) enabled")
     message(STATUS "  LLVM_IR_AOT_PROFILE = ${LLVM_IR_AOT_PROFILE}")
+    message(STATUS "  LLVMIR_LLVM_ST_DIR  = ${LLVMIR_LLVM_ST_DIR}")
     set(_llvmir_aot_flag "--aot")
     list(APPEND _llvmir_interp_defs "LLVM_IR_AOT=1")
     set(LLVMIR_AOT_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.ll")
@@ -410,6 +485,7 @@ set(LLVMIR_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_config.stamp")
 file(WRITE "${_llvmir_cfg_tmp}"
     "ARCH=${LLVMIR_ARCH}\nOS=${LLVMIR_OS}\nTRIPLE=${LLVMIR_TRIPLE}\n"
     "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_DEBUG=${LLVM_IR_DEBUG_INFO}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
+    "AOT_LLVM_ST=${LLVMIR_LLVM_ST_DIR}\nAOT_VM_ARGS=${_llvmir_aot_vm_args}\n"
     "AOT_OPT_FLAGS=${_llvmir_aot_opt_flags}\n"
     "PGO_GEN=${LLVM_IR_PGO_GEN}\nPGO_USE=${_llvmir_pgo_use_abs}\nPGO_SHA256=${_llvmir_pgo_sha256}\n"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
@@ -621,17 +697,21 @@ if(LLVM_IR_AOT)
     # Step 6 (Pass 3): Lower the EXACT SAME canonical.ll + profile -> native Offline Whole-Method AOT object
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_LL}"
-        COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
-                "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --canonical "${LLVMIR_CANONICAL_LL}"
+                --profile "${LLVM_IR_AOT_PROFILE}"
                 --target "${LLVMIR_ARCH}" --os "${LLVMIR_OS}"
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_aot_vm_args}
                 ${_llvmir_aot_with_jit_flag}
                 ${_llvmir_aot_debug_flag}
                 -o "${LLVMIR_AOT_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
                 "${LLVMIR_CONFIG_STAMP}"
                 "${LLVM_IR_AOT_PROFILE}"
-                "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
-                "${LLVMIR_ROOT}/tools/lower_pass1.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_aot_st_deps}
+                ${_llvmir_aot_vmmaker_deps}
         COMMENT "LLVM-IR Pass 3: lowering canonical IR + profile to native ${LLVMIR_ARCH} Whole-Method AOT IR"
         VERBATIM
     )

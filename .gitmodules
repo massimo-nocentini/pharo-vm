@@ -28,3 +28,6 @@
 [submodule "plugins/TreeSitterPlugin/treesitter.st"]
 	path = plugins/TreeSitterPlugin/treesitter.st
 	url = https://github.com/massimo-nocentini/treesitter.st.git
+[submodule "plugins/LLVMOrcPlugin/llvm.st"]
+	path = plugins/LLVMOrcPlugin/llvm.st
+	url = https://github.com/massimo-nocentini/llvm.st.git

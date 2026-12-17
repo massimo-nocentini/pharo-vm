@@ -504,6 +504,57 @@ ALLOWED_NON_HANDLER_INDIRECT_CALLS: Set[Tuple[str, str]] = {
     ("llvmir_aot_exec_e0", "%aot_fn"),
 }
 
+OFF_JIT_OUTENT_BYTES = 328
+JIT_OUTENT_GEP_RE = re.compile(
+    rf"^(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*ptr\s+%vm,\s*i64\s+{OFF_JIT_OUTENT_BYTES}\b"
+)
+JIT_OUTENT_LOAD_RE = re.compile(r"^%[A-Za-z0-9_.$]+\s*=\s*load\s+ptr,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+JIT_OUTENT_CLEAR_RE = re.compile(r"^store\s+ptr\s+null,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+
+REQUIRED_JIT_OUTENT_THUNKS: Tuple[str, ...] = (
+    "llvmir_jit_thunk_compile",
+    "llvmir_jit_thunk_compile_block",
+    "llvmir_jit_prim_fallback_slow_dispatch",
+    "llvmir_thunk_arith_mixed_s0",
+    "llvmir_thunk_call_prim",
+)
+
+
+def verify_prepare_interp_exta(prep_text: str, errors: List[str]) -> None:
+    """Verify prepare_interp.py keeps extABytecode (op 224) looping to llvmirGenericExt inside
+    interpretGeneric so op 224 + op 249 (bc_push_full_closure) always execute atomically
+    together before returning to Pass 1 (ensuring Pass 1 never enters op 249 with extA != 0)."""
+    uncommented_lines: List[str] = []
+    for raw in prep_text.splitlines():
+        s = raw.lstrip()
+        if s.startswith("#"):
+            continue
+        uncommented_lines.append(raw)
+    active = "\n".join(uncommented_lines)
+    if not re.search(r"""\(\s*["']extABytecode["']\s*,\s*["']case 225:["']\s*\)""", active):
+        errors.append(
+            'prepare_interp.py missing `("extABytecode", "case 225:")` rewrite guard (op 224 extA + op 249 pushFullClosure atomicity)'
+        )
+    if "llvmirGenericExt:" not in active or "goto llvmirGenericExt;" not in active:
+        errors.append(
+            "prepare_interp.py missing `llvmirGenericExt:` / `goto llvmirGenericExt;` loop so extA (224) never leaks into Pass 1 op 249"
+        )
+
+
+def _check_prepare_interp_file_if_present(canonical_path: Optional[str], errors: List[str]) -> None:
+    if not canonical_path:
+        return
+    prep_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prepare_interp.py")
+    if os.path.isfile(prep_path):
+        with open(prep_path, "r", encoding="utf-8") as pf:
+            verify_prepare_interp_exta(pf.read(), errors)
+    # Also verify canonical.ll defines @bc_push_full_closure without inline extA consumption
+    if os.path.isfile(canonical_path):
+        with open(canonical_path, "r", encoding="utf-8") as cf:
+            canon_txt = cf.read()
+        if "@bc_push_full_closure(" not in canon_txt:
+            errors.append(f"Canonical IR '{canonical_path}' is missing `@bc_push_full_closure` definition")
+
 
 def verify_pass1_native(
     mod: IRModule, arch: str, canonical_path: Optional[str]
@@ -520,6 +571,7 @@ def verify_pass1_native(
     )
     check_no_noreturn_on_runtime(mod, errors)
     check_heartbeat_ir(mod, expect_present=False, errors=errors, stats=stats)
+    _check_prepare_interp_file_if_present(canonical_path, errors)
 
     # Check zero setjmp / longjmp / returns_twice anywhere in IR
     for name, decl in mod.decls.items():
@@ -544,6 +596,10 @@ def verify_pass1_native(
     alloca_violations = 0
 
     for fn in mod.funcs.values():
+        if fn.name.startswith("vm_h_224_"):
+            errors.append(
+                f"L{fn.line_no}: forbidden inline Pass 1 handler @{fn.name} for opcode 224 (extA); 224 must route to interpretGeneric so op 249 (bc_push_full_closure) never runs with extA != 0"
+            )
         if fn.name.startswith("vm_h_"):
             vm_h_count += 1
             if fn.cc != expected_cc:
@@ -671,6 +727,16 @@ def verify_pass1_native(
                 errors.append(
                     f"L{gline}: @{tbl_name}[{idx}] references @{sym} with CC `{mod.funcs[sym].cc}`, expected `{expected_cc}`"
                 )
+            # C4 guard: opcode 224 (extA) MUST stay unmapped to @llvmir_thunk_generic_s{0,1}*
+            # so Pass 1 never enters op 249 (bc_push_full_closure) inline with extA != 0!
+            if idx == 224 and not (sym.startswith("llvmir_thunk_generic_") and f"_s{tos_k}" in sym):
+                errors.append(
+                    f"L{gline}: @{tbl_name}[224] (extA) must route to @llvmir_thunk_generic_s{tos_k}* so Pass 1 never enters op 249 (bc_push_full_closure) with extA != 0, got @{sym}"
+                )
+            if idx == 249 and sym.startswith("vm_h_") and "bc_push_full_closure" not in sym:
+                errors.append(
+                    f"L{gline}: @{tbl_name}[249] expected @vm_h_249_bc_push_full_closure_s{tos_k}, got @{sym}"
+                )
             # Name cross-check: either generic fallback for this TOS state or opcode-matching vm_h_{idx}_*_s{tos_k}
             if sym.startswith("vm_h_"):
                 if not sym.endswith(f"_s{tos_k}"):
@@ -687,6 +753,84 @@ def verify_pass1_native(
                     errors.append(
                         f"L{gline}: @{tbl_name}[{idx}] generic thunk @{sym} has wrong TOS state (expected `_s{tos_k}`)"
                     )
+
+    # C4 Hybrid JIT / Pass 2 stale jitOutEntry (offset 328) clearing checks in Pass 1 IR
+    has_jit_pass1 = (
+        "llvmir_jit_thunk_compile" in mod.funcs or "llvmir_jit_thunk_compile_impl" in mod.funcs
+    )
+    if has_jit_pass1:
+        # 1. Every required JIT thunk must exist and load+clear st->jitOutEntry (offset 328)
+        for base_name in REQUIRED_JIT_OUTENT_THUNKS:
+            tfn = mod.funcs.get(base_name + "_impl") or mod.funcs.get(base_name)
+            if tfn is None:
+                errors.append(f"Pass 1 (--jit) missing required thunk `@{base_name}`")
+                continue
+            has_je_gep = any(
+                JIT_OUTENT_GEP_RE.match(ins)
+                for b in tfn.block_order
+                for _, ins in tfn.blocks[b]
+            )
+            if not has_je_gep:
+                errors.append(
+                    f"L{tfn.line_no} (@{tfn.name}): missing `st->jitOutEntry` (offset {OFF_JIT_OUTENT_BYTES}) access/clear"
+                )
+
+        # 2. Across ALL Pass 1 functions, every GEP to offset 328 that is loaded must also be cleared to null
+        for fn in mod.funcs.values():
+            je_ptrs: Set[str] = set()
+            je_loaded: Set[str] = set()
+            je_cleared: Set[str] = set()
+            for b in fn.block_order:
+                for _, ins in fn.blocks[b]:
+                    gm = JIT_OUTENT_GEP_RE.match(ins)
+                    if gm:
+                        je_ptrs.add(gm.group(1))
+                        continue
+                    lm = JIT_OUTENT_LOAD_RE.match(ins)
+                    if lm and lm.group(1) in je_ptrs:
+                        je_loaded.add(lm.group(1))
+                        continue
+                    cm = JIT_OUTENT_CLEAR_RE.match(ins)
+                    if cm and cm.group(1) in je_ptrs:
+                        je_cleared.add(cm.group(1))
+            uncleared = sorted(je_loaded - je_cleared)
+            if uncleared:
+                errors.append(
+                    f"L{fn.line_no} (@{fn.name}): loads st->jitOutEntry (offset {OFF_JIT_OUTENT_BYTES}) via {', '.join(uncleared)} without clearing `store ptr null`"
+                )
+
+        # 3. Hybrid JIT+AOT: @llvmir_aot_exec_e0(_impl) entry block must clear st->jitOutEntry before calling %aot_fn
+        e0_fn = mod.funcs.get("llvmir_aot_exec_e0_impl") or mod.funcs.get("llvmir_aot_exec_e0")
+        if e0_fn is not None:
+            entry_insns = [ins for _, ins in e0_fn.blocks.get("entry", [])]
+            e0_ptrs: Set[str] = set()
+            cleared_before_aot_call = False
+            for ins in entry_insns:
+                if "%aot_fn(" in ins:
+                    break
+                gm = JIT_OUTENT_GEP_RE.match(ins)
+                if gm:
+                    e0_ptrs.add(gm.group(1))
+                    continue
+                cm = JIT_OUTENT_CLEAR_RE.match(ins)
+                if cm and cm.group(1) in e0_ptrs:
+                    cleared_before_aot_call = True
+            if not cleared_before_aot_call:
+                errors.append(
+                    f"L{e0_fn.line_no} (@{e0_fn.name}): entry block must clear st->jitOutEntry (offset {OFF_JIT_OUTENT_BYTES}) to null before calling %aot_fn"
+                )
+
+        # 4. Mode-5 PIC-miss inline-asm wrapper must clear st->jitOutEntry (offset 328)
+        mod_asm = "\n".join(line for _, line in mod.stripped_lines if line.lstrip().startswith("module asm"))
+        expected_asm_clear = (
+            f"movq $0, {OFF_JIT_OUTENT_BYTES}(%r13)"
+            if arch == "x86_64"
+            else f"str xzr, [x20, #{OFF_JIT_OUTENT_BYTES}]"
+        )
+        if expected_asm_clear not in mod_asm:
+            errors.append(
+                f"Pass 1 (--jit, {arch}) module asm missing mode-5 st->jitOutEntry clear `{expected_asm_clear}`"
+            )
 
     stats.update({
         "vm_h_handlers": vm_h_count,
@@ -715,6 +859,7 @@ def verify_pass1_wasm(
     check_zero_nounwind(mod, errors)
     check_no_noreturn_on_runtime(mod, errors)
     hb_blocks = check_heartbeat_ir(mod, expect_present=True, errors=errors, stats=stats)
+    _check_prepare_interp_file_if_present(canonical_path, errors)
 
     if strict_hb_sites:
         # Must cover BOTH TOS=0 and TOS=1 back-jump handlers (op225) plus method & closure activations
@@ -772,6 +917,10 @@ def verify_pass1_wasm(
         if s0_cases != s1_cases:
             errors.append(
                 f"Dispatch switch TOS=0 and TOS=1 opcode sets differ (symdiff={sorted(s0_cases ^ s1_cases)[:10]})"
+            )
+        if 224 in s0_cases or 224 in s1_cases:
+            errors.append(
+                "Pass 1 Wasm dispatch switch must not map opcode 224 (extA) inline so op 249 (bc_push_full_closure) is never entered with extA != 0"
             )
         for cid, clbl in cases.items():
             if clbl not in fn.blocks:
@@ -883,6 +1032,89 @@ def verify_pass2_stencils_ll(mod: IRModule, arch: str) -> Tuple[List[str], Dict[
 
     stats["rsb_calls"] = rsb_calls
     return errors, stats
+
+
+def _extract_c_func_body(c_code: str, fn_name: str) -> Optional[str]:
+    """Extract brace-delimited C function body for `fn_name` from comment-stripped C code."""
+    m = re.search(rf"\b{re.escape(fn_name)}\s*\([^;{{}}]*\)\s*\{{", c_code)
+    if not m:
+        return None
+    start = m.end() - 1
+    depth = 0
+    i = start
+    n = len(c_code)
+    while i < n:
+        ch = c_code[i]
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if c_code[i] == "\\":
+                    i += 2
+                    continue
+                if c_code[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return c_code[start + 1: i]
+        i += 1
+    return None
+
+
+JIT_OUTENT_C_CLEAR_RE = re.compile(r"\bst\s*->\s*jitOutEntry\s*=\s*(?:NULL|0)\s*;")
+JIT_OUTENT_C_NONNULL_SET_RE = re.compile(r"\bst\s*->\s*jitOutEntry\s*=\s*(?!(?:NULL|0)\s*;)")
+
+
+def verify_jit_inc_out_entry_clears(jit_code: str, errors: List[str]) -> None:
+    """C4 regression guard on jit_pass2.inc: ensure every runtime compile/OSR/fallback/PIC-miss
+    entry clears `st->jitOutEntry = NULL` so stale Entry-0 / JIT pointers can never re-enter."""
+    # Functions that must clear `st->jitOutEntry = NULL` on entry BEFORE any return, fallback call,
+    # or non-NULL `st->jitOutEntry = ...` assignment:
+    entry_clear_fns: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("llvmir_jit_try_osr", ("return",)),
+        ("llvmir_jit_try_retmap_after_prim", ("return",)),
+        ("llvmir_rt_jit_prim_fallback", ("pf(", "interpretGeneric(", "return")),
+        ("llvmir_rt_jit_pic_miss", ("interpretGeneric(", "llvmir_rt_call_prim(", "return")),
+    )
+    for fn_name, must_precede in entry_clear_fns:
+        body = _extract_c_func_body(jit_code, fn_name)
+        if body is None:
+            errors.append(f"jit_pass2.inc missing required function `{fn_name}` for st->jitOutEntry clear guard")
+            continue
+        m_clr = JIT_OUTENT_C_CLEAR_RE.search(body)
+        if m_clr is None:
+            errors.append(f"jit_pass2.inc `{fn_name}` missing `st->jitOutEntry = NULL;` clear")
+            continue
+        clr_pos = m_clr.start()
+        m_set = JIT_OUTENT_C_NONNULL_SET_RE.search(body)
+        if m_set is not None and m_set.start() < clr_pos:
+            errors.append(
+                f"jit_pass2.inc `{fn_name}` assigns `st->jitOutEntry` before clearing `st->jitOutEntry = NULL;`"
+            )
+        for tok in must_precede:
+            if tok == "return":
+                m_tok = re.search(r"\breturn\b", body)
+            else:
+                m_tok = re.search(re.escape(tok), body)
+            if m_tok is not None and m_tok.start() < clr_pos:
+                errors.append(
+                    f"jit_pass2.inc `{fn_name}` executes `{tok}` before clearing `st->jitOutEntry = NULL;`"
+                )
+
+    # Compile helpers must clear `st->jitOutEntry = NULL;` on decline before returning 0:
+    for fn_name in ("llvmir_rt_jit_compile", "llvmir_rt_jit_compile_block"):
+        body = _extract_c_func_body(jit_code, fn_name)
+        if body is None:
+            errors.append(f"jit_pass2.inc missing required function `{fn_name}` for st->jitOutEntry clear guard")
+            continue
+        if JIT_OUTENT_C_CLEAR_RE.search(body) is None:
+            errors.append(f"jit_pass2.inc `{fn_name}` missing `st->jitOutEntry = NULL;` clear on decline path")
 
 
 def verify_pass2_stencils_header(
@@ -1032,6 +1264,7 @@ def verify_pass2_stencils_header(
         for hole in sorted(used_holes):
             if not re.search(rf"(?:\bcase\s+{re.escape(hole)}\s*:|==\s*{re.escape(hole)}\b)", jit_code):
                 errors.append(f"Hole '{hole}' used in stencils header has no `case {hole}:` / `== {hole}` handler in jit_pass2.inc")
+        verify_jit_inc_out_entry_clears(jit_code, errors)
 
     stats.update({
         "stencils": len(descs),
@@ -1706,6 +1939,75 @@ entry:
 '''
 
 
+def _make_minimal_pass1_hybrid(arch: str = "x86_64") -> str:
+    base = _make_minimal_pass1_native(arch)
+    cc = "ghccc" if arch == "x86_64" else "preserve_nonecc"
+    asm_clear = 'module asm "  movq $0, 328(%r13)"' if arch == "x86_64" else 'module asm "  str xzr, [x20, #328]"'
+    thunks_ir = []
+    for tname in REQUIRED_JIT_OUTENT_THUNKS:
+        thunks_ir.append(f"""
+define internal {cc} i64 @{tname}(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) cold noinline nounwind {{
+entry:
+  %p_je = getelementptr inbounds i8, ptr %vm, i64 328
+  %je = load ptr, ptr %p_je, align 8
+  store ptr null, ptr %p_je, align 8
+  %r = musttail call {cc} i64 %je(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 0, i64 %method)
+  ret i64 %r
+}}""")
+    e0_ir = f"""
+{asm_clear}
+declare i64 @aot_dummy(ptr, ptr, ptr, i64, i32) nounwind
+define dso_local {cc} i64 @llvmir_aot_exec_e0_impl(ptr %vm, ptr %aot_fn, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {{
+entry:
+  %p_cje = getelementptr inbounds i8, ptr %vm, i64 328
+  store ptr null, ptr %p_cje, align 8
+  %ares = call i64 %aot_fn(ptr %vm, ptr %sp, ptr %fp, i64 %method, i32 0)
+  %r = musttail call {cc} i64 @vm_h_0_nop_s0(ptr %vm, ptr null, ptr %sp, ptr %fp, i64 %ares, i64 %method)
+  ret i64 %r
+}}
+"""
+    return base + "\n".join(thunks_ir) + e0_ir
+
+
+def _make_minimal_jit_inc() -> str:
+    return """
+    switch (hole) { case HOLE_COLD: break; }
+    int32_t llvmir_rt_jit_compile(LLVMIRHotState *st) {
+        if (ok) { st->jitOutEntry = code; return 1; }
+        st->jitOutEntry = NULL;
+        return 0;
+    }
+    int32_t llvmir_rt_jit_compile_block(LLVMIRHotState *st) {
+        if (ok) { st->jitOutEntry = code; return 1; }
+        st->jitOutEntry = NULL;
+        return 0;
+    }
+    static void llvmir_jit_try_osr(LLVMIRHotState *st, int allow) {
+        st->jitOutEntry = NULL;
+        if (!allow) return;
+        st->jitOutEntry = code;
+    }
+    static void llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *cip) {
+        st->jitOutEntry = NULL;
+        if (!cip) return;
+        st->jitOutEntry = rpc;
+    }
+    int32_t llvmir_rt_jit_prim_fallback(LLVMIRHotState *st) {
+        st->jitOutEntry = NULL;
+        pf();
+        interpretGeneric(0, 0);
+        return 0;
+    }
+    int32_t llvmir_rt_jit_pic_miss(LLVMIRHotState *st) {
+        st->jitOutEntry = NULL;
+        llvmir_rt_call_prim(st);
+        interpretGeneric(0, 0);
+        st->jitOutEntry = aot_e0;
+        return 2;
+    }
+"""
+
+
 def _make_minimal_pass2_hdr(arch: str = "x86_64") -> str:
     A = arch.upper()
     rel = "{ 4, RELOC_X64_REL32, HOLE_COLD, -4 }" if arch == "x86_64" else "{ 4, RELOC_A64_CONDBR19, HOLE_COLD, 0 }"
@@ -2113,6 +2415,78 @@ def run_self_test() -> int:
         "forbidden `nsw`",
     )
 
+    # C4 Pass 1 extA (op 224) / op 249 (bc_push_full_closure) guards
+    p1_x64_bad_224 = p1_x64.replace(
+        ", ".join(["ptr @vm_h_0_nop_s0"] + ["ptr @llvmir_thunk_generic_s0"] * 255),
+        ", ".join(
+            ["ptr @vm_h_0_nop_s0"]
+            + ["ptr @llvmir_thunk_generic_s0"] * 223
+            + ["ptr @vm_h_224_exta_s0"]
+            + ["ptr @llvmir_thunk_generic_s0"] * 31
+        ),
+        1,
+    ) + (
+        "\ndefine internal ghccc i64 @vm_h_224_exta_s0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method) nounwind {\n"
+        "entry:\n  %r = musttail call ghccc i64 @vm_h_0_nop_s0(ptr %vm, ptr %ip, ptr %sp, ptr %fp, i64 %tos, i64 %method)\n  ret i64 %r\n}\n"
+    )
+    expect_fail(
+        "p1_c4_op224_inline_handler_rejected",
+        verify_pass1_native(parse_ir_text(p1_x64_bad_224), "x86_64", None)[0],
+        "never enters op 249 (bc_push_full_closure) with extA != 0",
+    )
+    prep_good = 'llvmirGenericExt:\nfor lab, nxt in (("extABytecode", "case 225:"), ("extBBytecode", "case 226:")):\n    goto llvmirGenericExt;\n'
+    prep_errs: List[str] = []
+    verify_prepare_interp_exta(prep_good, prep_errs)
+    expect_pass("p1_c4_prepare_interp_exta_clean", prep_errs)
+    prep_bad_errs: List[str] = []
+    verify_prepare_interp_exta('for lab, nxt in (("extBBytecode", "case 226:")):\n    goto llvmirGenericExt;\n', prep_bad_errs)
+    expect_fail("p1_c4_prepare_interp_missing_exta", prep_bad_errs, "extABytecode")
+    prep_bad_goto_errs: List[str] = []
+    verify_prepare_interp_exta('for lab, nxt in (("extABytecode", "case 225:")):\n    break;\n', prep_bad_goto_errs)
+    expect_fail("p1_c4_prepare_interp_missing_goto", prep_bad_goto_errs, "llvmirGenericExt")
+
+    # C4 Hybrid Pass 1 st->jitOutEntry clearing guards (x86_64 & aarch64)
+    p1_hyb_x64 = _make_minimal_pass1_hybrid("x86_64")
+    p1_hyb_a64 = _make_minimal_pass1_hybrid("aarch64")
+    expect_pass("p1_c4_hybrid_x64_clean", verify_pass1_native(parse_ir_text(p1_hyb_x64), "x86_64", None)[0])
+    expect_pass("p1_c4_hybrid_a64_clean", verify_pass1_native(parse_ir_text(p1_hyb_a64), "aarch64", None)[0])
+    expect_fail(
+        "p1_c4_hybrid_aot_e0_missing_entry_clear",
+        verify_pass1_native(
+            parse_ir_text(p1_hyb_x64.replace("  store ptr null, ptr %p_cje, align 8\n", "", 1)),
+            "x86_64",
+            None,
+        )[0],
+        "entry block must clear st->jitOutEntry",
+    )
+    expect_fail(
+        "p1_c4_hybrid_thunk_missing_clear",
+        verify_pass1_native(
+            parse_ir_text(p1_hyb_x64.replace("  store ptr null, ptr %p_je, align 8\n", "", 1)),
+            "x86_64",
+            None,
+        )[0],
+        "without clearing `store ptr null`",
+    )
+    expect_fail(
+        "p1_c4_hybrid_x64_missing_asm_clear",
+        verify_pass1_native(
+            parse_ir_text(p1_hyb_x64.replace("movq $0, 328(%r13)", "nop")),
+            "x86_64",
+            None,
+        )[0],
+        "missing mode-5 st->jitOutEntry clear",
+    )
+    expect_fail(
+        "p1_c4_hybrid_a64_missing_asm_clear",
+        verify_pass1_native(
+            parse_ir_text(p1_hyb_a64.replace("str xzr, [x20, #328]", "nop")),
+            "aarch64",
+            None,
+        )[0],
+        "missing mode-5 st->jitOutEntry clear",
+    )
+
     # ---- Pass 1 Wasm ----
     p1_w = _make_minimal_pass1_wasm()
     expect_pass("p1_wasm_clean", verify_pass1_wasm(parse_ir_text(p1_w), None)[0])
@@ -2155,6 +2529,19 @@ def run_self_test() -> int:
         "p1_wasm_missing_keep_barrier",
         verify_pass1_wasm(parse_ir_text(p1_w.replace('call i32 asm "", "=r,0"(i32 0)', "add i32 0, 0")), None)[0],
         "KEEP(bc)",
+    )
+    expect_fail(
+        "p1_wasm_c4_op224_mapped_rejected",
+        verify_pass1_wasm(
+            parse_ir_text(
+                p1_w.replace(
+                    "    i32 256, label %h_op0_s1_0",
+                    "    i32 224, label %h_op0_s0_0\n    i32 256, label %h_op0_s1_0\n    i32 480, label %h_op0_s1_0",
+                )
+            ),
+            None,
+        )[0],
+        "must not map opcode 224 (extA)",
     )
 
     # ---- Pass 2 Stencils (.ll & .h, x86_64 & aarch64) ----
@@ -2205,6 +2592,32 @@ def run_self_test() -> int:
         "p2_hole_only_in_comment",
         verify_pass2_stencils_header(h2_x64, "x86_64", "/* HOLE_COLD mentioned only in comment */\n")[0],
         "no `case HOLE_COLD:`",
+    )
+    jit_inc_good = _make_minimal_jit_inc()
+    expect_pass("p2_c4_jit_inc_out_entry_clean", verify_pass2_stencils_header(h2_x64, "x86_64", jit_inc_good)[0])
+    expect_fail(
+        "p2_c4_jit_inc_pic_miss_missing_clear",
+        verify_pass2_stencils_header(
+            h2_x64,
+            "x86_64",
+            jit_inc_good.replace(
+                "int32_t llvmir_rt_jit_pic_miss(LLVMIRHotState *st) {\n        st->jitOutEntry = NULL;",
+                "int32_t llvmir_rt_jit_pic_miss(LLVMIRHotState *st) {",
+            ),
+        )[0],
+        "llvmir_rt_jit_pic_miss` missing `st->jitOutEntry = NULL;`",
+    )
+    expect_fail(
+        "p2_c4_jit_inc_prim_fallback_clear_after_call",
+        verify_pass2_stencils_header(
+            h2_x64,
+            "x86_64",
+            jit_inc_good.replace(
+                "st->jitOutEntry = NULL;\n        pf();",
+                "pf();\n        st->jitOutEntry = NULL;",
+            ),
+        )[0],
+        "llvmir_rt_jit_prim_fallback` executes `pf(` before clearing",
     )
 
     # ---- Pass 3 AOT (x86_64, aarch64, wasm64) ----
@@ -2483,7 +2896,22 @@ def run_mutate_real(args: argparse.Namespace) -> int:
             ("corrupt_dispatch_null", "ll", text.replace("ptr @vm_h_0_", "ptr null ; @vm_h_0_", 1), "is null"),
             ("inject_alloca", "ll", re.sub(r"(define internal [^\n]+@vm_h_\w+[^\n]*\{\n[^\n]*:\n)", r"\1  %bad_alloca = alloca i64\n", text, count=1), "forbidden `alloca`"),
             ("inject_hb_nsw", "ll", re.sub(r"(define internal [^\n]+@vm_h_\w+[^\n]*\{\n[^\n]*:\n)", r"\1  %hb = load i32, ptr @ioHeartbeatPollCountdown, align 4\n  %hd = sub nsw i32 %hb, 1\n  store i32 %hd, ptr @ioHeartbeatPollCountdown, align 4\n", text, count=1), "forbidden `nsw`"),
+            ("inject_op224_handler", "ll", re.sub(r"@vm_h_0_([A-Za-z0-9_]+_s0)", r"@vm_h_224_\1", text), "forbidden inline Pass 1 handler @vm_h_224_"),
         ])
+        if "store ptr null, ptr %p_cje" in text:
+            mutations.append((
+                "drop_aot_e0_jit_out_clear",
+                "ll",
+                text.replace("store ptr null, ptr %p_cje", "store ptr %aot_fn, ptr %p_cje", 1),
+                "entry block must clear st->jitOutEntry",
+            ))
+        if "store ptr null, ptr %p_je" in text:
+            mutations.append((
+                "drop_jit_thunk_out_clear",
+                "ll",
+                text.replace("store ptr null, ptr %p_je,", "; dropped clear", 1),
+                "without clearing `store ptr null`",
+            ))
     elif args.mode == "pass1-wasm":
         mutations.extend([
             ("inject_nounwind_fn", "ll", text.replace(") {", ") nounwind {", 1), "forbidden `nounwind`"),
@@ -2511,6 +2939,19 @@ def run_mutate_real(args: argparse.Namespace) -> int:
                     htxt.replace("RELOC_A64_CONDBR19, HOLE_COLD", "RELOC_A64_TSTBR14, HOLE_COLD", 1),
                     "RELOC_A64_TSTBR14 targeting HOLE_COLD",
                 ))
+            if args.jit_inc:
+                jtxt = open(args.jit_inc, "r", encoding="utf-8").read()
+                mutations.append((
+                    "drop_pic_miss_out_entry_clear",
+                    "jit",
+                    re.sub(
+                        r"(llvmir_rt_jit_pic_miss\s*\([^)]*\)\s*\{[\s\S]*?)st->jitOutEntry\s*=\s*NULL;",
+                        r"\1/* dropped */",
+                        jtxt,
+                        count=1,
+                    ),
+                    "llvmir_rt_jit_pic_miss` missing `st->jitOutEntry = NULL;`",
+                ))
     elif args.mode == "pass3-aot":
         mutations.extend([
             ("trunc_ext_b", "ll", text.replace("%ext_b = phi i64", "%ext_b = phi i32", 1), "`%ext_b` must be `i64`"),
@@ -2533,13 +2974,21 @@ def run_mutate_real(args: argparse.Namespace) -> int:
     passed = 0
     failed = 0
     for mname, kind, mtxt, expected_sub in mutations:
-        orig = open(args.header, "r", encoding="utf-8").read() if kind == "hdr" else text
+        if kind == "hdr":
+            orig = open(args.header, "r", encoding="utf-8").read()
+        elif kind == "jit":
+            orig = open(args.jit_inc, "r", encoding="utf-8").read()
+        else:
+            orig = text
         if mtxt == orig:
             failed += 1
             print(f"MUTATE-REAL FAIL (mutation '{mname}' did not modify file!)", file=sys.stderr)
             continue
         if kind == "hdr":
             errs, _ = verify_pass2_stencils_header(mtxt, args.arch)
+        elif kind == "jit":
+            htxt_clean = open(args.header, "r", encoding="utf-8").read()
+            errs, _ = verify_pass2_stencils_header(htxt_clean, args.arch, mtxt)
         else:
             mod = parse_ir_text(mtxt)
             if args.mode == "pass1-native":

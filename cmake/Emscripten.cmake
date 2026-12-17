@@ -45,6 +45,10 @@ set(WASM_SLICE_MS "20" CACHE STRING "Length of a slice of the VM in milliseconds
 option(WASM_WORLD "Prepare the image of the Pharo world for web/ (needs WASM_HOST_PHARO)" ON)
 set(WASM_IMAGE_ZIP "" CACHE FILEPATH "The Pharo 12 image zip, instead of downloading it")
 set(WASM_HOST_PHARO "" CACHE FILEPATH "A native Pharo VM, which prepares the image of the world")
+set(WASM_HOST_IMAGE "" CACHE FILEPATH "A Pharo image (e.g. VMMaker.image) used by build-time Pass 3 AOT compilation")
+set(LLVMIR_LLVM_ST_DIR "" CACHE PATH "Path to llvm.st repository root containing src/BaselineOfLLVM (Pass 3 AOT compiler)")
+set(LLVMIR_PHARO_VM "" CACHE FILEPATH "Optional Pharo headless VM executable override for build-time Pass 3 AOT compilation")
+set(LLVMIR_PHARO_IMAGE "" CACHE FILEPATH "Optional Pharo .image file override for build-time Pass 3 AOT compilation")
 set(WASM_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}" CACHE PATH "Where node/ and web/ are staged")
 
 if(NOT NODE_JS_EXECUTABLE)
@@ -295,16 +299,78 @@ if(LLVM_IR_INTERP)
         set(_llvmir_wasm_addr_flag "--address32")
     endif()
     set(_llvmir_wasm_aot_flag)
+    set(_llvmir_wasm_aot_vm_args)
+    set(_llvmir_wasm_aot_st_deps)
     if(LLVM_IR_AOT)
         if(NOT EXISTS "${LLVM_IR_AOT_PROFILE}")
             message(FATAL_ERROR "LLVM_IR_AOT=ON: profile file not found: ${LLVM_IR_AOT_PROFILE}")
+        endif()
+        set(LLVMIR_AOT_COMPILE_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile-aot-profile.sh")
+        if(NOT EXISTS "${LLVMIR_AOT_COMPILE_SCRIPT}")
+            message(FATAL_ERROR "LLVM_IR_AOT=ON (Emscripten): Pass 3 AOT compiler driver not found: ${LLVMIR_AOT_COMPILE_SCRIPT}")
+        endif()
+        set(_llvmir_wasm_llvm_st_resolved "${LLVMIR_LLVM_ST_DIR}")
+        if(NOT _llvmir_wasm_llvm_st_resolved AND DEFINED ENV{LLVM_ST_DIR} AND NOT "$ENV{LLVM_ST_DIR}" STREQUAL "")
+            set(_llvmir_wasm_llvm_st_resolved "$ENV{LLVM_ST_DIR}")
+        endif()
+        if(_llvmir_wasm_llvm_st_resolved)
+            get_filename_component(_llvmir_wasm_llvm_st_resolved "${_llvmir_wasm_llvm_st_resolved}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+        else()
+            foreach(_llvmir_wasm_st_cand
+                "${CMAKE_CURRENT_SOURCE_DIR}/plugins/LLVMOrcPlugin/llvm.st"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../llvm.st"
+            )
+                get_filename_component(_llvmir_wasm_st_cand_abs "${_llvmir_wasm_st_cand}" ABSOLUTE)
+                if(IS_DIRECTORY "${_llvmir_wasm_st_cand_abs}/src/BaselineOfLLVM")
+                    set(_llvmir_wasm_llvm_st_resolved "${_llvmir_wasm_st_cand_abs}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if(NOT _llvmir_wasm_llvm_st_resolved OR NOT IS_DIRECTORY "${_llvmir_wasm_llvm_st_resolved}/src/BaselineOfLLVM")
+            message(FATAL_ERROR
+                "LLVM_IR_AOT=ON (Emscripten): llvm.st repository (containing src/BaselineOfLLVM) not found. "
+                "Initialize the submodule (`git submodule update --init -- plugins/LLVMOrcPlugin/llvm.st`) "
+                "or pass -DLLVMIR_LLVM_ST_DIR=<path/to/llvm.st>.")
+        endif()
+        set(LLVMIR_LLVM_ST_DIR "${_llvmir_wasm_llvm_st_resolved}")
+        if(NOT CMAKE_VERSION VERSION_LESS "3.12")
+            file(GLOB_RECURSE _llvmir_wasm_aot_st_deps CONFIGURE_DEPENDS
+                "${LLVMIR_LLVM_ST_DIR}/src/*.st"
+                "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
+            )
+        else()
+            file(GLOB_RECURSE _llvmir_wasm_aot_st_deps
+                "${LLVMIR_LLVM_ST_DIR}/src/*.st"
+                "${LLVMIR_LLVM_ST_DIR}/src/*.properties"
+            )
+        endif()
+        if(LLVMIR_PHARO_VM)
+            get_filename_component(_llvmir_wasm_vm_abs "${LLVMIR_PHARO_VM}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+            list(APPEND _llvmir_wasm_aot_vm_args --vm "${_llvmir_wasm_vm_abs}")
+        elseif(WASM_HOST_PHARO AND EXISTS "${WASM_HOST_PHARO}")
+            list(APPEND _llvmir_wasm_aot_vm_args --vm "${WASM_HOST_PHARO}")
+        elseif(EXISTS "${WASM_STAGE_DIR}/host/build/vmmaker/vm/pharo")
+            list(APPEND _llvmir_wasm_aot_vm_args --vm "${WASM_STAGE_DIR}/host/build/vmmaker/vm/pharo")
+        elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/build/vmmaker/vm/pharo")
+            list(APPEND _llvmir_wasm_aot_vm_args --vm "${GENERATED_SOURCE_DIR}/build/vmmaker/vm/pharo")
+        endif()
+        if(LLVMIR_PHARO_IMAGE)
+            get_filename_component(_llvmir_wasm_img_abs "${LLVMIR_PHARO_IMAGE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+            list(APPEND _llvmir_wasm_aot_vm_args --image "${_llvmir_wasm_img_abs}")
+        elseif(WASM_HOST_IMAGE AND EXISTS "${WASM_HOST_IMAGE}")
+            list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_HOST_IMAGE}")
+        elseif(EXISTS "${WASM_STAGE_DIR}/host/build/vmmaker/image/VMMaker.image")
+            list(APPEND _llvmir_wasm_aot_vm_args --image "${WASM_STAGE_DIR}/host/build/vmmaker/image/VMMaker.image")
+        elseif(GENERATED_SOURCE_DIR AND EXISTS "${GENERATED_SOURCE_DIR}/build/vmmaker/image/VMMaker.image")
+            list(APPEND _llvmir_wasm_aot_vm_args --image "${GENERATED_SOURCE_DIR}/build/vmmaker/image/VMMaker.image")
         endif()
         set(_llvmir_wasm_aot_flag "--aot")
         set(LLVMIR_AOT_WASM_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.ll")
         set(LLVMIR_AOT_WASM_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_aot_pass3_wasm.stamp")
         list(APPEND LLVMIR_VERIFY_STAMPS "${LLVMIR_AOT_WASM_VERIFY_STAMP}")
         set(LLVMIR_AOT_WASM_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.o")
-        message(STATUS "LLVM_IR_AOT=ON (Emscripten): build-time Pass 3 Offline Whole-Method AOT enabled (profile=${LLVM_IR_AOT_PROFILE})")
+        message(STATUS "LLVM_IR_AOT=ON (Emscripten): build-time Pass 3 Offline Whole-Method AOT enabled (profile=${LLVM_IR_AOT_PROFILE}, llvm.st=${LLVMIR_LLVM_ST_DIR})")
     endif()
     set(_llvmir_wasm_opt_flag -O3)
     if(CMAKE_BUILD_TYPE MATCHES "Debug")
@@ -339,6 +405,7 @@ if(LLVM_IR_INTERP)
     file(WRITE "${_llvmir_wasm_cfg_tmp}"
         "INTERP=${LLVM_IR_INTERP}\nAOT=${LLVM_IR_AOT}\nAOT_FLAG=${_llvmir_wasm_aot_flag}\n"
         "AOT_PROFILE=${LLVM_IR_AOT_PROFILE}\nADDR_FLAG=${_llvmir_wasm_addr_flag}\n"
+        "AOT_LLVM_ST=${LLVMIR_LLVM_ST_DIR}\nAOT_VM_ARGS=${_llvmir_wasm_aot_vm_args}\n"
         "AOT_UNROLL_FLAGS=${_llvmir_wasm_aot_unroll_flags}\n"
         "WEB_M64=${WASM_WEB_MEMORY64}\nNODE_M64=${WASM_NODE_MEMORY64}\n"
         "SJLJ=${PHARO_WASM_SJLJ_FLAGS}\nOPT=${_llvmir_wasm_opt_flag}\n"
@@ -442,15 +509,18 @@ if(LLVM_IR_INTERP)
     if(LLVM_IR_AOT)
         add_custom_command(
             OUTPUT "${LLVMIR_AOT_WASM_LL}"
-            COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
-                    "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
+            COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    --canonical "${LLVMIR_CANONICAL_LL}"
+                    --profile "${LLVM_IR_AOT_PROFILE}"
                     --target wasm64 --os emscripten ${_llvmir_wasm_addr_flag}
+                    --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                    ${_llvmir_wasm_aot_vm_args}
                     -o "${LLVMIR_AOT_WASM_LL}"
             DEPENDS "${LLVMIR_CANONICAL_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
                     "${LLVM_IR_AOT_PROFILE}"
-                    "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
-                    "${LLVMIR_ROOT}/tools/lower_pass1.py"
+                    "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    ${_llvmir_wasm_aot_st_deps}
             COMMENT "LLVM-IR Wasm Pass 3: lowering canonical IR + profile to WebAssembly Whole-Method AOT IR"
             VERBATIM)
         add_custom_command(
@@ -525,15 +595,18 @@ if(LLVM_IR_INTERP)
             set(LLVMIR_AOT_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/aot_pass3_wasm_a32.o")
             add_custom_command(
                 OUTPUT "${LLVMIR_AOT_WASM_WEB_LL}"
-                COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
-                        "${LLVMIR_CANONICAL_LL}" "${LLVM_IR_AOT_PROFILE}"
+                COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                        --canonical "${LLVMIR_CANONICAL_LL}"
+                        --profile "${LLVM_IR_AOT_PROFILE}"
                         --target wasm64 --os emscripten --address32
+                        --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                        ${_llvmir_wasm_aot_vm_args}
                         -o "${LLVMIR_AOT_WASM_WEB_LL}"
                 DEPENDS "${LLVMIR_CANONICAL_LL}"
                         "${LLVMIR_WASM_CONFIG_STAMP}"
                         "${LLVM_IR_AOT_PROFILE}"
-                        "${LLVMIR_ROOT}/tools/lower_pass3_aot.py"
-                        "${LLVMIR_ROOT}/tools/lower_pass1.py"
+                        "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                        ${_llvmir_wasm_aot_st_deps}
                 COMMENT "LLVM-IR Wasm Pass 3 (web --address32): lowering canonical IR + profile to WebAssembly Whole-Method AOT IR"
                 VERBATIM)
             add_custom_command(

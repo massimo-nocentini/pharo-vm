@@ -273,7 +273,7 @@ endif
 endif
 
 # What an offline build is given must exist
-$(foreach v,WASM_IMAGE_ZIP WASM_DEPS_DIR WASM_GENERATED WASM_VMMAKER_IMAGE WASM_VMMAKER_VM WASM_HOST_PHARO,\
+$(foreach v,WASM_IMAGE_ZIP WASM_DEPS_DIR WASM_GENERATED WASM_VMMAKER_IMAGE WASM_VMMAKER_VM WASM_HOST_PHARO WASM_HOST_IMAGE LLVMIR_LLVM_ST_DIR,\
   $(if $(and $($v),$(filter command line environment,$(origin $v))),\
     $(if $(wildcard $(abspath $($v))),,$(error $v: $(abspath $($v)) does not exist))))
 
@@ -379,12 +379,15 @@ ifeq ($(WASM_GENERATED),)
 GEN := $(W)/host
 GEN_STAMP := $(W)/host/.generated
 WASM_HOST_PHARO ?= $(VMMAKER_VM)
+WASM_HOST_IMAGE ?= $(VMMAKER_IMAGE)
 else
 GEN := $(abspath $(WASM_GENERATED))
 GEN_STAMP :=
 WASM_HOST_PHARO ?= $(if $(WASM_VMMAKER_VM),$(VMMAKER_VM),$(wildcard $(W)/host/build/vmmaker/vm/pharo))
+WASM_HOST_IMAGE ?= $(if $(VMMAKER_IMAGE_SOURCE),$(VMMAKER_IMAGE_SOURCE),$(firstword $(wildcard $(GEN)/build/vmmaker/image/VMMaker.image $(GEN)/vmmaker-image/*.image $(VMMAKER_IMAGE))))
 endif
 HOST_PHARO := $(if $(WASM_HOST_PHARO),$(abspath $(WASM_HOST_PHARO)))
+HOST_IMAGE := $(if $(WASM_HOST_IMAGE),$(abspath $(WASM_HOST_IMAGE)))
 IMAGE_ZIP := $(if $(WASM_IMAGE_ZIP),$(abspath $(WASM_IMAGE_ZIP)))
 DEPS_DIR := $(if $(WASM_DEPS_DIR),$(abspath $(WASM_DEPS_DIR)))
 # The host tree builds the VMMaker VM and generates the sources: it needs no
@@ -434,6 +437,8 @@ WASM_CMAKE_FLAGS = \
   "-DWASM_GIT_PROXY=$(WASM_GIT_PROXY)" \
   "-DWASM_DEPS_DIR=$(DEPS_DIR)" \
   "-DWASM_HOST_PHARO=$(HOST_PHARO)" \
+  "-DWASM_HOST_IMAGE=$(HOST_IMAGE)" \
+  $(if $(LLVMIR_LLVM_ST_DIR),"-DLLVMIR_LLVM_ST_DIR=$(abspath $(LLVMIR_LLVM_ST_DIR))") \
   -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
   "-DGENERATED_SOURCE_DIR=$(GEN)" \
   "-DWASM_STAGE_DIR=$(W)" \
@@ -495,7 +500,8 @@ $(W)/config.make: FORCE | $(W)/.make-wasm
 	  echo "WASM_GIT_PROXY = $(WASM_GIT_PROXY)"; \
 	  echo "WASM_DEPS_DIR = $(DEPS_DIR)"; \
 	  echo "WASM_GENERATED = $(if $(WASM_GENERATED),$(GEN))"; \
-	  echo "WASM_HOST_PHARO = $(HOST_PHARO)"; } >$@.tmp
+	  echo "WASM_HOST_PHARO = $(HOST_PHARO)"; \
+	  echo "LLVMIR_LLVM_ST_DIR = $(if $(LLVMIR_LLVM_ST_DIR),$(abspath $(LLVMIR_LLVM_ST_DIR)))"; } >$@.tmp
 	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@ && echo "make wasm: settings recorded in $@"; fi
 
 $(W)/config-host.make: FORCE | $(W)/.make-wasm
