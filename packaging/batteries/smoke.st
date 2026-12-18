@@ -26,14 +26,17 @@ tests of a few packages pass:
 	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), ModernMorphic-Tests
 	        (ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded HiDPI overrides,
 	        which put the theme and standard fonts back after each test), Fzf-Tests (pure Smalltalk fuzzy matching engine
-	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests), LLVM-Compiler-Tests,
+	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests), AI-Core-Tests,
+	        AI-Gemini-Decisions-Tests and AI-Gemini-Decisions-UI-Tests (offline Gemini Decisions API wire-schema,
+	        multimodal content, control-flow, batched reranker and Spec2 Inspector tests), LLVM-Compiler-Tests,
 	        LLVM-Orc-Tests (whose live ORC execution tests skip without LLVMOrcPlugin) and LLVM-VMBackend-Tests
 	        (whose pharo-vm checkout parity tests skip without a repo checkout): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
 	        FontsST-Noto-Tests when BATTERIES_FONTS_GROUPS has not NotoTests, ModernMorphic-Tests when
 	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, Fzf-Tests when BATTERIES_FZF_GROUPS has
-	        neither Tests nor default, and LLVM-Compiler-Tests, LLVM-Orc-Tests and LLVM-VMBackend-Tests when
+	        neither Tests nor default, AI-Core-Tests, AI-Gemini-Decisions-Tests and AI-Gemini-Decisions-UI-Tests when
+	        BATTERIES_AI_GROUPS has neither Tests nor default, and LLVM-Compiler-Tests, LLVM-Orc-Tests and LLVM-VMBackend-Tests when
 	        BATTERIES_LLVM_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
@@ -66,7 +69,9 @@ classes := #( #LLVMCompiler #LLVMTailRecursionPlugin #LLVMInlineSelfPlugin #LLVM
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
 	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #NotoFonts #NotoSansFonts #NotoSansMonoFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme
-	#ModernCairoStamps #ModernMorphicOverrides #FzfAlgorithm #FzfMatcher #FzfSpotter #FzfSpotterPresenter #PharoBatteriesWelcome ).
+	#ModernCairoStamps #ModernMorphicOverrides #FzfAlgorithm #FzfMatcher #FzfSpotter #FzfSpotterPresenter
+	#AIJsonCodec #AISimdJsonCodec #AIInputBuilder #GeminiDecisionRubric #GeminiDecisionsClient #GeminiDecisionReranker #GeminiDecisionBarRenderer
+	#PharoBatteriesWelcome ).
 classes do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
 (MCWorkingCopy allWorkingCopies select: [ :copy | copy packageName beginsWith: 'RTree' ]) do: [ :copy |
@@ -85,7 +90,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
 	#( 'llvm.st' 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
 		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'treesitter.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
-		'Containers-Category' 'fonts.st' 'modern-morphic.st' 'fzf.st' ) do: [ :name |
+		'Containers-Category' 'fonts.st' 'modern-morphic.st' 'fzf.st' 'ai.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
 				problems add: 'the welcome page does not name ' , name ] ].
 	canvas := RSCanvas new extent: 760 @ 620; yourself.
@@ -234,6 +239,18 @@ UITheme current class name = #ModernLightTheme
 ((Smalltalk globals at: #FzfSpotter) isInstalledAsSpotter)
 	ifTrue: [ problems add: 'FzfSpotter is installed over stock Spotter by default' ].
 
+"(ai.st Gemini Decisions API offline smoke: rubric + mock transport + calibrated yes/no answer)"
+(Smalltalk globals at: #GeminiDecisionsClient ifAbsent: [ nil ]) ifNotNil: [ :clientClass |
+	| transport client answer |
+	transport := (Smalltalk globals at: #AIBlockHttpTransport)
+		returningJson: '{"answers":{"q":{"type":"noul","noul":0.97,"confidence":0.97}},"usage":{"total_input_tokens":12,"total_output_tokens":0,"total_tokens":12}}'.
+	client := (clientClass withApiKey: 'smoke-key')
+		transport: transport;
+		yourself.
+	answer := client yesNo: 'Is this a smoke check?' on: 'smoke input'.
+	(answer isYesNo and: [ (answer probability closeTo: 0.97) and: [ answer isYesAtThreshold: 0.9 ] ])
+		ifFalse: [ problems add: 'GeminiDecisionsClient offline smoke did not return expected calibrated yes/no answer' ] ].
+
 "(the Zinc adapter is loaded, not installed)"
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
@@ -290,11 +307,12 @@ suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Test
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'Fzf-Tests'
+	'AI-Core-Tests' 'AI-Gemini-Decisions-Tests' 'AI-Gemini-Decisions-UI-Tests'
 	'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
-"(the groups of CMark, TreeSitter, MaterialIcons, Fonts, ModernMorphic, Fzf and LLVM that load.st was given may leave out their tests: the package of tests, and
+"(the groups of CMark, TreeSitter, MaterialIcons, Fonts, ModernMorphic, Fzf, AI and LLVM that load.st was given may leave out their tests: the package of tests, and
  the variable whose groups lack its group)"
 optional := Dictionary new.
 #( #( 'BATTERIES_TREESITTER_GROUPS' 'tests' 'TreeSitter-Tests' )
@@ -304,6 +322,9 @@ optional := Dictionary new.
 	#( 'BATTERIES_FONTS_GROUPS' 'NotoTests' 'FontsST-Noto-Tests' )
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' )
 	#( 'BATTERIES_FZF_GROUPS' 'Tests' 'Fzf-Tests' )
+	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Core-Tests' )
+	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Gemini-Decisions-Tests' )
+	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Gemini-Decisions-UI-Tests' )
 	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Compiler-Tests' )
 	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Orc-Tests' )
 	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-VMBackend-Tests' ) ) do: [ :each |

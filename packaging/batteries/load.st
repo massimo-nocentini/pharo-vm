@@ -33,6 +33,7 @@
 	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides and Tests),
 	                     then ModernMorphic installLight.
 	Fzf                  github://massimo-nocentini/fzf.st:master/src            default (Core, Spotter and Tests)
+	AI                   github://massimo-nocentini/ai.st:master/src             default (Core, Gemini-Decisions, Gemini-Decisions-UI and Tests)
 
 LLVM comes first: BaselineOfLLVM has zero external dependencies, and installing LLVMCompiler right after it means every
 subsequent Batteries project (RoassalMN, RTree, SimdCSV, ModernMorphic, Fzf, ...) is compiled natively through
@@ -73,7 +74,7 @@ Environment:
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
 	                         are LLVM, ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, TREESITTER, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
 	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
-	                         FONTS, MODERNMORPHIC, FZF
+	                         FONTS, MODERNMORPHIC, FZF, AI
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
@@ -132,7 +133,8 @@ projects := {
 		#( 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
 	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'Noto' 'NotoTests' ). 'Smalltalk globals at: #NotoSansFonts ifPresent: [ :fonts | fonts useAsDefault ].' }.
 	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installLight. ModernCairoStamps flushCache ].' }.
-	{ 'FZF'. 'Fzf'. 'github://massimo-nocentini/fzf.st:master/src'. #( 'default' ) } }.
+	{ 'FZF'. 'Fzf'. 'github://massimo-nocentini/fzf.st:master/src'. #( 'default' ) }.
+	{ 'AI'. 'AI'. 'github://massimo-nocentini/ai.st:master/src'. #( 'default' ) } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
 projects := projects collect: [ :each |
 	| key repository groups |

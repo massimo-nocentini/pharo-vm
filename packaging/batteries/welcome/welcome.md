@@ -43,6 +43,7 @@ Open this page again with **Help > Batteries**.
 | Project | What it adds |
 |:---|:---|
 | [WebFetch](https://github.com/massimo-nocentini/web-fetch.st) | HTTP and HTTPS by the `fetch` of the browser or of node, on WebAssembly; `WebFetchZinc install` sends the requests of Zinc through it; `WebFetchWebSocket` opens WebSocket clients by the `WebSocket` of the browser or of node |
+| [AI](https://github.com/massimo-nocentini/ai.st) | Pure-Smalltalk AI toolkit (`AI-Core` multimodal blocks, `SimdJSON`/`STONJSON` codec, pluggable HTTP transport) and Google Gemini Decisions API (`v1beta/decisions`) client (`GeminiDecisionRubric`, calibrated `noul`/`choice`/`score` answers, confidence-guarded control flow, single-pass batched `GeminiDecisionReranker`, `Form`/`Morph` PNG bridges, and Spec2 Inspector probability-bar views) |
 
 ### Language
 
