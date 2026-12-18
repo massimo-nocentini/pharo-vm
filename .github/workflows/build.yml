@@ -1173,6 +1173,20 @@ jobs:
             llc_extra=(-mattr=+reserve-x18)
           fi
           bash scripts/compile-aot-profile.sh \
+            --mode lower-pass1 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --arch "$cross" --os linux --with-jit --with-aot \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
+            -o "$RUNNER_TEMP/interp_pass1_${cross}.ll"
+          python3 -I src/llvmir/tools/verify_ir.py --mode pass1-native --arch "$cross" \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            "$RUNNER_TEMP/interp_pass1_${cross}.ll"
+          opt -O3 "$RUNNER_TEMP/interp_pass1_${cross}.ll" -o "$RUNNER_TEMP/interp_pass1_${cross}.bc"
+          llc -mtriple="${cross}-unknown-linux-gnu" -O3 -relocation-model=pic -filetype=obj \
+            "$RUNNER_TEMP/interp_pass1_${cross}.bc" -o "$RUNNER_TEMP/interp_pass1_${cross}.o"
+          test -s "$RUNNER_TEMP/interp_pass1_${cross}.o"
+          bash scripts/compile-aot-profile.sh \
             --mode lower-pass2 \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
             --target "$cross" \
@@ -1194,8 +1208,16 @@ jobs:
           # Phase 6: verify WebAssembly Pass 1 lowering (both --address32 and 64-bit) from the EXACT SAME canonical.ll
           for wflag in "--address32" ""; do
             tag="wasm64${wflag:+_a32}"
-            python3 -I src/llvmir/tools/lower_pass1_wasm.py $wflag build-llvmir-hybrid/llvmir/canonical.ll \
+            bash scripts/compile-aot-profile.sh \
+              --mode lower-pass1-wasm \
+              --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+              --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+              --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
+              $wflag \
               -o "$RUNNER_TEMP/interp_${tag}.ll"
+            python3 -I src/llvmir/tools/verify_ir.py --mode pass1-wasm \
+              --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+              "$RUNNER_TEMP/interp_${tag}.ll"
             opt -O3 "$RUNNER_TEMP/interp_${tag}.ll" -o "$RUNNER_TEMP/interp_${tag}.bc"
             llc -mtriple=wasm64-unknown-emscripten -O3 -filetype=obj \
               "$RUNNER_TEMP/interp_${tag}.bc" -o "$RUNNER_TEMP/interp_${tag}.o"
@@ -1227,6 +1249,8 @@ jobs:
           python3 -I src/llvmir/tools/verify_ir.py --self-test
           python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-native --arch "$arch" \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll build-llvmir-hybrid/llvmir/interp_pass1.ll
+          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-wasm \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll "$RUNNER_TEMP/interp_wasm64_a32.ll"
           python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass2-stencils --arch "$arch" \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
             --header "build-llvmir-hybrid/llvmir/stencils_${arch}.h" \

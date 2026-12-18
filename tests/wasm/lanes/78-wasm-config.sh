@@ -152,7 +152,7 @@ else
     elif ! { "$cmake" "-DSOURCE=$GEN/vm/src/interp.c" -DTABLE=vm_exports "-DOUTPUT=$TEST_DIR/off.c" -DMARKERS=ON \
 	    -P "$SRCDIR/cmake/emscripten/genPrimitiveTable.cmake" >configure.out 2>&1 && grep -q "^#include \".*/vm/src/interp\.c\"" off.c; }; then
 	fail off "genPrimitiveTable.cmake does not include interp.c: $(tail -n 3 configure.out | tr '\n' ' ')"
-    elif grep -rqE 'prepare_interp|prepare-interp|interp_llvmir|interp_pass1_wasm' off/CMakeFiles/PharoVMCore.dir off/build*.ninja 2>/dev/null; then
+    elif grep -rqE 'prepare_interp|prepare-interp|lower-pass1-wasm|interp_llvmir|interp_pass1_wasm' off/CMakeFiles/PharoVMCore.dir off/build*.ninja 2>/dev/null; then
 	fail off "LLVM-IR interpreter is compiled with LLVM_IR_INTERP=OFF"
     elif ! grep -rqs "DSOURCE=$GEN/vm/src/interp\.c" off/CMakeFiles/PharoVMCore.dir off/build.ninja; then
 	fail off "the interpreter compiled with LLVM_IR_INTERP=OFF is not $GEN/vm/src/interp.c"
@@ -197,7 +197,7 @@ else
 	name=python
 	real=$(command -v "$python")
 	with_llvmir() { configure -DLLVM_IR_INTERP=ON -DLLVM_IR_AOT=OFF -DWASM_TUNE=OFF -DWASM_NODE_MEMORY64=1 -DPHARO_WASM_PYTHON3= "$@"; }
-	made_by() { grep -rqsE "(^|[[:space:]\"'])$1 -I .*(lower_pass1_wasm|verify_ir)\.py" off/CMakeFiles/PharoVMCore.dir off/build.ninja; }
+	made_by() { grep -rqsE "(^|[[:space:]\"'])$1 -I .*verify_ir\.py" off/CMakeFiles/llvmir_verify.dir off/CMakeFiles/PharoVMCore.dir off/build.ninja; }
 	# (links: emcmake sets EMSDK_PYTHON to what Python says that it is)
 	for d in python-1 python-2; do
 	    mkdir -p $d && ln -sf "$real" $d/python3
@@ -210,7 +210,7 @@ else
 	    fail python "pharo-web-stock target is missing when LLVM_IR_INTERP=ON and WASM_STOCK_INTERP=ON"
 	elif rm -r python-1; ! ( EMSDK_PYTHON=$TEST_DIR/python-2/python3; export EMSDK_PYTHON; with_llvmir ) || ! made_by "$TEST_DIR/python-2/python3"; then
 	    fail python "the python3 of the configure before is gone, and EMSDK_PYTHON not taken: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
-	elif rm -r python-2; ! ( EMSDK_PYTHON=; unset EMSDK_PYTHON; PATH=$(dirname "$real"):$PATH; with_llvmir ) || made_by "$TEST_DIR/python-2/python3" || ! grep -rqsE "(lower_pass1_wasm|verify_ir)\.py" off/CMakeFiles/PharoVMCore.dir off/build.ninja; then
+	elif rm -r python-2; ! ( EMSDK_PYTHON=; unset EMSDK_PYTHON; PATH=$(dirname "$real"):$PATH; with_llvmir ) || made_by "$TEST_DIR/python-2/python3" || ! grep -rqsE "verify_ir\.py" off/CMakeFiles/llvmir_verify.dir off/CMakeFiles/PharoVMCore.dir off/build.ninja; then
 	    # (emcmake may re-export EMSDK_PYTHON from its own python; either way the deleted python-2 must not be used)
 	    fail python "the python3 of the configure before is gone, and fallback python not taken: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
 	elif ! ( PATH=$(dirname "$real"):$PATH; with_llvmir "-DPHARO_WASM_PYTHON3=$(basename "$real")" ) || ! made_by "$(basename "$real")"; then

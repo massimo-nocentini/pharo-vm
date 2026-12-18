@@ -5,7 +5,7 @@
  *   - src/llvmir/src/bytecodes.c      (canonical C DSL -> clang -emit-llvm)
  *   - src/llvmir/src/runtime_bridge.inc (included in interp_llvmir.c, verified
  *                                       against generated interp.c via _Static_assert)
- *   - src/llvmir/tools/lower_pass1.py  (LLVM IR Pass 1 lowering)
+ *   - llvm.st LLVMPass1NativeCompiler / LLVMPass1WasmCompiler (LLVM IR Pass 1 lowering)
  */
 #ifndef PHARO_LLVMIR_SPUR64_TYPES_H
 #define PHARO_LLVMIR_SPUR64_TYPES_H
@@ -220,7 +220,7 @@ static inline __attribute__((always_inline)) double spur64_sfloat_val(Oop oop) {
  * LLVMIRHotState - Compact cache-aligned bridge struct pinned in %vm (r13).
  *
  * Fixed offsets checked via _Static_assert in runtime_bridge.inc and matched
- * by lower_pass1.py!
+ * by llvm.st LLVMHotStateOffsets!
  * ========================================================================= */
 typedef struct LLVMIRHotState {
     Oop       nilObj;               /*   0 */

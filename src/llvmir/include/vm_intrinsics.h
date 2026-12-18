@@ -6,7 +6,7 @@
  * LLVM IR intrinsic calls (`call ... @vm_*`), cleanly separating Spur64 bytecode
  * semantics from backend lowering:
  *
- *   - Pass 1 (lower_pass1.py): lowers canonical.ll to a native x86-64
+ *   - Pass 1 (`llvm.st` `LLVMPass1NativeCompiler` / `LLVMPass1WasmCompiler`): lowers canonical.ll to a native x86-64 / AArch64
  *     ghccc + musttail threaded interpreter with TOS=0/1 register caching
  *     and zero-C-call hot paths (all slow paths tail-call cold thunks).
  *   - Future Pass 2: Copy-and-Patch JIT stencils against the same Spur64 frames.

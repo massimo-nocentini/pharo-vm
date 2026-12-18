@@ -879,7 +879,13 @@ def verify_pass1_wasm(
     errors: List[str] = []
     stats: Dict[str, int] = {}
 
-    check_datalayout_and_triple(mod, ("wasm64-unknown-emscripten",), canonical_path, errors)
+    check_datalayout_and_triple(
+        mod,
+        ("wasm64-unknown-emscripten",),
+        canonical_path,
+        errors,
+        match_canonical_only_if_triple_matches=True,
+    )
     check_zero_nounwind(mod, errors)
     check_no_noreturn_on_runtime(mod, errors)
     hb_blocks = check_heartbeat_ir(mod, expect_present=True, errors=errors, stats=stats)
@@ -941,6 +947,12 @@ def verify_pass1_wasm(
         if s0_cases != s1_cases:
             errors.append(
                 f"Dispatch switch TOS=0 and TOS=1 opcode sets differ (symdiff={sorted(s0_cases ^ s1_cases)[:10]})"
+            )
+        if canonical_path is not None and (
+            len(cases) != 468 or len(s0_cases) != 234 or len(s1_cases) != 234
+        ):
+            errors.append(
+                f"Pass 1 Wasm dispatch switch must cover all 468 opcode*TOS cases (234 s0 + 234 s1) when --canonical is provided, got {len(cases)} (s0={len(s0_cases)}, s1={len(s1_cases)})"
             )
         if 224 in s0_cases or 224 in s1_cases:
             errors.append(
@@ -2606,6 +2618,41 @@ def run_self_test() -> int:
         )[0],
         "must not map opcode 224 (extA)",
     )
+    with tempfile.TemporaryDirectory() as _wtd:
+        _w_canon = os.path.join(_wtd, "canonical_wasm.ll")
+        with open(_w_canon, "w", encoding="utf-8") as _wcf:
+            _wcf.write(
+                'target datalayout = "e-m:e-p:64:64-i64:64-n32:64-S128"\n'
+                'target triple = "wasm64-unknown-emscripten"\n'
+                "define dso_local i64 @bc_push_full_closure() {\n  ret i64 0\n}\n"
+            )
+        _w_ops_234 = [op for op in range(235) if op != 224]
+        _w_cases_468 = "\n".join(
+            [f"    i32 {op}, label %h_op0_s0_0" for op in _w_ops_234]
+            + [f"    i32 {op + 256}, label %h_op0_s1_0" for op in _w_ops_234]
+        )
+        p1_w_468 = p1_w.replace(
+            "    i32 0, label %h_op0_s0_0\n    i32 256, label %h_op0_s1_0",
+            _w_cases_468,
+        )
+        expect_pass(
+            "p1_wasm_full_468_switch_with_canonical_clean",
+            verify_pass1_wasm(parse_ir_text(p1_w_468), _w_canon)[0],
+        )
+        p1_w_466 = (
+            p1_w_468.replace("    i32 76, label %h_op0_s0_0\n", "")
+            .replace("    i32 332, label %h_op0_s1_0\n", "")
+        )
+        expect_fail(
+            "p1_wasm_partial_466_switch_rejected_with_canonical",
+            verify_pass1_wasm(parse_ir_text(p1_w_466), _w_canon)[0],
+            "must cover all 468",
+        )
+        expect_fail(
+            "p1_wasm_minimal_2_switch_rejected_with_canonical",
+            verify_pass1_wasm(parse_ir_text(p1_w), _w_canon)[0],
+            "must cover all 468",
+        )
 
     # ---- Pass 2 Stencils (.ll & .h, x86_64 & aarch64) ----
     p2_x64 = _make_minimal_pass2_ll("x86_64")
@@ -2981,6 +3028,12 @@ def run_mutate_real(args: argparse.Namespace) -> int:
             ("inject_nounwind_grp", "ll", text + "\nattributes #99 = { nounwind }\n", "attribute group #99"),
             ("inject_hb_sub_nsw", "ll", re.sub(r"sub i32 (%[A-Za-z0-9_.$]+), 1", r"sub nsw i32 \1, 1", text, count=1), "forbidden `nsw`"),
             ("corrupt_switch_tos", "ll", re.sub(r"i32 256, label %h_op0_s1_0", "i32 256, label %h_op0_s0_0", text, count=1), "without expected `_s1`"),
+            (
+                "drop_switch_case",
+                "ll",
+                re.sub(r"^\s*i32 \d+, label %[A-Za-z0-9_.$]+\r?\n", "", text, count=1, flags=re.M),
+                "must cover all 468" if args.canonical else "opcode sets differ",
+            ),
         ])
     elif args.mode == "pass2-stencils":
         if args.arch == "x86_64":

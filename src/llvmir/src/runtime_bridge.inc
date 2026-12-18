@@ -121,7 +121,7 @@ _Static_assert(__builtin_strcmp(LLVMIR_STR(PHARO_POLL_HEARTBEAT()), "(--ioHeartb
     "LLVM-IR Pass 1 WebAssembly assumes sqPlatformSpecific.h PHARO_POLL_HEARTBEAT() decrements ioHeartbeatPollCountdown");
 #endif
 
-/* Verify LLVMIRHotState struct field offsets match lower_pass1.py */
+/* Verify LLVMIRHotState struct field offsets match llvm.st LLVMHotStateOffsets / LLVMPass1NativeCompiler */
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, nilObj), 0);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, trueObj), 8);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, falseObj), 16);
@@ -241,7 +241,7 @@ enum {
     LLVMIR_HE_INIT
 };
 
-/* Defined in interp_pass1.o (generated from canonical.ll by lower_pass1.py) */
+/* Defined in interp_pass1.o (generated from canonical.ll by LLVMPass1NativeCompiler / LLVMPass1WasmCompiler) */
 extern int64_t llvmir_trampoline_run(
     LLVMIRHotState *st, char *ip, char *sp, char *fp, int64_t tos, int64_t method);
 

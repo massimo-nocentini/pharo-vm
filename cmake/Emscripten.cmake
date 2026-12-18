@@ -370,7 +370,7 @@ if(LLVM_IR_INTERP)
         if(NOT EXISTS "${LLVM_IR_AOT_PROFILE}")
             message(FATAL_ERROR "LLVM_IR_AOT=ON: profile file not found: ${LLVM_IR_AOT_PROFILE}")
         endif()
-        set(_llvmir_wasm_aot_flag "--aot")
+        set(_llvmir_wasm_aot_flag "--with-aot")
         set(_llvmir_wasm_prep_aot_flag "--with-aot")
         set(LLVMIR_AOT_WASM_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_wasm.ll")
         set(LLVMIR_AOT_WASM_VERIFY_STAMP "${LLVMIR_BUILD_DIR}/verify_aot_pass3_wasm.stamp")
@@ -454,13 +454,18 @@ if(LLVM_IR_INTERP)
         VERBATIM)
     add_custom_command(
         OUTPUT "${LLVMIR_PASS1_WASM_LL}"
-        COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --mode lower-pass1-wasm
+                --canonical "${LLVMIR_CANONICAL_LL}"
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_wasm_aot_vm_args}
                 ${_llvmir_wasm_addr_flag} ${_llvmir_wasm_aot_flag}
-                "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_LL}"
+                -o "${LLVMIR_PASS1_WASM_LL}"
+        COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_PASS1_WASM_LL}"
         DEPENDS "${LLVMIR_CANONICAL_LL}"
                 "${LLVMIR_WASM_CONFIG_STAMP}"
-                "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
-                "${LLVMIR_ROOT}/tools/lower_pass1.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_wasm_aot_st_deps}
         COMMENT "LLVM-IR Wasm Pass 1: lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
         VERBATIM)
     add_custom_command(
@@ -569,13 +574,18 @@ if(LLVM_IR_INTERP)
         set(LLVMIR_PASS1_WASM_WEB_OBJ "${LLVMIR_BUILD_DIR}/interp_pass1_wasm_a32.o")
         add_custom_command(
             OUTPUT "${LLVMIR_PASS1_WASM_WEB_LL}"
-            COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
+            COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    --mode lower-pass1-wasm
+                    --canonical "${LLVMIR_CANONICAL_LL}"
                     --address32 ${_llvmir_wasm_aot_flag}
-                    "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_WASM_WEB_LL}"
+                    --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                    ${_llvmir_wasm_aot_vm_args}
+                    -o "${LLVMIR_PASS1_WASM_WEB_LL}"
+            COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_PASS1_WASM_WEB_LL}"
             DEPENDS "${LLVMIR_CANONICAL_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
-                    "${LLVMIR_ROOT}/tools/lower_pass1_wasm.py"
-                    "${LLVMIR_ROOT}/tools/lower_pass1.py"
+                    "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    ${_llvmir_wasm_aot_st_deps}
             COMMENT "LLVM-IR Wasm Pass 1 (web --address32): lowering canonical IR to WebAssembly br_table + TOS=0/1 interpreter"
             VERBATIM)
         add_custom_command(

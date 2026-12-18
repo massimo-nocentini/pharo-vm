@@ -265,7 +265,7 @@ set(_llvmir_interp_defs)
 set(_llvmir_extra_objs)
 if(LLVM_IR_JIT)
     message(STATUS "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, ${LLVMIR_ARCH}) enabled")
-    set(_llvmir_jit_flag "--jit")
+    set(_llvmir_jit_flag "--with-jit")
     set(_llvmir_prep_jit_flag "--with-jit")
     set(_llvmir_aot_with_jit_flag "--with-jit")
     list(APPEND _llvmir_interp_defs "LLVM_IR_JIT=1")
@@ -360,7 +360,7 @@ if(LLVM_IR_AOT)
     message(STATUS "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, ${LLVMIR_ARCH}) enabled")
     message(STATUS "  LLVM_IR_AOT_PROFILE = ${LLVM_IR_AOT_PROFILE}")
     message(STATUS "  LLVMIR_LLVM_ST_DIR  = ${LLVMIR_LLVM_ST_DIR}")
-    set(_llvmir_aot_flag "--aot")
+    set(_llvmir_aot_flag "--with-aot")
     set(_llvmir_prep_aot_flag "--with-aot")
     list(APPEND _llvmir_interp_defs "LLVM_IR_AOT=1")
     set(LLVMIR_AOT_LL  "${LLVMIR_BUILD_DIR}/aot_pass3_${LLVMIR_ARCH}.ll")
@@ -555,13 +555,20 @@ add_custom_command(
 # Step 3: Lower canonical.ll -> Pass 1 (ghccc / preserve_nonecc) + musttail + TOS=0/1 interpreter IR
 add_custom_command(
     OUTPUT "${LLVMIR_PASS1_LL}"
-    COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/lower_pass1.py"
+    COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+            --mode lower-pass1
+            --canonical "${LLVMIR_CANONICAL_LL}"
             --arch "${LLVMIR_ARCH}" --os "${LLVMIR_OS}"
+            --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+            ${_llvmir_aot_vm_args}
             ${_llvmir_jit_flag} ${_llvmir_aot_flag}
-            "${LLVMIR_CANONICAL_LL}" -o "${LLVMIR_PASS1_LL}"
+            -o "${LLVMIR_PASS1_LL}"
+    COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${LLVMIR_PASS1_LL}"
     DEPENDS "${LLVMIR_CANONICAL_LL}"
             "${LLVMIR_CONFIG_STAMP}"
-            "${LLVMIR_ROOT}/tools/lower_pass1.py"
+            "${LLVMIR_AOT_COMPILE_SCRIPT}"
+            ${_llvmir_aot_st_deps}
+            ${_llvmir_aot_vmmaker_deps}
     COMMENT "LLVM-IR Pass 1: lowering canonical IR to ${LLVMIR_ARCH} musttail threaded interpreter"
     VERBATIM
 )

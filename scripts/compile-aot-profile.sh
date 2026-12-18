@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # compile-aot-profile.sh - Zero-Python, Pharo-native LLVM-IR VM backend compiler
-#                          driver (Pass 1 interp bridge, Pass 2 stencils & ELF64
-#                          extractor, Pass 3 Offline Whole-Method AOT) and SUnit
-#                          test runner (`llvm.st`).
+#                          driver (Pass 1 native & WebAssembly interpreters and
+#                          interp bridge, Pass 2 stencils & ELF64 extractor,
+#                          Pass 3 Offline Whole-Method AOT) and SUnit test
+#                          runner (`llvm.st`).
 #
 # Operates on a content-addressed cached Pharo image (built safely under a
 # portable mkdir lock) copied into a disposable mktemp directory per invocation
@@ -86,28 +87,30 @@ usage() {
 Usage:
   compile-aot-profile.sh [--mode aot-profile] [canonical.ll] <profile.json> --target <x86_64|aarch64|wasm64> [options]
   compile-aot-profile.sh --mode prepare-interp --interp <interp.c> --bridge-dir <dir> [--with-jit] [--with-aot] -o <out.c> [options]
+  compile-aot-profile.sh --mode lower-pass1 --canonical <canonical.ll> [--arch <x86_64|aarch64>] [--os <linux|darwin>] [--with-jit] [--with-aot] [-o <interp_pass1.ll>] [options]
+  compile-aot-profile.sh --mode lower-pass1-wasm --canonical <canonical.ll> [--address32] [--with-aot] [-o <interp_pass1_wasm.ll>] [options]
   compile-aot-profile.sh --mode lower-pass2 --canonical <canonical.ll> --target <x86_64|aarch64> -o <stencils.ll> [options]
   compile-aot-profile.sh --mode extract-stencils --object <stencils.o> [--arch <x86_64|aarch64>] [--annotate-machine-code|--objdump <path>] -o <stencils.h> [options]
   compile-aot-profile.sh --run-tests [options]
 
 Options:
-  --mode <mode>                 Subcommand mode: aot-profile (default) | prepare-interp | lower-pass2 | extract-stencils
-  --canonical <path>            canonical.ll input (required for lower-pass2; optional for aot-profile & --run-tests)
+  --mode <mode>                 Subcommand mode: aot-profile (default) | prepare-interp | lower-pass1 | lower-pass1-wasm | lower-pass2 | extract-stencils
+  --canonical <path>            canonical.ll input (required for lower-pass1, lower-pass1-wasm, lower-pass2; optional for aot-profile & --run-tests)
   --profile <path>              Pass 3 AOT profile JSON path (--mode aot-profile)
   --interp <path>               Generated StackInterpreter interp.c input (--mode prepare-interp)
   --bridge-dir <dir>            src/llvmir/src directory containing runtime_bridge.inc (--mode prepare-interp)
   --object <path>               Compiled ELF64 stencils .o input (--mode extract-stencils)
-  --arch <arch>                 Expected ELF64 architecture for extract-stencils: x86_64 | aarch64
+  --arch <arch>                 Target/expected architecture for lower-pass1 or extract-stencils: x86_64 | aarch64
   --annotate-machine-code       Compute pure-Smalltalk x86-64 JCC masks & AArch64 RSB/x18 machine-code checks
   --objdump <path>              Compatibility alias enabling --annotate-machine-code when non-empty
   --target <arch>               Target architecture: x86_64 | aarch64 | wasm64 (x86_64 | aarch64 for lower-pass2)
-  --os <os>                     Target OS ABI: linux | darwin | emscripten
-  --address32                   Wasm MEMORY64=2 (i32 address locals)
-  --with-jit, --jit             Enable Pass 2 JIT hooks (prepare-interp) or Entry-0 wrappers (aot-profile)
-  --with-aot, --aot             Enable Pass 3 AOT hooks (prepare-interp)
+  --os <os>                     Target OS ABI: linux | darwin | emscripten (linux | darwin for lower-pass1)
+  --address32                   Wasm MEMORY64=2 (i32 address locals; lower-pass1-wasm & aot-profile)
+  --with-jit, --jit             Enable Pass 2 JIT hooks (prepare-interp, lower-pass1) or Entry-0 wrappers (aot-profile)
+  --with-aot, --aot             Enable Pass 3 AOT hooks (prepare-interp, lower-pass1, lower-pass1-wasm)
   --pin-policy <policy>         Native --with-jit pin policy: auto | m6 | none (default: auto)
   --debug-info                  Native: emit DWARF subprogram & bytecode-PC line metadata
-  -o, --output <path>           Output file path (required for prepare-interp, lower-pass2, extract-stencils)
+  -o, --output <path>           Output file path (required for prepare-interp, lower-pass2, extract-stencils; stdout if omitted for lower-pass1, lower-pass1-wasm, aot-profile)
   --vm <path>                   Pharo headless VM executable (env: LLVMIR_PHARO_VM)
   --image <path>                Pharo base .image file (env: LLVMIR_PHARO_IMAGE / LLVMIR_VMMAKER_IMAGE)
   --llvm-st <dir>               llvm.st repository root containing src/BaselineOfLLVM (env: LLVM_ST_DIR)
@@ -296,9 +299,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$MODE" in
-  aot-profile|prepare-interp|lower-pass2|extract-stencils) ;;
+  aot-profile|prepare-interp|lower-pass1|lower-pass1-wasm|lower-pass2|extract-stencils) ;;
   *)
-    echo "ERROR: invalid --mode '$MODE' (expected aot-profile, prepare-interp, lower-pass2, or extract-stencils)" >&2
+    echo "ERROR: invalid --mode '$MODE' (expected aot-profile, prepare-interp, lower-pass1, lower-pass1-wasm, lower-pass2, or extract-stencils)" >&2
     usage >&2
     exit 2
     ;;
@@ -397,6 +400,56 @@ elif [ "$MODE" = "prepare-interp" ]; then
     exit 2
   fi
   BRIDGE_DIR="$(cd "$BRIDGE_DIR" && pwd)"
+elif [ "$MODE" = "lower-pass1" ]; then
+  if [ "${#POS_ARGS[@]}" -eq 1 ] && [ -z "$CANONICAL" ]; then
+    CANONICAL="${POS_ARGS[0]}"
+  elif [ "${#POS_ARGS[@]}" -gt 0 ]; then
+    echo "ERROR: unexpected positional arguments for --mode lower-pass1" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ -z "$CANONICAL" ]; then
+    echo "ERROR: --mode lower-pass1 requires --canonical <canonical.ll>" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ -n "$EXPECTED_ARCH" ] && [ -n "$TARGET" ] && [ "$EXPECTED_ARCH" != "$TARGET" ]; then
+    echo "ERROR: conflicting --arch '$EXPECTED_ARCH' and --target '$TARGET' for --mode lower-pass1" >&2
+    exit 2
+  fi
+  if [ -z "$EXPECTED_ARCH" ]; then
+    EXPECTED_ARCH="${TARGET:-x86_64}"
+  fi
+  case "$EXPECTED_ARCH" in
+    x86_64|aarch64) ;;
+    *)
+      echo "ERROR: invalid --arch '$EXPECTED_ARCH' for --mode lower-pass1 (expected x86_64 or aarch64)" >&2
+      exit 2
+      ;;
+  esac
+  if [ -z "$TARGET_OS" ]; then
+    TARGET_OS="linux"
+  fi
+  case "$TARGET_OS" in
+    linux|darwin) ;;
+    *)
+      echo "ERROR: invalid --os '$TARGET_OS' for --mode lower-pass1 (expected linux or darwin)" >&2
+      exit 2
+      ;;
+  esac
+elif [ "$MODE" = "lower-pass1-wasm" ]; then
+  if [ "${#POS_ARGS[@]}" -eq 1 ] && [ -z "$CANONICAL" ]; then
+    CANONICAL="${POS_ARGS[0]}"
+  elif [ "${#POS_ARGS[@]}" -gt 0 ]; then
+    echo "ERROR: unexpected positional arguments for --mode lower-pass1-wasm" >&2
+    usage >&2
+    exit 2
+  fi
+  if [ -z "$CANONICAL" ]; then
+    echo "ERROR: --mode lower-pass1-wasm requires --canonical <canonical.ll>" >&2
+    usage >&2
+    exit 2
+  fi
 elif [ "$MODE" = "lower-pass2" ]; then
   if [ "${#POS_ARGS[@]}" -eq 1 ] && [ -z "$CANONICAL" ]; then
     CANONICAL="${POS_ARGS[0]}"
@@ -914,7 +967,8 @@ llvmStDir := env at: 'AOT_LLVM_ST_DIR'.
     on: Warning
     do: [ :w | w resume ].
   #( #LLVMTargetLayout #LLVMAOTMethodSpec #LLVMAOTProfileCompiler
-     #LLVMInterpPreparer #LLVMPass2StencilCompiler #LLVMElf64StencilExtractor ) do: [ :reqSym |
+     #LLVMInterpPreparer #LLVMPass1NativeCompiler #LLVMPass1WasmCompiler
+     #LLVMPass2StencilCompiler #LLVMElf64StencilExtractor ) do: [ :reqSym |
     (Smalltalk globals includesKey: reqSym) ifFalse: [
       self error: 'BaselineOfLLVM load missing required class ' , reqSym asString ] ].
   (Undeclared keys select: [ :k | k asString beginsWith: 'LLVM' ]) ifNotEmpty: [ :undecl |
@@ -983,7 +1037,7 @@ prepare_cached_image() {
       cat "$rel"
     done | hash_stdin
   )"
-  cache_key="$(printf 'm9d1-v1\n%s\n%s\n%s\n' "$PHARO_IMAGE_ABS" "$img_hash" "$src_hash" | hash_stdin)"
+  cache_key="$(printf 'm9d2-v1\n%s\n%s\n%s\n' "$PHARO_IMAGE_ABS" "$img_hash" "$src_hash" | hash_stdin)"
 
   local cache_entry="${cache_root}/${cache_key}"
   local ready_marker="${cache_entry}/.ready"
@@ -1259,7 +1313,7 @@ verify_dumped_test_ir() {
     done
   fi
 
-  # 6. M9d.1 Pass 2 stencil lowering + opt -O3 + llc ELF64 + extract-stencils --annotate-machine-code gate
+  # 6. M9d.1/M9d.2 Pass 1 (Native & Wasm) and Pass 2 stencil lowering + opt + llc + extract-stencils gates
   local p2_canon="" p2_full_canon=0 clang_bin="" p2_arches=(x86_64) p2_arch
   if [ -n "$CANONICAL" ] && [ -f "$CANONICAL" ]; then
     p2_canon="$CANONICAL"
@@ -1275,33 +1329,94 @@ verify_dumped_test_ir() {
       p2_canon="${WORK_DIR}/p2_test_canonical.ll"
       p2_full_canon=1
     else
-      cat > "${WORK_DIR}/p2_test_canonical.ll" <<'MIN_CANON_LL'
-target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-target triple = "x86_64-unknown-linux-gnu"
-
-define dso_local i64 @bc_push_rcvr() local_unnamed_addr {
-  %1 = tail call i64 @vm_get_receiver()
-  tail call void @vm_stack_push(i64 %1)
-  %2 = tail call i64 @vm_dispatch_next(i64 1)
-  ret i64 %2
-}
-
-define dso_local i64 @bc_jit_cold_fallback() local_unnamed_addr {
-  %1 = tail call i64 @vm_cold_generic()
-  ret i64 %1
-}
-
-declare i64 @vm_get_receiver()
-declare void @vm_stack_push(i64)
-declare i64 @vm_dispatch_next(i64)
-declare i64 @vm_cold_generic()
-MIN_CANON_LL
+      cat > "${WORK_DIR}/gen_min_canon.st" <<'SMALLTALK_MIN_CANON'
+| outPath names |
+outPath := OSEnvironment current at: 'AOT_MIN_CANON_OUT'.
+names := Set with: 'bc_jit_cold_fallback'.
+LLVMHotStateOffsets opcodeTable valuesDo: [ :spec | names add: spec first ].
+outPath asFileReference writeStreamEncoded: 'utf8' do: [ :ws |
+  ws
+    nextPutAll: 'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"'; lf;
+    nextPutAll: 'target triple = "x86_64-unknown-linux-gnu"'; lf; lf.
+  names asArray sorted do: [ :fn |
+    ws
+      nextPutAll: 'define dso_local i64 @'; nextPutAll: fn; nextPutAll: '() local_unnamed_addr {'; lf;
+      nextPutAll: '  %1 = tail call i64 @vm_cold_generic()'; lf;
+      nextPutAll: '  ret i64 %1'; lf;
+      nextPutAll: '}'; lf; lf ].
+  ws nextPutAll: 'declare i64 @vm_cold_generic()'; lf ].
+Smalltalk snapshot: false andQuit: true.
+SMALLTALK_MIN_CANON
+      AOT_MIN_CANON_OUT="${WORK_DIR}/p2_test_canonical.ll" \
+        run_with_timeout "$PHARO_TIMEOUT" \
+          "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+          st "${WORK_DIR}/gen_min_canon.st"
       p2_canon="${WORK_DIR}/p2_test_canonical.ll"
     fi
   fi
   if [ "$has_aarch64" -eq 1 ]; then
     p2_arches+=(aarch64)
   fi
+
+  for p2_arch in "${p2_arches[@]}"; do
+    local p1_ll="${WORK_DIR}/p1_interp_${p2_arch}.ll"
+    local p1_obj="${WORK_DIR}/p1_interp_${p2_arch}.o"
+    "${SCRIPT_DIR}/compile-aot-profile.sh" \
+      --mode lower-pass1 \
+      --canonical "$p2_canon" \
+      --arch "$p2_arch" \
+      --os linux \
+      --with-jit \
+      --with-aot \
+      --vm "$PHARO_VM_ABS" \
+      --image "$PHARO_IMAGE_ABS" \
+      --llvm-st "$LLVM_ST_ABS" \
+      -o "$p1_ll"
+    "$OPT_BIN" -passes=verify -disable-output "$p1_ll"
+    verified_count=$((verified_count + 1))
+    "$LLC_BIN" -mtriple="${p2_arch}-unknown-linux-gnu" -relocation-model=pic \
+      -filetype=obj "$p1_ll" -o "$p1_obj"
+    [ -s "$p1_obj" ] || { echo "ERROR: Pass 1 llc produced empty object for ${p2_arch}" >&2; exit 1; }
+  done
+
+  local p1_wasm_ll="${WORK_DIR}/p1_interp_wasm64_a32.ll"
+  local p1_wasm_obj="${WORK_DIR}/p1_interp_wasm64_a32.o"
+  "${SCRIPT_DIR}/compile-aot-profile.sh" \
+    --mode lower-pass1-wasm \
+    --canonical "$p2_canon" \
+    --address32 \
+    --with-aot \
+    --vm "$PHARO_VM_ABS" \
+    --image "$PHARO_IMAGE_ABS" \
+    --llvm-st "$LLVM_ST_ABS" \
+    -o "$p1_wasm_ll"
+  "$OPT_BIN" -passes=verify -disable-output "$p1_wasm_ll"
+  verified_count=$((verified_count + 1))
+  local wasm_sw_cases
+  wasm_sw_cases="$(awk '
+    /^dispatch:/ { in_disp = 1; next }
+    in_disp && /^[A-Za-z0-9_.$]+:/ { in_disp = 0 }
+    in_disp && /^[[:space:]]*switch i32 / { in_sw = 1; next }
+    in_sw && /^[[:space:]]*\]/ { in_sw = 0; exit }
+    in_sw && /^[[:space:]]*i32 [0-9]+, label %/ { c++ }
+    END { print c + 0 }
+  ' "$p1_wasm_ll")"
+  if [ "$wasm_sw_cases" -ne 468 ]; then
+    echo "ERROR: Pass 1 Wasm dispatch switch expected 468 cases, got ${wasm_sw_cases}" >&2
+    exit 1
+  fi
+  if [ "$p2_full_canon" -eq 1 ] && [ -f "${REPO_ROOT}/src/llvmir/tools/verify_ir.py" ] && command -v python3 >/dev/null 2>&1; then
+    python3 -I "${REPO_ROOT}/src/llvmir/tools/verify_ir.py" \
+      --mode pass1-wasm \
+      --canonical "$p2_canon" \
+      "$p1_wasm_ll" >/dev/null
+  fi
+  if [ "$has_wasm64" -eq 1 ]; then
+    "$LLC_BIN" -mtriple=wasm64-unknown-emscripten -mattr=+simd128 \
+      -filetype=obj "$p1_wasm_ll" -o "$p1_wasm_obj"
+    [ -s "$p1_wasm_obj" ] || { echo "ERROR: Pass 1 Wasm llc produced empty object" >&2; exit 1; }
+  fi
+
   for p2_arch in "${p2_arches[@]}"; do
     local p2_ll="${WORK_DIR}/p2_stencils_${p2_arch}.ll"
     local p2_bc="${WORK_DIR}/p2_stencils_${p2_arch}.bc"
@@ -1353,7 +1468,7 @@ MIN_CANON_LL
     fi
   done
 
-  echo "LLVM IR/ISA gates (${verified_count} modules): opt verify, M4 unroll4 + DWARF, M5 SSE2/NEON/SIMD128, M7 Hilbert + cross-ISA codegen, M9d.1 Pass 2 ELF64 stencils (${p2_arches[*]}) OK"
+  echo "LLVM IR/ISA gates (${verified_count} modules): opt verify, M4 unroll4 + DWARF, M5 SSE2/NEON/SIMD128, M7 Hilbert + cross-ISA codegen, M9d.2 Pass 1 Native/Wasm (${p2_arches[*]} + wasm64), M9d.1 Pass 2 ELF64 stencils (${p2_arches[*]}) OK"
 }
 
 if [ "$RUN_TESTS" -eq 1 ]; then
@@ -1361,7 +1476,7 @@ if [ "$RUN_TESTS" -eq 1 ]; then
   mkdir -p "$IR_DUMP_DIR"
 
   cat > "${WORK_DIR}/run_tests.st" <<'SMALLTALK_TESTS'
-| out errOut testClasses suite result vmBackendRunCount |
+| out errOut testClasses suite result vmBackendPassedCount |
 out := Stdio stdout.
 errOut := Stdio stderr.
 [
@@ -1383,7 +1498,7 @@ errOut := Stdio stderr.
     Smalltalk exit: 1 ].
 
   result := suite run.
-  vmBackendRunCount := result passed count: [ :tc |
+  vmBackendPassedCount := result passed count: [ :tc |
     tc class package
       ifNil: [ false ]
       ifNotNil: [ :pkg | pkg name asString = 'LLVM-VMBackend-Tests' ] ].
@@ -1391,7 +1506,7 @@ errOut := Stdio stderr.
     nextPutAll: 'SUnit ('; print: testClasses size; nextPutAll: ' classes): ';
     print: result runCount; nextPutAll: ' run (';
     print: suite tests size; nextPutAll: ' total, LLVM-VMBackend-Tests: ';
-    print: vmBackendRunCount; nextPutAll: ' run), ';
+    print: vmBackendPassedCount; nextPutAll: ' passed), ';
     print: result passedCount; nextPutAll: ' passed, ';
     print: result skippedCount; nextPutAll: ' skipped, ';
     print: result failureCount; nextPutAll: ' failures, ';
@@ -1423,16 +1538,16 @@ errOut := Stdio stderr.
     reportBad value: 'ERROR' value: result errors.
     Smalltalk exit: 1 ].
 
-  result runCount >= 215 ifFalse: [
+  result runCount >= 250 ifFalse: [
     errOut
-      nextPutAll: 'ERROR: expected >= 215 non-skipped tests run, got ';
+      nextPutAll: 'ERROR: expected >= 250 non-skipped tests run, got ';
       print: result runCount; lf; flush.
     Smalltalk exit: 1 ].
 
-  vmBackendRunCount >= 50 ifFalse: [
+  vmBackendPassedCount >= 88 ifFalse: [
     errOut
-      nextPutAll: 'ERROR: expected >= 50 non-skipped tests run in LLVM-VMBackend-Tests, got ';
-      print: vmBackendRunCount; lf; flush.
+      nextPutAll: 'ERROR: expected >= 88 non-skipped tests passed in LLVM-VMBackend-Tests, got ';
+      print: vmBackendPassedCount; lf; flush.
     Smalltalk exit: 1 ].
 
   Smalltalk snapshot: false andQuit: true
@@ -1541,6 +1656,148 @@ SMALLTALK_PREPARE_INTERP
     exit 1
   fi
   install_output_preserving_mtime "$PREP_GEN_OUT" "$OUT_FILE"
+elif [ "$MODE" = "lower-pass1" ]; then
+  cat > "${WORK_DIR}/lower_pass1.st" <<'SMALLTALK_LOWER_PASS1'
+[
+  | env canonicalPath archStr osStr withJit withAot outPath compilerCls |
+  env := OSEnvironment current.
+  canonicalPath := env at: 'AOT_CANONICAL_PATH'.
+  archStr := env at: 'AOT_ARCH'.
+  osStr := env at: 'AOT_OS'.
+  withJit := (env at: 'AOT_WITH_JIT' ifAbsent: [ '0' ]) = '1'.
+  withAot := (env at: 'AOT_WITH_AOT' ifAbsent: [ '0' ]) = '1'.
+  outPath := env at: 'AOT_OUT_PATH'.
+
+  compilerCls := Smalltalk globals at: #LLVMPass1NativeCompiler.
+  compilerCls
+    compileCanonicalFile: canonicalPath
+    arch: archStr
+    os: osStr
+    withJIT: withJit
+    withAOT: withAot
+    to: outPath.
+  Smalltalk snapshot: false andQuit: true
+] on: Error do: [ :ex |
+  | stack |
+  Stdio stderr nextPutAll: 'LOWER PASS1 ERROR: ' , ex description asString; lf.
+  stack := ex signalerContext stack.
+  (stack first: (25 min: stack size)) do: [ :ctx |
+    Stdio stderr nextPutAll: '  '; nextPutAll: ctx printString; lf ].
+  Stdio stderr flush.
+  Smalltalk exit: 1 ].
+SMALLTALK_LOWER_PASS1
+
+  PASS1_GEN_OUT="${WORK_DIR}/interp_pass1.ll"
+  rc=0
+  if [ -n "$OUT_FILE" ]; then
+    (
+      cd "$WORK_DIR"
+      AOT_CANONICAL_PATH="$CANONICAL" \
+      AOT_ARCH="$EXPECTED_ARCH" \
+      AOT_OS="$TARGET_OS" \
+      AOT_WITH_JIT="$WITH_JIT" \
+      AOT_WITH_AOT="$WITH_AOT" \
+      AOT_OUT_PATH="$PASS1_GEN_OUT" \
+        run_with_timeout "$PHARO_TIMEOUT" \
+          "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+          st "${WORK_DIR}/lower_pass1.st"
+    ) || rc=$?
+  else
+    (
+      cd "$WORK_DIR"
+      AOT_CANONICAL_PATH="$CANONICAL" \
+      AOT_ARCH="$EXPECTED_ARCH" \
+      AOT_OS="$TARGET_OS" \
+      AOT_WITH_JIT="$WITH_JIT" \
+      AOT_WITH_AOT="$WITH_AOT" \
+      AOT_OUT_PATH="$PASS1_GEN_OUT" \
+        run_with_timeout "$PHARO_TIMEOUT" \
+          "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+          st "${WORK_DIR}/lower_pass1.st" 1>&2
+    ) || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+      echo "ERROR: lower-pass1 timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    exit "$rc"
+  fi
+  if [ ! -s "$PASS1_GEN_OUT" ]; then
+    echo "ERROR: LLVMPass1NativeCompiler produced empty IR output" >&2
+    exit 1
+  fi
+  if [ -n "$OUT_FILE" ]; then
+    install_output_preserving_mtime "$PASS1_GEN_OUT" "$OUT_FILE"
+  else
+    cat "$PASS1_GEN_OUT"
+  fi
+elif [ "$MODE" = "lower-pass1-wasm" ]; then
+  cat > "${WORK_DIR}/lower_pass1_wasm.st" <<'SMALLTALK_LOWER_PASS1_WASM'
+[
+  | env canonicalPath addr32 withAot outPath compilerCls |
+  env := OSEnvironment current.
+  canonicalPath := env at: 'AOT_CANONICAL_PATH'.
+  addr32 := (env at: 'AOT_ADDRESS32' ifAbsent: [ '0' ]) = '1'.
+  withAot := (env at: 'AOT_WITH_AOT' ifAbsent: [ '0' ]) = '1'.
+  outPath := env at: 'AOT_OUT_PATH'.
+
+  compilerCls := Smalltalk globals at: #LLVMPass1WasmCompiler.
+  compilerCls
+    compileCanonicalFile: canonicalPath
+    address32: addr32
+    withAOT: withAot
+    to: outPath.
+  Smalltalk snapshot: false andQuit: true
+] on: Error do: [ :ex |
+  | stack |
+  Stdio stderr nextPutAll: 'LOWER PASS1 WASM ERROR: ' , ex description asString; lf.
+  stack := ex signalerContext stack.
+  (stack first: (25 min: stack size)) do: [ :ctx |
+    Stdio stderr nextPutAll: '  '; nextPutAll: ctx printString; lf ].
+  Stdio stderr flush.
+  Smalltalk exit: 1 ].
+SMALLTALK_LOWER_PASS1_WASM
+
+  PASS1_WASM_GEN_OUT="${WORK_DIR}/interp_pass1_wasm.ll"
+  rc=0
+  if [ -n "$OUT_FILE" ]; then
+    (
+      cd "$WORK_DIR"
+      AOT_CANONICAL_PATH="$CANONICAL" \
+      AOT_ADDRESS32="$ADDRESS32" \
+      AOT_WITH_AOT="$WITH_AOT" \
+      AOT_OUT_PATH="$PASS1_WASM_GEN_OUT" \
+        run_with_timeout "$PHARO_TIMEOUT" \
+          "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+          st "${WORK_DIR}/lower_pass1_wasm.st"
+    ) || rc=$?
+  else
+    (
+      cd "$WORK_DIR"
+      AOT_CANONICAL_PATH="$CANONICAL" \
+      AOT_ADDRESS32="$ADDRESS32" \
+      AOT_WITH_AOT="$WITH_AOT" \
+      AOT_OUT_PATH="$PASS1_WASM_GEN_OUT" \
+        run_with_timeout "$PHARO_TIMEOUT" \
+          "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+          st "${WORK_DIR}/lower_pass1_wasm.st" 1>&2
+    ) || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+      echo "ERROR: lower-pass1-wasm timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    exit "$rc"
+  fi
+  if [ ! -s "$PASS1_WASM_GEN_OUT" ]; then
+    echo "ERROR: LLVMPass1WasmCompiler produced empty IR output" >&2
+    exit 1
+  fi
+  if [ -n "$OUT_FILE" ]; then
+    install_output_preserving_mtime "$PASS1_WASM_GEN_OUT" "$OUT_FILE"
+  else
+    cat "$PASS1_WASM_GEN_OUT"
+  fi
 elif [ "$MODE" = "lower-pass2" ]; then
   cat > "${WORK_DIR}/lower_pass2.st" <<'SMALLTALK_LOWER_PASS2'
 [
