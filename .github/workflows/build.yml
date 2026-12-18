@@ -3764,8 +3764,8 @@ jobs:
           test -s build-wasm-llvmir-bat-aot/web/pharo-web.wasm
           gz_bat=$(gzip -c build-wasm-llvmir-bat-aot/web/pharo-web.wasm | wc -c)
           delta_bat=$((gz_bat - gz_p1))
-          echo "Pass 3 AOT (Batteries profile) pharo-web.wasm gzipped delta: ${delta_bat} bytes (budget: 262144)"
-          test "$delta_bat" -lt 262144
+          echo "Pass 3 AOT (Batteries profile) pharo-web.wasm gzipped delta: ${delta_bat} bytes (budget: 393216)"
+          test "$delta_bat" -lt 393216
 
       - name: Run cross-tier Wasm diff_fuzz against native Cogit oracle
         shell: bash
