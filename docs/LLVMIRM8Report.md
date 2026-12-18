@@ -27,8 +27,10 @@
 ### 1.2 Benchmark Invocation & Baseline Note
 
 ```bash
+# Note: Milestone M9e ported the retired `src/llvmir/tools/m6_real_world_bench.py`
+# 1-for-1 to `./scripts/run-m6-bench.sh` (`LLVMM6BenchmarkSuite` in `llvm.st`) with identical CLI flags.
 # 4 Native cells (re-measured after Round-1 AOT_PIN_MAX_BC_LEN=256 & OSR bound fix):
-python3 src/llvmir/tools/m6_real_world_bench.py \
+./scripts/run-m6-bench.sh \
   --warmup 1 --iterations 7 --corpus-size 33000 --stats \
   --cell "native_baseline=build/stack-llvm-jit-aot/build/vm/pharo::/tmp/m8-r1-bench/img-vanilla/Pharo.image" \
   --cell "native_m8=/tmp/m8-r1-bench/vm-native-m8/pharo::/tmp/m8-r1-bench/img-annot/Pharo.image::env=LLVMIR_AOT_PIN=auto" \
@@ -37,7 +39,7 @@ python3 src/llvmir/tools/m6_real_world_bench.py \
 
 # 2 WebAssembly cells (measured on identical Core image recipe; Wasm AOT IR is bit-identical
 # because use_jit=False ignores P2 pinning):
-python3 src/llvmir/tools/m6_real_world_bench.py \
+./scripts/run-m6-bench.sh \
   --warmup 1 --iterations 7 --corpus-size 33000 --stats \
   --cell "wasm_baseline=build-wasm/node/pharo::/tmp/m8-bench-run/img-vanilla/Pharo.image::wasm" \
   --cell "wasm_m8=/tmp/m8-bench-run/vm-wasm-m8/pharo::/tmp/m8-bench-run/img-annot/Pharo.image::wasm"

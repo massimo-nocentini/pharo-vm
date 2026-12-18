@@ -175,10 +175,10 @@ LLVMIRCCodeGenerator >> emitFileBannerOn: aStream [
 		nextPutAll: ' *'; lf;
 		nextPutAll: ' * Compiled ONCE at build time with:'; lf;
 		nextPutAll: ' *   clang -O2 -ffreestanding -fno-inline-functions -emit-llvm -S'; lf;
-		nextPutAll: ' * into canonical.ll, then lowered automatically by:'; lf;
-		nextPutAll: ' *   - Pass 1 (lower_pass1.py / lower_pass1_wasm.py): Native & Wasm interpreters'; lf;
-		nextPutAll: ' *   - Pass 2 (lower_pass2.py + extract_stencils.py): Copy-and-Patch JIT'; lf;
-		nextPutAll: ' *   - Pass 3 (lower_pass3_aot.py): Offline Whole-Method AOT'; lf;
+		nextPutAll: ' * into canonical.ll, then lowered automatically by llvm.st (scripts/compile-aot-profile.sh):'; lf;
+		nextPutAll: ' *   - Pass 1 (LLVMPass1NativeCompiler / LLVMPass1WasmCompiler): Native & Wasm interpreters'; lf;
+		nextPutAll: ' *   - Pass 2 (LLVMPass2StencilCompiler + LLVMElf64StencilExtractor): Copy-and-Patch JIT'; lf;
+		nextPutAll: ' *   - Pass 3 (LLVMAOTProfileCompiler): Offline Whole-Method AOT'; lf;
 		nextPutAll: ' */'; lf
 ]
 

@@ -1,8 +1,9 @@
 #!/bin/sh
-# 78-wasm-config - WebAssembly build tuning, link shape, CMake guards and python lookup
+# 78-wasm-config - WebAssembly build tuning, link shape, CMake guards and zero-Python LLVM-IR wiring
 #
-#   verify-ir  src/llvmir/tools/verify_ir.py --self-test: verifies the
-#              build-time LLVM-IR static verifier self-tests pass;
+#   verify-ir  scripts/compile-aot-profile.sh --mode verify-ir --self-test:
+#              verifies the pure-Smalltalk build-time LLVM-IR static verifier
+#              self-tests pass;
 #   narrow     tests/wasm/narrow.test.mjs, the unit tests of
 #              packaging/emscripten/tools/wasm-narrow.mjs;
 #   links      the links of the build (WASM_DIR/cmake) are what its settings
@@ -10,21 +11,21 @@
 #              (in the modules too), and the passes and wasm-narrow.mjs of
 #              WASM_TUNE=NARROW only for a 32-bit memory;
 #   off        with LLVM_IR_INTERP=OFF, WASM_TUNE=OFF and
-#              WASM_NODE_MEMORY64=1 (and PHARO_WASM_PYTHON3=/bin/false, proving
-#              the stock interpreter needs no python), a tree configured here
-#              (without the libraries) compiles the generated interp.c,
-#              unchanged (but for the trampolines of genPrimitiveTable.cmake,
-#              which includes it), and nothing of LLVM-IR; the node VM is
-#              linked with memory64, and neither VM is tuned.  Bad values of
-#              settings, legacy WASM_FAST_INTERP=ON without LLVM_IR_INTERP,
-#              and a missing python3 with LLVM_IR_INTERP=ON stop CMake;
-#              stale WASM_FAST_INTERP=OFF is unset from the cache;
-#   python     the python3 that runs the LLVM-IR lowering tools is
-#              EMSDK_PYTHON, or the one of the PATH, as it is at each
-#              configure, or the one of PHARO_WASM_PYTHON3.
+#              WASM_NODE_MEMORY64=1, a tree configured here (without the
+#              libraries) compiles the generated interp.c, unchanged (but for
+#              the trampolines of genPrimitiveTable.cmake, which includes it),
+#              and nothing of LLVM-IR; the node VM is linked with memory64, and
+#              neither VM is tuned.  Bad values of settings, legacy
+#              WASM_FAST_INTERP=ON without LLVM_IR_INTERP, and LLVM_IR_AOT=ON
+#              without LLVM_IR_INTERP stop CMake; stale WASM_FAST_INTERP=OFF is
+#              unset from the cache;
+#   llvmir     with LLVM_IR_INTERP=ON (both LLVM_IR_AOT=OFF and ON), stale
+#              WASM_FAST_INTERP=ON is unset, pharo-web-stock is configured,
+#              scripts/compile-aot-profile.sh --mode verify-ir is wired into
+#              the build rules, and zero Python LLVM-IR tool references exist.
 #
-# Environment (from make wasm-check): NODE, WASM_DIR, GEN, SRCDIR, TEST_DIR.
-# off/python need GEN (holding generated/64) and the emcmake/cmake of
+# Environment (from make wasm-check): NODE, WASM_DIR, GEN, HOST_PHARO, SRCDIR, TEST_DIR.
+# off/llvmir need GEN (holding generated/64) and the emcmake/cmake of
 # WASM_DIR/config.make; narrow and verify-ir run independently.
 
 SRCDIR=$(cd "${SRCDIR:-$(dirname "$0")/../../..}" && pwd)
@@ -33,15 +34,29 @@ TEST_DIR=${TEST_DIR:+$TEST_DIR/78-wasm-config}
 . "$SRCDIR/tests/wasm/lib/common.sh"
 lane=wasm-config
 
-python=${PYTHON:-${EMSDK_PYTHON:-python3}}
 setting() { sed -n "s/^$1:[A-Z]*=//p" "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; }
 echo "78-wasm-config: LLVM_IR_INTERP=$(setting LLVM_IR_INTERP) LLVM_IR_AOT=$(setting LLVM_IR_AOT) WASM_TUNE=$(setting WASM_TUNE) WASM_NODE_MEMORY64=$(setting WASM_NODE_MEMORY64) WASM_WEB_MEMORY64=$(setting WASM_WEB_MEMORY64)"
 cd "$TEST_DIR" || exit 1
 
 # ---- verify-ir
-if ! "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then
-    skip_check verify-ir "no python3 >= 3.7 ($python)"
-elif run verify-ir limit "$timeout" "$python" -I "$SRCDIR/src/llvmir/tools/verify_ir.py" --self-test; then
+verify_vm=
+if test -n "$HOST_PHARO" && test -x "$HOST_PHARO"; then
+    verify_vm=$HOST_PHARO
+elif test -x "$WASM_DIR/host/build/vmmaker/vm/pharo"; then
+    verify_vm=$WASM_DIR/host/build/vmmaker/vm/pharo
+fi
+verify_img=
+for cand in "$WASM_DIR/host/build/vmmaker/image/VMMaker.image" "$WASM_DIR/host/vmmaker-image/VMMaker.image"; do
+    if test -f "$cand"; then verify_img=$cand; break; fi
+done
+set -- --mode verify-ir --self-test
+if test -n "$verify_vm"; then set -- "$@" --vm "$verify_vm"; fi
+if test -n "$verify_img"; then set -- "$@" --image "$verify_img"; fi
+verify_timeout=$timeout
+if test "$verify_timeout" -lt 300 2>/dev/null; then verify_timeout=300; fi
+if test -z "$verify_vm" && ! test -x "$SRCDIR/build-wasm/host/build/vmmaker/vm/pharo" && ! test -x "$SRCDIR/build/build/vmmaker/vm/pharo"; then
+    skip_check verify-ir "no host Pharo VM/image for compile-aot-profile.sh"
+elif run verify-ir limit "$verify_timeout" bash "$SRCDIR/scripts/compile-aot-profile.sh" "$@"; then
     if test "$status" -ne 0; then
 	fail verify-ir "exit status $status"
     else
@@ -146,8 +161,8 @@ else
     checks=$((checks + 1))
     name=off
     rm -rf off
-    # Prove stock interpreter configures cleanly without python3 (PHARO_WASM_PYTHON3=/bin/false)
-    if ! configure -DLLVM_IR_INTERP=OFF -DLLVM_IR_AOT=OFF -DWASM_TUNE=OFF -DWASM_NODE_MEMORY64=1 -DPHARO_WASM_PYTHON3=/bin/false; then
+    # Prove stock interpreter configures cleanly with zero LLVM-IR rules
+    if ! configure -DLLVM_IR_INTERP=OFF -DLLVM_IR_AOT=OFF -DWASM_TUNE=OFF -DWASM_NODE_MEMORY64=1; then
 	fail off "the tree of LLVM_IR_INTERP=OFF is not configured: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
     elif ! { "$cmake" "-DSOURCE=$GEN/vm/src/interp.c" -DTABLE=vm_exports "-DOUTPUT=$TEST_DIR/off.c" -DMARKERS=ON \
 	    -P "$SRCDIR/cmake/emscripten/genPrimitiveTable.cmake" >configure.out 2>&1 && grep -q "^#include \".*/vm/src/interp\.c\"" off.c; }; then
@@ -188,40 +203,33 @@ else
 	ok off-fast-interp-unset
     fi
 
-    # a python of EMSDK_PYTHON that is gone at the next configure (an emsdk
-    # that was updated), then one by its name, then none; also verify stale
-    # WASM_FAST_INTERP=ON with LLVM_IR_INTERP=ON is unset cleanly and
-    # pharo-web-stock is configured when LLVM_IR_INTERP=ON
-    if "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then
-	checks=$((checks + 1))
-	name=python
-	real=$(command -v "$python")
-	with_llvmir() { configure -DLLVM_IR_INTERP=ON -DLLVM_IR_AOT=OFF -DWASM_TUNE=OFF -DWASM_NODE_MEMORY64=1 -DPHARO_WASM_PYTHON3= "$@"; }
-	made_by() { grep -rqsE "(^|[[:space:]\"'])$1 -I .*verify_ir\.py" off/CMakeFiles/llvmir_verify.dir off/CMakeFiles/PharoVMCore.dir off/build.ninja; }
-	# (links: emcmake sets EMSDK_PYTHON to what Python says that it is)
-	for d in python-1 python-2; do
-	    mkdir -p $d && ln -sf "$real" $d/python3
-	done
-	if ! ( EMSDK_PYTHON=$TEST_DIR/python-1/python3; export EMSDK_PYTHON; with_llvmir -DWASM_FAST_INTERP=ON ) || ! made_by "$TEST_DIR/python-1/python3"; then
-	    fail python "EMSDK_PYTHON does not run LLVM-IR tools: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
-	elif grep -q '^WASM_FAST_INTERP:' off/CMakeCache.txt; then
-	    fail python "stale WASM_FAST_INTERP=ON was not unset from CMakeCache.txt when LLVM_IR_INTERP=ON"
-	elif ! test -d off/CMakeFiles/pharo-web-stock.dir && ! grep -qs 'pharo-web-stock' off/build.ninja 2>/dev/null; then
-	    fail python "pharo-web-stock target is missing when LLVM_IR_INTERP=ON and WASM_STOCK_INTERP=ON"
-	elif rm -r python-1; ! ( EMSDK_PYTHON=$TEST_DIR/python-2/python3; export EMSDK_PYTHON; with_llvmir ) || ! made_by "$TEST_DIR/python-2/python3"; then
-	    fail python "the python3 of the configure before is gone, and EMSDK_PYTHON not taken: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
-	elif rm -r python-2; ! ( EMSDK_PYTHON=; unset EMSDK_PYTHON; PATH=$(dirname "$real"):$PATH; with_llvmir ) || made_by "$TEST_DIR/python-2/python3" || ! grep -rqsE "verify_ir\.py" off/CMakeFiles/llvmir_verify.dir off/CMakeFiles/PharoVMCore.dir off/build.ninja; then
-	    # (emcmake may re-export EMSDK_PYTHON from its own python; either way the deleted python-2 must not be used)
-	    fail python "the python3 of the configure before is gone, and fallback python not taken: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
-	elif ! ( PATH=$(dirname "$real"):$PATH; with_llvmir "-DPHARO_WASM_PYTHON3=$(basename "$real")" ) || ! made_by "$(basename "$real")"; then
-	    fail python "PHARO_WASM_PYTHON3 is not taken by its name: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
-	else
-	    ok python
-	fi
+    # Verify LLVM_IR_INTERP=ON (both AOT=OFF and AOT=ON) unsets stale
+    # WASM_FAST_INTERP=ON, configures pharo-web-stock, wires
+    # scripts/compile-aot-profile.sh --mode verify-ir, and emits zero Python
+    # LLVM-IR tool references in generated build rules.
+    checks=$((checks + 1))
+    name=llvmir
+    with_llvmir() { configure -DLLVM_IR_INTERP=ON -DWASM_TUNE=OFF -DWASM_NODE_MEMORY64=1 "$@"; }
+    if ! with_llvmir -DLLVM_IR_AOT=OFF -DWASM_FAST_INTERP=ON; then
+	fail llvmir "LLVM_IR_INTERP=ON (AOT=OFF) is not configured: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
+    elif grep -q '^WASM_FAST_INTERP:' off/CMakeCache.txt; then
+	fail llvmir "stale WASM_FAST_INTERP=ON was not unset from CMakeCache.txt when LLVM_IR_INTERP=ON"
+    elif ! test -d off/CMakeFiles/pharo-web-stock.dir && ! grep -qs 'pharo-web-stock' off/build.ninja 2>/dev/null; then
+	fail llvmir "pharo-web-stock target is missing when LLVM_IR_INTERP=ON and WASM_STOCK_INTERP=ON"
+    elif ! grep -rqsE 'compile-aot-profile\.sh.*--mode[[:space:]]+verify-ir' off/CMakeFiles off/build*.ninja 2>/dev/null; then
+	fail llvmir "compile-aot-profile.sh --mode verify-ir is not wired in LLVM_IR_INTERP=ON build rules"
+    elif grep -rqsE 'llvmir/tools/.*\.py|PHARO_WASM_.*PYTHON' off/CMakeFiles off/build*.ninja off/CMakeCache.txt 2>/dev/null; then
+	fail llvmir "Python tool reference remains in LLVM_IR_INTERP=ON (AOT=OFF) build rules"
+    elif ! with_llvmir -DLLVM_IR_AOT=ON; then
+	fail llvmir "LLVM_IR_INTERP=ON (AOT=ON) is not configured: $(tail -n 5 configure.out | tr '\n' ' ' | cut -c 1-300)"
+    elif ! grep -rqsE 'compile-aot-profile\.sh.*--verify-mode[[:space:]]+pass3-aot' off/CMakeFiles off/build*.ninja 2>/dev/null; then
+	fail llvmir "compile-aot-profile.sh --verify-mode pass3-aot is not wired in LLVM_IR_AOT=ON build rules"
+    elif grep -rqsE 'llvmir/tools/.*\.py|PHARO_WASM_.*PYTHON' off/CMakeFiles off/build*.ninja off/CMakeCache.txt 2>/dev/null; then
+	fail llvmir "Python tool reference remains in LLVM_IR_INTERP=ON (AOT=ON) build rules"
     else
-	skip_check python "no python3 >= 3.7 ($python)"
+	ok llvmir
     fi
-    refused off-python "LLVM_IR_INTERP=ON needs python3 .* /bin/false is none" -DLLVM_IR_INTERP=ON -DPHARO_WASM_PYTHON3=/bin/false
+    refused off-aot-without-interp "LLVM_IR_AOT=ON requires LLVM_IR_INTERP=ON" -DLLVM_IR_AOT=ON
 fi
-rm -rf off off.c python-1 python-2 links.txt configure.out smoke.out smoke.err
+rm -rf off off.c links.txt configure.out smoke.out smoke.err
 finish 78-wasm-config

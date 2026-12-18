@@ -224,7 +224,7 @@ LLVMIRBytecodeSimulator >> initialize [
 	"AtCacheTotalSize + 1 (513 words) matching StackInterpreter so index 252 + field 4 is in bounds."
 	atCache := Array new: 513 withAll: 0.
 
-	"Spur64 space masks matching runtime_bridge.inc / lower_pass1.py"
+	"Spur64 space masks matching runtime_bridge.inc / LLVMPass1HandlerLowerer"
 	spaceMaskToUse := 16rFF000000.
 	oldSpaceMask := 16r10000000.
 	newSpaceMask := 16r00000000.
@@ -697,7 +697,7 @@ LLVMIRBytecodeSimulator >> vmMemStq: base off: byteOff val: val [
 
 { #category : 'vm intrinsics' }
 LLVMIRBytecodeSimulator >> vmNeedsWriteBarrier: rcvr headerLo: headerLo val: val [
-	"Exact match to lower_pass1.py:739-780."
+	"Exact match to LLVMPass1HandlerLowerer (vm_needs_write_barrier lowering)."
 
 	| r h v rU vU needs |
 	r := self checkOop: rcvr.

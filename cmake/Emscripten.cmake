@@ -240,26 +240,6 @@ endif()
 if(LLVM_IR_AOT AND NOT LLVM_IR_INTERP)
     message(FATAL_ERROR "LLVM_IR_AOT=ON requires LLVM_IR_INTERP=ON (Pass 3 AOT builds on top of Pass 1)")
 endif()
-if(LLVM_IR_INTERP)
-    # (the python of emcc, which needs one: EMSDK_PYTHON, or python3, looked up
-    # at each configure, since the one of an emsdk goes with its version)
-    set(PHARO_WASM_PYTHON3 "" CACHE STRING "The python3 that runs the LLVM-IR interpreter lowering tools, when not EMSDK_PYTHON or the python3 of the PATH")
-    if(PHARO_WASM_PYTHON3)
-        set(PHARO_WASM_LLVMIR_PYTHON "${PHARO_WASM_PYTHON3}")
-    elseif(DEFINED ENV{EMSDK_PYTHON} AND EXISTS "$ENV{EMSDK_PYTHON}")
-        set(PHARO_WASM_LLVMIR_PYTHON "$ENV{EMSDK_PYTHON}")
-    else()
-        unset(PHARO_WASM_FOUND_PYTHON3 CACHE)
-        find_program(PHARO_WASM_FOUND_PYTHON3 NAMES python3 python DOC "The python3 of the PATH")
-        set(PHARO_WASM_LLVMIR_PYTHON "${PHARO_WASM_FOUND_PYTHON3}")
-    endif()
-    execute_process(COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I -c "import sys; sys.exit(sys.version_info < (3, 7))"
-        RESULT_VARIABLE PHARO_WASM_PYTHON3_STATUS OUTPUT_QUIET ERROR_QUIET)
-    if(NOT PHARO_WASM_PYTHON3_STATUS STREQUAL "0")
-        message(FATAL_ERROR "LLVM_IR_INTERP=ON needs python3 (3.7 or later), and ${PHARO_WASM_LLVMIR_PYTHON} is none: "
-            "give it in the environment as EMSDK_PYTHON, or to CMake as PHARO_WASM_PYTHON3, or set LLVM_IR_INTERP=OFF")
-    endif()
-endif()
 set(PHARO_WASM_LLVMIR_OBJ "")
 set(PHARO_WASM_LLVMIR_WEB_OBJ "")
 if(LLVM_IR_INTERP)
@@ -470,15 +450,19 @@ if(LLVM_IR_INTERP)
         VERBATIM)
     add_custom_command(
         OUTPUT "${LLVMIR_PASS1_WASM_VERIFY_STAMP}"
-        COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                --mode pass1-wasm
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --mode verify-ir
+                --verify-mode pass1-wasm
                 --canonical "${LLVMIR_CANONICAL_LL}"
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_wasm_aot_vm_args}
                 --stamp "${LLVMIR_PASS1_WASM_VERIFY_STAMP}"
                 "${LLVMIR_PASS1_WASM_LL}"
         DEPENDS "${LLVMIR_PASS1_WASM_LL}"
                 "${LLVMIR_CANONICAL_LL}"
                 "${LLVMIR_WASM_CONFIG_STAMP}"
-                "${LLVMIR_ROOT}/tools/verify_ir.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_wasm_aot_st_deps}
         COMMENT "LLVM-IR Wasm Verify: checking Pass 1 WebAssembly IR invariants"
         VERBATIM)
     add_custom_command(
@@ -510,15 +494,20 @@ if(LLVM_IR_INTERP)
         VERBATIM)
     add_custom_command(
         OUTPUT "${LLVMIR_SIMD_WASM_VERIFY_STAMP}"
-        COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                --mode simd-prims --target wasm64 ${_llvmir_wasm_simd_verify_flag}
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --mode verify-ir
+                --verify-mode simd-prims
+                --target wasm64 ${_llvmir_wasm_simd_verify_flag}
                 ${_llvmir_wasm_simd_obj_verify_args}
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_wasm_aot_vm_args}
                 --stamp "${LLVMIR_SIMD_WASM_VERIFY_STAMP}"
                 "${LLVMIR_SIMD_WASM_LL}"
         DEPENDS "${LLVMIR_SIMD_WASM_LL}"
                 "${LLVMIR_SIMD_WASM_OBJ}"
                 "${LLVMIR_WASM_CONFIG_STAMP}"
-                "${LLVMIR_ROOT}/tools/verify_ir.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_wasm_aot_st_deps}
         COMMENT "LLVM-IR Wasm Verify: checking Stage 3 SIMD primitives IR & disassembly invariants"
         VERBATIM)
     set_source_files_properties("${LLVMIR_SIMD_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
@@ -543,15 +532,20 @@ if(LLVM_IR_INTERP)
             VERBATIM)
         add_custom_command(
             OUTPUT "${LLVMIR_AOT_WASM_VERIFY_STAMP}"
-            COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                    --mode pass3-aot --target wasm64
+            COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    --mode verify-ir
+                    --verify-mode pass3-aot
+                    --target wasm64
                     --canonical "${LLVMIR_CANONICAL_LL}"
+                    --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                    ${_llvmir_wasm_aot_vm_args}
                     --stamp "${LLVMIR_AOT_WASM_VERIFY_STAMP}"
                     "${LLVMIR_AOT_WASM_LL}"
             DEPENDS "${LLVMIR_AOT_WASM_LL}"
                     "${LLVMIR_CANONICAL_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
-                    "${LLVMIR_ROOT}/tools/verify_ir.py"
+                    "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    ${_llvmir_wasm_aot_st_deps}
             COMMENT "LLVM-IR Wasm Verify: checking Pass 3 WebAssembly AOT IR invariants"
             VERBATIM)
         add_custom_command(
@@ -590,15 +584,19 @@ if(LLVM_IR_INTERP)
             VERBATIM)
         add_custom_command(
             OUTPUT "${LLVMIR_PASS1_WASM_WEB_VERIFY_STAMP}"
-            COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                    --mode pass1-wasm
+            COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    --mode verify-ir
+                    --verify-mode pass1-wasm
                     --canonical "${LLVMIR_CANONICAL_LL}"
+                    --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                    ${_llvmir_wasm_aot_vm_args}
                     --stamp "${LLVMIR_PASS1_WASM_WEB_VERIFY_STAMP}"
                     "${LLVMIR_PASS1_WASM_WEB_LL}"
             DEPENDS "${LLVMIR_PASS1_WASM_WEB_LL}"
                     "${LLVMIR_CANONICAL_LL}"
                     "${LLVMIR_WASM_CONFIG_STAMP}"
-                    "${LLVMIR_ROOT}/tools/verify_ir.py"
+                    "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                    ${_llvmir_wasm_aot_st_deps}
             COMMENT "LLVM-IR Wasm Verify (web --address32): checking Pass 1 WebAssembly IR invariants"
             VERBATIM)
         add_custom_command(
@@ -635,15 +633,20 @@ if(LLVM_IR_INTERP)
                 VERBATIM)
             add_custom_command(
                 OUTPUT "${LLVMIR_AOT_WASM_WEB_VERIFY_STAMP}"
-                COMMAND "${PHARO_WASM_LLVMIR_PYTHON}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                        --mode pass3-aot --target wasm64
+                COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                        --mode verify-ir
+                        --verify-mode pass3-aot
+                        --target wasm64
                         --canonical "${LLVMIR_CANONICAL_LL}"
+                        --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                        ${_llvmir_wasm_aot_vm_args}
                         --stamp "${LLVMIR_AOT_WASM_WEB_VERIFY_STAMP}"
                         "${LLVMIR_AOT_WASM_WEB_LL}"
                 DEPENDS "${LLVMIR_AOT_WASM_WEB_LL}"
                         "${LLVMIR_CANONICAL_LL}"
                         "${LLVMIR_WASM_CONFIG_STAMP}"
-                        "${LLVMIR_ROOT}/tools/verify_ir.py"
+                        "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                        ${_llvmir_wasm_aot_st_deps}
                 COMMENT "LLVM-IR Wasm Verify (web --address32): checking Pass 3 WebAssembly AOT IR invariants"
                 VERBATIM)
             add_custom_command(

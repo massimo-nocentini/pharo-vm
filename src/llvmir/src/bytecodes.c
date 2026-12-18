@@ -6,10 +6,10 @@
  *
  * Compiled ONCE at build time with:
  *   clang -O2 -ffreestanding -fno-inline-functions -emit-llvm -S
- * into canonical.ll, then lowered automatically by:
- *   - Pass 1 (lower_pass1.py / lower_pass1_wasm.py): Native & Wasm interpreters
- *   - Pass 2 (lower_pass2.py + extract_stencils.py): Copy-and-Patch JIT
- *   - Pass 3 (lower_pass3_aot.py): Offline Whole-Method AOT
+ * into canonical.ll, then lowered automatically by llvm.st (scripts/compile-aot-profile.sh):
+ *   - Pass 1 (LLVMPass1NativeCompiler / LLVMPass1WasmCompiler): Native & Wasm interpreters
+ *   - Pass 2 (LLVMPass2StencilCompiler + LLVMElf64StencilExtractor): Copy-and-Patch JIT
+ *   - Pass 3 (LLVMAOTProfileCompiler): Offline Whole-Method AOT
  */
 #include "vm_intrinsics.h"
 

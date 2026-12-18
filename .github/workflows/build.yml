@@ -1179,8 +1179,11 @@ jobs:
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
             -o "$RUNNER_TEMP/interp_pass1_${cross}.ll"
-          python3 -I src/llvmir/tools/verify_ir.py --mode pass1-native --arch "$cross" \
+          bash scripts/compile-aot-profile.sh \
+            --mode verify-ir --verify-mode pass1-native --arch "$cross" \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
             "$RUNNER_TEMP/interp_pass1_${cross}.ll"
           opt -O3 "$RUNNER_TEMP/interp_pass1_${cross}.ll" -o "$RUNNER_TEMP/interp_pass1_${cross}.bc"
           llc -mtriple="${cross}-unknown-linux-gnu" -O3 -relocation-model=pic -filetype=obj \
@@ -1215,8 +1218,11 @@ jobs:
               --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
               $wflag \
               -o "$RUNNER_TEMP/interp_${tag}.ll"
-            python3 -I src/llvmir/tools/verify_ir.py --mode pass1-wasm \
+            bash scripts/compile-aot-profile.sh \
+              --mode verify-ir --verify-mode pass1-wasm \
               --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+              --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+              --image "$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image" \
               "$RUNNER_TEMP/interp_${tag}.ll"
             opt -O3 "$RUNNER_TEMP/interp_${tag}.ll" -o "$RUNNER_TEMP/interp_${tag}.bc"
             llc -mtriple=wasm64-unknown-emscripten -O3 -filetype=obj \
@@ -1246,22 +1252,31 @@ jobs:
         run: |
           set -euo pipefail
           arch="${{ matrix.arch }}"
-          python3 -I src/llvmir/tools/verify_ir.py --self-test
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-native --arch "$arch" \
-            --canonical build-llvmir-hybrid/llvmir/canonical.ll build-llvmir-hybrid/llvmir/interp_pass1.ll
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-wasm \
-            --canonical build-llvmir-hybrid/llvmir/canonical.ll "$RUNNER_TEMP/interp_wasm64_a32.ll"
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass2-stencils --arch "$arch" \
+          vm="$RUNNER_TEMP/vm-llvmir/pharo"
+          img="$RUNNER_TEMP/vmmaker-hybrid/VMMaker.image"
+          bash scripts/compile-aot-profile.sh --mode verify-ir --self-test --vm "$vm" --image "$img"
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass1-native --arch "$arch" \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$vm" --image "$img" \
+            build-llvmir-hybrid/llvmir/interp_pass1.ll
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass1-wasm \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$vm" --image "$img" \
+            "$RUNNER_TEMP/interp_wasm64_a32.ll"
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass2-stencils --arch "$arch" \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
             --header "build-llvmir-hybrid/llvmir/stencils_${arch}.h" \
             --jit-inc src/llvmir/src/jit_pass2.inc \
+            --vm "$vm" --image "$img" \
             "build-llvmir-hybrid/llvmir/stencils_${arch}.ll"
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass3-aot --target "$arch" \
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass3-aot --target "$arch" \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$vm" --image "$img" \
             "build-llvmir-hybrid/llvmir/aot_pass3_${arch}.ll"
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode simd-prims --target "$arch" \
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode simd-prims --target "$arch" \
             --obj "build-llvmir-hybrid/llvmir/simd_prims_${arch}.o" \
             --objdump "$(command -v llvm-objdump)" \
+            --vm "$vm" --image "$img" \
             "build-llvmir-hybrid/llvmir/simd_prims_${arch}.ll"
 
       - name: Build slim standalone tiers (Pass 1, Pass 2, Pass 3) and run cross-tier differential fuzzer
@@ -1298,15 +1313,17 @@ jobs:
             LLVMIR_AOT_STATS=1 "$root/build-llvmir-aot/build/vm/pharo" --headless "$img" --no-default-preferences eval '0 tinyBenchmarks' 2>&1 | tee "$RUNNER_TEMP/llvmir-aot-bench.txt"
             grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/llvmir-aot-bench.txt"
           )
-          python3 -I src/llvmir/tools/diff_fuzz.py \
+          bash scripts/run-diff-fuzz.sh \
             --seed 1337 --cases 40 --iters 25 --timeout 360 \
+            --host-vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --host-image "$img" \
             --image "$img" \
             --vm "stack-stock=$PWD/build-llvmir-stock/build/vm/pharo:ref" \
             --vm "pass1-native=$PWD/build-llvmir-pass1/build/vm/pharo" \
             --vm "pass2-jit=$PWD/build-llvmir/build/vm/pharo:jit" \
             --vm "pass3-aot=$PWD/build-llvmir-aot/build/vm/pharo:aot" \
             --vm "hybrid-jit-aot=$RUNNER_TEMP/vm-llvmir/pharo:jit,aot"
-          python3 -I src/llvmir/tools/stress_runtime.py \
+          bash scripts/run-stress-runtime.sh \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$img"
           bash scripts/compile-aot-profile.sh \
@@ -1328,8 +1345,12 @@ jobs:
               --profile src/llvmir/profiles/aot_batteries_m6.json \
               --target "$a_tgt" --os "$a_os" $a_extra \
               -o "$a_ll"
-            python3 -I src/llvmir/tools/verify_ir.py --mode pass3-aot --target "$a_tgt" \
-              --canonical build-llvmir-hybrid/llvmir/canonical.ll "$a_ll"
+            bash scripts/compile-aot-profile.sh \
+              --mode verify-ir --verify-mode pass3-aot --target "$a_tgt" \
+              --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+              --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+              --image "$img" \
+              "$a_ll"
             opt -passes=verify -disable-output "$a_ll"
             opt -O3 "$a_ll" -o "$a_bc"
             llc -O3 $a_llc -filetype=obj "$a_bc" -o "$a_o"
@@ -1578,21 +1599,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -I src/llvmir/tools/verify_ir.py --self-test
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass1-native --arch aarch64 \
+          vm="$RUNNER_TEMP/vm-llvmir/Pharo.app/Contents/MacOS/Pharo"
+          img="$PWD/build/build/vmmaker/image/VMMaker.image"
+          bash scripts/compile-aot-profile.sh --mode verify-ir --self-test --vm "$vm" --image "$img"
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass1-native --arch aarch64 \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$vm" --image "$img" \
             build-llvmir-hybrid/llvmir/interp_pass1.ll
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass2-stencils --arch aarch64 \
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass2-stencils --arch aarch64 \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
             --header build-llvmir-hybrid/llvmir/stencils_aarch64.h \
             --jit-inc src/llvmir/src/jit_pass2.inc \
+            --vm "$vm" --image "$img" \
             build-llvmir-hybrid/llvmir/stencils_aarch64.ll
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode pass3-aot --target aarch64 \
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode pass3-aot --target aarch64 \
             --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$vm" --image "$img" \
             build-llvmir-hybrid/llvmir/aot_pass3_aarch64.ll
-          python3 -I src/llvmir/tools/verify_ir.py --mutate-real --mode simd-prims --target aarch64 \
+          bash scripts/compile-aot-profile.sh --mode verify-ir --mutate-real --verify-mode simd-prims --target aarch64 \
             --obj build-llvmir-hybrid/llvmir/simd_prims_aarch64.o \
             --objdump "$BREW_LLVM_BIN/llvm-objdump" \
+            --vm "$vm" --image "$img" \
             build-llvmir-hybrid/llvmir/simd_prims_aarch64.ll
 
       - name: Run tinyBenchmarks, C-vs-Simulator parity, and diff_fuzz on packaged macOS arm64 zip
@@ -1613,16 +1640,20 @@ jobs:
             grep -Eq '\[LLVM-IR Pass 2 JIT\] compiled=[1-9][0-9]*' "$RUNNER_TEMP/macos-bench.txt"
             grep -Eq '\[LLVM-IR Pass 3 AOT\] table=[1-9][0-9]* matches=[1-9][0-9]*' "$RUNNER_TEMP/macos-bench.txt"
           )
-          python3 -I src/llvmir/tools/sim_c_diff.py \
+          bash scripts/run-sim-c-diff.sh \
             --clang "$BREW_LLVM_BIN/clang" \
             --vm "$stock_vm" \
             --image "$img"
-          python3 -I src/llvmir/tools/diff_fuzz.py \
+          bash scripts/run-diff-fuzz.sh \
             --seed 1337 --cases 40 --iters 25 --timeout 360 \
+            --host-vm "$hybrid_vm" \
+            --host-image "$PWD/build/build/vmmaker/image/VMMaker.image" \
             --image "$img" \
             --vm "stack-stock=$stock_vm:ref" \
             --vm "hybrid-jit-aot=$hybrid_vm:jit,aot"
-          python3 -I src/llvmir/tools/stress_runtime.py \
+          bash scripts/run-stress-runtime.sh \
+            --host-vm "$hybrid_vm" \
+            --host-image "$PWD/build/build/vmmaker/image/VMMaker.image" \
             --vm "$hybrid_vm" \
             --image "$img"
           bash scripts/compile-aot-profile.sh \
@@ -1642,8 +1673,12 @@ jobs:
             --profile src/llvmir/profiles/aot_batteries_m6.json \
             --target aarch64 --os darwin --with-jit \
             -o "$a_ll"
-          python3 -I src/llvmir/tools/verify_ir.py --mode pass3-aot --target aarch64 \
-            --canonical build-llvmir-hybrid/llvmir/canonical.ll "$a_ll"
+          bash scripts/compile-aot-profile.sh \
+            --mode verify-ir --verify-mode pass3-aot --target aarch64 \
+            --canonical build-llvmir-hybrid/llvmir/canonical.ll \
+            --vm "$hybrid_vm" \
+            --image "$img" \
+            "$a_ll"
           "$BREW_LLVM_BIN/opt" -passes=verify -disable-output "$a_ll"
           "$BREW_LLVM_BIN/opt" -O3 "$a_ll" -o "$a_bc"
           "$BREW_LLVM_BIN/llc" -O3 -relocation-model=pic -filetype=obj "$a_bc" -o "$a_o"
@@ -3324,9 +3359,9 @@ jobs:
           git fetch --no-tags --force https://github.com/pharo-project/pharo-vm.git '+refs/tags/v*:refs/tags/v*'
           git describe --tags --match 'v[0-9]*'
 
-      # (zstd unpacks upstream LLVM 23.1.7; python3, 3.7 or later, runs the
-      # LLVM-IR lowering/verification tools for WASM_LLVM_IR=ON; emcc needs
-      # one too)
+      # (zstd unpacks upstream LLVM 23.1.7; emcc and lane 66's local smart-HTTP
+      # test server use python3; LLVM-IR lowering and verification are pure
+      # Smalltalk via llvm.st)
       - name: Install zstd and python3
         run: |
           sudo apt-get update
@@ -3540,8 +3575,10 @@ jobs:
           trap 'rm -rf build-wasm-llvmir build-wasm-llvmir-aot' EXIT
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           export PATH="$(dirname "$EMSDK_NODE"):$PATH"
-          python3 -I src/llvmir/tools/diff_fuzz.py \
+          bash scripts/run-diff-fuzz.sh \
             --seed 1337 --cases 20 --iters 20 --timeout 300 \
+            --host-vm "$PWD/build-wasm/host/build/vmmaker/vm/pharo" \
+            --host-image "$PWD/build-wasm/host/build/vmmaker/image/VMMaker.image" \
             --image build-wasm-llvmir/image/stock/Pharo.image \
             --vm "cogit=$PWD/build-wasm/host/build/vmmaker/vm/pharo:ref" \
             --vm "pass1-wasm=$PWD/build-wasm-llvmir/node/pharo:wasm" \

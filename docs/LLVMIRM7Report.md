@@ -25,8 +25,10 @@
 ### 1.2 Benchmark Invocation & Baseline Note
 
 ```bash
+# Note: Milestone M9e ported the retired `src/llvmir/tools/m6_real_world_bench.py`
+# 1-for-1 to `./scripts/run-m6-bench.sh` (`LLVMM6BenchmarkSuite` in `llvm.st`) with identical CLI flags.
 # Native 4-cell run (post whole-method P2 fix, Core packages loaded without *-Tests):
-python3 src/llvmir/tools/m6_real_world_bench.py \
+./scripts/run-m6-bench.sh \
   --warmup 1 --iterations 7 --corpus-size 33000 --stats \
   --cell "native_baseline=build/stack-llvm-jit-aot/build/vm/pharo::/tmp/.../img-vanilla/Pharo.image" \
   --cell "native_m7=/tmp/.../vm-native-m7/pharo::/tmp/.../img-annot/Pharo.image::env=LLVMIR_AOT_PIN=auto" \
@@ -34,7 +36,7 @@ python3 src/llvmir/tools/m6_real_world_bench.py \
   --cell "native_m7_pin_none=/tmp/.../vm-native-m7/pharo::/tmp/.../img-annot/Pharo.image::env=LLVMIR_AOT_PIN=none"
 
 # WebAssembly 2-cell run (bit 8 is native-JIT-only; Wasm table flags are byte-identical to M6):
-python3 src/llvmir/tools/m6_real_world_bench.py \
+./scripts/run-m6-bench.sh \
   --warmup 1 --iterations 7 --corpus-size 33000 --stats \
   --cell "wasm_baseline=build-wasm/node/pharo::/tmp/.../img-vanilla/Pharo.image::wasm" \
   --cell "wasm_m7=/tmp/.../vm-wasm-m7/pharo::/tmp/.../img-annot/Pharo.image::wasm"

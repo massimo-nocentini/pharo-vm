@@ -102,11 +102,6 @@ set(_llvm_fallback_paths
     /usr/bin
 )
 
-find_program(LLVMIR_PYTHON3 NAMES python3 python)
-if(NOT LLVMIR_PYTHON3)
-    message(FATAL_ERROR "LLVM_IR_INTERP=ON requires python3")
-endif()
-
 if(NOT LLVMIR_CLANG)
     if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
         set(LLVMIR_CLANG "${CMAKE_C_COMPILER}" CACHE FILEPATH "Clang executable for canonical LLVM IR emission" FORCE)
@@ -576,15 +571,21 @@ add_custom_command(
 # Step 3b: Verify Pass 1 native LLVM IR invariants before compiling object
 add_custom_command(
     OUTPUT "${LLVMIR_PASS1_VERIFY_STAMP}"
-    COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-            --mode pass1-native --arch "${LLVMIR_ARCH}"
+    COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+            --mode verify-ir
+            --verify-mode pass1-native
+            --arch "${LLVMIR_ARCH}"
             --canonical "${LLVMIR_CANONICAL_LL}"
+            --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+            ${_llvmir_aot_vm_args}
             --stamp "${LLVMIR_PASS1_VERIFY_STAMP}"
             "${LLVMIR_PASS1_LL}"
     DEPENDS "${LLVMIR_PASS1_LL}"
             "${LLVMIR_CANONICAL_LL}"
             "${LLVMIR_CONFIG_STAMP}"
-            "${LLVMIR_ROOT}/tools/verify_ir.py"
+            "${LLVMIR_AOT_COMPILE_SCRIPT}"
+            ${_llvmir_aot_st_deps}
+            ${_llvmir_aot_vmmaker_deps}
     COMMENT "LLVM-IR Verify: checking Pass 1 native (${LLVMIR_ARCH}) IR invariants"
     VERBATIM
 )
@@ -637,15 +638,21 @@ else()
 endif()
 add_custom_command(
     OUTPUT "${LLVMIR_SIMD_VERIFY_STAMP}"
-    COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-            --mode simd-prims --target "${LLVMIR_ARCH}"
+    COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+            --mode verify-ir
+            --verify-mode simd-prims
+            --target "${LLVMIR_ARCH}"
             ${_llvmir_simd_verify_obj_args}
+            --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+            ${_llvmir_aot_vm_args}
             --stamp "${LLVMIR_SIMD_VERIFY_STAMP}"
             "${LLVMIR_SIMD_LL}"
     DEPENDS "${LLVMIR_SIMD_LL}"
             "${LLVMIR_SIMD_OBJ}"
             "${LLVMIR_CONFIG_STAMP}"
-            "${LLVMIR_ROOT}/tools/verify_ir.py"
+            "${LLVMIR_AOT_COMPILE_SCRIPT}"
+            ${_llvmir_aot_st_deps}
+            ${_llvmir_aot_vmmaker_deps}
     COMMENT "LLVM-IR Verify: checking Stage 3 SIMD primitives (${LLVMIR_ARCH}) IR & disassembly"
     VERBATIM
 )
@@ -708,17 +715,23 @@ if(LLVM_IR_JIT)
     )
     add_custom_command(
         OUTPUT "${LLVMIR_STENCILS_VERIFY_STAMP}"
-        COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                --mode pass2-stencils --arch "${LLVMIR_ARCH}"
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --mode verify-ir
+                --verify-mode pass2-stencils
+                --arch "${LLVMIR_ARCH}"
                 --header "${LLVMIR_STENCILS_H}"
                 --jit-inc "${LLVMIR_ROOT}/src/jit_pass2.inc"
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_aot_vm_args}
                 --stamp "${LLVMIR_STENCILS_VERIFY_STAMP}"
                 "${LLVMIR_STENCILS_LL}"
         DEPENDS "${LLVMIR_STENCILS_LL}"
                 "${LLVMIR_STENCILS_H}"
                 "${LLVMIR_ROOT}/src/jit_pass2.inc"
                 "${LLVMIR_CONFIG_STAMP}"
-                "${LLVMIR_ROOT}/tools/verify_ir.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_aot_st_deps}
+                ${_llvmir_aot_vmmaker_deps}
         COMMENT "LLVM-IR Verify: checking Pass 2 (${LLVMIR_ARCH}) stencil IR & header invariants"
         VERBATIM
     )
@@ -751,15 +764,21 @@ if(LLVM_IR_AOT)
     )
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_VERIFY_STAMP}"
-        COMMAND "${LLVMIR_PYTHON3}" -I "${LLVMIR_ROOT}/tools/verify_ir.py"
-                --mode pass3-aot --target "${LLVMIR_ARCH}"
+        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                --mode verify-ir
+                --verify-mode pass3-aot
+                --target "${LLVMIR_ARCH}"
                 --canonical "${LLVMIR_CANONICAL_LL}"
+                --llvm-st "${LLVMIR_LLVM_ST_DIR}"
+                ${_llvmir_aot_vm_args}
                 --stamp "${LLVMIR_AOT_VERIFY_STAMP}"
                 "${LLVMIR_AOT_LL}"
         DEPENDS "${LLVMIR_AOT_LL}"
                 "${LLVMIR_CANONICAL_LL}"
                 "${LLVMIR_CONFIG_STAMP}"
-                "${LLVMIR_ROOT}/tools/verify_ir.py"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
+                ${_llvmir_aot_st_deps}
+                ${_llvmir_aot_vmmaker_deps}
         COMMENT "LLVM-IR Verify: checking Pass 3 AOT (${LLVMIR_ARCH}) IR invariants"
         VERBATIM
     )

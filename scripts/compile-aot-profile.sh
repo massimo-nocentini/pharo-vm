@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # compile-aot-profile.sh - Zero-Python, Pharo-native LLVM-IR VM backend compiler
-#                          driver (Pass 1 native & WebAssembly interpreters and
-#                          interp bridge, Pass 2 stencils & ELF64 extractor,
-#                          Pass 3 Offline Whole-Method AOT) and SUnit test
-#                          runner (`llvm.st`).
+#                          & invariant verifier driver (Pass 1 native &
+#                          WebAssembly interpreters and interp bridge, Pass 2
+#                          stencils & ELF64 extractor, Pass 3 Offline
+#                          Whole-Method AOT, build-time IR/stencil/SIMD
+#                          verification, and SUnit test runner via `llvm.st`).
 #
 # Operates on a content-addressed cached Pharo image (built safely under a
 # portable mkdir lock) copied into a disposable mktemp directory per invocation
@@ -40,19 +41,50 @@ run_with_timeout() {
   local secs="$1"
   shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "${secs}s" "$@"
+    timeout -k 10s "${secs}s" "$@"
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "${secs}s" "$@"
+    gtimeout -k 10s "${secs}s" "$@"
   elif command -v perl >/dev/null 2>&1; then
-    perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+    perl -MPOSIX=:sys_wait_h -e '
+      my $secs = shift @ARGV;
+      my $pid = fork();
+      die "fork failed: $!" unless defined $pid;
+      if ($pid == 0) {
+        setpgrp(0, 0);
+        exec @ARGV or exit 127;
+      }
+      my $timed_out = 0;
+      my $reaped = 0;
+      local $SIG{ALRM} = sub {
+        $timed_out = 1;
+        kill "TERM", -$pid, $pid;
+        for (1..50) {
+          if (waitpid($pid, WNOHANG) != 0) { $reaped = 1; last; }
+          select(undef, undef, undef, 0.2);
+        }
+        kill "KILL", -$pid, $pid unless $reaped;
+      };
+      alarm($secs);
+      waitpid($pid, 0) unless $reaped;
+      alarm(0);
+      exit 124 if $timed_out;
+      exit(128 + ($? & 127)) if ($? & 127);
+      exit($? >> 8);
+    ' "$secs" "$@"
   else
     "$@"
   fi
 }
 
+CALLER_PWD="$(pwd)"
+
 abs_path() {
   local p="$1"
   local dir
+  case "$p" in
+    /*) ;;
+    *) p="${CALLER_PWD}/${p}" ;;
+  esac
   dir="$(cd "$(dirname "$p")" && pwd)"
   printf '%s/%s\n' "$dir" "$(basename "$p")"
 }
@@ -91,18 +123,28 @@ Usage:
   compile-aot-profile.sh --mode lower-pass1-wasm --canonical <canonical.ll> [--address32] [--with-aot] [-o <interp_pass1_wasm.ll>] [options]
   compile-aot-profile.sh --mode lower-pass2 --canonical <canonical.ll> --target <x86_64|aarch64> -o <stencils.ll> [options]
   compile-aot-profile.sh --mode extract-stencils --object <stencils.o> [--arch <x86_64|aarch64>] [--annotate-machine-code|--objdump <path>] -o <stencils.h> [options]
+  compile-aot-profile.sh --mode verify-ir --self-test [options]
+  compile-aot-profile.sh --mode verify-ir --verify-mode <pass1-native|pass1-wasm|pass2-stencils|pass3-aot|simd-prims> [--mutate-real] [verify-options] <input.ll> [...]
   compile-aot-profile.sh --run-tests [options]
 
 Options:
-  --mode <mode>                 Subcommand mode: aot-profile (default) | prepare-interp | lower-pass1 | lower-pass1-wasm | lower-pass2 | extract-stencils
-  --canonical <path>            canonical.ll input (required for lower-pass1, lower-pass1-wasm, lower-pass2; optional for aot-profile & --run-tests)
+  --mode <mode>                 Subcommand mode: aot-profile (default) | prepare-interp | lower-pass1 | lower-pass1-wasm | lower-pass2 | extract-stencils | verify-ir
+  --verify-mode <submode>       Verification submode for --mode verify-ir: pass1-native | pass1-wasm | pass2-stencils | pass3-aot | simd-prims
+  --self-test                   Run built-in positive/negative LLVMIRVerifier invariant self-tests (--mode verify-ir)
+  --mutate-real                 Mutate real artifact in memory and assert LLVMIRVerifier checks fire (--mode verify-ir)
+  --canonical <path>            canonical.ll input (required for lower-pass1, lower-pass1-wasm, lower-pass2; optional for aot-profile, verify-ir & --run-tests)
   --profile <path>              Pass 3 AOT profile JSON path (--mode aot-profile)
   --interp <path>               Generated StackInterpreter interp.c input (--mode prepare-interp)
   --bridge-dir <dir>            src/llvmir/src directory containing runtime_bridge.inc (--mode prepare-interp)
-  --object <path>               Compiled ELF64 stencils .o input (--mode extract-stencils)
-  --arch <arch>                 Target/expected architecture for lower-pass1 or extract-stencils: x86_64 | aarch64
+  --object, --obj <path>        Compiled object .o input (--mode extract-stencils or --mode verify-ir --verify-mode simd-prims)
+  --header <path>               Extracted stencils_<arch>.h header (--mode verify-ir --verify-mode pass2-stencils)
+  --jit-inc <path>              src/llvmir/src/jit_pass2.inc hole/jitOutEntry check input (--mode verify-ir --verify-mode pass2-stencils)
+  --no-simd                     Allow scalar-only IR in simd-prims verification (e.g. WASM_SIMD128=OFF)
+  --expect-simd <0|1>           Explicitly set whether SIMD vector ops are required in simd-prims verification
+  --stamp <path>                Stamp file written on successful --mode verify-ir verification
+  --arch <arch>                 Target/expected architecture for lower-pass1, extract-stencils, or verify-ir (pass1-native/pass2-stencils): x86_64 | aarch64
   --annotate-machine-code       Compute pure-Smalltalk x86-64 JCC masks & AArch64 RSB/x18 machine-code checks
-  --objdump <path>              Compatibility alias enabling --annotate-machine-code when non-empty
+  --objdump <path>              llvm-objdump path for verify-ir simd-prims disassembly check (also enables --annotate-machine-code in extract-stencils)
   --target <arch>               Target architecture: x86_64 | aarch64 | wasm64 (x86_64 | aarch64 for lower-pass2)
   --os <os>                     Target OS ABI: linux | darwin | emscripten (linux | darwin for lower-pass1)
   --address32                   Wasm MEMORY64=2 (i32 address locals; lower-pass1-wasm & aot-profile)
@@ -113,7 +155,7 @@ Options:
   -o, --output <path>           Output file path (required for prepare-interp, lower-pass2, extract-stencils; stdout if omitted for lower-pass1, lower-pass1-wasm, aot-profile)
   --vm <path>                   Pharo headless VM executable (env: LLVMIR_PHARO_VM)
   --image <path>                Pharo base .image file (env: LLVMIR_PHARO_IMAGE / LLVMIR_VMMAKER_IMAGE)
-  --llvm-st <dir>               llvm.st repository root containing src/BaselineOfLLVM (env: LLVM_ST_DIR)
+  --llvm-st <dir>               llvm.st repository root containing src/BaselineOfLLVM (env: LLVMIR_LLVM_ST_DIR / LLVM_ST_DIR)
   --opt <path>                  Path to LLVM opt binary (exported as LLVMIR_OPT for --run-tests)
   --llc <path>                  Path to LLVM llc binary (exported as LLVMIR_LLC for --run-tests)
   --no-llvm-tools               Skip opt/llc/llvm-dwarfdump verification in --run-tests (offline emergencies)
@@ -126,11 +168,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MODE="aot-profile"
+MODE_SET=0
+VERIFY_MODE=""
+VERIFY_SELF_TEST=0
+VERIFY_MUTATE_REAL=0
+VERIFY_HEADER=""
+VERIFY_JIT_INC=""
+VERIFY_STAMP=""
+VERIFY_NO_SIMD=0
+VERIFY_INPUTS=()
 CANONICAL=""
 PROFILE=""
 INTERP_FILE=""
 BRIDGE_DIR=""
 OBJECT_FILE=""
+OBJDUMP_BIN=""
 EXPECTED_ARCH=""
 ANNOTATE_MACHINE_CODE=0
 TARGET=""
@@ -143,7 +195,7 @@ DEBUG_INFO=0
 OUT_FILE=""
 PHARO_VM="${LLVMIR_PHARO_VM:-}"
 PHARO_IMAGE="${LLVMIR_PHARO_IMAGE:-${LLVMIR_VMMAKER_IMAGE:-}}"
-LLVM_ST="${LLVM_ST_DIR:-}"
+LLVM_ST="${LLVMIR_LLVM_ST_DIR:-${LLVM_ST_DIR:-}}"
 OPT_BIN="${LLVMIR_OPT:-}"
 LLC_BIN="${LLVMIR_LLC:-}"
 NO_LLVM_TOOLS=0
@@ -162,7 +214,79 @@ while [ $# -gt 0 ]; do
       ;;
     --mode)
       [ $# -ge 2 ] || { echo "ERROR: --mode requires an argument" >&2; exit 2; }
-      MODE="$2"
+      if [ "$MODE" = "verify-ir" ] && [ "$2" != "verify-ir" ]; then
+        VERIFY_MODE="$2"
+      else
+        case "$2" in
+          pass1-native|pass1-wasm|pass2-stencils|pass3-aot|simd-prims)
+            MODE="verify-ir"
+            MODE_SET=1
+            VERIFY_MODE="$2"
+            ;;
+          *)
+            MODE="$2"
+            MODE_SET=1
+            ;;
+        esac
+      fi
+      shift 2
+      ;;
+    --verify-mode)
+      [ $# -ge 2 ] || { echo "ERROR: --verify-mode requires an argument" >&2; exit 2; }
+      VERIFY_MODE="$2"
+      if [ "$MODE_SET" -eq 0 ]; then
+        MODE="verify-ir"
+      fi
+      shift 2
+      ;;
+    --self-test)
+      VERIFY_SELF_TEST=1
+      if [ "$MODE_SET" -eq 0 ]; then
+        MODE="verify-ir"
+      fi
+      shift
+      ;;
+    --mutate-real)
+      VERIFY_MUTATE_REAL=1
+      if [ "$MODE_SET" -eq 0 ]; then
+        MODE="verify-ir"
+      fi
+      shift
+      ;;
+    --header)
+      [ $# -ge 2 ] || { echo "ERROR: --header requires an argument" >&2; exit 2; }
+      VERIFY_HEADER="$2"
+      shift 2
+      ;;
+    --jit-inc)
+      [ $# -ge 2 ] || { echo "ERROR: --jit-inc requires an argument" >&2; exit 2; }
+      VERIFY_JIT_INC="$2"
+      shift 2
+      ;;
+    --no-simd)
+      VERIFY_NO_SIMD=1
+      shift
+      ;;
+    --expect-simd)
+      [ $# -ge 2 ] || { echo "ERROR: --expect-simd requires 0 or 1" >&2; exit 2; }
+      case "$2" in
+        1|true|TRUE|on|ON|yes|YES) VERIFY_NO_SIMD=0 ;;
+        0|false|FALSE|off|OFF|no|NO) VERIFY_NO_SIMD=1 ;;
+        *)
+          echo "ERROR: invalid --expect-simd '$2' (expected 0 or 1)" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
+    --stamp)
+      [ $# -ge 2 ] || { echo "ERROR: --stamp requires an argument" >&2; exit 2; }
+      VERIFY_STAMP="$2"
+      shift 2
+      ;;
+    --input)
+      [ $# -ge 2 ] || { echo "ERROR: --input requires an argument" >&2; exit 2; }
+      VERIFY_INPUTS+=("$2")
       shift 2
       ;;
     --canonical)
@@ -185,8 +309,8 @@ while [ $# -gt 0 ]; do
       BRIDGE_DIR="$2"
       shift 2
       ;;
-    --object)
-      [ $# -ge 2 ] || { echo "ERROR: --object requires an argument" >&2; exit 2; }
+    --object|--obj)
+      [ $# -ge 2 ] || { echo "ERROR: $1 requires an argument" >&2; exit 2; }
       OBJECT_FILE="$2"
       shift 2
       ;;
@@ -201,6 +325,7 @@ while [ $# -gt 0 ]; do
       ;;
     --objdump)
       [ $# -ge 2 ] || { echo "ERROR: --objdump requires an argument" >&2; exit 2; }
+      OBJDUMP_BIN="$2"
       if [ -n "$2" ]; then
         ANNOTATE_MACHINE_CODE=1
       fi
@@ -299,13 +424,18 @@ while [ $# -gt 0 ]; do
 done
 
 case "$MODE" in
-  aot-profile|prepare-interp|lower-pass1|lower-pass1-wasm|lower-pass2|extract-stencils) ;;
+  aot-profile|prepare-interp|lower-pass1|lower-pass1-wasm|lower-pass2|extract-stencils|verify-ir) ;;
   *)
-    echo "ERROR: invalid --mode '$MODE' (expected aot-profile, prepare-interp, lower-pass1, lower-pass1-wasm, lower-pass2, or extract-stencils)" >&2
+    echo "ERROR: invalid --mode '$MODE' (expected aot-profile, prepare-interp, lower-pass1, lower-pass1-wasm, lower-pass2, extract-stencils, or verify-ir)" >&2
     usage >&2
     exit 2
     ;;
 esac
+
+if [ "$MODE" != "verify-ir" ] && { [ -n "$VERIFY_MODE" ] || [ "$VERIFY_SELF_TEST" -eq 1 ] || [ "$VERIFY_MUTATE_REAL" -eq 1 ]; }; then
+  echo "ERROR: --verify-mode/--self-test/--mutate-real require --mode verify-ir (got --mode '$MODE')" >&2
+  exit 2
+fi
 
 if [ "$MODE" = "aot-profile" ]; then
   if [ "${#POS_ARGS[@]}" -eq 1 ]; then
@@ -497,10 +627,116 @@ elif [ "$MODE" = "extract-stencils" ]; then
         ;;
     esac
   fi
+elif [ "$MODE" = "verify-ir" ]; then
+  if [ "${#POS_ARGS[@]}" -gt 0 ]; then
+    VERIFY_INPUTS+=(${POS_ARGS[@]+"${POS_ARGS[@]}"})
+  fi
+  if [ "$VERIFY_SELF_TEST" -eq 0 ]; then
+    case "$VERIFY_MODE" in
+      pass1-native|pass1-wasm|pass2-stencils|pass3-aot|simd-prims) ;;
+      "")
+        echo "ERROR: --mode verify-ir requires --verify-mode <pass1-native|pass1-wasm|pass2-stencils|pass3-aot|simd-prims> (or --self-test)" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        echo "ERROR: invalid --verify-mode '$VERIFY_MODE' (expected pass1-native, pass1-wasm, pass2-stencils, pass3-aot, or simd-prims)" >&2
+        exit 2
+        ;;
+    esac
+    if [ "${#VERIFY_INPUTS[@]}" -eq 0 ]; then
+      echo "ERROR: --mode verify-ir --verify-mode $VERIFY_MODE requires at least one input .ll file" >&2
+      usage >&2
+      exit 2
+    fi
+    _resolved_inputs=()
+    for _vinp in "${VERIFY_INPUTS[@]}"; do
+      case "$_vinp" in
+        /*) _vprobe="$_vinp" ;;
+        *) _vprobe="${CALLER_PWD}/${_vinp}" ;;
+      esac
+      if [ ! -f "$_vprobe" ] || [ ! -r "$_vprobe" ]; then
+        echo "ERROR: input IR not a readable file: $_vinp" >&2
+        exit 2
+      fi
+      _resolved_inputs+=("$(abs_path "$_vinp")")
+    done
+    VERIFY_INPUTS=("${_resolved_inputs[@]}")
+
+    case "$VERIFY_MODE" in
+      pass1-native|pass2-stencils)
+        case "$EXPECTED_ARCH" in
+          x86_64|aarch64) ;;
+          "")
+            echo "ERROR: --verify-mode $VERIFY_MODE requires --arch <x86_64|aarch64>" >&2
+            exit 2
+            ;;
+          *)
+            echo "ERROR: invalid --arch '$EXPECTED_ARCH' for --verify-mode $VERIFY_MODE (expected x86_64 or aarch64)" >&2
+            exit 2
+            ;;
+        esac
+        ;;
+      pass3-aot|simd-prims)
+        case "$TARGET" in
+          x86_64|aarch64|wasm64) ;;
+          "")
+            echo "ERROR: --verify-mode $VERIFY_MODE requires --target <x86_64|aarch64|wasm64>" >&2
+            exit 2
+            ;;
+          *)
+            echo "ERROR: invalid --target '$TARGET' for --verify-mode $VERIFY_MODE (expected x86_64, aarch64, or wasm64)" >&2
+            exit 2
+            ;;
+        esac
+        ;;
+    esac
+
+    if [ -n "$VERIFY_HEADER" ]; then
+      case "$VERIFY_HEADER" in
+        /*) _hprobe="$VERIFY_HEADER" ;;
+        *) _hprobe="${CALLER_PWD}/${VERIFY_HEADER}" ;;
+      esac
+      if [ ! -f "$_hprobe" ] || [ ! -r "$_hprobe" ]; then
+        echo "ERROR: --header not a readable file: $VERIFY_HEADER" >&2
+        exit 2
+      fi
+      VERIFY_HEADER="$(abs_path "$VERIFY_HEADER")"
+    fi
+    if [ -n "$VERIFY_JIT_INC" ]; then
+      case "$VERIFY_JIT_INC" in
+        /*) _jprobe="$VERIFY_JIT_INC" ;;
+        *) _jprobe="${CALLER_PWD}/${VERIFY_JIT_INC}" ;;
+      esac
+      if [ ! -f "$_jprobe" ] || [ ! -r "$_jprobe" ]; then
+        echo "ERROR: --jit-inc not a readable file: $VERIFY_JIT_INC" >&2
+        exit 2
+      fi
+      VERIFY_JIT_INC="$(abs_path "$VERIFY_JIT_INC")"
+    fi
+    if [ -n "$OBJECT_FILE" ]; then
+      case "$OBJECT_FILE" in
+        /*) _oprobe="$OBJECT_FILE" ;;
+        *) _oprobe="${CALLER_PWD}/${OBJECT_FILE}" ;;
+      esac
+      if [ ! -f "$_oprobe" ] || [ ! -r "$_oprobe" ]; then
+        echo "ERROR: --obj not a readable file: $OBJECT_FILE" >&2
+        exit 2
+      fi
+      OBJECT_FILE="$(abs_path "$OBJECT_FILE")"
+    fi
+    if [ -z "$VERIFY_STAMP" ] && [ -n "$OUT_FILE" ]; then
+      VERIFY_STAMP="$OUT_FILE"
+    fi
+  fi
 fi
 
 if [ -n "$CANONICAL" ]; then
-  if [ ! -f "$CANONICAL" ] || [ ! -r "$CANONICAL" ]; then
+  case "$CANONICAL" in
+    /*) _cprobe="$CANONICAL" ;;
+    *) _cprobe="${CALLER_PWD}/${CANONICAL}" ;;
+  esac
+  if [ ! -f "$_cprobe" ] || [ ! -r "$_cprobe" ]; then
     echo "ERROR: canonical.ll not a readable file: $CANONICAL" >&2
     exit 2
   fi
@@ -508,7 +744,11 @@ if [ -n "$CANONICAL" ]; then
 fi
 
 if [ -n "$PROFILE" ]; then
-  if [ ! -f "$PROFILE" ] || [ ! -r "$PROFILE" ]; then
+  case "$PROFILE" in
+    /*) _pprobe="$PROFILE" ;;
+    *) _pprobe="${CALLER_PWD}/${PROFILE}" ;;
+  esac
+  if [ ! -f "$_pprobe" ] || [ ! -r "$_pprobe" ]; then
     echo "ERROR: profile JSON not a readable file: $PROFILE" >&2
     exit 2
   fi
@@ -610,6 +850,10 @@ fi
 
 if [ -n "$LLC_BIN" ]; then
   LLC_BIN="$(resolve_explicit_tool "$LLC_BIN" "llc")"
+fi
+
+if [ "$MODE" = "verify-ir" ] && [ "$VERIFY_SELF_TEST" -eq 0 ] && [ "$VERIFY_MUTATE_REAL" -eq 0 ] && [ "$VERIFY_NO_SIMD" -eq 0 ] && [ "$VERIFY_MODE" = "simd-prims" ] && [ -n "$OBJECT_FILE" ] && [ -n "$OBJDUMP_BIN" ]; then
+  OBJDUMP_BIN="$(resolve_explicit_tool "$OBJDUMP_BIN" "llvm-objdump")"
 fi
 
 if [ "$RUN_TESTS" -eq 1 ] && [ "$NO_LLVM_TOOLS" -eq 0 ]; then
@@ -777,7 +1021,7 @@ if [ -z "$LLVM_ST" ]; then
   done
 fi
 if [ -z "$LLVM_ST" ] || [ ! -d "${LLVM_ST}/src/BaselineOfLLVM" ]; then
-  echo "ERROR: llvm.st repository (with src/BaselineOfLLVM) not found; pass --llvm-st DIR or set LLVM_ST_DIR" >&2
+  echo "ERROR: llvm.st repository (with src/BaselineOfLLVM) not found; pass --llvm-st DIR or set LLVMIR_LLVM_ST_DIR" >&2
   exit 1
 fi
 LLVM_ST_ABS="$(cd "$LLVM_ST" && pwd)"
@@ -968,7 +1212,9 @@ llvmStDir := env at: 'AOT_LLVM_ST_DIR'.
     do: [ :w | w resume ].
   #( #LLVMTargetLayout #LLVMAOTMethodSpec #LLVMAOTProfileCompiler
      #LLVMInterpPreparer #LLVMPass1NativeCompiler #LLVMPass1WasmCompiler
-     #LLVMPass2StencilCompiler #LLVMElf64StencilExtractor ) do: [ :reqSym |
+     #LLVMPass2StencilCompiler #LLVMElf64StencilExtractor
+     #LLVMIRVerifier #LLVMSimCDiffHarness #LLVMDiffFuzzHarness
+     #LLVMRuntimeStressSuite #LLVMM6BenchmarkSuite ) do: [ :reqSym |
     (Smalltalk globals includesKey: reqSym) ifFalse: [
       self error: 'BaselineOfLLVM load missing required class ' , reqSym asString ] ].
   (Undeclared keys select: [ :k | k asString beginsWith: 'LLVM' ]) ifNotEmpty: [ :undecl |
@@ -1037,7 +1283,7 @@ prepare_cached_image() {
       cat "$rel"
     done | hash_stdin
   )"
-  cache_key="$(printf 'm9d2-v1\n%s\n%s\n%s\n' "$PHARO_IMAGE_ABS" "$img_hash" "$src_hash" | hash_stdin)"
+  cache_key="$(printf 'm9e-v1\n%s\n%s\n%s\n' "$PHARO_IMAGE_ABS" "$img_hash" "$src_hash" | hash_stdin)"
 
   local cache_entry="${cache_root}/${cache_key}"
   local ready_marker="${cache_entry}/.ready"
@@ -1405,10 +1651,14 @@ SMALLTALK_MIN_CANON
     echo "ERROR: Pass 1 Wasm dispatch switch expected 468 cases, got ${wasm_sw_cases}" >&2
     exit 1
   fi
-  if [ "$p2_full_canon" -eq 1 ] && [ -f "${REPO_ROOT}/src/llvmir/tools/verify_ir.py" ] && command -v python3 >/dev/null 2>&1; then
-    python3 -I "${REPO_ROOT}/src/llvmir/tools/verify_ir.py" \
-      --mode pass1-wasm \
+  if [ "$p2_full_canon" -eq 1 ]; then
+    "${SCRIPT_DIR}/compile-aot-profile.sh" \
+      --mode verify-ir \
+      --verify-mode pass1-wasm \
       --canonical "$p2_canon" \
+      --vm "$PHARO_VM_ABS" \
+      --image "$PHARO_IMAGE_ABS" \
+      --llvm-st "$LLVM_ST_ABS" \
       "$p1_wasm_ll" >/dev/null
   fi
   if [ "$has_wasm64" -eq 1 ]; then
@@ -1538,15 +1788,15 @@ errOut := Stdio stderr.
     reportBad value: 'ERROR' value: result errors.
     Smalltalk exit: 1 ].
 
-  result runCount >= 250 ifFalse: [
+  result runCount >= 290 ifFalse: [
     errOut
-      nextPutAll: 'ERROR: expected >= 250 non-skipped tests run, got ';
+      nextPutAll: 'ERROR: expected >= 290 non-skipped tests run, got ';
       print: result runCount; lf; flush.
     Smalltalk exit: 1 ].
 
-  vmBackendPassedCount >= 88 ifFalse: [
+  vmBackendPassedCount >= 130 ifFalse: [
     errOut
-      nextPutAll: 'ERROR: expected >= 88 non-skipped tests passed in LLVM-VMBackend-Tests, got ';
+      nextPutAll: 'ERROR: expected >= 130 non-skipped tests passed in LLVM-VMBackend-Tests, got ';
       print: vmBackendPassedCount; lf; flush.
     Smalltalk exit: 1 ].
 
@@ -1903,6 +2153,73 @@ SMALLTALK_EXTRACT_STENCILS
     exit 1
   fi
   install_output_preserving_mtime "$STENCILS_GEN_OUT" "$OUT_FILE"
+elif [ "$MODE" = "verify-ir" ]; then
+  VERIFY_DISASM_FILE=""
+  if [ "$VERIFY_SELF_TEST" -eq 0 ] && [ "$VERIFY_MUTATE_REAL" -eq 0 ] && [ "$VERIFY_NO_SIMD" -eq 0 ] && [ "$VERIFY_MODE" = "simd-prims" ] && [ -n "$OBJECT_FILE" ] && [ -n "$OBJDUMP_BIN" ]; then
+    VERIFY_DISASM_FILE="${WORK_DIR}/simd_disasm.txt"
+    if ! "$OBJDUMP_BIN" -d "$OBJECT_FILE" > "$VERIFY_DISASM_FILE" 2>"${WORK_DIR}/simd_objdump.err"; then
+      echo "ERROR: llvm-objdump failed on ${OBJECT_FILE}:" >&2
+      cat "${WORK_DIR}/simd_objdump.err" >&2 || true
+      exit 1
+    fi
+  fi
+
+  if [ -n "$VERIFY_STAMP" ]; then
+    case "$VERIFY_STAMP" in
+      /*) _stamp_target="$VERIFY_STAMP" ;;
+      *) _stamp_target="${CALLER_PWD}/${VERIFY_STAMP}" ;;
+    esac
+    ( umask "$ORIG_UMASK"; mkdir -p "$(dirname "$_stamp_target")" )
+    VERIFY_STAMP="$(abs_path "$_stamp_target")"
+  fi
+
+  VERIFY_INPUTS_FILE="${WORK_DIR}/verify_inputs.txt"
+  : > "$VERIFY_INPUTS_FILE"
+  for _vinp in ${VERIFY_INPUTS[@]+"${VERIFY_INPUTS[@]}"}; do
+    printf '%s\n' "$_vinp" >> "$VERIFY_INPUTS_FILE"
+  done
+
+  cat > "${WORK_DIR}/verify_ir.st" <<'SMALLTALK_VERIFY_IR'
+[
+  (Smalltalk globals at: #LLVMIRVerifier) runCliWithEnv: OSEnvironment current.
+  Smalltalk snapshot: false andQuit: true
+] on: Error do: [ :ex |
+  Stdio stderr nextPutAll: 'VERIFY IR ERROR: ' , ex description asString; lf; flush.
+  Smalltalk exit: 1 ].
+SMALLTALK_VERIFY_IR
+
+  rc=0
+  (
+    umask "$ORIG_UMASK"
+    cd "$WORK_DIR"
+    LLVMIR_LLVM_ST_DIR="$LLVM_ST_ABS" \
+    AOT_REPO_ROOT="$REPO_ROOT" \
+    AOT_VERIFY_SELF_TEST="$VERIFY_SELF_TEST" \
+    AOT_VERIFY_MUTATE_REAL="$VERIFY_MUTATE_REAL" \
+    AOT_VERIFY_NO_SIMD="$VERIFY_NO_SIMD" \
+    AOT_VERIFY_MODE="$VERIFY_MODE" \
+    AOT_VERIFY_INPUTS_FILE="$VERIFY_INPUTS_FILE" \
+    AOT_ARCH="$EXPECTED_ARCH" \
+    AOT_TARGET="$TARGET" \
+    AOT_CANONICAL_PATH="$CANONICAL" \
+    AOT_HEADER_PATH="$VERIFY_HEADER" \
+    AOT_JIT_INC_PATH="$VERIFY_JIT_INC" \
+    AOT_OBJECT_PATH="$OBJECT_FILE" \
+    AOT_DISASM_PATH="$VERIFY_DISASM_FILE" \
+    AOT_STAMP_PATH="$VERIFY_STAMP" \
+      run_with_timeout "$PHARO_TIMEOUT" \
+        "$PHARO_VM_ABS" --headless "$RUN_IMAGE" --no-default-preferences \
+        st "${WORK_DIR}/verify_ir.st"
+  ) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ -n "$VERIFY_STAMP" ] && [ -e "$VERIFY_STAMP" ]; then
+      rm -f "$VERIFY_STAMP" 2>/dev/null || true
+    fi
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 142 ]; then
+      echo "ERROR: verify-ir timed out after ${PHARO_TIMEOUT}s" >&2
+    fi
+    exit "$rc"
+  fi
 elif [ -n "$PROFILE" ]; then
   cat > "${WORK_DIR}/compile_aot.st" <<'SMALLTALK_COMPILE'
 [
