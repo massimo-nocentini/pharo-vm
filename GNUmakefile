@@ -95,6 +95,7 @@ WASM_NODE_MEMORY64 ?= 2
 # (NARROW or OFF)
 WASM_LLVM_IR ?= ON
 WASM_LLVM_IR_AOT ?= $(WASM_LLVM_IR)
+WASM_LLVM_IR_AOT_PROFILE ?=
 WASM_SIMD128 ?= ON
 WASM_STOCK_INTERP ?= ON
 WASM_TUNE ?= NARROW
@@ -390,6 +391,11 @@ HOST_PHARO := $(if $(WASM_HOST_PHARO),$(abspath $(WASM_HOST_PHARO)))
 HOST_IMAGE := $(if $(WASM_HOST_IMAGE),$(abspath $(WASM_HOST_IMAGE)))
 IMAGE_ZIP := $(if $(WASM_IMAGE_ZIP),$(abspath $(WASM_IMAGE_ZIP)))
 DEPS_DIR := $(if $(WASM_DEPS_DIR),$(abspath $(WASM_DEPS_DIR)))
+ifneq ($(strip $(WASM_LLVM_IR_AOT_PROFILE)),)
+AOT_PROFILE_ABS := $(shell p='$(subst ','\'',$(WASM_LLVM_IR_AOT_PROFILE))'; case "$$p" in (/*) ;; (*) p="$(CURDIR)/$$p" ;; esac; d=$$(dirname -- "$$p"); b=$$(basename -- "$$p"); if d=$$(cd "$$d" 2>/dev/null && pwd); then printf '%s/%s' "$${d%/}" "$$b"; else printf '%s' "$$p"; fi)
+else
+AOT_PROFILE_ABS :=
+endif
 # The host tree builds the VMMaker VM and generates the sources: it needs no
 # SimdUTFPlugin, whose C++ it would compile, with simdutf fetched from GitHub.
 # config-host.make records the flag, so that a host tree configured before it
@@ -410,6 +416,7 @@ WASM_CMAKE_FLAGS = \
   -DWASM_NODE_MEMORY64=$(WASM_NODE_MEMORY64) \
   -DLLVM_IR_INTERP=$(WASM_LLVM_IR) \
   -DLLVM_IR_AOT=$(WASM_LLVM_IR_AOT) \
+  $(if $(AOT_PROFILE_ABS),"-DLLVM_IR_AOT_PROFILE=$(AOT_PROFILE_ABS)",-ULLVM_IR_AOT_PROFILE) \
   -DWASM_SIMD128=$(WASM_SIMD128) \
   -DWASM_STOCK_INTERP=$(WASM_STOCK_INTERP) \
   -DWASM_TUNE=$(WASM_TUNE) \
@@ -475,6 +482,7 @@ $(W)/config.make: FORCE | $(W)/.make-wasm
 	  echo "WASM_NODE_MEMORY64 = $(WASM_NODE_MEMORY64)"; \
 	  echo "WASM_LLVM_IR = $(WASM_LLVM_IR)"; \
 	  echo "WASM_LLVM_IR_AOT = $(WASM_LLVM_IR_AOT)"; \
+	  echo "WASM_LLVM_IR_AOT_PROFILE = $(AOT_PROFILE_ABS)"; \
 	  echo "WASM_SIMD128 = $(WASM_SIMD128)"; \
 	  echo "WASM_STOCK_INTERP = $(WASM_STOCK_INTERP)"; \
 	  echo "WASM_TUNE = $(WASM_TUNE)"; \

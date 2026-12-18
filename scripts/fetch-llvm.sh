@@ -8,8 +8,8 @@
 # reports version 23.1.7.
 #
 # Usage:
-#   sh scripts/fetch-llvm.sh --prefix DIR [--arch x86_64|aarch64] [--version VER] [--full]
-#   sh scripts/fetch-llvm.sh --verify-only --prefix DIR [--arch x86_64|aarch64] [--version VER]
+#   sh scripts/fetch-llvm.sh --prefix DIR [--arch x86_64|aarch64] [--version VER] [--with-orc|--full]
+#   sh scripts/fetch-llvm.sh --verify-only --prefix DIR [--arch x86_64|aarch64] [--version VER] [--with-orc|--full]
 #   sh scripts/fetch-llvm.sh --check-urls [--version VER]
 #
 # Required tools on the host:
@@ -78,6 +78,7 @@ usage() {
 prefix=
 arch=
 want_version=
+with_orc=no
 full=no
 verify_only=no
 check_urls=no
@@ -98,6 +99,10 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] && [ -n "$2" ] || die "--version requires a non-empty version string"
             want_version=$2
             shift 2
+            ;;
+        --with-orc)
+            with_orc=yes
+            shift
             ;;
         --full)
             full=yes
@@ -196,20 +201,31 @@ verify_prefix() {
             *) die "$dir/bin/$tool did not report version $LLVM_VERSION (got: $(printf '%s\n' "$ver" | head -n 1))" ;;
         esac
     done
+
+    if [ "$with_orc" = yes ] || [ "$full" = yes ]; then
+        [ -x "$dir/bin/llvm-config" ] || die "missing executable: $dir/bin/llvm-config"
+        llvm_cfg_ver=$("$dir/bin/llvm-config" --version 2>&1) || die "failed to run $dir/bin/llvm-config --version"
+        [ "$llvm_cfg_ver" = "$LLVM_VERSION" ] || die "$dir/bin/llvm-config did not report version $LLVM_VERSION (got: $llvm_cfg_ver)"
+        [ -f "$dir/include/llvm-c/Core.h" ] || die "missing LLVM C header: $dir/include/llvm-c/Core.h"
+        [ -f "$dir/lib/libLLVMOrcJIT.a" ] || die "missing static ORC JIT library: $dir/lib/libLLVMOrcJIT.a"
+    fi
 }
+
+if [ "$full" = yes ]; then
+    mode=full
+elif [ "$with_orc" = yes ]; then
+    mode=selective-orc
+else
+    mode=selective
+fi
 
 if [ "$verify_only" = yes ]; then
     verify_prefix "$prefix"
-    echo "ok llvm $LLVM_VERSION ($arch) verified at $prefix"
+    echo "ok llvm $LLVM_VERSION ($arch, $mode) verified at $prefix"
     exit 0
 fi
 
 # Fast path: already installed / restored from cache with matching marker
-if [ "$full" = yes ]; then
-    mode=full
-else
-    mode=selective
-fi
 expected_marker="$LLVM_VERSION $arch $mode $sha256"
 if [ -f "$prefix/.llvm-version" ] && [ "$(cat "$prefix/.llvm-version")" = "$expected_marker" ]; then
     verify_prefix "$prefix"
@@ -251,6 +267,17 @@ else
         set -- "$@" "$top/bin/$bin"
     done
     set -- "$@" "$top/lib/clang"
+    if [ "$with_orc" = yes ]; then
+        # Optional ORC sidecar mode: include llvm-config, LLVM C/C++ headers,
+        # and static libLLVM*.a archives (deliberately omitting lib/cmake/llvm,
+        # whose LLVMExports-release.cmake asserts every bin/llvm-* tool and
+        # libLTO.so.23.1; cmake/llvmorc.cmake uses llvm-config seamlessly).
+        set -- "$@" \
+            "$top/bin/llvm-config" \
+            "$top/include/llvm" \
+            "$top/include/llvm-c" \
+            "$top/lib/libLLVM*.a"
+    fi
     # Extract target runtime dir (libc++/libunwind/libomp) with an anchored
     # wildcard so both x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu
     # match cleanly.

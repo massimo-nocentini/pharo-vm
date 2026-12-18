@@ -16,6 +16,10 @@
 #      image saved, or the script stops with exit status 1;
 #   2. starts the image saved and runs smoke.st on it (st --no-source: the
 #      .changes are kept as they are);
+#   2b. when BATTERIES_AOT_PROFILE_OUT is set, exports and audits a paired
+#      Pass 3 AOT profile JSON from the saved image via
+#      scripts/export-batteries-aot-profile.sh (using a disposable copy so the
+#      built image and .changes are never mutated);
 #   3. zips <name>.image, <name>.changes, the .sources and pharo.version, at
 #      the top of the zip as in the zips of files.pharo.org, into <out.zip>,
 #      and prints the sizes of the files, raw and gzipped (the site of the
@@ -23,8 +27,12 @@
 #
 # Environment: BATTERIES_NAME (the name of the image, Pharo15-batteries by
 # default), BATTERIES_WORK, BATTERIES_TIMEOUT (seconds for each run, 1800 by
-# default), BATTERIES_SMOKE (basic, the default, or native: smoke.st), and
-# the BATTERIES_<KEY> and BATTERIES_<KEY>_GROUPS of load.st, which this
+# default), BATTERIES_SMOKE (basic, the default, or native: smoke.st),
+# BATTERIES_AOT_PROFILE_OUT (optional output path for paired Pass 3 AOT
+# profile JSON), BATTERIES_AOT_BASE_PROFILE (optional base profile to merge,
+# defaulting to src/llvmir/profiles/aot_core_profile.json when present; set
+# empty to export pragmas/curated only), BATTERIES_AOT_TARGET (default: all),
+# and the BATTERIES_<KEY> and BATTERIES_<KEY>_GROUPS of load.st, which this
 # script passes on: for a local checkout, tonel://<checkout>/src, whose git
 # commit it prints.
 #
@@ -48,7 +56,9 @@ fi
 VM_DIR=$(cd "$1" && pwd) || exit 2
 IMAGE_ZIP=$2
 OUT=$3
-HERE=$(cd "${BATTERIES_SCRIPTS:-$(dirname "$0")}" && pwd) || exit 2
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd) || exit 2
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd) || exit 2
+HERE=$(cd "${BATTERIES_SCRIPTS:-$SCRIPT_DIR}" && pwd) || exit 2
 MARK=${BATTERIES_MARK:-Batteries}
 NAME=${BATTERIES_NAME:-${BATTERIES_DEFAULT_NAME:-Pharo15-batteries}}
 test -f "$IMAGE_ZIP" || { echo "FAIL: no $IMAGE_ZIP" >&2; exit 1; }
@@ -57,6 +67,28 @@ case $OUT in
 /*) ;;
 *) OUT=$(pwd)/$OUT ;;
 esac
+AOT_PROFILE_OUT=
+if test -n "${BATTERIES_AOT_PROFILE_OUT:-}" && test "$HERE" = "$SCRIPT_DIR"; then
+    AOT_PROFILE_OUT=$BATTERIES_AOT_PROFILE_OUT
+    case $AOT_PROFILE_OUT in
+    /*) ;;
+    *) AOT_PROFILE_OUT=$(pwd)/$AOT_PROFILE_OUT ;;
+    esac
+fi
+if test "${BATTERIES_AOT_BASE_PROFILE+set}" = set; then
+    AOT_BASE_PROFILE=$BATTERIES_AOT_BASE_PROFILE
+    if test -n "$AOT_BASE_PROFILE"; then
+        case $AOT_BASE_PROFILE in
+        /*) ;;
+        *) AOT_BASE_PROFILE=$(pwd)/$AOT_BASE_PROFILE ;;
+        esac
+    fi
+elif test -f "$REPO_ROOT/src/llvmir/profiles/aot_core_profile.json"; then
+    AOT_BASE_PROFILE="$REPO_ROOT/src/llvmir/profiles/aot_core_profile.json"
+else
+    AOT_BASE_PROFILE=
+fi
+AOT_TARGET=${BATTERIES_AOT_TARGET:-all}
 
 # the VM executable
 lib_path=no
@@ -110,7 +142,7 @@ echo "image: $(basename "$IMAGE_ZIP") as $WORK/image/$NAME.image"
 echo "vm: $vm ($("$vm" --version 2>/dev/null | head -n 1))"
 
 # the local checkouts given to load.st
-for key in ROASSAL VMPLUGINSPRIMITIVES SIMDJSON SIMDUTF SIMDCSV TIMSORT PCRE2 SQLITE TREESITTER WEBFETCH ZSTD LAZY LIBPANGOCAIRO LIBPOPPLER CMARK \
+for key in LLVM ROASSAL VMPLUGINSPRIMITIVES SIMDJSON SIMDUTF SIMDCSV TIMSORT PCRE2 SQLITE TREESITTER WEBFETCH ZSTD LAZY LIBPANGOCAIRO LIBPOPPLER CMARK \
     CONTAINERSESSENTIALS CONTAINERSCATEGORY DELIMCC MATERIALICONS FONTS MODERNMORPHIC FZF; do
     repository=
     eval "repository=\${BATTERIES_$key:-}"
@@ -146,6 +178,38 @@ tr -d '\r' < "$WORK/smoke.log"
 if test $status -ne 0 || ! tr -d '\r' < "$WORK/smoke.log" | grep -q "^$MARK smoke .* ok\$"; then
     echo "FAIL: smoke.st, exit status $status ($WORK/smoke.log)" >&2
     exit 1
+fi
+
+# 2b. optional paired Pass 3 AOT profile export (operates on a disposable copy;
+#     only runs for packaging/batteries itself, never derived builds like Bloc)
+if test -n "$AOT_PROFILE_OUT" && test "$HERE" = "$SCRIPT_DIR"; then
+    export_script="$REPO_ROOT/scripts/export-batteries-aot-profile.sh"
+    if ! test -f "$export_script"; then
+        echo "FAIL: missing $export_script" >&2
+        exit 1
+    fi
+    if test -n "$AOT_BASE_PROFILE"; then
+        bash "$export_script" \
+            --vm "$vm" \
+            --image "$WORK/image/$NAME.image" \
+            --base-profile "$AOT_BASE_PROFILE" \
+            --target "$AOT_TARGET" \
+            -o "$AOT_PROFILE_OUT" > "$WORK/aot-profile-export.log" 2>&1
+    else
+        bash "$export_script" \
+            --vm "$vm" \
+            --image "$WORK/image/$NAME.image" \
+            --no-base-profile \
+            --target "$AOT_TARGET" \
+            -o "$AOT_PROFILE_OUT" > "$WORK/aot-profile-export.log" 2>&1
+    fi
+    status=$?
+    tr -d '\r' < "$WORK/aot-profile-export.log"
+    if test $status -ne 0 || ! test -f "$AOT_PROFILE_OUT"; then
+        echo "FAIL: export-batteries-aot-profile.sh, exit status $status ($WORK/aot-profile-export.log)" >&2
+        exit 1
+    fi
+    echo "aot profile: $AOT_PROFILE_OUT ($(wc -c < "$AOT_PROFILE_OUT") bytes)"
 fi
 
 # 3. the zip

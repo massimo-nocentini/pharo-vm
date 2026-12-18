@@ -26,14 +26,15 @@ tests of a few packages pass:
 	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), ModernMorphic-Tests
 	        (ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded HiDPI overrides,
 	        which put the theme and standard fonts back after each test), Fzf-Tests (pure Smalltalk fuzzy matching engine
-	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests): CMark-Calypso-Tests
+	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests), LLVM-Compiler-Tests,
+	        LLVM-Orc-Tests (whose live ORC execution tests skip without LLVMOrcPlugin) and LLVM-VMBackend-Tests
+	        (whose pharo-vm checkout parity tests skip without a repo checkout): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
 	        FontsST-Noto-Tests when BATTERIES_FONTS_GROUPS has not NotoTests, ModernMorphic-Tests when
 	        BATTERIES_MODERNMORPHIC_GROUPS has neither Tests nor default, Fzf-Tests when BATTERIES_FZF_GROUPS has
-	        neither Tests nor default, and the package is not there, and
-	        LLVM-Compiler-Tests when LLVMCompiler was loaded via opt-in BATTERIES_LLVM (skipped when
-	        BATTERIES_LLVM_GROUPS has neither Tests nor default);
+	        neither Tests nor default, and LLVM-Compiler-Tests, LLVM-Orc-Tests and LLVM-VMBackend-Tests when
+	        BATTERIES_LLVM_GROUPS has neither Tests nor default, and the package is not there;
 	native (BATTERIES_SMOKE=native, on a VM of this repository, whose plugins and cairo stack the tests then
 	        use): also SimdJSON-Tests, TimSort-FFI-Tests, LibGLib-Tests, LibPangoCairo-Tests and
 	        LibPoppler-Roassal-Tests, each of which must run tests, not only skip them; and PCRE2, SQLite, TreeSitter and Zstd must find their plugins.
@@ -58,7 +59,9 @@ mode := (environment at: 'BATTERIES_SMOKE' ifAbsent: [ '' ]) trimBoth ifEmpty: [
 
 [
 "1. a class or two of every project, the fork's RTree and Roassal"
-classes := #( #RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedTreeCollection #RTGridCollection
+classes := #( #LLVMCompiler #LLVMTailRecursionPlugin #LLVMInlineSelfPlugin #LLVMAOTPragmaPlugin #LLVMJitPragmaPlugin
+	#LLVMAOTEligibility #LLVMAOTProfileExporter #LLVMAOTProfileAuditor #LLVMAOTSliceLowering #LLVMOrcEngine #LLVMIRVerifier
+	#RSCanvas #RSPangoText #RSPdfPage #RTNaryTreeCollection #RTPackedTreeCollection #RTGridCollection
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
@@ -80,7 +83,7 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 (Smalltalk at: #PharoBatteriesWelcome ifAbsent: [ nil ]) ifNotNil: [ :welcome |
 	| canvas |
 	welcome isPending ifFalse: [ problems add: 'the welcome page is not pending' ].
-	#( 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
+	#( 'llvm.st' 'Roassal' 'RTree' 'RoassalLayouts' 'cmark-gfm.st' 'libpangocairo.st' 'libpoppler.st' 'material-icons.st' 'simdjson.st'
 		'simdcsv.st' 'simdutf.st' 'timsort.st' 'pcre2.st' 'sqlite.st' 'treesitter.st' 'web-fetch.st' 'zstd.st' 'lazy.st' 'vm-plugins-primitives.st' 'delimcc.st' 'Containers-Essentials'
 		'Containers-Category' 'fonts.st' 'modern-morphic.st' 'fzf.st' ) do: [ :name |
 			(welcome contents includesSubstring: 'github.com/massimo-nocentini/' , name , ')') ifFalse: [
@@ -234,34 +237,64 @@ UITheme current class name = #ModernLightTheme
 "(the Zinc adapter is loaded, not installed)"
 (ZnNetworkingUtils default class name beginsWith: 'WebFetch') ifTrue: [ problems add: 'the Zinc adapter of WebFetch is installed' ].
 
-"(opt-in llvm.st: present only when load.st was given BATTERIES_LLVM)"
-(Smalltalk globals at: #LLVMCompiler ifAbsent: [ nil ]) ifNotNil: [ :llvm |
-	| anon cm elig compiled |
-	#( #LLVMTailRecursionPlugin #LLVMAOTPragmaPlugin #LLVMJitPragmaPlugin #LLVMInlineSelfPlugin
-		#LLVMAOTEligibility #LLVMAOTProfileExporter ) do: [ :name |
-			(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
-	anon := Object newAnonymousSubclass.
-	anon compile: 'smokeSum: n | s | s := 0. 1 to: n do: [ :i | s := s + i ]. ^ s'.
-	cm := anon >> #smokeSum:.
-	elig := llvm aotEligibilityFor: cm.
-	elig isEligible ifFalse: [ problems add: 'LLVMCompiler aotEligibilityFor: pure-Smalltalk helper is not eligible' ].
-	compiled := llvm
-		compile: 'smokeSumTo: n acc: a <llvmTailRecursive> ^ n <= 0 ifTrue: [ a ] ifFalse: [ self smokeSumTo: n - 1 acc: a + n ]'
-		in: Object.
-	(compiled isCompiledMethod and: [ (compiled valueWithReceiver: Object new arguments: #( 10 0 )) = 55 ])
-		ifFalse: [ problems add: 'LLVMCompiler compile:in: did not execute tail-recursive method cleanly' ] ].
+"(mandatory co-bootstrapped llvm.st: LLVMCompiler installed, <llvmInlineSelf:> applied, LLVMOrcEngine resume defaults configured)"
+(Smalltalk globals at: #LLVMCompiler ifAbsent: [ nil ])
+	ifNil: [ problems add: 'no class LLVMCompiler' ]
+	ifNotNil: [ :llvm |
+		| anon cm elig compiled |
+		llvm isInstalled ifFalse: [ problems add: 'LLVMCompiler is not installed' ].
+		llvm aotAnnotatedMethods size >= 15 ifFalse: [
+			problems add: 'LLVMCompiler aotAnnotatedMethods size is ' , llvm aotAnnotatedMethods size printString , ', expected >= 15' ].
+		llvm inlineSelfAnnotatedMethods size >= 1 ifFalse: [
+			problems add: 'LLVMCompiler inlineSelfAnnotatedMethods size is ' , llvm inlineSelfAnnotatedMethods size printString , ', expected >= 1' ].
+		(Smalltalk globals at: #FzfAlgorithm ifAbsent: [ nil ]) ifNotNil: [ :fzfAlgo |
+			| scoreMethod |
+			scoreMethod := fzfAlgo
+				compiledMethodAt: #calculateScore:pattern:start:end:caseSensitive:normalize:withPositions:
+				ifAbsent: [ nil ].
+			scoreMethod
+				ifNil: [ problems add: 'no FzfAlgorithm>>#calculateScore:pattern:start:end:caseSensitive:normalize:withPositions:' ]
+				ifNotNil: [
+					((scoreMethod messages includes: #lowercaseCodePoint:) or: [ scoreMethod literals includes: #lowercaseCodePoint: ]) ifTrue: [
+						problems add: 'FzfAlgorithm>>#calculateScore:... was not transformed by LLVMInlineSelfPlugin' ] ] ].
+		anon := Object newAnonymousSubclass.
+		anon compile: 'smokeSum: n | s | s := 0. 1 to: n do: [ :i | s := s + i ]. ^ s'.
+		cm := anon >> #smokeSum:.
+		elig := llvm aotEligibilityFor: cm.
+		elig isEligible ifFalse: [ problems add: 'LLVMCompiler aotEligibilityFor: pure-Smalltalk helper is not eligible' ].
+		compiled := llvm
+			compile: 'smokeSumTo: n acc: a <llvmTailRecursive> ^ n <= 0 ifTrue: [ a ] ifFalse: [ self smokeSumTo: n - 1 acc: a + n ]'
+			in: Object.
+		(compiled isCompiledMethod and: [ (compiled valueWithReceiver: Object new arguments: #( 10 0 )) = 55 ])
+			ifFalse: [ problems add: 'LLVMCompiler compile:in: did not execute tail-recursive method cleanly' ] ].
+
+(Smalltalk globals at: #LLVMOrcEngine ifAbsent: [ nil ])
+	ifNil: [ problems add: 'no class LLVMOrcEngine' ]
+	ifNotNil: [ :orcClass |
+		| orc report orcEnvDisabled |
+		orc := orcClass default.
+		orc isAutoStartOnResumeEnabled ifFalse: [
+			problems add: 'LLVMOrcEngine default isAutoStartOnResumeEnabled is false' ].
+		orc isAutoStartIdleOnResumeEnabled ifFalse: [
+			problems add: 'LLVMOrcEngine default isAutoStartIdleOnResumeEnabled is false' ].
+		report := orc statusReport.
+		(report isString and: [ report notEmpty ]) ifFalse: [
+			problems add: 'LLVMOrcEngine default statusReport did not answer a non-empty String' ].
+		orcEnvDisabled := #( '0' 'false' 'off' 'no' ) includes: (environment at: 'PHARO_LLVM_ORC' ifAbsent: [ '' ]) trimBoth asLowercase.
+		(orc isAvailable and: [ orcEnvDisabled not ]) ifTrue: [
+			orc isEnabled ifFalse: [
+				problems add: 'LLVMOrcEngine default isAvailable is true but isEnabled is false on startup' ] ] ].
 
 "3. the tests"
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
-	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'Fzf-Tests' ).
+	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'Fzf-Tests'
+	'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
-(Smalltalk globals includesKey: #LLVMCompiler) ifTrue: [
-	suites := suites , #( 'LLVM-Compiler-Tests' ) ].
-"(the groups of CMark, TreeSitter, MaterialIcons, Fonts, ModernMorphic and opt-in LLVM that load.st was given may leave out their tests: the package of tests, and
+"(the groups of CMark, TreeSitter, MaterialIcons, Fonts, ModernMorphic, Fzf and LLVM that load.st was given may leave out their tests: the package of tests, and
  the variable whose groups lack its group)"
 optional := Dictionary new.
 #( #( 'BATTERIES_TREESITTER_GROUPS' 'tests' 'TreeSitter-Tests' )
@@ -271,7 +304,9 @@ optional := Dictionary new.
 	#( 'BATTERIES_FONTS_GROUPS' 'NotoTests' 'FontsST-Noto-Tests' )
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' )
 	#( 'BATTERIES_FZF_GROUPS' 'Tests' 'Fzf-Tests' )
-	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Compiler-Tests' ) ) do: [ :each |
+	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Compiler-Tests' )
+	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-Orc-Tests' )
+	#( 'BATTERIES_LLVM_GROUPS' 'Tests' 'LLVM-VMBackend-Tests' ) ) do: [ :each |
 		| groups |
 		groups := (environment at: each first ifAbsent: [ '' ]) substrings: ' '.
 		(groups notEmpty and: [ (groups includes: each second) not and: [ (groups includes: 'default') not ] ])

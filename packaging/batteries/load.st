@@ -5,6 +5,8 @@
 
 (build.sh runs it on a copy of the image, then smoke.st on the image saved.)  The projects, in this order:
 
+	LLVM                 github://massimo-nocentini/llvm.st:master/src           default (Core and Tests),
+	                     then LLVMCompiler install.
 	RoassalMN            github://massimo-nocentini/Roassal:Pharo15/src          Full   (Roassal and RTree of the forks)
 	VMPluginsPrimitives  github://massimo-nocentini/vm-plugins-primitives.st:master/src  default Overrides OverridesTests Async
 	SimdJSON             github://massimo-nocentini/simdjson.st:master/src       default (NeoJSON of svenvc too)
@@ -32,7 +34,10 @@
 	                     then ModernMorphic installLight.
 	Fzf                  github://massimo-nocentini/fzf.st:master/src            default (Core, Spotter and Tests)
 
-Roassal comes first: Pharo 15 ships Roassal and RTree, which the forks replace, and the Roassal packages of
+LLVM comes first: BaselineOfLLVM has zero external dependencies, and installing LLVMCompiler right after it means every
+subsequent Batteries project (RoassalMN, RTree, SimdCSV, ModernMorphic, Fzf, ...) is compiled natively through
+LLVMCompiler (<llvmInlineSelf:>, <llvmTailRecursive>, <llvmAot*>, <llvmJit*>) from birth.  Roassal comes next: Pharo 15
+ships Roassal and RTree, which the forks replace, and the Roassal packages of
 LibPangoCairo and LibPoppler then build on the fork.  LibPangoCairo comes before LibPoppler, whose baseline
 needs its GLib group: once loaded, every project is locked to the repository it came from, so that the
 reference of BaselineOfLibPoppler to github://massimo-nocentini/libpangocairo.st:master/src is honoured from
@@ -66,13 +71,10 @@ Environment:
 	BATTERIES_HOME           the directory of this script, which the script cannot find by itself
 	BATTERIES_<KEY>          the repository of a project instead of the one above, any Metacello repository
 	                         (github://..., gitlocal://..., tonel:///<checkout>/src for a local checkout); the keys
-	                         are ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, TREESITTER, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
+	                         are LLVM, ROASSAL, VMPLUGINSPRIMITIVES, SIMDJSON, SIMDUTF, SIMDCSV, TIMSORT, PCRE2, SQLITE, TREESITTER, WEBFETCH, ZSTD, LAZY, LIBPANGOCAIRO,
 	                         LIBPOPPLER, CMARK, CONTAINERSESSENTIALS, CONTAINERSCATEGORY, DELIMCC, MATERIALICONS,
 	                         FONTS, MODERNMORPHIC, FZF
 	BATTERIES_<KEY>_GROUPS   its groups, separated by blanks, instead of the ones above
-	BATTERIES_LLVM           opt-in repository for BaselineOfLLVM (llvm.st; not loaded unless set, e.g.
-	                         tonel:///<checkout>/llvm.st/src or github://massimo-nocentini/llvm.st:master/src);
-	                         default groups #( 'default' ), overridden by BATTERIES_LLVM_GROUPS
 	BATTERIES_ICEBERG_REMOTE the protocol of the clones of github:// repositories, httpsUrl by default (no SSH key
 	                         needed) or scpUrl
 
@@ -105,8 +107,9 @@ home := ((environment at: 'BATTERIES_HOME' ifAbsent: [ '' ]) trimBoth
 	ifEmpty: [ fail value: 'BATTERIES_HOME, the directory of load.st, is not set' ]) asFileReference / 'welcome'.
 (home / 'welcome.md') exists ifFalse: [ fail value: 'no welcome.md in ' , home pathString ].
 
-"{ key. baseline. default repository. default groups }"
+"{ key. baseline. default repository. default groups [. post-load expression] }"
 projects := {
+	{ 'LLVM'. 'LLVM'. 'github://massimo-nocentini/llvm.st:master/src'. #( 'default' ). 'Smalltalk globals at: #LLVMCompiler ifPresent: [ :c | c install ].' }.
 	{ 'ROASSAL'. 'RoassalMN'. 'github://massimo-nocentini/Roassal:Pharo15/src'. #( 'Full' ) }.
 	{ 'VMPLUGINSPRIMITIVES'. 'VMPluginsPrimitives'. 'github://massimo-nocentini/vm-plugins-primitives.st:master/src'. #( 'default' 'Overrides' 'OverridesTests' 'Async' ) }.
 	{ 'SIMDJSON'. 'SimdJSON'. 'github://massimo-nocentini/simdjson.st:master/src'. #( 'default' ) }.
@@ -138,11 +141,6 @@ projects := projects collect: [ :each |
 	groups := ((environment at: 'BATTERIES_' , key , '_GROUPS' ifAbsent: [ '' ]) substrings: ' ') asArray
 		ifEmpty: [ each fourth ].
 	{ key. each second. repository. groups. each size >= 5 ifTrue: [ each fifth ] ifFalse: [ nil ]. repository ~= each third } ].
-((environment at: 'BATTERIES_LLVM' ifAbsent: [ '' ]) trimBoth) ifNotEmpty: [ :llvmRepo |
-	| llvmGroups |
-	llvmGroups := ((environment at: 'BATTERIES_LLVM_GROUPS' ifAbsent: [ '' ]) substrings: ' ') asArray
-		ifEmpty: [ #( 'default' ) ].
-	projects := projects , { { 'LLVM'. 'LLVM'. llvmRepo. llvmGroups. nil. true } } ].
 
 remoteType := ((environment at: 'BATTERIES_ICEBERG_REMOTE' ifAbsent: [ '' ]) trimBoth ifEmpty: [ 'httpsUrl' ]) asSymbol.
 remoteTypeBefore := Iceberg remoteTypeSelector.
@@ -208,6 +206,27 @@ line value: 'Batteries: installed PharoBatteries-Welcome' ]
 	on: Error
 	do: [ :error | fail value: 'PharoBatteries-Welcome: ' , error class name , ': ' , (error messageText ifNil: [ '' ]) asString ].
 
+"LLVM co-bootstrap: verify LLVMCompiler is installed, deterministically recompile annotated methods, and configure LLVMOrcEngine resume defaults (inert on stock/Wasm/zero-LLVM VMs; auto-activates on LLVMOrcPlugin-enabled VMs)"
+[
+	| llvm orc summary |
+	llvm := Smalltalk globals at: #LLVMCompiler ifAbsent: [ fail value: 'LLVMCompiler is not loaded' ].
+	llvm isInstalled ifFalse: [ fail value: 'LLVMCompiler is not installed' ].
+	llvm recompileAnnotatedMethods.
+	summary := llvm coBootstrapSummary.
+	line value: 'Batteries: LLVM co-bootstrap installed=' , (summary at: #compilerInstalled) printString
+		, ' aot=' , (summary at: #aotMethodCount) printString
+		, ' jit=' , (summary at: #jitMethodCount) printString
+		, ' inlineSelf=' , (summary at: #inlineSelfMethodCount) printString
+		, ' tailRecursive=' , (summary at: #tailRecursiveMethodCount) printString.
+	orc := Smalltalk globals at: #LLVMOrcEngine ifAbsent: [ fail value: 'LLVMOrcEngine is not loaded' ].
+	orc default configureCoBootstrappedDefaults.
+	orc default isAutoStartOnResumeEnabled
+		ifFalse: [ fail value: 'LLVMOrcEngine default isAutoStartOnResumeEnabled is false after configureCoBootstrappedDefaults' ].
+	line value: 'Batteries: LLVMOrcEngine autoStartOnResume=' , orc default isAutoStartOnResumeEnabled printString
+		, ' autoStartIdleOnResume=' , orc default isAutoStartIdleOnResumeEnabled printString ]
+	on: Error
+	do: [ :error | fail value: 'LLVM co-bootstrap: ' , error class name , ': ' , (error messageText ifNil: [ '' ]) asString ].
+
 "The fork's RTree: its classes, and no RTree package left modified (the stock methods kept)"
 #( #RTNaryTreeCollection #RTPackedTreeCollection #RTGridCollection #RTLooseQuadtreeCollection ) do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ fail value: 'no ' , name , ': the RTree of the fork is not loaded' ] ].
@@ -251,11 +270,6 @@ UITheme current class name = #ModernLightTheme
 			copy
 				ifNil: [ fail value: 'no MCWorkingCopy for core package ' , pkgName ]
 				ifNotNil: [ copy modified ifTrue: [ fail value: pkgName , ' is modified after ModernMorphic install' ] ] ] ].
-
-"Opt-in llvm.st (loaded only when BATTERIES_LLVM is set; zero new Undeclared verified immediately below)"
-((environment at: 'BATTERIES_LLVM' ifAbsent: [ '' ]) trimBoth) ifNotEmpty: [
-	(Smalltalk globals includesKey: #LLVMCompiler)
-		ifFalse: [ fail value: 'BATTERIES_LLVM is set but LLVMCompiler is not loaded' ] ].
 
 "Three are known, and only printed: classes of Pharo 12 that Pharo 15 has no more, in the fork of Roassal as
  upstream (RSThemedMapBuilder>>#showMenu: names ClyCommandRegistry, RSUMLPackageCalypso

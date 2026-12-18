@@ -48,6 +48,7 @@ Open this page again with **Help > Batteries**.
 
 | Project | What it adds |
 |:---|:---|
+| [LLVM](https://github.com/massimo-nocentini/llvm.st) | Co-bootstrapped `<llvm*>` OpalCompiler plugins (`LLVMCompiler`, installed by default: `<llvmInlineSelf:>`, `<llvmTailRecursive>`, `<llvmAot*>`, `<llvmJit*>`), pure-Smalltalk LLVM IR builder & SistaV1 AOT lowerer, Pass 3 AOT profile exporter/auditor, and `LLVMOrcEngine` live Tier-3 LLVM 23 ORC JIT facade |
 | [Delimcc](https://github.com/massimo-nocentini/delimcc.st) | Multi-prompt delimited continuations, and fixes of Pharo's Continuation |
 | [Containers-Essentials](https://github.com/massimo-nocentini/Containers-Essentials), [Containers-Category](https://github.com/massimo-nocentini/Containers-Category) | The collections that Delimcc builds on |
 | [TreeSitter](https://github.com/massimo-nocentini/treesitter.st) | Incremental CST parsing, flat-tape ASTs, S-expression queries, syntax highlighting, and structural Find & Replace across 16 languages (including first-party Pharo Smalltalk & Tonel) with Spec2 browsers (`TSCodeSearchPresenter`, `TSPlaygroundPresenter`) |
@@ -72,6 +73,7 @@ TSLanguage smalltalk parse: 'add: a to: b ^ a + b' namedOnly: true.
 
 - **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **SQLitePlugin**, **TreeSitterPlugin**, **ZstdPlugin**, **AsyncJobsPlugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
 - **CairoPlugin**: Athens' calls of cairo as primitives (its image side is opt-in)
+- **LLVMOrcPlugin** (optional sidecar plugin): embedded LLVM 23 ORC JIT for live Tier-3 compilation of Smalltalk methods (`LLVMOrcEngine`, auto-activated on startup when present, inert on stock and WebAssembly VMs)
 - **WebDisplayPlugin**, **WebHostPlugin**, **WebFetchPlugin** and **WebSocketPlugin**, for the browser
 
 ### Bundled libraries
@@ -149,6 +151,6 @@ Every library that the VM bundles or compiles in, with its version and the archi
 - Pharo in the browser, by WebAssembly, with no server behind: the **world**, a **Console** (a REPL) and a **Notebook** of Smalltalk and Markdown cells
 - Images of Pharo 15, 14 and 13.1, and this one, or one of your own; each is kept in the browser when it is saved
 - The FFI, cairo, FreeType, Pango, Poppler and libgit2; Iceberg clones, pulls and pushes over HTTP
-- An interpreter written by hand, in front of the generated one, that makes it faster
+- Unified LLVM-IR Pass 1 `br_table` interpreter, Pass 3 Offline Whole-Method AOT, and WebAssembly SIMD128 primitives (built from the canonical Smalltalk instruction specification)
 
 The documents are in [docs/](https://github.com/massimo-nocentini/pharo-vm/tree/pharo-12/docs) of the VM.
