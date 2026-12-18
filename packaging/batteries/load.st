@@ -5,7 +5,7 @@
 
 (build.sh runs it on a copy of the image, then smoke.st on the image saved.)  The projects, in this order:
 
-	LLVM                 github://massimo-nocentini/llvm.st:master/src           default (Core and Tests),
+	LLVM                 github://massimo-nocentini/llvm.st:master/src           default Spec SpecTests (Core, Tests, and LLVM-Spec X-Ray UI),
 	                     then LLVMCompiler install.
 	RoassalMN            github://massimo-nocentini/Roassal:Pharo15/src          Full   (Roassal and RTree of the forks)
 	VMPluginsPrimitives  github://massimo-nocentini/vm-plugins-primitives.st:master/src  default Overrides OverridesTests Async
@@ -110,7 +110,7 @@ home := ((environment at: 'BATTERIES_HOME' ifAbsent: [ '' ]) trimBoth
 
 "{ key. baseline. default repository. default groups [. post-load expression] }"
 projects := {
-	{ 'LLVM'. 'LLVM'. 'github://massimo-nocentini/llvm.st:master/src'. #( 'default' ). 'Smalltalk globals at: #LLVMCompiler ifPresent: [ :c | c install ].' }.
+	{ 'LLVM'. 'LLVM'. 'github://massimo-nocentini/llvm.st:master/src'. #( 'default' 'Spec' 'SpecTests' ). 'Smalltalk globals at: #LLVMCompiler ifPresent: [ :c | c install ].' }.
 	{ 'ROASSAL'. 'RoassalMN'. 'github://massimo-nocentini/Roassal:Pharo15/src'. #( 'Full' ) }.
 	{ 'VMPLUGINSPRIMITIVES'. 'VMPluginsPrimitives'. 'github://massimo-nocentini/vm-plugins-primitives.st:master/src'. #( 'default' 'Overrides' 'OverridesTests' 'Async' ) }.
 	{ 'SIMDJSON'. 'SimdJSON'. 'github://massimo-nocentini/simdjson.st:master/src'. #( 'default' ) }.

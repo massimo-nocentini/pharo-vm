@@ -49,7 +49,7 @@ Open this page again with **Help > Batteries**.
 
 | Project | What it adds |
 |:---|:---|
-| [LLVM](https://github.com/massimo-nocentini/llvm.st) | Co-bootstrapped `<llvm*>` OpalCompiler plugins (`LLVMCompiler`, installed by default: `<llvmInlineSelf:>`, `<llvmTailRecursive>`, `<llvmAot*>`, `<llvmJit*>`), pure-Smalltalk LLVM IR builder & SistaV1 AOT lowerer, Pass 3 AOT profile exporter/auditor, and `LLVMOrcEngine` live Tier-3 LLVM 23 ORC JIT facade |
+| [LLVM](https://github.com/massimo-nocentini/llvm.st) | Co-bootstrapped `<llvm*>` OpalCompiler plugins (`LLVMCompiler`, installed by default: `<llvmInlineSelf:>`, `<llvmTailRecursive>`, `<llvmAot*>`, `<llvmJit*>`), pure-Smalltalk LLVM IR builder & SistaV1 AOT lowerer, Pass 3 AOT profile exporter/auditor, `LLVMOrcEngine` live Tier-3 LLVM 23 ORC JIT facade, and the `LLVM-Spec` X-Ray Tool (`CompiledMethod` SistaV1 ↔ LLVM IR & ORC/PIC Inspector tabs + `LLVMWorkbenchPresenter`) |
 | [Delimcc](https://github.com/massimo-nocentini/delimcc.st) | Multi-prompt delimited continuations, and fixes of Pharo's Continuation |
 | [Containers-Essentials](https://github.com/massimo-nocentini/Containers-Essentials), [Containers-Category](https://github.com/massimo-nocentini/Containers-Category) | The collections that Delimcc builds on |
 | [TreeSitter](https://github.com/massimo-nocentini/treesitter.st) | Incremental CST parsing, flat-tape ASTs, S-expression queries, syntax highlighting, and structural Find & Replace across 16 languages (including first-party Pharo Smalltalk & Tonel) with Spec2 browsers (`TSCodeSearchPresenter`, `TSPlaygroundPresenter`) |

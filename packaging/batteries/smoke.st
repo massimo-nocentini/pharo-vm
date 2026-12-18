@@ -29,8 +29,9 @@ tests of a few packages pass:
 	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests), AI-Core-Tests,
 	        AI-Gemini-Decisions-Tests and AI-Gemini-Decisions-UI-Tests (offline Gemini Decisions API wire-schema,
 	        multimodal content, control-flow, batched reranker and Spec2 Inspector tests), LLVM-Compiler-Tests,
-	        LLVM-Orc-Tests (whose live ORC execution tests skip without LLVMOrcPlugin) and LLVM-VMBackend-Tests
-	        (whose pharo-vm checkout parity tests skip without a repo checkout): CMark-Calypso-Tests
+	        LLVM-Orc-Tests (whose live ORC execution tests skip without LLVMOrcPlugin), LLVM-VMBackend-Tests
+	        (whose pharo-vm checkout parity tests skip without a repo checkout), and LLVM-Spec-Tests (X-Ray
+	        SistaV1 <-> LLVM IR & ORC/PIC Inspector tabs and LLVMWorkbenchPresenter): CMark-Calypso-Tests
 	        skipped when BATTERIES_CMARK_GROUPS, as for load.st, has not its group (CalypsoTests), the two of
 	        MaterialSymbols when BATTERIES_MATERIALICONS_GROUPS has not theirs (SymbolsTests, SymbolsProtocolsTests),
 	        FontsST-Noto-Tests when BATTERIES_FONTS_GROUPS has not NotoTests, ModernMorphic-Tests when
@@ -74,6 +75,10 @@ classes := #( #LLVMCompiler #LLVMTailRecursionPlugin #LLVMInlineSelfPlugin #LLVM
 	#PharoBatteriesWelcome ).
 classes do: [ :name |
 	(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ].
+((environment at: 'BATTERIES_LLVM_GROUPS' ifAbsent: [ '' ]) substrings: ' ') in: [ :llvmGroups |
+	(llvmGroups isEmpty or: [ llvmGroups includes: 'Spec' ]) ifTrue: [
+		#( #LLVMXRayModel #LLVMMicroBenchmarkRunner #LLVMCompiledMethodIRPresenter #LLVMCompiledMethodDiagnosticsPresenter #LLVMWorkbenchPresenter ) do: [ :name |
+			(Smalltalk globals includesKey: name) ifFalse: [ problems add: 'no class ' , name ] ] ] ].
 (MCWorkingCopy allWorkingCopies select: [ :copy | copy packageName beginsWith: 'RTree' ]) do: [ :copy |
 	copy modified ifTrue: [ problems add: copy packageName , ' is modified' ] ].
 ((IceRepository registry detect: [ :each | each name = 'RTree' ] ifNone: [ nil ])
@@ -308,7 +313,7 @@ suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Test
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'Fzf-Tests'
 	'AI-Core-Tests' 'AI-Gemini-Decisions-Tests' 'AI-Gemini-Decisions-UI-Tests'
-	'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' ).
+	'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' 'LLVM-Spec-Tests' ).
 mode = 'native' ifTrue: [
 	suites := suites , #( 'SimdJSON-Tests' 'TimSort-FFI-Tests' 'LibGLib-Tests' 'LibPangoCairo-Tests'
 		'LibPoppler-Roassal-Tests' ) ].
@@ -332,6 +337,9 @@ optional := Dictionary new.
 		groups := (environment at: each first ifAbsent: [ '' ]) substrings: ' '.
 		(groups notEmpty and: [ (groups includes: each second) not and: [ (groups includes: 'default') not ] ])
 			ifTrue: [ optional at: each third put: each first ] ].
+((environment at: 'BATTERIES_LLVM_GROUPS' ifAbsent: [ '' ]) substrings: ' ') in: [ :llvmGroups |
+	(llvmGroups notEmpty and: [ (llvmGroups includes: 'SpecTests') not ])
+		ifTrue: [ optional at: 'LLVM-Spec-Tests' put: 'BATTERIES_LLVM_GROUPS' ] ].
 run := passed := skipped := failed := errors := 0.
 suites do: [ :packageName |
 	| package classes suite result ms |
