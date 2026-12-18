@@ -188,6 +188,12 @@ EOF
         fi
         echo "Dynamic dependency allowlist ok ($plugin_base)"
     fi
+
+    if command -v vtool >/dev/null 2>&1; then
+        vtool_out=$(vtool -show-build "$plugin" 2>&1 || true)
+        echo "Mach-O build version (vtool -show-build $plugin_base):"
+        printf '%s\n' "$vtool_out" | sed 's/^/  /'
+    fi
 fi
 
 # Resolve output path before changing directories
@@ -234,6 +240,7 @@ compilation directly from Smalltalk via \`llvm.st\` (\`LLVMOrcEngine\`).
   \`\`\`
 
 - **macOS** (\`Darwin-arm64\`):
+  Requires **macOS 15+** (\`Darwin-arm64\`, built against Homebrew LLVM static archives).
   Copy \`libLLVMOrcPlugin.dylib\` into the app bundle's \`Plugins/\` directory:
 
   \`\`\`sh

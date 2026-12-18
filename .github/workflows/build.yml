@@ -59,9 +59,10 @@
 #     llvm-ar, llvm-ranlib, llvm-symbolizer and compiler-rt runtimes.
 #   - macOS uses Xcode's AppleClang (upstream llvmorg-23.1.7 publishes no
 #     macOS prebuilt archives, and the app bundles link the Apple SDK);
-#     llvm-ir-macos installs Homebrew upstream LLVM solely for build-time IR
-#     lowering (LLVMIR_CLANG/opt/llc/llvm-objdump) with zero runtime LLVM or
-#     Homebrew linkage.
+#     llvm-ir-macos installs Homebrew upstream LLVM for build-time IR lowering
+#     (LLVMIR_CLANG/opt/llc/llvm-objdump; shipped VM zip has zero runtime LLVM
+#     or Homebrew linkage) and to statically link the optional external
+#     PharoLLVMOrc-*-Darwin-arm64-plugin.zip sidecar.
 #   - Windows uses MSYS2's clang:p (UCRT64 / CLANGARM64) with
 #     -DCMAKE_C_COMPILER and -DCMAKE_CXX_COMPILER (upstream llvmorg-23.1.7 only
 #     ships pc-windows-msvc archives, whereas Windows builds MinGW-w64).
@@ -1844,9 +1845,111 @@ jobs:
             --image "$bat_img" \
             --workload --check-pragmas --min-match-rate 95.0
 
+      - name: Build, package, and live-test optional external LLVMOrcPlugin sidecar (Darwin-arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ncpu="$(sysctl -n hw.ncpu)"
+          llvm_prefix="$(brew --prefix llvm)"
+          cmake -S . -B build-llvmir-orc \
+            -DFLAVOUR=StackVM \
+            -DLLVM_IR_INTERP=ON \
+            -DLLVM_IR_JIT=ON \
+            -DLLVM_IR_AOT=ON \
+            -DLLVMIR_RUNTIME_ORC=ON \
+            -DLLVM_IR_AOT_PROFILE="$RUNNER_TEMP/aot-batteries-profile/aot_batteries_profile.json" \
+            -DLLVMIR_LLVM_PREFIX="$llvm_prefix" \
+            -DLLVMIR_PHARO_VM="$PWD/build-llvmir-stock/build/vm/Debug/Pharo.app/Contents/MacOS/Pharo" \
+            -DLLVMIR_PHARO_IMAGE="$PWD/build/build/vmmaker/image/VMMaker.image" \
+            -DGENERATE_SOURCES=OFF \
+            -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
+            -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DBUILD_BUNDLE=OFF \
+            -DFEATURE_LIB_CAIRO=OFF \
+            -DFEATURE_LIB_FREETYPE2=OFF \
+            -DFEATURE_PLUGIN_ZSTD=ON \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=macosx
+          sh scripts/check-clang.sh build-llvmir-orc
+          cmake --build build-llvmir-orc --target LLVMOrcPlugin --parallel "$ncpu"
+          plugin_path="build-llvmir-orc/build/vm/Debug/Pharo.app/Contents/MacOS/Plugins/libLLVMOrcPlugin.dylib"
+          test -f "$plugin_path"
+          if otool -l "$plugin_path" | grep -A 2 'cmd LC_RPATH' | grep -q '/opt/homebrew'; then
+            echo "ERROR: unexpected /opt/homebrew LC_RPATH in $plugin_path"
+            exit 1
+          fi
+          vm_zip=$(ls build-llvmir-hybrid/build/packages/PharoVM-*-Darwin-arm64-llvmir-bin.zip)
+          version=$(basename "$vm_zip" | sed -E 's/^PharoVM-(.*)-Darwin-arm64-llvmir-bin\.zip$/\1/')
+          mkdir -p dist
+          sh scripts/package-llvm-orc-plugin.sh \
+            --plugin "$plugin_path" \
+            --version "$version" \
+            --platform Darwin-arm64 \
+            -o "dist/PharoLLVMOrc-$version-Darwin-arm64-plugin.zip"
+          rm -rf "$RUNNER_TEMP/vm-llvmir-orc" "$RUNNER_TEMP/batteries-orc"
+          cp -R "$RUNNER_TEMP/vm-llvmir" "$RUNNER_TEMP/vm-llvmir-orc"
+          cp "$plugin_path" "$RUNNER_TEMP/vm-llvmir-orc/Pharo.app/Contents/MacOS/Plugins/"
+          cp -R "$RUNNER_TEMP/batteries-check" "$RUNNER_TEMP/batteries-orc"
+          orc_vm="$RUNNER_TEMP/vm-llvmir-orc/Pharo.app/Contents/MacOS/Pharo"
+          orc_img=$(find "$RUNNER_TEMP/batteries-orc" -maxdepth 1 -name '*.image' | head -n 1)
+          test -f "$orc_img"
+          (
+            cd "$RUNNER_TEMP/batteries-orc"
+            "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
+              | engine cls method res |
+              engine := LLVMOrcEngine default.
+              engine isAvailable ifFalse: [ self error: 'LLVMOrcEngine not available with sidecar' ].
+              engine isEnabled ifFalse: [ self error: 'LLVMOrcEngine did not auto-enable on resume' ].
+              cls := (Object << #LLVMOrcSidecarSmokeTmp slots: #(); package: 'LLVM-Orc-Tests-Temp') install.
+              [
+                cls compile: 'sumTo: n | s | s := 0. 1 to: n do: [ :i | s := s + i ]. ^ s'.
+                method := cls >> #sumTo:.
+                engine compileAndInstall: method.
+                res := cls new sumTo: 100.
+                res = 5050 ifFalse: [ self error: 'unexpected ORC result: ' , res asString ].
+                engine retireMethod: method.
+              ] ensure: [ cls removeFromSystem ].
+              Stdio stdout nextPutAll: 'ORC live auto-enable + compile+exec ok'; lf; flush.
+              nil
+            " | tee "$RUNNER_TEMP/orc-smoke.txt"
+            grep -qxF 'ORC live auto-enable + compile+exec ok' "$RUNNER_TEMP/orc-smoke.txt"
+            PHARO_LLVM_ORC=0 "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
+              | engine |
+              engine := LLVMOrcEngine default.
+              engine isAvailable ifFalse: [ self error: 'expected plugin available under PHARO_LLVM_ORC=0' ].
+              engine isEnabled ifTrue: [ self error: 'expected isEnabled=false under PHARO_LLVM_ORC=0' ].
+              Stdio stdout nextPutAll: 'ORC opt-out ok'; lf; flush.
+              nil
+            " | tee "$RUNNER_TEMP/orc-optout.txt"
+            grep -qxF 'ORC opt-out ok' "$RUNNER_TEMP/orc-optout.txt"
+            "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
+              | pkg suite res |
+              pkg := PackageOrganizer default packageNamed: 'LLVM-Orc-Tests'.
+              suite := TestSuite named: 'LLVM-Orc-Tests'.
+              pkg definedClasses do: [ :c |
+                (c isBehavior and: [ (c inheritsFrom: TestCase) and: [ c isAbstract not ] ])
+                  ifTrue: [ suite addTests: c buildSuite tests ] ].
+              res := suite run.
+              (res hasPassed and: [ res skippedCount = 0 and: [ res runCount > 0 ] ]) ifFalse: [
+                res failures do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'FAIL: '; print: t; lf ] ].
+                res errors do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'ERR: '; print: t; lf ] ].
+                res skipped do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'SKIP: '; print: t; lf ] ].
+                Smalltalk exitFailure ].
+              Stdio stdout nextPutAll: 'LLVM-Orc-Tests ok: ' , res runCount asString , ' passed, 0 failed, 0 errors, 0 skipped'; lf; flush.
+              nil
+            " | tee "$RUNNER_TEMP/orc-tests.txt"
+            grep -Eq '^LLVM-Orc-Tests ok: [1-9][0-9]* passed, 0 failed, 0 errors, 0 skipped$' "$RUNNER_TEMP/orc-tests.txt"
+          )
+
       - uses: actions/upload-artifact@v7
         with:
           path: build-llvmir-hybrid/build/packages/PharoVM-*-Darwin-arm64-llvmir-bin.zip
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/PharoLLVMOrc-*-Darwin-arm64-plugin.zip
           archive: false
           if-no-files-found: error
 
@@ -3932,7 +4035,7 @@ jobs:
           path: gtoolkit
           skip-decompress: true
 
-      # Optional external LLVMOrcPlugin sidecars (Linux x86_64 and aarch64)
+      # Optional external LLVMOrcPlugin sidecars (Linux x86_64, Linux aarch64, and macOS arm64)
       - uses: actions/download-artifact@v8
         with:
           pattern: PharoLLVMOrc-*-plugin.zip
@@ -3980,7 +4083,7 @@ jobs:
             mv "$f" "extra/PharoLLVMOrc-${tag#PharoVM-}-${platform_part}-plugin.zip"
             orc_count=$((orc_count + 1))
           done
-          test "$orc_count" -eq 2
+          test "$orc_count" -eq 3
           ls -l extra
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" zips/* extra/* --clobber

@@ -32,6 +32,24 @@
     primitiveRegistryStatsAccessorDepth;
     primitiveSetOption;
     primitiveSetOptionAccessorDepth;
+    primitiveCompileAsync;
+    primitiveCompileAsyncAccessorDepth;
+    primitivePollAsync;
+    primitivePollAsyncAccessorDepth;
+    primitiveCancelAsync;
+    primitiveCancelAsyncAccessorDepth;
+    primitiveCacheStats;
+    primitiveCacheStatsAccessorDepth;
+    primitiveClearCache;
+    primitiveClearCacheAccessorDepth;
+    primitiveHotMethods;
+    primitiveHotMethodsAccessorDepth;
+    primitivePicProfileFor;
+    primitivePicProfileForAccessorDepth;
+    primitiveResetTelemetry;
+    primitiveResetTelemetryAccessorDepth;
+    __jit_debug_register_code;
+    __jit_debug_descriptor;
   local:
     *;
 };

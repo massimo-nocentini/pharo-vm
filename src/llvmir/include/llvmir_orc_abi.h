@@ -13,7 +13,19 @@
 extern "C" {
 #endif
 
-#define LLVMIR_ORC_ABI_VERSION 1U
+#define LLVMIR_ORC_ABI_VERSION_V1 1U
+#define LLVMIR_ORC_ABI_VERSION    2U
+
+/* Bit flags on LLVMIRAotEntry.flags (bits 0..3 reserved for OSR/M6/M4/M5/pin) */
+#define LLVMIR_AOT_FLAG_SPECULATIVE (1U << 4)
+
+enum {
+    LLVMIR_PIC_STATE_EMPTY      = 0U,
+    LLVMIR_PIC_STATE_MONO_PURE  = 1U,
+    LLVMIR_PIC_STATE_MONO_QUICK = 2U,
+    LLVMIR_PIC_STATE_MONO_CPRIM = 3U,
+    LLVMIR_PIC_STATE_POLY       = 4U
+};
 
 enum {
     LLVMIR_AOT_SLOT_EMPTY   = 0U,
@@ -79,6 +91,7 @@ typedef struct LLVMIRAotMethodKey {
     uint64_t       hash;
     uint32_t       bc_len;
     const uint8_t *bc_bytes;
+    uint64_t       lit_hash;
 } LLVMIRAotMethodKey;
 
 typedef struct LLVMIRAotSlotStats {
@@ -102,6 +115,31 @@ typedef struct LLVMIRAotRegistryStats {
     uint64_t total_matches;
 } LLVMIRAotRegistryStats;
 
+typedef struct LLVMIRHotMethodRecord {
+    uint64_t header_oop;
+    uint64_t hash;
+    uint32_t bc_len;
+    uint32_t osr_count;
+    uint64_t hot_score;
+    uint16_t num_pic_sites;
+    uint16_t mono_pic_sites;
+    uint16_t poly_pic_sites;
+    uint16_t pad;
+    uint64_t lit_hash;
+} LLVMIRHotMethodRecord;
+
+typedef struct LLVMIRPicSiteProfile {
+    uint16_t bc_off;          /* 0-based byte offset into method bytecodes (0 .. bc_len-1) */
+    uint8_t  nargs;
+    uint8_t  state;           /* LLVMIR_PIC_STATE_* */
+    uint32_t rcvr_class_idx;  /* 0 if empty or poly */
+    uint64_t callee_header_oop;
+    uint64_t callee_hash;
+    uint32_t callee_bc_len;
+    uint32_t callee_prim_idx; /* 0 for pure Smalltalk or empty/poly */
+    uint64_t callee_lit_hash;
+} LLVMIRPicSiteProfile;
+
 typedef struct LLVMIRVMOrcInterface {
     uint32_t                 abi_version;
     uint32_t                 num_symbols;
@@ -117,6 +155,10 @@ typedef struct LLVMIRVMOrcInterface {
     int     (*set_option)(uint32_t key, int64_t val);
     uint64_t (*get_aot_epoch)(void);
     uint32_t (*reclaim_unit_slots)(uint32_t unit_id);
+    /* ABI v2 additions (always appended at end to preserve v1 field offsets) */
+    uint32_t (*get_hot_methods)(LLVMIRHotMethodRecord *out, uint32_t max_count, uint32_t min_score);
+    uint32_t (*get_pic_profile)(uintptr_t method_oop, LLVMIRPicSiteProfile *out, uint32_t max_sites, uint64_t *out_epoch);
+    void     (*reset_telemetry)(void);
 } LLVMIRVMOrcInterface;
 
 extern const LLVMIRVMOrcInterface *llvmir_orc_vm_interface(uint32_t abi_version);

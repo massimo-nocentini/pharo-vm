@@ -31,21 +31,33 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <exception>
+#include <fcntl.h>
+#include <limits.h>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
+#include <pthread.h>
 #include <random>
+#include <signal.h>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -63,11 +75,18 @@
 #include "llvm/Config/llvm-config.h"
 #include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
+#include "llvm/ExecutionEngine/Orc/Debugging/DebuggerSupportPlugin.h"
+#if defined(__linux__)
+#include "llvm/ExecutionEngine/Orc/Debugging/ELFDebugObjectPlugin.h"
+#include "llvm/ExecutionEngine/Orc/Debugging/PerfSupportPlugin.h"
+#include "llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderPerf.h"
+#endif
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/Orc/ObjectTransformLayer.h"
 #include "llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h"
+#include "llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderGDB.h"
 #include "llvm/ExecutionEngine/Orc/TaskDispatch.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/IR/Attributes.h"
@@ -81,6 +100,7 @@
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -92,6 +112,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -114,6 +135,10 @@ extern "C" {
 # define LLVMORC_LLVM_VERSION LLVM_VERSION_STRING
 #endif
 
+#ifndef PrimErrLimitExceeded
+# define PrimErrLimitExceeded 15
+#endif
+
 #define ORC_EXPORT(retType) extern "C" __attribute__((visibility("default"))) retType
 #define ORC_ACCESSOR_DEPTH(name) \
     extern "C" __attribute__((visibility("default"))) signed char name##AccessorDepth = 0
@@ -130,7 +155,8 @@ using GetVMInterfaceFn = const LLVMIRVMOrcInterface *(*)(uint32_t);
  */
 enum HandleKind : uint32_t {
     HANDLE_UNIT = 1U,
-    HANDLE_SLOT = 2U
+    HANDLE_SLOT = 2U,
+    HANDLE_JOB  = 3U
 };
 
 struct UnitCounters {
@@ -155,10 +181,13 @@ struct UnitRecord {
     bool in_use = false;
     bool retired = false;
     bool reclaimed = false;
+    bool is_speculative = false;
     uint16_t gen = 1;
     uint32_t unit_id = 0;
     uint32_t live_slot_count = 0;
+    uint64_t spec_epoch = 0;
     std::string name;
+    llvm::orc::JITDylibSP jd;
     llvm::orc::ResourceTrackerSP rt;
     std::unique_ptr<UnitCounters> counters;
     std::vector<UnitEntry> entries;
@@ -181,13 +210,16 @@ struct RawSlotEntryRef {
 };
 
 static const LLVMIRVMOrcInterface *g_vm_iface = nullptr;
+static uint32_t g_vm_abi_version = 0U;
 static LLVMIRVMLayoutInfo g_layout = {};
 
 static bool g_llvm_targets_initialized = false;
 static bool g_fatal_handler_installed = false;
-static bool g_enabled = false;
+static std::atomic<bool> g_enabled{false};
 static bool g_verify_each = false;
 static bool g_dump_obj = false;
+static std::atomic<bool> g_enable_perf{false};
+static std::atomic<bool> g_enable_gdb{false};
 
 static uint16_t g_session_id = 0;
 static uint32_t g_session_counter = 0;
@@ -207,21 +239,128 @@ static std::vector<SlotHandleRecord> g_slot_handles;
 static std::unordered_map<int32_t, RawSlotEntryRef> g_raw_slot_to_entry;
 
 static std::string g_last_error;
-static bool g_llvm_poisoned = false;
+static std::atomic<bool> g_llvm_poisoned{false};
+
+/* Persistent disk ObjectCache state (guarded by g_cache_mutex). */
+static constexpr uint64_t kDefaultCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
+static constexpr uint32_t kOrcCachePolicyVersion = 2U;
+static constexpr char kOrcObjMagic[8] = { 'P', 'O', 'R', 'C', '0', '0', '0', '2' };
+static constexpr size_t kOrcObjDigestOffset = 8U + 4U + 4U + 4U + 8U; /* 28 bytes */
+static constexpr size_t kOrcObjHeaderSize = kOrcObjDigestOffset + 32U; /* 60 bytes */
+static constexpr size_t kMaxOrcObjFileSize = 256U * 1024U * 1024U;
+
+static std::mutex g_cache_mutex;
+static bool g_cache_enabled = false;
+static std::string g_cache_dir;
+static uint64_t g_cache_max_bytes = kDefaultCacheMaxBytes;
+static uint64_t g_cache_hits = 0;
+static uint64_t g_cache_misses = 0;
+static uint64_t g_cache_stores = 0;
+static std::atomic<uint64_t> g_cache_tmp_seq{0};
+
+/* Immutable snapshot captured on VM thread for thread-safe compilation. */
+struct CompileEnvSnapshot {
+    llvm::Triple target_triple;
+    llvm::DataLayout data_layout{""};
+    std::optional<llvm::orc::JITTargetMachineBuilder> jtmb;
+    std::unordered_set<std::string> allowed_extern_syms;
+    uint64_t layout_hash = 0;
+    bool emit_e0 = false;
+    bool verify_each = false;
+    std::string host_triple;
+    std::string host_cpu;
+    std::string host_features_str;
+    bool cache_enabled = false;
+    std::string cache_dir;
+    uint64_t cache_max_bytes = kDefaultCacheMaxBytes;
+};
+
+struct CompiledObjectResult {
+    bool ok = false;
+    bool cache_hit = false;
+    bool is_speculative = false;
+    uint64_t spec_epoch = 0;
+    sqInt error_code = PrimErrGenericFailure;
+    std::string error_msg;
+    std::string obj_bytes;
+    std::vector<UnitEntry> entries;
+};
+
+/* Background OS-thread compilation queue (guarded by g_async_mutex). */
+static constexpr size_t kMaxAsyncJobs = 64U;
+
+enum class AsyncJobStatus : uint8_t {
+    FREE      = 0,
+    QUEUED    = 1,
+    COMPILING = 2,
+    READY     = 3,
+    FAILED    = 4,
+    CANCELLED = 5
+};
+
+struct AsyncJobRecord {
+    AsyncJobStatus status = AsyncJobStatus::FREE;
+    uint16_t gen = 1;
+    bool cancel_requested = false;
+    bool polled_cancelled = false;
+    bool is_bitcode = false;
+    int opt_level = 2;
+    sqInt sema_index = 0;
+    uint64_t cancel_seq = 0;
+
+    std::string src_bytes;
+    std::string unit_name;
+    CompileEnvSnapshot env;
+    CompiledObjectResult result;
+};
+
+static std::mutex g_async_mutex;
+static std::condition_variable g_async_cv;
+static std::array<AsyncJobRecord, kMaxAsyncJobs> g_async_jobs;
+static std::deque<uint32_t> g_async_queue;
+static bool g_async_worker_started = false;
+static bool g_async_shutdown = false;
+static std::atomic<bool> g_async_exiting{false};
+static uint64_t g_async_cancel_seq = 0;
+static std::once_flag g_async_atexit_once;
+static pthread_t g_async_worker{};
+
+static void shutdownAsyncWorker(bool permanent = false);
+
+static void orcAtExitStopAsyncWorker() {
+    try {
+        shutdownAsyncWorker(true);
+    } catch (...) {
+    }
+}
+
+struct AsyncWorkerAutoStop {
+    ~AsyncWorkerAutoStop() noexcept {
+        try {
+            shutdownAsyncWorker(true);
+        } catch (...) {
+        }
+    }
+};
+static AsyncWorkerAutoStop g_async_auto_stop;
 
 struct LLVMFatalErrorException : public std::runtime_error {
     explicit LLVMFatalErrorException(const char *msg)
         : std::runtime_error(msg ? msg : "LLVM fatal error") {}
 };
 
+/* Best-effort fatal error interception: unwinding through LLVM frames built
+ * with -fno-exceptions is best-effort (and may terminate on some builds);
+ * setting g_llvm_poisoned + disabling g_enabled ensures all subsequent
+ * compile/enable attempts fail cleanly even if control returns to the VM. */
 static void orcFatalErrorHandler(void * /*userData*/,
                                  const char *reason,
                                  bool /*genCrashDiag*/) {
-    g_llvm_poisoned = true;
-    g_enabled = false;
+    g_llvm_poisoned.store(true, std::memory_order_release);
+    g_enabled.store(false, std::memory_order_release);
     const char *msg = (reason && *reason) ? reason : "LLVM fatal error";
-    g_last_error = std::string("LLVM fatal error: ") + msg;
-    throw LLVMFatalErrorException(g_last_error.c_str());
+    std::string full = std::string("LLVM fatal error: ") + msg;
+    throw LLVMFatalErrorException(full.c_str());
 }
 
 static inline uint16_t nextGen(uint16_t g) {
@@ -282,8 +421,8 @@ static sqInt runPrimitiveGuarded(Fn &&fn) {
     try {
         return fn();
     } catch (const LLVMFatalErrorException &ex) {
-        g_llvm_poisoned = true;
-        g_enabled = false;
+        g_llvm_poisoned.store(true, std::memory_order_release);
+        g_enabled.store(false, std::memory_order_release);
         try {
             g_last_error = (ex.what() && *ex.what())
                 ? ex.what()
@@ -401,7 +540,7 @@ static bool parseHex64(llvm::StringRef s, uint64_t &out) {
 }
 
 static uint32_t tryReclaimRetired() {
-    if (g_llvm_poisoned) {
+    if (g_llvm_poisoned.load(std::memory_order_acquire)) {
         return 0;
     }
     uint32_t reclaimed = 0;
@@ -422,6 +561,13 @@ static uint32_t tryReclaimRetired() {
             }
             u.rt.reset();
         }
+        if (u.jd && g_jit) {
+            llvm::Error err = g_jit->getExecutionSession().removeJITDylib(*u.jd);
+            if (err) {
+                llvm::consumeError(std::move(err));
+            }
+            u.jd.reset();
+        }
         if (removeOk && g_vm_iface && g_vm_iface->reclaim_unit_slots) {
             g_vm_iface->reclaim_unit_slots(u.unit_id);
         }
@@ -432,6 +578,8 @@ static uint32_t tryReclaimRetired() {
         u.reclaimed = true;
         u.in_use = false;
         u.retired = false;
+        u.is_speculative = false;
+        u.spec_epoch = 0ULL;
         u.gen = nextGen(u.gen);
         reclaimed++;
     }
@@ -463,7 +611,7 @@ static void initHostInfo() {
 }
 
 static bool ensureJIT() {
-    if (g_llvm_poisoned) {
+    if (g_llvm_poisoned.load(std::memory_order_acquire)) {
         g_last_error = "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM";
         return false;
     }
@@ -495,10 +643,15 @@ static bool ensureJIT() {
     if (!g_host_features_vec.empty()) {
         jtmb.addFeatures(g_host_features_vec);
     }
+    jtmb.setRelocationModel(llvm::Reloc::PIC_);
     jtmb.setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
 
-    /* Keep a copy of JTMB for constructing host TargetMachine during PassBuilder. */
+    /* Keep a copy of JTMB for constructing host TargetMachine during PassBuilder
+     * and relocatable .o codegen (both on VM thread and background worker thread). */
     g_jtmb = jtmb;
+
+    const bool wantPerf = g_enable_perf.load(std::memory_order_relaxed);
+    const bool wantGdb  = g_enable_gdb.load(std::memory_order_relaxed);
 
     auto jitExp = llvm::orc::LLJITBuilder()
         .setExecutorProcessControl(std::move(*epcExp))
@@ -507,10 +660,100 @@ static bool ensureJIT() {
         .setSupportConcurrentCompilation(false)
         .setPlatformSetUp(llvm::orc::setUpInactivePlatform)
         .setObjectLinkingLayerCreator(
-            [](llvm::orc::ExecutionSession &ES,
-               llvm::jitlink::JITLinkMemoryManager &MemMgr)
+            [wantPerf, wantGdb](llvm::orc::ExecutionSession &ES,
+                                llvm::jitlink::JITLinkMemoryManager &MemMgr)
                 -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
-              return std::make_unique<llvm::orc::ObjectLinkingLayer>(ES, MemMgr);
+              auto objLayer = std::make_unique<llvm::orc::ObjectLinkingLayer>(ES, MemMgr);
+
+              if (wantPerf || wantGdb) {
+                /* Private isolated JITDylib holding ONLY LLVM's in-process JIT
+                 * profiler/debugger loader callbacks (never in MainJITDylib's
+                 * link order so user IR cannot reference them). */
+                llvm::orc::JITDylib &dbgJD = ES.createBareJITDylib("__pharo_orc_debug_rt");
+                llvm::orc::SymbolMap dbgSyms;
+                auto addDbgSym = [&](const char *name, void *addr) {
+                  if (!name || !addr) return;
+                  dbgSyms[ES.intern(name)] = llvm::orc::ExecutorSymbolDef(
+                      llvm::orc::ExecutorAddr::fromPtr(addr),
+                      llvm::JITSymbolFlags::Exported);
+                  std::string prefixed = std::string("_") + name;
+                  dbgSyms[ES.intern(prefixed)] = llvm::orc::ExecutorSymbolDef(
+                      llvm::orc::ExecutorAddr::fromPtr(addr),
+                      llvm::JITSymbolFlags::Exported);
+                };
+#if defined(__linux__)
+                addDbgSym("llvm_orc_registerJITLoaderPerfStart",
+                          reinterpret_cast<void *>(&llvm_orc_registerJITLoaderPerfStart));
+                addDbgSym("llvm_orc_registerJITLoaderPerfEnd",
+                          reinterpret_cast<void *>(&llvm_orc_registerJITLoaderPerfEnd));
+                addDbgSym("llvm_orc_registerJITLoaderPerfImpl",
+                          reinterpret_cast<void *>(&llvm_orc_registerJITLoaderPerfImpl));
+#endif
+                addDbgSym("llvm_orc_registerJITLoaderGDBAllocAction",
+                          reinterpret_cast<void *>(&llvm_orc_registerJITLoaderGDBAllocAction));
+
+                if (llvm::Error defErr = dbgJD.define(
+                        llvm::orc::absoluteSymbols(std::move(dbgSyms)))) {
+                  std::string warn = "debug runtime symbol setup failed: " +
+                                     llvm::toString(std::move(defErr));
+                  std::fprintf(stderr, "LLVMOrcPlugin: %s\n", warn.c_str());
+                  return llvm::make_error<llvm::StringError>(
+                      warn, llvm::inconvertibleErrorCode());
+                } else {
+#if defined(__linux__)
+                  if (wantPerf) {
+                    auto perfExp = llvm::orc::PerfSupportPlugin::Create(
+                        ES.getExecutorProcessControl(), dbgJD,
+                        /*EmitDebugInfo=*/false, /*EmitUnwindInfo=*/true);
+                    if (perfExp) {
+                      objLayer->addPlugin(std::move(*perfExp));
+                    } else {
+                      std::string warn = "PerfSupportPlugin setup failed: " +
+                                         llvm::toString(perfExp.takeError());
+                      std::fprintf(stderr, "LLVMOrcPlugin: %s\n", warn.c_str());
+                      return llvm::make_error<llvm::StringError>(
+                          warn, llvm::inconvertibleErrorCode());
+                    }
+                  }
+                  if (wantGdb) {
+                    llvm::Error gdbErr = llvm::Error::success();
+                    auto elfDbg = std::make_shared<llvm::orc::ELFDebugObjectPlugin>(
+                        ES, /*RequireDebugSections=*/false,
+                        /*AutoRegisterCode=*/true, gdbErr);
+                    if (gdbErr) {
+                      std::string warn = "ELFDebugObjectPlugin setup failed: " +
+                                         llvm::toString(std::move(gdbErr));
+                      std::fprintf(stderr, "LLVMOrcPlugin: %s\n", warn.c_str());
+                      return llvm::make_error<llvm::StringError>(
+                          warn, llvm::inconvertibleErrorCode());
+                    }
+                    objLayer->addPlugin(std::move(elfDbg));
+                  }
+#elif defined(__APPLE__)
+                  if (wantGdb) {
+                    auto gdbExp = llvm::orc::GDBJITDebugInfoRegistrationPlugin::Create(
+                        ES, dbgJD, ES.getExecutorProcessControl().getTargetTriple());
+                    if (gdbExp) {
+                      objLayer->addPlugin(std::move(*gdbExp));
+                    } else {
+                      std::string warn = "GDBJITDebugInfoRegistrationPlugin setup failed: " +
+                                         llvm::toString(gdbExp.takeError());
+                      std::fprintf(stderr, "LLVMOrcPlugin: %s\n", warn.c_str());
+                      return llvm::make_error<llvm::StringError>(
+                          warn, llvm::inconvertibleErrorCode());
+                    }
+                  }
+                  if (wantPerf) {
+                    std::fprintf(stderr, "LLVMOrcPlugin: PerfSupportPlugin is only supported on Linux\n");
+                  }
+#else
+                  (void)wantPerf;
+                  (void)wantGdb;
+#endif
+                }
+              }
+
+              return objLayer;
             })
         .create();
     if (!jitExp) {
@@ -788,40 +1031,39 @@ static bool isAllowedExternalGlobal(llvm::StringRef name) {
         || name == "llvmir_aot_force_bail";
 }
 
+static const AllowedHelperProto kAllowedHelperProtos[] = {
+    { "llvmir_rt_aot_events",         false, HelperArgTy::I32,    6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_aot_send_miss",      false, HelperArgTy::I32,    9, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32, HelperArgTy::I32, HelperArgTy::I32 } },
+    { "llvmir_rt_return",             false, HelperArgTy::Void,   7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_generic",            false, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_overflow",           false, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_arith_mixed",        false, HelperArgTy::I32,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_float_box",          false, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Double } },
+    { "llvmir_rt_marry_this_context", false, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_marry_for_closure",  false, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_context_ivar",       false, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_aot_prim",           false, HelperArgTy::I32,    7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_rt_exec_method",        false, HelperArgTy::Void,   7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_rt_aot_tierup_jit",     false, HelperArgTy::I32,    7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_aot_exec_e0",           true,  HelperArgTy::I64,    6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_aot_try_adopt_word_ci", false, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_aot_is_bitxor_sel",     false, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_aot_verify_ksel",       false, HelperArgTy::I32,    3, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_aot_retired_stub",      false, HelperArgTy::I64,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "memcpy",                       false, HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "memmove",                      false, HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "memset",                       false, HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::I32, HelperArgTy::I64 } },
+    { "fmod",                         false, HelperArgTy::Double, 2, { HelperArgTy::Double, HelperArgTy::Double } },
+    { "sqrt",                         false, HelperArgTy::Double, 1, { HelperArgTy::Double } },
+    { "bzero",                        false, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "__bzero",                      false, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } }
+};
+
 static bool verifyAllowedHelperPrototype(const llvm::Function &F,
                                          llvm::CallingConv::ID e0CC,
                                          std::string &errOut) {
-    using T = HelperArgTy;
-    static const AllowedHelperProto kProtos[] = {
-        { "llvmir_rt_aot_events",         false, T::I32,    6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
-        { "llvmir_rt_aot_send_miss",      false, T::I32,    9, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I64, T::I32, T::I32, T::I32 } },
-        { "llvmir_rt_return",             false, T::Void,   7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I64, T::I32 } },
-        { "llvmir_rt_generic",            false, T::Void,   5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
-        { "llvmir_rt_overflow",           false, T::Void,   5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
-        { "llvmir_rt_arith_mixed",        false, T::I32,    5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
-        { "llvmir_rt_float_box",          false, T::Void,   6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Double } },
-        { "llvmir_rt_marry_this_context", false, T::Void,   5, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64 } },
-        { "llvmir_rt_marry_for_closure",  false, T::Void,   6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
-        { "llvmir_rt_context_ivar",       false, T::Void,   6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
-        { "llvmir_rt_aot_prim",           false, T::I32,    7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Ptr, T::I32 } },
-        { "llvmir_rt_exec_method",        false, T::Void,   7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Ptr, T::I32 } },
-        { "llvmir_rt_aot_tierup_jit",     false, T::I32,    7, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::Ptr, T::I32 } },
-        { "llvmir_aot_exec_e0",           true,  T::I64,    6, { T::Ptr, T::Ptr, T::Ptr, T::Ptr, T::I64, T::I64 } },
-        { "llvmir_aot_try_adopt_word_ci", false, T::I32,    2, { T::Ptr, T::I32 } },
-        { "llvmir_aot_is_bitxor_sel",     false, T::I32,    2, { T::Ptr, T::I64 } },
-        { "llvmir_aot_verify_ksel",       false, T::I32,    3, { T::Ptr, T::I64, T::I32 } },
-        { "llvmir_aot_retired_stub",      false, T::I64,    5, { T::Ptr, T::Ptr, T::Ptr, T::I64, T::I32 } },
-        { "memcpy",                       false, T::Ptr,    3, { T::Ptr, T::Ptr, T::I64 } },
-        { "memmove",                      false, T::Ptr,    3, { T::Ptr, T::Ptr, T::I64 } },
-        { "memset",                       false, T::Ptr,    3, { T::Ptr, T::I32, T::I64 } },
-        { "fmod",                         false, T::Double, 2, { T::Double, T::Double } },
-        { "sqrt",                         false, T::Double, 1, { T::Double } },
-        { "bzero",                        false, T::Void,   2, { T::Ptr, T::I64 } },
-        { "__bzero",                      false, T::Void,   2, { T::Ptr, T::I64 } }
-    };
-
     llvm::StringRef name = F.getName();
-    for (const AllowedHelperProto &p : kProtos) {
+    for (const AllowedHelperProto &p : kAllowedHelperProtos) {
         if (name != p.name) {
             continue;
         }
@@ -853,6 +1095,7 @@ static bool verifyAllowedHelperPrototype(const llvm::Function &F,
 
 static bool validateModuleSecurity(const llvm::Module &M,
                                    llvm::CallingConv::ID e0CC,
+                                   const std::unordered_set<std::string> &allowedExternSyms,
                                    std::string &errOut) {
     if (!M.getModuleInlineAsm().empty()) {
         errOut = "module inline assembly is forbidden";
@@ -875,6 +1118,10 @@ static bool validateModuleSecurity(const llvm::Module &M,
             errOut = "forbidden global: " + name.str();
             return false;
         }
+        if (name.starts_with("__pharo_orc_")) {
+            errOut = "reserved internal symbol prefix '__pharo_orc_': " + name.str();
+            return false;
+        }
         if (GV.isThreadLocal()) {
             errOut = "thread-local global is forbidden: " + name.str();
             return false;
@@ -884,7 +1131,7 @@ static bool validateModuleSecurity(const llvm::Module &M,
             return false;
         }
         if (GV.isDeclaration()) {
-            if (g_allowed_extern_syms.count(name.str()) == 0
+            if (allowedExternSyms.count(name.str()) == 0
              || !isAllowedExternalGlobal(name)) {
                 errOut = "forbidden external global declaration: " + name.str();
                 return false;
@@ -896,6 +1143,10 @@ static bool validateModuleSecurity(const llvm::Module &M,
     }
 
     for (const llvm::Function &F : M) {
+        if (F.getName().starts_with("__pharo_orc_")) {
+            errOut = "reserved internal symbol prefix '__pharo_orc_': " + F.getName().str();
+            return false;
+        }
         if (F.hasPrologueData()) {
             errOut = "function prologue data is forbidden: " + F.getName().str();
             return false;
@@ -922,7 +1173,7 @@ static bool validateModuleSecurity(const llvm::Module &M,
                     return false;
                 }
             } else {
-                if (g_allowed_extern_syms.count(F.getName().str()) == 0) {
+                if (allowedExternSyms.count(F.getName().str()) == 0) {
                     errOut = "forbidden external symbol: " + F.getName().str();
                     return false;
                 }
@@ -1115,20 +1366,628 @@ static bool extractEntriesMetadata(const llvm::Module &M,
     return true;
 }
 
-static bool runOptimizationPasses(llvm::Module &M, int optLevel, std::string &errOut) {
-    auto tmExp = g_jtmb->createTargetMachine();
-    if (!tmExp) {
-        errOut = "createTargetMachine failed: " + llvm::toString(tmExp.takeError());
+static bool extractSpeculativeMetadata(const llvm::Module &M,
+                                       bool &outIsSpeculative,
+                                       uint64_t &outSpecEpoch,
+                                       std::string &errOut) {
+    outIsSpeculative = false;
+    outSpecEpoch = 0ULL;
+    const llvm::NamedMDNode *smd = M.getNamedMetadata("llvmir.aot.speculative");
+    if (!smd) {
+        return true;
+    }
+    if (smd->getNumOperands() != 1) {
+        errOut = "!llvmir.aot.speculative must have exactly 1 operand node";
         return false;
     }
-    std::unique_ptr<llvm::TargetMachine> TM = std::move(*tmExp);
+    const llvm::MDNode *node = smd->getOperand(0);
+    if (!node || node->getNumOperands() != 1) {
+        errOut = "!llvmir.aot.speculative node must have exactly 1 operand (i64 compiledEpoch)";
+        return false;
+    }
+    auto *cmd = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(node->getOperand(0).get());
+    if (!cmd) {
+        errOut = "!llvmir.aot.speculative operand must be an i64 constant";
+        return false;
+    }
+    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(cmd->getValue());
+    if (!ci || ci->getBitWidth() != 64) {
+        errOut = "!llvmir.aot.speculative operand must be an i64 integer constant";
+        return false;
+    }
+    outIsSpeculative = true;
+    outSpecEpoch = ci->getZExtValue();
+    return true;
+}
 
+/* =========================================================================
+ * Persistent Disk ObjectCache (.orcobj Self-Framing Atomic Format)
+ * ========================================================================= */
+
+static bool isCacheDirDisabledToken(const char *s) {
+    if (!s || !*s) {
+        return true;
+    }
+    std::string low(s);
+    for (char &c : low) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return low == "0" || low == "off" || low == "none" || low == "false" || low == "no";
+}
+
+static bool endsWithOrcObj(const char *name) {
+    if (!name) return false;
+    size_t len = std::strlen(name);
+    return len > 7U && std::strcmp(name + (len - 7U), ".orcobj") == 0;
+}
+
+static bool isOrcObjTempFile(const char *name) {
+    if (!name) return false;
+    const char *p = std::strstr(name, ".orcobj.tmp.");
+    return p != nullptr && p > name;
+}
+
+static bool verifyCacheDirSafe(const std::string &dir, std::string &errOut) {
+    if (dir.empty()) {
+        errOut = "empty cache directory path";
+        return false;
+    }
+    struct stat st = {};
+    if (lstat(dir.c_str(), &st) != 0) {
+        errOut = "cache directory stat failed '" + dir + "': " + std::strerror(errno);
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        errOut = "cache directory path is not a directory (or is a symlink): " + dir;
+        return false;
+    }
+    if (st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        errOut = "cache directory must be owned by current user and not group/world writable: " + dir;
+        return false;
+    }
+    return true;
+}
+
+static bool ensureDirRecursive(const std::string &dirIn, std::string &errOut) {
+    if (dirIn.empty()) {
+        errOut = "empty cache directory path";
+        return false;
+    }
+    std::string dir = dirIn;
+    while (dir.size() > 1 && dir.back() == '/') {
+        dir.pop_back();
+    }
+    struct stat st = {};
+    if (lstat(dir.c_str(), &st) == 0) {
+        /* Tighten user-owned directories created under default Linux umask 0002 (0775)
+         * via fd-based fstat+fchmod (TOCTOU-safe), while still strictly rejecting
+         * symlinks, foreign-owned directories, and world-writable (S_IWOTH) directories. */
+        if (S_ISDIR(st.st_mode)
+         && st.st_uid == geteuid()
+         && (st.st_mode & S_IWOTH) == 0
+         && (st.st_mode & S_IWGRP) != 0) {
+            int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (dfd >= 0) {
+                struct stat fst = {};
+                if (fstat(dfd, &fst) == 0
+                 && S_ISDIR(fst.st_mode)
+                 && fst.st_uid == geteuid()
+                 && (fst.st_mode & S_IWOTH) == 0
+                 && (fst.st_mode & S_IWGRP) != 0) {
+                    (void)fchmod(dfd, fst.st_mode & ~static_cast<mode_t>(S_IWGRP | S_IWOTH));
+                }
+                close(dfd);
+            }
+        }
+        return verifyCacheDirSafe(dir, errOut);
+    }
+    std::string cur;
+    size_t pos = 0;
+    if (dir[0] == '/') {
+        cur = "/";
+        pos = 1;
+    }
+    while (pos <= dir.size()) {
+        size_t slash = dir.find('/', pos);
+        std::string comp = (slash == std::string::npos)
+            ? dir.substr(pos)
+            : dir.substr(pos, slash - pos);
+        if (!comp.empty()) {
+            if (!cur.empty() && cur.back() != '/') {
+                cur.push_back('/');
+            }
+            cur += comp;
+            if (mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
+                errOut = "failed to create cache directory '" + cur + "': " + std::strerror(errno);
+                return false;
+            }
+            if (stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+                errOut = "cache directory path component is not a directory: " + cur;
+                return false;
+            }
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        pos = slash + 1;
+    }
+    return verifyCacheDirSafe(dir, errOut);
+}
+
+static inline void appendU32LE(std::vector<uint8_t> &buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+}
+
+static inline void appendU64LE(std::vector<uint8_t> &buf, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFU));
+    }
+}
+
+static inline bool readU32LE(const uint8_t *data, size_t size, size_t &pos, uint32_t &out) {
+    if (pos + 4U > size) return false;
+    out = static_cast<uint32_t>(data[pos])
+        | (static_cast<uint32_t>(data[pos + 1]) << 8)
+        | (static_cast<uint32_t>(data[pos + 2]) << 16)
+        | (static_cast<uint32_t>(data[pos + 3]) << 24);
+    pos += 4U;
+    return true;
+}
+
+static inline bool readU64LE(const uint8_t *data, size_t size, size_t &pos, uint64_t &out) {
+    if (pos + 8U > size) return false;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v |= static_cast<uint64_t>(data[pos + i]) << (8 * i);
+    }
+    pos += 8U;
+    out = v;
+    return true;
+}
+
+static void sha256UpdateU32LE(llvm::SHA256 &h, uint32_t v) {
+    uint8_t b[4] = {
+        static_cast<uint8_t>(v & 0xFFU),
+        static_cast<uint8_t>((v >> 8) & 0xFFU),
+        static_cast<uint8_t>((v >> 16) & 0xFFU),
+        static_cast<uint8_t>((v >> 24) & 0xFFU)
+    };
+    h.update(llvm::ArrayRef<uint8_t>(b, 4));
+}
+
+static void sha256UpdateU64LE(llvm::SHA256 &h, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) {
+        b[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFU);
+    }
+    h.update(llvm::ArrayRef<uint8_t>(b, 8));
+}
+
+static void sha256UpdateFramed(llvm::SHA256 &h, llvm::StringRef s) {
+    sha256UpdateU64LE(h, static_cast<uint64_t>(s.size()));
+    h.update(s);
+}
+
+static std::string computeCacheKeyHex(const CompileEnvSnapshot &env,
+                                      bool isBitcode,
+                                      const std::string &unitName,
+                                      int optLevel,
+                                      const std::string &srcBytes) {
+    llvm::SHA256 h;
+    sha256UpdateFramed(h, "PHARO_ORCOBJ_V2");
+    sha256UpdateU32LE(h, kOrcCachePolicyVersion);
+    sha256UpdateFramed(h, LLVMORC_LLVM_VERSION);
+    sha256UpdateFramed(h, env.host_triple);
+    sha256UpdateFramed(h, env.host_cpu);
+    sha256UpdateFramed(h, env.host_features_str);
+    sha256UpdateU32LE(h, LLVMIR_ORC_ABI_VERSION);
+    sha256UpdateU64LE(h, env.layout_hash);
+    sha256UpdateU32LE(h, static_cast<uint32_t>(optLevel));
+    uint8_t flags[2] = {
+        static_cast<uint8_t>(env.emit_e0 ? 1U : 0U),
+        static_cast<uint8_t>(isBitcode ? 1U : 0U)
+    };
+    h.update(llvm::ArrayRef<uint8_t>(flags, 2));
+
+    std::vector<std::string> sortedSyms(env.allowed_extern_syms.begin(),
+                                        env.allowed_extern_syms.end());
+    std::sort(sortedSyms.begin(), sortedSyms.end());
+    sha256UpdateU32LE(h, static_cast<uint32_t>(sortedSyms.size()));
+    for (const std::string &sym : sortedSyms) {
+        sha256UpdateFramed(h, sym);
+    }
+
+    constexpr size_t kNumProtos =
+        sizeof(kAllowedHelperProtos) / sizeof(kAllowedHelperProtos[0]);
+    sha256UpdateU32LE(h, static_cast<uint32_t>(kNumProtos));
+    for (const AllowedHelperProto &p : kAllowedHelperProtos) {
+        sha256UpdateFramed(h, p.name);
+        uint8_t protoMeta[3] = {
+            static_cast<uint8_t>(p.useE0CC ? 1U : 0U),
+            static_cast<uint8_t>(p.ret),
+            p.numParams
+        };
+        h.update(llvm::ArrayRef<uint8_t>(protoMeta, 3));
+        for (uint8_t i = 0; i < p.numParams; i++) {
+            uint8_t paramTy = static_cast<uint8_t>(p.params[i]);
+            h.update(llvm::ArrayRef<uint8_t>(&paramTy, 1));
+        }
+    }
+
+    sha256UpdateFramed(h, unitName);
+    sha256UpdateFramed(h, llvm::StringRef(srcBytes.data(), srcBytes.size()));
+
+    std::array<uint8_t, 32> digest = h.final();
+    static const char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.resize(64);
+    for (size_t i = 0; i < 32; i++) {
+        hex[2 * i]     = kHex[(digest[i] >> 4) & 0xFU];
+        hex[2 * i + 1] = kHex[digest[i] & 0xFU];
+    }
+    return hex;
+}
+
+static bool readObjectCacheFile(const std::string &cacheDir,
+                                const std::string &keyHex,
+                                int expectedOptLevel,
+                                bool expectedEmitE0,
+                                std::vector<UnitEntry> &outEntries,
+                                std::string &outObjBytes) {
+    std::string dirErr;
+    if (!verifyCacheDirSafe(cacheDir, dirErr)) {
+        return false;
+    }
+
+    std::string path = cacheDir + "/" + keyHex + ".orcobj";
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return false;
+    }
+
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()
+     || st.st_size < static_cast<off_t>(kOrcObjHeaderSize)
+     || static_cast<uint64_t>(st.st_size) > kMaxOrcObjFileSize) {
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+
+    size_t fileSize = static_cast<size_t>(st.st_size);
+    std::vector<uint8_t> buf(fileSize);
+    size_t totalRead = 0;
+    while (totalRead < fileSize) {
+        ssize_t n = read(fd, buf.data() + totalRead, fileSize - totalRead);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            close(fd);
+            unlink(path.c_str());
+            return false;
+        }
+        totalRead += static_cast<size_t>(n);
+    }
+
+    if (std::memcmp(buf.data(), kOrcObjMagic, 8) != 0) {
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+
+    /* Verify full-file SHA-256 over all fields except the 32-byte digest itself:
+     * [0..kOrcObjDigestOffset) (magic + abiVer + optLvl + numEntries + objSize)
+     * plus [kOrcObjHeaderSize..fileSize) (serialized entries + raw object bytes). */
+    std::array<uint8_t, 32> expectedSha = {};
+    std::memcpy(expectedSha.data(), buf.data() + kOrcObjDigestOffset, 32U);
+    {
+        llvm::SHA256 sha;
+        sha.update(llvm::ArrayRef<uint8_t>(buf.data(), kOrcObjDigestOffset));
+        sha.update(llvm::ArrayRef<uint8_t>(buf.data() + kOrcObjHeaderSize,
+                                           fileSize - kOrcObjHeaderSize));
+        std::array<uint8_t, 32> actualSha = sha.final();
+        if (actualSha != expectedSha) {
+            close(fd);
+            unlink(path.c_str());
+            return false;
+        }
+    }
+
+    size_t pos = 8U;
+    uint32_t abiVer = 0, optLvl = 0, numEntries = 0;
+    uint64_t objSize = 0;
+    if (!readU32LE(buf.data(), fileSize, pos, abiVer)
+     || !readU32LE(buf.data(), fileSize, pos, optLvl)
+     || !readU32LE(buf.data(), fileSize, pos, numEntries)
+     || !readU64LE(buf.data(), fileSize, pos, objSize)) {
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+    if (abiVer != LLVMIR_ORC_ABI_VERSION
+     || optLvl != static_cast<uint32_t>(expectedOptLevel)
+     || numEntries == 0U || numEntries > 65536U
+     || objSize == 0ULL || objSize > kMaxOrcObjFileSize) {
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+
+    /* Skip verified 32-byte digest. */
+    pos += 32U;
+
+    const uint32_t expectedFlags = expectedEmitE0 ? 1U : 0U;
+    std::vector<UnitEntry> parsedEntries;
+    parsedEntries.reserve(numEntries);
+    for (uint32_t i = 0; i < numEntries; i++) {
+        uint32_t fnNameLen = 0;
+        if (!readU32LE(buf.data(), fileSize, pos, fnNameLen)
+         || fnNameLen == 0U || fnNameLen > 65536U
+         || pos + fnNameLen > fileSize) {
+            close(fd);
+            unlink(path.c_str());
+            return false;
+        }
+        UnitEntry e;
+        e.fn_name.assign(reinterpret_cast<const char *>(buf.data() + pos), fnNameLen);
+        pos += fnNameLen;
+
+        uint32_t entryFlags = 0;
+        if (!readU64LE(buf.data(), fileSize, pos, e.header_oop)
+         || !readU64LE(buf.data(), fileSize, pos, e.hash)
+         || !readU32LE(buf.data(), fileSize, pos, e.bc_len)
+         || !readU32LE(buf.data(), fileSize, pos, entryFlags)) {
+            close(fd);
+            unlink(path.c_str());
+            return false;
+        }
+        if (entryFlags != expectedFlags) {
+            close(fd);
+            unlink(path.c_str());
+            return false;
+        }
+        parsedEntries.push_back(std::move(e));
+    }
+
+    if (fileSize - pos != static_cast<size_t>(objSize)) {
+        close(fd);
+        unlink(path.c_str());
+        return false;
+    }
+
+    /* Best-effort mtime touch on the verified fd for LRU eviction ordering. */
+    (void)futimens(fd, nullptr);
+    close(fd);
+
+    outEntries = std::move(parsedEntries);
+    outObjBytes.assign(reinterpret_cast<const char *>(buf.data() + pos),
+                       static_cast<size_t>(objSize));
+    return true;
+}
+
+static void enforceCacheSoftCap(const std::string &cacheDir,
+                                uint64_t maxBytes,
+                                const std::string &keepPath) {
+    DIR *dp = opendir(cacheDir.c_str());
+    if (!dp) {
+        return;
+    }
+    struct CacheFileEntry {
+        std::string path;
+        uint64_t size = 0;
+        time_t mtime = 0;
+    };
+    std::vector<CacheFileEntry> files;
+    uint64_t totalBytes = 0;
+
+    while (struct dirent *de = readdir(dp)) {
+        if (!endsWithOrcObj(de->d_name)) {
+            continue;
+        }
+        std::string full = cacheDir + "/" + de->d_name;
+        struct stat st = {};
+        if (lstat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            uint64_t sz = static_cast<uint64_t>(st.st_size);
+            totalBytes += sz;
+            files.push_back(CacheFileEntry{ std::move(full), sz, st.st_mtime });
+        }
+    }
+    closedir(dp);
+
+    if (totalBytes <= maxBytes) {
+        return;
+    }
+
+    std::sort(files.begin(), files.end(),
+              [](const CacheFileEntry &a, const CacheFileEntry &b) {
+                  return a.mtime < b.mtime;
+              });
+
+    for (const CacheFileEntry &f : files) {
+        if (totalBytes <= maxBytes) {
+            break;
+        }
+        if (f.path == keepPath) {
+            continue;
+        }
+        if (unlink(f.path.c_str()) == 0) {
+            totalBytes = (totalBytes >= f.size) ? (totalBytes - f.size) : 0ULL;
+        }
+    }
+}
+
+static bool writeObjectCacheFileAtomic(const std::string &cacheDir,
+                                       const std::string &keyHex,
+                                       int optLevel,
+                                       bool emitE0,
+                                       const std::vector<UnitEntry> &entries,
+                                       const std::string &objBytes,
+                                       uint64_t maxBytes) {
+    if (cacheDir.empty() || keyHex.empty() || entries.empty() || objBytes.empty()) {
+        return false;
+    }
+    std::string dirErr;
+    if (!verifyCacheDirSafe(cacheDir, dirErr)) {
+        return false;
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(kOrcObjHeaderSize + entries.size() * 64U + objBytes.size());
+    out.insert(out.end(), kOrcObjMagic, kOrcObjMagic + 8U);
+    appendU32LE(out, LLVMIR_ORC_ABI_VERSION);
+    appendU32LE(out, static_cast<uint32_t>(optLevel));
+    appendU32LE(out, static_cast<uint32_t>(entries.size()));
+    appendU64LE(out, static_cast<uint64_t>(objBytes.size()));
+    /* Reserve 32-byte full-file SHA-256 slot at kOrcObjDigestOffset. */
+    out.insert(out.end(), 32U, static_cast<uint8_t>(0));
+
+    const uint32_t entryFlags = emitE0 ? 1U : 0U;
+    for (const UnitEntry &e : entries) {
+        appendU32LE(out, static_cast<uint32_t>(e.fn_name.size()));
+        out.insert(out.end(), e.fn_name.begin(), e.fn_name.end());
+        appendU64LE(out, e.header_oop);
+        appendU64LE(out, e.hash);
+        appendU32LE(out, e.bc_len);
+        appendU32LE(out, entryFlags);
+    }
+    out.insert(out.end(),
+               reinterpret_cast<const uint8_t *>(objBytes.data()),
+               reinterpret_cast<const uint8_t *>(objBytes.data()) + objBytes.size());
+
+    {
+        llvm::SHA256 sha;
+        sha.update(llvm::ArrayRef<uint8_t>(out.data(), kOrcObjDigestOffset));
+        sha.update(llvm::ArrayRef<uint8_t>(out.data() + kOrcObjHeaderSize,
+                                           out.size() - kOrcObjHeaderSize));
+        std::array<uint8_t, 32> fullSha = sha.final();
+        std::memcpy(out.data() + kOrcObjDigestOffset, fullSha.data(), 32U);
+    }
+
+    uint64_t seq = g_cache_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+    std::string finalPath = cacheDir + "/" + keyHex + ".orcobj";
+    std::string tmpPath = finalPath + ".tmp." + std::to_string(static_cast<long long>(getpid()))
+                        + "." + std::to_string(seq);
+
+    int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return false;
+    }
+
+    size_t written = 0;
+    bool writeOk = true;
+    while (written < out.size()) {
+        ssize_t n = write(fd, out.data() + written, out.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            writeOk = false;
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (close(fd) != 0) {
+        writeOk = false;
+    }
+    if (!writeOk || rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+
+    enforceCacheSoftCap(cacheDir, maxBytes, finalPath);
+    return true;
+}
+
+static void scanCacheDirStats(const std::string &cacheDir,
+                              uint64_t &outBytes,
+                              uint64_t &outEntries) {
+    outBytes = 0;
+    outEntries = 0;
+    if (cacheDir.empty()) {
+        return;
+    }
+    DIR *dp = opendir(cacheDir.c_str());
+    if (!dp) {
+        return;
+    }
+    while (struct dirent *de = readdir(dp)) {
+        if (!endsWithOrcObj(de->d_name)) {
+            continue;
+        }
+        std::string full = cacheDir + "/" + de->d_name;
+        struct stat st = {};
+        if (lstat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            outBytes += static_cast<uint64_t>(st.st_size);
+            outEntries++;
+        }
+    }
+    closedir(dp);
+}
+
+static uint64_t clearCacheDirFiles(const std::string &cacheDir) {
+    if (cacheDir.empty()) {
+        return 0;
+    }
+    DIR *dp = opendir(cacheDir.c_str());
+    if (!dp) {
+        return 0;
+    }
+    std::vector<std::string> toRemove;
+    while (struct dirent *de = readdir(dp)) {
+        if (endsWithOrcObj(de->d_name) || isOrcObjTempFile(de->d_name)) {
+            toRemove.push_back(cacheDir + "/" + de->d_name);
+        }
+    }
+    closedir(dp);
+
+    uint64_t removed = 0;
+    for (const std::string &p : toRemove) {
+        if (unlink(p.c_str()) == 0) {
+            removed++;
+        }
+    }
+    return removed;
+}
+
+/* =========================================================================
+ * Shared Compilation Pipeline (Sync + Async + Persistent Disk ObjectCache)
+ * ========================================================================= */
+
+static CompileEnvSnapshot captureCompileEnv() {
+    CompileEnvSnapshot env;
+    env.target_triple = g_jit->getTargetTriple();
+    env.data_layout = g_jit->getDataLayout();
+    env.jtmb = g_jtmb;
+    env.allowed_extern_syms = g_allowed_extern_syms;
+    env.layout_hash = g_layout.layout_hash;
+    env.emit_e0 = (g_layout.has_jit != 0U);
+    env.verify_each = g_verify_each;
+    env.host_triple = g_host_triple;
+    env.host_cpu = g_host_cpu;
+    env.host_features_str = g_host_features_str;
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mutex);
+        env.cache_enabled = g_cache_enabled && !g_cache_dir.empty();
+        env.cache_dir = g_cache_dir;
+        env.cache_max_bytes = g_cache_max_bytes;
+    }
+    return env;
+}
+
+static bool runOptimizationPasses(llvm::Module &M,
+                                  llvm::TargetMachine &TM,
+                                  int optLevel,
+                                  std::string &errOut) {
     llvm::LoopAnalysisManager LAM;
     llvm::FunctionAnalysisManager FAM;
     llvm::CGSCCAnalysisManager CGAM;
     llvm::ModuleAnalysisManager MAM;
 
-    llvm::PassBuilder PB(TM.get());
+    llvm::PassBuilder PB(&TM);
     FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
@@ -1159,13 +2018,502 @@ static bool runOptimizationPasses(llvm::Module &M, int optLevel, std::string &er
     return true;
 }
 
+/* Pure thread-safe helper: compiles IR/bitcode into a relocatable .o object
+ * with cache-invariant wrappers referencing external counter symbols
+ * (@__pharo_orc_unit_active and @__pharo_orc_unit_hits). Never touches Spur
+ * heap or g_jit! */
+static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
+                                                   bool isBitcode,
+                                                   const std::string &unitName,
+                                                   int optLevel,
+                                                   const CompileEnvSnapshot &env) {
+    CompiledObjectResult result;
+
+    bool maybeSpecText = (!isBitcode
+                          && srcBytes.find("!llvmir.aot.speculative") != std::string::npos);
+    std::string cacheKeyHex;
+    if (env.cache_enabled && !maybeSpecText) {
+        cacheKeyHex = computeCacheKeyHex(env, isBitcode, unitName, optLevel, srcBytes);
+        if (readObjectCacheFile(env.cache_dir, cacheKeyHex, optLevel, env.emit_e0,
+                                result.entries, result.obj_bytes)) {
+            {
+                std::lock_guard<std::mutex> lk(g_cache_mutex);
+                g_cache_hits++;
+            }
+            result.ok = true;
+            result.cache_hit = true;
+            return result;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mutex);
+            g_cache_misses++;
+        }
+    }
+
+    if (!env.jtmb) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "JITTargetMachineBuilder unavailable";
+        return result;
+    }
+
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    std::unique_ptr<llvm::Module> M;
+
+    if (isBitcode) {
+        llvm::MemoryBufferRef mbRef(llvm::StringRef(srcBytes.data(), srcBytes.size()),
+                                    llvm::StringRef(unitName));
+        auto mExp = llvm::parseBitcodeFile(mbRef, *ctx);
+        if (!mExp) {
+            result.error_code = PrimErrBadArgument;
+            result.error_msg = "bitcode parse failed: " + llvm::toString(mExp.takeError());
+            return result;
+        }
+        M = std::move(*mExp);
+    } else {
+        llvm::SMDiagnostic diag;
+        M = llvm::parseAssemblyString(llvm::StringRef(srcBytes.data(), srcBytes.size()),
+                                      diag, *ctx);
+        if (!M) {
+            std::string diagStr;
+            llvm::raw_string_ostream os(diagStr);
+            diag.print(unitName.c_str(), os, /*ShowColors=*/false);
+            os.flush();
+            result.error_code = PrimErrBadArgument;
+            result.error_msg = std::move(diagStr);
+            return result;
+        }
+    }
+
+    M->setModuleIdentifier(unitName);
+
+    llvm::CallingConv::ID e0CC = env.target_triple.isAArch64()
+        ? llvm::CallingConv::PreserveNone
+        : llvm::CallingConv::GHC;
+
+    /* 1. Security & allowlist checks BEFORE any transformation. */
+    std::string errMsg;
+    if (!validateModuleSecurity(*M, e0CC, env.allowed_extern_syms, errMsg)) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+
+    /* 2. Extract and validate !llvmir.aot.entries / !llvmir.aot.key and optional !llvmir.aot.speculative metadata. */
+    std::vector<UnitEntry> entries;
+    if (!extractEntriesMetadata(*M, entries, errMsg)) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+
+    bool isSpeculative = false;
+    uint64_t specEpoch = 0ULL;
+    if (!extractSpeculativeMetadata(*M, isSpeculative, specEpoch, errMsg)) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+
+    /* 3. Verify input IR module BEFORE transformation. */
+    {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            result.error_code = PrimErrBadArgument;
+            result.error_msg = "input IR verification failed: " + verStr;
+            return result;
+        }
+    }
+
+    /* 4. Set target triple and data layout from LLJIT. */
+    M->setTargetTriple(env.target_triple);
+    M->setDataLayout(env.data_layout);
+
+    /* 5. Internalize all user-defined functions & globals so units cannot
+     *    cross-reference each other or leak internal names. */
+    for (llvm::Function &F : *M) {
+        if (!F.isDeclaration()) {
+            F.setLinkage(llvm::GlobalValue::InternalLinkage);
+            F.setVisibility(llvm::GlobalValue::DefaultVisibility);
+        }
+    }
+    for (llvm::GlobalVariable &GV : M->globals()) {
+        if (!GV.isDeclaration()) {
+            GV.setLinkage(llvm::GlobalValue::InternalLinkage);
+            GV.setVisibility(llvm::GlobalValue::DefaultVisibility);
+        }
+    }
+
+    /* 6. Inject position-independent, cache-invariant active-refcount + hit-counter
+     *    wrappers referencing per-unit external symbols (@__pharo_orc_unit_active
+     *    and @__pharo_orc_unit_hits) resolved via JITLink GOT relocations in each
+     *    unit's isolated JITDylib. */
+    llvm::Type *i64Ty = llvm::Type::getInt64Ty(*ctx);
+    llvm::Type *i32Ty = llvm::Type::getInt32Ty(*ctx);
+    llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(*ctx);
+    llvm::FunctionType *aotFnTy = llvm::FunctionType::get(
+        i64Ty, {ptrTy, ptrTy, ptrTy, i64Ty, i32Ty}, /*isVarArg=*/false);
+    llvm::FunctionType *e0FnTy = llvm::FunctionType::get(
+        i64Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, /*isVarArg=*/false);
+
+    llvm::Function *execE0Decl = nullptr;
+    if (env.emit_e0) {
+        if (llvm::GlobalValue *existingGV = M->getNamedValue("llvmir_aot_exec_e0")) {
+            execE0Decl = llvm::dyn_cast<llvm::Function>(existingGV);
+            if (!execE0Decl) {
+                result.error_code = PrimErrBadArgument;
+                result.error_msg = "llvmir_aot_exec_e0 must be an external function declaration";
+                return result;
+            }
+            if (!execE0Decl->isDeclaration()) {
+                result.error_code = PrimErrBadArgument;
+                result.error_msg = "llvmir_aot_exec_e0 must be an external declaration, not defined in module";
+                return result;
+            }
+            if (execE0Decl->getCallingConv() != e0CC) {
+                result.error_code = PrimErrBadArgument;
+                result.error_msg = "llvmir_aot_exec_e0 has wrong calling convention for target";
+                return result;
+            }
+            if (execE0Decl->getFunctionType() != e0FnTy) {
+                result.error_code = PrimErrBadArgument;
+                result.error_msg = "llvmir_aot_exec_e0 must have signature i64 (ptr, ptr, ptr, ptr, i64, i64)";
+                return result;
+            }
+        } else {
+            execE0Decl = llvm::Function::Create(
+                e0FnTy, llvm::GlobalValue::ExternalLinkage,
+                "llvmir_aot_exec_e0", M.get());
+            execE0Decl->setCallingConv(e0CC);
+            execE0Decl->addFnAttr(llvm::Attribute::NoUnwind);
+        }
+        execE0Decl->setDSOLocal(false);
+    }
+
+    auto *activeGV = new llvm::GlobalVariable(
+        *M, i64Ty, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+        /*Initializer=*/nullptr, "__pharo_orc_unit_active");
+    activeGV->setDSOLocal(false);
+
+    auto *hitsGV = new llvm::GlobalVariable(
+        *M, llvm::ArrayType::get(i64Ty, entries.size()),
+        /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+        /*Initializer=*/nullptr, "__pharo_orc_unit_hits");
+    hitsGV->setDSOLocal(false);
+
+    llvm::Constant *one64 = llvm::ConstantInt::get(i64Ty, 1ULL);
+    llvm::Constant *zero64 = llvm::ConstantInt::get(i64Ty, 0ULL);
+
+    for (size_t k = 0; k < entries.size(); k++) {
+        llvm::Function *userFn = M->getFunction(entries[k].fn_name);
+        std::string wName = "__pharo_orc_entry_" + std::to_string(k);
+
+        llvm::Function *wrapper = llvm::Function::Create(
+            aotFnTy, llvm::GlobalValue::ExternalLinkage, wName, M.get());
+        wrapper->addFnAttr(llvm::Attribute::NoUnwind);
+        wrapper->addFnAttr(llvm::Attribute::NoInline);
+
+        llvm::BasicBlock *bb = llvm::BasicBlock::Create(*ctx, "entry", wrapper);
+        llvm::IRBuilder<> B(bb);
+
+        /* Increment active counter (volatile so optimizer never eliminates inc/dec). */
+        llvm::Value *a0 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
+        llvm::Value *a1 = B.CreateAdd(a0, one64);
+        B.CreateStore(a1, activeGV, /*isVolatile=*/true);
+
+        /* Increment per-entry hit counter. */
+        llvm::Value *hitsElemPtr = B.CreateInBoundsGEP(
+            i64Ty, hitsGV, llvm::ConstantInt::get(i64Ty, static_cast<uint64_t>(k)));
+        llvm::Value *h0 = B.CreateLoad(i64Ty, hitsElemPtr, /*isVolatile=*/false);
+        llvm::Value *h1 = B.CreateAdd(h0, one64);
+        B.CreateStore(h1, hitsElemPtr, /*isVolatile=*/false);
+
+        /* Call user function (non-tail so active decrement runs on return). */
+        llvm::SmallVector<llvm::Value *, 5> args;
+        for (llvm::Argument &arg : wrapper->args()) {
+            args.push_back(&arg);
+        }
+        llvm::CallInst *res = B.CreateCall(userFn, args);
+        res->setTailCallKind(llvm::CallInst::TCK_None);
+
+        /* Decrement active counter. */
+        llvm::Value *a2 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
+        llvm::Value *a3 = B.CreateSub(a2, one64);
+        B.CreateStore(a3, activeGV, /*isVolatile=*/true);
+
+        B.CreateRet(res);
+
+        if (env.emit_e0) {
+            std::string e0Name = "__pharo_orc_e0_" + std::to_string(k);
+            llvm::Function *e0Fn = llvm::Function::Create(
+                e0FnTy, llvm::GlobalValue::ExternalLinkage, e0Name, M.get());
+            e0Fn->setCallingConv(e0CC);
+            e0Fn->addFnAttr(llvm::Attribute::NoUnwind);
+
+            llvm::BasicBlock *e0bb = llvm::BasicBlock::Create(*ctx, "entry", e0Fn);
+            llvm::IRBuilder<> EB(e0bb);
+            /* args: (%vm, %ip, %sp, %fp, %tos, %method)
+             * tail call @llvmir_aot_exec_e0(%vm, @__pharo_orc_entry_<k>, %sp, %fp, 0, %method) */
+            llvm::Value *vmArg     = e0Fn->getArg(0);
+            llvm::Value *spArg     = e0Fn->getArg(2);
+            llvm::Value *fpArg     = e0Fn->getArg(3);
+            llvm::Value *methodArg = e0Fn->getArg(5);
+
+            llvm::CallInst *tc = EB.CreateCall(
+                execE0Decl, {vmArg, wrapper, spArg, fpArg, zero64, methodArg});
+            tc->setCallingConv(e0CC);
+            tc->setTailCallKind(llvm::CallInst::TCK_MustTail);
+            EB.CreateRet(tc);
+        }
+    }
+
+    /* 7. Verify module after wrapper injection. */
+    {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            result.error_code = PrimErrGenericFailure;
+            result.error_msg = "post-wrapper IR verification failed: " + verStr;
+            return result;
+        }
+    }
+
+    /* 8. Create thread-local TargetMachine & run New Pass Manager optimization pipeline. */
+    llvm::orc::JITTargetMachineBuilder localJTMB = *env.jtmb;
+    switch (optLevel) {
+        case 0:
+            localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::None);
+            break;
+        case 1:
+            localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::Less);
+            break;
+        case 2:
+            localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::Default);
+            break;
+        default:
+            localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive);
+            break;
+    }
+    auto tmExp = localJTMB.createTargetMachine();
+    if (!tmExp) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "createTargetMachine failed: " + llvm::toString(tmExp.takeError());
+        return result;
+    }
+    std::unique_ptr<llvm::TargetMachine> TM = std::move(*tmExp);
+
+    if (!runOptimizationPasses(*M, *TM, optLevel, errMsg)) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+
+    if (env.verify_each) {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            result.error_code = PrimErrGenericFailure;
+            result.error_msg = "post-opt IR verification failed: " + verStr;
+            return result;
+        }
+    }
+
+    /* 9. Emit relocatable ELF/Mach-O .o object bytes into memory. */
+    llvm::SmallVector<char, 0> objVec;
+    {
+        llvm::raw_svector_ostream objOS(objVec);
+        llvm::legacy::PassManager codegenPM;
+        if (TM->addPassesToEmitFile(codegenPM, objOS, nullptr,
+                                    llvm::CodeGenFileType::ObjectFile)) {
+            result.error_code = PrimErrGenericFailure;
+            result.error_msg = "TargetMachine cannot emit relocatable object file";
+            return result;
+        }
+        codegenPM.run(*M);
+    }
+
+    if (objVec.empty()) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "TargetMachine emitted empty object file";
+        return result;
+    }
+
+    result.obj_bytes.assign(objVec.data(), objVec.size());
+    result.entries = std::move(entries);
+    result.is_speculative = isSpeculative;
+    result.spec_epoch = specEpoch;
+
+    /* 10. Best-effort atomic store to persistent disk ObjectCache (never fails compile;
+     *     speculative units are epoch-bound to the live session and never cached on disk). */
+    if (!isSpeculative && env.cache_enabled && !cacheKeyHex.empty()) {
+        if (writeObjectCacheFileAtomic(env.cache_dir, cacheKeyHex, optLevel,
+                                       env.emit_e0, result.entries, result.obj_bytes,
+                                       env.cache_max_bytes)) {
+            std::lock_guard<std::mutex> lk(g_cache_mutex);
+            g_cache_stores++;
+        }
+    }
+
+    result.ok = true;
+    result.cache_hit = false;
+    return result;
+}
+
+/* VM-thread-only finalization: links relocatable .o into a fresh per-unit
+ * JITDylib, binds @__pharo_orc_unit_active / @__pharo_orc_unit_hits to newly
+ * allocated UnitCounters, resolves wrapper pointers, and inserts UnitRecord. */
+static bool materializeObjectUnit(const std::string &unitName,
+                                  CompiledObjectResult &compiled,
+                                  int64_t &outUnitHandle,
+                                  std::string &errOut,
+                                  sqInt &errCodeOut) {
+    if (g_llvm_poisoned.load(std::memory_order_acquire)) {
+        errCodeOut = PrimErrUnsupported;
+        errOut = "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM";
+        return false;
+    }
+    if (!ensureJIT()) {
+        errCodeOut = PrimErrGenericFailure;
+        errOut = g_last_error;
+        return false;
+    }
+    if (!compiled.ok || compiled.entries.empty() || compiled.obj_bytes.empty()) {
+        errCodeOut = PrimErrGenericFailure;
+        errOut = compiled.error_msg.empty() ? "invalid compiled object result" : compiled.error_msg;
+        return false;
+    }
+
+    uint32_t unitId = g_next_unit_id++;
+    if (unitId == 0U) {
+        unitId = g_next_unit_id++;
+    }
+    auto counters = std::make_unique<UnitCounters>(compiled.entries.size());
+
+    auto jdExp = g_jit->createJITDylib("unit_" + std::to_string(unitId));
+    if (!jdExp) {
+        errCodeOut = PrimErrGenericFailure;
+        errOut = "LLJIT::createJITDylib failed: " + llvm::toString(jdExp.takeError());
+        return false;
+    }
+    llvm::orc::JITDylib &unitJD = *jdExp;
+    llvm::orc::JITDylibSP unitJDSP(&unitJD);
+    unitJD.addToLinkOrder(g_jit->getMainJITDylib(),
+                          llvm::orc::JITDylibLookupFlags::MatchExportedSymbolsOnly);
+    llvm::orc::ResourceTrackerSP rt = unitJD.createResourceTracker();
+
+    auto cleanupUnitJD = [&]() {
+        if (rt) {
+            llvm::consumeError(rt->remove());
+            rt.reset();
+        }
+        if (unitJDSP) {
+            llvm::consumeError(g_jit->getExecutionSession().removeJITDylib(*unitJDSP));
+            unitJDSP.reset();
+        }
+    };
+
+    llvm::orc::SymbolMap counterSyms;
+    counterSyms[g_jit->mangleAndIntern("__pharo_orc_unit_active")] =
+        llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&counters->active),
+            llvm::JITSymbolFlags::Exported);
+    counterSyms[g_jit->mangleAndIntern("__pharo_orc_unit_hits")] =
+        llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(counters->hits.get()),
+            llvm::JITSymbolFlags::Exported);
+
+    if (llvm::Error err = unitJD.define(
+            llvm::orc::absoluteSymbols(std::move(counterSyms)), rt)) {
+        cleanupUnitJD();
+        errCodeOut = PrimErrGenericFailure;
+        errOut = "JITDylib::define unit counter symbols failed: " + llvm::toString(std::move(err));
+        return false;
+    }
+
+    auto objBuf = llvm::MemoryBuffer::getMemBufferCopy(
+        llvm::StringRef(compiled.obj_bytes.data(), compiled.obj_bytes.size()),
+        llvm::StringRef(unitName));
+    if (llvm::Error err = g_jit->addObjectFile(rt, std::move(objBuf))) {
+        cleanupUnitJD();
+        errCodeOut = PrimErrGenericFailure;
+        errOut = "LLJIT::addObjectFile failed: " + llvm::toString(std::move(err));
+        return false;
+    }
+
+    bool emitE0 = (g_layout.has_jit != 0U);
+    std::vector<UnitEntry> entries = std::move(compiled.entries);
+    for (size_t k = 0; k < entries.size(); k++) {
+        std::string wName = "__pharo_orc_entry_" + std::to_string(k);
+        auto addrExp = g_jit->lookup(unitJD, wName);
+        if (!addrExp) {
+            cleanupUnitJD();
+            errCodeOut = PrimErrGenericFailure;
+            errOut = "LLJIT::lookup('" + wName + "') failed: " +
+                     llvm::toString(addrExp.takeError());
+            return false;
+        }
+        entries[k].fn_ptr = addrExp->toPtr<void *>();
+
+        if (emitE0) {
+            std::string e0Name = "__pharo_orc_e0_" + std::to_string(k);
+            auto e0Exp = g_jit->lookup(unitJD, e0Name);
+            if (!e0Exp) {
+                cleanupUnitJD();
+                errCodeOut = PrimErrGenericFailure;
+                errOut = "LLJIT::lookup('" + e0Name + "') failed: " +
+                         llvm::toString(e0Exp.takeError());
+                return false;
+            }
+            entries[k].e0_ptr = e0Exp->toPtr<void *>();
+        }
+    }
+
+    uint32_t unitIdx = static_cast<uint32_t>(g_units.size());
+    for (uint32_t i = 0; i < g_units.size(); i++) {
+        if (!g_units[i].in_use) {
+            unitIdx = i;
+            break;
+        }
+    }
+    if (unitIdx == g_units.size()) {
+        if (g_units.size() >= 0xFFFFFFU) {
+            cleanupUnitJD();
+            errCodeOut = PrimErrNoMemory;
+            errOut = "unit handle table exhausted";
+            return false;
+        }
+        g_units.emplace_back();
+    }
+
+    UnitRecord &rec = g_units[unitIdx];
+    rec.in_use = true;
+    rec.retired = false;
+    rec.reclaimed = false;
+    rec.is_speculative = compiled.is_speculative;
+    rec.spec_epoch = compiled.spec_epoch;
+    rec.gen = nextGen(rec.gen);
+    rec.unit_id = unitId;
+    rec.live_slot_count = 0U;
+    rec.name = unitName;
+    rec.jd = std::move(unitJDSP);
+    rec.rt = std::move(rt);
+    rec.counters = std::move(counters);
+    rec.entries = std::move(entries);
+
+    outUnitHandle = packHandle(g_session_id, rec.gen, unitIdx, HANDLE_UNIT);
+    return true;
+}
+
 static sqInt compileModuleImpl(bool isBitcode) {
     tryReclaimRetired();
 
     if (interpreterProxy->methodArgumentCount() != 3) {
         return failWith(PrimErrBadNumArgs, "Bad argument count");
     }
-    if (!g_enabled) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
         return failWith(PrimErrNoModification,
                         "LLVMOrcPlugin disabled (call primitiveEnable: true or set PHARO_LLVM_ORC=1)");
     }
@@ -1189,7 +2537,7 @@ static sqInt compileModuleImpl(bool isBitcode) {
         unitName = "orc_unit";
     }
 
-    if (g_llvm_poisoned) {
+    if (g_llvm_poisoned.load(std::memory_order_acquire)) {
         return failWith(PrimErrUnsupported,
                         "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM");
     }
@@ -1198,294 +2546,265 @@ static sqInt compileModuleImpl(bool isBitcode) {
         return failWithCurrent(PrimErrGenericFailure);
     }
 
-    auto ctx = std::make_unique<llvm::LLVMContext>();
-    std::unique_ptr<llvm::Module> M;
-
-    if (isBitcode) {
-        llvm::MemoryBufferRef mbRef(llvm::StringRef(srcBytes.data(), srcBytes.size()),
-                                    llvm::StringRef(unitName));
-        auto mExp = llvm::parseBitcodeFile(mbRef, *ctx);
-        if (!mExp) {
-            return failWith(PrimErrBadArgument,
-                            "bitcode parse failed: " + llvm::toString(mExp.takeError()));
-        }
-        M = std::move(*mExp);
-    } else {
-        llvm::SMDiagnostic diag;
-        M = llvm::parseAssemblyString(llvm::StringRef(srcBytes.data(), srcBytes.size()),
-                                      diag, *ctx);
-        if (!M) {
-            std::string diagStr;
-            llvm::raw_string_ostream os(diagStr);
-            diag.print(unitName.c_str(), os, /*ShowColors=*/false);
-            os.flush();
-            return failWith(PrimErrBadArgument, diagStr);
-        }
+    CompileEnvSnapshot env = captureCompileEnv();
+    CompiledObjectResult compiled = compilePayloadToObject(
+        srcBytes, isBitcode, unitName, static_cast<int>(optLevel), env);
+    if (!compiled.ok) {
+        return failWith(compiled.error_code, compiled.error_msg);
     }
 
-    M->setModuleIdentifier(unitName);
-
-    llvm::CallingConv::ID e0CC = g_jit->getTargetTriple().isAArch64()
-        ? llvm::CallingConv::PreserveNone
-        : llvm::CallingConv::GHC;
-
-    /* 1. Security & allowlist checks BEFORE any transformation. */
-    std::string errMsg;
-    if (!validateModuleSecurity(*M, e0CC, errMsg)) {
-        return failWith(PrimErrBadArgument, errMsg);
+    int64_t handle = 0;
+    std::string matErr;
+    sqInt matErrCode = PrimErrGenericFailure;
+    if (!materializeObjectUnit(unitName, compiled, handle, matErr, matErrCode)) {
+        return failWith(matErrCode, matErr);
     }
-
-    /* 2. Extract and validate !llvmir.aot.entries / !llvmir.aot.key metadata. */
-    std::vector<UnitEntry> entries;
-    if (!extractEntriesMetadata(*M, entries, errMsg)) {
-        return failWith(PrimErrBadArgument, errMsg);
-    }
-
-    /* 3. Verify input IR module BEFORE transformation. */
-    {
-        std::string verStr;
-        llvm::raw_string_ostream verOS(verStr);
-        if (llvm::verifyModule(*M, &verOS)) {
-            verOS.flush();
-            return failWith(PrimErrBadArgument, "input IR verification failed: " + verStr);
-        }
-    }
-
-    /* 4. Set target triple and data layout from LLJIT. */
-    M->setTargetTriple(g_jit->getTargetTriple());
-    M->setDataLayout(g_jit->getDataLayout());
-
-    /* 5. Internalize all user-defined functions & globals so units cannot
-     *    cross-reference each other in the Main JITDylib. */
-    for (llvm::Function &F : *M) {
-        if (!F.isDeclaration()) {
-            F.setLinkage(llvm::GlobalValue::InternalLinkage);
-            F.setVisibility(llvm::GlobalValue::DefaultVisibility);
-        }
-    }
-    for (llvm::GlobalVariable &GV : M->globals()) {
-        if (!GV.isDeclaration()) {
-            GV.setLinkage(llvm::GlobalValue::InternalLinkage);
-            GV.setVisibility(llvm::GlobalValue::DefaultVisibility);
-        }
-    }
-
-    /* 6. Allocate unit counters & inject safe active-refcount + hit-counter wrappers. */
-    uint32_t unitId = g_next_unit_id++;
-    if (unitId == 0U) {
-        unitId = g_next_unit_id++;
-    }
-    auto counters = std::make_unique<UnitCounters>(entries.size());
-
-    llvm::Type *i64Ty = llvm::Type::getInt64Ty(*ctx);
-    llvm::Type *i32Ty = llvm::Type::getInt32Ty(*ctx);
-    llvm::PointerType *ptrTy = llvm::PointerType::getUnqual(*ctx);
-    llvm::FunctionType *aotFnTy = llvm::FunctionType::get(
-        i64Ty, {ptrTy, ptrTy, ptrTy, i64Ty, i32Ty}, /*isVarArg=*/false);
-
-    bool emitE0 = (g_layout.has_jit != 0U);
-    llvm::FunctionType *e0FnTy = llvm::FunctionType::get(
-        i64Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i64Ty, i64Ty}, /*isVarArg=*/false);
-
-    llvm::Function *execE0Decl = nullptr;
-    if (emitE0) {
-        if (llvm::GlobalValue *existingGV = M->getNamedValue("llvmir_aot_exec_e0")) {
-            execE0Decl = llvm::dyn_cast<llvm::Function>(existingGV);
-            if (!execE0Decl) {
-                return failWith(PrimErrBadArgument,
-                                "llvmir_aot_exec_e0 must be an external function declaration");
-            }
-            if (!execE0Decl->isDeclaration()) {
-                return failWith(PrimErrBadArgument,
-                                "llvmir_aot_exec_e0 must be an external declaration, not defined in module");
-            }
-            if (execE0Decl->getCallingConv() != e0CC) {
-                return failWith(PrimErrBadArgument,
-                                "llvmir_aot_exec_e0 has wrong calling convention for target");
-            }
-            if (execE0Decl->getFunctionType() != e0FnTy) {
-                return failWith(PrimErrBadArgument,
-                                "llvmir_aot_exec_e0 must have signature i64 (ptr, ptr, ptr, ptr, i64, i64)");
-            }
-        } else {
-            execE0Decl = llvm::Function::Create(
-                e0FnTy, llvm::GlobalValue::ExternalLinkage,
-                "llvmir_aot_exec_e0", M.get());
-            execE0Decl->setCallingConv(e0CC);
-            execE0Decl->addFnAttr(llvm::Attribute::NoUnwind);
-        }
-    }
-
-    llvm::Constant *activePtrConst = llvm::ConstantExpr::getIntToPtr(
-        llvm::ConstantInt::get(i64Ty, reinterpret_cast<uintptr_t>(&counters->active)),
-        ptrTy);
-    llvm::Constant *one64 = llvm::ConstantInt::get(i64Ty, 1ULL);
-    llvm::Constant *zero64 = llvm::ConstantInt::get(i64Ty, 0ULL);
-
-    std::vector<std::string> wrapperNames;
-    std::vector<std::string> e0WrapperNames;
-    wrapperNames.reserve(entries.size());
-    if (emitE0) e0WrapperNames.reserve(entries.size());
-
-    for (size_t k = 0; k < entries.size(); k++) {
-        llvm::Function *userFn = M->getFunction(entries[k].fn_name);
-        std::string wName = "__u" + std::to_string(unitId) + "_entry_" + std::to_string(k);
-        wrapperNames.push_back(wName);
-
-        llvm::Function *wrapper = llvm::Function::Create(
-            aotFnTy, llvm::GlobalValue::ExternalLinkage, wName, M.get());
-        wrapper->addFnAttr(llvm::Attribute::NoUnwind);
-        wrapper->addFnAttr(llvm::Attribute::NoInline);
-
-        llvm::BasicBlock *bb = llvm::BasicBlock::Create(*ctx, "entry", wrapper);
-        llvm::IRBuilder<> B(bb);
-
-        /* Increment active counter (volatile so optimizer never eliminates inc/dec). */
-        llvm::Value *a0 = B.CreateLoad(i64Ty, activePtrConst, /*isVolatile=*/true);
-        llvm::Value *a1 = B.CreateAdd(a0, one64);
-        B.CreateStore(a1, activePtrConst, /*isVolatile=*/true);
-
-        /* Increment per-entry hit counter. */
-        llvm::Constant *hitsPtrConst = llvm::ConstantExpr::getIntToPtr(
-            llvm::ConstantInt::get(i64Ty, reinterpret_cast<uintptr_t>(&counters->hits[k])),
-            ptrTy);
-        llvm::Value *h0 = B.CreateLoad(i64Ty, hitsPtrConst, /*isVolatile=*/false);
-        llvm::Value *h1 = B.CreateAdd(h0, one64);
-        B.CreateStore(h1, hitsPtrConst, /*isVolatile=*/false);
-
-        /* Call user function (non-tail so active decrement runs on return). */
-        llvm::SmallVector<llvm::Value *, 5> args;
-        for (llvm::Argument &arg : wrapper->args()) {
-            args.push_back(&arg);
-        }
-        llvm::CallInst *res = B.CreateCall(userFn, args);
-        res->setTailCallKind(llvm::CallInst::TCK_None);
-
-        /* Decrement active counter. */
-        llvm::Value *a2 = B.CreateLoad(i64Ty, activePtrConst, /*isVolatile=*/true);
-        llvm::Value *a3 = B.CreateSub(a2, one64);
-        B.CreateStore(a3, activePtrConst, /*isVolatile=*/true);
-
-        B.CreateRet(res);
-
-        if (emitE0) {
-            std::string e0Name = "__u" + std::to_string(unitId) + "_e0_" + std::to_string(k);
-            e0WrapperNames.push_back(e0Name);
-
-            llvm::Function *e0Fn = llvm::Function::Create(
-                e0FnTy, llvm::GlobalValue::ExternalLinkage, e0Name, M.get());
-            e0Fn->setCallingConv(e0CC);
-            e0Fn->addFnAttr(llvm::Attribute::NoUnwind);
-
-            llvm::BasicBlock *e0bb = llvm::BasicBlock::Create(*ctx, "entry", e0Fn);
-            llvm::IRBuilder<> EB(e0bb);
-            /* args: (%vm, %ip, %sp, %fp, %tos, %method)
-             * tail call @llvmir_aot_exec_e0(%vm, @__u<N>_entry_<k>, %sp, %fp, 0, %method) */
-            llvm::Value *vmArg     = e0Fn->getArg(0);
-            llvm::Value *spArg     = e0Fn->getArg(2);
-            llvm::Value *fpArg     = e0Fn->getArg(3);
-            llvm::Value *methodArg = e0Fn->getArg(5);
-
-            llvm::CallInst *tc = EB.CreateCall(
-                execE0Decl, {vmArg, wrapper, spArg, fpArg, zero64, methodArg});
-            tc->setCallingConv(e0CC);
-            tc->setTailCallKind(llvm::CallInst::TCK_MustTail);
-            EB.CreateRet(tc);
-        }
-    }
-
-    /* 7. Verify module after wrapper injection. */
-    {
-        std::string verStr;
-        llvm::raw_string_ostream verOS(verStr);
-        if (llvm::verifyModule(*M, &verOS)) {
-            verOS.flush();
-            return failWith(PrimErrGenericFailure,
-                            "post-wrapper IR verification failed: " + verStr);
-        }
-    }
-
-    /* 8. Run New Pass Manager optimization pipeline at requested optLevel. */
-    if (!runOptimizationPasses(*M, static_cast<int>(optLevel), errMsg)) {
-        return failWith(PrimErrGenericFailure, errMsg);
-    }
-
-    if (g_verify_each) {
-        std::string verStr;
-        llvm::raw_string_ostream verOS(verStr);
-        if (llvm::verifyModule(*M, &verOS)) {
-            verOS.flush();
-            return failWith(PrimErrGenericFailure,
-                            "post-opt IR verification failed: " + verStr);
-        }
-    }
-
-    /* 9. Add module to LLJIT with fresh ResourceTracker & eagerly materialize. */
-    llvm::orc::ResourceTrackerSP rt = g_jit->getMainJITDylib().createResourceTracker();
-    if (llvm::Error err = g_jit->addIRModule(
-            rt, llvm::orc::ThreadSafeModule(std::move(M), std::move(ctx)))) {
-        llvm::consumeError(rt->remove());
-        return failWith(PrimErrGenericFailure,
-                        "LLJIT::addIRModule failed: " + llvm::toString(std::move(err)));
-    }
-
-    for (size_t k = 0; k < entries.size(); k++) {
-        auto addrExp = g_jit->lookup(wrapperNames[k]);
-        if (!addrExp) {
-            llvm::consumeError(rt->remove());
-            return failWith(PrimErrGenericFailure,
-                            "LLJIT::lookup('" + wrapperNames[k] + "') failed: " +
-                            llvm::toString(addrExp.takeError()));
-        }
-        entries[k].fn_ptr = addrExp->toPtr<void *>();
-
-        if (emitE0) {
-            auto e0Exp = g_jit->lookup(e0WrapperNames[k]);
-            if (!e0Exp) {
-                llvm::consumeError(rt->remove());
-                return failWith(PrimErrGenericFailure,
-                                "LLJIT::lookup('" + e0WrapperNames[k] + "') failed: " +
-                                llvm::toString(e0Exp.takeError()));
-            }
-            entries[k].e0_ptr = e0Exp->toPtr<void *>();
-        }
-    }
-
-    /* 10. Allocate a UnitRecord slot and return its packed SmallInteger handle. */
-    uint32_t unitIdx = static_cast<uint32_t>(g_units.size());
-    for (uint32_t i = 0; i < g_units.size(); i++) {
-        if (!g_units[i].in_use) {
-            unitIdx = i;
-            break;
-        }
-    }
-    if (unitIdx == g_units.size()) {
-        if (g_units.size() >= 0xFFFFFFU) {
-            llvm::consumeError(rt->remove());
-            return failWith(PrimErrNoMemory, "unit handle table exhausted");
-        }
-        g_units.emplace_back();
-    }
-
-    UnitRecord &rec = g_units[unitIdx];
-    rec.in_use = true;
-    rec.retired = false;
-    rec.reclaimed = false;
-    rec.gen = nextGen(rec.gen);
-    rec.unit_id = unitId;
-    rec.live_slot_count = 0U;
-    rec.name = std::move(unitName);
-    rec.rt = std::move(rt);
-    rec.counters = std::move(counters);
-    rec.entries = std::move(entries);
 
     g_last_error.clear();
-    int64_t handle = packHandle(g_session_id, rec.gen, unitIdx, HANDLE_UNIT);
     return interpreterProxy->methodReturnInteger(static_cast<sqInt>(handle));
+}
+
+/* =========================================================================
+ * Background OS-Thread Async Compilation Worker
+ * ========================================================================= */
+
+static void resetAsyncJobSlot(AsyncJobRecord &job, bool bumpGen) {
+    job.status = AsyncJobStatus::FREE;
+    if (bumpGen) {
+        job.gen = nextGen(job.gen);
+    }
+    job.cancel_requested = false;
+    job.polled_cancelled = false;
+    job.sema_index = 0;
+    job.cancel_seq = 0;
+    job.src_bytes.clear();
+    job.unit_name.clear();
+    job.env = CompileEnvSnapshot{};
+    job.result = CompiledObjectResult{};
+}
+
+static void asyncWorkerLoop() {
+    for (;;) {
+        uint32_t idx = 0;
+        std::string srcBytes;
+        std::string unitName;
+        bool isBitcode = false;
+        int optLevel = 2;
+        CompileEnvSnapshot env;
+
+        {
+            std::unique_lock<std::mutex> lk(g_async_mutex);
+            g_async_cv.wait(lk, [] {
+                return g_async_shutdown || !g_async_queue.empty();
+            });
+            if (g_async_shutdown) {
+                return;
+            }
+            idx = g_async_queue.front();
+            g_async_queue.pop_front();
+
+            AsyncJobRecord &job = g_async_jobs[idx];
+            if (job.status != AsyncJobStatus::QUEUED) {
+                continue;
+            }
+            if (job.cancel_requested) {
+                job.status = AsyncJobStatus::CANCELLED;
+                job.cancel_seq = ++g_async_cancel_seq;
+                job.sema_index = 0;
+                job.src_bytes.clear();
+                job.env = CompileEnvSnapshot{};
+                job.result = CompiledObjectResult{};
+                continue;
+            }
+            job.status = AsyncJobStatus::COMPILING;
+            srcBytes = std::move(job.src_bytes);
+            unitName = job.unit_name;
+            isBitcode = job.is_bitcode;
+            optLevel = job.opt_level;
+            env = std::move(job.env);
+            job.env = CompileEnvSnapshot{};
+        }
+
+        CompiledObjectResult res;
+        if (g_llvm_poisoned.load(std::memory_order_acquire)) {
+            res.ok = false;
+            res.error_code = PrimErrUnsupported;
+            res.error_msg = "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM";
+        } else {
+            try {
+                res = compilePayloadToObject(srcBytes, isBitcode, unitName, optLevel, env);
+            } catch (const LLVMFatalErrorException &ex) {
+                g_llvm_poisoned.store(true, std::memory_order_release);
+                g_enabled.store(false, std::memory_order_release);
+                res.ok = false;
+                res.error_code = PrimErrGenericFailure;
+                res.error_msg = (ex.what() && *ex.what())
+                    ? ex.what()
+                    : "LLVM fatal error on async worker thread (plugin poisoned)";
+            } catch (const std::bad_alloc &) {
+                res.ok = false;
+                res.error_code = PrimErrNoMemory;
+                res.error_msg = "out of memory (std::bad_alloc) on async worker thread";
+            } catch (const std::exception &ex) {
+                res.ok = false;
+                res.error_code = PrimErrGenericFailure;
+                res.error_msg = (ex.what() && *ex.what())
+                    ? ex.what()
+                    : "C++ exception on async worker thread";
+            } catch (...) {
+                res.ok = false;
+                res.error_code = PrimErrGenericFailure;
+                res.error_msg = "unhandled C++ exception on async worker thread";
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(g_async_mutex);
+            AsyncJobRecord &job = g_async_jobs[idx];
+            if (g_async_shutdown || job.polled_cancelled) {
+                /* Already shut down or caller already observed -2; discard & free slot. */
+                resetAsyncJobSlot(job, /*bumpGen=*/false);
+            } else if (job.cancel_requested) {
+                /* Cancelled while compiling: discard compiled object immediately so
+                 * zero bytes are retained, and allow pollAsync to observe -2 (or be
+                 * automatically recycled if never polled). Never signal a cancelled job. */
+                job.status = AsyncJobStatus::CANCELLED;
+                job.cancel_seq = ++g_async_cancel_seq;
+                job.sema_index = 0;
+                job.src_bytes.clear();
+                job.env = CompileEnvSnapshot{};
+                job.result = CompiledObjectResult{};
+            } else {
+                job.result = std::move(res);
+                job.status = job.result.ok ? AsyncJobStatus::READY : AsyncJobStatus::FAILED;
+                job.env = CompileEnvSnapshot{};
+                if (!g_async_shutdown
+                 && !job.cancel_requested
+                 && !job.polled_cancelled
+                 && job.sema_index > 0
+                 && !g_async_exiting.load(std::memory_order_acquire)
+                 && interpreterProxy
+                 && interpreterProxy->signalSemaphoreWithIndex) {
+                    /* Signal while holding g_async_mutex so primitiveCancelAsync cannot
+                     * race to unregister/reuse the semaphore index before signaling. */
+                    interpreterProxy->signalSemaphoreWithIndex(job.sema_index);
+                }
+            }
+        }
+    }
+}
+
+static void *asyncWorkerThreadMain(void * /*arg*/) {
+    /* Block asynchronous signals (VM heartbeat / IO) on the LLVM compiler
+     * thread while keeping synchronous fault signals unmasked. */
+    sigset_t mask;
+    sigfillset(&mask);
+    sigdelset(&mask, SIGSEGV);
+    sigdelset(&mask, SIGBUS);
+    sigdelset(&mask, SIGFPE);
+    sigdelset(&mask, SIGILL);
+    sigdelset(&mask, SIGABRT);
+    sigdelset(&mask, SIGTRAP);
+    (void)pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+
+    asyncWorkerLoop();
+    return nullptr;
+}
+
+static void shutdownAsyncWorker(bool permanent) {
+    if (permanent) {
+        g_async_exiting.store(true, std::memory_order_release);
+    }
+    bool haveWorker = false;
+    pthread_t workerToJoin{};
+    {
+        std::lock_guard<std::mutex> lk(g_async_mutex);
+        g_async_shutdown = true;
+        g_async_queue.clear();
+        for (AsyncJobRecord &job : g_async_jobs) {
+            if (job.status == AsyncJobStatus::COMPILING) {
+                job.cancel_requested = true;
+                job.polled_cancelled = true;
+                job.sema_index = 0;
+            } else if (job.status != AsyncJobStatus::FREE) {
+                resetAsyncJobSlot(job, /*bumpGen=*/true);
+            }
+        }
+        if (g_async_worker_started) {
+            workerToJoin = g_async_worker;
+            haveWorker = true;
+            g_async_worker_started = false;
+        }
+    }
+    g_async_cv.notify_all();
+
+    if (haveWorker) {
+        if (!pthread_equal(pthread_self(), workerToJoin)) {
+            (void)pthread_join(workerToJoin, nullptr);
+        } else {
+            (void)pthread_detach(workerToJoin);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_async_mutex);
+        g_async_queue.clear();
+        for (AsyncJobRecord &job : g_async_jobs) {
+            resetAsyncJobSlot(job, /*bumpGen=*/true);
+        }
+        g_async_shutdown = permanent;
+    }
 }
 
 } // anonymous namespace
 
+
+/* =========================================================================
+ * GDB JIT Interface Symbols (Exported from Plugin Object)
+ * =========================================================================
+ * Defined directly in LLVMOrcPlugin.cpp.o (rather than relying on
+ * JITLoaderGDB.cpp.o in libLLVMOrcTargetProcess.a) so -Wl,--exclude-libs,ALL
+ * cannot hide __jit_debug_descriptor / __jit_debug_register_code from GDB or
+ * dlsym, while llvm_orc_registerJITLoaderGDBAllocAction remains hidden. */
+
+ORC_EXPORT(struct jit_descriptor) __jit_debug_descriptor = {
+    1, JIT_NOACTION, nullptr, nullptr
+};
+
+ORC_EXPORT(void) __attribute__((noinline))
+__jit_debug_register_code(void) {
+    asm volatile("" ::: "memory");
+}
+
+extern "C" llvm::orc::shared::CWrapperFunctionBuffer
+llvm_orc_registerJITLoaderGDBAllocAction(const char *ArgData, size_t ArgSize) {
+    using namespace llvm::orc::shared;
+    return WrapperFunction<SPSError(SPSExecutorAddrRange, bool)>::handle(
+               ArgData, ArgSize,
+               [](llvm::orc::ExecutorAddrRange DebugObjRange,
+                  bool AutoRegisterCode) -> llvm::Error {
+                   static std::mutex s_gdb_mutex;
+                   auto *entry = new jit_code_entry;
+                   entry->symfile_addr = DebugObjRange.Start.toPtr<const char *>();
+                   entry->symfile_size = DebugObjRange.size();
+                   entry->prev_entry = nullptr;
+                   {
+                       std::lock_guard<std::mutex> lk(s_gdb_mutex);
+                       entry->next_entry = __jit_debug_descriptor.first_entry;
+                       if (__jit_debug_descriptor.first_entry) {
+                           __jit_debug_descriptor.first_entry->prev_entry = entry;
+                       }
+                       __jit_debug_descriptor.first_entry = entry;
+                       __jit_debug_descriptor.relevant_entry = entry;
+                       __jit_debug_descriptor.action_flag = JIT_REGISTER_FN;
+                       if (AutoRegisterCode) {
+                           __jit_debug_register_code();
+                       }
+                   }
+                   return llvm::Error::success();
+               })
+        .release();
+}
 
 /* =========================================================================
  * Pharo VM Plugin Lifecycle Entry Points
@@ -1512,6 +2831,7 @@ initialiseModule(void) {
     try {
         g_last_error.clear();
         g_vm_iface = nullptr;
+        g_vm_abi_version = 0U;
         std::memset(&g_layout, 0, sizeof(g_layout));
 
         /* Dynamic lookup so plugin has zero hard link dependency on libPharoVMCore
@@ -1523,21 +2843,28 @@ initialiseModule(void) {
             return 0;
         }
 
+        uint32_t negotiatedAbi = LLVMIR_ORC_ABI_VERSION;
         const LLVMIRVMOrcInterface *iface = getIface(LLVMIR_ORC_ABI_VERSION);
-        if (!iface || iface->abi_version != LLVMIR_ORC_ABI_VERSION) {
+        if (!iface) {
+            negotiatedAbi = LLVMIR_ORC_ABI_VERSION_V1;
+            iface = getIface(LLVMIR_ORC_ABI_VERSION_V1);
+        }
+        if (!iface || iface->abi_version != negotiatedAbi) {
             g_last_error = "llvmir_orc_vm_interface ABI version mismatch";
             return 0;
         }
 
         LLVMIRVMLayoutInfo layout = {};
         iface->get_layout(&layout);
-        if (layout.abi_version != LLVMIR_ORC_ABI_VERSION || layout.has_aot == 0U) {
+        if (layout.abi_version != negotiatedAbi || layout.has_aot == 0U) {
             g_last_error = "VM AOT layout unavailable or ABI mismatch";
             return 0;
         }
 
         g_vm_iface = iface;
+        g_vm_abi_version = negotiatedAbi;
         g_layout = layout;
+        g_async_exiting.store(false, std::memory_order_release);
 
         if (!g_fatal_handler_installed) {
             llvm::install_fatal_error_handler(orcFatalErrorHandler, nullptr);
@@ -1576,9 +2903,52 @@ initialiseModule(void) {
         }
 
         const char *env = std::getenv("PHARO_LLVM_ORC");
-        g_enabled = (env != nullptr && std::strcmp(env, "1") == 0);
+        g_enabled.store(env != nullptr && std::strcmp(env, "1") == 0,
+                        std::memory_order_release);
         g_verify_each = false;
         g_dump_obj = false;
+
+        const char *perfEnv = std::getenv("PHARO_LLVM_ORC_PERF");
+        g_enable_perf.store(perfEnv != nullptr && std::strcmp(perfEnv, "1") == 0,
+                            std::memory_order_relaxed);
+        const char *gdbEnv = std::getenv("PHARO_LLVM_ORC_GDB");
+        g_enable_gdb.store(gdbEnv != nullptr && std::strcmp(gdbEnv, "1") == 0,
+                           std::memory_order_relaxed);
+
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mutex);
+            g_cache_enabled = false;
+            g_cache_dir.clear();
+            g_cache_max_bytes = kDefaultCacheMaxBytes;
+            g_cache_hits = 0;
+            g_cache_misses = 0;
+            g_cache_stores = 0;
+
+            const char *maxMbEnv = std::getenv("PHARO_LLVM_ORC_CACHE_MAX_MB");
+            if (maxMbEnv && *maxMbEnv) {
+                char *endPtr = nullptr;
+                long long mb = std::strtoll(maxMbEnv, &endPtr, 10);
+                if (endPtr != maxMbEnv && *endPtr == '\0' && mb >= 1LL) {
+                    uint64_t cappedMb = static_cast<uint64_t>(std::min<long long>(mb, 1048576LL));
+                    g_cache_max_bytes = cappedMb * 1024ULL * 1024ULL;
+                }
+            }
+
+            const char *cacheDirEnv = std::getenv("PHARO_LLVM_ORC_CACHE_DIR");
+            if (!isCacheDirDisabledToken(cacheDirEnv)) {
+                std::string dir(cacheDirEnv);
+                while (dir.size() > 1 && dir.back() == '/') {
+                    dir.pop_back();
+                }
+                std::string mkErr;
+                if (ensureDirRecursive(dir, mkErr)) {
+                    g_cache_dir = std::move(dir);
+                    g_cache_enabled = true;
+                } else {
+                    g_last_error = mkErr;
+                }
+            }
+        }
 
         return 1;
     } catch (const std::exception &ex) {
@@ -1597,12 +2967,16 @@ initialiseModule(void) {
         g_fatal_handler_installed = false;
     }
     g_vm_iface = nullptr;
+    g_vm_abi_version = 0U;
     return 0;
 }
 
 ORC_EXPORT(sqInt)
 shutdownModule(void) {
     try {
+        /* Join background compiler thread first before touching g_units / g_jit. */
+        shutdownAsyncWorker(false);
+
         if (g_vm_iface) {
             for (UnitRecord &u : g_units) {
                 if (u.in_use && !u.retired) {
@@ -1622,7 +2996,7 @@ shutdownModule(void) {
                 break;
             }
         }
-        if (!anyPending && !g_llvm_poisoned) {
+        if (!anyPending && !g_llvm_poisoned.load(std::memory_order_acquire)) {
             g_jit.reset();
             g_jtmb.reset();
             g_units.clear();
@@ -1630,7 +3004,7 @@ shutdownModule(void) {
         }
         g_slot_handles.clear();
         g_raw_slot_to_entry.clear();
-        g_enabled = false;
+        g_enabled.store(false, std::memory_order_release);
     } catch (const std::exception &ex) {
         try {
             g_last_error = (ex.what() && *ex.what()) ? ex.what() : "exception in shutdownModule";
@@ -1647,6 +3021,7 @@ shutdownModule(void) {
         g_fatal_handler_installed = false;
     }
     g_vm_iface = nullptr;
+    g_vm_abi_version = 0U;
     return 1;
 }
 
@@ -1670,9 +3045,12 @@ primitiveInfo(void) {
             return failWith(PrimErrNoMemory, "VM object allocation failed");
         }
         interpreterProxy->storePointerofObjectwithValue(
-            0, arr, interpreterProxy->integerObjectOf(LLVMIR_ORC_ABI_VERSION));
+            0, arr, interpreterProxy->integerObjectOf(
+                static_cast<sqInt>(g_vm_abi_version ? g_vm_abi_version : LLVMIR_ORC_ABI_VERSION)));
         interpreterProxy->storePointerofObjectwithValue(
-            5, arr, g_enabled ? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+            5, arr, g_enabled.load(std::memory_order_acquire)
+                        ? interpreterProxy->trueObject()
+                        : interpreterProxy->falseObject());
 
         interpreterProxy->pushRemappableOop(arr);
         sqInt llvmVer = makeByteString(LLVMORC_LLVM_VERSION, std::strlen(LLVMORC_LLVM_VERSION));
@@ -1827,12 +3205,12 @@ primitiveEnable(void) {
             return failWith(PrimErrBadArgument, "primitiveEnable expects a Boolean");
         }
         bool wantEnable = (arg == interpreterProxy->trueObject());
-        if (wantEnable && g_llvm_poisoned) {
+        if (wantEnable && g_llvm_poisoned.load(std::memory_order_acquire)) {
             return failWith(PrimErrUnsupported,
                             "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM");
         }
-        g_enabled = wantEnable;
-        return interpreterProxy->methodReturnBool(g_enabled ? 1 : 0);
+        g_enabled.store(wantEnable, std::memory_order_release);
+        return interpreterProxy->methodReturnBool(wantEnable ? 1 : 0);
     });
 }
 ORC_ACCESSOR_DEPTH(primitiveEnable);
@@ -1883,7 +3261,7 @@ primitiveRegister(void) {
         if (!g_vm_iface) {
             return failWith(PrimErrUnsupported, "VM ORC interface not available");
         }
-        if (!g_enabled) {
+        if (!g_enabled.load(std::memory_order_acquire)) {
             return failWith(PrimErrNoModification,
                             "LLVMOrcPlugin disabled (call primitiveEnable: true or set PHARO_LLVM_ORC=1)");
         }
@@ -1949,10 +3327,30 @@ primitiveRegister(void) {
             return failWith(PrimErrBadArgument, buf);
         }
 
+        uint32_t regFlags = static_cast<uint32_t>(flagsVal);
+        if (unit.is_speculative) {
+            if (g_vm_abi_version < 2U) {
+                return failWith(PrimErrUnsupported,
+                                "speculative ORC units require VM ORC ABI >= 2");
+            }
+            uint64_t curEpoch = g_vm_iface->get_aot_epoch();
+            if (unit.spec_epoch != curEpoch) {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "speculative unit epoch stale (compiled at %llu, current %llu)",
+                              static_cast<unsigned long long>(unit.spec_epoch),
+                              static_cast<unsigned long long>(curEpoch));
+                return failWith(PrimErrNoModification, buf);
+            }
+            regFlags |= LLVMIR_AOT_FLAG_SPECULATIVE;
+        } else {
+            regFlags &= ~static_cast<uint32_t>(LLVMIR_AOT_FLAG_SPECULATIVE);
+        }
+
         int32_t displacedSlot = -1;
         int32_t rawSlot = g_vm_iface->register_entry(
             static_cast<uintptr_t>(methodOop),
-            static_cast<uint32_t>(flagsVal),
+            regFlags,
             entry.fn_ptr,
             entry.e0_ptr,
             unit.unit_id,
@@ -2403,6 +3801,42 @@ primitiveSetOption(void) {
             return failWith(PrimErrBadArgument, "option key must be a String");
         }
 
+        if (key == "cacheDir") {
+            if (valOop == interpreterProxy->falseObject()
+             || valOop == interpreterProxy->nilObject()) {
+                std::lock_guard<std::mutex> lk(g_cache_mutex);
+                g_cache_enabled = false;
+                g_cache_dir.clear();
+                g_last_error.clear();
+                return interpreterProxy->methodReturnBool(1);
+            }
+            std::string dir;
+            if (!extractBytes(valOop, dir)) {
+                return failWith(PrimErrBadArgument, "cacheDir value must be a String");
+            }
+            if (dir.empty()) {
+                std::lock_guard<std::mutex> lk(g_cache_mutex);
+                g_cache_enabled = false;
+                g_cache_dir.clear();
+                g_last_error.clear();
+                return interpreterProxy->methodReturnBool(1);
+            }
+            while (dir.size() > 1 && dir.back() == '/') {
+                dir.pop_back();
+            }
+            std::string mkErr;
+            if (!ensureDirRecursive(dir, mkErr)) {
+                return failWith(PrimErrGenericFailure, mkErr);
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_cache_mutex);
+                g_cache_dir = std::move(dir);
+                g_cache_enabled = true;
+            }
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+
         int64_t val = 0;
         if (valOop == interpreterProxy->trueObject()) {
             val = 1;
@@ -2433,8 +3867,730 @@ primitiveSetOption(void) {
             g_last_error.clear();
             return interpreterProxy->methodReturnBool(1);
         }
+        if (key == "cacheMaxMB") {
+            if (!interpreterProxy->isIntegerObject(valOop) || val < 1) {
+                return failWith(PrimErrBadArgument, "cacheMaxMB must be a SmallInteger >= 1");
+            }
+            uint64_t cappedMb = static_cast<uint64_t>(std::min<int64_t>(val, 1048576LL));
+            {
+                std::lock_guard<std::mutex> lk(g_cache_mutex);
+                g_cache_max_bytes = cappedMb * 1024ULL * 1024ULL;
+            }
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+        if (key == "perf") {
+            if (g_jit != nullptr) {
+                return failWith(PrimErrNoModification,
+                                "option 'perf' must be set before first JIT compilation");
+            }
+            g_enable_perf.store(val != 0, std::memory_order_relaxed);
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+        if (key == "gdb") {
+            if (g_jit != nullptr) {
+                return failWith(PrimErrNoModification,
+                                "option 'gdb' must be set before first JIT compilation");
+            }
+            g_enable_gdb.store(val != 0, std::memory_order_relaxed);
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
 
         return failWith(PrimErrBadArgument, "unknown option: " + key);
     });
 }
 ORC_ACCESSOR_DEPTH(primitiveSetOption);
+
+/* 15. primitiveCompileAsync (4 args: irString, nameString, optLevel, semaIndex) -> jobHandle */
+ORC_EXPORT(sqInt)
+primitiveCompileAsync(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        tryReclaimRetired();
+
+        if (interpreterProxy->methodArgumentCount() != 4) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_enabled.load(std::memory_order_acquire)) {
+            return failWith(PrimErrNoModification,
+                            "LLVMOrcPlugin disabled (call primitiveEnable: true or set PHARO_LLVM_ORC=1)");
+        }
+        if (g_llvm_poisoned.load(std::memory_order_acquire)) {
+            return failWith(PrimErrUnsupported,
+                            "LLVMOrcPlugin is poisoned after an LLVM fatal error; restart the VM");
+        }
+
+        sqInt irOop   = interpreterProxy->stackValue(3);
+        sqInt nameOop = interpreterProxy->stackValue(2);
+        sqInt optOop  = interpreterProxy->stackValue(1);
+        sqInt semaOop = interpreterProxy->stackValue(0);
+
+        std::string srcBytes, unitName;
+        if (!extractBytes(irOop, srcBytes) || !extractBytes(nameOop, unitName)) {
+            return failWith(PrimErrBadArgument, "source and name must be byte objects");
+        }
+        if (!interpreterProxy->isIntegerObject(optOop)) {
+            return failWith(PrimErrBadArgument, "optLevel must be a SmallInteger (0..3)");
+        }
+        sqInt optLevel = interpreterProxy->integerValueOf(optOop);
+        if (optLevel < 0 || optLevel > 3) {
+            return failWith(PrimErrBadArgument, "optLevel must be in range 0..3");
+        }
+        if (!interpreterProxy->isIntegerObject(semaOop)) {
+            return failWith(PrimErrBadArgument, "semaIndex must be a non-negative SmallInteger");
+        }
+        sqInt semaIndex = interpreterProxy->integerValueOf(semaOop);
+        if (semaIndex < 0) {
+            return failWith(PrimErrBadArgument, "semaIndex must be >= 0");
+        }
+        if (unitName.empty()) {
+            unitName = "orc_unit";
+        }
+
+        if (!ensureJIT()) {
+            return failWithCurrent(PrimErrGenericFailure);
+        }
+
+        CompileEnvSnapshot env = captureCompileEnv();
+
+        int64_t handle = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_async_mutex);
+            if (g_async_shutdown || g_async_exiting.load(std::memory_order_acquire)) {
+                return failWith(PrimErrNoModification, "LLVMOrcPlugin async worker is shutting down");
+            }
+
+            /* Prefer a FREE slot; if all 64 slots are non-FREE, recycle the oldest
+             * unpolled CANCELLED slot (which holds zero payload bytes). */
+            uint32_t slotIdx = static_cast<uint32_t>(kMaxAsyncJobs);
+            uint32_t oldestCancelledIdx = static_cast<uint32_t>(kMaxAsyncJobs);
+            uint64_t oldestCancelledSeq = UINT64_MAX;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(kMaxAsyncJobs); i++) {
+                if (g_async_jobs[i].status == AsyncJobStatus::FREE) {
+                    slotIdx = i;
+                    break;
+                }
+                if (g_async_jobs[i].status == AsyncJobStatus::CANCELLED
+                 && g_async_jobs[i].cancel_seq < oldestCancelledSeq) {
+                    oldestCancelledSeq = g_async_jobs[i].cancel_seq;
+                    oldestCancelledIdx = i;
+                }
+            }
+            if (slotIdx == kMaxAsyncJobs) {
+                if (oldestCancelledIdx != kMaxAsyncJobs) {
+                    slotIdx = oldestCancelledIdx;
+                } else {
+                    return failWith(PrimErrLimitExceeded,
+                                    "async compile queue full (max 64 live jobs)");
+                }
+            }
+
+            if (!g_async_worker_started) {
+                g_async_shutdown = false;
+                std::call_once(g_async_atexit_once, [] {
+                    std::atexit(orcAtExitStopAsyncWorker);
+                });
+                pthread_attr_t attr;
+                int attrRc = pthread_attr_init(&attr);
+                if (attrRc != 0) {
+                    return failWith(PrimErrNoMemory,
+                                    std::string("pthread_attr_init failed: ") + std::strerror(attrRc));
+                }
+                size_t stackSize = 8U * 1024U * 1024U;
+#ifdef PTHREAD_STACK_MIN
+                long sysMinStack = static_cast<long>(PTHREAD_STACK_MIN);
+                if (sysMinStack > 0) {
+                    stackSize = std::max<size_t>(stackSize, static_cast<size_t>(sysMinStack));
+                }
+#endif
+                int stackRc = pthread_attr_setstacksize(&attr, stackSize);
+                if (stackRc != 0) {
+                    pthread_attr_destroy(&attr);
+                    return failWith(PrimErrGenericFailure,
+                                    std::string("pthread_attr_setstacksize failed: ") + std::strerror(stackRc));
+                }
+                int createRc = pthread_create(&g_async_worker, &attr, asyncWorkerThreadMain, nullptr);
+                pthread_attr_destroy(&attr);
+                if (createRc != 0) {
+                    return failWith(PrimErrNoMemory,
+                                    std::string("pthread_create failed: ") + std::strerror(createRc));
+                }
+                g_async_worker_started = true;
+            }
+
+            AsyncJobRecord &job = g_async_jobs[slotIdx];
+            job.status = AsyncJobStatus::QUEUED;
+            job.gen = nextGen(job.gen);
+            job.cancel_requested = false;
+            job.polled_cancelled = false;
+            job.is_bitcode = false;
+            job.opt_level = static_cast<int>(optLevel);
+            job.sema_index = semaIndex;
+            job.cancel_seq = 0;
+            job.src_bytes = std::move(srcBytes);
+            job.unit_name = std::move(unitName);
+            job.env = std::move(env);
+            job.result = CompiledObjectResult{};
+
+            g_async_queue.push_back(slotIdx);
+            handle = packHandle(g_session_id, job.gen, slotIdx, HANDLE_JOB);
+        }
+
+        g_async_cv.notify_one();
+        g_last_error.clear();
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(handle));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveCompileAsync);
+
+/* 16. primitivePollAsync (1 arg: jobHandle) ->
+ *     #(statusCode unitHandleOrNil errorStringOrNil cacheHitBool) */
+ORC_EXPORT(sqInt)
+primitivePollAsync(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        tryReclaimRetired();
+
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        sqInt hOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(hOop)) {
+            return failWith(PrimErrBadArgument, "jobHandle must be a SmallInteger");
+        }
+
+        uint32_t jobIdx = 0;
+        uint16_t jobGen = 0;
+        if (!unpackHandle(static_cast<int64_t>(interpreterProxy->integerValueOf(hOop)),
+                          HANDLE_JOB, jobIdx, jobGen)) {
+            return failWithCurrent(PrimErrBadArgument);
+        }
+        if (jobIdx >= kMaxAsyncJobs) {
+            return failWith(PrimErrBadArgument, "job handle index out of range");
+        }
+
+        int statusCode = 0;
+        std::string unitName;
+        CompiledObjectResult result;
+        bool cacheHit = false;
+        std::string errorMsg;
+
+        {
+            std::lock_guard<std::mutex> lk(g_async_mutex);
+            AsyncJobRecord &job = g_async_jobs[jobIdx];
+            if (job.status == AsyncJobStatus::FREE || job.gen != jobGen) {
+                return failWith(PrimErrBadArgument, "invalid or already consumed job handle");
+            }
+
+            switch (job.status) {
+                case AsyncJobStatus::QUEUED:
+                    if (job.cancel_requested) {
+                        statusCode = -2;
+                        resetAsyncJobSlot(job, /*bumpGen=*/true);
+                    } else {
+                        statusCode = 0;
+                    }
+                    break;
+
+                case AsyncJobStatus::COMPILING:
+                    if (job.cancel_requested) {
+                        statusCode = -2;
+                        job.polled_cancelled = true;
+                        job.sema_index = 0;
+                        job.gen = nextGen(job.gen);
+                    } else {
+                        statusCode = 0;
+                    }
+                    break;
+
+                case AsyncJobStatus::READY:
+                    statusCode = 1;
+                    unitName = std::move(job.unit_name);
+                    result = std::move(job.result);
+                    cacheHit = result.cache_hit;
+                    resetAsyncJobSlot(job, /*bumpGen=*/true);
+                    break;
+
+                case AsyncJobStatus::FAILED:
+                    statusCode = -1;
+                    errorMsg = std::move(job.result.error_msg);
+                    resetAsyncJobSlot(job, /*bumpGen=*/true);
+                    break;
+
+                case AsyncJobStatus::CANCELLED:
+                    statusCode = -2;
+                    resetAsyncJobSlot(job, /*bumpGen=*/true);
+                    break;
+
+                case AsyncJobStatus::FREE:
+                    return failWith(PrimErrBadArgument, "invalid job handle");
+            }
+        }
+
+        int64_t unitHandle = 0;
+        bool hasUnitHandle = false;
+        if (statusCode == 1) {
+            std::string matErr;
+            sqInt matErrCode = PrimErrGenericFailure;
+            if (materializeObjectUnit(unitName, result, unitHandle, matErr, matErrCode)) {
+                hasUnitHandle = true;
+                g_last_error.clear();
+            } else {
+                statusCode = -1;
+                errorMsg = std::move(matErr);
+                g_last_error = errorMsg;
+            }
+        } else if (statusCode == -1) {
+            g_last_error = errorMsg;
+        }
+
+        sqInt arr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 4);
+        if (!arr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        interpreterProxy->storePointerofObjectwithValue(
+            0, arr, interpreterProxy->integerObjectOf(static_cast<sqInt>(statusCode)));
+        interpreterProxy->storePointerofObjectwithValue(
+            1, arr, hasUnitHandle
+                        ? interpreterProxy->integerObjectOf(static_cast<sqInt>(unitHandle))
+                        : interpreterProxy->nilObject());
+        interpreterProxy->storePointerofObjectwithValue(
+            2, arr, interpreterProxy->nilObject());
+        interpreterProxy->storePointerofObjectwithValue(
+            3, arr, cacheHit ? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+
+        if (statusCode == -1) {
+            interpreterProxy->pushRemappableOop(arr);
+            sqInt errOop = makeByteString(errorMsg);
+            arr = interpreterProxy->popRemappableOop();
+            if (!errOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(2, arr, errOop);
+        }
+
+        return interpreterProxy->methodReturnValue(arr);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitivePollAsync);
+
+/* 17. primitiveCancelAsync (1 arg: jobHandle) -> Boolean */
+ORC_EXPORT(sqInt)
+primitiveCancelAsync(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        sqInt hOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(hOop)) {
+            return failWith(PrimErrBadArgument, "jobHandle must be a SmallInteger");
+        }
+
+        uint32_t jobIdx = 0;
+        uint16_t jobGen = 0;
+        if (!unpackHandle(static_cast<int64_t>(interpreterProxy->integerValueOf(hOop)),
+                          HANDLE_JOB, jobIdx, jobGen)) {
+            return interpreterProxy->methodReturnBool(0);
+        }
+        if (jobIdx >= kMaxAsyncJobs) {
+            return interpreterProxy->methodReturnBool(0);
+        }
+
+        bool cancelled = false;
+        {
+            std::lock_guard<std::mutex> lk(g_async_mutex);
+            AsyncJobRecord &job = g_async_jobs[jobIdx];
+            if (job.status != AsyncJobStatus::FREE
+             && job.status != AsyncJobStatus::CANCELLED
+             && !job.cancel_requested
+             && job.gen == jobGen) {
+                switch (job.status) {
+                    case AsyncJobStatus::QUEUED:
+                        g_async_queue.erase(
+                            std::remove(g_async_queue.begin(), g_async_queue.end(), jobIdx),
+                            g_async_queue.end());
+                        job.status = AsyncJobStatus::CANCELLED;
+                        job.cancel_requested = true;
+                        job.cancel_seq = ++g_async_cancel_seq;
+                        job.sema_index = 0;
+                        job.src_bytes.clear();
+                        job.env = CompileEnvSnapshot{};
+                        job.result = CompiledObjectResult{};
+                        cancelled = true;
+                        break;
+
+                    case AsyncJobStatus::COMPILING:
+                        /* Worker thread will discard result on completion and never signal. */
+                        job.cancel_requested = true;
+                        job.sema_index = 0;
+                        cancelled = true;
+                        break;
+
+                    case AsyncJobStatus::READY:
+                    case AsyncJobStatus::FAILED:
+                        job.status = AsyncJobStatus::CANCELLED;
+                        job.cancel_requested = true;
+                        job.cancel_seq = ++g_async_cancel_seq;
+                        job.sema_index = 0;
+                        job.src_bytes.clear();
+                        job.env = CompileEnvSnapshot{};
+                        job.result = CompiledObjectResult{};
+                        cancelled = true;
+                        break;
+
+                    case AsyncJobStatus::CANCELLED:
+                    case AsyncJobStatus::FREE:
+                        break;
+                }
+            }
+        }
+
+        return interpreterProxy->methodReturnBool(cancelled ? 1 : 0);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveCancelAsync);
+
+/* 18. primitiveCacheStats (0 args) ->
+ *     #(enabledBool cacheDirString hits misses stores bytesOnDisk entryCount) */
+ORC_EXPORT(sqInt)
+primitiveCacheStats(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+
+        bool enabled = false;
+        std::string dir;
+        uint64_t hits = 0, misses = 0, stores = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mutex);
+            enabled = g_cache_enabled && !g_cache_dir.empty();
+            dir = g_cache_dir;
+            hits = g_cache_hits;
+            misses = g_cache_misses;
+            stores = g_cache_stores;
+        }
+
+        uint64_t bytesOnDisk = 0, entryCount = 0;
+        if (enabled) {
+            scanCacheDirStats(dir, bytesOnDisk, entryCount);
+        }
+
+        sqInt arr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 7);
+        if (!arr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        interpreterProxy->storePointerofObjectwithValue(
+            0, arr, enabled ? interpreterProxy->trueObject() : interpreterProxy->falseObject());
+
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt dirOop = makeByteString(dir);
+        arr = interpreterProxy->popRemappableOop();
+        if (!dirOop) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(1, arr, dirOop);
+
+        const uint64_t nums[5] = { hits, misses, stores, bytesOnDisk, entryCount };
+        for (sqInt i = 0; i < 5; i++) {
+            interpreterProxy->pushRemappableOop(arr);
+            sqInt v = makeUInt64(nums[i]);
+            arr = interpreterProxy->popRemappableOop();
+            if (!v) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(2 + i, arr, v);
+        }
+
+        return interpreterProxy->methodReturnValue(arr);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveCacheStats);
+
+/* 19. primitiveClearCache (0 args) -> SmallInteger (count of .orcobj files removed) */
+ORC_EXPORT(sqInt)
+primitiveClearCache(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+
+        std::string dir;
+        {
+            std::lock_guard<std::mutex> lk(g_cache_mutex);
+            dir = g_cache_dir;
+        }
+
+        uint64_t removed = clearCacheDirFiles(dir);
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(removed));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveClearCache);
+
+/* 20. primitiveHotMethods (2 args: maxCount, minScore) ->
+ *     Array of #(headerOop hash bcLen hotScore osrCount numPicSites monoPicSites polyPicSites litHash) */
+ORC_EXPORT(sqInt)
+primitiveHotMethods(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 2) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->get_hot_methods) {
+            return failWith(PrimErrUnsupported,
+                            "VM ORC telemetry requires ABI v2 (get_hot_methods unavailable)");
+        }
+
+        sqInt maxCountOop = interpreterProxy->stackValue(1);
+        sqInt minScoreOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(maxCountOop)
+         || !interpreterProxy->isIntegerObject(minScoreOop)) {
+            return failWith(PrimErrBadArgument, "maxCount and minScore must be SmallIntegers");
+        }
+        sqInt rawMaxCount = interpreterProxy->integerValueOf(maxCountOop);
+        sqInt rawMinScore = interpreterProxy->integerValueOf(minScoreOop);
+        if (rawMaxCount < 0 || rawMinScore < 0) {
+            return failWith(PrimErrBadArgument, "maxCount and minScore must be non-negative");
+        }
+
+        static constexpr uint32_t kMaxHotMethodsCap = 2048U;
+        uint32_t maxCount = (static_cast<uint64_t>(rawMaxCount) > kMaxHotMethodsCap)
+            ? kMaxHotMethodsCap
+            : static_cast<uint32_t>(rawMaxCount);
+        uint32_t minScore = (static_cast<uint64_t>(rawMinScore) > 0xFFFFFFFFULL)
+            ? 0xFFFFFFFFU
+            : static_cast<uint32_t>(rawMinScore);
+
+        std::vector<LLVMIRHotMethodRecord> records;
+        uint32_t count = 0U;
+        if (maxCount > 0U) {
+            records.resize(maxCount);
+            count = g_vm_iface->get_hot_methods(records.data(), maxCount, minScore);
+            if (count > maxCount) {
+                count = maxCount;
+            }
+        }
+
+        sqInt outer = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), static_cast<sqInt>(count));
+        if (!outer) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        for (uint32_t i = 0U; i < count; i++) {
+            const LLVMIRHotMethodRecord &rec = records[i];
+
+            interpreterProxy->pushRemappableOop(outer);
+            sqInt row = interpreterProxy->instantiateClassindexableSize(
+                interpreterProxy->classArray(), 9);
+            outer = interpreterProxy->popRemappableOop();
+            if (!row) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt hdrOop = makeUInt64(rec.header_oop);
+            row = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!hdrOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(0, row, hdrOop);
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt hashOop = makeUInt64(rec.hash);
+            row = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!hashOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(1, row, hashOop);
+
+            interpreterProxy->storePointerofObjectwithValue(
+                2, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(rec.bc_len)));
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt scoreOop = makeUInt64(rec.hot_score);
+            row = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!scoreOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(3, row, scoreOop);
+
+            interpreterProxy->storePointerofObjectwithValue(
+                4, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(rec.osr_count)));
+            interpreterProxy->storePointerofObjectwithValue(
+                5, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(rec.num_pic_sites)));
+            interpreterProxy->storePointerofObjectwithValue(
+                6, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(rec.mono_pic_sites)));
+            interpreterProxy->storePointerofObjectwithValue(
+                7, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(rec.poly_pic_sites)));
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt litHashOop = makeUInt64(rec.lit_hash);
+            row = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!litHashOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(8, row, litHashOop);
+
+            interpreterProxy->storePointerofObjectwithValue(
+                static_cast<sqInt>(i), outer, row);
+        }
+
+        return interpreterProxy->methodReturnValue(outer);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveHotMethods);
+
+/* 21. primitivePicProfileFor (1 arg: compiledMethodOop) ->
+ *     #(aotEpoch #( #(bcOff nargs state rcvrClassIdx calleeHeaderOop calleeHash calleeBcLen calleePrimIdx calleeLitHash) ... )) */
+ORC_EXPORT(sqInt)
+primitivePicProfileFor(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->get_pic_profile) {
+            return failWith(PrimErrUnsupported,
+                            "VM ORC telemetry requires ABI v2 (get_pic_profile unavailable)");
+        }
+
+        sqInt methodOop = interpreterProxy->stackValue(0);
+        uintptr_t rawMethod = interpreterProxy->isImmediate(methodOop)
+            ? static_cast<uintptr_t>(0)
+            : static_cast<uintptr_t>(methodOop);
+
+        static constexpr uint32_t kMaxPicSites = 256U;
+        std::vector<LLVMIRPicSiteProfile> sites(kMaxPicSites);
+        uint64_t aotEpoch = 0ULL;
+        uint32_t count = g_vm_iface->get_pic_profile(
+            rawMethod, sites.data(), kMaxPicSites, &aotEpoch);
+        if (count > kMaxPicSites) {
+            count = kMaxPicSites;
+        }
+
+        sqInt outer = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), 2);
+        if (!outer) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+
+        interpreterProxy->pushRemappableOop(outer);
+        sqInt epochOop = makeUInt64(aotEpoch);
+        outer = interpreterProxy->popRemappableOop();
+        if (!epochOop) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(0, outer, epochOop);
+
+        interpreterProxy->pushRemappableOop(outer);
+        sqInt sitesArr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), static_cast<sqInt>(count));
+        outer = interpreterProxy->popRemappableOop();
+        if (!sitesArr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(1, outer, sitesArr);
+
+        for (uint32_t i = 0U; i < count; i++) {
+            const LLVMIRPicSiteProfile &s = sites[i];
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(sitesArr);
+            sqInt row = interpreterProxy->instantiateClassindexableSize(
+                interpreterProxy->classArray(), 9);
+            sitesArr = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!row) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+
+            interpreterProxy->storePointerofObjectwithValue(
+                0, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(s.bc_off)));
+            interpreterProxy->storePointerofObjectwithValue(
+                1, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(s.nargs)));
+            interpreterProxy->storePointerofObjectwithValue(
+                2, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(s.state)));
+            interpreterProxy->storePointerofObjectwithValue(
+                3, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(s.rcvr_class_idx)));
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(sitesArr);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt cHdrOop = makeUInt64(s.callee_header_oop);
+            row = interpreterProxy->popRemappableOop();
+            sitesArr = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!cHdrOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(4, row, cHdrOop);
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(sitesArr);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt cHashOop = makeUInt64(s.callee_hash);
+            row = interpreterProxy->popRemappableOop();
+            sitesArr = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!cHashOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(5, row, cHashOop);
+
+            interpreterProxy->storePointerofObjectwithValue(
+                6, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(s.callee_bc_len)));
+            interpreterProxy->storePointerofObjectwithValue(
+                7, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(s.callee_prim_idx)));
+
+            interpreterProxy->pushRemappableOop(outer);
+            interpreterProxy->pushRemappableOop(sitesArr);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt cLitHashOop = makeUInt64(s.callee_lit_hash);
+            row = interpreterProxy->popRemappableOop();
+            sitesArr = interpreterProxy->popRemappableOop();
+            outer = interpreterProxy->popRemappableOop();
+            if (!cLitHashOop) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(8, row, cLitHashOop);
+
+            interpreterProxy->storePointerofObjectwithValue(
+                static_cast<sqInt>(i), sitesArr, row);
+        }
+
+        return interpreterProxy->methodReturnValue(outer);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitivePicProfileFor);
+
+/* 22. primitiveResetTelemetry (0 args) -> true */
+ORC_EXPORT(sqInt)
+primitiveResetTelemetry(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->reset_telemetry) {
+            return failWith(PrimErrUnsupported,
+                            "VM ORC telemetry requires ABI v2 (reset_telemetry unavailable)");
+        }
+
+        g_vm_iface->reset_telemetry();
+        return interpreterProxy->methodReturnBool(1);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveResetTelemetry);
