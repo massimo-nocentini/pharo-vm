@@ -776,3 +776,49 @@ if(NOT WIN AND NOT EMSCRIPTEN)
     target_link_libraries(UnixOSProcessPlugin PRIVATE FilePlugin)
     target_link_libraries(UnixOSProcessPlugin PRIVATE SocketPlugin)
 endif()
+
+# MonocypherPlugin: modern cryptography (BLAKE2b, XChaCha20-Poly1305 AEAD, X25519,
+# Ed25519, SHA-512, Argon2i/d/id) in pure C99 (native shared plugin + Wasm builtin).
+option(FEATURE_PLUGIN_MONOCYPHER "Build MonocypherPlugin (Monocypher 4.0.2 crypto, C99, Wasm-compatible)" ON)
+if(FEATURE_PLUGIN_MONOCYPHER)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/monocypher.cmake)
+    add_vm_plugin(MonocypherPlugin FALSE FALSE)
+    target_link_libraries(MonocypherPlugin PRIVATE pharo_monocypher)
+    target_compile_definitions(MonocypherPlugin PRIVATE PHARO_MONOCYPHER_VERSION_STR="MonocypherPlugin ${PHARO_MONOCYPHER_VERSION}")
+    target_compile_options(MonocypherPlugin PRIVATE -O3 -g0)
+    set_target_properties(MonocypherPlugin PROPERTIES C_STANDARD 99)
+    if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+        target_link_options(MonocypherPlugin PRIVATE "LINKER:--exclude-libs,ALL")
+    endif()
+endif()
+
+# Utf8ProcPlugin: Unicode normalization (NFC/NFD/NFKC/NFKD), casefolding, UAX #29
+# grapheme cluster breaks, display width & properties complementing SimdUTF (native + Wasm builtin).
+option(FEATURE_PLUGIN_UTF8PROC "Build Utf8ProcPlugin (utf8proc 2.10.0 Unicode normalization/graphemes, C99, Wasm-compatible)" ON)
+if(FEATURE_PLUGIN_UTF8PROC)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8proc.cmake)
+    add_vm_plugin(Utf8ProcPlugin FALSE FALSE)
+    target_link_libraries(Utf8ProcPlugin PRIVATE pharo_utf8proc)
+    target_compile_options(Utf8ProcPlugin PRIVATE -O3 -g0)
+    set_target_properties(Utf8ProcPlugin PROPERTIES C_STANDARD 99)
+    if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+        target_link_options(Utf8ProcPlugin PRIVATE "LINKER:--exclude-libs,ALL")
+    endif()
+endif()
+
+# LibUVPlugin: isolated libuv 1.50.0 event-loop plugin (dedicated uv_run thread +
+# completion ring + 1 external semaphore; does NOT replace core aioPoll).
+# Unlocks cross-platform uv_spawn, uv_fs_event, async FS/DNS, and Unix/named pipes.
+if(NOT EMSCRIPTEN)
+    option(FEATURE_PLUGIN_LIBUV "Build isolated LibUVPlugin (libuv 1.50.0 subprocesses, fs_event, async FS/DNS, pipes)" ON)
+    if(FEATURE_PLUGIN_LIBUV)
+        include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/libuv.cmake)
+        add_vm_plugin(LibUVPlugin FALSE FALSE)
+        target_link_libraries(LibUVPlugin PRIVATE uv_a)
+        target_compile_options(LibUVPlugin PRIVATE -O2)
+        set_target_properties(LibUVPlugin PROPERTIES C_STANDARD 99)
+        if(UNIX AND NOT APPLE)
+            target_link_options(LibUVPlugin PRIVATE "LINKER:--exclude-libs,ALL")
+        endif()
+    endif()
+endif()
