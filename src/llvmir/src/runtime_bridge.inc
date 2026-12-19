@@ -4619,7 +4619,7 @@ llvmir_prim_extract_double(Oop o, double *out_val)
         if (out_val) *out_val = spur64_sfloat_val(o);
         return 1;
     }
-    if (tag == 0U) {
+    if (OOP_IS_PTR(o)) {
         uint32_t h = *(uint32_t *)(uintptr_t)o;
         if ((h & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_FLOAT_IDX) {
             if (out_val) memcpy(out_val, (const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE, sizeof(double));
@@ -5649,7 +5649,11 @@ llvmir_delimcc_prim_capture_slice(void)
             return;
         }
         moveFramesInthroughtoPage(slicePage, aboveOnSlice, slicePage2);
-        freeStackPage(slicePage);
+        if (slicePage->baseFP != NULL && byteAt((sqInt)(slicePage->baseFP + FoxIFrameFlags) + 2) != 0) {
+            divorceFramesIn(slicePage);
+        } else {
+            freeStackPage(slicePage);
+        }
         slicePage = slicePage2;
         markStackPageMostRecentlyUsed(slicePage);
     }
@@ -5729,8 +5733,10 @@ llvmir_delimcc_prim_resume_one_shot(void)
     }
 
     char *voFP = GIV(framePointer);
-    /* Decline if valueOnce:'s own frame was married (e.g., being stepped in debugger) */
-    if (byteAt((sqInt)(voFP + FoxIFrameFlags) + 2) != 0) {
+    /* Decline if valueOnce:'s own frame was married (e.g., being stepped in debugger)
+     * or is a block activation rather than a normal method frame. */
+    if (byteAt((sqInt)(voFP + FoxIFrameFlags) + 2) != 0
+        || byteAt((sqInt)(voFP + FoxIFrameFlags) + 3) != 0) {
         GIV(primFailCode) = PrimErrGenericFailure;
         return;
     }
@@ -5747,9 +5753,11 @@ llvmir_delimcc_prim_resume_one_shot(void)
         curPage->headFP = voCallerFP;
         curPage->headSP = voFP + voRcvrOff;
         *(char **)(curPage->headSP) = voRetIP;
+        /* marryFrameSP expects SP pointing at the hottest oop on the frame's stack,
+         * NOT at the saved return IP slot (same as StackInterpreter>>divorceFramesIn:). */
         voCallerCtx = (byteAt((sqInt)(voCallerFP + FoxIFrameFlags) + 2) != 0)
             ? *(Oop *)(voCallerFP + FoxThisContext)
-            : (Oop)marryFrameSP(voCallerFP, curPage->headSP);
+            : (Oop)marryFrameSP(voCallerFP, curPage->headSP + 8);
     }
 
     /* Stitch slicePage's base caller context directly to valueOnce:'s sender in O(1)! */

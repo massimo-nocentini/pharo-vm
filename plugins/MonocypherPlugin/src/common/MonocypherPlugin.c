@@ -1,4 +1,4 @@
-/* MonocypherPlugin.c - Modern cryptography plugin backed by Monocypher 4.0.2.
+/* MonocypherPlugin.c - Modern cryptography plugin backed by Monocypher 4.0.3.
  *
  * Works both natively (shared library libMonocypherPlugin) and on WebAssembly
  * (Emscripten SQUEAK_BUILTIN_PLUGIN). Pure C99, zero external dependencies.
@@ -20,7 +20,7 @@
 #endif
 
 #ifndef PHARO_MONOCYPHER_VERSION_STR
-# define PHARO_MONOCYPHER_VERSION_STR "MonocypherPlugin 4.0.2"
+# define PHARO_MONOCYPHER_VERSION_STR "MonocypherPlugin 4.0.3"
 #endif
 
 #define MC_PROTOCOL_VERSION 1
@@ -106,7 +106,7 @@ shutdownModule(void)
 	return 1;
 }
 
-/* 1. primitiveInfo (0 args) -> #(1 'MonocypherPlugin 4.0.2') */
+/* 1. primitiveInfo (0 args) -> #(1 'MonocypherPlugin 4.0.3') */
 EXPORT(sqInt)
 primitiveInfo(void)
 {
@@ -468,8 +468,8 @@ primitiveArgon2(void)
 
 	const uint8_t *passPtr = NULL, *saltPtr = NULL;
 	size_t passLen = 0, saltLen = 0;
-	if (!extractBytePtr(passOop, &passPtr, &passLen)
-	 || !extractBytePtr(saltOop, &saltPtr, &saltLen) || saltLen < 8) {
+	if (!extractBytePtr(passOop, &passPtr, &passLen) || passLen > UINT32_MAX
+	 || !extractBytePtr(saltOop, &saltPtr, &saltLen) || saltLen < 8 || saltLen > UINT32_MAX) {
 		return interpreterProxy->primitiveFailFor(PrimErrBadArgument);
 	}
 

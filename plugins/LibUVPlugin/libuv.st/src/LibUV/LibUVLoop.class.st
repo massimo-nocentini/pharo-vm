@@ -1,5 +1,5 @@
 "
-Isolated Pharo wrapper around LibUVPlugin (libuv 1.50.0 dedicated uv_run thread
+Isolated Pharo wrapper around LibUVPlugin (libuv 1.53.0 dedicated uv_run thread
 + completion ring + 1 external semaphore; does not replace core aioPoll).
 
 Unlocks cross-platform:
@@ -41,10 +41,23 @@ LibUVLoop class >> info [
 	self primitiveFailed
 ]
 
+{ #category : 'class initialization' }
+LibUVLoop class >> initialize [
+
+	SessionManager default registerSystemClassNamed: self name
+]
+
 { #category : 'system startup' }
 LibUVLoop class >> shutDown: quitting [
 
 	Default ifNotNil: [ Default stop ]
+]
+
+{ #category : 'system startup' }
+LibUVLoop class >> startUp: resuming [
+
+	resuming ifTrue: [
+		Default ifNotNil: [ Default resetAfterSnapshot ] ]
 ]
 
 { #category : 'lifecycle' }
@@ -89,21 +102,23 @@ LibUVLoop >> initialize [
 { #category : 'pipes' }
 LibUVLoop >> pipeConnect: pipePath onEvent: aBlock [
 
-	| hid |
 	self ensureStarted.
-	hid := self primitivePipeConnect: pipePath.
-	mutex critical: [ handlers at: hid put: aBlock ].
-	^ hid
+	^ mutex critical: [
+		| hid |
+		hid := self primitivePipeConnect: pipePath.
+		handlers at: hid put: aBlock.
+		hid ]
 ]
 
 { #category : 'pipes' }
 LibUVLoop >> pipeListen: pipePath backlog: backlog onAccept: acceptBlock [
 
-	| hid |
 	self ensureStarted.
-	hid := self primitivePipeListen: pipePath backlog: backlog.
-	mutex critical: [ handlers at: hid put: acceptBlock ].
-	^ hid
+	^ mutex critical: [
+		| hid |
+		hid := self primitivePipeListen: pipePath backlog: backlog.
+		handlers at: hid put: acceptBlock.
+		hid ]
 ]
 
 { #category : 'pipes' }
@@ -215,13 +230,14 @@ LibUVLoop >> readFile: path maxBytes: maxBytes timeoutMs: timeoutMs [
 	self ensureStarted.
 	done := Semaphore new.
 	result := nil.
-	hid := self primitiveFsReadFile: path maxBytes: maxBytes.
 	mutex critical: [
+		hid := self primitiveFsReadFile: path maxBytes: maxBytes.
 		handlers at: hid put: [ :ev |
 			result := ev.
-			handlers removeKey: hid ifAbsent: [ ].
+			mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 			done signal ] ].
 	(done waitTimeoutMilliseconds: timeoutMs) ifTrue: [
+		mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 		self error: 'LibUV readFile timed out' ].
 	^ result
 ]
@@ -232,6 +248,17 @@ LibUVLoop >> registerHandler: aBlock forHandle: handleId [
 	mutex critical: [ handlers at: handleId put: aBlock ]
 ]
 
+{ #category : 'lifecycle' }
+LibUVLoop >> resetAfterSnapshot [
+
+	running := false.
+	dispatchProcess := nil.
+	semaphoreIndex := nil.
+	semaphore := nil.
+	handlers := Dictionary new.
+	mutex := Semaphore forMutualExclusion
+]
+
 { #category : 'async-dns' }
 LibUVLoop >> resolveHost: hostString timeoutMs: timeoutMs [
 
@@ -239,13 +266,14 @@ LibUVLoop >> resolveHost: hostString timeoutMs: timeoutMs [
 	self ensureStarted.
 	done := Semaphore new.
 	result := nil.
-	hid := self primitiveGetAddrInfo: hostString service: nil.
 	mutex critical: [
+		hid := self primitiveGetAddrInfo: hostString service: nil.
 		handlers at: hid put: [ :ev |
 			result := ev.
-			handlers removeKey: hid ifAbsent: [ ].
+			mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 			done signal ] ].
 	(done waitTimeoutMilliseconds: timeoutMs) ifTrue: [
+		mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 		self error: 'LibUV getaddrinfo timed out' ].
 	^ result
 ]
@@ -268,8 +296,8 @@ LibUVLoop >> runCommand: executable args: argsArray timeoutMs: timeoutMs [
 		(gotExit and: [ outEof and: [ errEof ] ]) ifTrue: [
 			mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 			done signal ] ].
-	hid := self primitiveSpawn: executable args: argsArray cwd: nil env: nil.
 	mutex critical: [
+		hid := self primitiveSpawn: executable args: argsArray cwd: nil env: nil.
 		handlers at: hid put: [ :ev |
 			| kind status pay |
 			kind := ev second.
@@ -290,7 +318,8 @@ LibUVLoop >> runCommand: executable args: argsArray timeoutMs: timeoutMs [
 				termSignal < 0 ifTrue: [ outEof := true. errEof := true ] ].
 			checkDone value ] ].
 	(done waitTimeoutMilliseconds: timeoutMs) ifTrue: [
-		self primitiveProcessKill: hid signal: 9.
+		mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
+		[ self primitiveProcessKill: hid signal: 9 ] on: Error do: [ ].
 		self error: 'LibUV spawn timed out' ].
 	^ Dictionary new
 		  at: #exitStatus put: exitStatus;
@@ -307,13 +336,14 @@ LibUVLoop >> scandir: path timeoutMs: timeoutMs [
 	self ensureStarted.
 	done := Semaphore new.
 	result := nil.
-	hid := self primitiveFsScandir: path.
 	mutex critical: [
+		hid := self primitiveFsScandir: path.
 		handlers at: hid put: [ :ev |
 			result := ev.
-			handlers removeKey: hid ifAbsent: [ ].
+			mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 			done signal ] ].
 	(done waitTimeoutMilliseconds: timeoutMs) ifTrue: [
+		mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 		self error: 'LibUV scandir timed out' ].
 	^ result
 ]
@@ -324,11 +354,17 @@ LibUVLoop >> start [
 	running ifTrue: [ ^ self ].
 	semaphore := Semaphore new.
 	semaphoreIndex := Smalltalk registerExternalObject: semaphore.
-	running := true.
-	self primitiveStart: semaphoreIndex.
-	dispatchProcess := [ self dispatchLoop ]
-		forkAt: Processor highIOPriority
-		named: 'LibUVPlugin Dispatcher'
+	[
+		self primitiveStart: semaphoreIndex.
+		running := true.
+		dispatchProcess := [ self dispatchLoop ]
+			forkAt: Processor highIOPriority
+			named: 'LibUVPlugin Dispatcher' ]
+		ifCurtailed: [
+			running := false.
+			semaphore ifNotNil: [ Smalltalk unregisterExternalObject: semaphore ].
+			semaphore := nil.
+			semaphoreIndex := nil ]
 ]
 
 { #category : 'async-fs' }
@@ -338,13 +374,14 @@ LibUVLoop >> stat: path timeoutMs: timeoutMs [
 	self ensureStarted.
 	done := Semaphore new.
 	result := nil.
-	hid := self primitiveFsStat: path.
 	mutex critical: [
+		hid := self primitiveFsStat: path.
 		handlers at: hid put: [ :ev |
 			result := ev.
-			handlers removeKey: hid ifAbsent: [ ].
+			mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 			done signal ] ].
 	(done waitTimeoutMilliseconds: timeoutMs) ifTrue: [
+		mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 		self error: 'LibUV stat timed out' ].
 	^ result
 ]
@@ -369,21 +406,23 @@ LibUVLoop >> stop [
 { #category : 'timers' }
 LibUVLoop >> timerAfter: timeoutMs repeat: repeatMs do: aBlock [
 
-	| hid |
 	self ensureStarted.
-	hid := self primitiveTimerStart: timeoutMs repeat: repeatMs.
-	mutex critical: [ handlers at: hid put: aBlock ].
-	^ hid
+	^ mutex critical: [
+		| hid |
+		hid := self primitiveTimerStart: timeoutMs repeat: repeatMs.
+		handlers at: hid put: aBlock.
+		hid ]
 ]
 
 { #category : 'fs-events' }
 LibUVLoop >> watchPath: path flags: flags do: aBlock [
 
-	| hid |
 	self ensureStarted.
-	hid := self primitiveFsEventStart: path flags: flags.
-	mutex critical: [ handlers at: hid put: aBlock ].
-	^ hid
+	^ mutex critical: [
+		| hid |
+		hid := self primitiveFsEventStart: path flags: flags.
+		handlers at: hid put: aBlock.
+		hid ]
 ]
 
 { #category : 'async-fs' }
@@ -393,13 +432,14 @@ LibUVLoop >> writeFile: path bytes: bytes timeoutMs: timeoutMs [
 	self ensureStarted.
 	done := Semaphore new.
 	result := nil.
-	hid := self primitiveFsWriteFile: path bytes: bytes.
 	mutex critical: [
+		hid := self primitiveFsWriteFile: path bytes: bytes.
 		handlers at: hid put: [ :ev |
 			result := ev.
-			handlers removeKey: hid ifAbsent: [ ].
+			mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 			done signal ] ].
 	(done waitTimeoutMilliseconds: timeoutMs) ifTrue: [
+		mutex critical: [ handlers removeKey: hid ifAbsent: [ ] ].
 		self error: 'LibUV writeFile timed out' ].
 	^ result
 ]

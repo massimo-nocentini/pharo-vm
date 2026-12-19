@@ -1,5 +1,5 @@
 "
-Smalltalk interface to MonocypherPlugin (Monocypher 4.0.2 modern cryptography).
+Smalltalk interface to MonocypherPlugin (Monocypher 4.0.3 modern cryptography).
 Supports BLAKE2b (unkeyed & keyed), XChaCha20-Poly1305 AEAD, X25519 key exchange,
 Ed25519 signatures, SHA-512, Argon2i/d/id KDF, constant-time equality, and secure wipe.
 Works identically natively and on WebAssembly.

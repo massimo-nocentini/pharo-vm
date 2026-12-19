@@ -1,10 +1,10 @@
-# libuv 1.50.0 for LibUVPlugin (isolated native plugin: dedicated uv_run thread +
+# libuv 1.53.0 for LibUVPlugin (isolated native plugin: dedicated uv_run thread +
 # completion ring + 1 external semaphore; never touches core aioPoll).
 
 include_guard(GLOBAL)
 
-set(PHARO_LIBUV_VERSION 1.50.0)
-set(PHARO_LIBUV_SHA256 b1ec56444ee3f1e10c8bd3eed16ba47016ed0b94fe42137435aaf2e0bd574579)
+set(PHARO_LIBUV_VERSION 1.53.0)
+set(PHARO_LIBUV_SHA256 279f3f67a24bb9921fe999ca6cd5e332fade8d515873ef9ba054b70e70a31d9e)
 set(PHARO_LIBUV_URL "https://github.com/libuv/libuv/archive/refs/tags/v${PHARO_LIBUV_VERSION}.tar.gz")
 set(LIBUV_SOURCE_DIR "" CACHE PATH
     "A libuv ${PHARO_LIBUV_VERSION} source tree to use instead of the pinned archive")

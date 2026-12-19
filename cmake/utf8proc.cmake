@@ -1,11 +1,11 @@
-# utf8proc 2.10.0 for Utf8ProcPlugin (native shared plugin + Emscripten Wasm builtin).
+# utf8proc 2.12.0 for Utf8ProcPlugin (native shared plugin + Emscripten Wasm builtin).
 # Pure C99 Unicode normalization (NFC/NFD/NFKC/NFKD), casefolding, UAX #29 grapheme
 # cluster breaks, East Asian display width, and character properties complementing SimdUTF.
 
 include_guard(GLOBAL)
 
-set(PHARO_UTF8PROC_VERSION 2.10.0)
-set(PHARO_UTF8PROC_SHA256 6f4f1b639daa6dca9f80bc5db1233e9cbaa31a67790887106160b33ef743f136)
+set(PHARO_UTF8PROC_VERSION 2.12.0)
+set(PHARO_UTF8PROC_SHA256 f564011d38b2888d583d510b08e69ffa15aa117155db1b9b49ef1dfe1fa25111)
 set(PHARO_UTF8PROC_URL "https://github.com/JuliaStrings/utf8proc/archive/refs/tags/v${PHARO_UTF8PROC_VERSION}.tar.gz")
 set(UTF8PROC_SOURCE_DIR "" CACHE PATH
     "A utf8proc ${PHARO_UTF8PROC_VERSION} source tree to use instead of the pinned archive")

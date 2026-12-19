@@ -1,5 +1,5 @@
 "
-Smalltalk interface to Utf8ProcPlugin (utf8proc 2.10.0 Unicode normalization,
+Smalltalk interface to Utf8ProcPlugin (utf8proc 2.12.0 Unicode normalization,
 casefolding, UAX #29 grapheme cluster breaks, display width, and codepoint
 properties — complementing SimdUTF). Works identically natively and on Wasm.
 "

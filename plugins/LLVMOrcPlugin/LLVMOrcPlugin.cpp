@@ -5013,6 +5013,11 @@ static CompiledObjectResult compilePrimitivePayloadToObject(const std::string &s
         result.error_msg = "primitive symbol '" + symbolName + "' must have signature void ()";
         return result;
     }
+    if (userFn->getCallingConv() != llvm::CallingConv::C) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = "primitive symbol '" + symbolName + "' must use C calling convention";
+        return result;
+    }
 
     {
         std::string verStr;
@@ -5290,7 +5295,9 @@ primitiveRegisterNamedPrimitive(void) {
         std::string modName, primName;
         if (!interpreterProxy->isIntegerObject(unitHOop)
          || !extractBytes(modNameOop, modName) || modName.empty()
-         || !extractBytes(primNameOop, primName) || primName.empty()) {
+         || modName.find('\0') != std::string::npos
+         || !extractBytes(primNameOop, primName) || primName.empty()
+         || primName.find('\0') != std::string::npos) {
             return failWith(PrimErrBadArgument, "invalid arguments to primitiveRegisterNamedPrimitive");
         }
         int64_t unitH = static_cast<int64_t>(interpreterProxy->integerValueOf(unitHOop));
@@ -5336,7 +5343,9 @@ primitiveUnregisterNamedPrimitive(void) {
         sqInt modNameOop  = interpreterProxy->stackValue(1);
         std::string modName, primName;
         if (!extractBytes(modNameOop, modName) || modName.empty()
-         || !extractBytes(primNameOop, primName) || primName.empty()) {
+         || modName.find('\0') != std::string::npos
+         || !extractBytes(primNameOop, primName) || primName.empty()
+         || primName.find('\0') != std::string::npos) {
             return failWith(PrimErrBadArgument, "invalid arguments to primitiveUnregisterNamedPrimitive");
         }
         int rc = g_vm_iface->unregister_named_primitive(modName.c_str(), primName.c_str());

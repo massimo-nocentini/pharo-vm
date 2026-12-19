@@ -1,5 +1,5 @@
 /* Utf8ProcPlugin.c - Unicode normalization, grapheme cluster breaks, display
- * width, casefolding, and properties backed by utf8proc 2.10.0.
+ * width, casefolding, and properties backed by utf8proc 2.12.0.
  *
  * Complements SimdUTFPlugin; works both natively (libUtf8ProcPlugin) and on
  * WebAssembly (Emscripten SQUEAK_BUILTIN_PLUGIN). Pure C99, zero external deps.
@@ -170,12 +170,12 @@ primitiveNormalize(void)
 	utf8proc_ssize_t outLen = utf8proc_map(
 		(const utf8proc_uint8_t *)srcPtr, (utf8proc_ssize_t)srcLen, &dst, opts);
 	if (outLen < 0) {
-		free(dst);
+		utf8proc_free(dst);
 		return interpreterProxy->primitiveFailFor(
 			outLen == UTF8PROC_ERROR_NOMEM ? PrimErrNoCMemory : PrimErrBadArgument);
 	}
 	sqInt res = makeByteArray((const uint8_t *)dst, (size_t)outLen);
-	free(dst);
+	utf8proc_free(dst);
 	if (!res) {
 		return interpreterProxy->primitiveFailFor(PrimErrNoMemory);
 	}
@@ -207,12 +207,12 @@ primitiveMapWithOptions(void)
 		(const utf8proc_uint8_t *)srcPtr, (utf8proc_ssize_t)srcLen,
 		&dst, (utf8proc_option_t)rawOpts);
 	if (outLen < 0) {
-		free(dst);
+		utf8proc_free(dst);
 		return interpreterProxy->primitiveFailFor(
 			outLen == UTF8PROC_ERROR_NOMEM ? PrimErrNoCMemory : PrimErrBadArgument);
 	}
 	sqInt res = makeByteArray((const uint8_t *)dst, (size_t)outLen);
-	free(dst);
+	utf8proc_free(dst);
 	if (!res) {
 		return interpreterProxy->primitiveFailFor(PrimErrNoMemory);
 	}

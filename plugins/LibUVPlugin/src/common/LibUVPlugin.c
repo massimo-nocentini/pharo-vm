@@ -1,4 +1,4 @@
-/* LibUVPlugin.c - Isolated libuv 1.50.0 event-loop plugin for Pharo VM.
+/* LibUVPlugin.c - Isolated libuv 1.53.0 event-loop plugin for Pharo VM.
  *
  * Architecture (strictly isolated — does NOT touch core aioPoll):
  *   - Dedicated background uv_run thread owning its own uv_loop_t.
