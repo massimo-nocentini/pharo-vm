@@ -48,6 +48,20 @@
     primitivePicProfileForAccessorDepth;
     primitiveResetTelemetry;
     primitiveResetTelemetryAccessorDepth;
+    primitiveCompilePrimitive;
+    primitiveCompilePrimitiveAccessorDepth;
+    primitiveRegisterNumberedPrimitive;
+    primitiveRegisterNumberedPrimitiveAccessorDepth;
+    primitiveUnregisterNumberedPrimitive;
+    primitiveUnregisterNumberedPrimitiveAccessorDepth;
+    primitiveRegisterNamedPrimitive;
+    primitiveRegisterNamedPrimitiveAccessorDepth;
+    primitiveUnregisterNamedPrimitive;
+    primitiveUnregisterNamedPrimitiveAccessorDepth;
+    primitiveListPrimitiveOverrides;
+    primitiveListPrimitiveOverridesAccessorDepth;
+    primitiveUnregisterAllPrimitives;
+    primitiveUnregisterAllPrimitivesAccessorDepth;
     __jit_debug_register_code;
     __jit_debug_descriptor;
   local:

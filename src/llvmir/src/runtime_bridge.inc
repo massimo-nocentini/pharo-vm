@@ -4156,7 +4156,9 @@ llvmir_orc_get_layout_v1(LLVMIRVMLayoutInfo *out)
 static void
 llvmir_orc_get_layout(LLVMIRVMLayoutInfo *out)
 {
-    llvmir_orc_get_layout_versioned(out, LLVMIR_ORC_ABI_VERSION);
+    /* LLVMIRVMLayoutInfo (LLVMIRHotState offsets) is unchanged from ABI v2;
+     * interface version 3 is advertised via primitiveInfo / abi_version. */
+    llvmir_orc_get_layout_versioned(out, LLVMIR_ORC_ABI_VERSION_V2);
 }
 
 static int
@@ -4321,6 +4323,8 @@ llvmir_orc_retire_slot(int32_t slot_idx)
     return 1;
 }
 
+static uint32_t llvmir_orc_reclaim_unit_primitives(uint32_t unit_id);
+
 static int32_t
 llvmir_orc_retire_unit(uint32_t unit_id)
 {
@@ -4329,6 +4333,7 @@ llvmir_orc_retire_unit(uint32_t unit_id)
     }
     if (!g_aot_htab || unit_id == 0U) return 0;
     int32_t retired = 0;
+    retired += (int32_t)llvmir_orc_reclaim_unit_primitives(unit_id);
     for (uint32_t i = 0; i < g_aot_count; i++) {
         LLVMIRAotSlot *s = LLVMIR_AOT_SLOT(i);
         if (s->state == LLVMIR_AOT_SLOT_LIVE && s->unit == unit_id) {
@@ -4454,6 +4459,382 @@ llvmir_orc_reclaim_unit_slots(uint32_t unit_id)
     return reclaimed;
 }
 
+/* =========================================================================
+ * Phase 3 Wave 3B: Live-Editable Primitive Helpers & Mutable Override Hooks
+ * ========================================================================= */
+#define LLVMIR_MAX_PRIM_OVERRIDES 128U
+
+typedef struct LLVMIRNumPrimOverride {
+    int32_t  prim_idx;
+    uint32_t unit_id;
+    void   (*override_fn)(void);
+    void   (*orig_fn)(void);
+} LLVMIRNumPrimOverride;
+
+typedef struct LLVMIRNamedPrimOverride {
+    uint32_t unit_id;
+    void   (*override_fn)(void);
+    void   (*orig_fn)(void);
+    char     module_name[64];
+    char     prim_name[96];
+} LLVMIRNamedPrimOverride;
+
+static LLVMIRNumPrimOverride   g_num_prim_overrides[LLVMIR_MAX_PRIM_OVERRIDES];
+static uint32_t                g_num_prim_override_count = 0U;
+static LLVMIRNamedPrimOverride g_named_prim_overrides[LLVMIR_MAX_PRIM_OVERRIDES];
+static uint32_t                g_named_prim_override_count = 0U;
+
+static void (*llvmir_lookup_named_prim_override(const char *mod_p, int64_t mod_len,
+                                                const char *fn_p, int64_t fn_len,
+                                                void (*orig)(void)))(void)
+{
+    if (__builtin_expect(g_named_prim_override_count == 0U, 1)) {
+        return NULL;
+    }
+    if (mod_len <= 0 || mod_len >= 64 || fn_len <= 0 || fn_len >= 96) {
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < g_named_prim_override_count; i++) {
+        LLVMIRNamedPrimOverride *e = &g_named_prim_overrides[i];
+        if ((int64_t)strlen(e->module_name) == mod_len
+            && (int64_t)strlen(e->prim_name) == fn_len
+            && memcmp(e->module_name, mod_p, (size_t)mod_len) == 0
+            && memcmp(e->prim_name, fn_p, (size_t)fn_len) == 0) {
+            if (e->orig_fn == NULL && orig != NULL) {
+                e->orig_fn = orig;
+            }
+            return e->override_fn;
+        }
+    }
+    return NULL;
+}
+
+static int64_t
+llvmir_prim_arg_count(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return (int64_t)GIV(argumentCount);
+}
+
+static Oop
+llvmir_prim_stack_value(int64_t offset)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return *(Oop *)(GIV(stackPointer) + (offset * 8));
+}
+
+static void
+llvmir_prim_pop_then_push(int64_t nItems, Oop oop)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    char *nsp = GIV(stackPointer) + ((nItems - 1) * 8);
+    *(Oop *)nsp = oop;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_prim_fail_for(int64_t errCode)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(primFailCode) = (sqInt)errCode;
+}
+
+static Oop
+llvmir_prim_true_obj(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return (Oop)GIV(trueObj);
+}
+
+static Oop
+llvmir_prim_false_obj(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return (Oop)GIV(falseObj);
+}
+
+static Oop
+llvmir_prim_nil_obj(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return (Oop)GIV(nilObj);
+}
+
+static uint8_t *
+llvmir_prim_bytes_data(Oop o, int64_t *out_len)
+{
+    if (!OOP_IS_PTR(o)) return NULL;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return NULL;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < SPUR_FMT_FIRST_BYTE || fmt >= SPUR_FMT_FIRST_METHOD) return NULL;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)o + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)o - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    if (out_len) *out_len = (int64_t)((ns << 3) - (uint64_t)(fmt & 7U));
+    return (uint8_t *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE;
+}
+
+static float *
+llvmir_prim_words32_data(Oop o, int64_t *out_len)
+{
+    if (!OOP_IS_PTR(o)) return NULL;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return NULL;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 10U || fmt > 11U) return NULL;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)o + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)o - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    if (out_len) *out_len = (int64_t)((ns << 1) - (uint64_t)(fmt & 1U));
+    return (float *)((char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+}
+
+static double *
+llvmir_prim_words64_data(Oop o, int64_t *out_len)
+{
+    if (!OOP_IS_PTR(o)) return NULL;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return NULL;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt != 9U) return NULL;
+    uint64_t ns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)o + 7);
+    if (ns == 255ULL) {
+        ns = (*(uint64_t *)((char *)(uintptr_t)o - 8)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    if (out_len) *out_len = (int64_t)ns;
+    return (double *)((char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+}
+
+static int32_t
+llvmir_prim_extract_double(Oop o, double *out_val)
+{
+    uint32_t tag = (uint32_t)o & 7U;
+    if (tag == SPUR_SFLOAT_TAG) {
+        if (out_val) *out_val = spur64_sfloat_val(o);
+        return 1;
+    }
+    if (tag == 0U) {
+        uint32_t h = *(uint32_t *)(uintptr_t)o;
+        if ((h & SPUR_CLASS_INDEX_MASK) == SPUR_CLASS_FLOAT_IDX) {
+            if (out_val) memcpy(out_val, (const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE, sizeof(double));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static Oop
+llvmir_prim_box_double(double val)
+{
+    return (Oop)floatObjectOf(val);
+}
+
+static int
+llvmir_orc_register_numbered_primitive(int32_t prim_idx, void *fn, uint32_t unit_id, void **out_orig_fn)
+{
+    if (out_orig_fn) *out_orig_fn = NULL;
+    if (prim_idx <= 0 || prim_idx > MaxPrimitiveIndex || fn == NULL) {
+        return LLVMIR_ORC_ERR_GENERIC;
+    }
+    for (uint32_t i = 0U; i < g_num_prim_override_count; i++) {
+        if (g_num_prim_overrides[i].prim_idx == prim_idx) {
+            g_num_prim_overrides[i].override_fn = (void (*)(void))fn;
+            g_num_prim_overrides[i].unit_id     = unit_id;
+            if (out_orig_fn) *out_orig_fn = (void *)(uintptr_t)g_num_prim_overrides[i].orig_fn;
+            primitiveTable[prim_idx] = (void (*)(void))fn;
+            llvmir_aot_flush_vm_caches(1);
+            return 1;
+        }
+    }
+    if (g_num_prim_override_count >= LLVMIR_MAX_PRIM_OVERRIDES) {
+        return LLVMIR_ORC_ERR_SLOTS_EXHAUSTED;
+    }
+    void (*orig)(void) = primitiveTable[prim_idx];
+    LLVMIRNumPrimOverride *e = &g_num_prim_overrides[g_num_prim_override_count++];
+    e->prim_idx    = prim_idx;
+    e->unit_id     = unit_id;
+    e->override_fn = (void (*)(void))fn;
+    e->orig_fn     = orig;
+    if (out_orig_fn) *out_orig_fn = (void *)(uintptr_t)orig;
+    primitiveTable[prim_idx] = (void (*)(void))fn;
+    llvmir_aot_flush_vm_caches(1);
+    return 1;
+}
+
+static int
+llvmir_orc_unregister_numbered_primitive(int32_t prim_idx)
+{
+    if (prim_idx <= 0 || prim_idx > MaxPrimitiveIndex) {
+        return LLVMIR_ORC_ERR_GENERIC;
+    }
+    for (uint32_t i = 0U; i < g_num_prim_override_count; i++) {
+        if (g_num_prim_overrides[i].prim_idx == prim_idx) {
+            primitiveTable[prim_idx] = g_num_prim_overrides[i].orig_fn;
+            g_num_prim_override_count--;
+            if (i < g_num_prim_override_count) {
+                g_num_prim_overrides[i] = g_num_prim_overrides[g_num_prim_override_count];
+            }
+            llvmir_aot_flush_vm_caches(1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int
+llvmir_orc_register_named_primitive(const char *module_name, const char *prim_name,
+                                    void *fn, uint32_t unit_id, void **out_orig_fn)
+{
+    if (out_orig_fn) *out_orig_fn = NULL;
+    if (!module_name || !prim_name || fn == NULL) {
+        return LLVMIR_ORC_ERR_GENERIC;
+    }
+    size_t mlen = strlen(module_name);
+    size_t plen = strlen(prim_name);
+    if (mlen == 0U || mlen >= 64U || plen == 0U || plen >= 96U) {
+        return LLVMIR_ORC_ERR_GENERIC;
+    }
+    for (uint32_t i = 0U; i < g_named_prim_override_count; i++) {
+        LLVMIRNamedPrimOverride *e = &g_named_prim_overrides[i];
+        if (strcmp(e->module_name, module_name) == 0 && strcmp(e->prim_name, prim_name) == 0) {
+            e->override_fn = (void (*)(void))fn;
+            e->unit_id     = unit_id;
+            if (out_orig_fn) *out_orig_fn = (void *)(uintptr_t)e->orig_fn;
+            primitiveFlushExternalPrimitives();
+            llvmir_aot_flush_vm_caches(1);
+            return 1;
+        }
+    }
+    if (g_named_prim_override_count >= LLVMIR_MAX_PRIM_OVERRIDES) {
+        return LLVMIR_ORC_ERR_SLOTS_EXHAUSTED;
+    }
+    LLVMIRNamedPrimOverride *e = &g_named_prim_overrides[g_named_prim_override_count++];
+    memset(e, 0, sizeof(*e));
+    e->unit_id     = unit_id;
+    e->override_fn = (void (*)(void))fn;
+    e->orig_fn     = NULL;
+    memcpy(e->module_name, module_name, mlen + 1U);
+    memcpy(e->prim_name, prim_name, plen + 1U);
+    primitiveFlushExternalPrimitives();
+    llvmir_aot_flush_vm_caches(1);
+    return 1;
+}
+
+static int
+llvmir_orc_unregister_named_primitive(const char *module_name, const char *prim_name)
+{
+    if (!module_name || !prim_name) {
+        return LLVMIR_ORC_ERR_GENERIC;
+    }
+    for (uint32_t i = 0U; i < g_named_prim_override_count; i++) {
+        LLVMIRNamedPrimOverride *e = &g_named_prim_overrides[i];
+        if (strcmp(e->module_name, module_name) == 0 && strcmp(e->prim_name, prim_name) == 0) {
+            g_named_prim_override_count--;
+            if (i < g_named_prim_override_count) {
+                g_named_prim_overrides[i] = g_named_prim_overrides[g_named_prim_override_count];
+            }
+            primitiveFlushExternalPrimitives();
+            llvmir_aot_flush_vm_caches(1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t
+llvmir_orc_reclaim_unit_primitives(uint32_t unit_id)
+{
+    if (unit_id == 0U) return 0U;
+    uint32_t removed = 0U;
+    int flushed_ext = 0;
+    for (uint32_t i = 0U; i < g_num_prim_override_count; ) {
+        if (g_num_prim_overrides[i].unit_id == unit_id) {
+            primitiveTable[g_num_prim_overrides[i].prim_idx] = g_num_prim_overrides[i].orig_fn;
+            g_num_prim_override_count--;
+            if (i < g_num_prim_override_count) {
+                g_num_prim_overrides[i] = g_num_prim_overrides[g_num_prim_override_count];
+            }
+            removed++;
+        } else {
+            i++;
+        }
+    }
+    for (uint32_t i = 0U; i < g_named_prim_override_count; ) {
+        if (g_named_prim_overrides[i].unit_id == unit_id) {
+            g_named_prim_override_count--;
+            if (i < g_named_prim_override_count) {
+                g_named_prim_overrides[i] = g_named_prim_overrides[g_named_prim_override_count];
+            }
+            flushed_ext = 1;
+            removed++;
+        } else {
+            i++;
+        }
+    }
+    if (flushed_ext) {
+        primitiveFlushExternalPrimitives();
+    }
+    if (removed > 0U) {
+        llvmir_aot_flush_vm_caches(1);
+    }
+    return removed;
+}
+
+static uint32_t
+llvmir_orc_list_primitive_overrides(LLVMIRPrimitiveOverrideInfo *out, uint32_t max_count)
+{
+    uint32_t total = g_num_prim_override_count + g_named_prim_override_count;
+    if (!out || max_count == 0U) {
+        return total;
+    }
+    uint32_t written = 0U;
+    for (uint32_t i = 0U; i < g_num_prim_override_count && written < max_count; i++) {
+        LLVMIRPrimitiveOverrideInfo *dst = &out[written++];
+        memset(dst, 0, sizeof(*dst));
+        dst->kind        = LLVMIR_PRIM_OVERRIDE_NUMBERED;
+        dst->prim_idx    = g_num_prim_overrides[i].prim_idx;
+        dst->unit_id     = g_num_prim_overrides[i].unit_id;
+        dst->override_fn = (void *)(uintptr_t)g_num_prim_overrides[i].override_fn;
+        dst->orig_fn     = (void *)(uintptr_t)g_num_prim_overrides[i].orig_fn;
+    }
+    for (uint32_t i = 0U; i < g_named_prim_override_count && written < max_count; i++) {
+        LLVMIRPrimitiveOverrideInfo *dst = &out[written++];
+        memset(dst, 0, sizeof(*dst));
+        dst->kind        = LLVMIR_PRIM_OVERRIDE_NAMED;
+        dst->prim_idx    = -1;
+        dst->unit_id     = g_named_prim_overrides[i].unit_id;
+        dst->override_fn = (void *)(uintptr_t)g_named_prim_overrides[i].override_fn;
+        dst->orig_fn     = (void *)(uintptr_t)g_named_prim_overrides[i].orig_fn;
+        memcpy(dst->module_name, g_named_prim_overrides[i].module_name, sizeof(dst->module_name));
+        memcpy(dst->prim_name, g_named_prim_overrides[i].prim_name, sizeof(dst->prim_name));
+    }
+    return written;
+}
+
+static void
+llvmir_orc_unregister_all_primitives(void)
+{
+    int had_any = (g_num_prim_override_count > 0U || g_named_prim_override_count > 0U);
+    int had_named = (g_named_prim_override_count > 0U);
+    for (uint32_t i = 0U; i < g_num_prim_override_count; i++) {
+        primitiveTable[g_num_prim_overrides[i].prim_idx] = g_num_prim_overrides[i].orig_fn;
+    }
+    g_num_prim_override_count = 0U;
+    g_named_prim_override_count = 0U;
+    if (had_named) {
+        primitiveFlushExternalPrimitives();
+    }
+    if (had_any) {
+        llvmir_aot_flush_vm_caches(1);
+    }
+}
+
 static const LLVMIRNamedSymbol g_orc_vm_symbols[] = {
     { "llvmir_rt_generic",             (void *)(uintptr_t)&llvmir_rt_generic },
     { "llvmir_rt_exec_method",         (void *)(uintptr_t)&llvmir_rt_exec_method },
@@ -4477,7 +4858,43 @@ static const LLVMIRNamedSymbol g_orc_vm_symbols[] = {
     { "llvmir_aot_retired_stub",       (void *)(uintptr_t)&llvmir_aot_retired_stub },
     { "llvmir_aot_ksel",               (void *)llvmir_aot_ksel },
     { "llvmir_aot_chunks",             (void *)llvmir_aot_chunks },
-    { "llvmir_aot_force_bail",         (void *)&llvmir_aot_force_bail }
+    { "llvmir_aot_force_bail",         (void *)&llvmir_aot_force_bail },
+    /* Live-editable primitive VM helpers */
+    { "llvmir_prim_arg_count",         (void *)(uintptr_t)&llvmir_prim_arg_count },
+    { "llvmir_prim_stack_value",       (void *)(uintptr_t)&llvmir_prim_stack_value },
+    { "llvmir_prim_pop_then_push",     (void *)(uintptr_t)&llvmir_prim_pop_then_push },
+    { "llvmir_prim_fail_for",          (void *)(uintptr_t)&llvmir_prim_fail_for },
+    { "llvmir_prim_true_obj",          (void *)(uintptr_t)&llvmir_prim_true_obj },
+    { "llvmir_prim_false_obj",         (void *)(uintptr_t)&llvmir_prim_false_obj },
+    { "llvmir_prim_nil_obj",           (void *)(uintptr_t)&llvmir_prim_nil_obj },
+    { "llvmir_prim_bytes_data",        (void *)(uintptr_t)&llvmir_prim_bytes_data },
+    { "llvmir_prim_words32_data",      (void *)(uintptr_t)&llvmir_prim_words32_data },
+    { "llvmir_prim_words64_data",      (void *)(uintptr_t)&llvmir_prim_words64_data },
+    { "llvmir_prim_extract_double",    (void *)(uintptr_t)&llvmir_prim_extract_double },
+    { "llvmir_prim_box_double",        (void *)(uintptr_t)&llvmir_prim_box_double },
+    /* Single-source SIMD leaf kernels */
+    { "llvmir_simd_first_diff_u8",         (void *)(uintptr_t)&llvmir_simd_first_diff_u8 },
+    { "llvmir_simd_compare_bytes_collated",(void *)(uintptr_t)&llvmir_simd_compare_bytes_collated },
+    { "llvmir_simd_bytes_equal",           (void *)(uintptr_t)&llvmir_simd_bytes_equal },
+    { "llvmir_simd_index_of_byte",         (void *)(uintptr_t)&llvmir_simd_index_of_byte },
+    { "llvmir_simd_find_first_in_set",     (void *)(uintptr_t)&llvmir_simd_find_first_in_set },
+    { "llvmir_simd_find_substring",        (void *)(uintptr_t)&llvmir_simd_find_substring },
+    { "llvmir_simd_copy_bytes_fwd",        (void *)(uintptr_t)&llvmir_simd_copy_bytes_fwd },
+    { "llvmir_simd_f32_add_array",         (void *)(uintptr_t)&llvmir_simd_f32_add_array },
+    { "llvmir_simd_f32_sub_array",         (void *)(uintptr_t)&llvmir_simd_f32_sub_array },
+    { "llvmir_simd_f32_mul_array",         (void *)(uintptr_t)&llvmir_simd_f32_mul_array },
+    { "llvmir_simd_f32_div_array",         (void *)(uintptr_t)&llvmir_simd_f32_div_array },
+    { "llvmir_simd_f32_has_zero",          (void *)(uintptr_t)&llvmir_simd_f32_has_zero },
+    { "llvmir_simd_f32_add_scalar",        (void *)(uintptr_t)&llvmir_simd_f32_add_scalar },
+    { "llvmir_simd_f32_sub_scalar",        (void *)(uintptr_t)&llvmir_simd_f32_sub_scalar },
+    { "llvmir_simd_f32_mul_scalar",        (void *)(uintptr_t)&llvmir_simd_f32_mul_scalar },
+    { "llvmir_simd_f32_equal",             (void *)(uintptr_t)&llvmir_simd_f32_equal },
+    { "llvmir_simd_f32_hash",              (void *)(uintptr_t)&llvmir_simd_f32_hash },
+    { "llvmir_simd_reverse_bytes",         (void *)(uintptr_t)&llvmir_simd_reverse_bytes },
+    { "llvmir_simd_masked_copy_tail_u8",   (void *)(uintptr_t)&llvmir_simd_masked_copy_tail_u8 },
+    { "llvmir_simd_f32_dot",               (void *)(uintptr_t)&llvmir_simd_f32_dot },
+    { "llvmir_simd_f64_add_array",         (void *)(uintptr_t)&llvmir_simd_f64_add_array },
+    { "llvmir_simd_f64_dot",               (void *)(uintptr_t)&llvmir_simd_f64_dot }
 };
 
 static uint32_t
@@ -4512,6 +4929,12 @@ llvmir_orc_reset_telemetry(void)
 #endif
 }
 
+static void
+llvmir_orc_get_layout_v2(LLVMIRVMLayoutInfo *out)
+{
+    llvmir_orc_get_layout_versioned(out, LLVMIR_ORC_ABI_VERSION_V2);
+}
+
 static const LLVMIRVMOrcInterface g_orc_vm_interface_v1 = {
     LLVMIR_ORC_ABI_VERSION_V1,
     (uint32_t)(sizeof(g_orc_vm_symbols) / sizeof(g_orc_vm_symbols[0])),
@@ -4527,6 +4950,40 @@ static const LLVMIRVMOrcInterface g_orc_vm_interface_v1 = {
     llvmir_orc_set_option,
     llvmir_orc_get_aot_epoch,
     llvmir_orc_reclaim_unit_slots,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL
+};
+
+static const LLVMIRVMOrcInterface g_orc_vm_interface_v2 = {
+    LLVMIR_ORC_ABI_VERSION_V2,
+    (uint32_t)(sizeof(g_orc_vm_symbols) / sizeof(g_orc_vm_symbols[0])),
+    g_orc_vm_symbols,
+    llvmir_orc_get_layout_v2,
+    llvmir_orc_compute_method_key,
+    llvmir_orc_register_entry,
+    llvmir_orc_retire_slot,
+    llvmir_orc_retire_unit,
+    llvmir_orc_slot_for_method,
+    llvmir_orc_slot_stats,
+    llvmir_orc_registry_stats,
+    llvmir_orc_set_option,
+    llvmir_orc_get_aot_epoch,
+    llvmir_orc_reclaim_unit_slots,
+    llvmir_orc_get_hot_methods,
+    llvmir_orc_get_pic_profile,
+    llvmir_orc_reset_telemetry,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
     NULL,
     NULL,
     NULL
@@ -4549,7 +5006,14 @@ static const LLVMIRVMOrcInterface g_orc_vm_interface = {
     llvmir_orc_reclaim_unit_slots,
     llvmir_orc_get_hot_methods,
     llvmir_orc_get_pic_profile,
-    llvmir_orc_reset_telemetry
+    llvmir_orc_reset_telemetry,
+    llvmir_orc_register_numbered_primitive,
+    llvmir_orc_unregister_numbered_primitive,
+    llvmir_orc_register_named_primitive,
+    llvmir_orc_unregister_named_primitive,
+    llvmir_orc_reclaim_unit_primitives,
+    llvmir_orc_list_primitive_overrides,
+    llvmir_orc_unregister_all_primitives
 };
 #endif
 
@@ -4580,6 +5044,12 @@ llvmir_orc_vm_interface(uint32_t abi_version)
             llvmir_aot_init_htab();
         }
         return &g_orc_vm_interface;
+    }
+    if (abi_version == LLVMIR_ORC_ABI_VERSION_V2) {
+        if (!g_aot_htab_ready) {
+            llvmir_aot_init_htab();
+        }
+        return &g_orc_vm_interface_v2;
     }
     if (abi_version == LLVMIR_ORC_ABI_VERSION_V1) {
         if (!g_aot_htab_ready) {
@@ -4999,10 +5469,387 @@ llvmir_simd_prim_f32_hash(void)
     g_simd_orig_f32_hash();
 }
 
+/* =========================================================================
+ * Phase 4 Track 4B.2: O(1) One-Shot StackPage Slicing Primitives (DelimccVM)
+ *   - primitiveCaptureStackSlice: (aContext, promptObj, delimitMethodObj, includeDelim)
+ *       Slices [sliceTopFP .. bottomFP] onto a real GC-traced StackPage without
+ *       marrying intermediate frames. Fails cleanly on multi-page / unwind cases.
+ *   - primitiveResumeOneShotSlice: (topCtx, returnValue)
+ *       O(1) base-frame stitch + StackPage switch directly into the sliced page.
+ *   - primitiveDivorceStackSlice: (topCtx)
+ *       Explicit lazy divorce to heap Contexts (for multi-shot / debugger / snapshot).
+ *   - primitiveIsStackSliceMarried: (topCtx)
+ *       O(1) check whether topCtx still lives on a live StackPage slice.
+ * ========================================================================= */
+static inline int
+llvmir_delimcc_is_married_ctx(Oop o)
+{
+    if (!OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    if ((h & SPUR_CLASS_INDEX_MASK) != ClassMethodContextCompactIndex) return 0;
+    Oop sender = *(Oop *)((char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    if ((sender & 1ULL) == 0ULL) return 0;
+    return !isWidowedContext((sqInt)o);
+}
+
+static inline int
+llvmir_delimcc_method_is_unwind_or_handler(Oop methodObj)
+{
+    if (!OOP_IS_PTR(methodObj)) return 1;
+    Oop hdr = *(Oop *)((char *)(uintptr_t)methodObj + SPUR_BASE_HEADER_SIZE);
+    /* Bit 16 of SmallInteger-tagged header value = bit 19 in raw Oop? No:
+     * check methodHeaderHasPrimitive via header integer value: (hdr >> 3) & 0x10000 */
+    int64_t hval = SMI_VAL(hdr);
+    if ((hval & 0x10000LL) == 0LL) return 0;
+    /* Extract primitive index from first 3 bytecodes (SistaV1 callPrimitive = 248, lo, hi) */
+    uint32_t nlits = (uint32_t)(hval & 0x7FFFLL);
+    const uint8_t *bc = (const uint8_t *)((char *)(uintptr_t)methodObj + SPUR_BASE_HEADER_SIZE + ((size_t)(nlits + 1U) * 8U));
+    if (bc[0] == 248U) {
+        uint32_t primIdx = (uint32_t)bc[1] | ((uint32_t)bc[2] << 8);
+        if (primIdx == 198U || primIdx == 199U) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline Oop
+llvmir_delimcc_ensure_married(char *fp)
+{
+    if (byteAt((sqInt)(fp + FoxIFrameFlags) + 2) != 0) {
+        return *(Oop *)(fp + FoxThisContext);
+    }
+    return (Oop)marryFrameSP(fp, fp + FoxIFReceiver);
+}
+
+static void
+llvmir_delimcc_prim_capture_slice(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 5) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage || curPage != mostRecentlyUsedPage()) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    /* Write back active headFP/headSP BEFORE calling isWidowedContext()! */
+    char *cutFP = GIV(framePointer);
+    char *sp    = GIV(stackPointer);
+    curPage->headFP = cutFP;
+    curPage->headSP = sp;
+
+    Oop outPairOop     = *(Oop *)sp;
+    Oop incDelimOop    = *(Oop *)(sp + 8);
+    Oop delimitMethOop = *(Oop *)(sp + 16);
+    Oop promptOop      = *(Oop *)(sp + 24);
+    Oop aContextOop    = *(Oop *)(sp + 32);
+    int includeDelim;
+    if (incDelimOop == (Oop)GIV(trueObj)) {
+        includeDelim = 1;
+    } else if (incDelimOop == (Oop)GIV(falseObj)) {
+        includeDelim = 0;
+    } else {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if (!OOP_IS_PTR(outPairOop) || !isArray((sqInt)outPairOop)
+        || numSlotsOf((sqInt)outPairOop) != 2 || isObjImmutable((sqInt)outPairOop)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if (!llvmir_delimcc_is_married_ctx(aContextOop) || !OOP_IS_PTR(delimitMethOop)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+
+    char *aFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)aContextOop + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+    if (stackPageFor(aFP) != curPage || *(char **)(cutFP + FoxSavedFP) != aFP) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    /* Scan raw native StackPage frames from aFP's caller down to delimiter (zero Context marriages!) */
+    char *cur = *(char **)(aFP + FoxSavedFP);
+    char *prev = NULL;
+    char *delimFP = NULL;
+    char *aboveFP = NULL;
+    int depth = 0;
+    while (cur != NULL) {
+        if (*(Oop *)(cur + FoxIFReceiver) == promptOop
+            && *(Oop *)(cur + FoxMethod) == delimitMethOop) {
+            delimFP = cur;
+            aboveFP = prev;
+            break;
+        }
+        /* Conservatively decline if any intermediate frame is an unwind/exception handler */
+        if (llvmir_delimcc_method_is_unwind_or_handler(*(Oop *)(cur + FoxMethod))) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+        prev = cur;
+        cur = *(char **)(cur + FoxSavedFP);
+        depth++;
+        if (depth > 512) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+    }
+    if (delimFP == NULL) {
+        GIV(primFailCode) = PrimErrNotFound;
+        return;
+    }
+    char *delimCallerFP = *(char **)(delimFP + FoxSavedFP);
+    if (delimCallerFP == NULL) {
+        /* Delimiter is base frame of curPage; fall back to general Smalltalk path */
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    if (!includeDelim && aboveFP == NULL) {
+        /* Empty continuation; let Smalltalk path handle cleanly */
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    /* Marry ONLY delimCallerFP (1 Context!) before Split 1 */
+    Oop delimCallerCtx = llvmir_delimcc_ensure_married(delimCallerFP);
+
+    /* Split 1: move [delimFP .. cutFP] onto fresh slicePage; curPage ends cleanly at delimCallerFP */
+    StackPage *slicePage = newStackPage();
+    if (!slicePage) {
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    moveFramesInthroughtoPage(curPage, delimFP, slicePage);
+    markStackPageMostRecentlyUsed(slicePage);
+
+    if (!includeDelim) {
+        /* Find the frame immediately above slicePage->baseFP (which is delimFP on slicePage) */
+        char *f = slicePage->headFP;
+        char *aboveOnSlice = NULL;
+        while (f != NULL && f != slicePage->baseFP) {
+            char *nextF = *(char **)(f + FoxSavedFP);
+            if (nextF == slicePage->baseFP) {
+                aboveOnSlice = f;
+                break;
+            }
+            f = nextF;
+        }
+        if (aboveOnSlice == NULL) {
+            divorceFramesIn(slicePage);
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+        StackPage *slicePage2 = newStackPage();
+        if (!slicePage2) {
+            divorceFramesIn(slicePage);
+            GIV(primFailCode) = PrimErrNoMemory;
+            return;
+        }
+        moveFramesInthroughtoPage(slicePage, aboveOnSlice, slicePage2);
+        freeStackPage(slicePage);
+        slicePage = slicePage2;
+        markStackPageMostRecentlyUsed(slicePage);
+    }
+
+    /* Split 2: move [aFP .. cutFP] from slicePage onto activePage!
+     * aContextOop's SenderIndex was updated automatically by moveFramesInthroughtoPage. */
+    char *aFPNow = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)aContextOop + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+    char *sliceTopFP = *(char **)(aFPNow + FoxSavedFP);
+    if (sliceTopFP == NULL) {
+        divorceFramesIn(slicePage);
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    Oop sliceTopCtx = llvmir_delimcc_ensure_married(sliceTopFP);
+    Oop sliceBottomCtx = llvmir_delimcc_ensure_married(slicePage->baseFP);
+
+    StackPage *activePage = newStackPage();
+    if (!activePage) {
+        divorceFramesIn(slicePage);
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    moveFramesInthroughtoPage(slicePage, aFPNow, activePage);
+
+    /* Rewire base caller contexts in O(1):
+     * - activePage returns directly to delimCallerCtx
+     * - slicePage terminates at nilObj (delimited!) */
+    *(Oop *)(activePage->baseAddress) = delimCallerCtx;
+    *(Oop *)(slicePage->baseAddress)  = (Oop)GIV(nilObj);
+
+    /* Store { sliceTopCtx. sliceBottomCtx } into caller-provided pair array (zero GC) */
+    storePointerofObjectwithValue(0, (sqInt)outPairOop, (sqInt)sliceTopCtx);
+    storePointerofObjectwithValue(1, (sqInt)outPairOop, (sqInt)sliceBottomCtx);
+
+    /* Activate activePage and return outPairOop */
+    GIV(stackPage) = activePage;
+    if (GIV(stackLimit) != (char *)(usqInt)-1) {
+        GIV(stackLimit) = activePage->stackLimit;
+    }
+    markStackPageMostRecentlyUsed(activePage);
+    GIV(framePointer) = activePage->headFP;
+    char *nsp = activePage->headSP + (5 * 8);
+    *(Oop *)nsp = outPairOop;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_delimcc_prim_resume_one_shot(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 2) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    curPage->headFP = GIV(framePointer);
+    curPage->headSP = GIV(stackPointer);
+    char *sp = GIV(stackPointer);
+    Oop retVal = *(Oop *)sp;
+    Oop topCtx = *(Oop *)(sp + 8);
+    if (!llvmir_delimcc_is_married_ctx(topCtx)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+
+    char *sliceFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+    StackPage *slicePage = stackPageFor(sliceFP);
+    if (!slicePage || slicePage == curPage || slicePage->baseFP == NULL
+        || slicePage->headFP != sliceFP
+        || *(Oop *)(slicePage->baseAddress) != (Oop)GIV(nilObj)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    char *voFP = GIV(framePointer);
+    /* Decline if valueOnce:'s own frame was married (e.g., being stepped in debugger) */
+    if (byteAt((sqInt)(voFP + FoxIFrameFlags) + 2) != 0) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    char *voCallerFP = *(char **)(voFP + FoxSavedFP);
+    Oop voCallerCtx;
+    if (voCallerFP == NULL) {
+        voCallerCtx = *(Oop *)(curPage->baseAddress);
+        freeStackPage(curPage);
+    } else {
+        uint32_t voNumArgs = (uint32_t)byteAt((sqInt)(voFP + FoxIFrameFlags) + 1);
+        int64_t voRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)voNumArgs * 8);
+        char *voRetIP = *(char **)(voFP + FoxCallerSavedIP);
+        curPage->headFP = voCallerFP;
+        curPage->headSP = voFP + voRcvrOff;
+        *(char **)(curPage->headSP) = voRetIP;
+        voCallerCtx = (byteAt((sqInt)(voCallerFP + FoxIFrameFlags) + 2) != 0)
+            ? *(Oop *)(voCallerFP + FoxThisContext)
+            : (Oop)marryFrameSP(voCallerFP, curPage->headSP);
+    }
+
+    /* Stitch slicePage's base caller context directly to valueOnce:'s sender in O(1)! */
+    *(Oop *)(slicePage->baseAddress) = voCallerCtx;
+
+    /* Switch active StackPage to slicePage and deliver retVal into the capture send slot */
+    GIV(stackPage) = slicePage;
+    if (GIV(stackLimit) != (char *)(usqInt)-1) {
+        GIV(stackLimit) = slicePage->stackLimit;
+    }
+    markStackPageMostRecentlyUsed(slicePage);
+
+    char *savedIP = *(char **)(slicePage->headSP);
+    *(Oop *)(slicePage->headSP) = retVal;
+    GIV(framePointer)       = slicePage->headFP;
+    GIV(stackPointer)       = slicePage->headSP;
+    GIV(instructionPointer) = savedIP;
+    GIV(method)             = (usqInt)(*(Oop *)(slicePage->headFP + FoxMethod));
+}
+
+static void
+llvmir_delimcc_prim_divorce_slice(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 1) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    if (GIV(stackPage)) {
+        GIV(stackPage)->headFP = GIV(framePointer);
+        GIV(stackPage)->headSP = GIV(stackPointer);
+    }
+    char *sp = GIV(stackPointer);
+    Oop topCtx = *(Oop *)sp;
+    int didDivorce = 0;
+    if (llvmir_delimcc_is_married_ctx(topCtx)) {
+        char *sliceFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+        StackPage *slicePage = stackPageFor(sliceFP);
+        if (slicePage && slicePage != GIV(stackPage) && slicePage->baseFP != NULL) {
+            divorceFramesIn(slicePage);
+            didDivorce = 1;
+        }
+    }
+    char *nsp = sp + 8;
+    *(Oop *)nsp = didDivorce ? (Oop)GIV(trueObj) : (Oop)GIV(falseObj);
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_delimcc_prim_is_slice_married(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 1) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    if (GIV(stackPage)) {
+        GIV(stackPage)->headFP = GIV(framePointer);
+        GIV(stackPage)->headSP = GIV(stackPointer);
+    }
+    char *sp = GIV(stackPointer);
+    Oop topCtx = *(Oop *)sp;
+    int married = 0;
+    if (llvmir_delimcc_is_married_ctx(topCtx)) {
+        char *sliceFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+        StackPage *slicePage = stackPageFor(sliceFP);
+        if (slicePage && slicePage != GIV(stackPage) && slicePage->baseFP != NULL) {
+            married = 1;
+        }
+    }
+    char *nsp = sp + 8;
+    *(Oop *)nsp = married ? (Oop)GIV(trueObj) : (Oop)GIV(falseObj);
+    GIV(stackPointer) = nsp;
+}
+
 static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
                                              const char *fn_p, int64_t fn_len,
                                              void (*orig)(void)))(void)
 {
+#if !defined(__EMSCRIPTEN__) && defined(LLVM_IR_AOT)
+    void (*live_override)(void) = llvmir_lookup_named_prim_override(mod_p, mod_len, fn_p, fn_len, orig);
+    if (live_override != NULL) {
+        return live_override;
+    }
+#endif
+    if (mod_len == 9 && memcmp(mod_p, "DelimccVM", 9) == 0) {
+        if (fn_len == 26 && memcmp(fn_p, "primitiveCaptureStackSlice", 26) == 0) {
+            return llvmir_delimcc_prim_capture_slice;
+        }
+        if (fn_len == 27 && memcmp(fn_p, "primitiveResumeOneShotSlice", 27) == 0) {
+            return llvmir_delimcc_prim_resume_one_shot;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveDivorceStackSlice", 26) == 0) {
+            return llvmir_delimcc_prim_divorce_slice;
+        }
+        if (fn_len == 28 && memcmp(fn_p, "primitiveIsStackSliceMarried", 28) == 0) {
+            return llvmir_delimcc_prim_is_slice_married;
+        }
+        return orig;
+    }
     if (orig == NULL || mod_len <= 0 || fn_len <= 0) {
         return orig;
     }

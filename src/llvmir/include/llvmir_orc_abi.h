@@ -14,7 +14,8 @@ extern "C" {
 #endif
 
 #define LLVMIR_ORC_ABI_VERSION_V1 1U
-#define LLVMIR_ORC_ABI_VERSION    2U
+#define LLVMIR_ORC_ABI_VERSION_V2 2U
+#define LLVMIR_ORC_ABI_VERSION    3U
 
 /* Bit flags on LLVMIRAotEntry.flags (bits 0..3 reserved for OSR/M6/M4/M5/pin) */
 #define LLVMIR_AOT_FLAG_SPECULATIVE (1U << 4)
@@ -140,6 +141,22 @@ typedef struct LLVMIRPicSiteProfile {
     uint64_t callee_lit_hash;
 } LLVMIRPicSiteProfile;
 
+enum {
+    LLVMIR_PRIM_OVERRIDE_NUMBERED = 1U,
+    LLVMIR_PRIM_OVERRIDE_NAMED    = 2U
+};
+
+typedef struct LLVMIRPrimitiveOverrideInfo {
+    uint32_t kind;       /* LLVMIR_PRIM_OVERRIDE_NUMBERED or LLVMIR_PRIM_OVERRIDE_NAMED */
+    int32_t  prim_idx;   /* > 0 for numbered, -1 for named */
+    uint32_t unit_id;    /* ORC unit id owning the override */
+    uint32_t pad;
+    void    *override_fn;
+    void    *orig_fn;
+    char     module_name[64];
+    char     prim_name[96];
+} LLVMIRPrimitiveOverrideInfo;
+
 typedef struct LLVMIRVMOrcInterface {
     uint32_t                 abi_version;
     uint32_t                 num_symbols;
@@ -159,6 +176,14 @@ typedef struct LLVMIRVMOrcInterface {
     uint32_t (*get_hot_methods)(LLVMIRHotMethodRecord *out, uint32_t max_count, uint32_t min_score);
     uint32_t (*get_pic_profile)(uintptr_t method_oop, LLVMIRPicSiteProfile *out, uint32_t max_sites, uint64_t *out_epoch);
     void     (*reset_telemetry)(void);
+    /* ABI v3 additions: live primitive override hooks (always appended at end) */
+    int      (*register_numbered_primitive)(int32_t prim_idx, void *fn, uint32_t unit_id, void **out_orig_fn);
+    int      (*unregister_numbered_primitive)(int32_t prim_idx);
+    int      (*register_named_primitive)(const char *module_name, const char *prim_name, void *fn, uint32_t unit_id, void **out_orig_fn);
+    int      (*unregister_named_primitive)(const char *module_name, const char *prim_name);
+    uint32_t (*reclaim_unit_primitives)(uint32_t unit_id);
+    uint32_t (*list_primitive_overrides)(LLVMIRPrimitiveOverrideInfo *out, uint32_t max_count);
+    void     (*unregister_all_primitives)(void);
 } LLVMIRVMOrcInterface;
 
 extern const LLVMIRVMOrcInterface *llvmir_orc_vm_interface(uint32_t abi_version);

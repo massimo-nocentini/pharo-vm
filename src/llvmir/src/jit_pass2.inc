@@ -1726,6 +1726,29 @@ llvmir_jit_evict_speculative_caches(void)
 }
 #endif
 
+static inline uint32_t
+llvmir_jit_oop_class_tag(Oop o)
+{
+    uint32_t tag = (uint32_t)(o & 7ULL);
+    if (tag != 0U) {
+        return tag;
+    }
+    return (*(uint32_t *)(uintptr_t)o) & SPUR_CLASS_INDEX_MASK;
+}
+
+static inline uint64_t
+llvmir_jit_pack_arg_tags(const char *sp, uint32_t nargs)
+{
+    uint32_t a0 = 0U, a1 = 0U;
+    if (nargs >= 1U) {
+        a0 = llvmir_jit_oop_class_tag(*(const Oop *)(sp + (size_t)(nargs - 1U) * 8U));
+    }
+    if (nargs >= 2U) {
+        a1 = llvmir_jit_oop_class_tag(*(const Oop *)(sp + (size_t)(nargs - 2U) * 8U));
+    }
+    return (uint64_t)a0 | ((uint64_t)a1 << 32);
+}
+
 static void
 llvmir_jit_flush_all_impl(int bump_aot_epoch)
 {
@@ -4970,6 +4993,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                     dst->meta          = (nn & 0xFFU) | ((nargs & 0xFFU) << 8) | ((ip_off & 0xFFFFU) << 16);
                     dst->callee_method = callee_m;
                     dst->target_entry  = (void *)&llvmir_jit_callee_tierup_stub;
+                    dst->reserved      = llvmir_jit_pack_arg_tags(arg_sp, nargs);
                     LLVMIRJitMethod *caller_jm = llvmir_jit_find_method(arg_method);
                     if (caller_jm) {
                         caller_jm->hot_score += 1U;
@@ -5038,6 +5062,7 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                 dst->meta          = (nn & 0xFFU) | ((nargs & 0xFFU) << 8) | ((ip_off & 0xFFFFU) << 16);
                 dst->callee_method = callee_m;
                 dst->target_entry  = jm ? (void *)jm->jit_entry : (void *)&llvmir_jit_callee_tierup_stub;
+                dst->reserved      = llvmir_jit_pack_arg_tags(arg_sp, nargs);
                 if (!jm) {
                     if (g_jit_pending_pic_cnt < LLVMIR_JIT_MAX_PENDING_PICS) {
                         g_jit_pending_pics[g_jit_pending_pic_cnt++] = dst;

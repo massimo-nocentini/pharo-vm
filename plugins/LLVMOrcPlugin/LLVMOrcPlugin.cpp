@@ -209,6 +209,7 @@ struct UnitRecord {
     bool retired = false;
     bool reclaimed = false;
     bool is_speculative = false;
+    bool is_primitive = false;
     uint16_t gen = 1;
     uint32_t unit_id = 0;
     uint32_t live_slot_count = 0;
@@ -323,6 +324,7 @@ struct CompiledObjectResult {
     bool ok = false;
     bool cache_hit = false;
     bool is_speculative = false;
+    bool is_primitive = false;
     uint64_t spec_epoch = 0;
     sqInt error_code = PrimErrGenericFailure;
     std::string error_msg;
@@ -1043,8 +1045,10 @@ static bool isExactE0FnSignature(const llvm::FunctionType *ft) {
 enum class HelperArgTy : uint8_t {
     Void,
     Ptr,
+    I8,
     I32,
     I64,
+    Float,
     Double
 };
 
@@ -1055,8 +1059,10 @@ static bool matchesHelperTy(const llvm::Type *ty, HelperArgTy expected) {
     switch (expected) {
         case HelperArgTy::Void:   return ty->isVoidTy();
         case HelperArgTy::Ptr:    return ty->isPointerTy();
+        case HelperArgTy::I8:     return ty->isIntegerTy(8);
         case HelperArgTy::I32:    return ty->isIntegerTy(32);
         case HelperArgTy::I64:    return ty->isIntegerTy(64);
+        case HelperArgTy::Float:  return ty->isFloatTy();
         case HelperArgTy::Double: return ty->isDoubleTy();
     }
     return false;
@@ -1110,7 +1116,43 @@ static const AllowedHelperProto kAllowedHelperProtos[] = {
     { "fmod",                         HelperCC::C,       HelperArgTy::Double, 2, { HelperArgTy::Double, HelperArgTy::Double } },
     { "sqrt",                         HelperCC::C,       HelperArgTy::Double, 1, { HelperArgTy::Double } },
     { "bzero",                        HelperCC::C,       HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "__bzero",                      HelperCC::C,       HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } }
+    { "__bzero",                      HelperCC::C,       HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    /* Live-editable primitive VM helpers (ABI v3) */
+    { "llvmir_prim_arg_count",        HelperCC::C,       HelperArgTy::I64,    0, {} },
+    { "llvmir_prim_stack_value",      HelperCC::C,       HelperArgTy::I64,    1, { HelperArgTy::I64 } },
+    { "llvmir_prim_pop_then_push",    HelperCC::C,       HelperArgTy::Void,   2, { HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_prim_fail_for",         HelperCC::C,       HelperArgTy::Void,   1, { HelperArgTy::I64 } },
+    { "llvmir_prim_true_obj",         HelperCC::C,       HelperArgTy::I64,    0, {} },
+    { "llvmir_prim_false_obj",        HelperCC::C,       HelperArgTy::I64,    0, {} },
+    { "llvmir_prim_nil_obj",          HelperCC::C,       HelperArgTy::I64,    0, {} },
+    { "llvmir_prim_bytes_data",       HelperCC::C,       HelperArgTy::Ptr,    2, { HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_prim_words32_data",     HelperCC::C,       HelperArgTy::Ptr,    2, { HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_prim_words64_data",     HelperCC::C,       HelperArgTy::Ptr,    2, { HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_prim_extract_double",   HelperCC::C,       HelperArgTy::I32,    2, { HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_prim_box_double",       HelperCC::C,       HelperArgTy::I64,    1, { HelperArgTy::Double } },
+    /* Leaf SIMD kernels (Stage 3 / Phase 3) */
+    { "llvmir_simd_first_diff_u8",         HelperCC::C, HelperArgTy::I64,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_compare_bytes_collated",HelperCC::C, HelperArgTy::I64,    5, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_simd_bytes_equal",           HelperCC::C, HelperArgTy::I32,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_index_of_byte",         HelperCC::C, HelperArgTy::I64,    4, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I8 } },
+    { "llvmir_simd_find_first_in_set",     HelperCC::C, HelperArgTy::I64,    4, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_simd_find_substring",        HelperCC::C, HelperArgTy::I64,    6, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_simd_copy_bytes_fwd",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_reverse_bytes",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_masked_copy_tail_u8",   HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_add_array",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_sub_array",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_mul_array",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_div_array",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_has_zero",          HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_add_scalar",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Double, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_sub_scalar",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Double, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_mul_scalar",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Double, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_equal",             HelperCC::C, HelperArgTy::I32,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_hash",              HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f32_dot",               HelperCC::C, HelperArgTy::Float,  3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_add_array",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_dot",               HelperCC::C, HelperArgTy::Double, 3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } }
 };
 
 static bool verifyAllowedHelperPrototype(const llvm::Function &F,
@@ -2677,7 +2719,7 @@ static bool materializeObjectUnit(const std::string &unitName,
         return false;
     }
 
-    bool emitE0 = (g_layout.has_jit != 0U);
+    bool emitE0 = (g_layout.has_jit != 0U) && !compiled.is_primitive;
     std::vector<UnitEntry> entries = std::move(compiled.entries);
     for (size_t k = 0; k < entries.size(); k++) {
         std::string wName = "__pharo_orc_entry_" + std::to_string(k);
@@ -2727,6 +2769,7 @@ static bool materializeObjectUnit(const std::string &unitName,
     rec.retired = false;
     rec.reclaimed = false;
     rec.is_speculative = compiled.is_speculative;
+    rec.is_primitive = compiled.is_primitive;
     rec.spec_epoch = compiled.spec_epoch;
     rec.gen = nextGen(rec.gen);
     rec.unit_id = unitId;
@@ -3080,6 +3123,10 @@ initialiseModule(void) {
         uint32_t negotiatedAbi = LLVMIR_ORC_ABI_VERSION;
         const LLVMIRVMOrcInterface *iface = getIface(LLVMIR_ORC_ABI_VERSION);
         if (!iface) {
+            negotiatedAbi = LLVMIR_ORC_ABI_VERSION_V2;
+            iface = getIface(LLVMIR_ORC_ABI_VERSION_V2);
+        }
+        if (!iface) {
             negotiatedAbi = LLVMIR_ORC_ABI_VERSION_V1;
             iface = getIface(LLVMIR_ORC_ABI_VERSION_V1);
         }
@@ -3090,7 +3137,9 @@ initialiseModule(void) {
 
         LLVMIRVMLayoutInfo layout = {};
         iface->get_layout(&layout);
-        if (layout.abi_version != negotiatedAbi || layout.has_aot == 0U) {
+        const uint32_t expectedLayoutAbi =
+            (negotiatedAbi >= LLVMIR_ORC_ABI_VERSION_V2) ? LLVMIR_ORC_ABI_VERSION_V2 : negotiatedAbi;
+        if (layout.abi_version != expectedLayoutAbi || layout.has_aot == 0U) {
             g_last_error = "VM AOT layout unavailable or ABI mismatch";
             return 0;
         }
@@ -3234,6 +3283,9 @@ shutdownModule(void) {
         shutdownAsyncWorker(false);
 
         if (g_vm_iface) {
+            if (g_vm_abi_version >= LLVMIR_ORC_ABI_VERSION && g_vm_iface->unregister_all_primitives) {
+                g_vm_iface->unregister_all_primitives();
+            }
             for (UnitRecord &u : g_units) {
                 if (u.in_use && !u.retired) {
                     g_vm_iface->retire_unit(u.unit_id);
@@ -3568,6 +3620,10 @@ primitiveRegister(void) {
         }
 
         UnitRecord &unit = g_units[unitIdx];
+        if (unit.is_primitive) {
+            return failWith(PrimErrBadArgument,
+                            "primitive units must be registered via primitiveRegisterNumberedPrimitive/NamedPrimitive");
+        }
         sqInt entryIdx = interpreterProxy->integerValueOf(entryIdxOop);
         if (entryIdx < 0 || static_cast<size_t>(entryIdx) >= unit.entries.size()) {
             return failWith(PrimErrBadIndex, "entryIdx out of bounds for unit");
@@ -4643,7 +4699,7 @@ primitiveHotMethods(void) {
         if (interpreterProxy->methodArgumentCount() != 2) {
             return failWith(PrimErrBadNumArgs, "Bad argument count");
         }
-        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION_V2
          || !g_vm_iface->get_hot_methods) {
             return failWith(PrimErrUnsupported,
                             "VM ORC telemetry requires ABI v2 (get_hot_methods unavailable)");
@@ -4765,7 +4821,7 @@ primitivePicProfileFor(void) {
         if (interpreterProxy->methodArgumentCount() != 1) {
             return failWith(PrimErrBadNumArgs, "Bad argument count");
         }
-        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION_V2
          || !g_vm_iface->get_pic_profile) {
             return failWith(PrimErrUnsupported,
                             "VM ORC telemetry requires ABI v2 (get_pic_profile unavailable)");
@@ -4887,7 +4943,7 @@ primitiveResetTelemetry(void) {
         if (interpreterProxy->methodArgumentCount() != 0) {
             return failWith(PrimErrBadNumArgs, "Bad argument count");
         }
-        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION_V2
          || !g_vm_iface->reset_telemetry) {
             return failWith(PrimErrUnsupported,
                             "VM ORC telemetry requires ABI v2 (reset_telemetry unavailable)");
@@ -4898,3 +4954,470 @@ primitiveResetTelemetry(void) {
     });
 }
 ORC_ACCESSOR_DEPTH(primitiveResetTelemetry);
+
+/* =========================================================================
+ * Phase 3 Wave 3B: Live-Editable Primitive Compilation & Mutable Override Hooks
+ * ========================================================================= */
+static CompiledObjectResult compilePrimitivePayloadToObject(const std::string &srcBytes,
+                                                            const std::string &symbolName,
+                                                            const std::string &unitName,
+                                                            int optLevel,
+                                                            const CompileEnvSnapshot &env) {
+    CompiledObjectResult result;
+    result.is_primitive = true;
+
+    if (!env.jtmb) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "JITTargetMachineBuilder unavailable";
+        return result;
+    }
+
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    llvm::SMDiagnostic diag;
+    std::unique_ptr<llvm::Module> M = llvm::parseAssemblyString(
+        llvm::StringRef(srcBytes.data(), srcBytes.size()), diag, *ctx);
+    if (!M) {
+        std::string diagStr;
+        llvm::raw_string_ostream os(diagStr);
+        diag.print(unitName.c_str(), os, /*ShowColors=*/false);
+        os.flush();
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = std::move(diagStr);
+        return result;
+    }
+
+    M->setModuleIdentifier(unitName);
+
+    llvm::CallingConv::ID e0CC = env.target_triple.isAArch64()
+        ? llvm::CallingConv::PreserveNone
+        : llvm::CallingConv::GHC;
+
+    std::string errMsg;
+    if (!validateModuleSecurity(*M, e0CC, env.preserve_most_cold_helpers,
+                                env.allowed_extern_syms, errMsg)) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+
+    llvm::Function *userFn = M->getFunction(symbolName);
+    if (!userFn || userFn->isDeclaration()) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = "primitive symbol '" + symbolName + "' not defined in IR module";
+        return result;
+    }
+    llvm::FunctionType *voidFnTy = llvm::FunctionType::get(
+        llvm::Type::getVoidTy(*ctx), /*isVarArg=*/false);
+    if (userFn->getFunctionType() != voidFnTy) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = "primitive symbol '" + symbolName + "' must have signature void ()";
+        return result;
+    }
+
+    {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            result.error_code = PrimErrBadArgument;
+            result.error_msg = "input primitive IR verification failed: " + verStr;
+            return result;
+        }
+    }
+
+    M->setTargetTriple(env.target_triple);
+    M->setDataLayout(env.data_layout);
+
+    for (llvm::Function &F : *M) {
+        if (!F.isDeclaration()) {
+            F.setLinkage(llvm::GlobalValue::InternalLinkage);
+            F.setVisibility(llvm::GlobalValue::DefaultVisibility);
+        }
+    }
+    for (llvm::GlobalVariable &GV : M->globals()) {
+        if (!GV.isDeclaration()) {
+            GV.setLinkage(llvm::GlobalValue::InternalLinkage);
+            GV.setVisibility(llvm::GlobalValue::DefaultVisibility);
+        }
+    }
+
+    llvm::Type *i64Ty = llvm::Type::getInt64Ty(*ctx);
+    auto *activeGV = new llvm::GlobalVariable(
+        *M, i64Ty, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+        /*Initializer=*/nullptr, "__pharo_orc_unit_active");
+    activeGV->setDSOLocal(false);
+
+    auto *hitsGV = new llvm::GlobalVariable(
+        *M, llvm::ArrayType::get(i64Ty, 1),
+        /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+        /*Initializer=*/nullptr, "__pharo_orc_unit_hits");
+    hitsGV->setDSOLocal(false);
+
+    llvm::Constant *one64 = llvm::ConstantInt::get(i64Ty, 1ULL);
+    llvm::Function *wrapper = llvm::Function::Create(
+        voidFnTy, llvm::GlobalValue::ExternalLinkage, "__pharo_orc_entry_0", M.get());
+    wrapper->addFnAttr(llvm::Attribute::NoUnwind);
+    wrapper->addFnAttr(llvm::Attribute::NoInline);
+
+    llvm::BasicBlock *bb = llvm::BasicBlock::Create(*ctx, "entry", wrapper);
+    llvm::IRBuilder<> B(bb);
+    llvm::Value *a0 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
+    B.CreateStore(B.CreateAdd(a0, one64), activeGV, /*isVolatile=*/true);
+    llvm::Value *hitsElemPtr = B.CreateInBoundsGEP(
+        i64Ty, hitsGV, llvm::ConstantInt::get(i64Ty, 0ULL));
+    llvm::Value *h0 = B.CreateLoad(i64Ty, hitsElemPtr, /*isVolatile=*/false);
+    B.CreateStore(B.CreateAdd(h0, one64), hitsElemPtr, /*isVolatile=*/false);
+    llvm::CallInst *ci = B.CreateCall(userFn);
+    ci->setTailCallKind(llvm::CallInst::TCK_None);
+    llvm::Value *a2 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
+    B.CreateStore(B.CreateSub(a2, one64), activeGV, /*isVolatile=*/true);
+    B.CreateRetVoid();
+
+    {
+        std::string verStr;
+        llvm::raw_string_ostream verOS(verStr);
+        if (llvm::verifyModule(*M, &verOS)) {
+            verOS.flush();
+            result.error_code = PrimErrGenericFailure;
+            result.error_msg = "post-wrapper primitive IR verification failed: " + verStr;
+            return result;
+        }
+    }
+
+    llvm::orc::JITTargetMachineBuilder localJTMB = *env.jtmb;
+    switch (optLevel) {
+        case 0: localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::None); break;
+        case 1: localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::Less); break;
+        case 2: localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::Default); break;
+        default: localJTMB.setCodeGenOptLevel(llvm::CodeGenOptLevel::Aggressive); break;
+    }
+    auto tmExp = localJTMB.createTargetMachine();
+    if (!tmExp) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "createTargetMachine failed: " + llvm::toString(tmExp.takeError());
+        return result;
+    }
+    std::unique_ptr<llvm::TargetMachine> TM = std::move(*tmExp);
+
+    if (!runOptimizationPasses(*M, *TM, optLevel, env.pipeline_mode,
+                               env.hot_cold_split, errMsg)) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+
+    llvm::SmallVector<char, 0> objVec;
+    {
+        llvm::raw_svector_ostream objOS(objVec);
+        llvm::legacy::PassManager codegenPM;
+        if (TM->addPassesToEmitFile(codegenPM, objOS, nullptr,
+                                    llvm::CodeGenFileType::ObjectFile)) {
+            result.error_code = PrimErrGenericFailure;
+            result.error_msg = "TargetMachine cannot emit primitive object file";
+            return result;
+        }
+        codegenPM.run(*M);
+    }
+    if (objVec.empty()) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "TargetMachine emitted empty primitive object file";
+        return result;
+    }
+
+    UnitEntry ue;
+    ue.fn_name = symbolName;
+    result.entries.push_back(std::move(ue));
+    result.obj_bytes.assign(objVec.data(), objVec.size());
+    result.ok = true;
+    return result;
+}
+
+/* 23. primitiveCompilePrimitive (4 args: irString, symbolName, unitName, optLevel) -> unitHandle */
+ORC_EXPORT(sqInt)
+primitiveCompilePrimitive(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        tryReclaimRetired();
+        if (interpreterProxy->methodArgumentCount() != 4) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION) {
+            return failWith(PrimErrUnsupported, "Live primitive overrides require ABI v3");
+        }
+        if (!g_enabled.load(std::memory_order_acquire)) {
+            return failWith(PrimErrUnsupported, "LLVMOrcPlugin disabled");
+        }
+
+        sqInt optOop  = interpreterProxy->stackValue(0);
+        sqInt nameOop = interpreterProxy->stackValue(1);
+        sqInt symOop  = interpreterProxy->stackValue(2);
+        sqInt irOop   = interpreterProxy->stackValue(3);
+
+        std::string irBytes, symName, unitName;
+        if (!extractBytes(irOop, irBytes) || irBytes.empty()
+         || !extractBytes(symOop, symName) || symName.empty()
+         || !extractBytes(nameOop, unitName)
+         || !interpreterProxy->isIntegerObject(optOop)) {
+            return failWith(PrimErrBadArgument, "invalid arguments to primitiveCompilePrimitive");
+        }
+        sqInt optLevel = interpreterProxy->integerValueOf(optOop);
+        if (optLevel < 0 || optLevel > 3) {
+            return failWith(PrimErrBadArgument, "optLevel must be in 0..3");
+        }
+        if (unitName.empty()) {
+            unitName = "live_prim_" + symName;
+        }
+
+        if (!ensureJIT()) {
+            return failWith(PrimErrGenericFailure, g_last_error);
+        }
+
+        CompileEnvSnapshot env = captureCompileEnv();
+
+        CompiledObjectResult compiled = compilePrimitivePayloadToObject(
+            irBytes, symName, unitName, static_cast<int>(optLevel), env);
+        if (!compiled.ok) {
+            return failWith(compiled.error_code, compiled.error_msg);
+        }
+
+        int64_t unitHandle = 0;
+        std::string matErr;
+        sqInt matCode = PrimErrGenericFailure;
+        if (!materializeObjectUnit(unitName, compiled, unitHandle, matErr, matCode)) {
+            return failWith(matCode, matErr);
+        }
+
+        g_last_error.clear();
+        return interpreterProxy->methodReturnInteger(static_cast<sqInt>(unitHandle));
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveCompilePrimitive);
+
+/* 24. primitiveRegisterNumberedPrimitive (2 args: unitHandle, primIndex) -> true */
+ORC_EXPORT(sqInt)
+primitiveRegisterNumberedPrimitive(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 2) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->register_numbered_primitive) {
+            return failWith(PrimErrUnsupported, "VM ORC ABI v3 required for register_numbered_primitive");
+        }
+        if (!g_enabled.load(std::memory_order_acquire)) {
+            return failWith(PrimErrUnsupported, "LLVMOrcPlugin disabled");
+        }
+
+        sqInt primIdxOop = interpreterProxy->stackValue(0);
+        sqInt unitHOop   = interpreterProxy->stackValue(1);
+        if (!interpreterProxy->isIntegerObject(unitHOop) || !interpreterProxy->isIntegerObject(primIdxOop)) {
+            return failWith(PrimErrBadArgument, "invalid arguments to primitiveRegisterNumberedPrimitive");
+        }
+        int64_t unitH = static_cast<int64_t>(interpreterProxy->integerValueOf(unitHOop));
+        sqInt primIdx = interpreterProxy->integerValueOf(primIdxOop);
+        if (primIdx <= 0 || primIdx > 0x7FFFFFFF) {
+            return failWith(PrimErrBadArgument, "primIndex must be a positive integer");
+        }
+
+        uint32_t unitIdx = 0;
+        uint16_t unitGen = 0;
+        if (!unpackHandle(unitH, HANDLE_UNIT, unitIdx, unitGen)
+         || unitIdx >= g_units.size()
+         || !g_units[unitIdx].in_use
+         || g_units[unitIdx].retired
+         || g_units[unitIdx].gen != unitGen) {
+            return failWith(PrimErrBadArgument, "invalid or retired unitHandle");
+        }
+        UnitRecord &unit = g_units[unitIdx];
+        if (!unit.is_primitive || unit.entries.empty() || !unit.entries[0].fn_ptr) {
+            return failWith(PrimErrBadArgument, "unitHandle is not a compiled primitive unit");
+        }
+
+        void *origFn = nullptr;
+        int rc = g_vm_iface->register_numbered_primitive(
+            static_cast<int32_t>(primIdx), unit.entries[0].fn_ptr, unit.unit_id, &origFn);
+        if (rc <= 0) {
+            return failWith(PrimErrGenericFailure, "register_numbered_primitive failed");
+        }
+        unit.live_slot_count++;
+        return interpreterProxy->methodReturnBool(1);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveRegisterNumberedPrimitive);
+
+/* 25. primitiveUnregisterNumberedPrimitive (1 arg: primIndex) -> bool */
+ORC_EXPORT(sqInt)
+primitiveUnregisterNumberedPrimitive(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 1) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->unregister_numbered_primitive) {
+            return failWith(PrimErrUnsupported, "VM ORC ABI v3 required");
+        }
+        sqInt primIdxOop = interpreterProxy->stackValue(0);
+        if (!interpreterProxy->isIntegerObject(primIdxOop)) {
+            return failWith(PrimErrBadArgument, "primIndex must be a SmallInteger");
+        }
+        sqInt primIdx = interpreterProxy->integerValueOf(primIdxOop);
+        int rc = g_vm_iface->unregister_numbered_primitive(static_cast<int32_t>(primIdx));
+        if (rc < 0) {
+            return failWith(PrimErrBadArgument, "invalid primIndex");
+        }
+        return interpreterProxy->methodReturnBool(rc > 0 ? 1 : 0);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveUnregisterNumberedPrimitive);
+
+/* 26. primitiveRegisterNamedPrimitive (3 args: unitHandle, moduleName, primName) -> true */
+ORC_EXPORT(sqInt)
+primitiveRegisterNamedPrimitive(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 3) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->register_named_primitive) {
+            return failWith(PrimErrUnsupported, "VM ORC ABI v3 required for register_named_primitive");
+        }
+        if (!g_enabled.load(std::memory_order_acquire)) {
+            return failWith(PrimErrUnsupported, "LLVMOrcPlugin disabled");
+        }
+
+        sqInt primNameOop = interpreterProxy->stackValue(0);
+        sqInt modNameOop  = interpreterProxy->stackValue(1);
+        sqInt unitHOop    = interpreterProxy->stackValue(2);
+        std::string modName, primName;
+        if (!interpreterProxy->isIntegerObject(unitHOop)
+         || !extractBytes(modNameOop, modName) || modName.empty()
+         || !extractBytes(primNameOop, primName) || primName.empty()) {
+            return failWith(PrimErrBadArgument, "invalid arguments to primitiveRegisterNamedPrimitive");
+        }
+        int64_t unitH = static_cast<int64_t>(interpreterProxy->integerValueOf(unitHOop));
+
+        uint32_t unitIdx = 0;
+        uint16_t unitGen = 0;
+        if (!unpackHandle(unitH, HANDLE_UNIT, unitIdx, unitGen)
+         || unitIdx >= g_units.size()
+         || !g_units[unitIdx].in_use
+         || g_units[unitIdx].retired
+         || g_units[unitIdx].gen != unitGen) {
+            return failWith(PrimErrBadArgument, "invalid or retired unitHandle");
+        }
+        UnitRecord &unit = g_units[unitIdx];
+        if (!unit.is_primitive || unit.entries.empty() || !unit.entries[0].fn_ptr) {
+            return failWith(PrimErrBadArgument, "unitHandle is not a compiled primitive unit");
+        }
+
+        void *origFn = nullptr;
+        int rc = g_vm_iface->register_named_primitive(
+            modName.c_str(), primName.c_str(), unit.entries[0].fn_ptr, unit.unit_id, &origFn);
+        if (rc <= 0) {
+            return failWith(PrimErrGenericFailure, "register_named_primitive failed");
+        }
+        unit.live_slot_count++;
+        return interpreterProxy->methodReturnBool(1);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveRegisterNamedPrimitive);
+
+/* 27. primitiveUnregisterNamedPrimitive (2 args: moduleName, primName) -> bool */
+ORC_EXPORT(sqInt)
+primitiveUnregisterNamedPrimitive(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 2) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->unregister_named_primitive) {
+            return failWith(PrimErrUnsupported, "VM ORC ABI v3 required");
+        }
+        sqInt primNameOop = interpreterProxy->stackValue(0);
+        sqInt modNameOop  = interpreterProxy->stackValue(1);
+        std::string modName, primName;
+        if (!extractBytes(modNameOop, modName) || modName.empty()
+         || !extractBytes(primNameOop, primName) || primName.empty()) {
+            return failWith(PrimErrBadArgument, "invalid arguments to primitiveUnregisterNamedPrimitive");
+        }
+        int rc = g_vm_iface->unregister_named_primitive(modName.c_str(), primName.c_str());
+        if (rc < 0) {
+            return failWith(PrimErrBadArgument, "unregister_named_primitive failed");
+        }
+        return interpreterProxy->methodReturnBool(rc > 0 ? 1 : 0);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveUnregisterNamedPrimitive);
+
+/* 28. primitiveListPrimitiveOverrides (0 args) -> Array of #(kind primIdx unitId modName primName) */
+ORC_EXPORT(sqInt)
+primitiveListPrimitiveOverrides(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->list_primitive_overrides) {
+            return failWith(PrimErrUnsupported, "VM ORC ABI v3 required");
+        }
+        LLVMIRPrimitiveOverrideInfo items[256];
+        uint32_t count = g_vm_iface->list_primitive_overrides(items, 256U);
+        sqInt arr = interpreterProxy->instantiateClassindexableSize(
+            interpreterProxy->classArray(), static_cast<sqInt>(count));
+        if (!arr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        for (uint32_t i = 0U; i < count; i++) {
+            const LLVMIRPrimitiveOverrideInfo &it = items[i];
+            interpreterProxy->pushRemappableOop(arr);
+            sqInt row = interpreterProxy->instantiateClassindexableSize(
+                interpreterProxy->classArray(), 5);
+            arr = interpreterProxy->popRemappableOop();
+            if (!row) {
+                return failWith(PrimErrNoMemory, "VM object allocation failed");
+            }
+            interpreterProxy->storePointerofObjectwithValue(
+                0, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(it.kind)));
+            interpreterProxy->storePointerofObjectwithValue(
+                1, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(it.prim_idx)));
+            interpreterProxy->storePointerofObjectwithValue(
+                2, row, interpreterProxy->integerObjectOf(static_cast<sqInt>(it.unit_id)));
+
+            interpreterProxy->pushRemappableOop(arr);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt modStr = makeByteString(std::string(it.module_name));
+            row = interpreterProxy->popRemappableOop();
+            arr = interpreterProxy->popRemappableOop();
+            if (!modStr) return failWith(PrimErrNoMemory, "VM object allocation failed");
+            interpreterProxy->storePointerofObjectwithValue(3, row, modStr);
+
+            interpreterProxy->pushRemappableOop(arr);
+            interpreterProxy->pushRemappableOop(row);
+            sqInt fnStr = makeByteString(std::string(it.prim_name));
+            row = interpreterProxy->popRemappableOop();
+            arr = interpreterProxy->popRemappableOop();
+            if (!fnStr) return failWith(PrimErrNoMemory, "VM object allocation failed");
+            interpreterProxy->storePointerofObjectwithValue(4, row, fnStr);
+
+            interpreterProxy->storePointerofObjectwithValue(static_cast<sqInt>(i), arr, row);
+        }
+        return interpreterProxy->methodReturnValue(arr);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveListPrimitiveOverrides);
+
+/* 29. primitiveUnregisterAllPrimitives (0 args) -> true */
+ORC_EXPORT(sqInt)
+primitiveUnregisterAllPrimitives(void) {
+    return runPrimitiveGuarded([&]() -> sqInt {
+        if (interpreterProxy->methodArgumentCount() != 0) {
+            return failWith(PrimErrBadNumArgs, "Bad argument count");
+        }
+        if (!g_vm_iface || g_vm_abi_version < LLVMIR_ORC_ABI_VERSION
+         || !g_vm_iface->unregister_all_primitives) {
+            return failWith(PrimErrUnsupported, "VM ORC ABI v3 required");
+        }
+        g_vm_iface->unregister_all_primitives();
+        return interpreterProxy->methodReturnBool(1);
+    });
+}
+ORC_ACCESSOR_DEPTH(primitiveUnregisterAllPrimitives);
