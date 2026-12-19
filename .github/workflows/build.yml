@@ -1089,18 +1089,54 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Configure bundled Hybrid LLVM-IR VM (Pass 1 + Pass 2 JIT + Pass 3 AOT + SIMD)
+      - name: Generate build-time PGO profile for Hybrid LLVM-IR VM (when llvm-profdata available)
+        id: llvmir-pgo
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm_bin="$RUNNER_TEMP/llvm-$LLVM_VERSION/bin"
+          pgo_out="$RUNNER_TEMP/llvmir-pgo/pharo-core.profdata"
+          if [ -x "$llvm_bin/llvm-profdata" ]; then
+            bash scripts/generate-llvmir-pgo.sh \
+              --build-dir build-llvmir-pgo-gen \
+              --out "$pgo_out" \
+              --with-jit \
+              --with-aot \
+              --aot-profile "$RUNNER_TEMP/aot-batteries-profile/aot_batteries_profile.json" \
+              --vm "$PWD/build-llvmir-stock/build/vm/pharo" \
+              --vmmaker-image "$PWD/build/build/vmmaker/image/VMMaker.image" \
+              --image "$PWD/build/build/vmmaker/image/VMMaker.image" \
+              --gen-src-dir "$PWD/build-stackvm" \
+              --jobs "$(nproc)"
+            echo "pgo_use=$pgo_out" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping build-time PGO: $llvm_bin/llvm-profdata not present in selective LLVM bundle"
+            echo "pgo_use=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure bundled Hybrid LLVM-IR VM (Pass 1 + Pass 2 JIT + Pass 3 AOT + SIMD + ThinLTO)
         shell: bash
         run: |
           set -euo pipefail
           test -f build-stackvm/generated/64/vm/src/interp.c
           test -f build-stackvm/generated/64/vm/include/interp.h
           test -s "$RUNNER_TEMP/aot-batteries-profile/aot_batteries_profile.json"
+          llvm_bin="$RUNNER_TEMP/llvm-$LLVM_VERSION/bin"
+          extra_cmake_args=()
+          if [ -n "${{ steps.llvmir-pgo.outputs.pgo_use }}" ]; then
+            extra_cmake_args+=(-DLLVM_IR_PGO_USE="${{ steps.llvmir-pgo.outputs.pgo_use }}")
+          fi
+          bolt_flag=OFF
+          if [ "${{ matrix.arch }}" = "x86_64" ] && [ -x "$llvm_bin/llvm-bolt" ]; then
+            bolt_flag=ON
+          fi
+          extra_cmake_args+=(-DLLVM_IR_BOLT="$bolt_flag")
           cmake -S . -B build-llvmir-hybrid \
             -DFLAVOUR=StackVM \
             -DLLVM_IR_INTERP=ON \
             -DLLVM_IR_JIT=ON \
             -DLLVM_IR_AOT=ON \
+            -DLLVM_IR_THINLTO=ON \
             -DLLVM_IR_AOT_PROFILE="$RUNNER_TEMP/aot-batteries-profile/aot_batteries_profile.json" \
             -DLLVMIR_PHARO_VM="$PWD/build-llvmir-stock/build/vm/pharo" \
             -DLLVMIR_PHARO_IMAGE="$PWD/build/build/vmmaker/image/VMMaker.image" \
@@ -1108,15 +1144,19 @@ jobs:
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
-            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+            -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" \
+            "${extra_cmake_args[@]}" 2>&1 | tee "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           if grep 'Adding third-party libraries' "$RUNNER_TEMP/configure-llvmir-hybrid.txt"; then exit 1; fi
-          llvm_bin="$RUNNER_TEMP/llvm-$LLVM_VERSION/bin"
           grep -Fq "LLVMIR_CLANG   = $llvm_bin/clang" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -Fq "LLVMIR_OPT     = $llvm_bin/opt" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -Fq "LLVMIR_LLC     = $llvm_bin/llc" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -Fq "LLVMIR_OBJDUMP = $llvm_bin/llvm-objdump" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          grep -Fq "LLVM_IR_THINLTO = ON (lld=$llvm_bin/ld.lld)" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          if [ "$bolt_flag" = "ON" ]; then
+            grep -Fq "LLVM_IR_BOLT    = ON" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
+          fi
           grep -Fq "LLVM_IR_JIT=ON: build-time Copy-and-Patch Baseline JIT (Pass 2, ${{ matrix.arch }}) enabled" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -Fq "LLVM_IR_AOT=ON: build-time Offline Whole-Method AOT (Pass 3, ${{ matrix.arch }}) enabled" "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
 
@@ -1125,6 +1165,16 @@ jobs:
 
       - name: Build bundled Hybrid LLVM-IR VM
         run: cmake --build build-llvmir-hybrid --parallel "$(nproc)"
+
+      - name: Post-link llvm-bolt layout optimization (Linux x86_64, when llvm-bolt available)
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/bolt-optimize-llvmir.sh \
+            --allow-skip \
+            --vm "$PWD/build-llvmir-hybrid/build/vm/pharo" \
+            --image "$PWD/build/build/vmmaker/image/VMMaker.image"
 
       - name: Package Hybrid LLVM-IR VM
         run: cmake --build build-llvmir-hybrid --target package

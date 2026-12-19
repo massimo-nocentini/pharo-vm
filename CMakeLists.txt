@@ -94,6 +94,10 @@ option(LLVM_IR_PGO_GEN
 								"Instrument native LLVM-IR Pass 1 & Pass 3 objects for build-time PGO profile generation" OFF)
 set(LLVM_IR_PGO_USE				""
 								CACHE FILEPATH "Merged LLVM .profdata file for build-time PGO optimization of Pass 1 & Pass 3")
+option(LLVM_IR_THINLTO
+								"Enable ThinLTO (-flto=thin + lld) across native LLVM-IR Pass 1, Pass 3 AOT, SIMD, and VM core" OFF)
+option(LLVM_IR_BOLT
+								"Emit ELF relocations (-Wl,--emit-relocs) for post-link llvm-bolt layout optimization (Linux native)" OFF)
 option(FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS
 								"Use inline memory accessors instead of macros"						ON)
 option(PHARO_VM_IN_WORKER_THREAD
@@ -580,6 +584,25 @@ if(LLVMIR_VERIFY_STAMPS)
 endif()
 if(LLVMIR_PGO_LINK_OPTIONS)
     target_link_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_PGO_LINK_OPTIONS})
+endif()
+if(LLVMIR_AOT_LINK_OPTIONS)
+    target_link_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_AOT_LINK_OPTIONS})
+    if(BUILD_VM_CORE_STATIC)
+        target_link_options(${VM_EXECUTABLE_NAME} PRIVATE ${LLVMIR_AOT_LINK_OPTIONS})
+    endif()
+endif()
+if(LLVMIR_THINLTO_COMPILE_OPTIONS)
+    target_compile_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_THINLTO_COMPILE_OPTIONS})
+endif()
+if(LLVMIR_THINLTO_LINK_OPTIONS)
+    target_link_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_THINLTO_LINK_OPTIONS})
+    if(BUILD_VM_CORE_STATIC)
+        target_link_options(${VM_EXECUTABLE_NAME} PRIVATE ${LLVMIR_THINLTO_LINK_OPTIONS})
+    endif()
+endif()
+if(LLVMIR_BOLT_LINK_OPTIONS)
+    target_link_options(${VM_LIBRARY_NAME} PRIVATE ${LLVMIR_BOLT_LINK_OPTIONS})
+    target_link_options(${VM_EXECUTABLE_NAME} PRIVATE ${LLVMIR_BOLT_EXE_LINK_OPTIONS})
 endif()
 
 if (${FEATURE_COMPILE_INLINE_MEMORY_ACCESSORS})

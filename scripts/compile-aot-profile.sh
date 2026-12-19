@@ -151,6 +151,7 @@ Options:
   --with-jit, --jit             Enable Pass 2 JIT hooks (prepare-interp, lower-pass1) or Entry-0 wrappers (aot-profile)
   --with-aot, --aot             Enable Pass 3 AOT hooks (prepare-interp, lower-pass1, lower-pass1-wasm)
   --pin-policy <policy>         Native --with-jit pin policy: auto | m6 | none (default: auto)
+  --preserve-most <0|1>         Native Pass 3 AOT cold helpers preserve_mostcc toggle (env: AOT_PRESERVE_MOST)
   --debug-info                  Native: emit DWARF subprogram & bytecode-PC line metadata
   -o, --output <path>           Output file path (required for prepare-interp, lower-pass2, extract-stencils; stdout if omitted for lower-pass1, lower-pass1-wasm, aot-profile)
   --vm <path>                   Pharo headless VM executable (env: LLVMIR_PHARO_VM)
@@ -191,6 +192,7 @@ ADDRESS32=0
 WITH_JIT=0
 WITH_AOT=0
 PIN_POLICY="auto"
+PRESERVE_MOST="${AOT_PRESERVE_MOST:-}"
 DEBUG_INFO=0
 OUT_FILE=""
 PHARO_VM="${LLVMIR_PHARO_VM:-}"
@@ -358,6 +360,18 @@ while [ $# -gt 0 ]; do
       PIN_POLICY="$2"
       shift 2
       ;;
+    --preserve-most)
+      [ $# -ge 2 ] || { echo "ERROR: --preserve-most requires 0 or 1" >&2; exit 2; }
+      case "$2" in
+        1|true|TRUE|on|ON|yes|YES) PRESERVE_MOST="1" ;;
+        0|false|FALSE|off|OFF|no|NO) PRESERVE_MOST="0" ;;
+        *)
+          echo "ERROR: invalid --preserve-most '$2' (expected 0 or 1)" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
     --debug-info)
       DEBUG_INFO=1
       shift
@@ -422,6 +436,18 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$PRESERVE_MOST" ]; then
+  case "$PRESERVE_MOST" in
+    1|true|TRUE|on|ON|yes|YES) PRESERVE_MOST="1" ;;
+    0|false|FALSE|off|OFF|no|NO) PRESERVE_MOST="0" ;;
+    *)
+      echo "ERROR: invalid AOT_PRESERVE_MOST '$PRESERVE_MOST' (expected 0 or 1)" >&2
+      exit 2
+      ;;
+  esac
+  export AOT_PRESERVE_MOST="$PRESERVE_MOST"
+fi
 
 case "$MODE" in
   aot-profile|prepare-interp|lower-pass1|lower-pass1-wasm|lower-pass2|extract-stencils|verify-ir) ;;
@@ -2223,7 +2249,7 @@ SMALLTALK_VERIFY_IR
 elif [ -n "$PROFILE" ]; then
   cat > "${WORK_DIR}/compile_aot.st" <<'SMALLTALK_COMPILE'
 [
-  | env profilePath canonicalPath targetSym osSym addr32 withJit pinPolicy debugInfo outPath
+  | env profilePath canonicalPath targetSym osSym addr32 withJit pinPolicy debugInfo preserveMostEnv outPath
     layoutCls compilerCls layout opts jsonText irText outFile |
   env := OSEnvironment current.
   profilePath := env at: 'AOT_PROFILE_PATH'.
@@ -2234,6 +2260,7 @@ elif [ -n "$PROFILE" ]; then
   withJit := (env at: 'AOT_WITH_JIT' ifAbsent: [ '0' ]) = '1'.
   pinPolicy := (env at: 'AOT_PIN_POLICY' ifAbsent: [ 'auto' ]) asSymbol.
   debugInfo := (env at: 'AOT_DEBUG_INFO' ifAbsent: [ '0' ]) = '1'.
+  preserveMostEnv := env at: 'AOT_PRESERVE_MOST' ifAbsent: [ '' ].
   outPath := env at: 'AOT_OUT_PATH'.
 
   layoutCls := Smalltalk globals at: #LLVMTargetLayout.
@@ -2248,6 +2275,9 @@ elif [ -n "$PROFILE" ]; then
   opts := Dictionary new.
   opts at: #pinPolicy put: pinPolicy.
   opts at: #debugInfo put: debugInfo.
+  preserveMostEnv isEmpty ifFalse: [
+    opts at: #preserveMostColdHelpers put: (preserveMostEnv = '1').
+    opts at: #preserveMost put: (preserveMostEnv = '1') ].
   opts at: #profilePath put: profilePath.
   canonicalPath isEmpty ifFalse: [ opts at: #canonicalPath put: canonicalPath ].
 

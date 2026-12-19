@@ -12,38 +12,53 @@
 #   scripts/generate-llvmir-pgo.sh [options]
 #
 # Options:
-#   --build-dir DIR    Instrumented build dir (default: build/stack-llvm-pgo-gen)
-#   --out FILE         Output .profdata path (default: build/llvmir-pgo/pharo-core.profdata)
-#   --with-aot         Also instrument & train Pass 3 AOT (default: ON)
-#   --no-aot           Train Pass 1 interpreter only
-#   --with-jit         Also enable Pass 2 JIT in the instrumented build (default: OFF)
-#   --image PATH       Add a Pharo .image to train on (may be passed multiple times;
-#                      defaults to available Pharo 13/14/15 images under build-wasm/)
-#   --gen-src-dir DIR  Directory holding generated/64/vm/src/interp.c (auto-detected if omitted)
-#   --jobs N           Parallel build jobs (default: nproc)
+#   --build-dir DIR       Instrumented build dir (default: build/stack-llvm-pgo-gen)
+#   --out FILE            Output .profdata path (default: build/llvmir-pgo/pharo-core.profdata)
+#   --with-aot            Also instrument & train Pass 3 AOT (default: ON)
+#   --no-aot              Train Pass 1 interpreter only
+#   --with-jit            Also enable Pass 2 JIT in the instrumented build (default: OFF)
+#   --aot-profile FILE    Pass 3 AOT profile JSON (passed to -DLLVM_IR_AOT_PROFILE)
+#   --vm PATH             Host Pharo VM executable for build-time llvm.st lowering
+#                         (passed to -DLLVMIR_PHARO_VM)
+#   --vmmaker-image PATH  Host VMMaker/Pharo .image for build-time llvm.st lowering
+#                         (passed to -DLLVMIR_PHARO_IMAGE)
+#   --image PATH          Add a Pharo .image to train on (may be passed multiple times;
+#                         always staged into a temporary copy before execution;
+#                         defaults to available Pharo 13/14/15 images under build-wasm/)
+#   --gen-src-dir DIR     Directory holding generated/64/vm/src/interp.c (auto-detected if omitted)
+#   --jobs N              Parallel build jobs (default: nproc)
+#   --allow-skip          Exit 0 without creating --out if llvm-profdata is unavailable
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build/stack-llvm-pgo-gen"
 OUT_PROFDATA="$ROOT_DIR/build/llvmir-pgo/pharo-core.profdata"
 GEN_SRC_ROOT=""
+AOT_PROFILE=""
+VMMAKER_VM=""
+VMMAKER_IMAGE=""
 WITH_AOT=ON
 WITH_JIT=OFF
+ALLOW_SKIP=0
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 IMAGES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --build-dir)   BUILD_DIR="$2"; shift 2 ;;
-        --out)         OUT_PROFDATA="$2"; shift 2 ;;
-        --gen-src-dir) GEN_SRC_ROOT="$2"; shift 2 ;;
-        --with-aot)    WITH_AOT=ON; shift ;;
-        --no-aot)      WITH_AOT=OFF; shift ;;
-        --with-jit)    WITH_JIT=ON; shift ;;
-        --image)       IMAGES+=("$2"); shift 2 ;;
-        --jobs)        JOBS="$2"; shift 2 ;;
+        --build-dir)     BUILD_DIR="$2"; shift 2 ;;
+        --out)           OUT_PROFDATA="$2"; shift 2 ;;
+        --gen-src-dir)   GEN_SRC_ROOT="$2"; shift 2 ;;
+        --aot-profile)   AOT_PROFILE="$2"; shift 2 ;;
+        --vm)            VMMAKER_VM="$2"; shift 2 ;;
+        --vmmaker-image) VMMAKER_IMAGE="$2"; shift 2 ;;
+        --with-aot)      WITH_AOT=ON; shift ;;
+        --no-aot)        WITH_AOT=OFF; shift ;;
+        --with-jit)      WITH_JIT=ON; shift ;;
+        --image)         IMAGES+=("$2"); shift 2 ;;
+        --jobs)          JOBS="$2"; shift 2 ;;
+        --allow-skip)    ALLOW_SKIP=1; shift ;;
         -h|--help)
-            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -82,13 +97,22 @@ if [[ -z "$CLANG_BIN" ]]; then
     echo "ERROR: upstream clang must be on PATH" >&2
     exit 1
 fi
-LLVM_BIN_DIR="$(dirname "$CLANG_BIN")"
+CLANG_REAL="$(readlink -f "$CLANG_BIN" 2>/dev/null || echo "$CLANG_BIN")"
+LLVM_BIN_DIR="$(dirname "$CLANG_REAL")"
+CXX_BIN="$LLVM_BIN_DIR/clang++"
+if [[ ! -x "$CXX_BIN" ]]; then
+    CXX_BIN="$(command -v clang++ || true)"
+fi
 if [[ -x "$LLVM_BIN_DIR/llvm-profdata" ]]; then
     PROFDATA_BIN="$LLVM_BIN_DIR/llvm-profdata"
 else
     PROFDATA_BIN="$(command -v llvm-profdata || true)"
 fi
 if [[ -z "$PROFDATA_BIN" ]]; then
+    if [[ "$ALLOW_SKIP" -eq 1 ]]; then
+        echo "generate-llvmir-pgo.sh: SKIP (llvm-profdata not found alongside $CLANG_BIN or on PATH)" >&2
+        exit 0
+    fi
     echo "ERROR: llvm-profdata not found alongside $CLANG_BIN or on PATH" >&2
     exit 1
 fi
@@ -125,6 +149,32 @@ for cache_sub in downloads deps; do
     fi
 done
 
+CMAKE_EXTRA_ARGS=()
+if [[ -n "$CXX_BIN" && -x "$CXX_BIN" ]]; then
+    CMAKE_EXTRA_ARGS+=(-DCMAKE_CXX_COMPILER="$CXX_BIN")
+fi
+if [[ -n "$AOT_PROFILE" ]]; then
+    if [[ ! -f "$AOT_PROFILE" ]]; then
+        echo "ERROR: --aot-profile not found: $AOT_PROFILE" >&2
+        exit 1
+    fi
+    CMAKE_EXTRA_ARGS+=(-DLLVM_IR_AOT_PROFILE="$AOT_PROFILE")
+fi
+if [[ -n "$VMMAKER_VM" ]]; then
+    if [[ ! -x "$VMMAKER_VM" ]]; then
+        echo "ERROR: --vm not found or not executable: $VMMAKER_VM" >&2
+        exit 1
+    fi
+    CMAKE_EXTRA_ARGS+=(-DLLVMIR_PHARO_VM="$VMMAKER_VM")
+fi
+if [[ -n "$VMMAKER_IMAGE" ]]; then
+    if [[ ! -f "$VMMAKER_IMAGE" ]]; then
+        echo "ERROR: --vmmaker-image not found: $VMMAKER_IMAGE" >&2
+        exit 1
+    fi
+    CMAKE_EXTRA_ARGS+=(-DLLVMIR_PHARO_IMAGE="$VMMAKER_IMAGE")
+fi
+
 echo "=== [1/3] Configuring & building LLVM_IR_PGO_GEN=ON VM ($BUILD_DIR) ==="
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
     -DCMAKE_C_COMPILER="$CLANG_BIN" \
@@ -132,6 +182,7 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
     -DFLAVOUR=StackVM \
     -DGENERATE_SOURCES=OFF \
     -DGENERATED_SOURCE_DIR="$GEN_SRC_ROOT" \
+    -DBUILD_WITH_GRAPHVIZ=OFF \
     -DBUILD_BUNDLE=OFF \
     -DFEATURE_LIB_CAIRO=OFF \
     -DFEATURE_LIB_SDL2=OFF \
@@ -148,7 +199,8 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
     -DLLVM_IR_JIT="$WITH_JIT" \
     -DLLVM_IR_AOT="$WITH_AOT" \
     -DLLVM_IR_PGO_GEN=ON \
-    -DLLVM_IR_PGO_USE=""
+    -DLLVM_IR_PGO_USE="" \
+    "${CMAKE_EXTRA_ARGS[@]}"
 
 cmake --build "$BUILD_DIR" --target pharo -j"$JOBS"
 
@@ -196,13 +248,38 @@ TRAIN_ST="
 'pgo-train-ok'
 "
 
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pharo-pgo-stage.XXXXXX")"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+stage_image() {
+    local src_img="$1"
+    local dst_dir="$2"
+    local src_dir src_base src_stem
+    src_dir="$(cd "$(dirname "$src_img")" && pwd)"
+    src_base="$(basename "$src_img")"
+    src_stem="${src_base%.image}"
+    mkdir -p "$dst_dir"
+    cp "$src_dir/$src_base" "$dst_dir/$src_base"
+    if [[ -f "$src_dir/$src_stem.changes" ]]; then
+        cp "$src_dir/$src_stem.changes" "$dst_dir/$src_stem.changes"
+    fi
+    shopt -s nullglob
+    for src_file in "$src_dir"/*.sources; do
+        ln -sf "$src_file" "$dst_dir/$(basename "$src_file")"
+    done
+    shopt -u nullglob
+    echo "$dst_dir/$src_base"
+}
+
 echo "=== [2/3] Training on ${#IMAGES[@]} Pharo image(s) ==="
 idx=0
 for img in "${IMAGES[@]}"; do
     idx=$((idx + 1))
+    staged_img="$(stage_image "$img" "$STAGE_ROOT/img-$idx")"
     echo "  [$idx/${#IMAGES[@]}] Training on $img ..."
-    train_out="$(LLVM_PROFILE_FILE="$RAW_DIR/pharo-${idx}-%p-%m.profraw" \
-        "$VM_BIN" --headless "$img" eval "$TRAIN_ST")"
+    train_out="$(cd "$(dirname "$staged_img")" && \
+        LLVM_PROFILE_FILE="$RAW_DIR/pharo-${idx}-%p-%m.profraw" \
+        "$VM_BIN" --headless "$staged_img" --no-default-preferences eval "$TRAIN_ST")"
     echo "    -> $train_out"
     if [[ "$train_out" != *"pgo-train-ok"* ]]; then
         echo "ERROR: PGO training on $img did not print 'pgo-train-ok'" >&2

@@ -119,6 +119,33 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/IPO/HotColdSplitting.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/GVN.h"
+#include "llvm/Transforms/Scalar/GuardWidening.h"
+#include "llvm/Transforms/Scalar/IndVarSimplify.h"
+#include "llvm/Transforms/Scalar/JumpThreading.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/LoopDeletion.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
+#include "llvm/Transforms/Scalar/LoopPredication.h"
+#include "llvm/Transforms/Scalar/LoopRotation.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
+#include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
+#include "llvm/Transforms/Scalar/LowerWidenableCondition.h"
+#include "llvm/Transforms/Scalar/SCCP.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/Scalar/SimpleLoopUnswitch.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/LCSSA.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
+#include "llvm/Transforms/Vectorize/LoopVectorize.h"
+#include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 
 /* Pharo VM headers (include/pharovm/common is supplied via -iquote in
  * cmake/llvmorc.cmake so common/assert.h never shadows system <assert.h>,
@@ -213,6 +240,15 @@ static const LLVMIRVMOrcInterface *g_vm_iface = nullptr;
 static uint32_t g_vm_abi_version = 0U;
 static LLVMIRVMLayoutInfo g_layout = {};
 
+enum class OrcPipelineMode : uint8_t {
+    Spur64  = 0U,
+    Default = 1U
+};
+
+static const char *pipelineModeName(OrcPipelineMode mode) {
+    return (mode == OrcPipelineMode::Default) ? "default" : "spur64";
+}
+
 static bool g_llvm_targets_initialized = false;
 static bool g_fatal_handler_installed = false;
 static std::atomic<bool> g_enabled{false};
@@ -220,6 +256,9 @@ static bool g_verify_each = false;
 static bool g_dump_obj = false;
 static std::atomic<bool> g_enable_perf{false};
 static std::atomic<bool> g_enable_gdb{false};
+static std::atomic<uint8_t> g_pipeline_mode{static_cast<uint8_t>(OrcPipelineMode::Spur64)};
+static std::atomic<bool> g_hot_cold_split{true};
+static bool g_preserve_most_cold_helpers = false;
 
 static uint16_t g_session_id = 0;
 static uint32_t g_session_counter = 0;
@@ -241,9 +280,11 @@ static std::unordered_map<int32_t, RawSlotEntryRef> g_raw_slot_to_entry;
 static std::string g_last_error;
 static std::atomic<bool> g_llvm_poisoned{false};
 
-/* Persistent disk ObjectCache state (guarded by g_cache_mutex). */
+/* Persistent disk ObjectCache state (guarded by g_cache_mutex).
+ * Policy version 3: trimmed Spur64 PassBuilder pipeline, HotColdSplitting,
+ * and preserve_mostcc on the 7 AOT-only cold runtime helpers. */
 static constexpr uint64_t kDefaultCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kOrcCachePolicyVersion = 2U;
+static constexpr uint32_t kOrcCachePolicyVersion = 3U;
 static constexpr char kOrcObjMagic[8] = { 'P', 'O', 'R', 'C', '0', '0', '0', '2' };
 static constexpr size_t kOrcObjDigestOffset = 8U + 4U + 4U + 4U + 8U; /* 28 bytes */
 static constexpr size_t kOrcObjHeaderSize = kOrcObjDigestOffset + 32U; /* 60 bytes */
@@ -267,6 +308,9 @@ struct CompileEnvSnapshot {
     uint64_t layout_hash = 0;
     bool emit_e0 = false;
     bool verify_each = false;
+    OrcPipelineMode pipeline_mode = OrcPipelineMode::Spur64;
+    bool hot_cold_split = true;
+    bool preserve_most_cold_helpers = false;
     std::string host_triple;
     std::string host_cpu;
     std::string host_features_str;
@@ -848,6 +892,7 @@ static bool isAllowedIntrinsic(llvm::StringRef name) {
         "llvm.usub.with.overflow.",
         "llvm.expect.",
         "llvm.assume",
+        "llvm.experimental.widenable.condition",
         "llvm.fabs.",
         "llvm.sqrt.",
         "llvm.fma.",
@@ -1017,9 +1062,15 @@ static bool matchesHelperTy(const llvm::Type *ty, HelperArgTy expected) {
     return false;
 }
 
+enum class HelperCC : uint8_t {
+    C       = 0,
+    E0      = 1,
+    AotCold = 2
+};
+
 struct AllowedHelperProto {
     const char *name;
-    bool useE0CC;
+    HelperCC ccKind;
     HelperArgTy ret;
     uint8_t numParams;
     HelperArgTy params[9];
@@ -1031,45 +1082,60 @@ static bool isAllowedExternalGlobal(llvm::StringRef name) {
         || name == "llvmir_aot_force_bail";
 }
 
+/* Note: ONLY the 7 AOT-only cold helpers use HelperCC::AotCold (preserve_mostcc
+ * when the VM exports llvmir_aot_preserve_most_cold_helpers == 1). Helpers shared
+ * with Pass 1/Pass 2 stencils MUST always keep HelperCC::C. */
 static const AllowedHelperProto kAllowedHelperProtos[] = {
-    { "llvmir_rt_aot_events",         false, HelperArgTy::I32,    6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
-    { "llvmir_rt_aot_send_miss",      false, HelperArgTy::I32,    9, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32, HelperArgTy::I32, HelperArgTy::I32 } },
-    { "llvmir_rt_return",             false, HelperArgTy::Void,   7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32 } },
-    { "llvmir_rt_generic",            false, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "llvmir_rt_overflow",           false, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "llvmir_rt_arith_mixed",        false, HelperArgTy::I32,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "llvmir_rt_float_box",          false, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Double } },
-    { "llvmir_rt_marry_this_context", false, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "llvmir_rt_marry_for_closure",  false, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
-    { "llvmir_rt_context_ivar",       false, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
-    { "llvmir_rt_aot_prim",           false, HelperArgTy::I32,    7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
-    { "llvmir_rt_exec_method",        false, HelperArgTy::Void,   7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
-    { "llvmir_rt_aot_tierup_jit",     false, HelperArgTy::I32,    7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
-    { "llvmir_aot_exec_e0",           true,  HelperArgTy::I64,    6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
-    { "llvmir_aot_try_adopt_word_ci", false, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I32 } },
-    { "llvmir_aot_is_bitxor_sel",     false, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "llvmir_aot_verify_ksel",       false, HelperArgTy::I32,    3, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
-    { "llvmir_aot_retired_stub",      false, HelperArgTy::I64,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
-    { "memcpy",                       false, HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "memmove",                      false, HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "memset",                       false, HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::I32, HelperArgTy::I64 } },
-    { "fmod",                         false, HelperArgTy::Double, 2, { HelperArgTy::Double, HelperArgTy::Double } },
-    { "sqrt",                         false, HelperArgTy::Double, 1, { HelperArgTy::Double } },
-    { "bzero",                        false, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "__bzero",                      false, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } }
+    { "llvmir_rt_aot_events",         HelperCC::AotCold, HelperArgTy::I32,    6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_aot_send_miss",      HelperCC::AotCold, HelperArgTy::I32,    9, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32, HelperArgTy::I32, HelperArgTy::I32 } },
+    { "llvmir_rt_return",             HelperCC::C,       HelperArgTy::Void,   7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_generic",            HelperCC::C,       HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_overflow",           HelperCC::C,       HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_arith_mixed",        HelperCC::C,       HelperArgTy::I32,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_float_box",          HelperCC::C,       HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Double } },
+    { "llvmir_rt_marry_this_context", HelperCC::C,       HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_rt_marry_for_closure",  HelperCC::C,       HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_context_ivar",       HelperCC::C,       HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_rt_aot_prim",           HelperCC::AotCold, HelperArgTy::I32,    7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_rt_exec_method",        HelperCC::C,       HelperArgTy::Void,   7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_rt_aot_tierup_jit",     HelperCC::AotCold, HelperArgTy::I32,    7, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_aot_exec_e0",           HelperCC::E0,      HelperArgTy::I64,    6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_aot_try_adopt_word_ci", HelperCC::AotCold, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I32 } },
+    { "llvmir_aot_is_bitxor_sel",     HelperCC::AotCold, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_aot_verify_ksel",       HelperCC::AotCold, HelperArgTy::I32,    3, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "llvmir_aot_retired_stub",      HelperCC::C,       HelperArgTy::I64,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32 } },
+    { "memcpy",                       HelperCC::C,       HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "memmove",                      HelperCC::C,       HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "memset",                       HelperCC::C,       HelperArgTy::Ptr,    3, { HelperArgTy::Ptr, HelperArgTy::I32, HelperArgTy::I64 } },
+    { "fmod",                         HelperCC::C,       HelperArgTy::Double, 2, { HelperArgTy::Double, HelperArgTy::Double } },
+    { "sqrt",                         HelperCC::C,       HelperArgTy::Double, 1, { HelperArgTy::Double } },
+    { "bzero",                        HelperCC::C,       HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "__bzero",                      HelperCC::C,       HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } }
 };
 
 static bool verifyAllowedHelperPrototype(const llvm::Function &F,
                                          llvm::CallingConv::ID e0CC,
+                                         bool preserveMostColdHelpers,
                                          std::string &errOut) {
     llvm::StringRef name = F.getName();
     for (const AllowedHelperProto &p : kAllowedHelperProtos) {
         if (name != p.name) {
             continue;
         }
-        llvm::CallingConv::ID expectedCC = p.useE0CC ? e0CC : llvm::CallingConv::C;
+        llvm::CallingConv::ID expectedCC = llvm::CallingConv::C;
+        if (p.ccKind == HelperCC::E0) {
+            expectedCC = e0CC;
+        } else if (p.ccKind == HelperCC::AotCold) {
+            expectedCC = preserveMostColdHelpers
+                ? llvm::CallingConv::PreserveMost
+                : llvm::CallingConv::C;
+        }
         if (F.getCallingConv() != expectedCC) {
-            errOut = "external helper '" + name.str() + "' has invalid calling convention";
+            const char *expectedName =
+                (expectedCC == llvm::CallingConv::PreserveMost) ? "preserve_mostcc"
+                : ((expectedCC == llvm::CallingConv::C) ? "ccc" : "e0cc");
+            errOut = "external helper '" + name.str()
+                   + "' has invalid calling convention (expected " + expectedName + ")";
             return false;
         }
         const llvm::FunctionType *ft = F.getFunctionType();
@@ -1095,6 +1161,7 @@ static bool verifyAllowedHelperPrototype(const llvm::Function &F,
 
 static bool validateModuleSecurity(const llvm::Module &M,
                                    llvm::CallingConv::ID e0CC,
+                                   bool preserveMostColdHelpers,
                                    const std::unordered_set<std::string> &allowedExternSyms,
                                    std::string &errOut) {
     if (!M.getModuleInlineAsm().empty()) {
@@ -1177,7 +1244,7 @@ static bool validateModuleSecurity(const llvm::Module &M,
                     errOut = "forbidden external symbol: " + F.getName().str();
                     return false;
                 }
-                if (!verifyAllowedHelperPrototype(F, e0CC, errOut)) {
+                if (!verifyAllowedHelperPrototype(F, e0CC, preserveMostColdHelpers, errOut)) {
                     return false;
                 }
             }
@@ -1586,11 +1653,20 @@ static std::string computeCacheKeyHex(const CompileEnvSnapshot &env,
     sha256UpdateU32LE(h, LLVMIR_ORC_ABI_VERSION);
     sha256UpdateU64LE(h, env.layout_hash);
     sha256UpdateU32LE(h, static_cast<uint32_t>(optLevel));
-    uint8_t flags[2] = {
+    const OrcPipelineMode effPipelineMode =
+        (optLevel >= 2) ? env.pipeline_mode : OrcPipelineMode::Default;
+    const bool effHotColdSplit =
+        (optLevel >= 2 && effPipelineMode == OrcPipelineMode::Spur64)
+            ? env.hot_cold_split
+            : false;
+    uint8_t flags[5] = {
         static_cast<uint8_t>(env.emit_e0 ? 1U : 0U),
-        static_cast<uint8_t>(isBitcode ? 1U : 0U)
+        static_cast<uint8_t>(isBitcode ? 1U : 0U),
+        static_cast<uint8_t>(effPipelineMode),
+        static_cast<uint8_t>(effHotColdSplit ? 1U : 0U),
+        static_cast<uint8_t>(env.preserve_most_cold_helpers ? 1U : 0U)
     };
-    h.update(llvm::ArrayRef<uint8_t>(flags, 2));
+    h.update(llvm::ArrayRef<uint8_t>(flags, 5));
 
     std::vector<std::string> sortedSyms(env.allowed_extern_syms.begin(),
                                         env.allowed_extern_syms.end());
@@ -1606,7 +1682,7 @@ static std::string computeCacheKeyHex(const CompileEnvSnapshot &env,
     for (const AllowedHelperProto &p : kAllowedHelperProtos) {
         sha256UpdateFramed(h, p.name);
         uint8_t protoMeta[3] = {
-            static_cast<uint8_t>(p.useE0CC ? 1U : 0U),
+            static_cast<uint8_t>(p.ccKind),
             static_cast<uint8_t>(p.ret),
             p.numParams
         };
@@ -1966,6 +2042,10 @@ static CompileEnvSnapshot captureCompileEnv() {
     env.layout_hash = g_layout.layout_hash;
     env.emit_e0 = (g_layout.has_jit != 0U);
     env.verify_each = g_verify_each;
+    env.pipeline_mode = static_cast<OrcPipelineMode>(
+        g_pipeline_mode.load(std::memory_order_acquire));
+    env.hot_cold_split = g_hot_cold_split.load(std::memory_order_acquire);
+    env.preserve_most_cold_helpers = g_preserve_most_cold_helpers;
     env.host_triple = g_host_triple;
     env.host_cpu = g_host_cpu;
     env.host_features_str = g_host_features_str;
@@ -1978,10 +2058,45 @@ static CompileEnvSnapshot captureCompileEnv() {
     return env;
 }
 
+static bool moduleDeclaresPrefix(const llvm::Module &M, llvm::StringRef prefix) {
+    for (const llvm::Function &F : M) {
+        if (F.isDeclaration() && F.getName().starts_with(prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Note on llvm::orc::ReOptimizeLayer:
+ * We intentionally do NOT attach ORC's ReOptimizeLayer here. ReOptimizeLayer
+ * sits on an IRLayer, keeps ThreadSafeModule IR resident in memory, injects
+ * call-count instrumentation, and routes calls through RedirectableSymbolManager
+ * trampolines. Our architecture instead compiles IR -> relocatable .o on a
+ * background thread with a persistent disk ObjectCache and performs zero-trampoline
+ * multi-tier re-optimization (e.g., -O1 -> -O3 with fresh Pass 2 PIC feedback)
+ * via Smalltalk LLVMOrcEngine + atomic LLVMIRAotSlot swap + deferred refcounted
+ * unit reclamation.
+ *
+ * Widenable condition ordering:
+ * LLVM's default<O2/O3> pipeline does NOT run LowerWidenableConditionPass, and
+ * @llvm.experimental.widenable.condition() carries memory(inaccessiblemem: readwrite)
+ * which inhibits GVN, JumpThreading, and SimpleLoopUnswitch if left unlowered.
+ * Whenever a module declares @llvm.experimental.widenable.condition, we ALWAYS
+ * run GuardWidening + LoopPredication -> LowerWidenableCondition BEFORE the main
+ * GVN/JumpThreading/SimpleLoopUnswitch/O3 passes in BOTH 'spur64' and 'default'
+ * pipelines (and LowerWidenableCondition at -O0/-O1 so ISel never sees it).
+ */
 static bool runOptimizationPasses(llvm::Module &M,
                                   llvm::TargetMachine &TM,
                                   int optLevel,
+                                  OrcPipelineMode pipelineMode,
+                                  bool hotColdSplit,
                                   std::string &errOut) {
+    if (optLevel < 0 || optLevel > 3) {
+        errOut = "invalid optLevel (expected 0..3)";
+        return false;
+    }
+
     llvm::LoopAnalysisManager LAM;
     llvm::FunctionAnalysisManager FAM;
     llvm::CGSCCAnalysisManager CGAM;
@@ -1995,23 +2110,140 @@ static bool runOptimizationPasses(llvm::Module &M,
     PB.registerLoopAnalyses(LAM);
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
+    const bool hasWidenable =
+        moduleDeclaresPrefix(M, "llvm.experimental.widenable.condition");
+
     llvm::ModulePassManager MPM;
-    switch (optLevel) {
-        case 0:
-            MPM = PB.buildO0DefaultPipeline(llvm::OptimizationLevel::O0);
-            break;
-        case 1:
-            MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1);
-            break;
-        case 2:
-            MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
-            break;
-        case 3:
-            MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-            break;
-        default:
-            errOut = "invalid optLevel (expected 0..3)";
-            return false;
+
+    if (optLevel == 0) {
+        if (hasWidenable) {
+            llvm::FunctionPassManager WPM;
+            WPM.addPass(llvm::LowerWidenableConditionPass());
+            MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(WPM)));
+        }
+        MPM.addPass(PB.buildO0DefaultPipeline(llvm::OptimizationLevel::O0));
+        MPM.run(M, MAM);
+        return true;
+    }
+
+    if (pipelineMode == OrcPipelineMode::Default || optLevel == 1) {
+        if (hasWidenable) {
+            llvm::FunctionPassManager WPM;
+            if (optLevel >= 2) {
+                WPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+                WPM.addPass(llvm::SimplifyCFGPass());
+                WPM.addPass(llvm::InstCombinePass());
+                WPM.addPass(llvm::LoopSimplifyPass());
+                WPM.addPass(llvm::LCSSAPass());
+                llvm::LoopPassManager WLPM;
+                WLPM.addPass(llvm::LoopRotatePass());
+                WLPM.addPass(llvm::LoopPredicationPass());
+                WPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+                    std::move(WLPM), /*UseMemorySSA=*/false));
+                WPM.addPass(llvm::GuardWideningPass());
+            }
+            WPM.addPass(llvm::LowerWidenableConditionPass());
+            if (optLevel >= 2) {
+                WPM.addPass(llvm::InstCombinePass());
+                WPM.addPass(llvm::SimplifyCFGPass());
+            }
+            MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(WPM)));
+        }
+        llvm::OptimizationLevel OL = (optLevel == 1)
+            ? llvm::OptimizationLevel::O1
+            : ((optLevel == 2) ? llvm::OptimizationLevel::O2
+                               : llvm::OptimizationLevel::O3);
+        MPM.addPass(PB.buildPerModuleDefaultPipeline(OL));
+        MPM.run(M, MAM);
+        return true;
+    }
+
+    /* Custom trimmed Spur64 PassBuilder pipeline (optLevel 2 or 3):
+     * Skips C++/ObjC/Coroutines/OpenMP/heavy CGSCC passes while running the
+     * exact high-ROI scalar, guard-widening, loop, vectorization, and
+     * hot/cold splitting passes for single-method Spur64 AOT IR. */
+    MPM.addPass(llvm::AlwaysInlinerPass(/*InsertLifetime=*/false));
+
+    llvm::FunctionPassManager FPM;
+
+    /* Phase 1: SSA promotion & early canonicalization. */
+    FPM.addPass(llvm::LowerExpectIntrinsicPass());
+    FPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    FPM.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
+    FPM.addPass(llvm::SimplifyCFGPass());
+    FPM.addPass(llvm::InstCombinePass());
+
+    /* Phase 2: Guard widening & loop predication BEFORE GVN/JumpThreading/Unswitch,
+     * followed immediately by LowerWidenableConditionPass so no unlowered
+     * memory(inaccessiblemem: readwrite) widenable.condition intrinsic remains. */
+    if (hasWidenable) {
+        FPM.addPass(llvm::LoopSimplifyPass());
+        FPM.addPass(llvm::LCSSAPass());
+        llvm::LoopPassManager PredLPM;
+        PredLPM.addPass(llvm::LoopRotatePass());
+        PredLPM.addPass(llvm::LoopPredicationPass());
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            std::move(PredLPM), /*UseMemorySSA=*/false));
+        FPM.addPass(llvm::GuardWideningPass());
+        FPM.addPass(llvm::LowerWidenableConditionPass());
+        FPM.addPass(llvm::InstCombinePass());
+        FPM.addPass(llvm::SimplifyCFGPass());
+    }
+
+    /* Phase 3: Value numbering, threading & range propagation. */
+    FPM.addPass(llvm::JumpThreadingPass());
+    FPM.addPass(llvm::CorrelatedValuePropagationPass());
+    FPM.addPass(llvm::SimplifyCFGPass());
+    FPM.addPass(llvm::InstCombinePass());
+    FPM.addPass(llvm::GVNPass());
+    FPM.addPass(llvm::SCCPPass());
+    FPM.addPass(llvm::InstCombinePass());
+
+    /* Phase 4: Loop canonicalization, LICM, unswitching (hoists invariant
+     * epoch/class guards), IndVarSimplify, deletion, and full unrolling.
+     * Split into two LoopPassManager adaptors matching upstream
+     * PassBuilderPipelines.cpp so MemorySSA is maintained only across LPM1
+     * and not invalidated by IndVarSimplify/LoopDeletion/LoopFullUnroll. */
+    FPM.addPass(llvm::LoopSimplifyPass());
+    FPM.addPass(llvm::LCSSAPass());
+    {
+        llvm::LoopPassManager LPM1;
+        LPM1.addPass(llvm::LoopRotatePass());
+        LPM1.addPass(llvm::LICMPass(llvm::LICMOptions()));
+        LPM1.addPass(llvm::SimpleLoopUnswitchPass(
+            /*NonTrivial=*/false, /*Trivial=*/true));
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            std::move(LPM1), /*UseMemorySSA=*/true));
+
+        llvm::LoopPassManager LPM2;
+        LPM2.addPass(llvm::IndVarSimplifyPass());
+        LPM2.addPass(llvm::LoopDeletionPass());
+        LPM2.addPass(llvm::LoopFullUnrollPass(optLevel));
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            std::move(LPM2), /*UseMemorySSA=*/false));
+    }
+
+    /* Phase 5: Auto-vectorization & partial/pragma loop unrolling. */
+    FPM.addPass(llvm::LoopVectorizePass());
+    FPM.addPass(llvm::SLPVectorizerPass());
+    FPM.addPass(llvm::LoopUnrollPass(
+        llvm::LoopUnrollOptions(optLevel, /*OnlyWhenForced=*/false,
+                                /*ForgetAllSCEV=*/false)));
+
+    /* Phase 6: Late scalar cleanup. */
+    FPM.addPass(llvm::InstCombinePass());
+    FPM.addPass(llvm::DSEPass());
+    FPM.addPass(llvm::ADCEPass());
+    FPM.addPass(llvm::SimplifyCFGPass());
+
+    MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM)));
+
+    /* Phase 7: Outline cold bailout/helper regions into internal .cold functions
+     * so hot Spur64 loops keep compact I-cache footprint. JITLink resolves the
+     * internal .cold helpers directly within the unit's .o text section while
+     * the exported __pharo_orc_entry_* wrapper table stays untouched. */
+    if (hotColdSplit) {
+        MPM.addPass(llvm::HotColdSplittingPass());
     }
 
     MPM.run(M, MAM);
@@ -2092,7 +2324,8 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
 
     /* 1. Security & allowlist checks BEFORE any transformation. */
     std::string errMsg;
-    if (!validateModuleSecurity(*M, e0CC, env.allowed_extern_syms, errMsg)) {
+    if (!validateModuleSecurity(*M, e0CC, env.preserve_most_cold_helpers,
+                                env.allowed_extern_syms, errMsg)) {
         result.error_code = PrimErrBadArgument;
         result.error_msg = std::move(errMsg);
         return result;
@@ -2304,7 +2537,8 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
     }
     std::unique_ptr<llvm::TargetMachine> TM = std::move(*tmExp);
 
-    if (!runOptimizationPasses(*M, *TM, optLevel, errMsg)) {
+    if (!runOptimizationPasses(*M, *TM, optLevel, env.pipeline_mode,
+                               env.hot_cold_split, errMsg)) {
         result.error_code = PrimErrGenericFailure;
         result.error_msg = std::move(errMsg);
         return result;
@@ -2866,6 +3100,12 @@ initialiseModule(void) {
         g_layout = layout;
         g_async_exiting.store(false, std::memory_order_release);
 
+        g_preserve_most_cold_helpers = false;
+        if (auto *pmFlag = reinterpret_cast<const uint32_t *>(
+                dlsym(RTLD_DEFAULT, "llvmir_aot_preserve_most_cold_helpers"))) {
+            g_preserve_most_cold_helpers = (*pmFlag != 0U);
+        }
+
         if (!g_fatal_handler_installed) {
             llvm::install_fatal_error_handler(orcFatalErrorHandler, nullptr);
             g_fatal_handler_installed = true;
@@ -2914,6 +3154,22 @@ initialiseModule(void) {
         const char *gdbEnv = std::getenv("PHARO_LLVM_ORC_GDB");
         g_enable_gdb.store(gdbEnv != nullptr && std::strcmp(gdbEnv, "1") == 0,
                            std::memory_order_relaxed);
+
+        OrcPipelineMode initPipeline = OrcPipelineMode::Spur64;
+        if (const char *pipeEnv = std::getenv("PHARO_LLVM_ORC_PIPELINE")) {
+            if (std::strcmp(pipeEnv, "default") == 0) {
+                initPipeline = OrcPipelineMode::Default;
+            }
+        }
+        g_pipeline_mode.store(static_cast<uint8_t>(initPipeline), std::memory_order_release);
+
+        bool initHotColdSplit = true;
+        if (const char *hcsEnv = std::getenv("PHARO_LLVM_ORC_HOT_COLD_SPLIT")) {
+            if (isCacheDirDisabledToken(hcsEnv)) {
+                initHotColdSplit = false;
+            }
+        }
+        g_hot_cold_split.store(initHotColdSplit, std::memory_order_release);
 
         {
             std::lock_guard<std::mutex> lk(g_cache_mutex);
@@ -3030,7 +3286,9 @@ shutdownModule(void) {
  * 14 Named Primitives
  * ========================================================================= */
 
-/* 1. primitiveInfo (0 args) -> #(abiVersion llvmVersion hostTriple hostCpu hostFeatures enabledBool) */
+/* 1. primitiveInfo (0 args) ->
+ *    #(abiVersion llvmVersion hostTriple hostCpu hostFeatures enabledBool
+ *      pipelineString hotColdSplitBool preserveMostColdHelpersBool) */
 ORC_EXPORT(sqInt)
 primitiveInfo(void) {
     return runPrimitiveGuarded([&]() -> sqInt {
@@ -3040,7 +3298,7 @@ primitiveInfo(void) {
         tryReclaimRetired();
 
         sqInt arr = interpreterProxy->instantiateClassindexableSize(
-            interpreterProxy->classArray(), 6);
+            interpreterProxy->classArray(), 9);
         if (!arr) {
             return failWith(PrimErrNoMemory, "VM object allocation failed");
         }
@@ -3049,6 +3307,14 @@ primitiveInfo(void) {
                 static_cast<sqInt>(g_vm_abi_version ? g_vm_abi_version : LLVMIR_ORC_ABI_VERSION)));
         interpreterProxy->storePointerofObjectwithValue(
             5, arr, g_enabled.load(std::memory_order_acquire)
+                        ? interpreterProxy->trueObject()
+                        : interpreterProxy->falseObject());
+        interpreterProxy->storePointerofObjectwithValue(
+            7, arr, g_hot_cold_split.load(std::memory_order_acquire)
+                        ? interpreterProxy->trueObject()
+                        : interpreterProxy->falseObject());
+        interpreterProxy->storePointerofObjectwithValue(
+            8, arr, g_preserve_most_cold_helpers
                         ? interpreterProxy->trueObject()
                         : interpreterProxy->falseObject());
 
@@ -3083,6 +3349,16 @@ primitiveInfo(void) {
             return failWith(PrimErrNoMemory, "VM object allocation failed");
         }
         interpreterProxy->storePointerofObjectwithValue(4, arr, features);
+
+        const char *pipeName = pipelineModeName(static_cast<OrcPipelineMode>(
+            g_pipeline_mode.load(std::memory_order_acquire)));
+        interpreterProxy->pushRemappableOop(arr);
+        sqInt pipeStr = makeByteString(pipeName, std::strlen(pipeName));
+        arr = interpreterProxy->popRemappableOop();
+        if (!pipeStr) {
+            return failWith(PrimErrNoMemory, "VM object allocation failed");
+        }
+        interpreterProxy->storePointerofObjectwithValue(6, arr, pipeStr);
 
         return interpreterProxy->methodReturnValue(arr);
     });
@@ -3837,6 +4113,29 @@ primitiveSetOption(void) {
             return interpreterProxy->methodReturnBool(1);
         }
 
+        if (key == "pipeline") {
+            std::string modeStr;
+            if (!extractBytes(valOop, modeStr)) {
+                return failWith(PrimErrBadArgument,
+                                "pipeline value must be a String ('spur64' or 'default')");
+            }
+            for (char &c : modeStr) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (modeStr == "spur64") {
+                g_pipeline_mode.store(static_cast<uint8_t>(OrcPipelineMode::Spur64),
+                                      std::memory_order_release);
+            } else if (modeStr == "default") {
+                g_pipeline_mode.store(static_cast<uint8_t>(OrcPipelineMode::Default),
+                                      std::memory_order_release);
+            } else {
+                return failWith(PrimErrBadArgument,
+                                "unknown pipeline mode: '" + modeStr + "' (expected 'spur64' or 'default')");
+            }
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+
         int64_t val = 0;
         if (valOop == interpreterProxy->trueObject()) {
             val = 1;
@@ -3894,6 +4193,11 @@ primitiveSetOption(void) {
                                 "option 'gdb' must be set before first JIT compilation");
             }
             g_enable_gdb.store(val != 0, std::memory_order_relaxed);
+            g_last_error.clear();
+            return interpreterProxy->methodReturnBool(1);
+        }
+        if (key == "hotColdSplit") {
+            g_hot_cold_split.store(val != 0, std::memory_order_release);
             g_last_error.clear();
             return interpreterProxy->methodReturnBool(1);
         }

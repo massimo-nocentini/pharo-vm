@@ -22,6 +22,14 @@ if((LLVM_IR_PGO_GEN OR LLVM_IR_PGO_USE) AND NOT LLVM_IR_INTERP)
     message(FATAL_ERROR "LLVM_IR_PGO_GEN / LLVM_IR_PGO_USE require LLVM_IR_INTERP=ON")
 endif()
 
+if(LLVM_IR_THINLTO AND NOT LLVM_IR_INTERP)
+    message(FATAL_ERROR "LLVM_IR_THINLTO=ON requires LLVM_IR_INTERP=ON")
+endif()
+
+if(LLVM_IR_BOLT AND NOT LLVM_IR_INTERP)
+    message(FATAL_ERROR "LLVM_IR_BOLT=ON requires LLVM_IR_INTERP=ON")
+endif()
+
 if(NOT LLVM_IR_INTERP)
     return()
 endif()
@@ -32,6 +40,12 @@ if(EMSCRIPTEN)
     endif()
     if(LLVM_IR_PGO_GEN OR LLVM_IR_PGO_USE)
         message(FATAL_ERROR "LLVM_IR_PGO_GEN / LLVM_IR_PGO_USE are native-only (not supported on Emscripten)")
+    endif()
+    if(LLVM_IR_THINLTO)
+        message(FATAL_ERROR "LLVM_IR_THINLTO=ON is native-only (not supported on Emscripten)")
+    endif()
+    if(LLVM_IR_BOLT)
+        message(FATAL_ERROR "LLVM_IR_BOLT=ON is Linux native ELF-only (not supported on Emscripten)")
     endif()
     # Emscripten Pass 1 WebAssembly lowering is wired directly inside cmake/Emscripten.cmake
     # before pharo_wasm_primitive_table wraps interp_llvmir.c.
@@ -230,12 +244,92 @@ if(LLVM_IR_JIT AND NOT LLVMIR_OBJDUMP)
     message(FATAL_ERROR "LLVM_IR_JIT=ON requires llvm-objdump for build-time RSB/JCC stencil verification")
 endif()
 
+set(LLVMIR_THINLTO_COMPILE_OPTIONS)
+set(LLVMIR_THINLTO_LINK_OPTIONS)
+set(LLVMIR_BOLT_LINK_OPTIONS)
+if(LLVM_IR_THINLTO)
+    if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR
+            "LLVM_IR_THINLTO=ON requires upstream Clang as CMAKE_C_COMPILER "
+            "(got CMAKE_C_COMPILER_ID=${CMAKE_C_COMPILER_ID}; pass -DCMAKE_C_COMPILER=${LLVMIR_CLANG})")
+    endif()
+    set(_llvmir_thinlto_cache "${LLVMIR_BUILD_DIR}/thinlto-cache")
+    file(MAKE_DIRECTORY "${_llvmir_thinlto_cache}")
+    set(LLVMIR_THINLTO_COMPILE_OPTIONS -flto=thin)
+    if(APPLE)
+        set(LLVMIR_THINLTO_LINK_OPTIONS
+            -flto=thin
+            "-Wl,-cache_path_lto,${_llvmir_thinlto_cache}"
+        )
+        # Pair Apple ld64 with upstream LLVM's libLTO.dylib when present so bitcode versions match.
+        get_filename_component(_clang_prefix "${_clang_real_dir}/.." ABSOLUTE)
+        if(EXISTS "${_clang_prefix}/lib/libLTO.dylib")
+            list(APPEND LLVMIR_THINLTO_LINK_OPTIONS "-Wl,-lto_library,${_clang_prefix}/lib/libLTO.dylib")
+        endif()
+    else()
+        if(_clang_major)
+            set(_llvm_lld_names "ld.lld-${_clang_major}" "ld.lld")
+        else()
+            set(_llvm_lld_names "ld.lld")
+        endif()
+        find_program(LLVMIR_LLD
+            NAMES ${_llvm_lld_names}
+            HINTS ${_llvm_tool_hints}
+            NAMES_PER_DIR
+            NO_DEFAULT_PATH
+        )
+        if(NOT LLVMIR_LLD)
+            find_program(LLVMIR_LLD
+                NAMES ${_llvm_lld_names} ld.lld-23 ld.lld-22 ld.lld-21 ld.lld-20 ld.lld-19 ld.lld-18 ld.lld
+                PATHS ${_llvm_fallback_paths}
+                NAMES_PER_DIR
+            )
+        endif()
+        if(NOT LLVMIR_LLD)
+            message(FATAL_ERROR "LLVM_IR_THINLTO=ON on Linux requires ld.lld matching ${LLVMIR_CLANG}")
+        endif()
+        set(LLVMIR_THINLTO_LINK_OPTIONS
+            -flto=thin
+            "--ld-path=${LLVMIR_LLD}"
+            "-Wl,--lto-O3"
+            "-Wl,-mllvm,-fp-contract=off"
+            "-Wl,--thinlto-cache-dir=${_llvmir_thinlto_cache}"
+        )
+    endif()
+endif()
+
+if(LLVM_IR_BOLT)
+    if(NOT LLVMIR_OS STREQUAL "linux")
+        message(FATAL_ERROR "LLVM_IR_BOLT=ON is only supported on Linux ELF targets (got ${CMAKE_SYSTEM_NAME})")
+    endif()
+    set(LLVMIR_BOLT_LINK_OPTIONS "-Wl,--emit-relocs")
+    if(LLVM_IR_THINLTO)
+        # ld.lld preserves .text.hot/.text.unlikely prefixes for llvm-bolt
+        list(APPEND LLVMIR_BOLT_LINK_OPTIONS "-Wl,-z,keep-text-section-prefix")
+    endif()
+    if(LLVMIR_LLD)
+        set(LLVMIR_BOLT_EXE_LINK_OPTIONS "--ld-path=${LLVMIR_LLD}" ${LLVMIR_BOLT_LINK_OPTIONS})
+    else()
+        set(LLVMIR_BOLT_EXE_LINK_OPTIONS ${LLVMIR_BOLT_LINK_OPTIONS})
+    endif()
+endif()
+
 message(STATUS "LLVM_IR_INTERP=ON: build-time canonical LLVM IR Pass 1 enabled (${LLVMIR_ARCH}/${LLVMIR_OS}, triple=${LLVMIR_TRIPLE})")
 message(STATUS "  LLVMIR_CLANG   = ${LLVMIR_CLANG}")
 message(STATUS "  LLVMIR_OPT     = ${LLVMIR_OPT}")
 message(STATUS "  LLVMIR_LLC     = ${LLVMIR_LLC}")
 if(LLVMIR_OBJDUMP)
     message(STATUS "  LLVMIR_OBJDUMP = ${LLVMIR_OBJDUMP}")
+endif()
+if(LLVM_IR_THINLTO)
+    if(LLVMIR_LLD)
+        message(STATUS "  LLVM_IR_THINLTO = ON (lld=${LLVMIR_LLD})")
+    else()
+        message(STATUS "  LLVM_IR_THINLTO = ON (Apple ld64)")
+    endif()
+endif()
+if(LLVM_IR_BOLT)
+    message(STATUS "  LLVM_IR_BOLT    = ON (${LLVMIR_BOLT_LINK_OPTIONS})")
 endif()
 
 set(LLVMIR_ORIG_INTERP "${VMSOURCEFILES}")
@@ -368,6 +462,7 @@ endif()
 # Optional build-time PGO for native Pass 1 & Pass 3 LLVM IR objects (default OFF).
 # Zero runtime libLLVM dependency; PGO_USE links zero profile runtime into the final VM.
 set(_llvmir_opt_pgo_flags -O3)
+set(_llvmir_opt_pgo_thinlto_flags -O3)
 set(_llvmir_pgo_extra_deps)
 set(_llvmir_pgo_sha256 "none")
 set(_llvmir_pgo_use_abs "")
@@ -379,6 +474,7 @@ if(LLVM_IR_PGO_GEN)
         "--pgo-kind=pgo-instr-gen-pipeline"
         "--disable-vp"
     )
+    set(_llvmir_opt_pgo_thinlto_flags ${_llvmir_opt_pgo_flags})
     if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
         set(LLVMIR_PGO_LINK_OPTIONS -fprofile-generate)
     else()
@@ -443,6 +539,16 @@ elseif(LLVM_IR_PGO_USE)
         "--profile-file=${_llvmir_pgo_use_abs}"
         "--disable-vp"
     )
+    if(LLVM_IR_THINLTO)
+        set(_llvmir_opt_pgo_thinlto_flags
+            "-passes=thinlto-pre-link<O3>"
+            "--pgo-kind=pgo-instr-use-pipeline"
+            "--profile-file=${_llvmir_pgo_use_abs}"
+            "--disable-vp"
+        )
+    else()
+        set(_llvmir_opt_pgo_thinlto_flags ${_llvmir_opt_pgo_flags})
+    endif()
     list(APPEND _llvmir_pgo_extra_deps "${_llvmir_pgo_use_abs}")
 endif()
 
@@ -474,18 +580,35 @@ if(LLVM_IR_AOT)
     file(REMOVE "${_llvmir_opt_probe_ll}")
     if(_llvmir_opt_unroll_rc EQUAL 0)
         set(_llvmir_aot_opt_flags -unroll-runtime-multi-exit)
+        if(LLVM_IR_THINLTO)
+            list(APPEND LLVMIR_THINLTO_LINK_OPTIONS "-Wl,-mllvm,-unroll-runtime-multi-exit")
+        endif()
     else()
         message(STATUS "LLVM-IR Pass 3: ${LLVMIR_OPT} does not accept -unroll-runtime-multi-exit; omitting flag")
     endif()
 endif()
+
+set(LLVMIR_AOT_LINK_OPTIONS)
+set(LLVMIR_AOT_PRESERVE_MOST 0)
+if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND NOT EMSCRIPTEN AND LLVMIR_ARCH MATCHES "^(x86_64|aarch64)$")
+    set(LLVMIR_AOT_PRESERVE_MOST 1)
+    if(LLVM_IR_AOT AND NOT APPLE)
+        # Disable ELF lazy PLT binding on libPharoVMCore.so when preserve_most
+        # cold helpers are active: glibc's _dl_runtime_resolve clobbers caller-
+        # saved registers (e.g. %r10 on x86-64) that preserve_most preserves.
+        list(APPEND LLVMIR_AOT_LINK_OPTIONS "-Wl,-z,now")
+    endif()
+endif()
+
 set(_llvmir_cfg_tmp "${LLVMIR_BUILD_DIR}/llvmir_config.stamp.tmp")
 set(LLVMIR_CONFIG_STAMP "${LLVMIR_BUILD_DIR}/llvmir_config.stamp")
 file(WRITE "${_llvmir_cfg_tmp}"
     "ARCH=${LLVMIR_ARCH}\nOS=${LLVMIR_OS}\nTRIPLE=${LLVMIR_TRIPLE}\n"
     "JIT=${LLVM_IR_JIT}\nAOT=${LLVM_IR_AOT}\nAOT_DEBUG=${LLVM_IR_DEBUG_INFO}\nAOT_PROFILE=${LLVM_IR_AOT_PROFILE}\n"
     "AOT_LLVM_ST=${LLVMIR_LLVM_ST_DIR}\nAOT_VM_ARGS=${_llvmir_aot_vm_args}\n"
-    "AOT_OPT_FLAGS=${_llvmir_aot_opt_flags}\n"
+    "AOT_OPT_FLAGS=${_llvmir_aot_opt_flags}\nAOT_PRESERVE_MOST=${LLVMIR_AOT_PRESERVE_MOST}\n"
     "PGO_GEN=${LLVM_IR_PGO_GEN}\nPGO_USE=${_llvmir_pgo_use_abs}\nPGO_SHA256=${_llvmir_pgo_sha256}\n"
+    "THINLTO=${LLVM_IR_THINLTO}\nBOLT=${LLVM_IR_BOLT}\nLLD=${LLVMIR_LLD}\n"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
     "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
     "CANON_FLAGS=-ffreestanding -fno-stack-protector -ffp-contract=off\n"
@@ -591,6 +714,12 @@ add_custom_command(
 )
 
 # Step 4: Optimize & codegen interp_pass1.o (zero LLVM dependency at runtime!)
+# Pass 1 always emits a native object via llc (NOT ThinLTO bitcode): x86-64 ghccc
+# pins %rbp/%rbx as argument registers, so ThinLTO must never inline C runtime
+# helpers (which may use frame pointers, dynamic allocas, or sigsetjmp) into
+# Pass 1 handlers/thunks. Pass 3 AOT, interp_llvmir.c, and VM core C sources
+# participate fully in ThinLTO cross-TU optimization; Stage 3 SIMD kernels are
+# pure leaf array loops and always link the verified native simd_prims_<arch>.o.
 add_custom_command(
     OUTPUT "${LLVMIR_PASS1_OBJ}"
     COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} "${LLVMIR_PASS1_LL}" -o "${LLVMIR_PASS1_BC}"
@@ -743,7 +872,8 @@ if(LLVM_IR_AOT)
     # Step 6 (Pass 3): Lower the EXACT SAME canonical.ll + profile -> native Offline Whole-Method AOT object
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_LL}"
-        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+        COMMAND "${CMAKE_COMMAND}" -E env "AOT_PRESERVE_MOST=${LLVMIR_AOT_PRESERVE_MOST}"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
                 --canonical "${LLVMIR_CANONICAL_LL}"
                 --profile "${LLVM_IR_AOT_PROFILE}"
                 --target "${LLVMIR_ARCH}" --os "${LLVMIR_OS}"
@@ -764,7 +894,8 @@ if(LLVM_IR_AOT)
     )
     add_custom_command(
         OUTPUT "${LLVMIR_AOT_VERIFY_STAMP}"
-        COMMAND "${LLVMIR_AOT_COMPILE_SCRIPT}"
+        COMMAND "${CMAKE_COMMAND}" -E env "AOT_PRESERVE_MOST=${LLVMIR_AOT_PRESERVE_MOST}"
+                "${LLVMIR_AOT_COMPILE_SCRIPT}"
                 --mode verify-ir
                 --verify-mode pass3-aot
                 --target "${LLVMIR_ARCH}"
@@ -782,17 +913,29 @@ if(LLVM_IR_AOT)
         COMMENT "LLVM-IR Verify: checking Pass 3 AOT (${LLVMIR_ARCH}) IR invariants"
         VERBATIM
     )
-    add_custom_command(
-        OUTPUT "${LLVMIR_AOT_OBJ}"
-        COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} ${_llvmir_aot_opt_flags} "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
-        COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -fp-contract=off -relocation-model=pic -filetype=obj
-                "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
-        DEPENDS "${LLVMIR_AOT_LL}"
-                "${LLVMIR_CONFIG_STAMP}"
-                ${_llvmir_pgo_extra_deps}
-        COMMENT "LLVM-IR Pass 3: compiling native ${LLVMIR_ARCH} Whole-Method AOT object"
-        VERBATIM
-    )
+    if(LLVM_IR_THINLTO)
+        add_custom_command(
+            OUTPUT "${LLVMIR_AOT_OBJ}"
+            COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_thinlto_flags} ${_llvmir_aot_opt_flags} --thinlto-bc "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_OBJ}"
+            DEPENDS "${LLVMIR_AOT_LL}"
+                    "${LLVMIR_CONFIG_STAMP}"
+                    ${_llvmir_pgo_extra_deps}
+            COMMENT "LLVM-IR Pass 3: emitting ThinLTO bitcode Whole-Method AOT object (${LLVMIR_ARCH})"
+            VERBATIM
+        )
+    else()
+        add_custom_command(
+            OUTPUT "${LLVMIR_AOT_OBJ}"
+            COMMAND "${LLVMIR_OPT}" ${_llvmir_opt_pgo_flags} ${_llvmir_aot_opt_flags} "${LLVMIR_AOT_LL}" -o "${LLVMIR_AOT_BC}"
+            COMMAND "${LLVMIR_LLC}" -mtriple=${LLVMIR_TRIPLE} -O3 -fp-contract=off -relocation-model=pic -filetype=obj
+                    "${LLVMIR_AOT_BC}" -o "${LLVMIR_AOT_OBJ}"
+            DEPENDS "${LLVMIR_AOT_LL}"
+                    "${LLVMIR_CONFIG_STAMP}"
+                    ${_llvmir_pgo_extra_deps}
+            COMMENT "LLVM-IR Pass 3: compiling native ${LLVMIR_ARCH} Whole-Method AOT object"
+            VERBATIM
+        )
+    endif()
     set_source_files_properties("${LLVMIR_AOT_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     list(APPEND _llvmir_extra_objs "${LLVMIR_AOT_OBJ}")
 endif()
