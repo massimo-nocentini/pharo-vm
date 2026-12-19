@@ -45,6 +45,13 @@ void     llvmir_simd_f32_mul_scalar(float *dst, double val, int64_t n);
 int32_t  llvmir_simd_f32_equal(const float *a, const float *b, int64_t n);
 uint32_t llvmir_simd_f32_hash(const uint32_t *a, int64_t n);
 
+/* Portable shufflevector & masked-tail kernels (v16u8, v4f32, v2f64) */
+void     llvmir_simd_reverse_bytes(uint8_t *dst, const uint8_t *src, int64_t n);
+void     llvmir_simd_masked_copy_tail_u8(uint8_t *dst, const uint8_t *src, int64_t n);
+float    llvmir_simd_f32_dot(const float *a, const float *b, int64_t n);
+void     llvmir_simd_f64_add_array(double *dst, const double *src, int64_t n);
+double   llvmir_simd_f64_dot(const double *a, const double *b, int64_t n);
+
 #ifdef __cplusplus
 }
 #endif
