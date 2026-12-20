@@ -30,8 +30,8 @@
 	                     then MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.
 	FontsST              github://massimo-nocentini/fonts.st:master/src          Noto NotoTests (Noto Sans, Noto Serif, Noto Sans Mono, Noto Sans Display, Noto Sans Symbols and Tests),
 	                     then NotoSansFonts useAsDefault.
-	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides and Tests),
-	                     then ModernMorphic installLight.
+	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides, GTK, Material3 and Tests),
+	                     then ModernMorphic installAdwaitaLight.
 	Fzf                  github://massimo-nocentini/fzf.st:master/src            default (Core, Spotter and Tests)
 	AI                   github://massimo-nocentini/ai.st:master/src             default (Core, Gemini-Decisions, Gemini-Decisions-UI and Tests)
 
@@ -59,8 +59,9 @@ comes next, with Google Noto (`Noto Sans` for the UI, `Noto Sans Mono` for code,
 `Noto Sans Display` and `Noto Sans Symbols`, SIL Open Font License 1.1 with no Reserved Font Name),
 embedded in the image, and its tests (`FontsST-Noto-Tests`); the expression after it makes them the standard fonts:
 the UI in Noto Sans, code in Noto Sans Mono, at the point sizes of the stock image.  ModernMorphic comes last (after FontsST, whose lock its
-baseline honours), with ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded
-HiDPI overrides; the expression after it makes Modern Light the active theme of the UI.
+baseline honours), with ModernAdwaitaLightTheme (GTK4 / Libadwaita Light), ModernMaterial3LightTheme (Google Material 3 Light),
+ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI vector stamps and SHA-256 guarded HiDPI overrides; the expression
+after it makes Modern Adwaita Light (GTK4) the active theme of the UI.
 
 After the projects, the package PharoBatteries-Welcome of welcome/ is installed, with the text welcome/welcome.md: the
 page that the image shows the first time that it is opened with a display (PharoBatteriesWelcome).
@@ -84,7 +85,7 @@ asks whether to load the new versions over them (MCMergeOrLoadWarning), and the 
 would keep the methods of the image).  Any other warning is printed and resumed.  Any error stops the script with
 exit status 1, before the image is saved.  After the load: the fork's RTree must be there (RTNaryTreeCollection,
 and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons, the standard fonts
-Noto Sans and Noto Sans Mono (NotoSansFonts isDefault), the UI theme ModernLightTheme (with no core Pharo package left
+Noto Sans and Noto Sans Mono (NotoSansFonts isDefault), the UI theme ModernAdwaitaLightTheme (with no core Pharo package left
 modified), LGitLibrary>>#initializeStructures must be the
 override of VM-Plugins-Primitives-Overrides-LibGit (VMPluginsPrimitives' group Overrides: the layouts of the LGit
 structures computed again when the image starts under another libgit2 than the one it was built on, docs/CairoStack.md),
@@ -132,7 +133,7 @@ projects := {
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
 		#( 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
 	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'Noto' 'NotoTests' ). 'Smalltalk globals at: #NotoSansFonts ifPresent: [ :fonts | fonts useAsDefault ].' }.
-	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installLight. ModernCairoStamps flushCache ].' }.
+	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installAdwaitaLight. ModernCairoStamps flushCache ].' }.
 	{ 'FZF'. 'Fzf'. 'github://massimo-nocentini/fzf.st:master/src'. #( 'default' ) }.
 	{ 'AI'. 'AI'. 'github://massimo-nocentini/ai.st:master/src'. #( 'default' ) } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
@@ -254,9 +255,9 @@ line value: 'Batteries: LGitLibrary>>#initializeStructures of VM-Plugins-Primiti
 ((Smalltalk globals at: #NotoSansFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
 	ifFalse: [ fail value: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
 
-"The UI theme: ModernLightTheme of modern-morphic.st, with its guarded overrides consistent, stamp cache flushed before snapshot, and zero touched core Pharo packages marked modified"
-UITheme current class name = #ModernLightTheme
-	ifFalse: [ fail value: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ].
+"The UI theme: ModernAdwaitaLightTheme (GTK4 / Libadwaita Light) of modern-morphic.st, with its guarded overrides consistent, stamp cache flushed before snapshot, and zero touched core Pharo packages marked modified"
+UITheme current class name = #ModernAdwaitaLightTheme
+	ifFalse: [ fail value: 'the UI theme is not ModernAdwaitaLightTheme: ' , UITheme current class name ].
 ((Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ]) ifNil: [ #( 'no ModernMorphic' ) ] ifNotNil: [ :mm | mm verify ])
 	ifNotEmpty: [ :problems | fail value: 'ModernMorphic verify: ' , ('; ' join: problems) ].
 (Smalltalk globals at: #ModernCairoStamps ifAbsent: [ nil ]) ifNotNil: [ :stamps |

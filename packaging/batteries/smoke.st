@@ -4,7 +4,7 @@
 
 The image starts again (so the save of load.st left nothing running), has the classes of every project and the RTree
 of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are the Material Symbols in gray, its facades answer in Smalltalk, its standard fonts are
-Noto Sans and Noto Sans Mono (drawn by FreeType with glyphs for λ/… in UI and λ/→ in code, when FreeType is on), its UI theme is ModernLightTheme (with 1-call ModernDarkTheme switching), and the
+Noto Sans and Noto Sans Mono (drawn by FreeType with glyphs for λ/… in UI and λ/→ in code, when FreeType is on), its UI theme is ModernAdwaitaLightTheme (GTK4 / Libadwaita Light, with 1-call ModernMaterial3LightTheme / ModernLightTheme / ModernDarkTheme switching), and the
 tests of a few packages pass:
 
 	basic (any VM, the default): RTree-Tests, TimSort-Smalltalk-Tests, VM-Plugins-Primitives-Tests (the
@@ -23,8 +23,8 @@ tests of a few packages pass:
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
 	        MaterialSymbols-Tests (which put the gray pack back after each test) and
 	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers), FontsST-Noto-Tests (Noto
-	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), ModernMorphic-Tests
-	        (ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI 9-slice stamps and SHA-256 guarded HiDPI overrides,
+	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), ModernMorphic-Tests, ModernMorphic-GTK-Tests and ModernMorphic-Material3-Tests
+	        (ModernAdwaitaLightTheme, ModernMaterial3LightTheme, ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI vector stamps and SHA-256 guarded HiDPI overrides,
 	        which put the theme and standard fonts back after each test), Fzf-Tests (pure Smalltalk fuzzy matching engine
 	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests), AI-Core-Tests,
 	        AI-Gemini-Decisions-Tests and AI-Gemini-Decisions-UI-Tests (offline Gemini Decisions API wire-schema,
@@ -69,7 +69,7 @@ classes := #( #LLVMCompiler #LLVMTailRecursionPlugin #LLVMInlineSelfPlugin #LLVM
 	#RTLooseQuadtreeCollection #UtilsPlugin #KnuthRandom #SplitMix64 #SimdJSONReader #NeoJSONReader #SimdUTF #SimdCSV
 	#SimdCSVReader #TimSort #TimSortSmalltalk #PCRE2 #PCRE2Regex #PCRE2Match #SQLite #SQLiteConnection #SQLiteRow #TSPrimitives #TSLanguage #TSParser #TSSearchEngine #TSRewriteEngine #TSHighlightStyler #TSCodeSearchPresenter #TSPlaygroundPresenter #WebFetch #WebFetchZinc #WebFetchWebSocket #AsyncJobs #Zstd #ZstdReadStream #LazySequence #PangoLayout #PopplerDocument #BaselineOfRoassalMN #CMark #CMarkParser
 	#CMarkRoassalRenderer #CTArray2D #CTKeyedValuedOrderedCollection #CTCategory #PartialContinuation #DelimccPrompt
-	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #NotoFonts #NotoSansFonts #NotoSansMonoFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme
+	#MaterialIcons #MaterialSymbolsThemeIcons #FontsFamilySet #NotoFonts #NotoSansFonts #NotoSansMonoFonts #ModernMorphic #ModernLightTheme #ModernDarkTheme #ModernAdwaitaLightTheme #ModernMaterial3LightTheme
 	#ModernCairoStamps #ModernMorphicOverrides #FzfAlgorithm #FzfMatcher #FzfSpotter #FzfSpotterPresenter
 	#AIJsonCodec #AISimdJsonCodec #AIInputBuilder #GeminiDecisionRubric #GeminiDecisionsClient #GeminiDecisionReranker #GeminiDecisionBarRenderer
 	#PharoBatteriesWelcome ).
@@ -151,9 +151,9 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 						(each third allSatisfy: [ :code | (font face ffiGetCharIndex: code) ~= 0 ]) ifFalse: [
 							problems add: each second , ' is missing expected glyphs' ] ] ] ] ].
 
-"the UI theme, as load.st left it: ModernLightTheme, with ModernDarkTheme switchable in one call and restored cleanly without disturbing ThemeIcons or NotoSansFonts"
-UITheme current class name = #ModernLightTheme
-	ifFalse: [ problems add: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ]
+"the UI theme, as load.st left it: ModernAdwaitaLightTheme (GTK4 / Libadwaita Light), with ModernDarkTheme, ModernMaterial3LightTheme and ModernLightTheme switchable in one call and restored cleanly without disturbing ThemeIcons or NotoSansFonts"
+UITheme current class name = #ModernAdwaitaLightTheme
+	ifFalse: [ problems add: 'the UI theme is not ModernAdwaitaLightTheme: ' , UITheme current class name ]
 	ifTrue: [
 		(Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ]) ifNotNil: [ :mm |
 			[
@@ -161,9 +161,15 @@ UITheme current class name = #ModernLightTheme
 			mm installDark.
 			UITheme current class name = #ModernDarkTheme
 				ifFalse: [ problems add: 'ModernMorphic installDark did not activate ModernDarkTheme' ].
+			mm installMaterial3Light.
+			UITheme current class name = #ModernMaterial3LightTheme
+				ifFalse: [ problems add: 'ModernMorphic installMaterial3Light did not activate ModernMaterial3LightTheme' ].
 			mm installLight.
 			UITheme current class name = #ModernLightTheme
-				ifFalse: [ problems add: 'ModernMorphic installLight did not restore ModernLightTheme' ].
+				ifFalse: [ problems add: 'ModernMorphic installLight did not activate ModernLightTheme' ].
+			mm installAdwaitaLight.
+			UITheme current class name = #ModernAdwaitaLightTheme
+				ifFalse: [ problems add: 'ModernMorphic installAdwaitaLight did not restore ModernAdwaitaLightTheme' ].
 			mm verify do: [ :each | problems add: 'ModernMorphic verify after round-trip: ' , each ] ]
 				on: Error
 				do: [ :err | problems add: 'ModernMorphic theme round-trip error: ' , err description ].
@@ -311,7 +317,7 @@ UITheme current class name = #ModernLightTheme
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
-	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'Fzf-Tests'
+	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'FontsST-Noto-Tests' 'ModernMorphic-Tests' 'ModernMorphic-GTK-Tests' 'ModernMorphic-Material3-Tests' 'Fzf-Tests'
 	'AI-Core-Tests' 'AI-Gemini-Decisions-Tests' 'AI-Gemini-Decisions-UI-Tests'
 	'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' 'LLVM-Spec-Tests' ).
 mode = 'native' ifTrue: [
@@ -326,6 +332,8 @@ optional := Dictionary new.
 	#( 'BATTERIES_MATERIALICONS_GROUPS' 'SymbolsProtocolsTests' 'MaterialSymbols-Protocols-Tests' )
 	#( 'BATTERIES_FONTS_GROUPS' 'NotoTests' 'FontsST-Noto-Tests' )
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' )
+	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'GTKTests' 'ModernMorphic-GTK-Tests' )
+	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Material3Tests' 'ModernMorphic-Material3-Tests' )
 	#( 'BATTERIES_FZF_GROUPS' 'Tests' 'Fzf-Tests' )
 	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Core-Tests' )
 	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Gemini-Decisions-Tests' )

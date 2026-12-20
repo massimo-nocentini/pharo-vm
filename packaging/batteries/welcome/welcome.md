@@ -22,7 +22,7 @@ Open this page again with **Help > Batteries**.
 | [LibPoppler](https://github.com/massimo-nocentini/libpoppler.st) | PDF documents: their text, and their pages as Forms and Roassal shapes |
 | [MaterialIcons](https://github.com/massimo-nocentini/material-icons.st) | The Material Symbols, the icons of this image, and symbols of the method protocols |
 | [Fonts](https://github.com/massimo-nocentini/fonts.st) | Google Noto: `Noto Sans` (for the UI) and monospaced `Noto Sans Mono` (for code), plus `Noto Serif`, `Noto Sans Display` and `Noto Sans Symbols`, all with their full native glyph coverage under the SIL Open Font License 1.1 (`NotoFonts`, `NotoSansFonts`); `NotoFonts useSerifAsDefault` and `NotoFonts useDisplayAsDefault` switch UI families, and `FontsFamilySet restorePharoDefaults` puts Source Sans Pro back |
-| [ModernMorphic](https://github.com/massimo-nocentini/modern-morphic.st) | Modern Light (the default theme of this image) and Modern Dark (`ModernMorphic installDark` / `ModernMorphic toggleTheme`), Athens-Cairo FFI 9-slice soft window shadows and rounded stamps, quiet 8 px pill scrollbars, flat underline tabs, and SHA-256 guarded HiDPI overrides |
+| [ModernMorphic](https://github.com/massimo-nocentini/modern-morphic.st) | GTK4 / GNOME Libadwaita Light (`ModernAdwaitaLightTheme`, the default theme of this image), Google Material 3 Light (`ModernMorphic installMaterial3Light`), Modern Light (`ModernMorphic installLight`), and Modern Dark (`ModernMorphic installDark` / `ModernMorphic toggleTheme`), Athens-Cairo FFI vector stamps and anti-aliased rounded corners, quiet pill scrollbars, and SHA-256 guarded HiDPI overrides |
 
 ### Data
 
