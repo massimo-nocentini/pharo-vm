@@ -52,6 +52,28 @@ float    llvmir_simd_f32_dot(const float *a, const float *b, int64_t n);
 void     llvmir_simd_f64_add_array(double *dst, const double *src, int64_t n);
 double   llvmir_simd_f64_dot(const double *a, const double *b, int64_t n);
 
+/* Column-major @llvm.matrix.* matrix & GEMM kernels (MatrixVM) */
+void     llvmir_simd_mat2x2_mul_f32(float *out, const float *a, const float *b);
+void     llvmir_simd_mat2x2_mul_f64(double *out, const double *a, const double *b);
+void     llvmir_simd_mat3x3_mul_f32(float *out, const float *a, const float *b);
+void     llvmir_simd_mat3x3_mul_f64(double *out, const double *a, const double *b);
+void     llvmir_simd_mat4x4_mul_f32(float *out, const float *a, const float *b);
+void     llvmir_simd_mat4x4_mul_f64(double *out, const double *a, const double *b);
+void     llvmir_simd_mat4x4_transpose_f32(float *out, const float *a);
+void     llvmir_simd_mat4x4_transpose_f64(double *out, const double *a);
+void     llvmir_simd_mat4x4_vec_mul_f32(float *out, const float *m, const float *v);
+void     llvmir_simd_mat4x4_vec_mul_f64(double *out, const double *m, const double *v);
+void     llvmir_simd_mat_transpose_f32(float *out, const float *a, int64_t rows, int64_t cols);
+void     llvmir_simd_mat_transpose_f64(double *out, const double *a, int64_t rows, int64_t cols);
+void     llvmir_simd_gemm_f32(float *c, const float *a, const float *b,
+                              int64_t m, int64_t n, int64_t k,
+                              float alpha, float beta,
+                              int32_t trans_a, int32_t trans_b);
+void     llvmir_simd_gemm_f64(double *c, const double *a, const double *b,
+                              int64_t m, int64_t n, int64_t k,
+                              double alpha, double beta,
+                              int32_t trans_a, int32_t trans_b);
+
 #ifdef __cplusplus
 }
 #endif

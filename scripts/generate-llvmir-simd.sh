@@ -188,12 +188,12 @@ SMALLTALK
 
 timeout "${PHARO_TIMEOUT}" "${PHARO_VM}" --headless "${TMPDIR_WORK}/VMMaker.image" st --quit "${ST_SCRIPT}" "${REPO_ROOT}" "${GEN_OUT}" "${RUN_TESTS}"
 
-# Verify Clang compilation across native SSE2, scalar fallback, AArch64 NEON, and Wasm SIMD128
-"${CLANG_BIN}" -O3 -march=x86-64 -mtune=generic -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+# Verify Clang compilation across native SSE2 (+ matrix), scalar fallback, AArch64 NEON (+ matrix), and Wasm SIMD128 (+ matrix)
+"${CLANG_BIN}" -O3 -fenable-matrix -march=x86-64 -mtune=generic -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
     -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
     -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_x64.o"
 
-"${CLANG_BIN}" -O3 -march=x86-64 -mtune=generic -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+"${CLANG_BIN}" -O3 -fenable-matrix -march=x86-64 -mtune=generic -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
     -emit-llvm -S -I "${REPO_ROOT}/src/llvmir/include" \
     "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_x64.ll"
 
@@ -201,15 +201,46 @@ timeout "${PHARO_TIMEOUT}" "${PHARO_VM}" --headless "${TMPDIR_WORK}/VMMaker.imag
     -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
     -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_scalar.o"
 
-"${CLANG_BIN}" --target=aarch64-unknown-linux-gnu -ffreestanding -O3 -march=armv8-a -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
-    -emit-llvm -S -I "${REPO_ROOT}/src/llvmir/include" \
+"${CLANG_BIN}" -O3 -fenable-matrix -DLLVMIR_FORCE_SCALAR=1 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+    -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
+    -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_scalar_matflag.o"
+
+"${CLANG_BIN}" --target=aarch64-unknown-linux-gnu -ffreestanding -O3 -fenable-matrix -march=armv8-a -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+    -Wall -Wextra -Werror -emit-llvm -S -I "${REPO_ROOT}/src/llvmir/include" \
     "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_a64.ll"
 
-"${CLANG_BIN}" --target=wasm32 -ffreestanding -O3 -msimd128 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
-    -emit-llvm -S -I "${REPO_ROOT}/src/llvmir/include" \
+if "${CLANG_BIN}" -print-targets 2>/dev/null | grep -q 'aarch64'; then
+    "${CLANG_BIN}" --target=aarch64-unknown-linux-gnu -ffreestanding -O3 -fenable-matrix -march=armv8-a -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+        -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
+        -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_a64.o"
+fi
+
+"${CLANG_BIN}" --target=wasm32 -ffreestanding -O3 -fenable-matrix -msimd128 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+    -Wall -Wextra -Werror -emit-llvm -S -I "${REPO_ROOT}/src/llvmir/include" \
     "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_wasm.ll"
 
-echo "Clang SIMD OK (${CLANG_BIN}): x86-64 SSE2, scalar (-mno-sse2), AArch64 NEON, and Wasm SIMD128 clean."
+if "${CLANG_BIN}" -print-targets 2>/dev/null | grep -q 'wasm32'; then
+    "${CLANG_BIN}" --target=wasm32 -ffreestanding -O3 -fenable-matrix -msimd128 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+        -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
+        -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_wasm_simd128.o"
+
+    "${CLANG_BIN}" --target=wasm32 -ffreestanding -O3 -fenable-matrix -mno-simd128 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+        -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
+        -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_wasm_scalar_mat.o"
+fi
+
+if command -v gcc >/dev/null 2>&1; then
+    gcc -O3 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+        -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
+        -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_gcc.o"
+
+    gcc -O3 -DLLVMIR_FORCE_SCALAR=1 -fno-strict-aliasing -ffp-contract=off -fno-fast-math \
+        -Wall -Wextra -Werror -I "${REPO_ROOT}/src/llvmir/include" \
+        -c "${GEN_OUT}" -o "${TMPDIR_WORK}/simd_gcc_scalar.o"
+    echo "GCC SIMD OK ($(gcc --version | head -n 1)): SSE2 and scalar fallback clean."
+fi
+
+echo "Clang SIMD OK (${CLANG_BIN}): x86-64 SSE2, scalar (-mno-sse2), AArch64 NEON, Wasm SIMD128, and Wasm scalar+matrix clean."
 
 # Run zero-Python Smalltalk SIMD IR & x86-64 SSE2 machine-code verifier!
 OBJDUMP_BIN="$(dirname "${CLANG_BIN}")/llvm-objdump"

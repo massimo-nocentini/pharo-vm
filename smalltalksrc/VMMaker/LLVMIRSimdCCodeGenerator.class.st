@@ -10,7 +10,7 @@ Supported pragmas on LLVMIRSimdPrimitives methods:
   - <llvmirSimdKernel: 'c_symbol_name'>: exported C leaf kernel
   - <llvmirSimdStatic: 'c_helper_name'>: file-local static helper
   - <simd: #v16u8|#v4f32|#v2f64>: portable 128-bit vector lane specification
-  - <llvmIntrinsic: #shufflevector|#maskedTail|#reduceOr>: portable vector intrinsic tag
+  - <llvmIntrinsic: #shufflevector|#maskedTail|#reduceOr|#matrix>: portable vector/matrix intrinsic tag
 "
 Class {
 	#name : 'LLVMIRSimdCCodeGenerator',
@@ -55,9 +55,15 @@ LLVMIRSimdCCodeGenerator class >> generateSimdPrimsTo: aPathString [
 ]
 
 { #category : 'constants' }
+LLVMIRSimdCCodeGenerator class >> matrixCTypeNames [
+
+	^ #( 'm2x2f32' 'm2x2f64' 'm3x3f32' 'm3x3f64' 'm4x4f32' 'm4x4f64' 'm4x1f32' 'm4x1f64' )
+]
+
+{ #category : 'constants' }
 LLVMIRSimdCCodeGenerator class >> validIntrinsics [
 
-	^ #( #shufflevector #maskedTail #reduceOr )
+	^ #( #shufflevector #maskedTail #reduceOr #matrix )
 ]
 
 { #category : 'constants' }
@@ -79,9 +85,17 @@ LLVMIRSimdCCodeGenerator >> addClass: aClass silently: silentlyBoolean [
 	self stripSimAllocStatements
 ]
 
+{ #category : 'public' }
+LLVMIRSimdCCodeGenerator >> instVarNamesForClass: aClass [
+	"Pure leaf SIMD kernels never emit C global variables; simulation-only instVars
+	 (such as simulateScalar) stay strictly on the Smalltalk side."
+
+	^ #(  )
+]
+
 { #category : 'private' }
-LLVMIRSimdCCodeGenerator >> collectNonSimd128VarNamesIn: aTNode into: aSet [
-	"Collect all variable names referenced outside `#if LLVMIR_HAVE_SIMD128` blocks."
+LLVMIRSimdCCodeGenerator >> collectVarNamesIn: aTNode excludingGuard: guardSymbol into: aSet [
+	"Collect all variable names referenced outside `#if <guardSymbol>` blocks."
 
 	aTNode ifNil: [ ^ self ].
 	aTNode isVariable ifTrue: [
@@ -90,24 +104,96 @@ LLVMIRSimdCCodeGenerator >> collectNonSimd128VarNamesIn: aTNode into: aSet [
 	(aTNode isSend and: [
 		 aTNode selector == #cppIf:ifTrue: and: [
 			 aTNode arguments first isConstant and: [
-				 aTNode arguments first value == #'LLVMIR_HAVE_SIMD128' ] ] ]) ifTrue: [
+				 aTNode arguments first value == guardSymbol ] ] ]) ifTrue: [
 		^ self ].
 	aTNode isSend ifTrue: [
-		self collectNonSimd128VarNamesIn: aTNode receiver into: aSet.
+		self collectVarNamesIn: aTNode receiver excludingGuard: guardSymbol into: aSet.
 		aTNode arguments do: [ :arg |
-			self collectNonSimd128VarNamesIn: arg into: aSet ].
+			self collectVarNamesIn: arg excludingGuard: guardSymbol into: aSet ].
 		^ self ].
 	aTNode isAssignment ifTrue: [
-		self collectNonSimd128VarNamesIn: aTNode variable into: aSet.
-		self collectNonSimd128VarNamesIn: aTNode expression into: aSet.
+		self collectVarNamesIn: aTNode variable excludingGuard: guardSymbol into: aSet.
+		self collectVarNamesIn: aTNode expression excludingGuard: guardSymbol into: aSet.
 		^ self ].
 	aTNode isReturn ifTrue: [
-		self collectNonSimd128VarNamesIn: aTNode expression into: aSet.
+		self collectVarNamesIn: aTNode expression excludingGuard: guardSymbol into: aSet.
 		^ self ].
 	aTNode isStatementList ifTrue: [
 		aTNode statements do: [ :stmt |
-			self collectNonSimd128VarNamesIn: stmt into: aSet ].
+			self collectVarNamesIn: stmt excludingGuard: guardSymbol into: aSet ].
 		^ self ]
+]
+
+{ #category : 'private' }
+LLVMIRSimdCCodeGenerator >> collectWasmSimdActiveVarNamesIn: aTNode into: aSet [
+	"Collect all variable names referenced when `__wasm_simd128__` IS defined
+	 (i.e., skipping the `ifFalse:` branch of `cppIf: (self defined: #'__wasm_simd128__') ifTrue: ... ifFalse: ...`)."
+
+	aTNode ifNil: [ ^ self ].
+	aTNode isVariable ifTrue: [
+		aSet add: aTNode name.
+		^ self ].
+	(aTNode isSend and: [
+		 aTNode selector == #cppIf:ifTrue:ifFalse: and: [
+			 | cond |
+			 cond := aTNode arguments first.
+			 (cond isConstant and: [ cond value == #'__wasm_simd128__' ]) or: [
+				 cond isSend and: [
+					 cond selector == #defined: and: [
+						 cond arguments first isConstant and: [
+							 cond arguments first value == #'__wasm_simd128__' ] ] ] ] ] ]) ifTrue: [
+		self collectWasmSimdActiveVarNamesIn: aTNode arguments second into: aSet.
+		^ self ].
+	aTNode isSend ifTrue: [
+		self collectWasmSimdActiveVarNamesIn: aTNode receiver into: aSet.
+		aTNode arguments do: [ :arg |
+			self collectWasmSimdActiveVarNamesIn: arg into: aSet ].
+		^ self ].
+	aTNode isAssignment ifTrue: [
+		self collectWasmSimdActiveVarNamesIn: aTNode variable into: aSet.
+		self collectWasmSimdActiveVarNamesIn: aTNode expression into: aSet.
+		^ self ].
+	aTNode isReturn ifTrue: [
+		self collectWasmSimdActiveVarNamesIn: aTNode expression into: aSet.
+		^ self ].
+	aTNode isStatementList ifTrue: [
+		aTNode statements do: [ :stmt |
+			self collectWasmSimdActiveVarNamesIn: stmt into: aSet ].
+		^ self ]
+]
+
+{ #category : 'private' }
+LLVMIRSimdCCodeGenerator >> treeUsesWasmSimdElseGuardIn: aTNode [
+
+	| found |
+	found := false.
+	aTNode ifNil: [ ^ false ].
+	aTNode nodesDo: [ :n |
+		(n isSend and: [ n selector == #cppIf:ifTrue:ifFalse: ]) ifTrue: [
+			found := true ] ].
+	^ found
+]
+
+{ #category : 'private' }
+LLVMIRSimdCCodeGenerator >> collectNonSimd128VarNamesIn: aTNode into: aSet [
+	"Collect all variable names referenced outside `#if LLVMIR_HAVE_SIMD128` blocks."
+
+	self collectVarNamesIn: aTNode excludingGuard: #'LLVMIR_HAVE_SIMD128' into: aSet
+]
+
+{ #category : 'private' }
+LLVMIRSimdCCodeGenerator >> treeUsesCppGuard: guardSymbol in: aTNode [
+
+	| found |
+	found := false.
+	aTNode ifNil: [ ^ false ].
+	aTNode nodesDo: [ :n |
+		(n isSend and: [
+			 n selector == #cppIf:ifTrue: and: [
+				 n arguments first isConstant and: [
+					 n arguments first value == guardSymbol ] ] ]) ifTrue: [
+			found := true ] ].
+	^ found
 ]
 
 { #category : 'template expansion' }
@@ -189,42 +275,98 @@ LLVMIRSimdCCodeGenerator >> emitFileBannerOn: aStream [
 { #category : 'C code generator' }
 LLVMIRSimdCCodeGenerator >> emitMethodCast: aCFunctionDefinitionNode fromTMethod: aTMethod on: aStream [
 	"Emit a C function definition, wrapping locals only used inside `#if LLVMIR_HAVE_SIMD128`
-	 (including vector-typed locals) in `#if LLVMIR_HAVE_SIMD128 ... #endif` so scalar
-	 builds (`LLVMIR_HAVE_SIMD128 == 0`) compile with zero errors and zero warnings."
+	 or `#if LLVMIR_HAVE_MATRIX` (including vector-typed and matrix-typed locals) in their
+	 corresponding `#if ... #endif` guard inside the local variable declaration prologue
+	 ONLY (lines after the function's opening `{` and before the first blank line or
+	 executable statement), so scalar builds compile with zero warnings and body statements
+	 are never matched."
 
-	| nonSimdVars simdOnlyVars rendered lines |
+	| usesSimd usesMatrix usesWasmElse nonSimdVars nonMatrixVars wasmActiveVars simdOnlyVars simdNonWasmVars matrixOnlyVars rendered lines matchesDecl seenOpenBrace inDecls |
+	usesSimd := self treeUsesCppGuard: #'LLVMIR_HAVE_SIMD128' in: aTMethod parseTree.
+	usesMatrix := self treeUsesCppGuard: #'LLVMIR_HAVE_MATRIX' in: aTMethod parseTree.
+	usesWasmElse := usesSimd and: [ self treeUsesWasmSimdElseGuardIn: aTMethod parseTree ].
 	nonSimdVars := Set new.
-	self collectNonSimd128VarNamesIn: aTMethod parseTree into: nonSimdVars.
+	usesSimd ifTrue: [
+		self collectVarNamesIn: aTMethod parseTree excludingGuard: #'LLVMIR_HAVE_SIMD128' into: nonSimdVars ].
+	nonMatrixVars := Set new.
+	usesMatrix ifTrue: [
+		self collectVarNamesIn: aTMethod parseTree excludingGuard: #'LLVMIR_HAVE_MATRIX' into: nonMatrixVars ].
+	wasmActiveVars := Set new.
+	usesWasmElse ifTrue: [
+		self collectWasmSimdActiveVarNamesIn: aTMethod parseTree into: wasmActiveVars ].
 	simdOnlyVars := Set new.
+	simdNonWasmVars := Set new.
+	matrixOnlyVars := Set new.
 	aTMethod locals do: [ :v |
-		| decl isVec |
+		| decl isVec isMat |
 		decl := aTMethod declarations at: v ifAbsent: [ '' ].
 		isVec := self class vectorCTypeNames anySatisfy: [ :vt | decl beginsWith: vt , ' ' ].
-		(isVec or: [ (nonSimdVars includes: v) not ]) ifTrue: [
-			simdOnlyVars add: v ] ].
+		isMat := self class matrixCTypeNames anySatisfy: [ :mt | decl beginsWith: mt , ' ' ].
+		(isMat or: [ usesMatrix and: [ (nonMatrixVars includes: v) not ] ])
+			ifTrue: [ matrixOnlyVars add: v ]
+			ifFalse: [
+				(isVec or: [ usesSimd and: [ (nonSimdVars includes: v) not ] ]) ifTrue: [
+					(usesWasmElse and: [ (wasmActiveVars includes: v) not ])
+						ifTrue: [ simdNonWasmVars add: v ]
+						ifFalse: [ simdOnlyVars add: v ] ] ] ].
 	rendered := String streamContents: [ :s |
 		aCFunctionDefinitionNode prettyPrintOn: s ].
-	simdOnlyVars isEmpty ifTrue: [
+	(simdOnlyVars isEmpty and: [ simdNonWasmVars isEmpty and: [ matrixOnlyVars isEmpty ] ]) ifTrue: [
 		aStream nextPutAll: rendered.
 		^ self ].
-	lines := rendered lines.
-	lines do: [ :line |
-		| trimmed isSimdDecl |
-		trimmed := line trimBoth.
-		isSimdDecl := (trimmed endsWith: ';') and: [
-			simdOnlyVars anySatisfy: [ :v |
+	matchesDecl := [ :trimmed :varSet |
+		(trimmed endsWith: ';') and: [
+			varSet anySatisfy: [ :v |
 				(trimmed endsWith: ' ' , v , ';')
 					or: [ (trimmed endsWith: '*' , v , ';')
-					or: [ trimmed includesSubstring: ' ' , v , '[' ] ] ] ].
-		isSimdDecl
-			ifTrue: [
-				aStream
-					nextPutAll: '#if LLVMIR_HAVE_SIMD128'; lf;
-					nextPutAll: line; lf;
-					nextPutAll: '#endif'; lf ]
+					or: [ trimmed includesSubstring: ' ' , v , '[' ] ] ] ] ].
+	seenOpenBrace := false.
+	inDecls := false.
+	lines := rendered lines.
+	lines do: [ :line |
+		| trimmed |
+		trimmed := line trimBoth.
+		seenOpenBrace
 			ifFalse: [
-				aStream
-					nextPutAll: line; lf ] ]
+				trimmed = '{' ifTrue: [
+					seenOpenBrace := true.
+					inDecls := true ].
+				aStream nextPutAll: line; lf ]
+			ifTrue: [
+				(inDecls and: [
+					 trimmed isEmpty
+						 or: [ (trimmed includes: $=)
+						 or: [ (trimmed beginsWith: '#')
+						 or: [ (trimmed beginsWith: 'if ')
+						 or: [ (trimmed beginsWith: 'if(')
+						 or: [ (trimmed beginsWith: 'while ')
+						 or: [ (trimmed beginsWith: 'while(')
+						 or: [ (trimmed beginsWith: 'return ')
+						 or: [ trimmed = '{' or: [ trimmed = '}' ] ] ] ] ] ] ] ] ] ]) ifTrue: [
+					inDecls := false ].
+				(inDecls and: [ matchesDecl value: trimmed value: simdNonWasmVars ])
+					ifTrue: [
+						aStream
+							nextPutAll: '#if LLVMIR_HAVE_SIMD128 && !defined(__wasm_simd128__)'; lf;
+							nextPutAll: line; lf;
+							nextPutAll: '#endif'; lf ]
+					ifFalse: [
+						(inDecls and: [ matchesDecl value: trimmed value: simdOnlyVars ])
+							ifTrue: [
+								aStream
+									nextPutAll: '#if LLVMIR_HAVE_SIMD128'; lf;
+									nextPutAll: line; lf;
+									nextPutAll: '#endif'; lf ]
+							ifFalse: [
+								(inDecls and: [ matchesDecl value: trimmed value: matrixOnlyVars ])
+									ifTrue: [
+										aStream
+											nextPutAll: '#if LLVMIR_HAVE_MATRIX'; lf;
+											nextPutAll: line; lf;
+											nextPutAll: '#endif'; lf ]
+									ifFalse: [
+										aStream
+											nextPutAll: line; lf ] ] ] ] ]
 ]
 
 { #category : 'C code generator' }
@@ -291,7 +433,31 @@ LLVMIRSimdCCodeGenerator >> emitSimdPreludeOn: aStream [
 		nextPutAll: '    uint64_t lo, hi; __builtin_memcpy(&lo, (const uint8_t *)&m, 8); __builtin_memcpy(&hi, (const uint8_t *)&m + 8, 8); return (lo | hi) != 0;'; lf;
 		nextPutAll: '#endif'; lf;
 		nextPutAll: '}'; lf;
-		nextPutAll: '#endif /* LLVMIR_HAVE_SIMD128 */'; lf
+		nextPutAll: '#endif /* LLVMIR_HAVE_SIMD128 */'; lf;
+		lf;
+		nextPutAll: '#if !defined(LLVMIR_FORCE_SCALAR) && defined(__clang__)'; lf;
+		nextPutAll: '#ifdef __has_extension'; lf;
+		nextPutAll: '#if __has_extension(matrix_types)'; lf;
+		nextPutAll: '#define LLVMIR_HAVE_MATRIX 1'; lf;
+		nextPutAll: '#endif'; lf;
+		nextPutAll: '#endif'; lf;
+		nextPutAll: '#endif'; lf;
+		nextPutAll: '#ifndef LLVMIR_HAVE_MATRIX'; lf;
+		nextPutAll: '#define LLVMIR_HAVE_MATRIX 0'; lf;
+		nextPutAll: '#endif'; lf;
+		lf;
+		nextPutAll: '#if LLVMIR_HAVE_MATRIX'; lf;
+		nextPutAll: 'typedef float  m2x2f32 __attribute__((matrix_type(2, 2)));'; lf;
+		nextPutAll: 'typedef double m2x2f64 __attribute__((matrix_type(2, 2)));'; lf;
+		nextPutAll: 'typedef float  m3x3f32 __attribute__((matrix_type(3, 3)));'; lf;
+		nextPutAll: 'typedef double m3x3f64 __attribute__((matrix_type(3, 3)));'; lf;
+		nextPutAll: 'typedef float  m4x4f32 __attribute__((matrix_type(4, 4)));'; lf;
+		nextPutAll: 'typedef double m4x4f64 __attribute__((matrix_type(4, 4)));'; lf;
+		nextPutAll: 'typedef float  m4x1f32 __attribute__((matrix_type(4, 1)));'; lf;
+		nextPutAll: 'typedef double m4x1f64 __attribute__((matrix_type(4, 1)));'; lf;
+		nextPutAll: 'static inline m4x4f32 zero_m4x4f32(void) { m4x4f32 z; __builtin_memset(&z, 0, sizeof(z)); return z; }'; lf;
+		nextPutAll: 'static inline m4x4f64 zero_m4x4f64(void) { m4x4f64 z; __builtin_memset(&z, 0, sizeof(z)); return z; }'; lf;
+		nextPutAll: '#endif /* LLVMIR_HAVE_MATRIX */'; lf
 ]
 
 { #category : 'CAST translation' }
@@ -410,6 +576,81 @@ LLVMIRSimdCCodeGenerator >> generateCASTMaskedStoreV16U8: tast [
 			  (tast arguments first asCASTExpressionIn: self).
 			  (tast arguments second asCASTExpressionIn: self).
 			  (tast arguments third asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixLoad: tast rows: r cols: c [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: '__builtin_matrix_column_major_load')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (CConstantNode value: r).
+			  (CConstantNode value: c).
+			  (CCastExpressionNode
+				   type: (CTypeNameNode symbol: #uint64_t)
+				   expression: (tast arguments second asCASTExpressionIn: self)) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixLoad2x2: tast [
+
+	^ self generateCASTMatrixLoad: tast rows: 2 cols: 2
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixLoad3x3: tast [
+
+	^ self generateCASTMatrixLoad: tast rows: 3 cols: 3
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixLoad4x1: tast [
+
+	^ self generateCASTMatrixLoad: tast rows: 4 cols: 1
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixLoad4x4: tast [
+
+	^ self generateCASTMatrixLoad: tast rows: 4 cols: 4
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixStore: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: '__builtin_matrix_column_major_store')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self).
+			  (CCastExpressionNode
+				   type: (CTypeNameNode symbol: #uint64_t)
+				   expression: (tast arguments third asCASTExpressionIn: self)) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMatrixTranspose: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: '__builtin_matrix_transpose')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTZeroM4x4F32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'zero_m4x4f32')
+		  arguments: #()
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTZeroM4x4F64: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'zero_m4x4f64')
+		  arguments: #()
 ]
 
 { #category : 'CAST translation' }
@@ -576,6 +817,38 @@ LLVMIRSimdCCodeGenerator >> initializeCASTTranslationDictionary [
 		#shuffleV2F64:with:mask:  #generateCASTShuffleVector:
 		#extractLaneV4F32:at:     #generateCASTExtractLane:
 		#extractLaneV2F64:at:     #generateCASTExtractLane:
+		#matLoadM2x2F32:stride:   #generateCASTMatrixLoad2x2:
+		#matLoadM2x2F64:stride:   #generateCASTMatrixLoad2x2:
+		#matLoadM3x3F32:stride:   #generateCASTMatrixLoad3x3:
+		#matLoadM3x3F64:stride:   #generateCASTMatrixLoad3x3:
+		#matLoadM4x4F32:stride:   #generateCASTMatrixLoad4x4:
+		#matLoadM4x4F64:stride:   #generateCASTMatrixLoad4x4:
+		#matLoadM4x1F32:stride:   #generateCASTMatrixLoad4x1:
+		#matLoadM4x1F64:stride:   #generateCASTMatrixLoad4x1:
+		#matStoreM2x2F32:to:stride: #generateCASTMatrixStore:
+		#matStoreM2x2F64:to:stride: #generateCASTMatrixStore:
+		#matStoreM3x3F32:to:stride: #generateCASTMatrixStore:
+		#matStoreM3x3F64:to:stride: #generateCASTMatrixStore:
+		#matStoreM4x4F32:to:stride: #generateCASTMatrixStore:
+		#matStoreM4x4F64:to:stride: #generateCASTMatrixStore:
+		#matStoreM4x1F32:to:stride: #generateCASTMatrixStore:
+		#matStoreM4x1F64:to:stride: #generateCASTMatrixStore:
+		#matTransposeM4x4F32:     #generateCASTMatrixTranspose:
+		#matTransposeM4x4F64:     #generateCASTMatrixTranspose:
+		#matMulM2x2F32:with:      #generateCASTVecMul:
+		#matMulM2x2F64:with:      #generateCASTVecMul:
+		#matMulM3x3F32:with:      #generateCASTVecMul:
+		#matMulM3x3F64:with:      #generateCASTVecMul:
+		#matMulM4x4F32:with:      #generateCASTVecMul:
+		#matMulM4x4F64:with:      #generateCASTVecMul:
+		#matMulM4x4By4x1F32:with: #generateCASTVecMul:
+		#matMulM4x4By4x1F64:with: #generateCASTVecMul:
+		#matAddM4x4F32:with:      #generateCASTVecAdd:
+		#matAddM4x4F64:with:      #generateCASTVecAdd:
+		#matScaleM4x4F32:by:      #generateCASTVecMul:
+		#matScaleM4x4F64:by:      #generateCASTVecMul:
+		#zeroM4x4F32              #generateCASTZeroM4x4F32:
+		#zeroM4x4F64              #generateCASTZeroM4x4F64:
 	).
 	1 to: custom size by: 2 do: [ :i |
 		castTranslationDict at: (custom at: i) put: (custom at: i + 1) ]
@@ -644,6 +917,38 @@ LLVMIRSimdCCodeGenerator >> returnTypeForSend: sendNode in: aTMethod boundTo: aC
 		[ #extractLaneV2F64:at: ] -> [ ^ #double ].
 		[ #storeV16U8:value: ] -> [ ^ #void ].
 		[ #maskedStoreV16U8:value:count: ] -> [ ^ #void ].
+		[ #matLoadM2x2F32:stride: ] -> [ ^ #m2x2f32 ].
+		[ #matLoadM2x2F64:stride: ] -> [ ^ #m2x2f64 ].
+		[ #matLoadM3x3F32:stride: ] -> [ ^ #m3x3f32 ].
+		[ #matLoadM3x3F64:stride: ] -> [ ^ #m3x3f64 ].
+		[ #matLoadM4x4F32:stride: ] -> [ ^ #m4x4f32 ].
+		[ #matLoadM4x4F64:stride: ] -> [ ^ #m4x4f64 ].
+		[ #matLoadM4x1F32:stride: ] -> [ ^ #m4x1f32 ].
+		[ #matLoadM4x1F64:stride: ] -> [ ^ #m4x1f64 ].
+		[ #matTransposeM4x4F32: ] -> [ ^ #m4x4f32 ].
+		[ #matTransposeM4x4F64: ] -> [ ^ #m4x4f64 ].
+		[ #matMulM2x2F32:with: ] -> [ ^ #m2x2f32 ].
+		[ #matMulM2x2F64:with: ] -> [ ^ #m2x2f64 ].
+		[ #matMulM3x3F32:with: ] -> [ ^ #m3x3f32 ].
+		[ #matMulM3x3F64:with: ] -> [ ^ #m3x3f64 ].
+		[ #matMulM4x4F32:with: ] -> [ ^ #m4x4f32 ].
+		[ #matMulM4x4F64:with: ] -> [ ^ #m4x4f64 ].
+		[ #matMulM4x4By4x1F32:with: ] -> [ ^ #m4x1f32 ].
+		[ #matMulM4x4By4x1F64:with: ] -> [ ^ #m4x1f64 ].
+		[ #matAddM4x4F32:with: ] -> [ ^ #m4x4f32 ].
+		[ #matAddM4x4F64:with: ] -> [ ^ #m4x4f64 ].
+		[ #matScaleM4x4F32:by: ] -> [ ^ #m4x4f32 ].
+		[ #matScaleM4x4F64:by: ] -> [ ^ #m4x4f64 ].
+		[ #zeroM4x4F32 ] -> [ ^ #m4x4f32 ].
+		[ #zeroM4x4F64 ] -> [ ^ #m4x4f64 ].
+		[ #matStoreM2x2F32:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM2x2F64:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM3x3F32:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM3x3F64:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM4x4F32:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM4x4F64:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM4x1F32:to:stride: ] -> [ ^ #void ].
+		[ #matStoreM4x1F64:to:stride: ] -> [ ^ #void ].
 	} otherwise: [ ].
 
 	^ super
@@ -672,7 +977,7 @@ LLVMIRSimdCCodeGenerator >> stripSimAllocFromStatementList: aTStmtList [
 		| isSimAlloc |
 		isSimAlloc := stmt isAssignment and: [
 			stmt expression isSend and: [
-				stmt expression selector == #simAllocU8: ] ].
+				#( #simAllocU8: #simAllocF32: #simAllocF64: ) includes: stmt expression selector ] ].
 		isSimAlloc ifFalse: [
 			stmt nodesDo: [ :sub |
 				(sub ~~ stmt and: [ sub isStatementList ]) ifTrue: [

@@ -614,6 +614,7 @@ file(WRITE "${_llvmir_cfg_tmp}"
     "CLANG=${LLVMIR_CLANG}\nOPT=${LLVMIR_OPT}\nLLC=${LLVMIR_LLC}\n"
     "CLANG_MAJOR=${_clang_major}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
     "CANON_FLAGS=-ffreestanding -fno-stack-protector -ffp-contract=off\n"
+    "SIMD_FLAGS=-fenable-matrix\n"
 )
 configure_file("${_llvmir_cfg_tmp}" "${LLVMIR_CONFIG_STAMP}" COPYONLY)
 
@@ -743,7 +744,7 @@ endif()
 add_custom_command(
     OUTPUT "${LLVMIR_SIMD_LL}"
     COMMAND "${LLVMIR_CLANG}" --target=${LLVMIR_TRIPLE} -O3 ${_llvmir_clang_extra} ${_llvmir_simd_arch_flags}
-            -fno-strict-aliasing -ffp-contract=off -fno-fast-math -emit-llvm -S
+            -fenable-matrix -fno-strict-aliasing -ffp-contract=off -fno-fast-math -emit-llvm -S
             -I "${LLVMIR_ROOT}/include"
             "${LLVMIR_ROOT}/src/simd_prims.c"
             -o "${LLVMIR_SIMD_LL}"

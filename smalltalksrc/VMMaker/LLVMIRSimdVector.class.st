@@ -27,9 +27,41 @@ LLVMIRSimdVector class >> kind: aSymbol lanes: anArray [
 ]
 
 { #category : 'instance creation' }
+LLVMIRSimdVector class >> matrixLoadFrom: ptr rows: r cols: c stride: stride kind: aSymbol f32: isF32 [
+
+	| arr |
+	arr := Array new: r * c.
+	0 to: c - 1 do: [ :col |
+		0 to: r - 1 do: [ :row |
+			| v |
+			v := ptr at: col * stride + row.
+			isF32 ifTrue: [
+				| f32Arr |
+				f32Arr := Float32Array new: 1.
+				f32Arr at: 1 put: v asFloat.
+				v := f32Arr at: 1 ]
+				ifFalse: [ v := v asFloat ].
+			arr at: col * r + row + 1 put: v ] ].
+	^ self kind: aSymbol lanes: arr
+]
+
+{ #category : 'instance creation' }
 LLVMIRSimdVector class >> splat: aValue kind: aSymbol width: laneCount [
 
 	^ self kind: aSymbol lanes: (Array new: laneCount withAll: aValue)
+]
+
+{ #category : 'instance creation' }
+LLVMIRSimdVector class >> zeroMatrixRows: r cols: c kind: aSymbol f32: isF32 [
+
+	| z |
+	z := 0.0.
+	isF32 ifTrue: [
+		| arr |
+		arr := Float32Array new: 1.
+		arr at: 1 put: 0.0.
+		z := arr at: 1 ].
+	^ self splat: z kind: aSymbol width: r * c
 ]
 
 { #category : 'operations' }
@@ -131,6 +163,83 @@ LLVMIRSimdVector >> lanes [
 LLVMIRSimdVector >> lanes: anArray [
 
 	lanes := anArray
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> matrixAdd: other f32: isF32 [
+
+	^ self class
+		  kind: kind
+		  lanes: ((1 to: lanes size) collect: [ :i |
+				   | s |
+				   s := (lanes at: i) + (other lanes at: i).
+				   isF32
+					   ifTrue: [ self roundToF32: s ]
+					   ifFalse: [ s ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> matrixMultiplyWith: rhs rows: r inner: k cols: c kind: outKind f32: isF32 [
+
+	| out |
+	out := Array new: r * c.
+	0 to: c - 1 do: [ :col |
+		0 to: r - 1 do: [ :row |
+			| sum |
+			sum := k > 0
+				       ifTrue: [
+					       | a0 b0 |
+					       a0 := lanes at: row + 1.
+					       b0 := rhs lanes at: col * k + 1.
+					       isF32
+						       ifTrue: [ self roundToF32: a0 * b0 ]
+						       ifFalse: [ a0 * b0 ] ]
+				       ifFalse: [
+					       isF32 ifTrue: [ self roundToF32: 0.0 ] ifFalse: [ 0.0 ] ].
+			1 to: k - 1 do: [ :p |
+				| a b prod |
+				a := lanes at: p * r + row + 1.
+				b := rhs lanes at: col * k + p + 1.
+				prod := isF32
+					        ifTrue: [ self roundToF32: a * b ]
+					        ifFalse: [ a * b ].
+				sum := isF32
+					       ifTrue: [ self roundToF32: sum + prod ]
+					       ifFalse: [ sum + prod ] ].
+			out at: col * r + row + 1 put: sum ] ].
+	^ self class kind: outKind lanes: out
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> matrixScale: scalar f32: isF32 [
+
+	| sc |
+	sc := isF32 ifTrue: [ self roundToF32: scalar ] ifFalse: [ scalar asFloat ].
+	^ self class
+		  kind: kind
+		  lanes: (lanes collect: [ :v |
+				   isF32
+					   ifTrue: [ self roundToF32: v * sc ]
+					   ifFalse: [ v * sc ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> matrixStoreTo: ptr rows: r cols: c stride: stride [
+
+	0 to: c - 1 do: [ :col |
+		0 to: r - 1 do: [ :row |
+			ptr at: col * stride + row put: (lanes at: col * r + row + 1) ] ]
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> matrixTransposeRows: r cols: c kind: outKind [
+
+	| out |
+	out := Array new: r * c.
+	0 to: c - 1 do: [ :col |
+		0 to: r - 1 do: [ :row |
+			out at: row * c + col + 1 put: (lanes at: col * r + row + 1) ] ].
+	^ self class kind: outKind lanes: out
 ]
 
 { #category : 'private' }

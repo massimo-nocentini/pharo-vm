@@ -137,6 +137,7 @@
 #include "llvm/Transforms/Scalar/LoopRotation.h"
 #include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
+#include "llvm/Transforms/Scalar/LowerMatrixIntrinsics.h"
 #include "llvm/Transforms/Scalar/LowerWidenableCondition.h"
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/Scalar/SROA.h"
@@ -284,10 +285,11 @@ static std::string g_last_error;
 static std::atomic<bool> g_llvm_poisoned{false};
 
 /* Persistent disk ObjectCache state (guarded by g_cache_mutex).
- * Policy version 3: trimmed Spur64 PassBuilder pipeline, HotColdSplitting,
- * and preserve_mostcc on the 7 AOT-only cold runtime helpers. */
+ * Policy version 5: H1/M1 @llvm.matrix.* shape & wide-vector SSA dataflow
+ * hardening, -O0 LowerMatrixIntrinsicsPass(Minimal=true), trimmed Spur64
+ * PassBuilder pipeline, HotColdSplitting, and preserve_mostcc. */
 static constexpr uint64_t kDefaultCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kOrcCachePolicyVersion = 3U;
+static constexpr uint32_t kOrcCachePolicyVersion = 5U;
 static constexpr char kOrcObjMagic[8] = { 'P', 'O', 'R', 'C', '0', '0', '0', '2' };
 static constexpr size_t kOrcObjDigestOffset = 8U + 4U + 4U + 4U + 8U; /* 28 bytes */
 static constexpr size_t kOrcObjHeaderSize = kOrcObjDigestOffset + 32U; /* 60 bytes */
@@ -933,6 +935,7 @@ static bool isAllowedIntrinsic(llvm::StringRef name) {
         "llvm.memset.",
         "llvm.lifetime.start.",
         "llvm.lifetime.end.",
+        "llvm.matrix.",
         "llvm.vector.reduce.",
         "llvm.dbg."
     };
@@ -980,9 +983,10 @@ static bool isAllowedType(const llvm::Type *ty,
         if (elem->isPointerTy()) {
             elemBits = 64;
         }
+        static constexpr uint64_t kMaxDefaultVecBits = 512ULL;
         uint64_t totalBits = elemBits * vecTy->getNumElements();
-        if (elemBits == 0 || totalBits > 512) {
-            errOut = "unsupported vector width (> 512 bits)";
+        if (elemBits == 0 || totalBits > kMaxDefaultVecBits) {
+            errOut = "unsupported vector width (> " + std::to_string(kMaxDefaultVecBits) + " bits)";
             return false;
         }
         return true;
@@ -1021,6 +1025,242 @@ static bool isAllowedType(const llvm::Type *ty,
     ty->print(os);
     os.flush();
     errOut = "unsupported LLVM type: " + tyStr;
+    return false;
+}
+
+static constexpr uint64_t kMaxMatrixDim = 16ULL;
+static constexpr uint64_t kMaxMatrixElems = 256ULL;   /* 16 x 16 */
+static constexpr uint64_t kMaxMatrixVecBits = 16384ULL; /* 256 x f64 */
+
+static bool isMatrixIntrinsicID(llvm::Intrinsic::ID id) {
+    return id == llvm::Intrinsic::matrix_transpose
+        || id == llvm::Intrinsic::matrix_multiply
+        || id == llvm::Intrinsic::matrix_column_major_load
+        || id == llvm::Intrinsic::matrix_column_major_store;
+}
+
+/* True iff ty is a fixed float/double vector strictly > 512 bits and <= 16384 bits
+ * (<= 256 elements, i.e., up to 16x16 float or double). Never matches integer,
+ * i1 mask, pointer, scalable, struct, or array types. */
+static bool isValidWideMatrixVectorType(const llvm::Type *ty) {
+    auto *vecTy = llvm::dyn_cast_or_null<llvm::FixedVectorType>(ty);
+    if (!vecTy) {
+        return false;
+    }
+    const llvm::Type *elem = vecTy->getElementType();
+    if (!elem || (!elem->isFloatTy() && !elem->isDoubleTy())) {
+        return false;
+    }
+    uint64_t numElems = vecTy->getNumElements();
+    if (numElems == 0ULL || numElems > kMaxMatrixElems) {
+        return false;
+    }
+    uint64_t elemBits = elem->getPrimitiveSizeInBits().getFixedValue();
+    uint64_t totalBits = elemBits * numElems;
+    return totalBits > 512ULL && totalBits <= kMaxMatrixVecBits;
+}
+
+static bool extractMatrixDimArg(const llvm::CallBase &CB,
+                                unsigned argIdx,
+                                const char *dimLabel,
+                                uint64_t &outDim,
+                                std::string &errOut) {
+    if (argIdx >= CB.arg_size()) {
+        errOut = "malformed @llvm.matrix.* call (missing " + std::string(dimLabel) + " operand)";
+        return false;
+    }
+    const llvm::Value *arg = CB.getArgOperand(argIdx);
+    auto *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(arg);
+    if (!ci || !ci->getType()->isIntegerTy(32)) {
+        errOut = "@llvm.matrix.* dimension '" + std::string(dimLabel) +
+                 "' must be a compile-time i32 constant";
+        return false;
+    }
+    int64_t sval = ci->getSExtValue();
+    if (sval < 1 || static_cast<uint64_t>(sval) > kMaxMatrixDim) {
+        errOut = "@llvm.matrix.* dimension '" + std::string(dimLabel) + "'=" +
+                 std::to_string(sval) + " out of allowed range 1..16";
+        return false;
+    }
+    outDim = static_cast<uint64_t>(sval);
+    return true;
+}
+
+static bool checkMatrixVecShape(const llvm::Type *ty,
+                                uint64_t expectedElems,
+                                const char *ctxLabel,
+                                std::string &errOut) {
+    auto *vecTy = llvm::dyn_cast_or_null<llvm::FixedVectorType>(ty);
+    if (!vecTy) {
+        errOut = std::string(ctxLabel) + " must be a fixed vector type";
+        return false;
+    }
+    if (vecTy->getNumElements() != expectedElems) {
+        errOut = std::string(ctxLabel) + " vector length (" +
+                 std::to_string(vecTy->getNumElements()) +
+                 ") does not match matrix dimensions (" +
+                 std::to_string(expectedElems) + ")";
+        return false;
+    }
+    if (expectedElems > kMaxMatrixElems) {
+        errOut = std::string(ctxLabel) + " exceeds maximum 256 matrix elements";
+        return false;
+    }
+    return true;
+}
+
+static bool validateMatrixIntrinsicCall(const llvm::CallBase &CB,
+                                        const llvm::Function &callee,
+                                        std::string &errOut) {
+    llvm::Intrinsic::ID id = callee.getIntrinsicID();
+    if (!isMatrixIntrinsicID(id)) {
+        errOut = "unsupported matrix intrinsic: " + callee.getName().str();
+        return false;
+    }
+    if (id == llvm::Intrinsic::matrix_transpose) {
+        uint64_t rows = 0, cols = 0;
+        if (CB.arg_size() != 3
+         || !extractMatrixDimArg(CB, 1, "rows", rows, errOut)
+         || !extractMatrixDimArg(CB, 2, "cols", cols, errOut)) {
+            if (errOut.empty()) errOut = "malformed @llvm.matrix.transpose call";
+            return false;
+        }
+        uint64_t rc = rows * cols;
+        if (rc > kMaxMatrixElems) {
+            errOut = "@llvm.matrix.transpose shape exceeds 256 elements";
+            return false;
+        }
+        return checkMatrixVecShape(CB.getType(), rc, "@llvm.matrix.transpose result", errOut)
+            && checkMatrixVecShape(CB.getArgOperand(0)->getType(), rc, "@llvm.matrix.transpose input", errOut);
+    }
+    if (id == llvm::Intrinsic::matrix_multiply) {
+        uint64_t rows = 0, inner = 0, cols = 0;
+        if (CB.arg_size() != 5
+         || !extractMatrixDimArg(CB, 2, "rows", rows, errOut)
+         || !extractMatrixDimArg(CB, 3, "inner", inner, errOut)
+         || !extractMatrixDimArg(CB, 4, "cols", cols, errOut)) {
+            if (errOut.empty()) errOut = "malformed @llvm.matrix.multiply call";
+            return false;
+        }
+        uint64_t rc = rows * cols;
+        uint64_t rk = rows * inner;
+        uint64_t kc = inner * cols;
+        if (rc > kMaxMatrixElems || rk > kMaxMatrixElems || kc > kMaxMatrixElems) {
+            errOut = "@llvm.matrix.multiply shape exceeds 256 elements";
+            return false;
+        }
+        return checkMatrixVecShape(CB.getType(), rc, "@llvm.matrix.multiply result", errOut)
+            && checkMatrixVecShape(CB.getArgOperand(0)->getType(), rk, "@llvm.matrix.multiply lhs", errOut)
+            && checkMatrixVecShape(CB.getArgOperand(1)->getType(), kc, "@llvm.matrix.multiply rhs", errOut);
+    }
+    if (id == llvm::Intrinsic::matrix_column_major_load) {
+        uint64_t rows = 0, cols = 0;
+        if (CB.arg_size() != 5
+         || !extractMatrixDimArg(CB, 3, "rows", rows, errOut)
+         || !extractMatrixDimArg(CB, 4, "cols", cols, errOut)) {
+            if (errOut.empty()) errOut = "malformed @llvm.matrix.column.major.load call";
+            return false;
+        }
+        uint64_t rc = rows * cols;
+        if (rc > kMaxMatrixElems) {
+            errOut = "@llvm.matrix.column.major.load shape exceeds 256 elements";
+            return false;
+        }
+        return checkMatrixVecShape(CB.getType(), rc, "@llvm.matrix.column.major.load result", errOut);
+    }
+    if (id == llvm::Intrinsic::matrix_column_major_store) {
+        uint64_t rows = 0, cols = 0;
+        if (CB.arg_size() != 6
+         || !extractMatrixDimArg(CB, 4, "rows", rows, errOut)
+         || !extractMatrixDimArg(CB, 5, "cols", cols, errOut)) {
+            if (errOut.empty()) errOut = "malformed @llvm.matrix.column.major.store call";
+            return false;
+        }
+        uint64_t rc = rows * cols;
+        if (rc > kMaxMatrixElems) {
+            errOut = "@llvm.matrix.column.major.store shape exceeds 256 elements";
+            return false;
+        }
+        return checkMatrixVecShape(CB.getArgOperand(0)->getType(), rc, "@llvm.matrix.column.major.store input", errOut);
+    }
+    return false;
+}
+
+static bool isZeroOrUndefWideVecConstant(const llvm::Value *v) {
+    return v && (llvm::isa<llvm::UndefValue>(v)
+              || llvm::isa<llvm::PoisonValue>(v)
+              || llvm::isa<llvm::ConstantAggregateZero>(v));
+}
+
+static bool isAllowedWideMatrixInstruction(const llvm::Instruction &I,
+                                           bool isMatrixIntrinsicCall,
+                                           std::string &errOut) {
+    if (isMatrixIntrinsicCall) {
+        return true;
+    }
+    unsigned opc = I.getOpcode();
+    if (opc == llvm::Instruction::FNeg
+     || opc == llvm::Instruction::FAdd
+     || opc == llvm::Instruction::FSub
+     || opc == llvm::Instruction::FMul
+     || opc == llvm::Instruction::FDiv) {
+        if (!isValidWideMatrixVectorType(I.getType())) {
+            errOut = "wide vector FP op requires float/double matrix vector <= 16384 bits (<= 256 lanes)";
+            return false;
+        }
+        return true;
+    }
+    if (auto *IEI = llvm::dyn_cast<llvm::InsertElementInst>(&I)) {
+        if (!isValidWideMatrixVectorType(IEI->getType())) {
+            errOut = "wide insertelement requires float/double matrix vector <= 16384 bits (<= 256 lanes)";
+            return false;
+        }
+        const llvm::Value *baseVec = IEI->getOperand(0);
+        const llvm::Value *scalarVal = IEI->getOperand(1);
+        auto *idxConst = llvm::dyn_cast<llvm::ConstantInt>(IEI->getOperand(2));
+        if (!isZeroOrUndefWideVecConstant(baseVec)
+         || (!scalarVal->getType()->isFloatTy() && !scalarVal->getType()->isDoubleTy())
+         || !idxConst || !idxConst->isZero()) {
+            errOut = "wide insertelement (> 512 bits) is only permitted for lane-0 float/double scalar splats";
+            return false;
+        }
+        return true;
+    }
+    if (auto *SVI = llvm::dyn_cast<llvm::ShuffleVectorInst>(&I)) {
+        if (!isValidWideMatrixVectorType(SVI->getType())
+         || !isValidWideMatrixVectorType(SVI->getOperand(0)->getType())
+         || !isZeroOrUndefWideVecConstant(SVI->getOperand(1))) {
+            errOut = "wide shufflevector (> 512 bits) is only permitted for float/double scalar splats";
+            return false;
+        }
+        for (int m : SVI->getShuffleMask()) {
+            if (m != 0 && m != llvm::PoisonMaskElem) {
+                errOut = "wide shufflevector (> 512 bits) mask must be a lane-0 scalar splat";
+                return false;
+            }
+        }
+        return true;
+    }
+    if (auto *PN = llvm::dyn_cast<llvm::PHINode>(&I)) {
+        if (!isValidWideMatrixVectorType(PN->getType())) {
+            errOut = "wide phi (> 512 bits) requires float/double matrix vector <= 16384 bits (<= 256 lanes)";
+            return false;
+        }
+        return true;
+    }
+    if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+        if (!SI->getCondition()->getType()->isIntegerTy(1)) {
+            errOut = "wide select (> 512 bits) requires scalar i1 condition (vector i1 masks are forbidden)";
+            return false;
+        }
+        if (!isValidWideMatrixVectorType(SI->getType())) {
+            errOut = "wide select (> 512 bits) requires float/double matrix vector <= 16384 bits (<= 256 lanes)";
+            return false;
+        }
+        return true;
+    }
+    errOut = std::string("wide vector (> 512 bits) is forbidden on '") +
+             I.getOpcodeName() + "' instruction";
     return false;
 }
 
@@ -1096,7 +1336,7 @@ struct AllowedHelperProto {
     HelperCC ccKind;
     HelperArgTy ret;
     uint8_t numParams;
-    HelperArgTy params[9];
+    HelperArgTy params[10];
 };
 
 static bool isAllowedExternalGlobal(llvm::StringRef name) {
@@ -1169,7 +1409,22 @@ static const AllowedHelperProto kAllowedHelperProtos[] = {
     { "llvmir_simd_f32_hash",              HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
     { "llvmir_simd_f32_dot",               HelperCC::C, HelperArgTy::Float,  3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
     { "llvmir_simd_f64_add_array",         HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
-    { "llvmir_simd_f64_dot",               HelperCC::C, HelperArgTy::Double, 3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } }
+    { "llvmir_simd_f64_dot",               HelperCC::C, HelperArgTy::Double, 3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    /* Leaf @llvm.matrix.* matrix & GEMM kernels */
+    { "llvmir_simd_mat2x2_mul_f32",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat2x2_mul_f64",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat3x3_mul_f32",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat3x3_mul_f64",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat4x4_mul_f32",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat4x4_mul_f64",        HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat4x4_transpose_f32",  HelperCC::C, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat4x4_transpose_f64",  HelperCC::C, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat4x4_vec_mul_f32",    HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat4x4_vec_mul_f64",    HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_mat_transpose_f32",     HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_simd_mat_transpose_f64",     HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_simd_gemm_f32",              HelperCC::C, HelperArgTy::Void,  10, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Float, HelperArgTy::Float, HelperArgTy::I32, HelperArgTy::I32 } },
+    { "llvmir_simd_gemm_f64",              HelperCC::C, HelperArgTy::Void,  10, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Double, HelperArgTy::Double, HelperArgTy::I32, HelperArgTy::I32 } }
 };
 
 static bool verifyAllowedHelperPrototype(const llvm::Function &F,
@@ -1289,16 +1544,35 @@ static bool validateModuleSecurity(const llvm::Module &M,
             errOut = "function with explicit section is forbidden: " + F.getName().str();
             return false;
         }
-        if (!isAllowedType(F.getFunctionType(), visitedTypes, errOut)) {
-            return false;
-        }
         if (F.isDeclaration()) {
             if (F.isIntrinsic()) {
                 if (!isAllowedIntrinsic(F.getName())) {
                     errOut = "forbidden intrinsic: " + F.getName().str();
                     return false;
                 }
+                if (F.getName().starts_with("llvm.matrix.")) {
+                    if (!isMatrixIntrinsicID(F.getIntrinsicID())) {
+                        errOut = "unsupported matrix intrinsic declaration: " + F.getName().str();
+                        return false;
+                    }
+                    const llvm::FunctionType *mft = F.getFunctionType();
+                    if (!isAllowedType(mft->getReturnType(), visitedTypes, errOut)
+                     && !isValidWideMatrixVectorType(mft->getReturnType())) {
+                        return false;
+                    }
+                    for (const llvm::Type *pt : mft->params()) {
+                        if (!isAllowedType(pt, visitedTypes, errOut)
+                         && !isValidWideMatrixVectorType(pt)) {
+                            return false;
+                        }
+                    }
+                } else if (!isAllowedType(F.getFunctionType(), visitedTypes, errOut)) {
+                    return false;
+                }
             } else {
+                if (!isAllowedType(F.getFunctionType(), visitedTypes, errOut)) {
+                    return false;
+                }
                 if (allowedExternSyms.count(F.getName().str()) == 0) {
                     errOut = "forbidden external symbol: " + F.getName().str();
                     return false;
@@ -1309,20 +1583,31 @@ static bool validateModuleSecurity(const llvm::Module &M,
             }
             continue;
         }
+        if (!isAllowedType(F.getFunctionType(), visitedTypes, errOut)) {
+            return false;
+        }
         if (F.getName() == "llvmir_aot_exec_e0") {
             errOut = "llvmir_aot_exec_e0 must be an external declaration, not defined in module";
             return false;
         }
+
+        std::vector<const llvm::Instruction *> fnMatrixCalls;
+        std::unordered_set<const llvm::Instruction *> fnWideInsts;
+
         for (const llvm::BasicBlock &BB : F) {
             for (const llvm::Instruction &I : BB) {
-                if (!isAllowedType(I.getType(), visitedTypes, errOut)) {
-                    return false;
-                }
-                for (const llvm::Value *op : I.operands()) {
-                    if (op && !isAllowedType(op->getType(), visitedTypes, errOut)) {
+                if (auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+                    if (!isAllowedType(AI->getAllocatedType(), visitedTypes, errOut)) {
                         return false;
                     }
                 }
+                if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+                    if (!isAllowedType(GEP->getSourceElementType(), visitedTypes, errOut)) {
+                        return false;
+                    }
+                }
+
+                bool isMatrixCall = false;
                 if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
                     const llvm::Value *calleeOp = CB->getCalledOperand();
                     if (!calleeOp || llvm::isa<llvm::InlineAsm>(calleeOp)) {
@@ -1342,6 +1627,13 @@ static bool validateModuleSecurity(const llvm::Module &M,
                                          "' has mismatched calling convention";
                                 return false;
                             }
+                        } else if (callee->getName().starts_with("llvm.matrix.")
+                                || isMatrixIntrinsicID(callee->getIntrinsicID())) {
+                            if (!validateMatrixIntrinsicCall(*CB, *callee, errOut)) {
+                                return false;
+                            }
+                            isMatrixCall = true;
+                            fnMatrixCalls.push_back(&I);
                         }
                     } else {
                         const llvm::FunctionType *cft = CB->getFunctionType();
@@ -1354,6 +1646,86 @@ static bool validateModuleSecurity(const llvm::Module &M,
                             return false;
                         }
                     }
+                }
+
+                bool instUsesWideVec = false;
+                if (!isAllowedType(I.getType(), visitedTypes, errOut)) {
+                    if (!isValidWideMatrixVectorType(I.getType())) {
+                        return false;
+                    }
+                    instUsesWideVec = true;
+                }
+                for (const llvm::Value *op : I.operands()) {
+                    if (!op) continue;
+                    if (!isAllowedType(op->getType(), visitedTypes, errOut)) {
+                        if (!isValidWideMatrixVectorType(op->getType())) {
+                            return false;
+                        }
+                        if (!llvm::isa<llvm::Instruction>(op)
+                         && !(llvm::isa<llvm::Constant>(op) && !llvm::isa<llvm::GlobalValue>(op))) {
+                            errOut = "wide matrix vector operand (> 512 bits) must be a matrix SSA instruction or vector constant";
+                            return false;
+                        }
+                        instUsesWideVec = true;
+                    }
+                }
+                if (instUsesWideVec) {
+                    if (!isAllowedWideMatrixInstruction(I, isMatrixCall, errOut)) {
+                        return false;
+                    }
+                    fnWideInsts.insert(&I);
+                }
+            }
+        }
+
+        if (!fnWideInsts.empty()) {
+            if (fnMatrixCalls.empty()) {
+                errOut = "wide vector (> 512 bits) used in function '" + F.getName().str() +
+                         "' without @llvm.matrix.* calls";
+                return false;
+            }
+            /* Forward reachability from @llvm.matrix.* calls across allowed wide SSA ops. */
+            std::unordered_set<const llvm::Instruction *> fromMatrix;
+            std::deque<const llvm::Instruction *> work;
+            for (const llvm::Instruction *mc : fnMatrixCalls) {
+                if (fnWideInsts.count(mc) && fromMatrix.insert(mc).second) {
+                    work.push_back(mc);
+                }
+            }
+            while (!work.empty()) {
+                const llvm::Instruction *cur = work.front();
+                work.pop_front();
+                for (const llvm::User *U : cur->users()) {
+                    if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U)) {
+                        if (fnWideInsts.count(UI) && fromMatrix.insert(UI).second) {
+                            work.push_back(UI);
+                        }
+                    }
+                }
+            }
+            /* Backward reachability into @llvm.matrix.* calls and fromMatrix ops
+             * (allows scalar splats, phis, selects, and FP ops feeding matrix math/stores). */
+            std::unordered_set<const llvm::Instruction *> participating = fromMatrix;
+            for (const llvm::Instruction *seed : participating) {
+                work.push_back(seed);
+            }
+            while (!work.empty()) {
+                const llvm::Instruction *cur = work.front();
+                work.pop_front();
+                for (const llvm::Value *op : cur->operands()) {
+                    if (auto *opI = llvm::dyn_cast_or_null<llvm::Instruction>(op)) {
+                        if (fnWideInsts.count(opI) && participating.insert(opI).second) {
+                            work.push_back(opI);
+                        }
+                    }
+                }
+            }
+            for (const llvm::Instruction *wi : fnWideInsts) {
+                if (participating.count(wi) == 0) {
+                    errOut = std::string("wide vector (> 512 bits) instruction '") +
+                             wi->getOpcodeName() +
+                             "' does not participate in @llvm.matrix.* dataflow";
+                    return false;
                 }
             }
         }
@@ -2171,14 +2543,21 @@ static bool runOptimizationPasses(llvm::Module &M,
 
     const bool hasWidenable =
         moduleDeclaresPrefix(M, "llvm.experimental.widenable.condition");
+    const bool hasMatrix =
+        moduleDeclaresPrefix(M, "llvm.matrix.");
 
     llvm::ModulePassManager MPM;
 
     if (optLevel == 0) {
-        if (hasWidenable) {
-            llvm::FunctionPassManager WPM;
-            WPM.addPass(llvm::LowerWidenableConditionPass());
-            MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(WPM)));
+        if (hasMatrix || hasWidenable) {
+            llvm::FunctionPassManager PrePM;
+            if (hasMatrix) {
+                PrePM.addPass(llvm::LowerMatrixIntrinsicsPass(/*Minimal=*/true));
+            }
+            if (hasWidenable) {
+                PrePM.addPass(llvm::LowerWidenableConditionPass());
+            }
+            MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(PrePM)));
         }
         MPM.addPass(PB.buildO0DefaultPipeline(llvm::OptimizationLevel::O0));
         MPM.run(M, MAM);
@@ -2186,6 +2565,12 @@ static bool runOptimizationPasses(llvm::Module &M,
     }
 
     if (pipelineMode == OrcPipelineMode::Default || optLevel == 1) {
+        if (hasMatrix) {
+            llvm::FunctionPassManager MatPM;
+            MatPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+            MatPM.addPass(llvm::LowerMatrixIntrinsicsPass());
+            MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(MatPM)));
+        }
         if (hasWidenable) {
             llvm::FunctionPassManager WPM;
             if (optLevel >= 2) {
@@ -2228,6 +2613,9 @@ static bool runOptimizationPasses(llvm::Module &M,
     /* Phase 1: SSA promotion & early canonicalization. */
     FPM.addPass(llvm::LowerExpectIntrinsicPass());
     FPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    if (hasMatrix) {
+        FPM.addPass(llvm::LowerMatrixIntrinsicsPass());
+    }
     FPM.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
     FPM.addPass(llvm::SimplifyCFGPass());
     FPM.addPass(llvm::InstCombinePass());
@@ -3365,7 +3753,8 @@ shutdownModule(void) {
 
 /* 1. primitiveInfo (0 args) ->
  *    #(abiVersion llvmVersion hostTriple hostCpu hostFeatures enabledBool
- *      pipelineString hotColdSplitBool preserveMostColdHelpersBool) */
+ *      pipelineString hotColdSplitBool preserveMostColdHelpersBool
+ *      matrixIntrinsicsSupportedBool) */
 ORC_EXPORT(sqInt)
 primitiveInfo(void) {
     return runPrimitiveGuarded([&]() -> sqInt {
@@ -3375,7 +3764,7 @@ primitiveInfo(void) {
         tryReclaimRetired();
 
         sqInt arr = interpreterProxy->instantiateClassindexableSize(
-            interpreterProxy->classArray(), 9);
+            interpreterProxy->classArray(), 10);
         if (!arr) {
             return failWith(PrimErrNoMemory, "VM object allocation failed");
         }
@@ -3394,6 +3783,8 @@ primitiveInfo(void) {
             8, arr, g_preserve_most_cold_helpers
                         ? interpreterProxy->trueObject()
                         : interpreterProxy->falseObject());
+        interpreterProxy->storePointerofObjectwithValue(
+            9, arr, interpreterProxy->trueObject());
 
         interpreterProxy->pushRemappableOop(arr);
         sqInt llvmVer = makeByteString(LLVMORC_LLVM_VERSION, std::strlen(LLVMORC_LLVM_VERSION));

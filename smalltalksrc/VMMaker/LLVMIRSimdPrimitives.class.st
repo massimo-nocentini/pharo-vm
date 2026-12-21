@@ -27,6 +27,9 @@ Rules:
 Class {
 	#name : 'LLVMIRSimdPrimitives',
 	#superclass : 'SlangClass',
+	#instVars : [
+		'simulateScalar'
+	],
 	#category : 'VMMaker-LLVMIR',
 	#package : 'VMMaker',
 	#tag : 'LLVMIR'
@@ -95,6 +98,22 @@ LLVMIRSimdPrimitives class >> kernelManifest [
 		#f64AddSelf:length:
 		#f64AddArray:with:length:
 		#f64Dot:with:length:
+
+		'14. Portable @llvm.matrix.* column-major matrix & GEMM kernels (MatrixVM)'
+		#mat2x2MulF32:with:with:
+		#mat2x2MulF64:with:with:
+		#mat3x3MulF32:with:with:
+		#mat3x3MulF64:with:with:
+		#mat4x4MulF32:with:with:
+		#mat4x4MulF64:with:with:
+		#mat4x4TransposeF32:from:
+		#mat4x4TransposeF64:from:
+		#mat4x4VecMulF32:matrix:vector:
+		#mat4x4VecMulF64:matrix:vector:
+		#matTransposeF32:from:rows:cols:
+		#matTransposeF64:from:rows:cols:
+		#gemmF32:a:b:m:n:k:alpha:beta:transA:transB:
+		#gemmF64:a:b:m:n:k:alpha:beta:transA:transB:
 	)
 ]
 
@@ -214,7 +233,20 @@ LLVMIRSimdPrimitives >> copyBytesFwd: dst from: src length: n [
 { #category : 'simulation - intrinsics' }
 LLVMIRSimdPrimitives >> cppIf: conditionSymbol ifTrue: aBlock [
 	<doNotGenerate>
+	self simulateScalar ifTrue: [ ^ nil ].
 	^ aBlock value
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> simulateScalar [
+	<doNotGenerate>
+	^ simulateScalar == true
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> simulateScalar: aBoolean [
+	<doNotGenerate>
+	simulateScalar := aBoolean == true
 ]
 
 { #category : 'simulation - intrinsics' }
@@ -1203,9 +1235,1141 @@ LLVMIRSimdPrimitives >> shuffleV4F32: a with: b mask: indexArray [
 ]
 
 { #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> simAllocF32: count [
+	<doNotGenerate>
+	^ LLVMIRSimdPointer on: (Float32Array new: count)
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> simAllocF64: count [
+	<doNotGenerate>
+	^ LLVMIRSimdPointer on: (Float64Array new: count)
+]
+
+{ #category : 'simulation - intrinsics' }
 LLVMIRSimdPrimitives >> simAllocU8: count [
 	<doNotGenerate>
 	^ LLVMIRSimdPointer on: (ByteArray new: count)
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matAddM4x4F32: a with: b [
+	<doNotGenerate>
+	^ a matrixAdd: b f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matAddM4x4F64: a with: b [
+	<doNotGenerate>
+	^ a matrixAdd: b f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM2x2F32: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 2 cols: 2 stride: stride kind: #m2x2f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM2x2F64: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 2 cols: 2 stride: stride kind: #m2x2f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM3x3F32: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 3 cols: 3 stride: stride kind: #m3x3f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM3x3F64: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 3 cols: 3 stride: stride kind: #m3x3f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM4x1F32: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 4 cols: 1 stride: stride kind: #m4x1f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM4x1F64: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 4 cols: 1 stride: stride kind: #m4x1f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM4x4F32: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 4 cols: 4 stride: stride kind: #m4x4f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matLoadM4x4F64: ptr stride: stride [
+	<doNotGenerate>
+	^ LLVMIRSimdVector matrixLoadFrom: ptr rows: 4 cols: 4 stride: stride kind: #m4x4f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM2x2F32: a with: b [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: b rows: 2 inner: 2 cols: 2 kind: #m2x2f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM2x2F64: a with: b [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: b rows: 2 inner: 2 cols: 2 kind: #m2x2f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM3x3F32: a with: b [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: b rows: 3 inner: 3 cols: 3 kind: #m3x3f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM3x3F64: a with: b [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: b rows: 3 inner: 3 cols: 3 kind: #m3x3f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM4x4By4x1F32: a with: v [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: v rows: 4 inner: 4 cols: 1 kind: #m4x1f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM4x4By4x1F64: a with: v [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: v rows: 4 inner: 4 cols: 1 kind: #m4x1f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM4x4F32: a with: b [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: b rows: 4 inner: 4 cols: 4 kind: #m4x4f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matMulM4x4F64: a with: b [
+	<doNotGenerate>
+	^ a matrixMultiplyWith: b rows: 4 inner: 4 cols: 4 kind: #m4x4f64 f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matScaleM4x4F32: a by: scalar [
+	<doNotGenerate>
+	^ a matrixScale: scalar f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matScaleM4x4F64: a by: scalar [
+	<doNotGenerate>
+	^ a matrixScale: scalar f32: false
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM2x2F32: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 2 cols: 2 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM2x2F64: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 2 cols: 2 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM3x3F32: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 3 cols: 3 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM3x3F64: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 3 cols: 3 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM4x1F32: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 4 cols: 1 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM4x1F64: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 4 cols: 1 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM4x4F32: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 4 cols: 4 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matStoreM4x4F64: mat to: ptr stride: stride [
+	<doNotGenerate>
+	mat matrixStoreTo: ptr rows: 4 cols: 4 stride: stride
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matTransposeM4x4F32: mat [
+	<doNotGenerate>
+	^ mat matrixTransposeRows: 4 cols: 4 kind: #m4x4f32
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> matTransposeM4x4F64: mat [
+	<doNotGenerate>
+	^ mat matrixTransposeRows: 4 cols: 4 kind: #m4x4f64
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> zeroM4x4F32 [
+	<doNotGenerate>
+	^ LLVMIRSimdVector zeroMatrixRows: 4 cols: 4 kind: #m4x4f32 f32: true
+]
+
+{ #category : 'simulation - matrix intrinsics' }
+LLVMIRSimdPrimitives >> zeroM4x4F64 [
+	<doNotGenerate>
+	^ LLVMIRSimdVector zeroMatrixRows: 4 cols: 4 kind: #m4x4f64 f32: false
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat2x2MulF32: out with: a with: b [
+	<llvmirSimdKernel: 'llvmir_simd_mat2x2_mul_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'float *'>
+	<var: #a type: 'const float *'>
+	<var: #b type: 'const float *'>
+	| ma mb mc a00 a10 a01 a11 b00 b10 b01 b11 |
+	<var: #ma type: 'm2x2f32'>
+	<var: #mb type: 'm2x2f32'>
+	<var: #mc type: 'm2x2f32'>
+	<var: #a00 type: 'float'>
+	<var: #a10 type: 'float'>
+	<var: #a01 type: 'float'>
+	<var: #a11 type: 'float'>
+	<var: #b00 type: 'float'>
+	<var: #b10 type: 'float'>
+	<var: #b01 type: 'float'>
+	<var: #b11 type: 'float'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM2x2F32: a stride: 2.
+		mb := self matLoadM2x2F32: b stride: 2.
+		mc := self matMulM2x2F32: ma with: mb.
+		self matStoreM2x2F32: mc to: out stride: 2.
+		^ self ].
+	a00 := a at: 0.
+	a10 := a at: 1.
+	a01 := a at: 2.
+	a11 := a at: 3.
+	b00 := b at: 0.
+	b10 := b at: 1.
+	b01 := b at: 2.
+	b11 := b at: 3.
+	out at: 0 put: (self f32: (self f32: a00 * b00) + (self f32: a01 * b10)).
+	out at: 1 put: (self f32: (self f32: a10 * b00) + (self f32: a11 * b10)).
+	out at: 2 put: (self f32: (self f32: a00 * b01) + (self f32: a01 * b11)).
+	out at: 3 put: (self f32: (self f32: a10 * b01) + (self f32: a11 * b11))
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat2x2MulF64: out with: a with: b [
+	<llvmirSimdKernel: 'llvmir_simd_mat2x2_mul_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'double *'>
+	<var: #a type: 'const double *'>
+	<var: #b type: 'const double *'>
+	| ma mb mc a00 a10 a01 a11 b00 b10 b01 b11 |
+	<var: #ma type: 'm2x2f64'>
+	<var: #mb type: 'm2x2f64'>
+	<var: #mc type: 'm2x2f64'>
+	<var: #a00 type: 'double'>
+	<var: #a10 type: 'double'>
+	<var: #a01 type: 'double'>
+	<var: #a11 type: 'double'>
+	<var: #b00 type: 'double'>
+	<var: #b10 type: 'double'>
+	<var: #b01 type: 'double'>
+	<var: #b11 type: 'double'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM2x2F64: a stride: 2.
+		mb := self matLoadM2x2F64: b stride: 2.
+		mc := self matMulM2x2F64: ma with: mb.
+		self matStoreM2x2F64: mc to: out stride: 2.
+		^ self ].
+	a00 := a at: 0.
+	a10 := a at: 1.
+	a01 := a at: 2.
+	a11 := a at: 3.
+	b00 := b at: 0.
+	b10 := b at: 1.
+	b01 := b at: 2.
+	b11 := b at: 3.
+	out at: 0 put: (a00 * b00) + (a01 * b10).
+	out at: 1 put: (a10 * b00) + (a11 * b10).
+	out at: 2 put: (a00 * b01) + (a01 * b11).
+	out at: 3 put: (a10 * b01) + (a11 * b11)
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat3x3MulF32: out with: a with: b [
+	<llvmirSimdKernel: 'llvmir_simd_mat3x3_mul_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'float *'>
+	<var: #a type: 'const float *'>
+	<var: #b type: 'const float *'>
+	| ma mb mc tmp col row p sum |
+	<var: #ma type: 'm3x3f32'>
+	<var: #mb type: 'm3x3f32'>
+	<var: #mc type: 'm3x3f32'>
+	<var: #tmp declareC: 'float tmp[9]'>
+	<var: #col type: 'int32_t'>
+	<var: #row type: 'int32_t'>
+	<var: #p type: 'int32_t'>
+	<var: #sum type: 'float'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM3x3F32: a stride: 3.
+		mb := self matLoadM3x3F32: b stride: 3.
+		mc := self matMulM3x3F32: ma with: mb.
+		self matStoreM3x3F32: mc to: out stride: 3.
+		^ self ].
+	tmp := self simAllocF32: 9.
+	col := 0.
+	[ col < 3 ] whileTrue: [
+		row := 0.
+		[ row < 3 ] whileTrue: [
+			sum := self f32: (a at: row) * (b at: col * 3).
+			p := 1.
+			[ p < 3 ] whileTrue: [
+				sum := self f32: sum + (self f32: (a at: (p * 3) + row) * (b at: (col * 3) + p)).
+				p := p + 1 ].
+			tmp at: (col * 3) + row put: sum.
+			row := row + 1 ].
+		col := col + 1 ].
+	p := 0.
+	[ p < 9 ] whileTrue: [
+		out at: p put: (tmp at: p).
+		p := p + 1 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat3x3MulF64: out with: a with: b [
+	<llvmirSimdKernel: 'llvmir_simd_mat3x3_mul_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'double *'>
+	<var: #a type: 'const double *'>
+	<var: #b type: 'const double *'>
+	| ma mb mc tmp col row p sum |
+	<var: #ma type: 'm3x3f64'>
+	<var: #mb type: 'm3x3f64'>
+	<var: #mc type: 'm3x3f64'>
+	<var: #tmp declareC: 'double tmp[9]'>
+	<var: #col type: 'int32_t'>
+	<var: #row type: 'int32_t'>
+	<var: #p type: 'int32_t'>
+	<var: #sum type: 'double'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM3x3F64: a stride: 3.
+		mb := self matLoadM3x3F64: b stride: 3.
+		mc := self matMulM3x3F64: ma with: mb.
+		self matStoreM3x3F64: mc to: out stride: 3.
+		^ self ].
+	tmp := self simAllocF64: 9.
+	col := 0.
+	[ col < 3 ] whileTrue: [
+		row := 0.
+		[ row < 3 ] whileTrue: [
+			sum := (a at: row) * (b at: col * 3).
+			p := 1.
+			[ p < 3 ] whileTrue: [
+				sum := sum + ((a at: (p * 3) + row) * (b at: (col * 3) + p)).
+				p := p + 1 ].
+			tmp at: (col * 3) + row put: sum.
+			row := row + 1 ].
+		col := col + 1 ].
+	p := 0.
+	[ p < 9 ] whileTrue: [
+		out at: p put: (tmp at: p).
+		p := p + 1 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat4x4MulF32: out with: a with: b [
+	<llvmirSimdKernel: 'llvmir_simd_mat4x4_mul_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'float *'>
+	<var: #a type: 'const float *'>
+	<var: #b type: 'const float *'>
+	| ma mb mc tmp col row p sum |
+	<var: #ma type: 'm4x4f32'>
+	<var: #mb type: 'm4x4f32'>
+	<var: #mc type: 'm4x4f32'>
+	<var: #tmp declareC: 'float tmp[16]'>
+	<var: #col type: 'int32_t'>
+	<var: #row type: 'int32_t'>
+	<var: #p type: 'int32_t'>
+	<var: #sum type: 'float'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM4x4F32: a stride: 4.
+		mb := self matLoadM4x4F32: b stride: 4.
+		mc := self matMulM4x4F32: ma with: mb.
+		self matStoreM4x4F32: mc to: out stride: 4.
+		^ self ].
+	tmp := self simAllocF32: 16.
+	col := 0.
+	[ col < 4 ] whileTrue: [
+		row := 0.
+		[ row < 4 ] whileTrue: [
+			sum := self f32: (a at: row) * (b at: col * 4).
+			p := 1.
+			[ p < 4 ] whileTrue: [
+				sum := self f32: sum + (self f32: (a at: (p * 4) + row) * (b at: (col * 4) + p)).
+				p := p + 1 ].
+			tmp at: (col * 4) + row put: sum.
+			row := row + 1 ].
+		col := col + 1 ].
+	p := 0.
+	[ p < 16 ] whileTrue: [
+		out at: p put: (tmp at: p).
+		p := p + 1 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat4x4MulF64: out with: a with: b [
+	<llvmirSimdKernel: 'llvmir_simd_mat4x4_mul_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'double *'>
+	<var: #a type: 'const double *'>
+	<var: #b type: 'const double *'>
+	| ma mb mc tmp col row p sum |
+	<var: #ma type: 'm4x4f64'>
+	<var: #mb type: 'm4x4f64'>
+	<var: #mc type: 'm4x4f64'>
+	<var: #tmp declareC: 'double tmp[16]'>
+	<var: #col type: 'int32_t'>
+	<var: #row type: 'int32_t'>
+	<var: #p type: 'int32_t'>
+	<var: #sum type: 'double'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM4x4F64: a stride: 4.
+		mb := self matLoadM4x4F64: b stride: 4.
+		mc := self matMulM4x4F64: ma with: mb.
+		self matStoreM4x4F64: mc to: out stride: 4.
+		^ self ].
+	tmp := self simAllocF64: 16.
+	col := 0.
+	[ col < 4 ] whileTrue: [
+		row := 0.
+		[ row < 4 ] whileTrue: [
+			sum := (a at: row) * (b at: col * 4).
+			p := 1.
+			[ p < 4 ] whileTrue: [
+				sum := sum + ((a at: (p * 4) + row) * (b at: (col * 4) + p)).
+				p := p + 1 ].
+			tmp at: (col * 4) + row put: sum.
+			row := row + 1 ].
+		col := col + 1 ].
+	p := 0.
+	[ p < 16 ] whileTrue: [
+		out at: p put: (tmp at: p).
+		p := p + 1 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat4x4TransposeF32: out from: a [
+	<llvmirSimdKernel: 'llvmir_simd_mat4x4_transpose_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'float *'>
+	<var: #a type: 'const float *'>
+	| ma mt col row tmp |
+	<var: #ma type: 'm4x4f32'>
+	<var: #mt type: 'm4x4f32'>
+	<var: #col type: 'int32_t'>
+	<var: #row type: 'int32_t'>
+	<var: #tmp type: 'float'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM4x4F32: a stride: 4.
+		mt := self matTransposeM4x4F32: ma.
+		self matStoreM4x4F32: mt to: out stride: 4.
+		^ self ].
+	out = a ifTrue: [
+		col := 0.
+		[ col < 4 ] whileTrue: [
+			row := col + 1.
+			[ row < 4 ] whileTrue: [
+				tmp := out at: (col * 4) + row.
+				out at: (col * 4) + row put: (out at: (row * 4) + col).
+				out at: (row * 4) + col put: tmp.
+				row := row + 1 ].
+			col := col + 1 ].
+		^ self ].
+	col := 0.
+	[ col < 4 ] whileTrue: [
+		row := 0.
+		[ row < 4 ] whileTrue: [
+			out at: (row * 4) + col put: (a at: (col * 4) + row).
+			row := row + 1 ].
+		col := col + 1 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat4x4TransposeF64: out from: a [
+	<llvmirSimdKernel: 'llvmir_simd_mat4x4_transpose_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'double *'>
+	<var: #a type: 'const double *'>
+	| ma mt col row tmp |
+	<var: #ma type: 'm4x4f64'>
+	<var: #mt type: 'm4x4f64'>
+	<var: #col type: 'int32_t'>
+	<var: #row type: 'int32_t'>
+	<var: #tmp type: 'double'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM4x4F64: a stride: 4.
+		mt := self matTransposeM4x4F64: ma.
+		self matStoreM4x4F64: mt to: out stride: 4.
+		^ self ].
+	out = a ifTrue: [
+		col := 0.
+		[ col < 4 ] whileTrue: [
+			row := col + 1.
+			[ row < 4 ] whileTrue: [
+				tmp := out at: (col * 4) + row.
+				out at: (col * 4) + row put: (out at: (row * 4) + col).
+				out at: (row * 4) + col put: tmp.
+				row := row + 1 ].
+			col := col + 1 ].
+		^ self ].
+	col := 0.
+	[ col < 4 ] whileTrue: [
+		row := 0.
+		[ row < 4 ] whileTrue: [
+			out at: (row * 4) + col put: (a at: (col * 4) + row).
+			row := row + 1 ].
+		col := col + 1 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat4x4VecMulF32: out matrix: m vector: v [
+	<llvmirSimdKernel: 'llvmir_simd_mat4x4_vec_mul_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'float *'>
+	<var: #m type: 'const float *'>
+	<var: #v type: 'const float *'>
+	| ma mv mr v0 v1 v2 v3 r0 r1 r2 r3 |
+	<var: #ma type: 'm4x4f32'>
+	<var: #mv type: 'm4x1f32'>
+	<var: #mr type: 'm4x1f32'>
+	<var: #v0 type: 'float'>
+	<var: #v1 type: 'float'>
+	<var: #v2 type: 'float'>
+	<var: #v3 type: 'float'>
+	<var: #r0 type: 'float'>
+	<var: #r1 type: 'float'>
+	<var: #r2 type: 'float'>
+	<var: #r3 type: 'float'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM4x4F32: m stride: 4.
+		mv := self matLoadM4x1F32: v stride: 4.
+		mr := self matMulM4x4By4x1F32: ma with: mv.
+		self matStoreM4x1F32: mr to: out stride: 4.
+		^ self ].
+	v0 := v at: 0.
+	v1 := v at: 1.
+	v2 := v at: 2.
+	v3 := v at: 3.
+	r0 := self f32: (self f32: (self f32: (self f32: (m at: 0) * v0) + (self f32: (m at: 4) * v1)) + (self f32: (m at: 8) * v2)) + (self f32: (m at: 12) * v3).
+	r1 := self f32: (self f32: (self f32: (self f32: (m at: 1) * v0) + (self f32: (m at: 5) * v1)) + (self f32: (m at: 9) * v2)) + (self f32: (m at: 13) * v3).
+	r2 := self f32: (self f32: (self f32: (self f32: (m at: 2) * v0) + (self f32: (m at: 6) * v1)) + (self f32: (m at: 10) * v2)) + (self f32: (m at: 14) * v3).
+	r3 := self f32: (self f32: (self f32: (self f32: (m at: 3) * v0) + (self f32: (m at: 7) * v1)) + (self f32: (m at: 11) * v2)) + (self f32: (m at: 15) * v3).
+	out at: 0 put: r0.
+	out at: 1 put: r1.
+	out at: 2 put: r2.
+	out at: 3 put: r3
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> mat4x4VecMulF64: out matrix: m vector: v [
+	<llvmirSimdKernel: 'llvmir_simd_mat4x4_vec_mul_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'double *'>
+	<var: #m type: 'const double *'>
+	<var: #v type: 'const double *'>
+	| ma mv mr v0 v1 v2 v3 r0 r1 r2 r3 |
+	<var: #ma type: 'm4x4f64'>
+	<var: #mv type: 'm4x1f64'>
+	<var: #mr type: 'm4x1f64'>
+	<var: #v0 type: 'double'>
+	<var: #v1 type: 'double'>
+	<var: #v2 type: 'double'>
+	<var: #v3 type: 'double'>
+	<var: #r0 type: 'double'>
+	<var: #r1 type: 'double'>
+	<var: #r2 type: 'double'>
+	<var: #r3 type: 'double'>
+	self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+		ma := self matLoadM4x4F64: m stride: 4.
+		mv := self matLoadM4x1F64: v stride: 4.
+		mr := self matMulM4x4By4x1F64: ma with: mv.
+		self matStoreM4x1F64: mr to: out stride: 4.
+		^ self ].
+	v0 := v at: 0.
+	v1 := v at: 1.
+	v2 := v at: 2.
+	v3 := v at: 3.
+	r0 := (((m at: 0) * v0) + ((m at: 4) * v1)) + ((m at: 8) * v2) + ((m at: 12) * v3).
+	r1 := (((m at: 1) * v0) + ((m at: 5) * v1)) + ((m at: 9) * v2) + ((m at: 13) * v3).
+	r2 := (((m at: 2) * v0) + ((m at: 6) * v1)) + ((m at: 10) * v2) + ((m at: 14) * v3).
+	r3 := (((m at: 3) * v0) + ((m at: 7) * v1)) + ((m at: 11) * v2) + ((m at: 15) * v3).
+	out at: 0 put: r0.
+	out at: 1 put: r1.
+	out at: 2 put: r2.
+	out at: 3 put: r3
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> matTransposeF32: out from: a rows: rows cols: cols [
+	<llvmirSimdKernel: 'llvmir_simd_mat_transpose_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'float *'>
+	<var: #a type: 'const float *'>
+	<var: #rows type: 'int64_t'>
+	<var: #cols type: 'int64_t'>
+	| ib jb iLim jLim i j remStart rStart r col tmp blk1 blk2 mt |
+	<var: #ib type: 'int64_t'>
+	<var: #jb type: 'int64_t'>
+	<var: #iLim type: 'int64_t'>
+	<var: #jLim type: 'int64_t'>
+	<var: #i type: 'int64_t'>
+	<var: #j type: 'int64_t'>
+	<var: #remStart type: 'int64_t'>
+	<var: #rStart type: 'int64_t'>
+	<var: #r type: 'int64_t'>
+	<var: #col type: 'int64_t'>
+	<var: #tmp type: 'float'>
+	<var: #blk1 type: 'm4x4f32'>
+	<var: #blk2 type: 'm4x4f32'>
+	<var: #mt type: 'm4x4f32'>
+	(rows <= 0 or: [ cols <= 0 ]) ifTrue: [ ^ self ].
+	out = a ifTrue: [
+		rows ~= cols ifTrue: [ ^ self ].
+		j := 0.
+		self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+			[ j + 4 <= rows ] whileTrue: [
+				blk1 := self matLoadM4x4F32: a + ((j * rows) + j) stride: rows.
+				mt := self matTransposeM4x4F32: blk1.
+				self matStoreM4x4F32: mt to: out + ((j * rows) + j) stride: rows.
+				i := j + 4.
+				[ i + 4 <= rows ] whileTrue: [
+					blk1 := self matLoadM4x4F32: a + ((j * rows) + i) stride: rows.
+					blk2 := self matLoadM4x4F32: a + ((i * rows) + j) stride: rows.
+					self matStoreM4x4F32: (self matTransposeM4x4F32: blk1) to: out + ((i * rows) + j) stride: rows.
+					self matStoreM4x4F32: (self matTransposeM4x4F32: blk2) to: out + ((j * rows) + i) stride: rows.
+					i := i + 4 ].
+				j := j + 4 ] ].
+		remStart := j.
+		col := 0.
+		[ col < rows ] whileTrue: [
+			rStart := col < remStart ifTrue: [ remStart ] ifFalse: [ col + 1 ].
+			r := rStart.
+			[ r < rows ] whileTrue: [
+				tmp := out at: (col * rows) + r.
+				out at: (col * rows) + r put: (out at: (r * rows) + col).
+				out at: (r * rows) + col put: tmp.
+				r := r + 1 ].
+			col := col + 1 ].
+		^ self ].
+	jb := 0.
+	[ jb < cols ] whileTrue: [
+		jLim := jb + 32 < cols ifTrue: [ jb + 32 ] ifFalse: [ cols ].
+		ib := 0.
+		[ ib < rows ] whileTrue: [
+			iLim := ib + 32 < rows ifTrue: [ ib + 32 ] ifFalse: [ rows ].
+			j := jb.
+			self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+				[ j + 4 <= jLim ] whileTrue: [
+					i := ib.
+					[ i + 4 <= iLim ] whileTrue: [
+						blk1 := self matLoadM4x4F32: a + ((j * rows) + i) stride: rows.
+						mt := self matTransposeM4x4F32: blk1.
+						self matStoreM4x4F32: mt to: out + ((i * cols) + j) stride: cols.
+						i := i + 4 ].
+					[ i < iLim ] whileTrue: [
+						out at: (i * cols) + j put: (a at: (j * rows) + i).
+						out at: (i * cols) + j + 1 put: (a at: ((j + 1) * rows) + i).
+						out at: (i * cols) + j + 2 put: (a at: ((j + 2) * rows) + i).
+						out at: (i * cols) + j + 3 put: (a at: ((j + 3) * rows) + i).
+						i := i + 1 ].
+					j := j + 4 ] ].
+			[ j < jLim ] whileTrue: [
+				i := ib.
+				[ i < iLim ] whileTrue: [
+					out at: (i * cols) + j put: (a at: (j * rows) + i).
+					i := i + 1 ].
+				j := j + 1 ].
+			ib := ib + 32 ].
+		jb := jb + 32 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> matTransposeF64: out from: a rows: rows cols: cols [
+	<llvmirSimdKernel: 'llvmir_simd_mat_transpose_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #out type: 'double *'>
+	<var: #a type: 'const double *'>
+	<var: #rows type: 'int64_t'>
+	<var: #cols type: 'int64_t'>
+	| ib jb iLim jLim i j remStart rStart r col tmp blk1 blk2 mt |
+	<var: #ib type: 'int64_t'>
+	<var: #jb type: 'int64_t'>
+	<var: #iLim type: 'int64_t'>
+	<var: #jLim type: 'int64_t'>
+	<var: #i type: 'int64_t'>
+	<var: #j type: 'int64_t'>
+	<var: #remStart type: 'int64_t'>
+	<var: #rStart type: 'int64_t'>
+	<var: #r type: 'int64_t'>
+	<var: #col type: 'int64_t'>
+	<var: #tmp type: 'double'>
+	<var: #blk1 type: 'm4x4f64'>
+	<var: #blk2 type: 'm4x4f64'>
+	<var: #mt type: 'm4x4f64'>
+	(rows <= 0 or: [ cols <= 0 ]) ifTrue: [ ^ self ].
+	out = a ifTrue: [
+		rows ~= cols ifTrue: [ ^ self ].
+		j := 0.
+		self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+			[ j + 4 <= rows ] whileTrue: [
+				blk1 := self matLoadM4x4F64: a + ((j * rows) + j) stride: rows.
+				mt := self matTransposeM4x4F64: blk1.
+				self matStoreM4x4F64: mt to: out + ((j * rows) + j) stride: rows.
+				i := j + 4.
+				[ i + 4 <= rows ] whileTrue: [
+					blk1 := self matLoadM4x4F64: a + ((j * rows) + i) stride: rows.
+					blk2 := self matLoadM4x4F64: a + ((i * rows) + j) stride: rows.
+					self matStoreM4x4F64: (self matTransposeM4x4F64: blk1) to: out + ((i * rows) + j) stride: rows.
+					self matStoreM4x4F64: (self matTransposeM4x4F64: blk2) to: out + ((j * rows) + i) stride: rows.
+					i := i + 4 ].
+				j := j + 4 ] ].
+		remStart := j.
+		col := 0.
+		[ col < rows ] whileTrue: [
+			rStart := col < remStart ifTrue: [ remStart ] ifFalse: [ col + 1 ].
+			r := rStart.
+			[ r < rows ] whileTrue: [
+				tmp := out at: (col * rows) + r.
+				out at: (col * rows) + r put: (out at: (r * rows) + col).
+				out at: (r * rows) + col put: tmp.
+				r := r + 1 ].
+			col := col + 1 ].
+		^ self ].
+	jb := 0.
+	[ jb < cols ] whileTrue: [
+		jLim := jb + 32 < cols ifTrue: [ jb + 32 ] ifFalse: [ cols ].
+		ib := 0.
+		[ ib < rows ] whileTrue: [
+			iLim := ib + 32 < rows ifTrue: [ ib + 32 ] ifFalse: [ rows ].
+			j := jb.
+			self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+				[ j + 4 <= jLim ] whileTrue: [
+					i := ib.
+					[ i + 4 <= iLim ] whileTrue: [
+						blk1 := self matLoadM4x4F64: a + ((j * rows) + i) stride: rows.
+						mt := self matTransposeM4x4F64: blk1.
+						self matStoreM4x4F64: mt to: out + ((i * cols) + j) stride: cols.
+						i := i + 4 ].
+					[ i < iLim ] whileTrue: [
+						out at: (i * cols) + j put: (a at: (j * rows) + i).
+						out at: (i * cols) + j + 1 put: (a at: ((j + 1) * rows) + i).
+						out at: (i * cols) + j + 2 put: (a at: ((j + 2) * rows) + i).
+						out at: (i * cols) + j + 3 put: (a at: ((j + 3) * rows) + i).
+						i := i + 1 ].
+					j := j + 4 ] ].
+			[ j < jLim ] whileTrue: [
+				i := ib.
+				[ i < iLim ] whileTrue: [
+					out at: (i * cols) + j put: (a at: (j * rows) + i).
+					i := i + 1 ].
+				j := j + 1 ].
+			ib := ib + 32 ].
+		jb := jb + 32 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> gemmF32: c a: a b: b m: m n: n k: k alpha: alpha beta: beta transA: transA transB: transB [
+	<llvmirSimdKernel: 'llvmir_simd_gemm_f32'>
+	<simd: #v4f32>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #c type: 'float *'>
+	<var: #a type: 'const float *'>
+	<var: #b type: 'const float *'>
+	<var: #m type: 'int64_t'>
+	<var: #n type: 'int64_t'>
+	<var: #k type: 'int64_t'>
+	<var: #alpha type: 'float'>
+	<var: #beta type: 'float'>
+	<var: #transA type: 'int32_t'>
+	<var: #transB type: 'int32_t'>
+	| idx total ib jb iLim jLim i j p sum ai bj ma mb mc acc tile a0 a1 a2 a3 bv tc s0 s1 s2 s3 |
+	<var: #idx type: 'int64_t'>
+	<var: #total type: 'int64_t'>
+	<var: #ib type: 'int64_t'>
+	<var: #jb type: 'int64_t'>
+	<var: #iLim type: 'int64_t'>
+	<var: #jLim type: 'int64_t'>
+	<var: #i type: 'int64_t'>
+	<var: #j type: 'int64_t'>
+	<var: #p type: 'int64_t'>
+	<var: #sum type: 'float'>
+	<var: #ai type: 'float'>
+	<var: #bj type: 'float'>
+	<var: #ma type: 'm4x4f32'>
+	<var: #mb type: 'm4x4f32'>
+	<var: #mc type: 'm4x4f32'>
+	<var: #acc type: 'm4x4f32'>
+	<var: #tile declareC: 'float tile[16]'>
+	<var: #a0 type: 'float'>
+	<var: #a1 type: 'float'>
+	<var: #a2 type: 'float'>
+	<var: #a3 type: 'float'>
+	<var: #bv type: 'float'>
+	<var: #tc type: 'int64_t'>
+	<var: #s0 type: 'float'>
+	<var: #s1 type: 'float'>
+	<var: #s2 type: 'float'>
+	<var: #s3 type: 'float'>
+	(m <= 0 or: [ n <= 0 ]) ifTrue: [ ^ self ].
+	(k <= 0 or: [ alpha = (self f32: 0.0) ]) ifTrue: [
+		total := m * n.
+		idx := 0.
+		beta = (self f32: 0.0)
+			ifTrue: [
+				[ idx < total ] whileTrue: [
+					c at: idx put: (self f32: 0.0).
+					idx := idx + 1 ] ]
+			ifFalse: [
+				[ idx < total ] whileTrue: [
+					c at: idx put: (self f32: beta * (c at: idx)).
+					idx := idx + 1 ] ].
+		^ self ].
+	jb := 0.
+	[ jb < n ] whileTrue: [
+		jLim := jb + 32 < n ifTrue: [ jb + 32 ] ifFalse: [ n ].
+		ib := 0.
+		[ ib < m ] whileTrue: [
+			iLim := ib + 32 < m ifTrue: [ ib + 32 ] ifFalse: [ m ].
+			j := jb.
+			self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+				tile := self simAllocF32: 16.
+				[ j + 4 <= jLim ] whileTrue: [
+					i := ib.
+					[ i + 4 <= iLim ] whileTrue: [
+						acc := self zeroM4x4F32.
+						p := 0.
+						[ p + 4 <= k ] whileTrue: [
+							ma := transA = 0
+								      ifTrue: [ self matLoadM4x4F32: a + ((p * m) + i) stride: m ]
+								      ifFalse: [ self matTransposeM4x4F32: (self matLoadM4x4F32: a + ((i * k) + p) stride: k) ].
+							mb := transB = 0
+								      ifTrue: [ self matLoadM4x4F32: b + ((j * k) + p) stride: k ]
+								      ifFalse: [ self matTransposeM4x4F32: (self matLoadM4x4F32: b + ((p * n) + j) stride: n) ].
+							acc := self matAddM4x4F32: acc with: (self matMulM4x4F32: ma with: mb).
+							p := p + 4 ].
+						p < k ifTrue: [
+							self matStoreM4x4F32: acc to: tile stride: 4.
+							[ p < k ] whileTrue: [
+								transA = 0
+									ifTrue: [
+										a0 := a at: (p * m) + i.
+										a1 := a at: (p * m) + i + 1.
+										a2 := a at: (p * m) + i + 2.
+										a3 := a at: (p * m) + i + 3 ]
+									ifFalse: [
+										a0 := a at: (i * k) + p.
+										a1 := a at: ((i + 1) * k) + p.
+										a2 := a at: ((i + 2) * k) + p.
+										a3 := a at: ((i + 3) * k) + p ].
+								tc := 0.
+								[ tc < 4 ] whileTrue: [
+									bv := transB = 0
+										      ifTrue: [ b at: ((j + tc) * k) + p ]
+										      ifFalse: [ b at: (p * n) + j + tc ].
+									tile at: (tc * 4) put: (self f32: (tile at: (tc * 4)) + (self f32: a0 * bv)).
+									tile at: (tc * 4) + 1 put: (self f32: (tile at: (tc * 4) + 1) + (self f32: a1 * bv)).
+									tile at: (tc * 4) + 2 put: (self f32: (tile at: (tc * 4) + 2) + (self f32: a2 * bv)).
+									tile at: (tc * 4) + 3 put: (self f32: (tile at: (tc * 4) + 3) + (self f32: a3 * bv)).
+									tc := tc + 1 ].
+								p := p + 1 ].
+							acc := self matLoadM4x4F32: tile stride: 4 ].
+						acc := self matScaleM4x4F32: acc by: alpha.
+						beta ~= (self f32: 0.0) ifTrue: [
+							mc := self matLoadM4x4F32: c + ((j * m) + i) stride: m.
+							acc := self matAddM4x4F32: acc with: (self matScaleM4x4F32: mc by: beta) ].
+						self matStoreM4x4F32: acc to: c + ((j * m) + i) stride: m.
+						i := i + 4 ].
+					[ i < iLim ] whileTrue: [
+						s0 := self f32: 0.0.
+						s1 := self f32: 0.0.
+						s2 := self f32: 0.0.
+						s3 := self f32: 0.0.
+						p := 0.
+						[ p < k ] whileTrue: [
+							ai := transA = 0
+								      ifTrue: [ a at: (p * m) + i ]
+								      ifFalse: [ a at: (i * k) + p ].
+							transB = 0
+								ifTrue: [
+									s0 := self f32: s0 + (self f32: ai * (b at: (j * k) + p)).
+									s1 := self f32: s1 + (self f32: ai * (b at: ((j + 1) * k) + p)).
+									s2 := self f32: s2 + (self f32: ai * (b at: ((j + 2) * k) + p)).
+									s3 := self f32: s3 + (self f32: ai * (b at: ((j + 3) * k) + p)) ]
+								ifFalse: [
+									s0 := self f32: s0 + (self f32: ai * (b at: (p * n) + j)).
+									s1 := self f32: s1 + (self f32: ai * (b at: (p * n) + j + 1)).
+									s2 := self f32: s2 + (self f32: ai * (b at: (p * n) + j + 2)).
+									s3 := self f32: s3 + (self f32: ai * (b at: (p * n) + j + 3)) ].
+							p := p + 1 ].
+						beta = (self f32: 0.0)
+							ifTrue: [
+								c at: (j * m) + i put: (self f32: alpha * s0).
+								c at: ((j + 1) * m) + i put: (self f32: alpha * s1).
+								c at: ((j + 2) * m) + i put: (self f32: alpha * s2).
+								c at: ((j + 3) * m) + i put: (self f32: alpha * s3) ]
+							ifFalse: [
+								c at: (j * m) + i put: (self f32: (self f32: alpha * s0) + (self f32: beta * (c at: (j * m) + i))).
+								c at: ((j + 1) * m) + i put: (self f32: (self f32: alpha * s1) + (self f32: beta * (c at: ((j + 1) * m) + i))).
+								c at: ((j + 2) * m) + i put: (self f32: (self f32: alpha * s2) + (self f32: beta * (c at: ((j + 2) * m) + i))).
+								c at: ((j + 3) * m) + i put: (self f32: (self f32: alpha * s3) + (self f32: beta * (c at: ((j + 3) * m) + i))) ].
+						i := i + 1 ].
+					j := j + 4 ] ].
+			[ j < jLim ] whileTrue: [
+				i := ib.
+				[ i < iLim ] whileTrue: [
+					sum := self f32: 0.0.
+					p := 0.
+					[ p < k ] whileTrue: [
+						ai := transA = 0
+							      ifTrue: [ a at: (p * m) + i ]
+							      ifFalse: [ a at: (i * k) + p ].
+						bj := transB = 0
+							      ifTrue: [ b at: (j * k) + p ]
+							      ifFalse: [ b at: (p * n) + j ].
+						sum := self f32: sum + (self f32: ai * bj).
+						p := p + 1 ].
+					beta = (self f32: 0.0)
+						ifTrue: [ c at: (j * m) + i put: (self f32: alpha * sum) ]
+						ifFalse: [ c at: (j * m) + i put: (self f32: (self f32: alpha * sum) + (self f32: beta * (c at: (j * m) + i))) ].
+					i := i + 1 ].
+				j := j + 1 ].
+			ib := ib + 32 ].
+		jb := jb + 32 ]
+]
+
+{ #category : 'kernels - matrix' }
+LLVMIRSimdPrimitives >> gemmF64: c a: a b: b m: m n: n k: k alpha: alpha beta: beta transA: transA transB: transB [
+	<llvmirSimdKernel: 'llvmir_simd_gemm_f64'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #matrix>
+	<returnTypeC: 'void'>
+	<var: #c type: 'double *'>
+	<var: #a type: 'const double *'>
+	<var: #b type: 'const double *'>
+	<var: #m type: 'int64_t'>
+	<var: #n type: 'int64_t'>
+	<var: #k type: 'int64_t'>
+	<var: #alpha type: 'double'>
+	<var: #beta type: 'double'>
+	<var: #transA type: 'int32_t'>
+	<var: #transB type: 'int32_t'>
+	| idx total ib jb iLim jLim i j p sum ai bj ma mb mc acc tile a0 a1 a2 a3 bv tc s0 s1 s2 s3 |
+	<var: #idx type: 'int64_t'>
+	<var: #total type: 'int64_t'>
+	<var: #ib type: 'int64_t'>
+	<var: #jb type: 'int64_t'>
+	<var: #iLim type: 'int64_t'>
+	<var: #jLim type: 'int64_t'>
+	<var: #i type: 'int64_t'>
+	<var: #j type: 'int64_t'>
+	<var: #p type: 'int64_t'>
+	<var: #sum type: 'double'>
+	<var: #ai type: 'double'>
+	<var: #bj type: 'double'>
+	<var: #ma type: 'm4x4f64'>
+	<var: #mb type: 'm4x4f64'>
+	<var: #mc type: 'm4x4f64'>
+	<var: #acc type: 'm4x4f64'>
+	<var: #tile declareC: 'double tile[16]'>
+	<var: #a0 type: 'double'>
+	<var: #a1 type: 'double'>
+	<var: #a2 type: 'double'>
+	<var: #a3 type: 'double'>
+	<var: #bv type: 'double'>
+	<var: #tc type: 'int64_t'>
+	<var: #s0 type: 'double'>
+	<var: #s1 type: 'double'>
+	<var: #s2 type: 'double'>
+	<var: #s3 type: 'double'>
+	(m <= 0 or: [ n <= 0 ]) ifTrue: [ ^ self ].
+	(k <= 0 or: [ alpha = 0.0 ]) ifTrue: [
+		total := m * n.
+		idx := 0.
+		beta = 0.0
+			ifTrue: [
+				[ idx < total ] whileTrue: [
+					c at: idx put: 0.0.
+					idx := idx + 1 ] ]
+			ifFalse: [
+				[ idx < total ] whileTrue: [
+					c at: idx put: beta * (c at: idx).
+					idx := idx + 1 ] ].
+		^ self ].
+	jb := 0.
+	[ jb < n ] whileTrue: [
+		jLim := jb + 32 < n ifTrue: [ jb + 32 ] ifFalse: [ n ].
+		ib := 0.
+		[ ib < m ] whileTrue: [
+			iLim := ib + 32 < m ifTrue: [ ib + 32 ] ifFalse: [ m ].
+			j := jb.
+			self cppIf: #'LLVMIR_HAVE_MATRIX' ifTrue: [
+				tile := self simAllocF64: 16.
+				[ j + 4 <= jLim ] whileTrue: [
+					i := ib.
+					[ i + 4 <= iLim ] whileTrue: [
+						acc := self zeroM4x4F64.
+						p := 0.
+						[ p + 4 <= k ] whileTrue: [
+							ma := transA = 0
+								      ifTrue: [ self matLoadM4x4F64: a + ((p * m) + i) stride: m ]
+								      ifFalse: [ self matTransposeM4x4F64: (self matLoadM4x4F64: a + ((i * k) + p) stride: k) ].
+							mb := transB = 0
+								      ifTrue: [ self matLoadM4x4F64: b + ((j * k) + p) stride: k ]
+								      ifFalse: [ self matTransposeM4x4F64: (self matLoadM4x4F64: b + ((p * n) + j) stride: n) ].
+							acc := self matAddM4x4F64: acc with: (self matMulM4x4F64: ma with: mb).
+							p := p + 4 ].
+						p < k ifTrue: [
+							self matStoreM4x4F64: acc to: tile stride: 4.
+							[ p < k ] whileTrue: [
+								transA = 0
+									ifTrue: [
+										a0 := a at: (p * m) + i.
+										a1 := a at: (p * m) + i + 1.
+										a2 := a at: (p * m) + i + 2.
+										a3 := a at: (p * m) + i + 3 ]
+									ifFalse: [
+										a0 := a at: (i * k) + p.
+										a1 := a at: ((i + 1) * k) + p.
+										a2 := a at: ((i + 2) * k) + p.
+										a3 := a at: ((i + 3) * k) + p ].
+								tc := 0.
+								[ tc < 4 ] whileTrue: [
+									bv := transB = 0
+										      ifTrue: [ b at: ((j + tc) * k) + p ]
+										      ifFalse: [ b at: (p * n) + j + tc ].
+									tile at: (tc * 4) put: (tile at: (tc * 4)) + (a0 * bv).
+									tile at: (tc * 4) + 1 put: (tile at: (tc * 4) + 1) + (a1 * bv).
+									tile at: (tc * 4) + 2 put: (tile at: (tc * 4) + 2) + (a2 * bv).
+									tile at: (tc * 4) + 3 put: (tile at: (tc * 4) + 3) + (a3 * bv).
+									tc := tc + 1 ].
+								p := p + 1 ].
+							acc := self matLoadM4x4F64: tile stride: 4 ].
+						acc := self matScaleM4x4F64: acc by: alpha.
+						beta ~= 0.0 ifTrue: [
+							mc := self matLoadM4x4F64: c + ((j * m) + i) stride: m.
+							acc := self matAddM4x4F64: acc with: (self matScaleM4x4F64: mc by: beta) ].
+						self matStoreM4x4F64: acc to: c + ((j * m) + i) stride: m.
+						i := i + 4 ].
+					[ i < iLim ] whileTrue: [
+						s0 := 0.0.
+						s1 := 0.0.
+						s2 := 0.0.
+						s3 := 0.0.
+						p := 0.
+						[ p < k ] whileTrue: [
+							ai := transA = 0
+								      ifTrue: [ a at: (p * m) + i ]
+								      ifFalse: [ a at: (i * k) + p ].
+							transB = 0
+								ifTrue: [
+									s0 := s0 + (ai * (b at: (j * k) + p)).
+									s1 := s1 + (ai * (b at: ((j + 1) * k) + p)).
+									s2 := s2 + (ai * (b at: ((j + 2) * k) + p)).
+									s3 := s3 + (ai * (b at: ((j + 3) * k) + p)) ]
+								ifFalse: [
+									s0 := s0 + (ai * (b at: (p * n) + j)).
+									s1 := s1 + (ai * (b at: (p * n) + j + 1)).
+									s2 := s2 + (ai * (b at: (p * n) + j + 2)).
+									s3 := s3 + (ai * (b at: (p * n) + j + 3)) ].
+							p := p + 1 ].
+						beta = 0.0
+							ifTrue: [
+								c at: (j * m) + i put: alpha * s0.
+								c at: ((j + 1) * m) + i put: alpha * s1.
+								c at: ((j + 2) * m) + i put: alpha * s2.
+								c at: ((j + 3) * m) + i put: alpha * s3 ]
+							ifFalse: [
+								c at: (j * m) + i put: (alpha * s0) + (beta * (c at: (j * m) + i)).
+								c at: ((j + 1) * m) + i put: (alpha * s1) + (beta * (c at: ((j + 1) * m) + i)).
+								c at: ((j + 2) * m) + i put: (alpha * s2) + (beta * (c at: ((j + 2) * m) + i)).
+								c at: ((j + 3) * m) + i put: (alpha * s3) + (beta * (c at: ((j + 3) * m) + i)) ].
+						i := i + 1 ].
+					j := j + 4 ] ].
+			[ j < jLim ] whileTrue: [
+				i := ib.
+				[ i < iLim ] whileTrue: [
+					sum := 0.0.
+					p := 0.
+					[ p < k ] whileTrue: [
+						ai := transA = 0
+							      ifTrue: [ a at: (p * m) + i ]
+							      ifFalse: [ a at: (i * k) + p ].
+						bj := transB = 0
+							      ifTrue: [ b at: (j * k) + p ]
+							      ifFalse: [ b at: (p * n) + j ].
+						sum := sum + (ai * bj).
+						p := p + 1 ].
+					beta = 0.0
+						ifTrue: [ c at: (j * m) + i put: alpha * sum ]
+						ifFalse: [ c at: (j * m) + i put: (alpha * sum) + (beta * (c at: (j * m) + i)) ].
+					i := i + 1 ].
+				j := j + 1 ].
+			ib := ib + 32 ].
+		jb := jb + 32 ]
 ]
 
 { #category : 'simulation - intrinsics' }

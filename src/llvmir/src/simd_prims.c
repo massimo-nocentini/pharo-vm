@@ -77,6 +77,30 @@ static inline int any_mask_v4i32(v4i32 m) {
 }
 #endif /* LLVMIR_HAVE_SIMD128 */
 
+#if !defined(LLVMIR_FORCE_SCALAR) && defined(__clang__)
+#ifdef __has_extension
+#if __has_extension(matrix_types)
+#define LLVMIR_HAVE_MATRIX 1
+#endif
+#endif
+#endif
+#ifndef LLVMIR_HAVE_MATRIX
+#define LLVMIR_HAVE_MATRIX 0
+#endif
+
+#if LLVMIR_HAVE_MATRIX
+typedef float  m2x2f32 __attribute__((matrix_type(2, 2)));
+typedef double m2x2f64 __attribute__((matrix_type(2, 2)));
+typedef float  m3x3f32 __attribute__((matrix_type(3, 3)));
+typedef double m3x3f64 __attribute__((matrix_type(3, 3)));
+typedef float  m4x4f32 __attribute__((matrix_type(4, 4)));
+typedef double m4x4f64 __attribute__((matrix_type(4, 4)));
+typedef float  m4x1f32 __attribute__((matrix_type(4, 1)));
+typedef double m4x1f64 __attribute__((matrix_type(4, 1)));
+static inline m4x4f32 zero_m4x4f32(void) { m4x4f32 z; __builtin_memset(&z, 0, sizeof(z)); return z; }
+static inline m4x4f64 zero_m4x4f64(void) { m4x4f64 z; __builtin_memset(&z, 0, sizeof(z)); return z; }
+#endif /* LLVMIR_HAVE_MATRIX */
+
 /* =========================================================================
  * 1. First differing byte index (prim 158, MiscPrimitivePlugin>>compareString)
  * ========================================================================= */
@@ -122,9 +146,7 @@ llvmir_simd_first_diff_u8(const uint8_t *_a, const uint8_t *_b, int64_t _n)
 				_j = 0;
 				while (_j < 16) {
 					if ((_a[_off + _j]) != (_b[_off + _j])) {
-#if LLVMIR_HAVE_SIMD128
 						return _off + _j;
-#endif
 					}
 					_j += 1;
 				}
@@ -134,16 +156,12 @@ llvmir_simd_first_diff_u8(const uint8_t *_a, const uint8_t *_b, int64_t _n)
 		while ((_i + 16) <= _n) {
 			_va = load_v16u8(_a + _i);
 			_vb = load_v16u8(_b + _i);
-#if LLVMIR_HAVE_SIMD128
 			_neq = _va != _vb;
-#endif
 			if (__builtin_expect(any_mask_v16i8(_neq), 0)) {
 				_j = 0;
 				while (_j < 16) {
 					if ((_a[_i + _j]) != (_b[_i + _j])) {
-#if LLVMIR_HAVE_SIMD128
 						return _i + _j;
-#endif
 					}
 					_j += 1;
 				}
@@ -275,10 +293,10 @@ llvmir_simd_bytes_equal(const uint8_t *_a, const uint8_t *_b, int64_t _n)
 int64_t
 llvmir_simd_index_of_byte(const uint8_t *_p, int64_t _start0, int64_t _n, uint8_t _needle)
 {
-#if LLVMIR_HAVE_SIMD128
+#if LLVMIR_HAVE_SIMD128 && !defined(__wasm_simd128__)
 	v16i8 _e0;
 #endif
-#if LLVMIR_HAVE_SIMD128
+#if LLVMIR_HAVE_SIMD128 && !defined(__wasm_simd128__)
 	v16i8 _e1;
 #endif
 #if LLVMIR_HAVE_SIMD128
@@ -288,7 +306,7 @@ llvmir_simd_index_of_byte(const uint8_t *_p, int64_t _start0, int64_t _n, uint8_
 #if LLVMIR_HAVE_SIMD128
 	int64_t _j;
 #endif
-#if LLVMIR_HAVE_SIMD128
+#if LLVMIR_HAVE_SIMD128 && !defined(__wasm_simd128__)
 	int64_t _off;
 #endif
 #if LLVMIR_HAVE_SIMD128
@@ -310,12 +328,8 @@ llvmir_simd_index_of_byte(const uint8_t *_p, int64_t _start0, int64_t _n, uint8_
 #    else /* defined(__wasm_simd128__) */
 		{
 			while ((_i + 32) <= _n) {
-#if LLVMIR_HAVE_SIMD128
 				_e0 = (load_v16u8(_p + _i)) == _vn;
-#endif
-#if LLVMIR_HAVE_SIMD128
 				_e1 = (load_v16u8((_p + _i) + 16)) == _vn;
-#endif
 				if (__builtin_expect(any_mask_v16i8(_e0 | _e1), 0)) {
 					_off = ((any_mask_v16i8(_e0))
 						 ? _i
@@ -334,9 +348,7 @@ llvmir_simd_index_of_byte(const uint8_t *_p, int64_t _start0, int64_t _n, uint8_
 #    endif /* defined(__wasm_simd128__) */
 		while ((_i + 16) <= _n) {
 			_v = load_v16u8(_p + _i);
-#if LLVMIR_HAVE_SIMD128
 			_eq = _v == _vn;
-#endif
 			if (__builtin_expect(any_mask_v16i8(_eq), 0)) {
 				_j = 0;
 				while (_j < 16) {
@@ -450,9 +462,7 @@ llvmir_simd_find_first_in_set(const uint8_t *_s, int64_t _start0, int64_t _n, co
 				return 0;
 			}
 			if (_count == 1) {
-#if LLVMIR_HAVE_SIMD128
 				return llvmir_simd_index_of_byte(_s, _start0, _n, _targets[0]);
-#endif
 			}
 			if (_count <= 4) {
 				_t0 = splat_v16u8(_targets[0]);
@@ -620,9 +630,7 @@ llvmir_simd_find_substring(const uint8_t *_key, int64_t _keyLen, const uint8_t *
 				_base += 16;
 			}
 			if (_eqCount == 1) {
-#if LLVMIR_HAVE_SIMD128
 				_c0 = _eqBytes[0];
-#endif
 				_vc0 = splat_v16u8(_c0);
 				_pos = _start0;
 				while ((_pos + 16) <= _endPos) {
@@ -1249,9 +1257,7 @@ llvmir_simd_f32_dot(const float *_a, const float *_b, int64_t _n)
 		}
 		_s1 = _acc + (__builtin_shufflevector(_acc, _acc, 2, 3, 0, 1));
 		_s2 = _s1 + (__builtin_shufflevector(_s1, _s1, 1, 0, 3, 2));
-#if LLVMIR_HAVE_SIMD128
 		return _s2[0];
-#endif
 	}
 #  endif /* LLVMIR_HAVE_SIMD128 */
 	while (_i < _n) {
@@ -1346,9 +1352,7 @@ llvmir_simd_f64_dot(const double *_a, const double *_b, int64_t _n)
 			_i = _n;
 		}
 		_s1 = _acc + (__builtin_shufflevector(_acc, _acc, 1, 0));
-#if LLVMIR_HAVE_SIMD128
 		return _s1[0];
-#endif
 	}
 #  endif /* LLVMIR_HAVE_SIMD128 */
 	while (_i < _n) {
@@ -1356,4 +1360,1168 @@ llvmir_simd_f64_dot(const double *_a, const double *_b, int64_t _n)
 		_i += 1;
 	}
 	return _sum;
+}
+
+/* =========================================================================
+ * 14. Portable @llvm.matrix.* column-major matrix & GEMM kernels (MatrixVM)
+ * ========================================================================= */
+
+/* LLVMIRSimdPrimitives>>#mat2x2MulF32:with:with: */
+void
+llvmir_simd_mat2x2_mul_f32(float *_out, const float *_a, const float *_b)
+{
+	float _a00;
+	float _a01;
+	float _a10;
+	float _a11;
+	float _b00;
+	float _b01;
+	float _b10;
+	float _b11;
+#if LLVMIR_HAVE_MATRIX
+	m2x2f32 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m2x2f32 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m2x2f32 _mc;
+#endif
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 2, 2, ((uint64_t) 2 ));
+		_mb = __builtin_matrix_column_major_load(_b, 2, 2, ((uint64_t) 2 ));
+		_mc = _ma * _mb;
+		__builtin_matrix_column_major_store(_mc, _out, ((uint64_t) 2 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_a00 = _a[0];
+	_a10 = _a[1];
+	_a01 = _a[2];
+	_a11 = _a[3];
+	_b00 = _b[0];
+	_b10 = _b[1];
+	_b01 = _b[2];
+	_b11 = _b[3];
+	_out[0] = ((float) (((float) (_a00 * _b00) ) + ((float) (_a01 * _b10) )) );
+	_out[1] = ((float) (((float) (_a10 * _b00) ) + ((float) (_a11 * _b10) )) );
+	_out[2] = ((float) (((float) (_a00 * _b01) ) + ((float) (_a01 * _b11) )) );
+	_out[3] = ((float) (((float) (_a10 * _b01) ) + ((float) (_a11 * _b11) )) );
+}
+
+/* LLVMIRSimdPrimitives>>#mat2x2MulF64:with:with: */
+void
+llvmir_simd_mat2x2_mul_f64(double *_out, const double *_a, const double *_b)
+{
+	double _a00;
+	double _a01;
+	double _a10;
+	double _a11;
+	double _b00;
+	double _b01;
+	double _b10;
+	double _b11;
+#if LLVMIR_HAVE_MATRIX
+	m2x2f64 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m2x2f64 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m2x2f64 _mc;
+#endif
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 2, 2, ((uint64_t) 2 ));
+		_mb = __builtin_matrix_column_major_load(_b, 2, 2, ((uint64_t) 2 ));
+		_mc = _ma * _mb;
+		__builtin_matrix_column_major_store(_mc, _out, ((uint64_t) 2 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_a00 = _a[0];
+	_a10 = _a[1];
+	_a01 = _a[2];
+	_a11 = _a[3];
+	_b00 = _b[0];
+	_b10 = _b[1];
+	_b01 = _b[2];
+	_b11 = _b[3];
+	_out[0] = (_a00 * _b00) + (_a01 * _b10);
+	_out[1] = (_a10 * _b00) + (_a11 * _b10);
+	_out[2] = (_a00 * _b01) + (_a01 * _b11);
+	_out[3] = (_a10 * _b01) + (_a11 * _b11);
+}
+
+/* LLVMIRSimdPrimitives>>#mat3x3MulF32:with:with: */
+void
+llvmir_simd_mat3x3_mul_f32(float *_out, const float *_a, const float *_b)
+{
+	int32_t _col;
+#if LLVMIR_HAVE_MATRIX
+	m3x3f32 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m3x3f32 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m3x3f32 _mc;
+#endif
+	int32_t _p;
+	int32_t _row;
+	float _sum;
+	float _tmp[9];
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 3, 3, ((uint64_t) 3 ));
+		_mb = __builtin_matrix_column_major_load(_b, 3, 3, ((uint64_t) 3 ));
+		_mc = _ma * _mb;
+		__builtin_matrix_column_major_store(_mc, _out, ((uint64_t) 3 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_col = 0;
+	while (_col < 3) {
+		_row = 0;
+		while (_row < 3) {
+			_sum = ((float) ((_a[_row]) * (_b[_col * 3])) );
+			_p = 1;
+			while (_p < 3) {
+				_sum = ((float) (_sum + ((float) ((_a[(_p * 3) + _row]) * (_b[(_col * 3) + _p])) )) );
+				_p += 1;
+			}
+			_tmp[(_col * 3) + _row] = _sum;
+			_row += 1;
+		}
+		_col += 1;
+	}
+	_p = 0;
+	while (_p < 9) {
+		_out[_p] = _tmp[_p];
+		_p += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#mat3x3MulF64:with:with: */
+void
+llvmir_simd_mat3x3_mul_f64(double *_out, const double *_a, const double *_b)
+{
+	int32_t _col;
+#if LLVMIR_HAVE_MATRIX
+	m3x3f64 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m3x3f64 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m3x3f64 _mc;
+#endif
+	int32_t _p;
+	int32_t _row;
+	double _sum;
+	double _tmp[9];
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 3, 3, ((uint64_t) 3 ));
+		_mb = __builtin_matrix_column_major_load(_b, 3, 3, ((uint64_t) 3 ));
+		_mc = _ma * _mb;
+		__builtin_matrix_column_major_store(_mc, _out, ((uint64_t) 3 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_col = 0;
+	while (_col < 3) {
+		_row = 0;
+		while (_row < 3) {
+			_sum = (_a[_row]) * (_b[_col * 3]);
+			_p = 1;
+			while (_p < 3) {
+				_sum += (_a[(_p * 3) + _row]) * (_b[(_col * 3) + _p]);
+				_p += 1;
+			}
+			_tmp[(_col * 3) + _row] = _sum;
+			_row += 1;
+		}
+		_col += 1;
+	}
+	_p = 0;
+	while (_p < 9) {
+		_out[_p] = _tmp[_p];
+		_p += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#mat4x4MulF32:with:with: */
+void
+llvmir_simd_mat4x4_mul_f32(float *_out, const float *_a, const float *_b)
+{
+	int32_t _col;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _mc;
+#endif
+	int32_t _p;
+	int32_t _row;
+	float _sum;
+	float _tmp[16];
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 4, 4, ((uint64_t) 4 ));
+		_mb = __builtin_matrix_column_major_load(_b, 4, 4, ((uint64_t) 4 ));
+		_mc = _ma * _mb;
+		__builtin_matrix_column_major_store(_mc, _out, ((uint64_t) 4 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_col = 0;
+	while (_col < 4) {
+		_row = 0;
+		while (_row < 4) {
+			_sum = ((float) ((_a[_row]) * (_b[_col * 4])) );
+			_p = 1;
+			while (_p < 4) {
+				_sum = ((float) (_sum + ((float) ((_a[(_p * 4) + _row]) * (_b[(_col * 4) + _p])) )) );
+				_p += 1;
+			}
+			_tmp[(_col * 4) + _row] = _sum;
+			_row += 1;
+		}
+		_col += 1;
+	}
+	_p = 0;
+	while (_p < 16) {
+		_out[_p] = _tmp[_p];
+		_p += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#mat4x4MulF64:with:with: */
+void
+llvmir_simd_mat4x4_mul_f64(double *_out, const double *_a, const double *_b)
+{
+	int32_t _col;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _mc;
+#endif
+	int32_t _p;
+	int32_t _row;
+	double _sum;
+	double _tmp[16];
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 4, 4, ((uint64_t) 4 ));
+		_mb = __builtin_matrix_column_major_load(_b, 4, 4, ((uint64_t) 4 ));
+		_mc = _ma * _mb;
+		__builtin_matrix_column_major_store(_mc, _out, ((uint64_t) 4 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_col = 0;
+	while (_col < 4) {
+		_row = 0;
+		while (_row < 4) {
+			_sum = (_a[_row]) * (_b[_col * 4]);
+			_p = 1;
+			while (_p < 4) {
+				_sum += (_a[(_p * 4) + _row]) * (_b[(_col * 4) + _p]);
+				_p += 1;
+			}
+			_tmp[(_col * 4) + _row] = _sum;
+			_row += 1;
+		}
+		_col += 1;
+	}
+	_p = 0;
+	while (_p < 16) {
+		_out[_p] = _tmp[_p];
+		_p += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#mat4x4TransposeF32:from: */
+void
+llvmir_simd_mat4x4_transpose_f32(float *_out, const float *_a)
+{
+	int32_t _col;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _mt;
+#endif
+	int32_t _row;
+	float _tmp;
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 4, 4, ((uint64_t) 4 ));
+		_mt = __builtin_matrix_transpose(_ma);
+		__builtin_matrix_column_major_store(_mt, _out, ((uint64_t) 4 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	if (_out == _a) {
+		_col = 0;
+		while (_col < 4) {
+			_row = _col + 1;
+			while (_row < 4) {
+				_tmp = _out[(_col * 4) + _row];
+				_out[(_col * 4) + _row] = _out[(_row * 4) + _col];
+				_out[(_row * 4) + _col] = _tmp;
+				_row += 1;
+			}
+			_col += 1;
+		}
+		return;
+	}
+	_col = 0;
+	while (_col < 4) {
+		_row = 0;
+		while (_row < 4) {
+			_out[(_row * 4) + _col] = _a[(_col * 4) + _row];
+			_row += 1;
+		}
+		_col += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#mat4x4TransposeF64:from: */
+void
+llvmir_simd_mat4x4_transpose_f64(double *_out, const double *_a)
+{
+	int32_t _col;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _mt;
+#endif
+	int32_t _row;
+	double _tmp;
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_a, 4, 4, ((uint64_t) 4 ));
+		_mt = __builtin_matrix_transpose(_ma);
+		__builtin_matrix_column_major_store(_mt, _out, ((uint64_t) 4 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	if (_out == _a) {
+		_col = 0;
+		while (_col < 4) {
+			_row = _col + 1;
+			while (_row < 4) {
+				_tmp = _out[(_col * 4) + _row];
+				_out[(_col * 4) + _row] = _out[(_row * 4) + _col];
+				_out[(_row * 4) + _col] = _tmp;
+				_row += 1;
+			}
+			_col += 1;
+		}
+		return;
+	}
+	_col = 0;
+	while (_col < 4) {
+		_row = 0;
+		while (_row < 4) {
+			_out[(_row * 4) + _col] = _a[(_col * 4) + _row];
+			_row += 1;
+		}
+		_col += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#mat4x4VecMulF32:matrix:vector: */
+void
+llvmir_simd_mat4x4_vec_mul_f32(float *_out, const float *_m, const float *_v)
+{
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x1f32 _mr;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x1f32 _mv;
+#endif
+	float _r0;
+	float _r1;
+	float _r2;
+	float _r3;
+	float _v0;
+	float _v1;
+	float _v2;
+	float _v3;
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_m, 4, 4, ((uint64_t) 4 ));
+		_mv = __builtin_matrix_column_major_load(_v, 4, 1, ((uint64_t) 4 ));
+		_mr = _ma * _mv;
+		__builtin_matrix_column_major_store(_mr, _out, ((uint64_t) 4 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_v0 = _v[0];
+	_v1 = _v[1];
+	_v2 = _v[2];
+	_v3 = _v[3];
+	_r0 = ((float) (((float) (((float) (((float) ((_m[0]) * _v0) ) + ((float) ((_m[4]) * _v1) )) ) + ((float) ((_m[8]) * _v2) )) ) + ((float) ((_m[12]) * _v3) )) );
+	_r1 = ((float) (((float) (((float) (((float) ((_m[1]) * _v0) ) + ((float) ((_m[5]) * _v1) )) ) + ((float) ((_m[9]) * _v2) )) ) + ((float) ((_m[13]) * _v3) )) );
+	_r2 = ((float) (((float) (((float) (((float) ((_m[2]) * _v0) ) + ((float) ((_m[6]) * _v1) )) ) + ((float) ((_m[10]) * _v2) )) ) + ((float) ((_m[14]) * _v3) )) );
+	_r3 = ((float) (((float) (((float) (((float) ((_m[3]) * _v0) ) + ((float) ((_m[7]) * _v1) )) ) + ((float) ((_m[11]) * _v2) )) ) + ((float) ((_m[15]) * _v3) )) );
+	_out[0] = _r0;
+	_out[1] = _r1;
+	_out[2] = _r2;
+	_out[3] = _r3;
+}
+
+/* LLVMIRSimdPrimitives>>#mat4x4VecMulF64:matrix:vector: */
+void
+llvmir_simd_mat4x4_vec_mul_f64(double *_out, const double *_m, const double *_v)
+{
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x1f64 _mr;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x1f64 _mv;
+#endif
+	double _r0;
+	double _r1;
+	double _r2;
+	double _r3;
+	double _v0;
+	double _v1;
+	double _v2;
+	double _v3;
+
+	
+#  if LLVMIR_HAVE_MATRIX
+	{
+		_ma = __builtin_matrix_column_major_load(_m, 4, 4, ((uint64_t) 4 ));
+		_mv = __builtin_matrix_column_major_load(_v, 4, 1, ((uint64_t) 4 ));
+		_mr = _ma * _mv;
+		__builtin_matrix_column_major_store(_mr, _out, ((uint64_t) 4 ));
+		return;
+	}
+#  endif /* LLVMIR_HAVE_MATRIX */
+	_v0 = _v[0];
+	_v1 = _v[1];
+	_v2 = _v[2];
+	_v3 = _v[3];
+	_r0 = ((((_m[0]) * _v0) + ((_m[4]) * _v1)) + ((_m[8]) * _v2)) + ((_m[12]) * _v3);
+	_r1 = ((((_m[1]) * _v0) + ((_m[5]) * _v1)) + ((_m[9]) * _v2)) + ((_m[13]) * _v3);
+	_r2 = ((((_m[2]) * _v0) + ((_m[6]) * _v1)) + ((_m[10]) * _v2)) + ((_m[14]) * _v3);
+	_r3 = ((((_m[3]) * _v0) + ((_m[7]) * _v1)) + ((_m[11]) * _v2)) + ((_m[15]) * _v3);
+	_out[0] = _r0;
+	_out[1] = _r1;
+	_out[2] = _r2;
+	_out[3] = _r3;
+}
+
+/* LLVMIRSimdPrimitives>>#matTransposeF32:from:rows:cols: */
+void
+llvmir_simd_mat_transpose_f32(float *_out, const float *_a, int64_t _rows, int64_t _cols)
+{
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _blk1;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _blk2;
+#endif
+	int64_t _col;
+	int64_t _i;
+	int64_t _ib;
+	int64_t _iLim;
+	int64_t _j;
+	int64_t _jb;
+	int64_t _jLim;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _mt;
+#endif
+	int64_t _r;
+	int64_t _remStart;
+	int64_t _rStart;
+	float _tmp;
+
+	if ((_rows <= 0) || (_cols <= 0)) {
+		return;
+	}
+	if (_out == _a) {
+		if (_rows != _cols) {
+			return;
+		}
+		_j = 0;
+		
+#    if LLVMIR_HAVE_MATRIX
+		{
+			while ((_j + 4) <= _rows) {
+				_blk1 = __builtin_matrix_column_major_load(_a + ((_j * _rows) + _j), 4, 4, ((uint64_t) _rows ));
+				_mt = __builtin_matrix_transpose(_blk1);
+				__builtin_matrix_column_major_store(_mt, _out + ((_j * _rows) + _j), ((uint64_t) _rows ));
+				_i = _j + 4;
+				while ((_i + 4) <= _rows) {
+					_blk1 = __builtin_matrix_column_major_load(_a + ((_j * _rows) + _i), 4, 4, ((uint64_t) _rows ));
+					_blk2 = __builtin_matrix_column_major_load(_a + ((_i * _rows) + _j), 4, 4, ((uint64_t) _rows ));
+					__builtin_matrix_column_major_store(__builtin_matrix_transpose(_blk1), _out + ((_i * _rows) + _j), ((uint64_t) _rows ));
+					__builtin_matrix_column_major_store(__builtin_matrix_transpose(_blk2), _out + ((_j * _rows) + _i), ((uint64_t) _rows ));
+					_i += 4;
+				}
+				_j += 4;
+			}
+		}
+#    endif /* LLVMIR_HAVE_MATRIX */
+		_remStart = _j;
+		_col = 0;
+		while (_col < _rows) {
+			_rStart = ((_col < _remStart)
+				 ? _remStart
+				 : _col + 1);
+			_r = _rStart;
+			while (_r < _rows) {
+				_tmp = _out[(_col * _rows) + _r];
+				_out[(_col * _rows) + _r] = _out[(_r * _rows) + _col];
+				_out[(_r * _rows) + _col] = _tmp;
+				_r += 1;
+			}
+			_col += 1;
+		}
+		return;
+	}
+	_jb = 0;
+	while (_jb < _cols) {
+		_jLim = (((_jb + 32) < _cols)
+			 ? _jb + 32
+			 : _cols);
+		_ib = 0;
+		while (_ib < _rows) {
+			_iLim = (((_ib + 32) < _rows)
+				 ? _ib + 32
+				 : _rows);
+			_j = _jb;
+			
+#      if LLVMIR_HAVE_MATRIX
+			{
+				while ((_j + 4) <= _jLim) {
+					_i = _ib;
+					while ((_i + 4) <= _iLim) {
+						_blk1 = __builtin_matrix_column_major_load(_a + ((_j * _rows) + _i), 4, 4, ((uint64_t) _rows ));
+						_mt = __builtin_matrix_transpose(_blk1);
+						__builtin_matrix_column_major_store(_mt, _out + ((_i * _cols) + _j), ((uint64_t) _cols ));
+						_i += 4;
+					}
+					while (_i < _iLim) {
+						_out[(_i * _cols) + _j] = _a[(_j * _rows) + _i];
+						_out[((_i * _cols) + _j) + 1] = _a[((_j + 1) * _rows) + _i];
+						_out[((_i * _cols) + _j) + 2] = _a[((_j + 2) * _rows) + _i];
+						_out[((_i * _cols) + _j) + 3] = _a[((_j + 3) * _rows) + _i];
+						_i += 1;
+					}
+					_j += 4;
+				}
+			}
+#      endif /* LLVMIR_HAVE_MATRIX */
+			while (_j < _jLim) {
+				_i = _ib;
+				while (_i < _iLim) {
+					_out[(_i * _cols) + _j] = _a[(_j * _rows) + _i];
+					_i += 1;
+				}
+				_j += 1;
+			}
+			_ib += 32;
+		}
+		_jb += 32;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#matTransposeF64:from:rows:cols: */
+void
+llvmir_simd_mat_transpose_f64(double *_out, const double *_a, int64_t _rows, int64_t _cols)
+{
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _blk1;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _blk2;
+#endif
+	int64_t _col;
+	int64_t _i;
+	int64_t _ib;
+	int64_t _iLim;
+	int64_t _j;
+	int64_t _jb;
+	int64_t _jLim;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _mt;
+#endif
+	int64_t _r;
+	int64_t _remStart;
+	int64_t _rStart;
+	double _tmp;
+
+	if ((_rows <= 0) || (_cols <= 0)) {
+		return;
+	}
+	if (_out == _a) {
+		if (_rows != _cols) {
+			return;
+		}
+		_j = 0;
+		
+#    if LLVMIR_HAVE_MATRIX
+		{
+			while ((_j + 4) <= _rows) {
+				_blk1 = __builtin_matrix_column_major_load(_a + ((_j * _rows) + _j), 4, 4, ((uint64_t) _rows ));
+				_mt = __builtin_matrix_transpose(_blk1);
+				__builtin_matrix_column_major_store(_mt, _out + ((_j * _rows) + _j), ((uint64_t) _rows ));
+				_i = _j + 4;
+				while ((_i + 4) <= _rows) {
+					_blk1 = __builtin_matrix_column_major_load(_a + ((_j * _rows) + _i), 4, 4, ((uint64_t) _rows ));
+					_blk2 = __builtin_matrix_column_major_load(_a + ((_i * _rows) + _j), 4, 4, ((uint64_t) _rows ));
+					__builtin_matrix_column_major_store(__builtin_matrix_transpose(_blk1), _out + ((_i * _rows) + _j), ((uint64_t) _rows ));
+					__builtin_matrix_column_major_store(__builtin_matrix_transpose(_blk2), _out + ((_j * _rows) + _i), ((uint64_t) _rows ));
+					_i += 4;
+				}
+				_j += 4;
+			}
+		}
+#    endif /* LLVMIR_HAVE_MATRIX */
+		_remStart = _j;
+		_col = 0;
+		while (_col < _rows) {
+			_rStart = ((_col < _remStart)
+				 ? _remStart
+				 : _col + 1);
+			_r = _rStart;
+			while (_r < _rows) {
+				_tmp = _out[(_col * _rows) + _r];
+				_out[(_col * _rows) + _r] = _out[(_r * _rows) + _col];
+				_out[(_r * _rows) + _col] = _tmp;
+				_r += 1;
+			}
+			_col += 1;
+		}
+		return;
+	}
+	_jb = 0;
+	while (_jb < _cols) {
+		_jLim = (((_jb + 32) < _cols)
+			 ? _jb + 32
+			 : _cols);
+		_ib = 0;
+		while (_ib < _rows) {
+			_iLim = (((_ib + 32) < _rows)
+				 ? _ib + 32
+				 : _rows);
+			_j = _jb;
+			
+#      if LLVMIR_HAVE_MATRIX
+			{
+				while ((_j + 4) <= _jLim) {
+					_i = _ib;
+					while ((_i + 4) <= _iLim) {
+						_blk1 = __builtin_matrix_column_major_load(_a + ((_j * _rows) + _i), 4, 4, ((uint64_t) _rows ));
+						_mt = __builtin_matrix_transpose(_blk1);
+						__builtin_matrix_column_major_store(_mt, _out + ((_i * _cols) + _j), ((uint64_t) _cols ));
+						_i += 4;
+					}
+					while (_i < _iLim) {
+						_out[(_i * _cols) + _j] = _a[(_j * _rows) + _i];
+						_out[((_i * _cols) + _j) + 1] = _a[((_j + 1) * _rows) + _i];
+						_out[((_i * _cols) + _j) + 2] = _a[((_j + 2) * _rows) + _i];
+						_out[((_i * _cols) + _j) + 3] = _a[((_j + 3) * _rows) + _i];
+						_i += 1;
+					}
+					_j += 4;
+				}
+			}
+#      endif /* LLVMIR_HAVE_MATRIX */
+			while (_j < _jLim) {
+				_i = _ib;
+				while (_i < _iLim) {
+					_out[(_i * _cols) + _j] = _a[(_j * _rows) + _i];
+					_i += 1;
+				}
+				_j += 1;
+			}
+			_ib += 32;
+		}
+		_jb += 32;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#gemmF32:a:b:m:n:k:alpha:beta:transA:transB: */
+void
+llvmir_simd_gemm_f32(float *_c, const float *_a, const float *_b, int64_t _m, int64_t _n, int64_t _k, float _alpha, float _beta, int32_t _transA, int32_t _transB)
+{
+#if LLVMIR_HAVE_MATRIX
+	float _a0;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _a1;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _a2;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _a3;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _acc;
+#endif
+	float _ai;
+	float _bj;
+#if LLVMIR_HAVE_MATRIX
+	float _bv;
+#endif
+	int64_t _i;
+	int64_t _ib;
+	int64_t _idx;
+	int64_t _iLim;
+	int64_t _j;
+	int64_t _jb;
+	int64_t _jLim;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f32 _mc;
+#endif
+	int64_t _p;
+#if LLVMIR_HAVE_MATRIX
+	float _s0;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _s1;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _s2;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _s3;
+#endif
+	float _sum;
+#if LLVMIR_HAVE_MATRIX
+	int64_t _tc;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	float _tile[16];
+#endif
+	int64_t _total;
+
+	if ((_m <= 0) || (_n <= 0)) {
+		return;
+	}
+	if ((_k <= 0) || (_alpha == ((float) 0.0 ))) {
+		_total = _m * _n;
+		_idx = 0;
+		if (_beta == ((float) 0.0 )) {
+			while (_idx < _total) {
+				_c[_idx] = ((float) 0.0 );
+				_idx += 1;
+			}
+		}
+ else {
+			while (_idx < _total) {
+				_c[_idx] = ((float) (_beta * (_c[_idx])) );
+				_idx += 1;
+			}
+		}
+		return;
+	}
+	_jb = 0;
+	while (_jb < _n) {
+		_jLim = (((_jb + 32) < _n)
+			 ? _jb + 32
+			 : _n);
+		_ib = 0;
+		while (_ib < _m) {
+			_iLim = (((_ib + 32) < _m)
+				 ? _ib + 32
+				 : _m);
+			_j = _jb;
+			
+#      if LLVMIR_HAVE_MATRIX
+			{
+				while ((_j + 4) <= _jLim) {
+					_i = _ib;
+					while ((_i + 4) <= _iLim) {
+						_acc = zero_m4x4f32();
+						_p = 0;
+						while ((_p + 4) <= _k) {
+							_ma = ((_transA == 0)
+								 ? __builtin_matrix_column_major_load(_a + ((_p * _m) + _i), 4, 4, ((uint64_t) _m ))
+								 : __builtin_matrix_transpose(__builtin_matrix_column_major_load(_a + ((_i * _k) + _p), 4, 4, ((uint64_t) _k ))));
+							_mb = ((_transB == 0)
+								 ? __builtin_matrix_column_major_load(_b + ((_j * _k) + _p), 4, 4, ((uint64_t) _k ))
+								 : __builtin_matrix_transpose(__builtin_matrix_column_major_load(_b + ((_p * _n) + _j), 4, 4, ((uint64_t) _n ))));
+							_acc = _acc + (_ma * _mb);
+							_p += 4;
+						}
+						if (_p < _k) {
+							__builtin_matrix_column_major_store(_acc, _tile, ((uint64_t) 4 ));
+							while (_p < _k) {
+								if (_transA == 0) {
+									_a0 = _a[(_p * _m) + _i];
+									_a1 = _a[((_p * _m) + _i) + 1];
+									_a2 = _a[((_p * _m) + _i) + 2];
+									_a3 = _a[((_p * _m) + _i) + 3];
+								}
+ else {
+									_a0 = _a[(_i * _k) + _p];
+									_a1 = _a[((_i + 1) * _k) + _p];
+									_a2 = _a[((_i + 2) * _k) + _p];
+									_a3 = _a[((_i + 3) * _k) + _p];
+								}
+								_tc = 0;
+								while (_tc < 4) {
+									_bv = ((_transB == 0)
+										 ? _b[((_j + _tc) * _k) + _p]
+										 : _b[((_p * _n) + _j) + _tc]);
+									_tile[_tc * 4] = ((float) ((_tile[_tc * 4]) + ((float) (_a0 * _bv) )) );
+									_tile[(_tc * 4) + 1] = ((float) ((_tile[(_tc * 4) + 1]) + ((float) (_a1 * _bv) )) );
+									_tile[(_tc * 4) + 2] = ((float) ((_tile[(_tc * 4) + 2]) + ((float) (_a2 * _bv) )) );
+									_tile[(_tc * 4) + 3] = ((float) ((_tile[(_tc * 4) + 3]) + ((float) (_a3 * _bv) )) );
+									_tc += 1;
+								}
+								_p += 1;
+							}
+							_acc = __builtin_matrix_column_major_load(_tile, 4, 4, ((uint64_t) 4 ));
+						}
+						_acc = _acc * _alpha;
+						if (_beta != ((float) 0.0 )) {
+							_mc = __builtin_matrix_column_major_load(_c + ((_j * _m) + _i), 4, 4, ((uint64_t) _m ));
+							_acc = _acc + (_mc * _beta);
+						}
+						__builtin_matrix_column_major_store(_acc, _c + ((_j * _m) + _i), ((uint64_t) _m ));
+						_i += 4;
+					}
+					while (_i < _iLim) {
+						_s0 = ((float) 0.0 );
+						_s1 = ((float) 0.0 );
+						_s2 = ((float) 0.0 );
+						_s3 = ((float) 0.0 );
+						_p = 0;
+						while (_p < _k) {
+							_ai = ((_transA == 0)
+								 ? _a[(_p * _m) + _i]
+								 : _a[(_i * _k) + _p]);
+							if (_transB == 0) {
+								_s0 = ((float) (_s0 + ((float) (_ai * (_b[(_j * _k) + _p])) )) );
+								_s1 = ((float) (_s1 + ((float) (_ai * (_b[((_j + 1) * _k) + _p])) )) );
+								_s2 = ((float) (_s2 + ((float) (_ai * (_b[((_j + 2) * _k) + _p])) )) );
+								_s3 = ((float) (_s3 + ((float) (_ai * (_b[((_j + 3) * _k) + _p])) )) );
+							}
+ else {
+								_s0 = ((float) (_s0 + ((float) (_ai * (_b[(_p * _n) + _j])) )) );
+								_s1 = ((float) (_s1 + ((float) (_ai * (_b[((_p * _n) + _j) + 1])) )) );
+								_s2 = ((float) (_s2 + ((float) (_ai * (_b[((_p * _n) + _j) + 2])) )) );
+								_s3 = ((float) (_s3 + ((float) (_ai * (_b[((_p * _n) + _j) + 3])) )) );
+							}
+							_p += 1;
+						}
+						if (_beta == ((float) 0.0 )) {
+							_c[(_j * _m) + _i] = ((float) (_alpha * _s0) );
+							_c[((_j + 1) * _m) + _i] = ((float) (_alpha * _s1) );
+							_c[((_j + 2) * _m) + _i] = ((float) (_alpha * _s2) );
+							_c[((_j + 3) * _m) + _i] = ((float) (_alpha * _s3) );
+						}
+ else {
+							_c[(_j * _m) + _i] = ((float) (((float) (_alpha * _s0) ) + ((float) (_beta * (_c[(_j * _m) + _i])) )) );
+							_c[((_j + 1) * _m) + _i] = ((float) (((float) (_alpha * _s1) ) + ((float) (_beta * (_c[((_j + 1) * _m) + _i])) )) );
+							_c[((_j + 2) * _m) + _i] = ((float) (((float) (_alpha * _s2) ) + ((float) (_beta * (_c[((_j + 2) * _m) + _i])) )) );
+							_c[((_j + 3) * _m) + _i] = ((float) (((float) (_alpha * _s3) ) + ((float) (_beta * (_c[((_j + 3) * _m) + _i])) )) );
+						}
+						_i += 1;
+					}
+					_j += 4;
+				}
+			}
+#      endif /* LLVMIR_HAVE_MATRIX */
+			while (_j < _jLim) {
+				_i = _ib;
+				while (_i < _iLim) {
+					_sum = ((float) 0.0 );
+					_p = 0;
+					while (_p < _k) {
+						_ai = ((_transA == 0)
+							 ? _a[(_p * _m) + _i]
+							 : _a[(_i * _k) + _p]);
+						_bj = ((_transB == 0)
+							 ? _b[(_j * _k) + _p]
+							 : _b[(_p * _n) + _j]);
+						_sum = ((float) (_sum + ((float) (_ai * _bj) )) );
+						_p += 1;
+					}
+					if (_beta == ((float) 0.0 )) {
+						_c[(_j * _m) + _i] = ((float) (_alpha * _sum) );
+					}
+ else {
+						_c[(_j * _m) + _i] = ((float) (((float) (_alpha * _sum) ) + ((float) (_beta * (_c[(_j * _m) + _i])) )) );
+					}
+					_i += 1;
+				}
+				_j += 1;
+			}
+			_ib += 32;
+		}
+		_jb += 32;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#gemmF64:a:b:m:n:k:alpha:beta:transA:transB: */
+void
+llvmir_simd_gemm_f64(double *_c, const double *_a, const double *_b, int64_t _m, int64_t _n, int64_t _k, double _alpha, double _beta, int32_t _transA, int32_t _transB)
+{
+#if LLVMIR_HAVE_MATRIX
+	double _a0;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _a1;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _a2;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _a3;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _acc;
+#endif
+	double _ai;
+	double _bj;
+#if LLVMIR_HAVE_MATRIX
+	double _bv;
+#endif
+	int64_t _i;
+	int64_t _ib;
+	int64_t _idx;
+	int64_t _iLim;
+	int64_t _j;
+	int64_t _jb;
+	int64_t _jLim;
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _ma;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _mb;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	m4x4f64 _mc;
+#endif
+	int64_t _p;
+#if LLVMIR_HAVE_MATRIX
+	double _s0;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _s1;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _s2;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _s3;
+#endif
+	double _sum;
+#if LLVMIR_HAVE_MATRIX
+	int64_t _tc;
+#endif
+#if LLVMIR_HAVE_MATRIX
+	double _tile[16];
+#endif
+	int64_t _total;
+
+	if ((_m <= 0) || (_n <= 0)) {
+		return;
+	}
+	if ((_k <= 0) || (_alpha == 0.0)) {
+		_total = _m * _n;
+		_idx = 0;
+		if (_beta == 0.0) {
+			while (_idx < _total) {
+				_c[_idx] = 0.0;
+				_idx += 1;
+			}
+		}
+ else {
+			while (_idx < _total) {
+				_c[_idx] = _beta * (_c[_idx]);
+				_idx += 1;
+			}
+		}
+		return;
+	}
+	_jb = 0;
+	while (_jb < _n) {
+		_jLim = (((_jb + 32) < _n)
+			 ? _jb + 32
+			 : _n);
+		_ib = 0;
+		while (_ib < _m) {
+			_iLim = (((_ib + 32) < _m)
+				 ? _ib + 32
+				 : _m);
+			_j = _jb;
+			
+#      if LLVMIR_HAVE_MATRIX
+			{
+				while ((_j + 4) <= _jLim) {
+					_i = _ib;
+					while ((_i + 4) <= _iLim) {
+						_acc = zero_m4x4f64();
+						_p = 0;
+						while ((_p + 4) <= _k) {
+							_ma = ((_transA == 0)
+								 ? __builtin_matrix_column_major_load(_a + ((_p * _m) + _i), 4, 4, ((uint64_t) _m ))
+								 : __builtin_matrix_transpose(__builtin_matrix_column_major_load(_a + ((_i * _k) + _p), 4, 4, ((uint64_t) _k ))));
+							_mb = ((_transB == 0)
+								 ? __builtin_matrix_column_major_load(_b + ((_j * _k) + _p), 4, 4, ((uint64_t) _k ))
+								 : __builtin_matrix_transpose(__builtin_matrix_column_major_load(_b + ((_p * _n) + _j), 4, 4, ((uint64_t) _n ))));
+							_acc = _acc + (_ma * _mb);
+							_p += 4;
+						}
+						if (_p < _k) {
+							__builtin_matrix_column_major_store(_acc, _tile, ((uint64_t) 4 ));
+							while (_p < _k) {
+								if (_transA == 0) {
+									_a0 = _a[(_p * _m) + _i];
+									_a1 = _a[((_p * _m) + _i) + 1];
+									_a2 = _a[((_p * _m) + _i) + 2];
+									_a3 = _a[((_p * _m) + _i) + 3];
+								}
+ else {
+									_a0 = _a[(_i * _k) + _p];
+									_a1 = _a[((_i + 1) * _k) + _p];
+									_a2 = _a[((_i + 2) * _k) + _p];
+									_a3 = _a[((_i + 3) * _k) + _p];
+								}
+								_tc = 0;
+								while (_tc < 4) {
+									_bv = ((_transB == 0)
+										 ? _b[((_j + _tc) * _k) + _p]
+										 : _b[((_p * _n) + _j) + _tc]);
+									_tile[_tc * 4] = (_tile[_tc * 4]) + (_a0 * _bv);
+									_tile[(_tc * 4) + 1] = (_tile[(_tc * 4) + 1]) + (_a1 * _bv);
+									_tile[(_tc * 4) + 2] = (_tile[(_tc * 4) + 2]) + (_a2 * _bv);
+									_tile[(_tc * 4) + 3] = (_tile[(_tc * 4) + 3]) + (_a3 * _bv);
+									_tc += 1;
+								}
+								_p += 1;
+							}
+							_acc = __builtin_matrix_column_major_load(_tile, 4, 4, ((uint64_t) 4 ));
+						}
+						_acc = _acc * _alpha;
+						if (_beta != 0.0) {
+							_mc = __builtin_matrix_column_major_load(_c + ((_j * _m) + _i), 4, 4, ((uint64_t) _m ));
+							_acc = _acc + (_mc * _beta);
+						}
+						__builtin_matrix_column_major_store(_acc, _c + ((_j * _m) + _i), ((uint64_t) _m ));
+						_i += 4;
+					}
+					while (_i < _iLim) {
+						_s0 = 0.0;
+						_s1 = 0.0;
+						_s2 = 0.0;
+						_s3 = 0.0;
+						_p = 0;
+						while (_p < _k) {
+							_ai = ((_transA == 0)
+								 ? _a[(_p * _m) + _i]
+								 : _a[(_i * _k) + _p]);
+							if (_transB == 0) {
+								_s0 += _ai * (_b[(_j * _k) + _p]);
+								_s1 += _ai * (_b[((_j + 1) * _k) + _p]);
+								_s2 += _ai * (_b[((_j + 2) * _k) + _p]);
+								_s3 += _ai * (_b[((_j + 3) * _k) + _p]);
+							}
+ else {
+								_s0 += _ai * (_b[(_p * _n) + _j]);
+								_s1 += _ai * (_b[((_p * _n) + _j) + 1]);
+								_s2 += _ai * (_b[((_p * _n) + _j) + 2]);
+								_s3 += _ai * (_b[((_p * _n) + _j) + 3]);
+							}
+							_p += 1;
+						}
+						if (_beta == 0.0) {
+							_c[(_j * _m) + _i] = _alpha * _s0;
+							_c[((_j + 1) * _m) + _i] = _alpha * _s1;
+							_c[((_j + 2) * _m) + _i] = _alpha * _s2;
+							_c[((_j + 3) * _m) + _i] = _alpha * _s3;
+						}
+ else {
+							_c[(_j * _m) + _i] = (_alpha * _s0) + (_beta * (_c[(_j * _m) + _i]));
+							_c[((_j + 1) * _m) + _i] = (_alpha * _s1) + (_beta * (_c[((_j + 1) * _m) + _i]));
+							_c[((_j + 2) * _m) + _i] = (_alpha * _s2) + (_beta * (_c[((_j + 2) * _m) + _i]));
+							_c[((_j + 3) * _m) + _i] = (_alpha * _s3) + (_beta * (_c[((_j + 3) * _m) + _i]));
+						}
+						_i += 1;
+					}
+					_j += 4;
+				}
+			}
+#      endif /* LLVMIR_HAVE_MATRIX */
+			while (_j < _jLim) {
+				_i = _ib;
+				while (_i < _iLim) {
+					_sum = 0.0;
+					_p = 0;
+					while (_p < _k) {
+						_ai = ((_transA == 0)
+							 ? _a[(_p * _m) + _i]
+							 : _a[(_i * _k) + _p]);
+						_bj = ((_transB == 0)
+							 ? _b[(_j * _k) + _p]
+							 : _b[(_p * _n) + _j]);
+						_sum += _ai * _bj;
+						_p += 1;
+					}
+					if (_beta == 0.0) {
+						_c[(_j * _m) + _i] = _alpha * _sum;
+					}
+ else {
+						_c[(_j * _m) + _i] = (_alpha * _sum) + (_beta * (_c[(_j * _m) + _i]));
+					}
+					_i += 1;
+				}
+				_j += 1;
+			}
+			_ib += 32;
+		}
+		_jb += 32;
+	}
 }

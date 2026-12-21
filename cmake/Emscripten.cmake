@@ -396,6 +396,7 @@ if(LLVM_IR_INTERP)
         "WEB_M64=${WASM_WEB_MEMORY64}\nNODE_M64=${WASM_NODE_MEMORY64}\n"
         "SJLJ=${PHARO_WASM_SJLJ_FLAGS}\nOPT=${_llvmir_wasm_opt_flag}\n"
         "SIMD128=${_llvmir_wasm_simd_enabled}\n"
+        "SIMD_MATRIX=-fenable-matrix\n"
         "CC=${CMAKE_C_COMPILER}\nBUILD_TYPE=${CMAKE_BUILD_TYPE}\n"
     )
     configure_file("${_llvmir_wasm_cfg_tmp}" "${LLVMIR_WASM_CONFIG_STAMP}" COPYONLY)
@@ -477,7 +478,8 @@ if(LLVM_IR_INTERP)
     set_source_files_properties("${LLVMIR_PASS1_WASM_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     add_custom_command(
         OUTPUT "${LLVMIR_SIMD_WASM_LL}"
-        COMMAND "${CMAKE_C_COMPILER}" -m64 -O3 ${_llvmir_wasm_simd_flag} -fno-strict-aliasing -ffp-contract=off -fno-fast-math
+        COMMAND "${CMAKE_C_COMPILER}" -m64 -O3 ${_llvmir_wasm_simd_flag} -fenable-matrix
+                -fno-strict-aliasing -ffp-contract=off -fno-fast-math
                 -emit-llvm -S -I "${LLVMIR_ROOT}/include"
                 "${LLVMIR_ROOT}/src/simd_prims.c" -o "${LLVMIR_SIMD_WASM_LL}"
         DEPENDS "${LLVMIR_WASM_CONFIG_STAMP}"
