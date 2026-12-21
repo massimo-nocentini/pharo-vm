@@ -349,7 +349,9 @@ set(_llvmir_aot_flag)
 set(_llvmir_prep_jit_flag)
 set(_llvmir_prep_aot_flag)
 set(_llvmir_aot_with_jit_flag)
-set(_llvmir_extra_interp_deps)
+set(_llvmir_extra_interp_deps
+    "${LLVMIR_ROOT}/src/generic_dispatch.inc"
+)
 set(_llvmir_interp_defs)
 set(_llvmir_extra_objs)
 if(LLVM_IR_JIT)
@@ -633,6 +635,7 @@ add_custom_command(
             ${_llvmir_aot_st_deps}
             ${_llvmir_aot_vmmaker_deps}
             "${LLVMIR_ROOT}/src/runtime_bridge.inc"
+            "${LLVMIR_ROOT}/src/generic_dispatch.inc"
             "${LLVMIR_ROOT}/include/spur64_types.h"
             "${LLVMIR_ROOT}/include/simd_prims.h"
             ${_llvmir_extra_interp_deps}
@@ -947,7 +950,10 @@ if(_llvmir_interp_defs)
         OBJECT_DEPENDS "${_llvmir_extra_interp_deps}"
     )
 else()
-    set_source_files_properties("${LLVMIR_INTERP_C}" PROPERTIES GENERATED TRUE)
+    set_source_files_properties("${LLVMIR_INTERP_C}" PROPERTIES
+        GENERATED TRUE
+        OBJECT_DEPENDS "${_llvmir_extra_interp_deps}"
+    )
 endif()
 
 set_source_files_properties("${LLVMIR_PASS1_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)

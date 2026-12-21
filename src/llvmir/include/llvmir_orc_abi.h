@@ -15,7 +15,9 @@ extern "C" {
 
 #define LLVMIR_ORC_ABI_VERSION_V1 1U
 #define LLVMIR_ORC_ABI_VERSION_V2 2U
-#define LLVMIR_ORC_ABI_VERSION    3U
+#define LLVMIR_ORC_ABI_VERSION_V3 3U
+#define LLVMIR_ORC_ABI_VERSION_V4 4U
+#define LLVMIR_ORC_ABI_VERSION    4U
 
 /* Bit flags on LLVMIRAotEntry.flags (bits 0..3 reserved for OSR/M6/M4/M5/pin) */
 #define LLVMIR_AOT_FLAG_SPECULATIVE (1U << 4)
@@ -27,6 +29,18 @@ enum {
     LLVMIR_PIC_STATE_MONO_CPRIM = 3U,
     LLVMIR_PIC_STATE_POLY       = 4U
 };
+
+/* Bit flags on LLVMIRPicSiteProfileV4.pic_flags.
+ * Note: For non-generic sends (LLVMIR_PIC_FLAG_GENERIC == 0), ARG0_MONO / ARG1_MONO
+ * are hint bits sampled on PIC misses (always emit runtime class guards when speculating).
+ * For generic sends (LLVMIR_PIC_FLAG_GENERIC != 0), single-receiver PIC ways are never
+ * installed and sites with nargs > 2 are forced to LLVMIR_PIC_STATE_POLY. */
+#define LLVMIR_PIC_FLAG_OVERFLOWED (1U << 0)
+#define LLVMIR_PIC_FLAG_IS_SUPER   (1U << 1)
+#define LLVMIR_PIC_FLAG_GENERIC    (1U << 2)
+#define LLVMIR_PIC_FLAG_ARG0_MONO  (1U << 3)
+#define LLVMIR_PIC_FLAG_ARG1_MONO  (1U << 4)
+#define LLVMIR_PIC_FLAG_PREDICATED (1U << 5)
 
 enum {
     LLVMIR_AOT_SLOT_EMPTY   = 0U,
@@ -141,6 +155,33 @@ typedef struct LLVMIRPicSiteProfile {
     uint64_t callee_lit_hash;
 } LLVMIRPicSiteProfile;
 
+typedef struct LLVMIRPicSiteProfileV4 {
+    /* Exact V2/V3 prefix (matches LLVMIRPicSiteProfile byte-for-byte) */
+    uint16_t bc_off;
+    uint8_t  nargs;
+    uint8_t  state;
+    uint32_t rcvr_class_idx;
+    uint64_t callee_header_oop;
+    uint64_t callee_hash;
+    uint32_t callee_bc_len;
+    uint32_t callee_prim_idx;
+    uint64_t callee_lit_hash;
+    /* V4 multi-arg & generic dispatch extensions */
+    uint32_t arg0_class_idx;  /* 0 if unused, empty, or polymorphic */
+    uint32_t arg1_class_idx;  /* 0 if unused, empty, or polymorphic */
+    uint32_t pic_flags;       /* LLVMIR_PIC_FLAG_* */
+    uint32_t pad;
+} LLVMIRPicSiteProfileV4;
+
+/* Live Tier-3 ORC decision-tree entry point for VM-native multiple dispatch.
+ * Return codes:
+ *   0 = miss / epoch mismatch -> fall back to VM C cache & specificity resolver
+ *   1 = direct native Oop result stored in *out_val (zero frame push!)
+ *   2 = 1-based ruleIndex stored in *out_val -> activate rulesArray[idx-1].targetMethod
+ * desc_oop is the live GC-current Spur64 Oop of stub literal 1 (11-slot descriptor Array). */
+typedef int32_t (*LLVMIRGenericOrcFn)(void *hot_state, char *sp, uint32_t nargs,
+                                      uint64_t *out_val, uint64_t desc_oop);
+
 enum {
     LLVMIR_PRIM_OVERRIDE_NUMBERED = 1U,
     LLVMIR_PRIM_OVERRIDE_NAMED    = 2U
@@ -184,6 +225,12 @@ typedef struct LLVMIRVMOrcInterface {
     uint32_t (*reclaim_unit_primitives)(uint32_t unit_id);
     uint32_t (*list_primitive_overrides)(LLVMIRPrimitiveOverrideInfo *out, uint32_t max_count);
     void     (*unregister_all_primitives)(void);
+    /* ABI v4 additions: multi-arg PIC telemetry & VM-native generic dispatch ORC hooks */
+    uint32_t (*get_pic_profile_v4)(uintptr_t method_oop, LLVMIRPicSiteProfileV4 *out, uint32_t max_sites, uint64_t *out_epoch);
+    int      (*register_generic_dispatcher)(uint32_t dispatcher_id, uint64_t desc_epoch, LLVMIRGenericOrcFn fn, uint32_t unit_id);
+    int      (*unregister_generic_dispatcher)(uint32_t dispatcher_id);
+    uint32_t (*reclaim_unit_generic_dispatchers)(uint32_t unit_id);
+    void     (*generic_dispatch_stats)(uint64_t out_stats[9]);
 } LLVMIRVMOrcInterface;
 
 extern const LLVMIRVMOrcInterface *llvmir_orc_vm_interface(uint32_t abi_version);

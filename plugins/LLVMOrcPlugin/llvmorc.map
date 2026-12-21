@@ -62,6 +62,12 @@
     primitiveListPrimitiveOverridesAccessorDepth;
     primitiveUnregisterAllPrimitives;
     primitiveUnregisterAllPrimitivesAccessorDepth;
+    primitiveInstallGenericDispatcher;
+    primitiveInstallGenericDispatcherAccessorDepth;
+    primitiveUninstallGenericDispatcher;
+    primitiveUninstallGenericDispatcherAccessorDepth;
+    primitiveGenericDispatchStats;
+    primitiveGenericDispatchStatsAccessorDepth;
     __jit_debug_register_code;
     __jit_debug_descriptor;
   local:

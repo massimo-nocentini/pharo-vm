@@ -193,6 +193,7 @@ LLVMIR_CHECK_IS(sizeof(LLVMIRAotSlot), 64);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotSlot, e), 0);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotSlot, e.aot_fn), 32);
 LLVMIR_CHECK_IS(offsetof(LLVMIRAotMethodKey, lit_hash), 32);
+LLVMIR_CHECK_IS(offsetof(LLVMIRPicSiteProfileV4, arg0_class_idx), sizeof(LLVMIRPicSiteProfile));
 _Static_assert(LLVMIR_AOT_MAX_SLOTS <= 65536U && (LLVMIR_AOT_MAX_SLOTS - 1U) <= LLVMIR_AOT_W13_IDX_MASK,
                "AOT slot cap must fit 256x256 chunk table and w[13] index mask");
 #ifdef LLVM_IR_JIT
@@ -275,6 +276,8 @@ static uint32_t g_clean_mc_slot_vv      = 0xFFFFFFFFU;
 static uint32_t g_clean_closure_rej[LLVMIR_CLEAN_REJ_MAX];
 static uint32_t g_clean_closure_rej_cnt = 0U;
 
+static void llvmir_mm_flush_cache(void);
+
 static inline void
 llvmir_clean_closure_invalidate(int clear_cand)
 {
@@ -288,9 +291,35 @@ llvmir_clean_closure_invalidate(int clear_cand)
         g_clean_mc_slot_vv      = 0xFFFFFFFFU;
         g_become_epoch++;
     }
+    /* Hooked by LLVMInterpPreparer on flushMethodCache, postBecomeAction, and
+     * flushMethodCacheForMethod across ALL builds (including Pass-1-only & Wasm without AOT). */
+    llvmir_mm_flush_cache();
 }
 
 static void llvmir_refresh_clean_closure_ci(LLVMIRHotState *st);
+static void llvmir_prim_multi_dispatch(void);
+static void llvmir_prim_call_next_method(void);
+static int  llvmir_mm_peek_is_generic_stub(Oop method_oop);
+static void (*llvmir_mm_resolve_method_pf(Oop target_m, uint32_t *out_prim_idx))(void);
+#ifdef LLVM_IR_JIT
+typedef struct LLVMIRMMJitDispatchResult {
+    int32_t  mode;
+    int32_t  fail_code;
+    Oop      target_method;
+    Oop      direct_val;
+    uint32_t extra_pic_flags;
+    uint64_t desc_epoch;
+} LLVMIRMMJitDispatchResult;
+static void llvmir_mm_jit_dispatch(LLVMIRHotState *st, Oop stub_m, char *arg_sp,
+                                   uint32_t nargs, int want_target_for_telemetry,
+                                   LLVMIRMMJitDispatchResult *out);
+#endif
+#if !defined(__EMSCRIPTEN__) && defined(LLVM_IR_AOT)
+static int      llvmir_orc_register_generic_dispatcher(uint32_t dispatcher_id, uint64_t desc_epoch, LLVMIRGenericOrcFn fn, uint32_t unit_id);
+static int      llvmir_orc_unregister_generic_dispatcher(uint32_t dispatcher_id);
+static uint32_t llvmir_orc_reclaim_unit_generic_dispatchers(uint32_t unit_id);
+static void     llvmir_orc_generic_dispatch_stats(uint64_t out_stats[9]);
+#endif
 
 #ifdef LLVM_IR_JIT
 enum {
@@ -1284,6 +1313,7 @@ llvmir_aot_invalidate_all(void)
     g_aot_newspace_matched = 0U;
     llvmir_aot_clear_fast_flags();
     llvmir_clean_closure_invalidate(0);
+    llvmir_mm_flush_cache();
     g_aot_stat_invals++;
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + 7]) {
@@ -3767,6 +3797,76 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
             return 1;
         }
         if (GIV(framePointer) != savedFP) {
+#ifndef __EMSCRIPTEN__
+            /* If primitiveMultiDispatch activated a fresh unmarried non-block AOT target_m,
+             * run target_m's AOT native code directly so the AOT caller never bails to Pass 1!
+             * Bound live recursion depth via both StackPage frame depth and live C-stack
+             * displacement from interpret()'s stack-allocated `st` (longjmp-safe, cap 64 / 128 KB). */
+            char *nfp = GIV(framePointer);
+            uintptr_t cur_c_sp  = (uintptr_t)&ep0;
+            uintptr_t base_c_sp = (uintptr_t)st;
+            if (pf == (sqIntptr_t)llvmir_prim_multi_dispatch
+                && *(void **)nfp == (void *)savedFP
+                && base_c_sp > cur_c_sp
+                && (base_c_sp - cur_c_sp) < (128U * 1024U)
+                && *(uint8_t *)(nfp - 22) == 0U && *(uint8_t *)(nfp - 21) == 0U
+                && g_aot_epoch == ep0) {
+                uint32_t next_depth = (uint32_t)((base_c_sp - cur_c_sp) >> 11) + 1U;
+                uint32_t page_depth = 0U;
+                for (char *wfp = nfp; wfp != NULL && page_depth < 64U; wfp = *(char **)wfp) {
+                    page_depth++;
+                }
+                if (page_depth > next_depth) {
+                    next_depth = page_depth;
+                }
+                Oop nm = (Oop)GIV(method);
+                if (next_depth < 64U && OOP_IS_PTR(nm)) {
+                    uint64_t hd = *(uint64_t *)((char *)(uintptr_t)nm + 8);
+                    uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
+                    if (GIV(instructionPointer) + 1 == (char *)(uintptr_t)nm + bc_start) {
+                        int32_t aidx = llvmir_aot_lookup_index(nm);
+                        if (aidx >= 0) {
+                            LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)aidx);
+                            if ((as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE)
+                                && as->e.aot_fn != NULL) {
+                                llvmir_sync_hot_state_fast(st);
+                                as->hits++;
+                                LLVMIRAotFn fn = (LLVMIRAotFn)as->e.aot_fn;
+                                int64_t ares = fn(st, GIV(stackPointer), nfp, nm, next_depth);
+                                if (ares != 7 && g_aot_epoch == ep0) {
+                                    llvmir_sync_hot_state_fast(st);
+                                    st->out_tos = (Oop)ares;
+                                    g_aot_stat_prim_stays++;
+                                    return 1;
+                                }
+                                if (ares == 7) {
+                                    g_aot_stat_prim_bail_sw++;
+                                    g_aot_stat_prim_bails++;
+                                    return 0;
+                                }
+                                char *cip = *(char **)(nfp + 8);
+                                Oop cm = *(Oop *)(savedFP - 8);
+                                *(Oop *)savedSP = (Oop)ares;
+                                llvmir_sync_hot_state_fast(st);
+#ifdef LLVM_IR_JIT
+                                st->jitOutEntry = NULL;
+#endif
+                                st->out_ip = cip + 1;
+                                st->out_sp = savedSP;
+                                st->out_fp = savedFP;
+                                st->out_method = cm;
+                                st->aotOutEntry = NULL;
+                                st->aotOutPc = 0U;
+                                st->aotOutEpoch = 0ULL;
+                                g_aot_stat_prim_bail_ep++;
+                                g_aot_stat_prim_bails++;
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             g_aot_stat_prim_bail_sw++;
         } else if (g_aot_epoch != ep0) {
             g_aot_stat_prim_bail_ep++;
@@ -4033,6 +4133,7 @@ llvmir_aot_flush_vm_caches(int bump_epoch)
 #ifdef LLVM_IR_JIT
     llvmir_jit_flush_all_impl(bump_epoch);
 #else
+    llvmir_mm_flush_cache();
     if (bump_epoch) {
         llvmir_aot_invalidate_all();
     }
@@ -4334,6 +4435,7 @@ llvmir_orc_retire_unit(uint32_t unit_id)
     if (!g_aot_htab || unit_id == 0U) return 0;
     int32_t retired = 0;
     retired += (int32_t)llvmir_orc_reclaim_unit_primitives(unit_id);
+    retired += (int32_t)llvmir_orc_reclaim_unit_generic_dispatchers(unit_id);
     for (uint32_t i = 0; i < g_aot_count; i++) {
         LLVMIRAotSlot *s = LLVMIR_AOT_SLOT(i);
         if (s->state == LLVMIR_AOT_SLOT_LIVE && s->unit == unit_id) {
@@ -4700,6 +4802,11 @@ llvmir_orc_register_named_primitive(const char *module_name, const char *prim_na
     if (mlen == 0U || mlen >= 64U || plen == 0U || plen >= 96U) {
         return LLVMIR_ORC_ERR_GENERIC;
     }
+    /* Built-in GenericDispatchVM primitives rely on direct zero-stub-frame activation
+     * and Pass 2 1b-mm invariants; refuse live named-primitive overrides on this module. */
+    if (mlen == 17U && memcmp(module_name, "GenericDispatchVM", 17U) == 0) {
+        return LLVMIR_ORC_ERR_GENERIC;
+    }
     for (uint32_t i = 0U; i < g_named_prim_override_count; i++) {
         LLVMIRNamedPrimOverride *e = &g_named_prim_overrides[i];
         if (strcmp(e->module_name, module_name) == 0 && strcmp(e->prim_name, prim_name) == 0) {
@@ -4921,6 +5028,19 @@ llvmir_orc_get_pic_profile(uintptr_t method_oop, LLVMIRPicSiteProfile *out,
 #endif
 }
 
+static uint32_t
+llvmir_orc_get_pic_profile_v4(uintptr_t method_oop, LLVMIRPicSiteProfileV4 *out,
+                              uint32_t max_sites, uint64_t *out_epoch)
+{
+#ifdef LLVM_IR_JIT
+    return llvmir_p2_get_pic_profile_v4(method_oop, out, max_sites, out_epoch);
+#else
+    if (out_epoch) *out_epoch = g_aot_epoch;
+    (void)method_oop; (void)out; (void)max_sites;
+    return 0U;
+#endif
+}
+
 static void
 llvmir_orc_reset_telemetry(void)
 {
@@ -4959,6 +5079,11 @@ static const LLVMIRVMOrcInterface g_orc_vm_interface_v1 = {
     NULL,
     NULL,
     NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
     NULL
 };
 
@@ -4982,6 +5107,43 @@ static const LLVMIRVMOrcInterface g_orc_vm_interface_v2 = {
     llvmir_orc_reset_telemetry,
     NULL,
     NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL
+};
+
+static const LLVMIRVMOrcInterface g_orc_vm_interface_v3 = {
+    LLVMIR_ORC_ABI_VERSION_V3,
+    (uint32_t)(sizeof(g_orc_vm_symbols) / sizeof(g_orc_vm_symbols[0])),
+    g_orc_vm_symbols,
+    llvmir_orc_get_layout,
+    llvmir_orc_compute_method_key,
+    llvmir_orc_register_entry,
+    llvmir_orc_retire_slot,
+    llvmir_orc_retire_unit,
+    llvmir_orc_slot_for_method,
+    llvmir_orc_slot_stats,
+    llvmir_orc_registry_stats,
+    llvmir_orc_set_option,
+    llvmir_orc_get_aot_epoch,
+    llvmir_orc_reclaim_unit_slots,
+    llvmir_orc_get_hot_methods,
+    llvmir_orc_get_pic_profile,
+    llvmir_orc_reset_telemetry,
+    llvmir_orc_register_numbered_primitive,
+    llvmir_orc_unregister_numbered_primitive,
+    llvmir_orc_register_named_primitive,
+    llvmir_orc_unregister_named_primitive,
+    llvmir_orc_reclaim_unit_primitives,
+    llvmir_orc_list_primitive_overrides,
+    llvmir_orc_unregister_all_primitives,
     NULL,
     NULL,
     NULL,
@@ -5013,7 +5175,12 @@ static const LLVMIRVMOrcInterface g_orc_vm_interface = {
     llvmir_orc_unregister_named_primitive,
     llvmir_orc_reclaim_unit_primitives,
     llvmir_orc_list_primitive_overrides,
-    llvmir_orc_unregister_all_primitives
+    llvmir_orc_unregister_all_primitives,
+    llvmir_orc_get_pic_profile_v4,
+    llvmir_orc_register_generic_dispatcher,
+    llvmir_orc_unregister_generic_dispatcher,
+    llvmir_orc_reclaim_unit_generic_dispatchers,
+    llvmir_orc_generic_dispatch_stats
 };
 #endif
 
@@ -5044,6 +5211,12 @@ llvmir_orc_vm_interface(uint32_t abi_version)
             llvmir_aot_init_htab();
         }
         return &g_orc_vm_interface;
+    }
+    if (abi_version == LLVMIR_ORC_ABI_VERSION_V3) {
+        if (!g_aot_htab_ready) {
+            llvmir_aot_init_htab();
+        }
+        return &g_orc_vm_interface_v3;
     }
     if (abi_version == LLVMIR_ORC_ABI_VERSION_V2) {
         if (!g_aot_htab_ready) {
@@ -5833,10 +6006,33 @@ llvmir_delimcc_prim_is_slice_married(void)
     GIV(stackPointer) = nsp;
 }
 
+#include "generic_dispatch.inc"
+
 static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
                                              const char *fn_p, int64_t fn_len,
                                              void (*orig)(void)))(void)
 {
+    if (mod_len == 17 && memcmp(mod_p, "GenericDispatchVM", 17) == 0) {
+        if (fn_len == 22 && memcmp(fn_p, "primitiveMultiDispatch", 22) == 0) {
+            return llvmir_prim_multi_dispatch;
+        }
+        if (fn_len == 23 && memcmp(fn_p, "primitiveCallNextMethod", 23) == 0) {
+            return llvmir_prim_call_next_method;
+        }
+        if (fn_len == 29 && memcmp(fn_p, "primitiveGenericDispatchStats", 29) == 0) {
+            return llvmir_prim_generic_dispatch_stats;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveGenericFlushCache", 26) == 0) {
+            return llvmir_prim_generic_flush_cache;
+        }
+        if (fn_len == 23 && memcmp(fn_p, "primitiveGenericResolve", 23) == 0) {
+            return llvmir_prim_generic_resolve;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveGenericResolveAll", 26) == 0) {
+            return llvmir_prim_generic_resolve_all;
+        }
+        return orig;
+    }
 #if !defined(__EMSCRIPTEN__) && defined(LLVM_IR_AOT)
     void (*live_override)(void) = llvmir_lookup_named_prim_override(mod_p, mod_len, fn_p, fn_len, orig);
     if (live_override != NULL) {

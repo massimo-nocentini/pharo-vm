@@ -416,6 +416,7 @@ if(LLVM_IR_INTERP)
                 "${LLVMIR_AOT_COMPILE_SCRIPT}"
                 ${_llvmir_wasm_aot_st_deps}
                 "${LLVMIR_ROOT}/src/runtime_bridge.inc"
+                "${LLVMIR_ROOT}/src/generic_dispatch.inc"
                 "${LLVMIR_ROOT}/include/spur64_types.h"
                 "${LLVMIR_ROOT}/include/simd_prims.h"
         COMMENT "LLVM-IR Wasm: preparing StackInterpreter bridge (${LLVMIR_INTERP_C})"
@@ -676,7 +677,7 @@ if(LLVM_IR_INTERP AND WASM_STOCK_INTERP)
 endif()
 set(VMSOURCEFILES ${PHARO_WASM_VM_PRIMITIVES} ${PHARO_WASM_LLVMIR_OBJ})
 if(LLVM_IR_INTERP)
-    set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY OBJECT_DEPENDS "${LLVMIR_INTERP_C};${LLVMIR_ROOT}/src/runtime_bridge.inc;${LLVMIR_ROOT}/include/spur64_types.h;${LLVMIR_ROOT}/include/simd_prims.h")
+    set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY OBJECT_DEPENDS "${LLVMIR_INTERP_C};${LLVMIR_ROOT}/src/runtime_bridge.inc;${LLVMIR_ROOT}/src/generic_dispatch.inc;${LLVMIR_ROOT}/include/spur64_types.h;${LLVMIR_ROOT}/include/simd_prims.h")
     if(LLVM_IR_AOT)
         set_property(SOURCE ${PHARO_WASM_VM_PRIMITIVES} APPEND PROPERTY COMPILE_DEFINITIONS LLVM_IR_AOT=1)
     endif()
