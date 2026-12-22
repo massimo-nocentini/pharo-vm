@@ -17,8 +17,8 @@ benchmark, VM and round:
 		adaptive  12 rounds of the promotion of the hot methods, each followed by a run
 
 Each benchmark runs 3 times to warm up, then the mode is set up, then it runs
-twice more, then BENCH_SAMPLES times (default 9) timed, each after a garbage
-collection.  Writes one line, tab-separated:
+twice more, then BENCH_SAMPLES times (default 9) timed with the microsecond
+clock, each after a garbage collection.  Writes one line, tab-separated:
 
 	RESULT <name> <mode> <samples in ms, comma-separated> <printString of the answer> <ms of set-up> <what the set-up says>
 

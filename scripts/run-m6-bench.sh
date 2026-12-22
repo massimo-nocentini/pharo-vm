@@ -22,6 +22,7 @@
 #     [--skip-kernels] \
 #     [--skip-edges] \
 #     [--stats] \
+#     [--keep-going] \
 #     [--json-out <report.json>] \
 #     [--markdown-out <report.md>] \
 #     [--timeout 600] \
@@ -146,6 +147,8 @@ Options:
   --skip-kernels                Skip 17 per-method isolated kernel benchmarks
   --skip-edges                  Skip 4 bailout/guard edge tests
   --stats                       Capture LLVMIR_AOT_STATS=1 / LLVMIR_JIT_STATS=1 per cell
+  --keep-going                  When the VM of a cell fails, run the other cells and report
+                                them without it; the exit status is still 1
   --json-out <path>             Write full JSON report to this path
   --markdown-out <path>         Write Markdown summary tables to this path
   --timeout <seconds>           Per-cell execution timeout in seconds (default: 600)
@@ -169,6 +172,7 @@ SKIP_APPS=0
 SKIP_KERNELS=0
 SKIP_EDGES=0
 WITH_STATS=0
+KEEP_GOING=0
 JSON_OUT=""
 MARKDOWN_OUT=""
 CELL_TIMEOUT="600"
@@ -229,6 +233,10 @@ while [ $# -gt 0 ]; do
       ;;
     --stats)
       WITH_STATS=1
+      shift
+      ;;
+    --keep-going)
+      KEEP_GOING=1
       shift
       ;;
     --json-out)
@@ -794,14 +802,19 @@ CORPUS_IMG_BASE="$(basename "$CORPUS_IMAGE_ABS")"
 CORPUS_IMG_STEM="${CORPUS_IMG_BASE%.image}"
 
 CORPUS_WORK="${WORK_DIR}/corpus_run"
+corpus_rc=0
 copy_image_bundle "$CORPUS_IMAGE_ABS" "$CORPUS_IMG_DIR" "$CORPUS_IMG_STEM" "$CORPUS_WORK" "$CORPUS_IMG_STEM"
 (
   cd "$CORPUS_WORK"
   run_with_timeout "$CELL_TIMEOUT" \
     "$CORPUS_VM_ABS" --headless "${CORPUS_WORK}/${CORPUS_IMG_STEM}.image" --no-default-preferences \
     eval "$(cat "${M6_DIR}/extract_corpus.st")" >/dev/null
-)
+) || corpus_rc=$?
 rm -rf "$CORPUS_WORK"
+if [ "$corpus_rc" -ne 0 ]; then
+  echo "ERROR: symbol corpus extraction with ${CORPUS_VM_ABS} failed (rc=${corpus_rc})" >&2
+  exit "$corpus_rc"
+fi
 
 if [ ! -f "$CORPUS_FILE" ]; then
   echo "ERROR: symbol corpus extraction did not create $CORPUS_FILE" >&2
@@ -809,6 +822,15 @@ if [ ! -f "$CORPUS_FILE" ]; then
 fi
 N_SYMS="$(awk 'NF > 0 { c++ } END { print c + 0 }' "$CORPUS_FILE")"
 echo "[corpus] extracted ${N_SYMS} real Pharo 15 symbols -> ${CORPUS_FILE}" >&2
+
+FAILED_CELLS=0
+: > "${WORK_DIR}/failed_cells.txt"
+# With --keep-going, notes that cell <idx> failed; without, ends the run
+cell_failed() {
+  [ "$KEEP_GOING" -eq 1 ] || exit 1
+  printf '%s\n' "$1" >> "${WORK_DIR}/failed_cells.txt"
+  FAILED_CELLS=$((FAILED_CELLS + 1))
+}
 
 while IFS=$'\t' read -r idx cell_name cell_vm cell_img is_wasm env_file; do
   [ -n "$cell_name" ] || continue
@@ -874,7 +896,9 @@ while IFS=$'\t' read -r idx cell_name cell_vm cell_img is_wasm env_file; do
     echo "" >&2
     echo "STDERR:" >&2
     tail -c 2000 "${M6_DIR}/cell_${idx}.err" >&2 || true
-    exit 1
+    echo "" >&2
+    cell_failed "$idx"
+    continue
   fi
 
   if [ "$WITH_STATS" -eq 1 ]; then
@@ -899,10 +923,23 @@ while IFS=$'\t' read -r idx cell_name cell_vm cell_img is_wasm env_file; do
     if [ "$stats_rc" -ne 0 ]; then
       echo "ERROR: Stats capture for cell '${cell_name}' failed (rc=${stats_rc})" >&2
       tail -c 2000 "${M6_DIR}/cell_${idx}_stats.err" >&2 || true
-      exit 1
+      echo "" >&2
+      cell_failed "$idx"
+      continue
     fi
   fi
 done < "${M6_DIR}/cells_manifest.tsv"
+
+if [ "$FAILED_CELLS" -gt 0 ]; then
+  # the report is about the other cells
+  awk -F '\t' 'NR == FNR { failed[$1] = 1; next } !($1 in failed)' \
+    "${WORK_DIR}/failed_cells.txt" "${M6_DIR}/cells_manifest.tsv" > "${WORK_DIR}/cells_left.tsv"
+  mv "${WORK_DIR}/cells_left.tsv" "${M6_DIR}/cells_manifest.tsv"
+  if ! grep -q '[^[:space:]]' "${M6_DIR}/cells_manifest.tsv"; then
+    echo "ERROR: every cell failed: no report" >&2
+    exit 1
+  fi
+fi
 
 cat > "${WORK_DIR}/finalize_m6.st" <<'SMALLTALK_FINALIZE_M6'
 [
@@ -959,4 +996,5 @@ if [ -f "${M6_DIR}/report.md" ]; then
   printf '\n'
 fi
 
+if [ "$fin_rc" -eq 0 ] && [ "$FAILED_CELLS" -gt 0 ]; then fin_rc=1; fi
 exit "$fin_rc"

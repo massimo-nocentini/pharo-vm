@@ -17,6 +17,8 @@
 #      round;
 #   4. checks that every VM and round gave the same results, and prints the
 #      table (plugins/LLVMOrcPlugin/bench/report.st).
+# VMs given with --vm are compared as they are: the report quotes what each one
+# says of itself (--version), and its settings are not checked.
 #
 # Usage:
 #   scripts/compare-cogit-hybrid.sh --work-dir <new dir> --image <Batteries image>
@@ -526,11 +528,35 @@ if [ -z "$BUILD_JOBS" ]; then
   if [ "$BUILD_JOBS" -gt 24 ]; then BUILD_JOBS=24; fi
 fi
 
-COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo 'no git commit')"
-if [ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no --ignore-submodules=all 2>/dev/null || true)" ]; then
-  COMMIT="$COMMIT with local changes"
-  say "the tree has local changes: they are built and compared too"
+# The commit of the repository at <dir>, and whether what is there differs from
+# it.  Untracked files count in the directories given, or everywhere.  A <dir>
+# without a repository of its own is not described by the one around it
+commit_of() { # <dir> [directories...]
+  local dir="$1" top changes
+  shift
+  top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "$top" ] || [ "$(cd "$top" && pwd -P)" != "$(cd "$dir" && pwd -P)" ] ||
+    ! git -C "$dir" rev-parse --verify -q HEAD >/dev/null; then
+    echo "unknown (no git repository)"
+    return 0
+  fi
+  changes="$(git -C "$dir" status --porcelain --untracked-files=no --ignore-submodules=all
+    git -C "$dir" ls-files --others --exclude-standard -- "$@")"
+  echo "$(git -C "$dir" rev-parse --short HEAD)${changes:+ with local changes}"
+}
+
+COMMIT="$(commit_of "$REPO_ROOT" smalltalksrc src include plugins cmake scripts extracted ffi)"
+if [ -n "$BUILD" ]; then
+  case "$COMMIT" in *' with local changes') say "the tree has local changes: they are built and compared too" ;; esac
 fi
+
+# What a VM that was not built here says of itself, in one line
+version_of() { # <executable>
+  local text
+  text="$(cd "$WORK/tmp" && run_with_timeout 20 "$1" --version </dev/null 2>/dev/null |
+    tr -d '\r`' | sed '/^[[:space:]]*$/d' | head -n 4 | paste -sd ' ' - || true)"
+  printf '%s\n' "${text:-no answer to --version}"
+}
 
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd -P)"
@@ -539,7 +565,11 @@ WORK="$(cd "$WORK" && pwd -P)"
 [ -z "$HOST_VM" ] || HOST_VM="$(abs_file "$HOST_VM")"
 [ -z "$HOST_IMAGE" ] || HOST_IMAGE="$(abs_file "$HOST_IMAGE")"
 [ -z "$DOWNLOADS" ] || DOWNLOADS="$(cd "$DOWNLOADS" && pwd)"
-[ ! -d "$LLVM_ST" ] || LLVM_ST="$(cd "$LLVM_ST" && pwd)"
+LLVM_ST_COMMIT=""
+if [ -d "$LLVM_ST" ]; then
+  LLVM_ST="$(cd "$LLVM_ST" && pwd)"
+  LLVM_ST_COMMIT="$(commit_of "$LLVM_ST")"
+fi
 mkdir -p "$WORK/logs" "$WORK/tmp" "$WORK/cache"
 # Nothing of these goes to /tmp or to the caches in the home directory
 export TMPDIR="$WORK/tmp"
@@ -605,6 +635,7 @@ settings_of() {
 }
 
 if [ -n "$BUILD" ]; then
+  if [ "$NEEDS_LLVM_ST" -eq 1 ]; then say "llvm.st: $LLVM_ST, commit $LLVM_ST_COMMIT"; fi
   say "commit $COMMIT, $("$CLANG" --version | sed -n 1p)"
   say "copying the VMMaker of $VMMAKER_DIR"
   mkdir -p "$WORK/vmmaker"
@@ -726,6 +757,8 @@ fi
 CELL_NAMES=()
 CELL_VMS=()
 CELL_MODES=()
+BUILT_HERE=0
+VM_ORIGINS=()
 add_cell() {
   CELL_NAMES+=("$1")
   CELL_VMS+=("$2")
@@ -733,6 +766,12 @@ add_cell() {
 }
 _i=0
 for _name in "${VM_NAMES[@]}"; do
+  if has_word "$BUILD" "$_name"; then
+    BUILT_HERE=$((BUILT_HERE + 1))
+    VM_ORIGINS+=("built here, commit $COMMIT")
+  else
+    VM_ORIGINS+=("not built here, settings not checked; it says: $(version_of "${VM_PATHS[$_i]}")")
+  fi
   if [ "$_name" = "$BASELINE" ]; then add_cell "$_name" "${VM_PATHS[$_i]}" none; BASELINE_VM="${VM_PATHS[$_i]}"; fi
   _i=$((_i + 1))
 done
@@ -864,26 +903,46 @@ if [ "${#SKIP[@]}" -lt 3 ]; then
     say "run-m6-bench.sh, round $_round of $ROUNDS..."
     logged "run-m6-bench.sh, round $_round," "$WORK/logs/m6-r$_round.log" \
       ${PIN[@]+"${PIN[@]}"} bash "$SCRIPT_DIR/run-m6-bench.sh" "${CELL_ARGS[@]}" ${SKIP[@]+"${SKIP[@]}"} \
-      --corpus-vm "$BASELINE_VM" --corpus-image "$IMAGE" \
+      --keep-going --corpus-vm "$BASELINE_VM" --corpus-image "$IMAGE" \
       --iterations "$ITERATIONS" --warmup "$WARMUP" --timeout "$RUN_TIMEOUT" \
       --llvm-st "$LLVM_ST" ${HOST_ARGS[@]+"${HOST_ARGS[@]}"} \
       --json-out "$RUNS/apps/r$_round.json" --markdown-out "$RUNS/apps/r$_round.md" </dev/null &
     PIDS+=("$!")
-    # the report says what is missing or different
-    wait_all || true
+    # the report says what is missing or different, and this which VM failed
+    wait_all || { grep -E '^(ERROR|M6 [A-Z]+ ERROR|METACELLO LOAD ERROR): ' "$WORK/logs/m6-r$_round.log" || true; } |
+      while IFS= read -r _line; do
+        _line="${_line#ERROR: }"
+        echo "run-m6-bench.sh, round $_round: ${_line%:} ($WORK/logs/m6-r$_round.log)"
+      done >>"$RUNS/failures"
   done
 fi
 
 # ---------------------------------------------------------------- the table
 
 {
-  echo "### $BASELINE and the hybrid LLVM VM, commit $COMMIT"
+  # the commit of this tree is that of the VMs built here only
+  case "$BUILT_HERE" in
+    0) echo "### $BASELINE and the hybrid LLVM VM, not built here" ;;
+    "${#VM_NAMES[@]}") echo "### $BASELINE and the hybrid LLVM VM, commit $COMMIT" ;;
+    *) echo "### $BASELINE and the hybrid LLVM VM, commit $COMMIT ($BUILD) and VMs not built here" ;;
+  esac
   echo
   echo "- $(date '+%Y-%m-%d'), $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | sed -n 1p || true) $(uname -sm)"
   if [ -n "$BUILD" ]; then
-    echo "- built: $BUILD, all with $("$CLANG" --version | sed -n 1p) and the same features"
+    echo "- built here: $BUILD, all with $("$CLANG" --version | sed -n 1p) and the same features"
+  fi
+  if [ "$NEEDS_LLVM_ST" -eq 1 ]; then
+    _what=""
+    if [ "$BUILT_HERE" -gt 0 ] && [ "$BUILD" != cog ]; then _what="the AOT code of the hybrids built here"; fi
+    if [ "${#SKIP[@]}" -lt 3 ]; then _what="${_what:+$_what and }the workloads of run-m6-bench.sh"; fi
+    echo "- llvm.st: \`$LLVM_ST\`, commit $LLVM_ST_COMMIT, for $_what"
   fi
   echo "- image: \`$IMAGE\`"
+  _i=0
+  for _name in "${VM_NAMES[@]}"; do
+    echo "- VM $_name: ${VM_ORIGINS[$_i]}"
+    _i=$((_i + 1))
+  done
   while IFS="$(printf '\t')" read -r _name _vm _mode; do
     echo "- $_name: \`$_vm\`, ORC mode $_mode"
   done <"$RUNS/cells.tsv"

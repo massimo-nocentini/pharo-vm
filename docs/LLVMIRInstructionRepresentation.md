@@ -608,9 +608,10 @@ scripts/compare-cogit-hybrid.sh --work-dir /somewhere/new --image Pharo15-batter
 ```
 
 - Everything is written to `--work-dir`; the source tree and the image are only read. `--build cog,hyb,hybbat` adds a hybrid with the AOT profile of the Batteries image (`scripts/export-batteries-aot-profile.sh`).
-- `--vm cog=<pharo> --vm hyb=<pharo>` compares VMs that exist (those of an earlier `--work-dir`, or of another commit) and builds nothing. `--parts micro,apps,kernels,edges` and `--orc-modes none,shipped,idle,kernel,adaptive` choose what runs; `--help` has the rest.
+- `--vm cog=<pharo> --vm hyb=<pharo>` compares VMs that exist (those of an earlier `--work-dir`, or of another commit) and builds nothing. The title of the report names this tree's commit only when VMs were built from it; a VM given with `--vm` is marked `not built here`, with its own version string (`--version`), because its commit, compiler and features are not checked. The header also names the llvm.st directory that was used, its commit and whether it has local changes. `--parts micro,apps,kernels,edges` and `--orc-modes none,shipped,idle,kernel,adaptive` choose what runs; `--help` has the rest.
 - The rounds (`--rounds`, 4) run the VMs in alternating order, each run in a new process on a copy of the image, pinned with `taskset` where there is one. `~` marks a ratio whose difference is within the spread of the rounds: one process may be some 20 % faster than the next on a benchmark as small as `fib32`, so a difference seen in one round only means little.
-- It needs a VMMaker image with its VM (`--vmmaker-dir`), CMake, and an LLVM with its CMake package for the LLVMOrcPlugin (`scripts/fetch-llvm.sh --with-orc`), and lists whatever is missing before it starts. It exits with 1 when a run failed (a crash while it quits included) or two results differ.
+- It needs a VMMaker image with its VM (`--vmmaker-dir`), CMake, and an LLVM with its CMake package for the LLVMOrcPlugin (`scripts/fetch-llvm.sh --with-orc`), and lists whatever is missing before it starts. It exits with 1 when a run failed (a crash while it quits included) or two results differ. A VM that fails in the applications loses only its own numbers of that round and is named among the problems under the table (`run-m6-bench.sh --keep-going`).
+- Every benchmark is timed with the microsecond clock (`Time microsecondClockValue`).
 
 ### Platform Status & Known Limitations
 
