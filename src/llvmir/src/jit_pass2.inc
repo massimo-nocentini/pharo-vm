@@ -5281,6 +5281,30 @@ llvmir_jit_select_prim_stub(Oop callee_m, sqIntptr_t pf, uint32_t rtag, uint32_t
     return NULL;
 }
 
+/* The special selectors #at: and #at:put: have no PIC. When a class whose method is
+ * primitiveIntegerAt[Put] on 32-bit elements enters the megamorphic cache, publish it in the hot
+ * state: send_at[_put]_cold_s1 then handles it inline. Invalidated with the other fast classes. */
+static void
+llvmir_jit_learn_int32_class(LLVMIRHotState *st, Oop sel, uint32_t rtag, void *target, Oop callee_m, uint32_t set_ix)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    int is_put = (target == (void *)&llvmir_jit_prim_int_at_put);
+    if (!is_put && target != (void *)&llvmir_jit_prim_int_at) return;
+    if (llvmir_oop_in_newspace(callee_m)) return;
+    Oop spls = st->specialSelectorsOop;
+    if (spls == 0 || !OOP_IS_PTR(spls)) return;
+    if (sel != *(Oop *)((char *)(uintptr_t)spls + 8U + (is_put ? 17U : 16U) * 16U)) return;
+    g_jit_i32_mega_set[is_put] = set_ix;
+    if (is_put) {
+        g_jit_fc_i32_ap = LLVMIR_INT32_CLASS_MATCH(rtag);
+        st->int32AtPutMatch = g_jit_fc_i32_ap;
+    } else {
+        g_jit_fc_i32_at = LLVMIR_INT32_CLASS_MATCH(rtag);
+        st->int32AtMatch = g_jit_fc_i32_at;
+    }
+    g_hot_state_gen++;
+}
+
 /* RSB-preserving L1 megamorphic cache fill helper called from llvmir_jit_mega_send_{0,1,2}.
  * Probes methodCache WITHOUT triggering GC, compilation, or arena flush.
  * On hit: installs into g_jit_mega_cache, stores callee_m in st->jitScratch1, returns target_entry.
@@ -5364,6 +5388,7 @@ llvmir_rt_jit_mega_fill(LLVMIRHotState *st, Oop sel, uint64_t ctag64, uint32_t n
         g_jit_has_newspace_refs = 1U;
     }
     llvmir_jit_mark_seen(callee_m);
+    llvmir_jit_learn_int32_class(st, sel, rtag, target, callee_m, set_ix);
     st->jitScratch1 = (void *)(uintptr_t)callee_m;
     return target;
 }

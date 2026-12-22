@@ -263,7 +263,7 @@ typedef struct LLVMIRHotState {
     uint32_t  aotFastFlags;         /* 280: verified AOT fast-path bitmask (cleared on epoch bump) */
     uint32_t  assocClassIdx;        /* 284: verified Association classIndex (0xFFFFFFFF if invalid) */
     uint32_t  cleanClosureClassIdx; /* 288: verified CleanBlockClosure classIndex (0 if none/invalid) */
-    uint32_t  padCleanClosure;      /* 292 */
+    uint32_t  int32AtMatch;         /* 292: IntegerArray-like #at: header match (see LLVMIR_INT32_CLASS_MATCH), 0xFFFFFFFF if invalid */
 #ifdef LLVM_IR_JIT
     /* Pass 2 Copy-and-Patch Baseline JIT runtime pointers & scratch */
     LLVMIRRetMapEntry  *retMap;         /* 296 */
@@ -285,7 +285,7 @@ typedef struct LLVMIRHotState {
     uint32_t            byteSymbolEqClassIdx;   /* 392: verified ByteSymbol>>= classTag (0xFFFFFFFF if invalid) */
     uint32_t            byteArraySizeClassIdx;  /* 396: verified ByteArray>>size classTag (0xFFFFFFFF if invalid) */
     uint32_t            charEqIsIdent;          /* 400: 1 if Character>>= verified as prim 110 */
-    uint32_t            padFastCls;             /* 404 */
+    uint32_t            int32AtPutMatch;        /* 404: same for #at:put: */
     void               *jitMegaCache;           /* 408: 4096-entry x 32B unified megamorphic send cache */
 #endif
 #ifdef LLVM_IR_AOT

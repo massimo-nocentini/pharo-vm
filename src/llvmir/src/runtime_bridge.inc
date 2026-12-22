@@ -178,6 +178,8 @@ LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtClassIdx), 368);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, arrayAtPutClassIdx), 372);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteStringAtPutClassIdx), 376);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArrayAtPutClassIdx), 380);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, int32AtMatch), 292);
+LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, int32AtPutMatch), 404);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, eqIdentClasses), 384);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteSymbolEqClassIdx), 392);
 LLVMIR_CHECK_IS(offsetof(LLVMIRHotState, byteArraySizeClassIdx), 396);
@@ -1569,6 +1571,14 @@ static uint32_t           g_jit_fc_arr_ap  = 0xFFFFFFFFU;
 static uint32_t           g_jit_fc_bstr_ap = 0xFFFFFFFFU;
 static uint32_t           g_jit_fc_barr_ap = 0xFFFFFFFFU;
 static uint32_t           g_jit_fc_bsym_eq = 0xFFFFFFFFU;
+/* Class whose #at: / #at:put: is primitiveIntegerAt / primitiveIntegerAtPut on 32-bit elements
+ * (IntegerArray). Its classIndex is not fixed, so it is learned from the methodCache entry when
+ * the megamorphic cache is filled. The value is compared with the header masked by format (odd bit
+ * dropped), classIndex and, for #at:put:, the immutable bit. */
+#define LLVMIR_INT32_CLASS_MATCH(ci) ((10U << SPUR_FORMAT_SHIFT) | (ci))
+static uint32_t           g_jit_fc_i32_at  = 0xFFFFFFFFU;
+static uint32_t           g_jit_fc_i32_ap  = 0xFFFFFFFFU;
+static uint32_t           g_jit_i32_mega_set[2]; /* mega cache sets to refill after an invalidation */
 static uint32_t           g_jit_fc_barr_sz = 0xFFFFFFFFU;
 static uint32_t           g_jit_fc_char_eq = 0U;
 static uint32_t           g_jit_fc_char_ne_ok = 0U;
@@ -1583,6 +1593,15 @@ llvmir_jit_invalidate_fast_classes(void)
     g_jit_fc_bstr_ap = 0xFFFFFFFFU;
     g_jit_fc_barr_ap = 0xFFFFFFFFU;
     g_jit_fc_bsym_eq = 0xFFFFFFFFU;
+    /* Drop the mega cache set as well: the next send refills it and learns the class again. */
+    if (g_jit_fc_i32_at != 0xFFFFFFFFU) {
+        memset(&g_jit_mega_cache[g_jit_i32_mega_set[0] * 2U], 0, 2U * sizeof(LLVMIRMegaEntry));
+        g_jit_fc_i32_at = 0xFFFFFFFFU;
+    }
+    if (g_jit_fc_i32_ap != 0xFFFFFFFFU) {
+        memset(&g_jit_mega_cache[g_jit_i32_mega_set[1] * 2U], 0, 2U * sizeof(LLVMIRMegaEntry));
+        g_jit_fc_i32_ap = 0xFFFFFFFFU;
+    }
     g_jit_fc_barr_sz = 0xFFFFFFFFU;
     g_jit_fc_char_eq = 0U;
     g_jit_fc_char_ne_ok = 0U;
@@ -3030,6 +3049,8 @@ llvmir_fill_hot_state_full(LLVMIRHotState *st)
     st->arrayAtPutClassIdx     = g_jit_fc_arr_ap;
     st->byteStringAtPutClassIdx = g_jit_fc_bstr_ap;
     st->byteArrayAtPutClassIdx = g_jit_fc_barr_ap;
+    st->int32AtMatch           = g_jit_fc_i32_at;
+    st->int32AtPutMatch        = g_jit_fc_i32_ap;
     st->eqIdentClasses         = g_jit_eq_ident_cls;
     st->byteSymbolEqClassIdx   = g_jit_fc_bsym_eq;
     st->byteArraySizeClassIdx  = g_jit_fc_barr_sz;
@@ -3096,6 +3117,8 @@ llvmir_sync_hot_state_slow(LLVMIRHotState *st)
         st->arrayAtPutClassIdx      = g_jit_fc_arr_ap;
         st->byteStringAtPutClassIdx = g_jit_fc_bstr_ap;
         st->byteArrayAtPutClassIdx  = g_jit_fc_barr_ap;
+        st->int32AtMatch            = g_jit_fc_i32_at;
+        st->int32AtPutMatch         = g_jit_fc_i32_ap;
         st->byteSymbolEqClassIdx    = g_jit_fc_bsym_eq;
         st->byteArraySizeClassIdx   = g_jit_fc_barr_sz;
         st->charEqIsIdent           = g_jit_fc_char_eq;
@@ -3151,6 +3174,8 @@ llvmir_sync_hot_state_fast(LLVMIRHotState *st)
         assert(st->arrayAtPutClassIdx == g_jit_fc_arr_ap);
         assert(st->byteStringAtPutClassIdx == g_jit_fc_bstr_ap);
         assert(st->byteArrayAtPutClassIdx == g_jit_fc_barr_ap);
+        assert(st->int32AtMatch == g_jit_fc_i32_at);
+        assert(st->int32AtPutMatch == g_jit_fc_i32_ap);
         assert(st->byteSymbolEqClassIdx == g_jit_fc_bsym_eq);
         assert(st->byteArraySizeClassIdx == g_jit_fc_barr_sz);
         assert(st->charEqIsIdent == g_jit_fc_char_eq);
