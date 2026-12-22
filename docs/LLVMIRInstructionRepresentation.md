@@ -598,6 +598,20 @@ Following Phase 8, three stabilization and performance stages brought the unifie
   - **Build-Time PGO (`scripts/generate-llvmir-pgo.sh`)**: updated with `--aot-profile`, `--vm`, `--vmmaker-image`, `--allow-skip`, and isolated temporary image staging for CI Hybrid JIT+AOT builds (auto-activated in `.github/workflows/build.yml` when version-matched `llvm-profdata` is present in the LLVM bundle).
   - **Static Throughput Analysis (`scripts/check-llvm-mca.sh`)**: pure Bash+`awk` driver running `llvm-mca -bottleneck-analysis` over `--build-dir` (Pass 1 handlers, Pass 2 stencils, Pass 3 AOT loops, and Stage 3 SIMD kernels), `.s`, `.ll`/`.bc`, or `.o` inputs with `--mcpu`, `--func`, `--detail`, and optional `--min-ipc` regression gating.
 
+### Comparing with Cogit at the Current Commit (`scripts/compare-cogit-hybrid.sh`)
+
+One command generates the C sources from this tree's `smalltalksrc`, builds Cogit (`cog`) and the hybrid (`hyb`) with one clang and one set of `FEATURE_*` options, runs the 12 microbenchmarks of `plugins/LLVMOrcPlugin/bench/run-bench.st` and the four applications of `scripts/run-m6-bench.sh`, and prints one Markdown table: medians, interquartile ranges, ratios to Cogit, and whether every VM and round gave the same results.
+
+```sh
+scripts/compare-cogit-hybrid.sh --work-dir /somewhere/new --image Pharo15-batteries.image \
+  --llvm-prefix "$HOME/.local/opt/llvm" [--build cog,hyb,hybbat] [--vmmaker-dir <dir>]
+```
+
+- Everything is written to `--work-dir`; the source tree and the image are only read. `--build cog,hyb,hybbat` adds a hybrid with the AOT profile of the Batteries image (`scripts/export-batteries-aot-profile.sh`).
+- `--vm cog=<pharo> --vm hyb=<pharo>` compares VMs that exist (those of an earlier `--work-dir`, or of another commit) and builds nothing. `--parts micro,apps,kernels,edges` and `--orc-modes none,shipped,idle,kernel,adaptive` choose what runs; `--help` has the rest.
+- The rounds (`--rounds`, 4) run the VMs in alternating order, each run in a new process on a copy of the image, pinned with `taskset` where there is one. `~` marks a ratio whose difference is within the spread of the rounds: one process may be some 20 % faster than the next on a benchmark as small as `fib32`, so a difference seen in one round only means little.
+- It needs a VMMaker image with its VM (`--vmmaker-dir`), CMake, and an LLVM with its CMake package for the LLVMOrcPlugin (`scripts/fetch-llvm.sh --with-orc`), and lists whatever is missing before it starts. It exits with 1 when a run failed (a crash while it quits included) or two results differ.
+
 ### Platform Status & Known Limitations
 
 | Platform / Target | Status | Notes |
