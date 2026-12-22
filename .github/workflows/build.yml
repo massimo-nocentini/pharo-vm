@@ -1288,7 +1288,8 @@ jobs:
               | engine cls method res |
               engine := LLVMOrcEngine default.
               engine isAvailable ifFalse: [ self error: 'LLVMOrcEngine not available with sidecar' ].
-              engine isEnabled ifFalse: [ self error: 'LLVMOrcEngine did not auto-enable on resume' ].
+              engine isEnabled ifTrue: [ self error: 'LLVMOrcEngine started by itself' ].
+              engine installedMethods isEmpty ifFalse: [ self error: 'LLVMOrcEngine compiled methods by itself' ].
               cls := (Object << #LLVMOrcSidecarSmokeTmp slots: #(); package: 'LLVM-Orc-Tests-Temp') install.
               [
                 cls compile: 'sumTo: n | s | s := 0. 1 to: n do: [ :i | s := s + i ]. ^ s'.
@@ -1298,10 +1299,23 @@ jobs:
                 res = 5050 ifFalse: [ self error: 'unexpected ORC result: ' , res asString ].
                 engine retireMethod: method.
               ] ensure: [ cls removeFromSystem ].
-              Stdio stdout nextPutAll: 'ORC live auto-enable + compile+exec ok'; lf; flush.
+              Stdio stdout nextPutAll: 'ORC off at start, compile+exec by hand ok'; lf; flush.
               nil
             " | tee "$RUNNER_TEMP/orc-smoke.txt"
-            grep -qxF 'ORC live auto-enable + compile+exec ok' "$RUNNER_TEMP/orc-smoke.txt"
+            grep -qxF 'ORC off at start, compile+exec by hand ok' "$RUNNER_TEMP/orc-smoke.txt"
+            PHARO_LLVM_ORC_IDLE=1 "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
+              | engine deadline |
+              engine := LLVMOrcEngine default.
+              engine isEnabled ifFalse: [ self error: 'PHARO_LLVM_ORC_IDLE=1 did not enable LLVMOrcEngine' ].
+              engine isAutoCompileOnIdleEnabled ifFalse: [ self error: 'PHARO_LLVM_ORC_IDLE=1 did not start the idle worker' ].
+              deadline := Time millisecondClockValue + 180000.
+              [ engine installedMethods isEmpty and: [ Time millisecondClockValue < deadline ] ] whileTrue: [
+                (Delay forMilliseconds: 50) wait ].
+              engine installedMethods isEmpty ifTrue: [ self error: 'the idle worker compiled no <llvmAot> method' ].
+              Stdio stdout nextPutAll: 'ORC opt-in ok'; lf; flush.
+              nil
+            " | tee "$RUNNER_TEMP/orc-optin.txt"
+            grep -qxF 'ORC opt-in ok' "$RUNNER_TEMP/orc-optin.txt"
             PHARO_LLVM_ORC=0 "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
               | engine |
               engine := LLVMOrcEngine default.
@@ -1956,7 +1970,8 @@ jobs:
               | engine cls method res |
               engine := LLVMOrcEngine default.
               engine isAvailable ifFalse: [ self error: 'LLVMOrcEngine not available with sidecar' ].
-              engine isEnabled ifFalse: [ self error: 'LLVMOrcEngine did not auto-enable on resume' ].
+              engine isEnabled ifTrue: [ self error: 'LLVMOrcEngine started by itself' ].
+              engine installedMethods isEmpty ifFalse: [ self error: 'LLVMOrcEngine compiled methods by itself' ].
               cls := (Object << #LLVMOrcSidecarSmokeTmp slots: #(); package: 'LLVM-Orc-Tests-Temp') install.
               [
                 cls compile: 'sumTo: n | s | s := 0. 1 to: n do: [ :i | s := s + i ]. ^ s'.
@@ -1966,10 +1981,23 @@ jobs:
                 res = 5050 ifFalse: [ self error: 'unexpected ORC result: ' , res asString ].
                 engine retireMethod: method.
               ] ensure: [ cls removeFromSystem ].
-              Stdio stdout nextPutAll: 'ORC live auto-enable + compile+exec ok'; lf; flush.
+              Stdio stdout nextPutAll: 'ORC off at start, compile+exec by hand ok'; lf; flush.
               nil
             " | tee "$RUNNER_TEMP/orc-smoke.txt"
-            grep -qxF 'ORC live auto-enable + compile+exec ok' "$RUNNER_TEMP/orc-smoke.txt"
+            grep -qxF 'ORC off at start, compile+exec by hand ok' "$RUNNER_TEMP/orc-smoke.txt"
+            PHARO_LLVM_ORC_IDLE=1 "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
+              | engine deadline |
+              engine := LLVMOrcEngine default.
+              engine isEnabled ifFalse: [ self error: 'PHARO_LLVM_ORC_IDLE=1 did not enable LLVMOrcEngine' ].
+              engine isAutoCompileOnIdleEnabled ifFalse: [ self error: 'PHARO_LLVM_ORC_IDLE=1 did not start the idle worker' ].
+              deadline := Time millisecondClockValue + 180000.
+              [ engine installedMethods isEmpty and: [ Time millisecondClockValue < deadline ] ] whileTrue: [
+                (Delay forMilliseconds: 50) wait ].
+              engine installedMethods isEmpty ifTrue: [ self error: 'the idle worker compiled no <llvmAot> method' ].
+              Stdio stdout nextPutAll: 'ORC opt-in ok'; lf; flush.
+              nil
+            " | tee "$RUNNER_TEMP/orc-optin.txt"
+            grep -qxF 'ORC opt-in ok' "$RUNNER_TEMP/orc-optin.txt"
             PHARO_LLVM_ORC=0 "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
               | engine |
               engine := LLVMOrcEngine default.

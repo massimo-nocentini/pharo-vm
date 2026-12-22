@@ -209,7 +209,7 @@ line value: 'Batteries: installed PharoBatteries-Welcome' ]
 	on: Error
 	do: [ :error | fail value: 'PharoBatteries-Welcome: ' , error class name , ': ' , (error messageText ifNil: [ '' ]) asString ].
 
-"LLVM co-bootstrap: verify LLVMCompiler is installed, deterministically recompile annotated methods, and configure LLVMOrcEngine resume defaults (inert on stock/Wasm/zero-LLVM VMs; auto-activates on LLVMOrcPlugin-enabled VMs)"
+"LLVM co-bootstrap: verify LLVMCompiler is installed, deterministically recompile annotated methods, and configure LLVMOrcEngine (inert on stock/Wasm/zero-LLVM VMs; on LLVMOrcPlugin-enabled VMs it does not start by itself: enableAutoStartOnResume or PHARO_LLVM_ORC_IDLE=1 opt in)"
 [
 	| llvm orc summary |
 	llvm := Smalltalk globals at: #LLVMCompiler ifAbsent: [ fail value: 'LLVMCompiler is not loaded' ].
@@ -223,8 +223,8 @@ line value: 'Batteries: installed PharoBatteries-Welcome' ]
 		, ' tailRecursive=' , (summary at: #tailRecursiveMethodCount) printString.
 	orc := Smalltalk globals at: #LLVMOrcEngine ifAbsent: [ fail value: 'LLVMOrcEngine is not loaded' ].
 	orc default configureCoBootstrappedDefaults.
-	orc default isAutoStartOnResumeEnabled
-		ifFalse: [ fail value: 'LLVMOrcEngine default isAutoStartOnResumeEnabled is false after configureCoBootstrappedDefaults' ].
+	(orc default isAutoStartOnResumeEnabled or: [ orc default isAutoStartIdleOnResumeEnabled ])
+		ifTrue: [ fail value: 'LLVMOrcEngine default starts by itself after configureCoBootstrappedDefaults' ].
 	line value: 'Batteries: LLVMOrcEngine autoStartOnResume=' , orc default isAutoStartOnResumeEnabled printString
 		, ' autoStartIdleOnResume=' , orc default isAutoStartIdleOnResumeEnabled printString ]
 	on: Error

@@ -299,19 +299,24 @@ UITheme current class name = #ModernAdwaitaLightTheme
 (Smalltalk globals at: #LLVMOrcEngine ifAbsent: [ nil ])
 	ifNil: [ problems add: 'no class LLVMOrcEngine' ]
 	ifNotNil: [ :orcClass |
-		| orc report orcEnvDisabled |
+		| orc report orcEnvDisabled orcEnvEnabled |
 		orc := orcClass default.
-		orc isAutoStartOnResumeEnabled ifFalse: [
-			problems add: 'LLVMOrcEngine default isAutoStartOnResumeEnabled is false' ].
-		orc isAutoStartIdleOnResumeEnabled ifFalse: [
-			problems add: 'LLVMOrcEngine default isAutoStartIdleOnResumeEnabled is false' ].
+		orc isAutoStartOnResumeEnabled ifTrue: [
+			problems add: 'LLVMOrcEngine default isAutoStartOnResumeEnabled is true' ].
+		orc isAutoStartIdleOnResumeEnabled ifTrue: [
+			problems add: 'LLVMOrcEngine default isAutoStartIdleOnResumeEnabled is true' ].
 		report := orc statusReport.
 		(report isString and: [ report notEmpty ]) ifFalse: [
 			problems add: 'LLVMOrcEngine default statusReport did not answer a non-empty String' ].
 		orcEnvDisabled := #( '0' 'false' 'off' 'no' ) includes: (environment at: 'PHARO_LLVM_ORC' ifAbsent: [ '' ]) trimBoth asLowercase.
-		(orc isAvailable and: [ orcEnvDisabled not ]) ifTrue: [
-			orc isEnabled ifFalse: [
-				problems add: 'LLVMOrcEngine default isAvailable is true but isEnabled is false on startup' ] ] ].
+		"(the plugin starts only when the environment asks for it)"
+		orcEnvEnabled := (environment at: 'PHARO_LLVM_ORC' ifAbsent: [ '' ]) = '1' or: [
+			orcEnvDisabled not and: [ (environment at: 'PHARO_LLVM_ORC_IDLE' ifAbsent: [ '' ]) = '1' ] ].
+		orc isAvailable ifTrue: [
+			orc isEnabled = orcEnvEnabled ifFalse: [
+				problems add: 'LLVMOrcEngine default isEnabled is ' , orc isEnabled printString , ' on startup' ].
+			(orcEnvEnabled or: [ orc installedMethods isEmpty ]) ifFalse: [
+				problems add: 'LLVMOrcEngine default has ' , orc installedMethods size printString , ' compiled methods on startup' ] ] ].
 
 "3. the tests"
 suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Tests' 'VM-Plugins-Primitives-Overrides-Tests' 'SimdCSV-Tests' 'PCRE2-Tests' 'SQLite-Tests' 'TreeSitter-Tests'

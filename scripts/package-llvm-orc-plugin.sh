@@ -249,18 +249,26 @@ compilation directly from Smalltalk via \`llvm.st\` (\`LLVMOrcEngine\`).
 
 ## Activation & Runtime Control
 
-On Batteries images (which ship \`llvm.st\` preinstalled), \`LLVMOrcEngine\`
-detects \`$plugin_base\` automatically on image startup, activates live Tier-3
-compilation, and in interactive sessions schedules background idle tier-up of
-\`<llvmAot>\` methods:
+Batteries images ship \`llvm.st\` preinstalled. \`LLVMOrcEngine\` finds
+\`$plugin_base\`, but nothing is compiled until you ask for it:
 
 \`\`\`smalltalk
 LLVMOrcEngine default isAvailable.   "=> true"
-LLVMOrcEngine default isEnabled.     "=> true"
+LLVMOrcEngine default isEnabled.     "=> false"
+LLVMOrcEngine default compileAndInstall: Integer >> #benchFib.   "enables the plugin"
 LLVMOrcEngine default statusReport.
 \`\`\`
 
-To disable automatic activation while keeping the sidecar installed, set
+To enable the plugin whenever the image opens and, in interactive sessions,
+compile the \`<llvmAot>\` methods in the background, evaluate this and save the
+image (\`disableAutoStartOnResume\` undoes it):
+
+\`\`\`smalltalk
+LLVMOrcEngine default enableAutoStartOnResumeWithIdle: true.
+\`\`\`
+
+\`PHARO_LLVM_ORC_IDLE=1\` in the environment does the same for one session.
+To keep the plugin off whatever the image asks for, set
 \`PHARO_LLVM_ORC\` to \`0\`, \`false\`, \`off\`, or \`no\` in the environment before
 launching Pharo:
 

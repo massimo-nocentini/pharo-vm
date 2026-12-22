@@ -74,7 +74,7 @@ TSLanguage smalltalk parse: 'add: a to: b ^ a + b' namedOnly: true.
 
 - **SimdJSONPlugin**, **SimdUTFPlugin**, **SimdCSVPlugin**, **CMarkPlugin**, **PCRE2Plugin**, **SQLitePlugin**, **TreeSitterPlugin**, **ZstdPlugin**, **AsyncJobsPlugin**, **TimSortPlugin** and **UtilsPlugin**, behind the projects above
 - **CairoPlugin**: Athens' calls of cairo as primitives (its image side is opt-in)
-- **LLVMOrcPlugin** (optional sidecar plugin): embedded LLVM 23 ORC JIT for live Tier-3 compilation of Smalltalk methods (`LLVMOrcEngine`, auto-activated on startup when present, inert on stock and WebAssembly VMs)
+- **LLVMOrcPlugin** (optional sidecar plugin): embedded LLVM 23 ORC JIT for live Tier-3 compilation of Smalltalk methods (`LLVMOrcEngine default compileAndInstall: aMethod`; it does not start by itself, `LLVMOrcEngine default enableAutoStartOnResumeWithIdle: true` opts in; inert on stock and WebAssembly VMs)
 - **WebDisplayPlugin**, **WebHostPlugin**, **WebFetchPlugin** and **WebSocketPlugin**, for the browser
 
 ### Bundled libraries
