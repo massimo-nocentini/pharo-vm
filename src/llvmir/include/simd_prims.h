@@ -74,6 +74,67 @@ void     llvmir_simd_gemm_f64(double *c, const double *a, const double *b,
                               double alpha, double beta,
                               int32_t trans_a, int32_t trans_b);
 
+/* BitBltPlugin ARGB32 kernels (solid fill, Rule 3 copy, Rule 34 premultiplied alpha-blend) */
+void     llvmir_simd_bitblt_fill_u32(uint32_t *dst, int64_t dst_pitch,
+                                     uint32_t fill_word, int64_t w, int64_t h);
+void     llvmir_simd_bitblt_copy_u32(uint32_t *dst, int64_t dst_pitch,
+                                     const uint32_t *src, int64_t src_pitch,
+                                     int64_t w, int64_t h,
+                                     int32_t v_dir, int32_t h_dir);
+void     llvmir_simd_bitblt_blend34_u32(uint32_t *dst, int64_t dst_pitch,
+                                        const uint32_t *src, int64_t src_pitch,
+                                        int64_t w, int64_t h);
+
+/* Matrix2x3Plugin 2D affine point/rectangle/compose kernels */
+void     llvmir_simd_m23_transform_point(double *out_xy, const float *m,
+                                         double x, double y);
+void     llvmir_simd_m23_transform_rect(double *out_minmax4, const float *m,
+                                        double ox, double oy, double cx, double cy);
+void     llvmir_simd_m23_compose(float *dst, const float *m1, const float *m2);
+
+/* LargeIntegers 32-bit limb kernels */
+int32_t  llvmir_simd_li_cmp_u32(const uint32_t *a, const uint32_t *b, int64_t n);
+uint32_t llvmir_simd_li_add_u32(uint32_t *out,
+                                const uint32_t *short_p, int64_t short_len,
+                                const uint32_t *long_p, int64_t long_len);
+uint32_t llvmir_simd_li_sub_u32(uint32_t *out,
+                                const uint32_t *small_p, int64_t small_len,
+                                const uint32_t *large_p, int64_t large_len);
+void     llvmir_simd_li_mul_u32(uint32_t *out,
+                                const uint32_t *short_p, int64_t short_len,
+                                const uint32_t *long_p, int64_t long_len);
+void     llvmir_simd_li_bitand_u32(uint32_t *out,
+                                   const uint32_t *short_p, int64_t short_len,
+                                   const uint32_t *long_p);
+void     llvmir_simd_li_bitor_u32(uint32_t *out,
+                                  const uint32_t *short_p, int64_t short_len,
+                                  const uint32_t *long_p, int64_t long_len);
+void     llvmir_simd_li_bitxor_u32(uint32_t *out,
+                                   const uint32_t *short_p, int64_t short_len,
+                                   const uint32_t *long_p, int64_t long_len);
+
+/* Bulk WordArray (u32), IntegerArray (i32) & Float64Array (f64) kernels (SimdBulkVM) */
+int64_t  llvmir_simd_u32_sum(const uint32_t *a, int64_t n);
+uint32_t llvmir_simd_u32_min(const uint32_t *a, int64_t n);
+uint32_t llvmir_simd_u32_max(const uint32_t *a, int64_t n);
+void     llvmir_simd_u32_axpy(uint32_t *y, const uint32_t *x, uint32_t alpha, int64_t n);
+void     llvmir_simd_u32_bitand(uint32_t *dst, const uint32_t *src, int64_t n);
+void     llvmir_simd_u32_bitor(uint32_t *dst, const uint32_t *src, int64_t n);
+void     llvmir_simd_u32_bitxor(uint32_t *dst, const uint32_t *src, int64_t n);
+int64_t  llvmir_simd_u32_ctpop(const uint32_t *a, int64_t n);
+uint32_t llvmir_simd_u32_hash(const uint32_t *a, int64_t n);
+
+int64_t  llvmir_simd_i32_sum(const int32_t *a, int64_t n);
+int32_t  llvmir_simd_i32_min(const int32_t *a, int64_t n);
+int32_t  llvmir_simd_i32_max(const int32_t *a, int64_t n);
+void     llvmir_simd_i32_axpy(int32_t *y, const int32_t *x, int32_t alpha, int64_t n);
+
+double   llvmir_simd_f64_sum(const double *a, int64_t n);
+double   llvmir_simd_f64_min(const double *a, int64_t n);
+double   llvmir_simd_f64_max(const double *a, int64_t n);
+void     llvmir_simd_f64_axpy(double *y, const double *x, double alpha, int64_t n);
+uint32_t llvmir_simd_f64_hash(const uint32_t *a, int64_t n_f64);
+
 #ifdef __cplusplus
 }
 #endif

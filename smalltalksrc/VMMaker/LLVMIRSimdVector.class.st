@@ -77,6 +77,15 @@ LLVMIRSimdVector >> at: zeroBasedIndex [
 ]
 
 { #category : 'operations' }
+LLVMIRSimdVector >> bitAnd: other [
+
+	^ self class
+		  kind: kind
+		  lanes: ((1 to: lanes size) collect: [ :i |
+				   (lanes at: i) bitAnd: (other lanes at: i) ])
+]
+
+{ #category : 'operations' }
 LLVMIRSimdVector >> bitNotI32 [
 
 	^ self class
@@ -91,6 +100,15 @@ LLVMIRSimdVector >> bitOr: other [
 		  kind: kind
 		  lanes: ((1 to: lanes size) collect: [ :i |
 				   (lanes at: i) bitOr: (other lanes at: i) ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> bitXor: other [
+
+	^ self class
+		  kind: kind
+		  lanes: ((1 to: lanes size) collect: [ :i |
+				   (lanes at: i) bitXor: (other lanes at: i) ])
 ]
 
 { #category : 'operations' }
@@ -134,11 +152,95 @@ LLVMIRSimdVector >> f64Add: other [
 ]
 
 { #category : 'operations' }
+LLVMIRSimdVector >> f64Max: other [
+
+	^ self class
+		  kind: #v2f64
+		  lanes: ((1 to: 2) collect: [ :i |
+				   | a b |
+				   a := lanes at: i.
+				   b := other lanes at: i.
+				   a isNaN
+					   ifTrue: [ a ]
+					   ifFalse: [
+						   b isNaN
+							   ifTrue: [ b ]
+							   ifFalse: [ a > b ifTrue: [ a ] ifFalse: [ b ] ] ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> f64Min: other [
+
+	^ self class
+		  kind: #v2f64
+		  lanes: ((1 to: 2) collect: [ :i |
+				   | a b |
+				   a := lanes at: i.
+				   b := other lanes at: i.
+				   a isNaN
+					   ifTrue: [ a ]
+					   ifFalse: [
+						   b isNaN
+							   ifTrue: [ b ]
+							   ifFalse: [ a < b ifTrue: [ a ] ifFalse: [ b ] ] ] ])
+]
+
+{ #category : 'operations' }
 LLVMIRSimdVector >> f64Mul: other [
 
 	^ self class
 		  kind: #v2f64
 		  lanes: ((1 to: 2) collect: [ :i | (lanes at: i) * (other lanes at: i) ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> f64Sub: other [
+
+	^ self class
+		  kind: #v2f64
+		  lanes: ((1 to: 2) collect: [ :i | (lanes at: i) - (other lanes at: i) ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> i32Add: other [
+
+	^ self class
+		  kind: #v4i32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   self wrapI32: (lanes at: i) + (other lanes at: i) ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> i32Max: other [
+
+	^ self class
+		  kind: #v4i32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   | a b |
+				   a := lanes at: i.
+				   b := other lanes at: i.
+				   a > b ifTrue: [ a ] ifFalse: [ b ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> i32Min: other [
+
+	^ self class
+		  kind: #v4i32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   | a b |
+				   a := lanes at: i.
+				   b := other lanes at: i.
+				   a < b ifTrue: [ a ] ifFalse: [ b ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> i32Mul: other [
+
+	^ self class
+		  kind: #v4i32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   self wrapI32: (lanes at: i) * (other lanes at: i) ])
 ]
 
 { #category : 'accessing' }
@@ -265,6 +367,86 @@ LLVMIRSimdVector >> shuffleWith: other mask: indexArray [
 ]
 
 { #category : 'operations' }
+LLVMIRSimdVector >> u32Add: other [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   ((lanes at: i) + (other lanes at: i)) bitAnd: 16rFFFFFFFF ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32Max: other [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   | a b |
+				   a := (lanes at: i) bitAnd: 16rFFFFFFFF.
+				   b := (other lanes at: i) bitAnd: 16rFFFFFFFF.
+				   a > b ifTrue: [ a ] ifFalse: [ b ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32Min: other [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   | a b |
+				   a := (lanes at: i) bitAnd: 16rFFFFFFFF.
+				   b := (other lanes at: i) bitAnd: 16rFFFFFFFF.
+				   a < b ifTrue: [ a ] ifFalse: [ b ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32Mul: other [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   ((lanes at: i) * (other lanes at: i)) bitAnd: 16rFFFFFFFF ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32NeqMask: other [
+
+	^ self class
+		  kind: #v4i32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   ((lanes at: i) bitAnd: 16rFFFFFFFF) ~= ((other lanes at: i) bitAnd: 16rFFFFFFFF)
+					   ifTrue: [ -1 ]
+					   ifFalse: [ 0 ] ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32Shl: count [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   (((lanes at: i) bitAnd: 16rFFFFFFFF) bitShift: count) bitAnd: 16rFFFFFFFF ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32Shr: count [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   ((lanes at: i) bitAnd: 16rFFFFFFFF) bitShift: count negated ])
+]
+
+{ #category : 'operations' }
+LLVMIRSimdVector >> u32Sub: other [
+
+	^ self class
+		  kind: #v4u32
+		  lanes: ((1 to: 4) collect: [ :i |
+				   ((lanes at: i) - (other lanes at: i)) bitAnd: 16rFFFFFFFF ])
+]
+
+{ #category : 'operations' }
 LLVMIRSimdVector >> u8EqMask: other [
 
 	^ self class
@@ -284,4 +466,14 @@ LLVMIRSimdVector >> u8NeqMask: other [
 				   (lanes at: i) ~= (other lanes at: i)
 					   ifTrue: [ -1 ]
 					   ifFalse: [ 0 ] ])
+]
+
+{ #category : 'private' }
+LLVMIRSimdVector >> wrapI32: anInteger [
+
+	| u |
+	u := anInteger bitAnd: 16rFFFFFFFF.
+	^ u >= 16r80000000
+		  ifTrue: [ u - 16r100000000 ]
+		  ifFalse: [ u ]
 ]

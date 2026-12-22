@@ -68,6 +68,9 @@ LLVMIR_CHECK_IS(ClassFullBlockClosureCompactIndex, SPUR_CLASS_FULL_CLOSURE_IDX);
 LLVMIR_CHECK_IS(ClassByteArrayCompactIndex, SPUR_CLASS_BYTEARRAY_IDX);
 LLVMIR_CHECK_IS(ClassArrayCompactIndex, SPUR_CLASS_ARRAY_IDX);
 LLVMIR_CHECK_IS(ClassByteStringCompactIndex, SPUR_CLASS_BYTESTRING_IDX);
+LLVMIR_CHECK_IS(ClassLargeNegativeIntegerCompactIndex, 32);
+LLVMIR_CHECK_IS(ClassLargePositiveIntegerCompactIndex, 33);
+LLVMIR_CHECK_IS(pinnedBitShift(), 30);
 
 LLVMIR_CHECK_IS(HeaderIndex, 0);
 LLVMIR_CHECK_IS(LiteralStart, 1);
@@ -490,6 +493,8 @@ static LLVMIRAotSlotMeta *g_aot_meta_chunks[LLVMIR_AOT_MAX_CHUNKS] = { 0 };
 #define LLVMIR_AOT_META(i) \
     (&g_aot_meta_chunks[(uint32_t)(i) >> LLVMIR_AOT_CHUNK_SHIFT][(uint32_t)(i) & LLVMIR_AOT_CHUNK_MASK])
 static uint64_t g_aot_spec_max_epoch = 0ULL;
+static uint32_t g_aot_lit_keyed_count = 0U;
+static uint64_t g_aot_lit_keyed_max_become_epoch = 0ULL;
 static int32_t *g_aot_free_slots = NULL;
 static uint32_t g_aot_free_count = 0U;
 static uint32_t g_aot_free_cap   = 0U;
@@ -705,7 +710,7 @@ llvmir_aot_htab_find_pos(uint64_t h, uint64_t hd, uint32_t bc_len, const uint8_t
         if (idx == -2) continue;
         const LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)idx);
         if ((as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE)
-            && (as->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) == 0U
+            && (as->e.flags & (LLVMIR_AOT_FLAG_SPECULATIVE | LLVMIR_AOT_FLAG_LIT_KEYED)) == 0U
             && as->e.hash == h && as->e.header_oop == hd && as->e.bc_len == bc_len
             && as->e.bc_bytes != NULL && memcmp(bc, as->e.bc_bytes, bc_len) == 0) {
             return (int32_t)pos;
@@ -728,6 +733,30 @@ llvmir_aot_htab_find_pos_spec(uint64_t h, uint64_t hd, uint32_t bc_len,
         const LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)idx);
         if (as->state == LLVMIR_AOT_SLOT_LIVE
             && (as->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) != 0U
+            && as->e.hash == h && as->e.header_oop == hd && as->e.bc_len == bc_len
+            && LLVMIR_AOT_META((uint32_t)idx)->lit_hash == lit_hash
+            && as->e.bc_bytes != NULL && memcmp(bc, as->e.bc_bytes, bc_len) == 0) {
+            return (int32_t)pos;
+        }
+    }
+    return -1;
+}
+
+static int32_t
+llvmir_aot_htab_find_pos_lit(uint64_t h, uint64_t hd, uint32_t bc_len,
+                             const uint8_t *bc, uint64_t lit_hash)
+{
+    if (!g_aot_htab || g_aot_htab_size == 0U) return -1;
+    uint32_t start = (uint32_t)(h & g_aot_htab_mask);
+    for (uint32_t step = 0; step < g_aot_htab_size; step++) {
+        uint32_t pos = (start + step) & g_aot_htab_mask;
+        int32_t idx = g_aot_htab[pos];
+        if (idx == -1) return -1;
+        if (idx == -2) continue;
+        const LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)idx);
+        if (as->state == LLVMIR_AOT_SLOT_LIVE
+            && (as->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) == 0U
+            && (as->e.flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U
             && as->e.hash == h && as->e.header_oop == hd && as->e.bc_len == bc_len
             && LLVMIR_AOT_META((uint32_t)idx)->lit_hash == lit_hash
             && as->e.bc_bytes != NULL && memcmp(bc, as->e.bc_bytes, bc_len) == 0) {
@@ -1153,6 +1182,13 @@ llvmir_aot_has_key(uint64_t header_oop, uint64_t hash, uint32_t bc_len, uint64_t
                 }
                 continue;
             }
+            if ((as->e.flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U) {
+                const LLVMIRAotSlotMeta *am = LLVMIR_AOT_META((uint32_t)idx);
+                if (am->compiled_epoch == g_become_epoch && lit_hash != 0ULL && am->lit_hash == lit_hash) {
+                    return 1;
+                }
+                continue;
+            }
             return 1;
         }
     }
@@ -1179,7 +1215,8 @@ llvmir_aot_lookup_index_ro(Oop m)
     uint64_t h = llvmir_aot_fnv1a_64(hd, bc_len, bc);
     uint32_t start = (uint32_t)(h & g_aot_htab_mask);
     int32_t non_spec_idx = -1;
-    int has_active_spec = (g_aot_spec_max_epoch != 0ULL && g_aot_spec_max_epoch == g_aot_epoch);
+    int has_active_spec = (g_aot_spec_max_epoch != 0ULL && g_aot_spec_max_epoch == g_aot_epoch)
+                       || (g_aot_lit_keyed_count > 0U && g_aot_lit_keyed_max_become_epoch == g_become_epoch);
     int lit_hash_ready = 0;
     uint64_t m_lit_hash = 0ULL;
     for (uint32_t step = 0U; step < g_aot_htab_size; step++) {
@@ -1194,6 +1231,20 @@ llvmir_aot_lookup_index_ro(Oop m)
             if ((as->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) != 0U) {
                 const LLVMIRAotSlotMeta *am = LLVMIR_AOT_META((uint32_t)idx);
                 if (am->compiled_epoch != g_aot_epoch) {
+                    continue;
+                }
+                if (!lit_hash_ready) {
+                    m_lit_hash = llvmir_aot_compute_lit_hash(m);
+                    lit_hash_ready = 1;
+                }
+                if (m_lit_hash != 0ULL && am->lit_hash == m_lit_hash) {
+                    return idx;
+                }
+                continue;
+            }
+            if ((as->e.flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U) {
+                const LLVMIRAotSlotMeta *am = LLVMIR_AOT_META((uint32_t)idx);
+                if (am->compiled_epoch != g_become_epoch) {
                     continue;
                 }
                 if (!lit_hash_ready) {
@@ -3184,9 +3235,15 @@ llvmir_rt_generic(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, 
     }
 #endif
     llvmir_write_out_state(st, 0);
+#ifdef LLVM_IR_AOT
+    llvmir_aot_check_first_call(st, arg_fp);
+#endif
 #ifdef LLVM_IR_JIT
     st->out_tos = 0;
-    llvmir_jit_try_osr(st, 0);
+#ifdef LLVM_IR_AOT
+    if (!st->aotOutEntry)
+#endif
+        llvmir_jit_try_osr(st, 0);
 #endif
 }
 
@@ -4383,10 +4440,13 @@ llvmir_orc_register_entry(uintptr_t method_oop, uint32_t flags, void *aot_fn,
      *  - Non-speculative registration displaces an existing LIVE non-speculative slot
      *    or shadows an existing STATIC slot (restored on retire). */
     int is_spec = ((flags & LLVMIR_AOT_FLAG_SPECULATIVE) != 0U);
+    int is_lit_keyed = !is_spec && ((flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U);
     int32_t inherited_static = -1;
     int32_t existing_pos = is_spec
         ? llvmir_aot_htab_find_pos_spec(key.hash, key.header_oop, key.bc_len, key.bc_bytes, key.lit_hash)
-        : llvmir_aot_htab_find_pos(key.hash, key.header_oop, key.bc_len, key.bc_bytes);
+        : (is_lit_keyed
+            ? llvmir_aot_htab_find_pos_lit(key.hash, key.header_oop, key.bc_len, key.bc_bytes, key.lit_hash)
+            : llvmir_aot_htab_find_pos(key.hash, key.header_oop, key.bc_len, key.bc_bytes));
     if (existing_pos >= 0) {
         int32_t old_idx = g_aot_htab[existing_pos];
         LLVMIRAotSlot *old_s = LLVMIR_AOT_SLOT((uint32_t)old_idx);
@@ -4394,6 +4454,11 @@ llvmir_orc_register_entry(uintptr_t method_oop, uint32_t flags, void *aot_fn,
         if (g_aot_live > 0U) g_aot_live--;
         g_aot_tomb++;
         if (old_s->state == LLVMIR_AOT_SLOT_LIVE) {
+            if ((old_s->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) == 0U
+                && (old_s->e.flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U
+                && g_aot_lit_keyed_count > 0U) {
+                g_aot_lit_keyed_count--;
+            }
             inherited_static = llvmir_aot_get_shadowed_static(old_idx);
             llvmir_aot_set_shadowed_static(old_idx, -1);
             old_s->state      = LLVMIR_AOT_SLOT_RETIRED;
@@ -4423,9 +4488,15 @@ llvmir_orc_register_entry(uintptr_t method_oop, uint32_t flags, void *aot_fn,
     slot->hits         = 0ULL;
     LLVMIRAotSlotMeta *meta = LLVMIR_AOT_META((uint32_t)new_slot_idx);
     meta->lit_hash       = key.lit_hash;
-    meta->compiled_epoch = g_aot_epoch;
+    meta->compiled_epoch = is_lit_keyed ? g_become_epoch : g_aot_epoch;
     if (is_spec && g_aot_epoch > g_aot_spec_max_epoch) {
         g_aot_spec_max_epoch = g_aot_epoch;
+    }
+    if (is_lit_keyed) {
+        g_aot_lit_keyed_count++;
+        if (g_become_epoch > g_aot_lit_keyed_max_become_epoch) {
+            g_aot_lit_keyed_max_become_epoch = g_become_epoch;
+        }
     }
     llvmir_aot_set_shadowed_static(new_slot_idx, inherited_static);
 
@@ -4455,6 +4526,11 @@ llvmir_orc_retire_slot(int32_t slot_idx)
     }
     if (s->state == LLVMIR_AOT_SLOT_RETIRED || s->state == LLVMIR_AOT_SLOT_EMPTY) {
         return 0;
+    }
+    if ((s->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) == 0U
+        && (s->e.flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U
+        && g_aot_lit_keyed_count > 0U) {
+        g_aot_lit_keyed_count--;
     }
     llvmir_aot_htab_remove_slot(slot_idx);
     free((void *)s->e.bc_bytes);
@@ -4491,6 +4567,11 @@ llvmir_orc_retire_unit(uint32_t unit_id)
     for (uint32_t i = 0; i < g_aot_count; i++) {
         LLVMIRAotSlot *s = LLVMIR_AOT_SLOT(i);
         if (s->state == LLVMIR_AOT_SLOT_LIVE && s->unit == unit_id) {
+            if ((s->e.flags & LLVMIR_AOT_FLAG_SPECULATIVE) == 0U
+                && (s->e.flags & LLVMIR_AOT_FLAG_LIT_KEYED) != 0U
+                && g_aot_lit_keyed_count > 0U) {
+                g_aot_lit_keyed_count--;
+            }
             llvmir_aot_htab_remove_slot((int32_t)i);
             free((void *)s->e.bc_bytes);
             s->e.bc_bytes = NULL;
@@ -4802,10 +4883,11 @@ llvmir_orc_register_named_primitive(const char *module_name, const char *prim_na
     if (mlen == 0U || mlen >= 64U || plen == 0U || plen >= 96U) {
         return LLVMIR_ORC_ERR_GENERIC;
     }
-    /* Built-in GenericDispatchVM and MatrixVM primitives are VM-owned;
+    /* Built-in GenericDispatchVM, MatrixVM, and SimdBulkVM primitives are VM-owned;
      * refuse live named-primitive overrides on these modules. */
     if ((mlen == 17U && memcmp(module_name, "GenericDispatchVM", 17U) == 0)
-        || (mlen == 8U && memcmp(module_name, "MatrixVM", 8U) == 0)) {
+        || (mlen == 8U && memcmp(module_name, "MatrixVM", 8U) == 0)
+        || (mlen == 10U && memcmp(module_name, "SimdBulkVM", 10U) == 0)) {
         return LLVMIR_ORC_ERR_GENERIC;
     }
     for (uint32_t i = 0U; i < g_named_prim_override_count; i++) {
@@ -4943,6 +5025,147 @@ llvmir_orc_unregister_all_primitives(void)
     }
 }
 
+/* =========================================================================
+ * ORC-Compiled UnifiedFFI Same-Thread Callout Runtime Helpers
+ *   - Syncs interpreter frame registers before direct C call so callbacks
+ *     (sameThreadCallbackEnter -> ptEnterInterpreterFromCallback:) see exact
+ *     GC-safe frame state (including GIV(newMethod) pushed on callback entry).
+ *   - Detects frame marriage / divorce / base-frame transitions after C return
+ *     and completes the return safely via GIV(framePointer) + llvmir_rt_return.
+ * ========================================================================= */
+static void
+llvmir_ffi_enter(char *fp, char *sp, char *ip, Oop method_oop)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(framePointer)       = fp;
+    GIV(stackPointer)       = sp;
+    GIV(instructionPointer) = ip;
+    GIV(method)             = (usqInt)method_oop;
+    GIV(newMethod)          = (usqInt)method_oop;
+    GIV(primFailCode)       = 0;
+}
+
+static int32_t
+llvmir_ffi_after_call_ok(char *fp, char *sp)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (__builtin_expect(GIV(framePointer) != fp || GIV(stackPointer) != sp, 0)) {
+        return 0;
+    }
+    if (__builtin_expect(*(const uint8_t *)(fp - 22) != 0U || *(char *const *)fp == NULL, 0)) {
+        return 0;
+    }
+    if (__builtin_expect(g_hot_state_synced_gen != g_hot_state_gen
+                         || g_hot_state_synced_fgc != GIV(statFullGCs)
+                         || g_hot_state_synced_ptr == NULL
+                         || g_hot_state_synced_ptr->specialSelectorsOop
+                            != (Oop)(*(usqInt *)((char *)(uintptr_t)GIV(specialObjectsOop)
+                                                 + 8 + SpecialSelectors * 8)),
+                         0)) {
+        return 0;
+    }
+    return 1;
+}
+
+static void
+llvmir_ffi_complete_return(LLVMIRHotState *st, Oop ret_val)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    llvmir_sync_hot_state(st);
+    llvmir_rt_return(st,
+                     GIV(instructionPointer),
+                     GIV(stackPointer),
+                     GIV(framePointer),
+                     (Oop)GIV(method),
+                     ret_val,
+                     0U);
+}
+
+static Oop
+llvmir_ffi_current_receiver(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return *(const Oop *)(GIV(framePointer) + FoxIFReceiver);
+}
+
+static Oop
+llvmir_ffi_oom_signal_nil(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    GIV(primFailCode) = 0;
+    GIV(signalLowSpace) = 1;
+    forceInterruptCheck();
+    return (Oop)GIV(nilObj);
+}
+
+static Oop
+llvmir_ffi_box_pointer(void *ptr)
+{
+    sqInt ea = instantiateClassindexableSize(classExternalAddress(), (sqInt)sizeof(void *));
+    if (__builtin_expect(!ea, 0)) {
+        (void)fullGC();
+        ea = instantiateClassindexableSize(classExternalAddress(), (sqInt)sizeof(void *));
+        if (__builtin_expect(!ea, 0)) {
+            return llvmir_ffi_oom_signal_nil();
+        }
+    }
+    memcpy((char *)(uintptr_t)ea + SPUR_BASE_HEADER_SIZE, &ptr, sizeof(void *));
+    return (Oop)ea;
+}
+
+static Oop
+llvmir_ffi_box_double(double val)
+{
+    sqInt res = floatObjectOf(val);
+    if (__builtin_expect(!res, 0)) {
+        (void)fullGC();
+        res = floatObjectOf(val);
+        if (__builtin_expect(!res, 0)) {
+            return llvmir_ffi_oom_signal_nil();
+        }
+    }
+    return (Oop)res;
+}
+
+static Oop
+llvmir_ffi_box_i64(int64_t val)
+{
+    sqInt res = signed64BitIntegerFor((sqLong)val);
+    if (__builtin_expect(!res, 0)) {
+        (void)fullGC();
+        res = signed64BitIntegerFor((sqLong)val);
+        if (__builtin_expect(!res, 0)) {
+            return llvmir_ffi_oom_signal_nil();
+        }
+    }
+    return (Oop)res;
+}
+
+static Oop
+llvmir_ffi_box_u64(uint64_t val)
+{
+    sqInt res = positive64BitIntegerFor((usqLong)val);
+    if (__builtin_expect(!res, 0)) {
+        (void)fullGC();
+        res = positive64BitIntegerFor((usqLong)val);
+        if (__builtin_expect(!res, 0)) {
+            return llvmir_ffi_oom_signal_nil();
+        }
+    }
+    return (Oop)res;
+}
+
+static Oop
+llvmir_ffi_follow_fwd(Oop o)
+{
+    for (int hop = 0; hop < 8 && o != 0 && OOP_IS_PTR(o); hop++) {
+        uint32_t ci = (*(const uint32_t *)(uintptr_t)o) & SPUR_CLASS_INDEX_MASK;
+        if (ci != SPUR_FWD_PUN) break;
+        o = *(const Oop *)((const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    }
+    return o;
+}
+
 static const LLVMIRNamedSymbol g_orc_vm_symbols[] = {
     { "llvmir_rt_generic",             (void *)(uintptr_t)&llvmir_rt_generic },
     { "llvmir_rt_exec_method",         (void *)(uintptr_t)&llvmir_rt_exec_method },
@@ -5017,7 +5240,49 @@ static const LLVMIRNamedSymbol g_orc_vm_symbols[] = {
     { "llvmir_simd_mat_transpose_f32",     (void *)(uintptr_t)&llvmir_simd_mat_transpose_f32 },
     { "llvmir_simd_mat_transpose_f64",     (void *)(uintptr_t)&llvmir_simd_mat_transpose_f64 },
     { "llvmir_simd_gemm_f32",              (void *)(uintptr_t)&llvmir_simd_gemm_f32 },
-    { "llvmir_simd_gemm_f64",              (void *)(uintptr_t)&llvmir_simd_gemm_f64 }
+    { "llvmir_simd_gemm_f64",              (void *)(uintptr_t)&llvmir_simd_gemm_f64 },
+    /* Stage 3 BitBlt, Matrix2x3, LargeIntegers & SimdBulkVM leaf kernels */
+    { "llvmir_simd_bitblt_fill_u32",       (void *)(uintptr_t)&llvmir_simd_bitblt_fill_u32 },
+    { "llvmir_simd_bitblt_copy_u32",       (void *)(uintptr_t)&llvmir_simd_bitblt_copy_u32 },
+    { "llvmir_simd_bitblt_blend34_u32",    (void *)(uintptr_t)&llvmir_simd_bitblt_blend34_u32 },
+    { "llvmir_simd_m23_transform_point",   (void *)(uintptr_t)&llvmir_simd_m23_transform_point },
+    { "llvmir_simd_m23_transform_rect",    (void *)(uintptr_t)&llvmir_simd_m23_transform_rect },
+    { "llvmir_simd_m23_compose",           (void *)(uintptr_t)&llvmir_simd_m23_compose },
+    { "llvmir_simd_li_cmp_u32",            (void *)(uintptr_t)&llvmir_simd_li_cmp_u32 },
+    { "llvmir_simd_li_add_u32",            (void *)(uintptr_t)&llvmir_simd_li_add_u32 },
+    { "llvmir_simd_li_sub_u32",            (void *)(uintptr_t)&llvmir_simd_li_sub_u32 },
+    { "llvmir_simd_li_mul_u32",            (void *)(uintptr_t)&llvmir_simd_li_mul_u32 },
+    { "llvmir_simd_li_bitand_u32",         (void *)(uintptr_t)&llvmir_simd_li_bitand_u32 },
+    { "llvmir_simd_li_bitor_u32",          (void *)(uintptr_t)&llvmir_simd_li_bitor_u32 },
+    { "llvmir_simd_li_bitxor_u32",         (void *)(uintptr_t)&llvmir_simd_li_bitxor_u32 },
+    { "llvmir_simd_u32_sum",               (void *)(uintptr_t)&llvmir_simd_u32_sum },
+    { "llvmir_simd_u32_min",               (void *)(uintptr_t)&llvmir_simd_u32_min },
+    { "llvmir_simd_u32_max",               (void *)(uintptr_t)&llvmir_simd_u32_max },
+    { "llvmir_simd_u32_axpy",              (void *)(uintptr_t)&llvmir_simd_u32_axpy },
+    { "llvmir_simd_u32_bitand",            (void *)(uintptr_t)&llvmir_simd_u32_bitand },
+    { "llvmir_simd_u32_bitor",             (void *)(uintptr_t)&llvmir_simd_u32_bitor },
+    { "llvmir_simd_u32_bitxor",            (void *)(uintptr_t)&llvmir_simd_u32_bitxor },
+    { "llvmir_simd_u32_ctpop",             (void *)(uintptr_t)&llvmir_simd_u32_ctpop },
+    { "llvmir_simd_u32_hash",              (void *)(uintptr_t)&llvmir_simd_u32_hash },
+    { "llvmir_simd_i32_sum",               (void *)(uintptr_t)&llvmir_simd_i32_sum },
+    { "llvmir_simd_i32_min",               (void *)(uintptr_t)&llvmir_simd_i32_min },
+    { "llvmir_simd_i32_max",               (void *)(uintptr_t)&llvmir_simd_i32_max },
+    { "llvmir_simd_i32_axpy",              (void *)(uintptr_t)&llvmir_simd_i32_axpy },
+    { "llvmir_simd_f64_sum",               (void *)(uintptr_t)&llvmir_simd_f64_sum },
+    { "llvmir_simd_f64_min",               (void *)(uintptr_t)&llvmir_simd_f64_min },
+    { "llvmir_simd_f64_max",               (void *)(uintptr_t)&llvmir_simd_f64_max },
+    { "llvmir_simd_f64_axpy",              (void *)(uintptr_t)&llvmir_simd_f64_axpy },
+    { "llvmir_simd_f64_hash",              (void *)(uintptr_t)&llvmir_simd_f64_hash },
+    /* ORC-compiled UnifiedFFI callout runtime helpers */
+    { "llvmir_ffi_enter",                  (void *)(uintptr_t)&llvmir_ffi_enter },
+    { "llvmir_ffi_after_call_ok",          (void *)(uintptr_t)&llvmir_ffi_after_call_ok },
+    { "llvmir_ffi_complete_return",        (void *)(uintptr_t)&llvmir_ffi_complete_return },
+    { "llvmir_ffi_current_receiver",       (void *)(uintptr_t)&llvmir_ffi_current_receiver },
+    { "llvmir_ffi_box_pointer",            (void *)(uintptr_t)&llvmir_ffi_box_pointer },
+    { "llvmir_ffi_box_double",             (void *)(uintptr_t)&llvmir_ffi_box_double },
+    { "llvmir_ffi_box_i64",                (void *)(uintptr_t)&llvmir_ffi_box_i64 },
+    { "llvmir_ffi_box_u64",                (void *)(uintptr_t)&llvmir_ffi_box_u64 },
+    { "llvmir_ffi_follow_fwd",             (void *)(uintptr_t)&llvmir_ffi_follow_fwd }
 };
 
 static uint32_t
@@ -6535,6 +6800,1138 @@ llvmir_matrix_prim_info(void)
     *(Oop *)GIV(stackPointer) = (Oop)arr;
 }
 
+/* =========================================================================
+ * Stage 3 SIMD Interceptors: BitBltPlugin, Matrix2x3Plugin, LargeIntegers
+ *   + Built-In Module 'SimdBulkVM' Named Primitives (Native + WebAssembly)
+ * ========================================================================= */
+static void (*g_simd_orig_bitblt_copy_bits)(void)     = NULL;
+static void (*g_simd_orig_m23_transform_point)(void)  = NULL;
+static void (*g_simd_orig_m23_transform_rect)(void)   = NULL;
+static void (*g_simd_orig_m23_compose)(void)          = NULL;
+static void (*g_simd_orig_m23_is_identity)(void)      = NULL;
+static void (*g_simd_orig_m23_is_pure_trans)(void)    = NULL;
+static void (*g_simd_orig_li_cmp)(void)               = NULL;
+static void (*g_simd_orig_li_add)(void)               = NULL;
+static void (*g_simd_orig_li_sub)(void)               = NULL;
+static void (*g_simd_orig_li_mul_neg)(void)           = NULL;
+static void (*g_simd_orig_li_bitand)(void)            = NULL;
+static void (*g_simd_orig_li_bitor)(void)             = NULL;
+static void (*g_simd_orig_li_bitxor)(void)            = NULL;
+
+static inline int
+llvmir_simd_is_ptrs_min_slots(Oop o, uint64_t min_slots, const Oop **out_slots)
+{
+    if (o == 0 || !OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(const uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return 0;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 1U || fmt > 5U) return 0;
+    uint64_t ns = (uint64_t)*(const uint8_t *)((const char *)(uintptr_t)o + 7U);
+    if (ns == 255ULL) {
+        ns = (*(const uint64_t *)((const char *)(uintptr_t)o - 8U)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    if (ns < min_slots) return 0;
+    if (out_slots) *out_slots = (const Oop *)((const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    return 1;
+}
+
+static inline int
+llvmir_simd_words32_u32(Oop o, uint32_t **out_ptr, int64_t *out_len, int *out_immut)
+{
+    if (o == 0 || !OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(const uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci <= SPUR_FWD_PUN) return 0;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 10U || fmt > 11U) return 0;
+    uint64_t ns = (uint64_t)*(const uint8_t *)((const char *)(uintptr_t)o + 7U);
+    if (ns == 255ULL) {
+        ns = (*(const uint64_t *)((const char *)(uintptr_t)o - 8U)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    *out_ptr = (uint32_t *)((char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    *out_len = (ns == 0ULL) ? 0 : (int64_t)((ns << 1) - (uint64_t)(fmt & 1U));
+    if (out_immut) *out_immut = ((h & SPUR_IMMUTABLE_BIT) != 0U) ? 1 : 0;
+    return 1;
+}
+
+static inline int
+llvmir_bb_coord_or_nil(Oop o, Oop nil_o, int64_t def_val, int64_t *out_v)
+{
+    if (o == nil_o) {
+        *out_v = def_val;
+        return 1;
+    }
+    if (!OOP_IS_SMI(o)) return 0;
+    int64_t v = SMI_VAL(o);
+    if (v < -0x20000000LL || v > 0x20000000LL) return 0;
+    *out_v = v;
+    return 1;
+}
+
+static void
+llvmir_simd_prim_bitblt_copy_bits(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 0) {
+        char *sp = GIV(stackPointer);
+        Oop bb_o = *(const Oop *)sp;
+        const Oop *bb_s = NULL;
+        if (llvmir_simd_is_ptrs_min_slots(bb_o, 15ULL, &bb_s) && OOP_IS_SMI(bb_s[3])) {
+            int64_t rule = SMI_VAL(bb_s[3]);
+            if (rule == 0 || rule == 3 || rule == 15 || rule == 34) {
+                Oop nil_o     = (Oop)GIV(nilObj);
+                Oop dst_form  = bb_s[0];
+                Oop src_form  = bb_s[1];
+                Oop half_form = bb_s[2];
+                Oop cmap_o    = bb_s[14];
+                const Oop *df_s = NULL;
+                uint32_t *dst_p = NULL;
+                int64_t dst_wlen = 0;
+                int dst_immut = 0;
+                if (llvmir_simd_is_ptrs_min_slots(dst_form, 4ULL, &df_s)
+                    && OOP_IS_SMI(df_s[1]) && OOP_IS_SMI(df_s[2]) && OOP_IS_SMI(df_s[3])
+                    && SMI_VAL(df_s[3]) == 32
+                    && llvmir_simd_words32_u32(df_s[0], &dst_p, &dst_wlen, &dst_immut)
+                    && !dst_immut) {
+                    int64_t dw = SMI_VAL(df_s[1]);
+                    int64_t dh = SMI_VAL(df_s[2]);
+                    if (dw >= 0 && dh >= 0 && dw <= 0x20000000LL && dh <= 0x20000000LL
+                        && dst_wlen >= dw * dh) {
+                        int64_t destX = 0, destY = 0, width = 0, height = 0;
+                        int64_t clipX = 0, clipY = 0, clipW = 0, clipH = 0;
+                        if (llvmir_bb_coord_or_nil(bb_s[4],  nil_o, 0,  &destX)
+                            && llvmir_bb_coord_or_nil(bb_s[5],  nil_o, 0,  &destY)
+                            && llvmir_bb_coord_or_nil(bb_s[6],  nil_o, dw, &width)
+                            && llvmir_bb_coord_or_nil(bb_s[7],  nil_o, dh, &height)
+                            && llvmir_bb_coord_or_nil(bb_s[10], nil_o, 0,  &clipX)
+                            && llvmir_bb_coord_or_nil(bb_s[11], nil_o, 0,  &clipY)
+                            && llvmir_bb_coord_or_nil(bb_s[12], nil_o, dw, &clipW)
+                            && llvmir_bb_coord_or_nil(bb_s[13], nil_o, dh, &clipH)) {
+                            if (clipX < 0) { clipW += clipX; clipX = 0; }
+                            if (clipY < 0) { clipH += clipY; clipY = 0; }
+                            if (clipX + clipW > dw) { clipW = dw - clipX; }
+                            if (clipY + clipH > dh) { clipH = dh - clipY; }
+
+                            int no_source = (src_form == nil_o || rule == 0 || rule == 15);
+                            if (no_source && (rule == 0 || rule == 15 || rule == 3)) {
+                                uint32_t fill_word = (rule == 0) ? 0U : 0xFFFFFFFFU;
+                                const uint32_t *half_p = NULL;
+                                int64_t half_len = 0;
+                                int ok_half = 1;
+                                if (rule == 3 && half_form != nil_o) {
+                                    uint32_t *hp = NULL;
+                                    if (llvmir_simd_words32_u32(half_form, &hp, &half_len, NULL) && half_len > 0) {
+                                        if (half_len == 1) {
+                                            fill_word = hp[0];
+                                        } else {
+                                            half_p = hp;
+                                        }
+                                    } else {
+                                        ok_half = 0;
+                                    }
+                                }
+                                if (ok_half) {
+                                    int64_t dx = (destX >= clipX) ? destX : clipX;
+                                    int64_t bbW = (destX >= clipX) ? width : (width - (clipX - destX));
+                                    if (dx + bbW > clipX + clipW) { bbW -= (dx + bbW) - (clipX + clipW); }
+                                    int64_t dy = (destY >= clipY) ? destY : clipY;
+                                    int64_t bbH = (destY >= clipY) ? height : (height - (clipY - destY));
+                                    if (dy + bbH > clipY + clipH) { bbH -= (dy + bbH) - (clipY + clipH); }
+                                    if (bbW > 0 && bbH > 0) {
+                                        if (half_p == NULL) {
+                                            llvmir_simd_bitblt_fill_u32(dst_p + dy * dw + dx, dw, fill_word, bbW, bbH);
+                                        } else {
+                                            for (int64_t r = 0; r < bbH; r++) {
+                                                uint32_t hw = half_p[(dy + r) % half_len];
+                                                llvmir_simd_bitblt_fill_u32(dst_p + (dy + r) * dw + dx, dw, hw, bbW, 1);
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                            } else if (!no_source && half_form == nil_o && cmap_o == nil_o
+                                       && (rule == 3 || (rule == 34 && src_form != dst_form))) {
+                                const Oop *sf_s = NULL;
+                                uint32_t *src_p = NULL;
+                                int64_t src_wlen = 0;
+                                int64_t srcX = 0, srcY = 0;
+                                if (llvmir_simd_is_ptrs_min_slots(src_form, 4ULL, &sf_s)
+                                    && OOP_IS_SMI(sf_s[1]) && OOP_IS_SMI(sf_s[2]) && OOP_IS_SMI(sf_s[3])
+                                    && SMI_VAL(sf_s[3]) == 32
+                                    && llvmir_simd_words32_u32(sf_s[0], &src_p, &src_wlen, NULL)
+                                    && (rule == 3 ? (src_form == dst_form || df_s[0] != sf_s[0]) : (df_s[0] != sf_s[0]))
+                                    && llvmir_bb_coord_or_nil(bb_s[8], nil_o, 0, &srcX)
+                                    && llvmir_bb_coord_or_nil(bb_s[9], nil_o, 0, &srcY)) {
+                                    int64_t sw = SMI_VAL(sf_s[1]);
+                                    int64_t sh = SMI_VAL(sf_s[2]);
+                                    if (sw >= 0 && sh >= 0 && sw <= 0x20000000LL && sh <= 0x20000000LL
+                                        && src_wlen >= sw * sh) {
+                                        int64_t sx = (destX >= clipX) ? srcX : (srcX + (clipX - destX));
+                                        int64_t dx = (destX >= clipX) ? destX : clipX;
+                                        int64_t bbW = (destX >= clipX) ? width : (width - (clipX - destX));
+                                        if (dx + bbW > clipX + clipW) { bbW -= (dx + bbW) - (clipX + clipW); }
+                                        int64_t sy = (destY >= clipY) ? srcY : ((srcY + clipY) - destY);
+                                        int64_t dy = (destY >= clipY) ? destY : clipY;
+                                        int64_t bbH = (destY >= clipY) ? height : (height - (clipY - destY));
+                                        if (dy + bbH > clipY + clipH) { bbH -= (dy + bbH) - (clipY + clipH); }
+                                        if (sx < 0) { dx -= sx; bbW += sx; sx = 0; }
+                                        if (sx + bbW > sw) { bbW -= (sx + bbW) - sw; }
+                                        if (sy < 0) { dy -= sy; bbH += sy; sy = 0; }
+                                        if (sy + bbH > sh) { bbH -= (sy + bbH) - sh; }
+                                        if (bbW > 0 && bbH > 0) {
+                                            if (rule == 3) {
+                                                int32_t v_dir = 1;
+                                                int32_t h_dir = 1;
+                                                if (df_s[0] == sf_s[0] && dy >= sy) {
+                                                    if (dy > sy) {
+                                                        v_dir = -1;
+                                                    } else if (dx > sx) {
+                                                        h_dir = -1;
+                                                    }
+                                                }
+                                                llvmir_simd_bitblt_copy_u32(
+                                                    dst_p + dy * dw + dx, dw,
+                                                    src_p + sy * sw + sx, sw,
+                                                    bbW, bbH, v_dir, h_dir);
+                                            } else {
+                                                llvmir_simd_bitblt_blend34_u32(
+                                                    dst_p + dy * dw + dx, dw,
+                                                    src_p + sy * sw + sx, sw,
+                                                    bbW, bbH);
+                                            }
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_simd_orig_bitblt_copy_bits();
+}
+
+static inline int
+llvmir_m23_load_matrix(Oop o, float **out_m, int *out_immut)
+{
+    uint32_t *wp = NULL;
+    int64_t len = 0;
+    if (!llvmir_simd_words32_u32(o, &wp, &len, out_immut) || len != 6) return 0;
+    *out_m = (float *)wp;
+    return 1;
+}
+
+static inline int
+llvmir_m23_load_num(Oop o, double *out_v)
+{
+    if (OOP_IS_SMI(o)) {
+        *out_v = (double)SMI_VAL(o);
+        return 1;
+    }
+    return llvmir_simd_extract_double(o, out_v);
+}
+
+static inline int
+llvmir_m23_load_point(Oop pt_o, uint32_t point_ci, double *out_x, double *out_y)
+{
+    if (pt_o == 0 || !OOP_IS_PTR(pt_o) || point_ci == 0U) return 0;
+    uint32_t h = *(const uint32_t *)(uintptr_t)pt_o;
+    if ((h & SPUR_CLASS_INDEX_MASK) != point_ci) return 0;
+    const Oop *s = (const Oop *)((const char *)(uintptr_t)pt_o + SPUR_BASE_HEADER_SIZE);
+    return llvmir_m23_load_num(s[0], out_x) && llvmir_m23_load_num(s[1], out_y);
+}
+
+static inline int
+llvmir_m23_okay_int(double v)
+{
+    return (v >= (double)MinSmallInteger) && (v < (double)MaxSmallInteger);
+}
+
+static inline Oop
+llvmir_m23_alloc_eden_point(uint64_t phdr, int64_t x, int64_t y)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    usqInt fs = (usqInt)GIV(freeStart);
+    if (__builtin_expect(fs + 24ULL > (usqInt)GIV(scavengeThreshold), 0)) {
+        return 0;
+    }
+    GIV(freeStart) = (sqInt)(fs + 24ULL);
+    uint64_t *p = (uint64_t *)(uintptr_t)fs;
+    p[0] = phdr;
+    p[1] = ((uint64_t)x << 3) | 1ULL;
+    p[2] = ((uint64_t)y << 3) | 1ULL;
+    return (Oop)fs;
+}
+
+static void
+llvmir_simd_prim_m23_transform_point(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop pt_o = *(const Oop *)sp;
+        Oop m_o  = *(const Oop *)(sp + 8);
+        uint64_t phdr = llvmir_cached_point_header();
+        uint32_t pci  = (uint32_t)phdr & SPUR_CLASS_INDEX_MASK;
+        float *m = NULL;
+        double ax = 0.0, ay = 0.0;
+        if (phdr != 0ULL
+            && llvmir_m23_load_matrix(m_o, &m, NULL)
+            && llvmir_m23_load_point(pt_o, pci, &ax, &ay)) {
+            double xy[2];
+            llvmir_simd_m23_transform_point(xy, m, ax, ay);
+            double rx = __builtin_round(xy[0]);
+            double ry = __builtin_round(xy[1]);
+            if (llvmir_m23_okay_int(rx) && llvmir_m23_okay_int(ry)) {
+                Oop res = llvmir_m23_alloc_eden_point(phdr, (int64_t)rx, (int64_t)ry);
+                if (res != 0) {
+                    char *nsp = sp + 8;
+                    *(Oop *)nsp = res;
+                    GIV(stackPointer) = nsp;
+                    return;
+                }
+            }
+        }
+    }
+    g_simd_orig_m23_transform_point();
+}
+
+static void
+llvmir_simd_prim_m23_transform_rect(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 2) {
+        char *sp  = GIV(stackPointer);
+        Oop dst_o = *(const Oop *)sp;
+        Oop src_o = *(const Oop *)(sp + 8);
+        Oop m_o   = *(const Oop *)(sp + 16);
+        uint64_t phdr = llvmir_cached_point_header();
+        uint32_t pci  = (uint32_t)phdr & SPUR_CLASS_INDEX_MASK;
+        float *m = NULL;
+        const Oop *src_s = NULL, *dst_s = NULL;
+        if (phdr != 0ULL
+            && llvmir_m23_load_matrix(m_o, &m, NULL)
+            && llvmir_simd_is_ptrs_min_slots(src_o, 2ULL, &src_s)
+            && llvmir_simd_is_ptrs_min_slots(dst_o, 2ULL, &dst_s)) {
+            uint32_t sh = *(const uint32_t *)(uintptr_t)src_o;
+            uint32_t dh = *(const uint32_t *)(uintptr_t)dst_o;
+            uint8_t sns = *(const uint8_t *)((const char *)(uintptr_t)src_o + 7U);
+            uint8_t dns = *(const uint8_t *)((const char *)(uintptr_t)dst_o + 7U);
+            if (sns == 2U && dns == 2U
+                && (sh & SPUR_CLASS_INDEX_MASK) == (dh & SPUR_CLASS_INDEX_MASK)
+                && (dh & SPUR_IMMUTABLE_BIT) == 0U
+                && (usqInt)GIV(freeStart) + 48ULL <= (usqInt)GIV(scavengeThreshold)) {
+                double ox = 0.0, oy = 0.0, cx = 0.0, cy = 0.0;
+                if (llvmir_m23_load_point(src_s[0], pci, &ox, &oy)
+                    && llvmir_m23_load_point(src_s[1], pci, &cx, &cy)) {
+                    double mm[4];
+                    llvmir_simd_m23_transform_rect(mm, m, ox, oy, cx, cy);
+                    double r0 = __builtin_round(mm[0]);
+                    double r1 = __builtin_round(mm[1]);
+                    double r2 = __builtin_round(mm[2]);
+                    double r3 = __builtin_round(mm[3]);
+                    if (llvmir_m23_okay_int(r0) && llvmir_m23_okay_int(r1)
+                        && llvmir_m23_okay_int(r2) && llvmir_m23_okay_int(r3)) {
+                        Oop p_orig = llvmir_m23_alloc_eden_point(phdr, (int64_t)r0, (int64_t)r1);
+                        Oop p_corn = llvmir_m23_alloc_eden_point(phdr, (int64_t)r2, (int64_t)r3);
+                        storePointerofObjectwithValue(0, (sqInt)dst_o, (sqInt)p_orig);
+                        storePointerofObjectwithValue(1, (sqInt)dst_o, (sqInt)p_corn);
+                        char *nsp = sp + 16;
+                        *(Oop *)nsp = dst_o;
+                        GIV(stackPointer) = nsp;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    g_simd_orig_m23_transform_rect();
+}
+
+static void
+llvmir_simd_prim_m23_compose(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 2) {
+        char *sp = GIV(stackPointer);
+        Oop m3_o = *(const Oop *)sp;
+        Oop m2_o = *(const Oop *)(sp + 8);
+        Oop m1_o = *(const Oop *)(sp + 16);
+        float *m1 = NULL, *m2 = NULL, *m3 = NULL;
+        int m3_immut = 0;
+        if (llvmir_m23_load_matrix(m3_o, &m3, &m3_immut) && !m3_immut
+            && llvmir_m23_load_matrix(m2_o, &m2, NULL)
+            && llvmir_m23_load_matrix(m1_o, &m1, NULL)) {
+            llvmir_simd_m23_compose(m3, m1, m2);
+            char *nsp = sp + 16;
+            *(Oop *)nsp = m3_o;
+            GIV(stackPointer) = nsp;
+            return;
+        }
+    }
+    g_simd_orig_m23_compose();
+}
+
+static void
+llvmir_simd_prim_m23_is_identity(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 0) {
+        char *sp = GIV(stackPointer);
+        float *m = NULL;
+        if (llvmir_m23_load_matrix(*(const Oop *)sp, &m, NULL)) {
+            int ok = (m[0] == 1.0f) && (m[1] == 0.0f) && (m[2] == 0.0f)
+                  && (m[3] == 0.0f) && (m[4] == 1.0f) && (m[5] == 0.0f);
+            *(Oop *)sp = ok ? (Oop)GIV(trueObj) : (Oop)GIV(falseObj);
+            return;
+        }
+    }
+    g_simd_orig_m23_is_identity();
+}
+
+static void
+llvmir_simd_prim_m23_is_pure_trans(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 0) {
+        char *sp = GIV(stackPointer);
+        float *m = NULL;
+        if (llvmir_m23_load_matrix(*(const Oop *)sp, &m, NULL)) {
+            int ok = (m[0] == 1.0f) && (m[1] == 0.0f) && (m[3] == 0.0f) && (m[4] == 1.0f);
+            *(Oop *)sp = ok ? (Oop)GIV(trueObj) : (Oop)GIV(falseObj);
+            return;
+        }
+    }
+    g_simd_orig_m23_is_pure_trans();
+}
+
+/* LargeIntegers Stage 3 helpers */
+#define LLVMIR_LI_STACK_DIGITS 128
+
+static inline int
+llvmir_li_extract(Oop o, uint32_t small_buf[2], const uint32_t **out_digits,
+                  int64_t *out_byte_len, int64_t *out_digit_len, int *out_neg)
+{
+    if (OOP_IS_SMI(o)) {
+        int64_t v = SMI_VAL(o);
+        uint64_t mag = (v < 0) ? (0ULL - (uint64_t)v) : (uint64_t)v;
+        small_buf[0] = (uint32_t)(mag & 0xFFFFFFFFULL);
+        small_buf[1] = (uint32_t)(mag >> 32);
+        int64_t blen = (mag == 0ULL) ? 1 : (int64_t)((64 - __builtin_clzll(mag) + 7) >> 3);
+        *out_digits    = small_buf;
+        *out_byte_len  = blen;
+        *out_digit_len = (blen + 3) >> 2;
+        *out_neg       = (v < 0) ? 1 : 0;
+        return 1;
+    }
+    if (o == 0 || !OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(const uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci != ClassLargePositiveIntegerCompactIndex && ci != ClassLargeNegativeIntegerCompactIndex) {
+        return 0;
+    }
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < SPUR_FMT_FIRST_BYTE || fmt >= SPUR_FMT_FIRST_METHOD) return 0;
+    uint64_t ns = (uint64_t)*(const uint8_t *)((const char *)(uintptr_t)o + 7U);
+    if (ns == 255ULL) {
+        ns = (*(const uint64_t *)((const char *)(uintptr_t)o - 8U)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    int64_t blen = (int64_t)((ns << 3) - (uint64_t)(fmt & 7U));
+    if (blen <= 0) return 0;
+    *out_digits    = (const uint32_t *)((const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    *out_byte_len  = blen;
+    *out_digit_len = (blen + 3) >> 2;
+    *out_neg       = (ci == ClassLargeNegativeIntegerCompactIndex) ? 1 : 0;
+    return 1;
+}
+
+static inline Oop
+llvmir_li_alloc_bytes(int neg, int64_t byte_len)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    uint32_t ci = neg ? ClassLargeNegativeIntegerCompactIndex : ClassLargePositiveIntegerCompactIndex;
+    if (byte_len >= 1 && byte_len <= 2032) {
+        uint64_t ns = (uint64_t)(byte_len + 7) >> 3;
+        usqInt num_bytes = (usqInt)(8ULL + (ns << 3));
+        usqInt fs = (usqInt)GIV(freeStart);
+        if (__builtin_expect(fs + num_bytes <= (usqInt)GIV(scavengeThreshold), 1)) {
+            GIV(freeStart) = (sqInt)(fs + num_bytes);
+            uint32_t fmt = SPUR_FMT_FIRST_BYTE + (uint32_t)(((uint64_t)(ns << 3) - (uint64_t)byte_len) & 7ULL);
+            *(uint64_t *)(uintptr_t)fs = (ns << SPUR_NUM_SLOTS_SHIFT)
+                                       | ((uint64_t)fmt << SPUR_FORMAT_SHIFT)
+                                       | (uint64_t)ci;
+            *(uint64_t *)((char *)(uintptr_t)fs + 8U + ((size_t)(ns - 1ULL) << 3)) = 0ULL;
+            return (Oop)fs;
+        }
+    }
+    sqInt cls = (sqInt)unsignedLongAt((GIV(classTableFirstPage) + BaseHeaderSize) + ((sqInt)ci << 3));
+    return (Oop)instantiateClassindexableSize(cls, (sqInt)byte_len);
+}
+
+static inline Oop
+llvmir_li_normalize_digits(const uint32_t *digits, int64_t dlen, int neg)
+{
+    while (dlen > 0 && digits[dlen - 1] == 0U) {
+        dlen--;
+    }
+    if (dlen == 0) {
+        return (Oop)1ULL; /* SmallInteger 0 */
+    }
+    uint32_t top = digits[dlen - 1];
+    if (dlen <= 2) {
+        uint64_t mag = (dlen == 2)
+            ? (((uint64_t)top << 32) | (uint64_t)digits[0])
+            : (uint64_t)top;
+        if (neg) {
+            uint64_t min_mag = 0ULL - (uint64_t)MinSmallInteger;
+            if (mag <= min_mag) {
+                int64_t sv = (int64_t)(0ULL - mag);
+                return (Oop)(((uint64_t)sv << 3) | 1ULL);
+            }
+        } else {
+            if (mag <= (uint64_t)MaxSmallInteger) {
+                return (Oop)((mag << 3) | 1ULL);
+            }
+        }
+    }
+    int64_t byte_len = dlen * 4;
+    uint32_t v = top;
+    if (v <= 0xFFFFU) {
+        byte_len -= 2;
+    } else {
+        v >>= 16;
+    }
+    if (v <= 0xFFU) {
+        byte_len -= 1;
+    }
+    Oop res = llvmir_li_alloc_bytes(neg, byte_len);
+    if (!res) return 0;
+    memcpy((char *)(uintptr_t)res + SPUR_BASE_HEADER_SIZE, digits, (size_t)dlen * sizeof(uint32_t));
+    return res;
+}
+
+static void
+llvmir_simd_prim_li_cmp(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop second_o = *(const Oop *)sp;
+        Oop first_o  = *(const Oop *)(sp + 8);
+        uint32_t s1[2], s2[2];
+        const uint32_t *p1 = NULL, *p2 = NULL;
+        int64_t b1 = 0, b2 = 0, d1 = 0, d2 = 0;
+        int n1 = 0, n2 = 0;
+        if (llvmir_li_extract(first_o, s1, &p1, &b1, &d1, &n1)
+            && llvmir_li_extract(second_o, s2, &p2, &b2, &d2, &n2)) {
+            int64_t cmp;
+            if (OOP_IS_SMI(first_o)) {
+                if (OOP_IS_SMI(second_o)) {
+                    uint64_t m1 = ((uint64_t)s1[1] << 32) | (uint64_t)s1[0];
+                    uint64_t m2 = ((uint64_t)s2[1] << 32) | (uint64_t)s2[0];
+                    cmp = (m1 == m2) ? 0 : ((m1 < m2) ? -1 : 1);
+                } else {
+                    cmp = -1;
+                }
+            } else if (OOP_IS_SMI(second_o)) {
+                cmp = 1;
+            } else if (d1 != d2) {
+                cmp = (d2 > d1) ? -1 : 1;
+            } else {
+                cmp = (int64_t)llvmir_simd_li_cmp_u32(p1, p2, d1);
+            }
+            char *nsp = sp + 8;
+            *(Oop *)nsp = (Oop)(((uint64_t)cmp << 3) | 1ULL);
+            GIV(stackPointer) = nsp;
+            return;
+        }
+    }
+    g_simd_orig_li_cmp();
+}
+
+static void
+llvmir_simd_prim_li_add(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop second_o = *(const Oop *)sp;
+        Oop first_o  = *(const Oop *)(sp + 8);
+        uint32_t s1[2], s2[2];
+        const uint32_t *p1 = NULL, *p2 = NULL;
+        int64_t b1 = 0, b2 = 0, d1 = 0, d2 = 0;
+        int n1 = 0, n2 = 0;
+        if (llvmir_li_extract(first_o, s1, &p1, &b1, &d1, &n1)
+            && llvmir_li_extract(second_o, s2, &p2, &b2, &d2, &n2)) {
+            int64_t long_dlen  = (d1 < d2) ? d2 : d1;
+            int64_t short_dlen = (d1 <= d2) ? d1 : d2;
+            const uint32_t *p_short = (d1 <= d2) ? p1 : p2;
+            const uint32_t *p_long  = (d1 <= d2) ? p2 : p1;
+            if (long_dlen <= LLVMIR_LI_STACK_DIGITS) {
+                uint32_t sum_buf[LLVMIR_LI_STACK_DIGITS];
+                uint32_t over = llvmir_simd_li_add_u32(sum_buf, p_short, short_dlen, p_long, long_dlen);
+                Oop res;
+                if (over == 0U) {
+                    res = llvmir_li_normalize_digits(sum_buf, long_dlen, n1);
+                } else {
+                    res = llvmir_li_alloc_bytes(n1, (long_dlen * 4) + 1);
+                    if (res) {
+                        uint32_t *dst = (uint32_t *)((char *)(uintptr_t)res + SPUR_BASE_HEADER_SIZE);
+                        memcpy(dst, sum_buf, (size_t)long_dlen * sizeof(uint32_t));
+                        dst[long_dlen] = over;
+                    }
+                }
+                if (res != 0) {
+                    char *nsp = sp + 8;
+                    *(Oop *)nsp = res;
+                    GIV(stackPointer) = nsp;
+                    return;
+                }
+            }
+        }
+    }
+    g_simd_orig_li_add();
+}
+
+static void
+llvmir_simd_prim_li_sub(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop second_o = *(const Oop *)sp;
+        Oop first_o  = *(const Oop *)(sp + 8);
+        uint32_t s1[2], s2[2];
+        const uint32_t *p1 = NULL, *p2 = NULL;
+        int64_t b1 = 0, b2 = 0, d1 = 0, d2 = 0;
+        int n1 = 0, n2 = 0;
+        if (llvmir_li_extract(first_o, s1, &p1, &b1, &d1, &n1)
+            && llvmir_li_extract(second_o, s2, &p2, &b2, &d2, &n2)) {
+            if (d1 == d2) {
+                while (d1 > 1 && p1[d1 - 1] == p2[d1 - 1]) {
+                    d1--;
+                }
+                d2 = d1;
+            }
+            int first_smaller = (d1 < d2) || (d1 == d2 && d1 > 0 && p1[d1 - 1] < p2[d1 - 1]);
+            int64_t large_dlen = first_smaller ? d2 : d1;
+            int64_t small_dlen = first_smaller ? d1 : d2;
+            int neg = first_smaller ? (n1 == 0) : n1;
+            if (large_dlen <= LLVMIR_LI_STACK_DIGITS) {
+                uint32_t res_buf[LLVMIR_LI_STACK_DIGITS];
+                if (first_smaller) {
+                    llvmir_simd_li_sub_u32(res_buf, p1, small_dlen, p2, large_dlen);
+                } else {
+                    llvmir_simd_li_sub_u32(res_buf, p2, small_dlen, p1, large_dlen);
+                }
+                Oop res = llvmir_li_normalize_digits(res_buf, large_dlen, neg);
+                if (res != 0) {
+                    char *nsp = sp + 8;
+                    *(Oop *)nsp = res;
+                    GIV(stackPointer) = nsp;
+                    return;
+                }
+            }
+        }
+    }
+    g_simd_orig_li_sub();
+}
+
+static void
+llvmir_simd_prim_li_mul_neg(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 2) {
+        char *sp = GIV(stackPointer);
+        Oop neg_o    = *(const Oop *)sp;
+        Oop second_o = *(const Oop *)(sp + 8);
+        Oop first_o  = *(const Oop *)(sp + 16);
+        int neg = -1;
+        if (neg_o == (Oop)GIV(trueObj)) neg = 1;
+        else if (neg_o == (Oop)GIV(falseObj)) neg = 0;
+        if (neg >= 0) {
+            uint32_t s1[2], s2[2];
+            const uint32_t *p1 = NULL, *p2 = NULL;
+            int64_t b1 = 0, b2 = 0, d1 = 0, d2 = 0;
+            int n1 = 0, n2 = 0;
+            if (llvmir_li_extract(first_o, s1, &p1, &b1, &d1, &n1)
+                && llvmir_li_extract(second_o, s2, &p2, &b2, &d2, &n2)) {
+                int64_t short_blen = (b1 <= b2) ? b1 : b2;
+                int64_t long_blen  = (b1 <= b2) ? b2 : b1;
+                const uint32_t *p_short = (b1 <= b2) ? p1 : p2;
+                const uint32_t *p_long  = (b1 <= b2) ? p2 : p1;
+                int64_t short_dlen = (short_blen + 3) >> 2;
+                int64_t long_dlen  = (long_blen + 3) >> 2;
+                int64_t res_dlen   = (b1 + b2 + 3) >> 2;
+                /* Delegate operands above Karatsuba threshold (48 32-bit limbs = 24 64-bit limbs)
+                 * or stack buffer limit to LargeIntegersKernels.c! */
+                if (short_dlen < 48 && (short_dlen + long_dlen) <= LLVMIR_LI_STACK_DIGITS) {
+                    uint32_t prod_buf[LLVMIR_LI_STACK_DIGITS + 2];
+                    llvmir_simd_li_mul_u32(prod_buf, p_short, short_dlen, p_long, long_dlen);
+                    Oop res = llvmir_li_normalize_digits(prod_buf, res_dlen, neg);
+                    if (res != 0) {
+                        char *nsp = sp + 16;
+                        *(Oop *)nsp = res;
+                        GIV(stackPointer) = nsp;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    g_simd_orig_li_mul_neg();
+}
+
+static void
+llvmir_simd_prim_li_bitop(int op_kind, void (*orig_fn)(void))
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) == 1) {
+        char *sp = GIV(stackPointer);
+        Oop second_o = *(const Oop *)sp;
+        Oop first_o  = *(const Oop *)(sp + 8);
+        uint32_t s1[2], s2[2];
+        const uint32_t *p1 = NULL, *p2 = NULL;
+        int64_t b1 = 0, b2 = 0, d1 = 0, d2 = 0;
+        int n1 = 0, n2 = 0;
+        if (llvmir_li_extract(first_o, s1, &p1, &b1, &d1, &n1) && !n1
+            && llvmir_li_extract(second_o, s2, &p2, &b2, &d2, &n2) && !n2) {
+            const uint32_t *p_short = (b1 < b2) ? p1 : p2;
+            const uint32_t *p_long  = (b1 < b2) ? p2 : p1;
+            int64_t short_dlen = (((b1 < b2) ? b1 : b2) + 3) >> 2;
+            int64_t long_dlen  = (((b1 < b2) ? b2 : b1) + 3) >> 2;
+            int64_t out_dlen = (op_kind == 0) ? short_dlen : long_dlen;
+            if (out_dlen <= LLVMIR_LI_STACK_DIGITS) {
+                uint32_t res_buf[LLVMIR_LI_STACK_DIGITS];
+                if (op_kind == 0) {
+                    llvmir_simd_li_bitand_u32(res_buf, p_short, short_dlen, p_long);
+                } else if (op_kind == 1) {
+                    llvmir_simd_li_bitor_u32(res_buf, p_short, short_dlen, p_long, long_dlen);
+                } else {
+                    llvmir_simd_li_bitxor_u32(res_buf, p_short, short_dlen, p_long, long_dlen);
+                }
+                Oop res = llvmir_li_normalize_digits(res_buf, out_dlen, 0);
+                if (res != 0) {
+                    char *nsp = sp + 8;
+                    *(Oop *)nsp = res;
+                    GIV(stackPointer) = nsp;
+                    return;
+                }
+            }
+        }
+    }
+    orig_fn();
+}
+
+static void llvmir_simd_prim_li_bitand(void) { llvmir_simd_prim_li_bitop(0, g_simd_orig_li_bitand); }
+static void llvmir_simd_prim_li_bitor(void)  { llvmir_simd_prim_li_bitop(1, g_simd_orig_li_bitor); }
+static void llvmir_simd_prim_li_bitxor(void) { llvmir_simd_prim_li_bitop(2, g_simd_orig_li_bitxor); }
+
+/* =========================================================================
+ * Built-In Module 'SimdBulkVM' Named Primitives (Native + WebAssembly)
+ *   - Unsigned 32-bit bulk ops on WordArray / Bitmap (fmt 10..11)
+ *   - Signed 32-bit bulk ops on IntegerArray (fmt 10..11)
+ *   - IEEE-754 64-bit bulk ops on Float64Array (fmt 9)
+ * ========================================================================= */
+static uint32_t g_simdbulk_word_ci = 0U;
+static uint64_t g_simdbulk_word_ep = 0ULL;
+static uint32_t g_simdbulk_bmap_ci = 0U;
+static uint64_t g_simdbulk_bmap_ep = 0ULL;
+static uint32_t g_simdbulk_i32_ci  = 0U;
+static uint64_t g_simdbulk_i32_ep  = 0ULL;
+
+static inline int
+llvmir_simdbulk_u32_buf(Oop *io_oop, uint32_t **out_ptr, int64_t *out_len, int *out_immut)
+{
+    Oop o = llvmir_matrix_follow_fwd(*io_oop);
+    *io_oop = o;
+    float *fp = llvmir_prim_words32_data(o, out_len);
+    if (!fp) return 0;
+    uint32_t h  = *(const uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    int ok = ((ci == g_simdbulk_word_ci && g_simdbulk_word_ep == g_become_epoch)
+           || (ci == g_simdbulk_bmap_ci && g_simdbulk_bmap_ep == g_become_epoch));
+    if (__builtin_expect(!ok, 0)) {
+        if (!llvmir_matrix_verify_float_array_ci(ci, -1, 10U, 11U, "WordArray", 9U,
+                                                 &g_simdbulk_word_ci, &g_simdbulk_word_ep)
+            && !llvmir_matrix_verify_float_array_ci(ci, -1, 10U, 11U, "Bitmap", 6U,
+                                                    &g_simdbulk_bmap_ci, &g_simdbulk_bmap_ep)) {
+            return 0;
+        }
+    }
+    *out_ptr = (uint32_t *)fp;
+    if (out_immut) *out_immut = ((h & SPUR_IMMUTABLE_BIT) != 0U) ? 1 : 0;
+    return 1;
+}
+
+static inline int
+llvmir_simdbulk_i32_buf(Oop *io_oop, int32_t **out_ptr, int64_t *out_len, int *out_immut)
+{
+    Oop o = llvmir_matrix_follow_fwd(*io_oop);
+    *io_oop = o;
+    float *fp = llvmir_prim_words32_data(o, out_len);
+    if (!fp) return 0;
+    uint32_t h  = *(const uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (__builtin_expect(ci != g_simdbulk_i32_ci || g_simdbulk_i32_ep != g_become_epoch, 0)) {
+        if (!llvmir_matrix_verify_float_array_ci(ci, -1, 10U, 11U, "IntegerArray", 12U,
+                                                 &g_simdbulk_i32_ci, &g_simdbulk_i32_ep)) {
+            return 0;
+        }
+    }
+    *out_ptr = (int32_t *)fp;
+    if (out_immut) *out_immut = ((h & SPUR_IMMUTABLE_BIT) != 0U) ? 1 : 0;
+    return 1;
+}
+
+static inline Oop
+llvmir_simdbulk_box_i64(int64_t v)
+{
+    if (v >= MinSmallInteger && v <= MaxSmallInteger) {
+        return (Oop)(((uint64_t)v << 3) | 1ULL);
+    }
+    return (Oop)signed64BitIntegerFor((sqLong)v);
+}
+
+static inline Oop
+llvmir_simdbulk_box_u64(uint64_t v)
+{
+    if (v <= (uint64_t)MaxSmallInteger) {
+        return (Oop)((v << 3) | 1ULL);
+    }
+    return (Oop)positive64BitIntegerFor((usqLong)v);
+}
+
+static void
+llvmir_simdbulk_prim_u32_sum(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    uint32_t *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_simdbulk_u32_buf(&a_o, &p, &len, NULL)) { GIV(primFailCode) = PrimErrBadArgument; return; }
+    uint64_t res = (uint64_t)llvmir_simd_u32_sum(p, len);
+    Oop boxed = llvmir_simdbulk_box_u64(res);
+    if (__builtin_expect(!boxed, 0)) { GIV(primFailCode) = PrimErrNoMemory; return; }
+    char *nsp = GIV(stackPointer) + (size_t)ac * 8U;
+    *(Oop *)nsp = boxed;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_u32_minmax(int is_max)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    uint32_t *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_simdbulk_u32_buf(&a_o, &p, &len, NULL) || len <= 0) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    uint32_t res = is_max ? llvmir_simd_u32_max(p, len) : llvmir_simd_u32_min(p, len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = (Oop)(((uint64_t)res << 3) | 1ULL);
+    GIV(stackPointer) = nsp;
+}
+
+static void llvmir_simdbulk_prim_u32_min(void) { llvmir_simdbulk_prim_u32_minmax(0); }
+static void llvmir_simdbulk_prim_u32_max(void) { llvmir_simdbulk_prim_u32_minmax(1); }
+
+static void
+llvmir_simdbulk_prim_u32_axpy(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 3 && ac != 2) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop alpha_o = llvmir_matrix_follow_fwd(*(const Oop *)sp);
+    Oop x_o     = *(const Oop *)(sp + 8U);
+    Oop y_o     = *(const Oop *)(sp + 16U);
+    uint32_t *y_p = NULL, *x_p = NULL;
+    int64_t y_len = 0, x_len = 0;
+    int y_immut = 0;
+    if (!OOP_IS_SMI(alpha_o)
+        || !llvmir_simdbulk_u32_buf(&y_o, &y_p, &y_len, &y_immut)
+        || !llvmir_simdbulk_u32_buf(&x_o, &x_p, &x_len, NULL)
+        || x_len < y_len) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    int64_t alpha_v = SMI_VAL(alpha_o);
+    if (alpha_v < 0 || alpha_v > 0xFFFFFFFFLL) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if (y_immut) { GIV(primFailCode) = PrimErrNoModification; return; }
+    llvmir_simd_u32_axpy(y_p, x_p, (uint32_t)alpha_v, y_len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = y_o;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_u32_bitop(void (*kernel)(uint32_t *, const uint32_t *, int64_t))
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 2 && ac != 1) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop src_o = *(const Oop *)sp;
+    Oop dst_o = *(const Oop *)(sp + 8U);
+    uint32_t *dst_p = NULL, *src_p = NULL;
+    int64_t dst_len = 0, src_len = 0;
+    int dst_immut = 0;
+    if (!llvmir_simdbulk_u32_buf(&dst_o, &dst_p, &dst_len, &dst_immut)
+        || !llvmir_simdbulk_u32_buf(&src_o, &src_p, &src_len, NULL)
+        || src_len < dst_len) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if (dst_immut) { GIV(primFailCode) = PrimErrNoModification; return; }
+    kernel(dst_p, src_p, dst_len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = dst_o;
+    GIV(stackPointer) = nsp;
+}
+
+static void llvmir_simdbulk_prim_u32_bitand(void) { llvmir_simdbulk_prim_u32_bitop(llvmir_simd_u32_bitand); }
+static void llvmir_simdbulk_prim_u32_bitor(void)  { llvmir_simdbulk_prim_u32_bitop(llvmir_simd_u32_bitor); }
+static void llvmir_simdbulk_prim_u32_bitxor(void) { llvmir_simdbulk_prim_u32_bitop(llvmir_simd_u32_bitxor); }
+
+static void
+llvmir_simdbulk_prim_u32_ctpop(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    uint32_t *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_simdbulk_u32_buf(&a_o, &p, &len, NULL)) { GIV(primFailCode) = PrimErrBadArgument; return; }
+    int64_t res = llvmir_simd_u32_ctpop(p, len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = (Oop)(((uint64_t)res << 3) | 1ULL);
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_u32_hash(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    uint32_t *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_simdbulk_u32_buf(&a_o, &p, &len, NULL)) { GIV(primFailCode) = PrimErrBadArgument; return; }
+    uint32_t h = llvmir_simd_u32_hash(p, len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = (Oop)(((uint64_t)h << 3) | 1ULL);
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_i32_sum(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    int32_t *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_simdbulk_i32_buf(&a_o, &p, &len, NULL)) { GIV(primFailCode) = PrimErrBadArgument; return; }
+    int64_t res = llvmir_simd_i32_sum(p, len);
+    Oop boxed = llvmir_simdbulk_box_i64(res);
+    if (__builtin_expect(!boxed, 0)) { GIV(primFailCode) = PrimErrNoMemory; return; }
+    char *nsp = GIV(stackPointer) + (size_t)ac * 8U;
+    *(Oop *)nsp = boxed;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_i32_minmax(int is_max)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    int32_t *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_simdbulk_i32_buf(&a_o, &p, &len, NULL) || len <= 0) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    int32_t res = is_max ? llvmir_simd_i32_max(p, len) : llvmir_simd_i32_min(p, len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = (Oop)(((uint64_t)(int64_t)res << 3) | 1ULL);
+    GIV(stackPointer) = nsp;
+}
+
+static void llvmir_simdbulk_prim_i32_min(void) { llvmir_simdbulk_prim_i32_minmax(0); }
+static void llvmir_simdbulk_prim_i32_max(void) { llvmir_simdbulk_prim_i32_minmax(1); }
+
+static void
+llvmir_simdbulk_prim_i32_axpy(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 3 && ac != 2) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop alpha_o = llvmir_matrix_follow_fwd(*(const Oop *)sp);
+    Oop x_o     = *(const Oop *)(sp + 8U);
+    Oop y_o     = *(const Oop *)(sp + 16U);
+    int32_t *y_p = NULL, *x_p = NULL;
+    int64_t y_len = 0, x_len = 0;
+    int y_immut = 0;
+    if (!OOP_IS_SMI(alpha_o)
+        || !llvmir_simdbulk_i32_buf(&y_o, &y_p, &y_len, &y_immut)
+        || !llvmir_simdbulk_i32_buf(&x_o, &x_p, &x_len, NULL)
+        || x_len < y_len) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    int64_t alpha_v = SMI_VAL(alpha_o);
+    if (alpha_v < -2147483648LL || alpha_v > 2147483647LL) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if (y_immut) { GIV(primFailCode) = PrimErrNoModification; return; }
+    llvmir_simd_i32_axpy(y_p, x_p, (int32_t)alpha_v, y_len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = y_o;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_f64_sum(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    double *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_matrix_f64_buf(&a_o, &p, &len, NULL)) { GIV(primFailCode) = PrimErrBadArgument; return; }
+    double res = llvmir_simd_f64_sum(p, len);
+    Oop boxed = (Oop)floatObjectOf(res);
+    if (__builtin_expect(!boxed, 0)) { GIV(primFailCode) = PrimErrNoMemory; return; }
+    char *nsp = GIV(stackPointer) + (size_t)ac * 8U;
+    *(Oop *)nsp = boxed;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_f64_minmax(int is_max)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    double *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_matrix_f64_buf(&a_o, &p, &len, NULL) || len <= 0) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    double res = is_max ? llvmir_simd_f64_max(p, len) : llvmir_simd_f64_min(p, len);
+    Oop boxed = (Oop)floatObjectOf(res);
+    if (__builtin_expect(!boxed, 0)) { GIV(primFailCode) = PrimErrNoMemory; return; }
+    char *nsp = GIV(stackPointer) + (size_t)ac * 8U;
+    *(Oop *)nsp = boxed;
+    GIV(stackPointer) = nsp;
+}
+
+static void llvmir_simdbulk_prim_f64_min(void) { llvmir_simdbulk_prim_f64_minmax(0); }
+static void llvmir_simdbulk_prim_f64_max(void) { llvmir_simdbulk_prim_f64_minmax(1); }
+
+static void
+llvmir_simdbulk_prim_f64_axpy(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 3 && ac != 2) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop alpha_o = *(const Oop *)sp;
+    Oop x_o     = *(const Oop *)(sp + 8U);
+    Oop y_o     = *(const Oop *)(sp + 16U);
+    double *y_p = NULL, *x_p = NULL;
+    int64_t y_len = 0, x_len = 0;
+    double alpha_d = 0.0;
+    int y_immut = 0;
+    if (!llvmir_matrix_extract_double(alpha_o, &alpha_d)
+        || !llvmir_matrix_f64_buf(&y_o, &y_p, &y_len, &y_immut)
+        || !llvmir_matrix_f64_buf(&x_o, &x_p, &x_len, NULL)
+        || x_len < y_len) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if (y_immut) { GIV(primFailCode) = PrimErrNoModification; return; }
+    llvmir_simd_f64_axpy(y_p, x_p, alpha_d, y_len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = y_o;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_f64_hash(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    sqInt ac = GIV(argumentCount);
+    if (ac != 1 && ac != 0) { GIV(primFailCode) = PrimErrBadNumArgs; return; }
+    char *sp = GIV(stackPointer);
+    Oop a_o = *(const Oop *)sp;
+    double *p = NULL;
+    int64_t len = 0;
+    if (!llvmir_matrix_f64_buf(&a_o, &p, &len, NULL)) { GIV(primFailCode) = PrimErrBadArgument; return; }
+    uint32_t h = llvmir_simd_f64_hash((const uint32_t *)p, len);
+    char *nsp = sp + (size_t)ac * 8U;
+    *(Oop *)nsp = (Oop)(((uint64_t)h << 3) | 1ULL);
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_simdbulk_prim_info(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 0) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    sqInt arr = instantiateClassindexableSize(splObj(ClassArray), 3);
+    if (!arr) {
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    pushRemappableOop(arr);
+    sqInt mod_str = instantiateClassindexableSize(splObj(ClassByteString), 10);
+    arr = popRemappableOop();
+    if (!mod_str) {
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    memcpy((char *)(uintptr_t)mod_str + SPUR_BASE_HEADER_SIZE, "SimdBulkVM", 10U);
+    storePointerofObjectwithValue(0, arr, (sqInt)(((uint64_t)1ULL << 3) | 1ULL));
+    storePointerofObjectwithValue(1, arr, mod_str);
+    storePointerofObjectwithValue(2, arr, GIV(trueObj));
+    *(Oop *)GIV(stackPointer) = (Oop)arr;
+}
+
 #include "generic_dispatch.inc"
 
 static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
@@ -6579,6 +7976,30 @@ static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
             if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveGemmF32"))           return llvmir_matrix_prim_gemm_f32;
             if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveGemmF64"))           return llvmir_matrix_prim_gemm_f64;
             if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveMatrixVMInfo"))      return llvmir_matrix_prim_info;
+        }
+        return orig;
+    }
+    if (mod_len == 10 && memcmp(mod_p, "SimdBulkVM", 10) == 0) {
+        if (fn_len > 0) {
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32Sum"))          return llvmir_simdbulk_prim_u32_sum;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32Min"))          return llvmir_simdbulk_prim_u32_min;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32Max"))          return llvmir_simdbulk_prim_u32_max;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32Axpy"))         return llvmir_simdbulk_prim_u32_axpy;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32BitAnd"))       return llvmir_simdbulk_prim_u32_bitand;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32BitOr"))        return llvmir_simdbulk_prim_u32_bitor;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32BitXor"))       return llvmir_simdbulk_prim_u32_bitxor;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32Ctpop"))        return llvmir_simdbulk_prim_u32_ctpop;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveU32Hash"))         return llvmir_simdbulk_prim_u32_hash;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveI32Sum"))          return llvmir_simdbulk_prim_i32_sum;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveI32Min"))          return llvmir_simdbulk_prim_i32_min;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveI32Max"))          return llvmir_simdbulk_prim_i32_max;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveI32Axpy"))         return llvmir_simdbulk_prim_i32_axpy;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveF64Sum"))          return llvmir_simdbulk_prim_f64_sum;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveF64Min"))          return llvmir_simdbulk_prim_f64_min;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveF64Max"))          return llvmir_simdbulk_prim_f64_max;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveF64Axpy"))         return llvmir_simdbulk_prim_f64_axpy;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveF64Hash"))         return llvmir_simdbulk_prim_f64_hash;
+            if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveSimdBulkVMInfo"))  return llvmir_simdbulk_prim_info;
         }
         return orig;
     }
@@ -6665,6 +8086,67 @@ static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
         if (fn_len == 18 && memcmp(fn_p, "primitiveHashArray", 18) == 0) {
             g_simd_orig_f32_hash = orig;
             return llvmir_simd_prim_f32_hash;
+        }
+        return orig;
+    }
+    if (mod_len == 12 && memcmp(mod_p, "BitBltPlugin", 12) == 0) {
+        if (fn_len == 17 && memcmp(fn_p, "primitiveCopyBits", 17) == 0) {
+            g_simd_orig_bitblt_copy_bits = orig;
+            return llvmir_simd_prim_bitblt_copy_bits;
+        }
+        return orig;
+    }
+    if (mod_len == 15 && memcmp(mod_p, "Matrix2x3Plugin", 15) == 0) {
+        if (fn_len == 23 && memcmp(fn_p, "primitiveTransformPoint", 23) == 0) {
+            g_simd_orig_m23_transform_point = orig;
+            return llvmir_simd_prim_m23_transform_point;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveTransformRectInto", 26) == 0) {
+            g_simd_orig_m23_transform_rect = orig;
+            return llvmir_simd_prim_m23_transform_rect;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveComposeMatrix", 22) == 0) {
+            g_simd_orig_m23_compose = orig;
+            return llvmir_simd_prim_m23_compose;
+        }
+        if (fn_len == 19 && memcmp(fn_p, "primitiveIsIdentity", 19) == 0) {
+            g_simd_orig_m23_is_identity = orig;
+            return llvmir_simd_prim_m23_is_identity;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveIsPureTranslation", 26) == 0) {
+            g_simd_orig_m23_is_pure_trans = orig;
+            return llvmir_simd_prim_m23_is_pure_trans;
+        }
+        return orig;
+    }
+    if (mod_len == 13 && memcmp(mod_p, "LargeIntegers", 13) == 0) {
+        if (fn_len == 16 && memcmp(fn_p, "primDigitCompare", 16) == 0) {
+            g_simd_orig_li_cmp = orig;
+            return llvmir_simd_prim_li_cmp;
+        }
+        if (fn_len == 12 && memcmp(fn_p, "primDigitAdd", 12) == 0) {
+            g_simd_orig_li_add = orig;
+            return llvmir_simd_prim_li_add;
+        }
+        if (fn_len == 17 && memcmp(fn_p, "primDigitSubtract", 17) == 0) {
+            g_simd_orig_li_sub = orig;
+            return llvmir_simd_prim_li_sub;
+        }
+        if (fn_len == 25 && memcmp(fn_p, "primDigitMultiplyNegative", 25) == 0) {
+            g_simd_orig_li_mul_neg = orig;
+            return llvmir_simd_prim_li_mul_neg;
+        }
+        if (fn_len == 15 && memcmp(fn_p, "primDigitBitAnd", 15) == 0) {
+            g_simd_orig_li_bitand = orig;
+            return llvmir_simd_prim_li_bitand;
+        }
+        if (fn_len == 14 && memcmp(fn_p, "primDigitBitOr", 14) == 0) {
+            g_simd_orig_li_bitor = orig;
+            return llvmir_simd_prim_li_bitor;
+        }
+        if (fn_len == 15 && memcmp(fn_p, "primDigitBitXor", 15) == 0) {
+            g_simd_orig_li_bitxor = orig;
+            return llvmir_simd_prim_li_bitxor;
         }
         return orig;
     }

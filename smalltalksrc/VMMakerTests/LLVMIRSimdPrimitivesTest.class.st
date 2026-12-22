@@ -662,6 +662,34 @@ LLVMIRSimdPrimitivesTest >> testSlangGeneratesDeterministicC [
 	self assert: (c1 includesSubstring: 'llvmir_simd_mat_transpose_f64(').
 	self assert: (c1 includesSubstring: 'llvmir_simd_gemm_f32(').
 	self assert: (c1 includesSubstring: 'llvmir_simd_gemm_f64(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_bitblt_fill_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_bitblt_copy_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_bitblt_blend34_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_m23_transform_point(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_m23_transform_rect(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_m23_compose(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_cmp_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_add_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_sub_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_mul_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_bitand_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_bitor_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_li_bitxor_u32(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_u32_sum(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_u32_min(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_u32_max(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_u32_axpy(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_u32_ctpop(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_u32_hash(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_i32_sum(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_i32_min(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_i32_max(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_i32_axpy(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_f64_sum(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_f64_min(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_f64_max(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_f64_axpy(').
+	self assert: (c1 includesSubstring: 'llvmir_simd_f64_hash(').
 	self assert: (c1 includesSubstring: '__builtin_matrix_column_major_load(').
 	self assert: (c1 includesSubstring: '__builtin_matrix_column_major_store(').
 	self assert: (c1 includesSubstring: '__builtin_matrix_transpose(').
@@ -714,4 +742,238 @@ LLVMIRSimdPrimitivesTest >> testSlangGeneratesDeterministicC [
 							((trimmed beginsWith: '#') and: [ trimmed endsWith: 'if LLVMIR_HAVE_MATRIX' ]) ifTrue: [
 								bodyMatrixGuardCount := bodyMatrixGuardCount + 1 ] ] ] ] ].
 	self assert: bodyMatrixGuardCount equals: expectedMatrixCppIfCount
+]
+
+{ #category : 'tests - bitblt' }
+LLVMIRSimdPrimitivesTest >> testBitBltFillCopyAndRule34BlendParity [
+
+	| simdPrims scalarPrims dstSimd dstScalar src |
+	simdPrims := LLVMIRSimdPrimitives new.
+	scalarPrims := LLVMIRSimdPrimitives new simulateScalar: true; yourself.
+
+	"1. Solid fill across non-multiple-of-4 widths and pitched rows"
+	dstSimd := WordArray new: 23 * 5 withAll: 16r11223344.
+	dstScalar := dstSimd copy.
+	simdPrims
+		bitbltFillU32: (LLVMIRSimdPointer on: dstSimd offset: 2)
+		pitch: 23 fill: 16rFF804020 width: 19 height: 4.
+	scalarPrims
+		bitbltFillU32: (LLVMIRSimdPointer on: dstScalar offset: 2)
+		pitch: 23 fill: 16rFF804020 width: 19 height: 4.
+	self assert: dstSimd equals: dstScalar.
+	self assert: (dstSimd at: 1) equals: 16r11223344.
+	self assert: (dstSimd at: 3) equals: 16rFF804020.
+
+	"2. Forward, bottom-up, and horizontal-overlap copy"
+	src := WordArray new: 64.
+	1 to: 64 do: [ :i | src at: i put: (i * 16r01020304 bitAnd: 16rFFFFFFFF) ].
+	dstSimd := src copy.
+	dstScalar := src copy.
+	"Same-row overlapping shift right by 1 pixel (hDir = -1)"
+	simdPrims
+		bitbltCopyU32: (LLVMIRSimdPointer on: dstSimd offset: 1)
+		dstPitch: 16
+		src: (LLVMIRSimdPointer on: dstSimd offset: 0)
+		srcPitch: 16 width: 15 height: 3 vDir: 1 hDir: -1.
+	scalarPrims
+		bitbltCopyU32: (LLVMIRSimdPointer on: dstScalar offset: 1)
+		dstPitch: 16
+		src: (LLVMIRSimdPointer on: dstScalar offset: 0)
+		srcPitch: 16 width: 15 height: 3 vDir: 1 hDir: -1.
+	self assert: dstSimd equals: dstScalar.
+
+	"3. Rule 34 premultiplied alpha-blend (opaque, transparent, translucent, saturating glow)"
+	src := WordArray withAll: #(
+		16r00000000 16rFF123456 16r80402010 16r00FFFFFF
+		16r00000000 16r00112233 16r00AABBCC 16r00000000
+		16r40302010 16rFFABCDEF 16rC0804020 16r01010101
+		16rFE807060 16r7F3F1F0F 16r00102030 ).
+	dstSimd := WordArray withAll: #(
+		16rFFFFFFFF 16r80706050 16rFF804020 16rFF102030
+		16rFFFFFFFF 16r12345678 16rCAFEBABE 16r000000FF
+		16r80402010 16r00000000 16rFFFFFFFF 16rFEFEFEFE
+		16r12345678 16r87654321 16rFFFFFFFF ).
+	dstScalar := dstSimd copy.
+	simdPrims
+		bitbltBlend34U32: (LLVMIRSimdPointer on: dstSimd)
+		dstPitch: 15
+		src: (LLVMIRSimdPointer on: src)
+		srcPitch: 15 width: 15 height: 1.
+	scalarPrims
+		bitbltBlend34U32: (LLVMIRSimdPointer on: dstScalar)
+		dstPitch: 15
+		src: (LLVMIRSimdPointer on: src)
+		srcPitch: 15 width: 15 height: 1.
+	self assert: dstSimd equals: dstScalar.
+	"alphaSourceBlendBits32 parity: srcAlpha = 0 MUST preserve destination untouched"
+	self assert: (dstSimd at: 1) equals: 16rFFFFFFFF.
+	self assert: (dstSimd at: 4) equals: 16rFF102030.
+	self assert: (dstSimd at: 5) equals: 16rFFFFFFFF.
+	self assert: (dstSimd at: 6) equals: 16r12345678.
+	self assert: (dstSimd at: 15) equals: 16rFFFFFFFF.
+	self assert: (dstSimd at: 2) equals: 16rFF123456
+]
+
+{ #category : 'tests - matrix2x3' }
+LLVMIRSimdPrimitivesTest >> testMatrix2x3TransformAndComposeParity [
+
+	| simdPrims scalarPrims m1 m2 out1 out2 r1 r2 c1 c2 |
+	simdPrims := LLVMIRSimdPrimitives new.
+	scalarPrims := LLVMIRSimdPrimitives new simulateScalar: true; yourself.
+	m1 := Float32Array withAll: #( 1.5 -0.5 10.25 0.75 2.0 -4.5 ).
+	m2 := Float32Array withAll: #( 0.5 1.25 -3.0 -1.0 0.75 8.5 ).
+
+	out1 := Float64Array new: 2.
+	out2 := Float64Array new: 2.
+	simdPrims m23TransformPoint: (LLVMIRSimdPointer on: out1) matrix: (LLVMIRSimdPointer on: m1) x: -12.5 y: 37.25.
+	scalarPrims m23TransformPoint: (LLVMIRSimdPointer on: out2) matrix: (LLVMIRSimdPointer on: m1) x: -12.5 y: 37.25.
+	self assert: out1 equals: out2.
+
+	r1 := Float64Array new: 4.
+	r2 := Float64Array new: 4.
+	simdPrims m23TransformRect: (LLVMIRSimdPointer on: r1) matrix: (LLVMIRSimdPointer on: m1) ox: -10.0 oy: -20.0 cx: 30.0 cy: 50.0.
+	scalarPrims m23TransformRect: (LLVMIRSimdPointer on: r2) matrix: (LLVMIRSimdPointer on: m1) ox: -10.0 oy: -20.0 cx: 30.0 cy: 50.0.
+	self assert: r1 equals: r2.
+
+	c1 := m1 copy.
+	c2 := m1 copy.
+	"In-place aliased compose (dst == m1)"
+	simdPrims m23Compose: (LLVMIRSimdPointer on: c1) m1: (LLVMIRSimdPointer on: c1) m2: (LLVMIRSimdPointer on: m2).
+	scalarPrims m23Compose: (LLVMIRSimdPointer on: c2) m1: (LLVMIRSimdPointer on: c2) m2: (LLVMIRSimdPointer on: m2).
+	self assert: c1 equals: c2
+]
+
+{ #category : 'tests - largeintegers' }
+LLVMIRSimdPrimitivesTest >> testLargeIntegersLimbKernelsParity [
+
+	| simdPrims scalarPrims a b out1 out2 c1 c2 |
+	simdPrims := LLVMIRSimdPrimitives new.
+	scalarPrims := LLVMIRSimdPrimitives new simulateScalar: true; yourself.
+	a := WordArray withAll: #( 16rFFFFFFFF 16rFFFFFFFF 16r80000000 16r12345678 16r9ABCDEF0 16r00000001 16r77777777 ).
+	b := WordArray withAll: #( 16r00000001 16r00000000 16r80000000 16r12345678 16r9ABCDEF0 16r00000001 16r77777777 ).
+
+	self
+		assert: (simdPrims liCmpU32: (LLVMIRSimdPointer on: a) with: (LLVMIRSimdPointer on: b) length: 7)
+		equals: 1.
+	self
+		assert: (simdPrims liCmpU32: (LLVMIRSimdPointer on: b) with: (LLVMIRSimdPointer on: a) length: 7)
+		equals: -1.
+	self
+		assert: (simdPrims liCmpU32: (LLVMIRSimdPointer on: a) with: (LLVMIRSimdPointer on: a copy) length: 7)
+		equals: 0.
+
+	out1 := WordArray new: 7.
+	out2 := WordArray new: 7.
+	c1 := simdPrims liAddU32: (LLVMIRSimdPointer on: out1) short: (LLVMIRSimdPointer on: b) shortLen: 5 long: (LLVMIRSimdPointer on: a) longLen: 7.
+	c2 := scalarPrims liAddU32: (LLVMIRSimdPointer on: out2) short: (LLVMIRSimdPointer on: b) shortLen: 5 long: (LLVMIRSimdPointer on: a) longLen: 7.
+	self assert: c1 equals: c2.
+	self assert: out1 equals: out2.
+
+	c1 := simdPrims liSubU32: (LLVMIRSimdPointer on: out1) small: (LLVMIRSimdPointer on: b) smallLen: 5 large: (LLVMIRSimdPointer on: a) largeLen: 7.
+	c2 := scalarPrims liSubU32: (LLVMIRSimdPointer on: out2) small: (LLVMIRSimdPointer on: b) smallLen: 5 large: (LLVMIRSimdPointer on: a) largeLen: 7.
+	self assert: c1 equals: 0.
+	self assert: c1 equals: c2.
+	self assert: out1 equals: out2.
+
+	out1 := WordArray new: 12.
+	out2 := WordArray new: 12.
+	simdPrims liMulU32: (LLVMIRSimdPointer on: out1) short: (LLVMIRSimdPointer on: b) shortLen: 5 long: (LLVMIRSimdPointer on: a) longLen: 7.
+	scalarPrims liMulU32: (LLVMIRSimdPointer on: out2) short: (LLVMIRSimdPointer on: b) shortLen: 5 long: (LLVMIRSimdPointer on: a) longLen: 7.
+	self assert: out1 equals: out2.
+
+	#( #liBitOrU32:short:shortLen:long:longLen: #liBitXorU32:short:shortLen:long:longLen: ) do: [ :sel |
+		out1 := WordArray new: 7.
+		out2 := WordArray new: 7.
+		simdPrims perform: sel withArguments: { (LLVMIRSimdPointer on: out1). (LLVMIRSimdPointer on: b). 5. (LLVMIRSimdPointer on: a). 7 }.
+		scalarPrims perform: sel withArguments: { (LLVMIRSimdPointer on: out2). (LLVMIRSimdPointer on: b). 5. (LLVMIRSimdPointer on: a). 7 }.
+		self assert: out1 equals: out2 ].
+
+	out1 := WordArray new: 5.
+	out2 := WordArray new: 5.
+	simdPrims liBitAndU32: (LLVMIRSimdPointer on: out1) short: (LLVMIRSimdPointer on: b) shortLen: 5 long: (LLVMIRSimdPointer on: a).
+	scalarPrims liBitAndU32: (LLVMIRSimdPointer on: out2) short: (LLVMIRSimdPointer on: b) shortLen: 5 long: (LLVMIRSimdPointer on: a).
+	self assert: out1 equals: out2
+]
+
+{ #category : 'tests - bulk' }
+LLVMIRSimdPrimitivesTest >> testBulkWordIntegerAndFloat64KernelsParity [
+
+	| simdPrims scalarPrims uArr uArr2 iArr iArr2 fArr fArrNegZero y1 y2 |
+	simdPrims := LLVMIRSimdPrimitives new.
+	scalarPrims := LLVMIRSimdPrimitives new simulateScalar: true; yourself.
+
+	uArr := WordArray withAll: #( 16rFFFFFFFF 16rFFFFFFFF 16r80000000 42 7 16r7FFFFFFF 16r12345678 99 16rDEADBEEF ).
+	self
+		assert: (simdPrims u32Sum: (LLVMIRSimdPointer on: uArr) length: uArr size)
+		equals: (scalarPrims u32Sum: (LLVMIRSimdPointer on: uArr) length: uArr size).
+	self assert: (simdPrims u32Min: (LLVMIRSimdPointer on: uArr) length: uArr size) equals: 7.
+	self assert: (simdPrims u32Max: (LLVMIRSimdPointer on: uArr) length: uArr size) equals: 16rFFFFFFFF.
+	self
+		assert: (simdPrims u32Ctpop: (LLVMIRSimdPointer on: uArr) length: uArr size)
+		equals: (scalarPrims u32Ctpop: (LLVMIRSimdPointer on: uArr) length: uArr size).
+	self
+		assert: (simdPrims u32Hash: (LLVMIRSimdPointer on: uArr) length: uArr size)
+		equals: (scalarPrims u32Hash: (LLVMIRSimdPointer on: uArr) length: uArr size).
+
+	uArr2 := uArr copy.
+	y1 := uArr copy.
+	y2 := uArr copy.
+	simdPrims u32Axpy: (LLVMIRSimdPointer on: y1) x: (LLVMIRSimdPointer on: uArr2) alpha: 3 length: y1 size.
+	scalarPrims u32Axpy: (LLVMIRSimdPointer on: y2) x: (LLVMIRSimdPointer on: uArr2) alpha: 3 length: y2 size.
+	self assert: y1 equals: y2.
+
+	iArr := IntegerArray withAll: #( -2147483648 -2147483648 2147483647 -1 0 42 -999 1024 -77 ).
+	self
+		assert: (simdPrims i32Sum: (LLVMIRSimdPointer on: iArr) length: iArr size)
+		equals: (scalarPrims i32Sum: (LLVMIRSimdPointer on: iArr) length: iArr size).
+	self assert: (simdPrims i32Min: (LLVMIRSimdPointer on: iArr) length: iArr size) equals: -2147483648.
+	self assert: (simdPrims i32Max: (LLVMIRSimdPointer on: iArr) length: iArr size) equals: 2147483647.
+	iArr2 := iArr copy.
+	y1 := iArr copy.
+	y2 := iArr copy.
+	simdPrims i32Axpy: (LLVMIRSimdPointer on: y1) x: (LLVMIRSimdPointer on: iArr2) alpha: -5 length: y1 size.
+	scalarPrims i32Axpy: (LLVMIRSimdPointer on: y2) x: (LLVMIRSimdPointer on: iArr2) alpha: -5 length: y2 size.
+	self assert: y1 equals: y2.
+
+	fArr := Float64Array withAll: #( 0.1 -3.5 12.25 -100.5 42.3 88.75 -0.25 1.0e-7 3.141592653589793 ).
+	self
+		assert: (simdPrims f64Sum: (LLVMIRSimdPointer on: fArr) length: fArr size) asIEEE64BitWord
+		equals: (scalarPrims f64Sum: (LLVMIRSimdPointer on: fArr) length: fArr size) asIEEE64BitWord.
+	self assert: (simdPrims f64Min: (LLVMIRSimdPointer on: fArr) length: fArr size) equals: -100.5.
+	self assert: (simdPrims f64Max: (LLVMIRSimdPointer on: fArr) length: fArr size) equals: 88.75.
+
+	"Signed-zero parity across SIMD and scalar regardless of lane order"
+	#( #( 1.0 -0.0 0.0 1.0 ) #( 1.0 0.0 -0.0 1.0 ) #( 0.0 -0.0 ) #( -0.0 0.0 ) ) do: [ :zVals |
+		| zArr |
+		zArr := Float64Array withAll: zVals.
+		self assert: (simdPrims f64Min: (LLVMIRSimdPointer on: zArr) length: zArr size) signBit equals: 1.
+		self assert: (scalarPrims f64Min: (LLVMIRSimdPointer on: zArr) length: zArr size) signBit equals: 1 ].
+	#( #( -1.0 -0.0 0.0 -1.0 ) #( -1.0 0.0 -0.0 -1.0 ) #( 0.0 -0.0 ) #( -0.0 0.0 ) ) do: [ :zVals |
+		| zArr |
+		zArr := Float64Array withAll: zVals.
+		self assert: (simdPrims f64Max: (LLVMIRSimdPointer on: zArr) length: zArr size) signBit equals: 0.
+		self assert: (scalarPrims f64Max: (LLVMIRSimdPointer on: zArr) length: zArr size) signBit equals: 0 ].
+
+	"NaN propagation in f64Min / f64Max"
+	y1 := Float64Array withAll: { 1.0. Float nan. -5.0 }.
+	self assert: (simdPrims f64Min: (LLVMIRSimdPointer on: y1) length: 3) isNaN.
+	self assert: (simdPrims f64Max: (LLVMIRSimdPointer on: y1) length: 3) isNaN.
+
+	"f64Hash normalizes -0.0 and +0.0 to identical hashes and matches scalar mode"
+	fArrNegZero := fArr copy.
+	fArrNegZero at: 1 put: -0.0.
+	self
+		assert: (simdPrims
+			f64Hash: (LLVMIRSimdPointer on: (WordArray withAll: #( 0 0 1 2 3 4 5 6 7 8 )))
+			length: 5)
+		equals: (simdPrims
+			f64Hash: (LLVMIRSimdPointer on: (WordArray withAll: #( 0 16r80000000 1 2 3 4 5 6 7 8 )))
+			length: 5).
+	self
+		assert: (simdPrims
+			f64Hash: (LLVMIRSimdPointer on: (WordArray withAll: #( 0 16r80000000 1 2 3 4 5 6 7 8 )))
+			length: 5)
+		equals: (scalarPrims
+			f64Hash: (LLVMIRSimdPointer on: (WordArray withAll: #( 0 16r80000000 1 2 3 4 5 6 7 8 )))
+			length: 5)
 ]

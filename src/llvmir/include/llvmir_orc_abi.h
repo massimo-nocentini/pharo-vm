@@ -21,6 +21,7 @@ extern "C" {
 
 /* Bit flags on LLVMIRAotEntry.flags (bits 0..3 reserved for OSR/M6/M4/M5/pin) */
 #define LLVMIR_AOT_FLAG_SPECULATIVE (1U << 4)
+#define LLVMIR_AOT_FLAG_LIT_KEYED   (1U << 5)
 
 enum {
     LLVMIR_PIC_STATE_EMPTY      = 0U,

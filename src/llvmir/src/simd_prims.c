@@ -33,12 +33,26 @@ typedef double   v2f64 __attribute__((vector_size(16)));
 
 static inline v16u8 load_v16u8(const uint8_t *p) { v16u8 v; __builtin_memcpy(&v, p, 16); return v; }
 static inline void store_v16u8(uint8_t *p, v16u8 v) { __builtin_memcpy(p, &v, 16); }
+static inline v4u32 load_v4u32(const void *p) { v4u32 v; __builtin_memcpy(&v, p, 16); return v; }
+static inline void store_v4u32(void *p, v4u32 v) { __builtin_memcpy(p, &v, 16); }
+static inline v4i32 load_v4i32(const int32_t *p) { v4i32 v; __builtin_memcpy(&v, p, 16); return v; }
+static inline __attribute__((unused)) void store_v4i32(int32_t *p, v4i32 v) { __builtin_memcpy(p, &v, 16); }
 static inline v4f32 load_v4f32(const float *p) { v4f32 v; __builtin_memcpy(&v, p, 16); return v; }
 static inline v2f64 load_v2f64(const double *p) { v2f64 v; __builtin_memcpy(&v, p, 16); return v; }
+static inline void store_v2f64(double *p, v2f64 v) { __builtin_memcpy(p, &v, 16); }
 
 static inline v16u8 splat_v16u8(uint8_t x) { return (v16u8){ x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x }; }
+static inline v4u32 splat_v4u32(uint32_t x) { return (v4u32){ x, x, x, x }; }
+static inline __attribute__((unused)) v4i32 splat_v4i32(int32_t x) { return (v4i32){ x, x, x, x }; }
 static inline v4f32 splat_v4f32(float x) { return (v4f32){ x, x, x, x }; }
 static inline v2f64 splat_v2f64(double x) { return (v2f64){ x, x }; }
+
+static inline v4u32 min_v4u32(v4u32 a, v4u32 b) { v4u32 m = (v4u32)(a < b); return (a & m) | (b & ~m); }
+static inline v4u32 max_v4u32(v4u32 a, v4u32 b) { v4u32 m = (v4u32)(a > b); return (a & m) | (b & ~m); }
+static inline v4i32 min_v4i32(v4i32 a, v4i32 b) { v4u32 m = (v4u32)(a < b); return (v4i32)(((v4u32)a & m) | ((v4u32)b & ~m)); }
+static inline v4i32 max_v4i32(v4i32 a, v4i32 b) { v4u32 m = (v4u32)(a > b); return (v4i32)(((v4u32)a & m) | ((v4u32)b & ~m)); }
+static inline v2f64 min_v2f64(v2f64 a, v2f64 b) { return (v2f64){ (a[0] != a[0]) ? a[0] : ((a[0] < b[0]) ? a[0] : b[0]), (a[1] != a[1]) ? a[1] : ((a[1] < b[1]) ? a[1] : b[1]) }; }
+static inline v2f64 max_v2f64(v2f64 a, v2f64 b) { return (v2f64){ (a[0] != a[0]) ? a[0] : ((a[0] > b[0]) ? a[0] : b[0]), (a[1] != a[1]) ? a[1] : ((a[1] > b[1]) ? a[1] : b[1]) }; }
 
 static inline v16u8 masked_load_v16u8(const uint8_t *p, int64_t rem) {
     uint8_t tmp[16] = { 0 };
@@ -2524,4 +2538,1930 @@ llvmir_simd_gemm_f64(double *_c, const double *_a, const double *_b, int64_t _m,
 		}
 		_jb += 32;
 	}
+}
+
+/* =========================================================================
+ * 15. BitBltPlugin ARGB32 kernels (solid fill, Rule 3 copy, Rule 34 premultiplied alpha-blend)
+ * ========================================================================= */
+
+/* LLVMIRSimdPrimitives>>#bitbltFillU32:pitch:fill:width:height: */
+void
+llvmir_simd_bitblt_fill_u32(uint32_t *_dst, int64_t _dstPitch, uint32_t _fillWord, int64_t _w, int64_t _h)
+{
+	int64_t _row;
+	int64_t _rowOff;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vFill;
+#endif
+	int64_t _x;
+
+	if ((_w <= 0) || (_h <= 0)) {
+		return;
+	}
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vFill = splat_v4u32(_fillWord);
+		_row = 0;
+		while (_row < _h) {
+			_rowOff = _row * _dstPitch;
+			_x = 0;
+			while ((_x + 16) <= _w) {
+				store_v4u32((_dst + _rowOff) + _x, _vFill);
+				store_v4u32(((_dst + _rowOff) + _x) + 4, _vFill);
+				store_v4u32(((_dst + _rowOff) + _x) + 8, _vFill);
+				store_v4u32(((_dst + _rowOff) + _x) + 12, _vFill);
+				_x += 16;
+			}
+			while ((_x + 4) <= _w) {
+				store_v4u32((_dst + _rowOff) + _x, _vFill);
+				_x += 4;
+			}
+			while (_x < _w) {
+				_dst[_rowOff + _x] = _fillWord;
+				_x += 1;
+			}
+			_row += 1;
+		}
+		return;
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	_row = 0;
+	while (_row < _h) {
+		_rowOff = _row * _dstPitch;
+		_x = 0;
+		while (_x < _w) {
+			_dst[_rowOff + _x] = _fillWord;
+			_x += 1;
+		}
+		_row += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#bitbltCopyU32:dstPitch:src:srcPitch:width:height:vDir:hDir: */
+void
+llvmir_simd_bitblt_copy_u32(uint32_t *_dst, int64_t _dstPitch, const uint32_t *_src, int64_t _srcPitch, int64_t _w, int64_t _h, int32_t _vDir, int32_t _hDir)
+{
+	int64_t _dstOff;
+	int64_t _dstStep;
+	int64_t _row;
+	int64_t _srcOff;
+	int64_t _srcStep;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v1;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v2;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v3;
+#endif
+	int64_t _x;
+
+	if ((_w <= 0) || (_h <= 0)) {
+		return;
+	}
+	if (_vDir < 0) {
+		_dstOff = (_h - 1) * _dstPitch;
+		_srcOff = (_h - 1) * _srcPitch;
+		_dstStep = 0 - _dstPitch;
+		_srcStep = 0 - _srcPitch;
+	} else {
+		_dstOff = 0;
+		_srcOff = 0;
+		_dstStep = _dstPitch;
+		_srcStep = _srcPitch;
+	}
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_row = 0;
+		while (_row < _h) {
+			if (_hDir < 0) {
+				_x = _w;
+				while (_x >= 4) {
+					_x -= 4;
+					_v0 = load_v4u32((_src + _srcOff) + _x);
+					store_v4u32((_dst + _dstOff) + _x, _v0);
+				}
+				while (_x > 0) {
+					_x -= 1;
+					_dst[_dstOff + _x] = _src[_srcOff + _x];
+				}
+			} else {
+				_x = 0;
+				while ((_x + 16) <= _w) {
+					_v0 = load_v4u32((_src + _srcOff) + _x);
+					_v1 = load_v4u32(((_src + _srcOff) + _x) + 4);
+					_v2 = load_v4u32(((_src + _srcOff) + _x) + 8);
+					_v3 = load_v4u32(((_src + _srcOff) + _x) + 12);
+					store_v4u32((_dst + _dstOff) + _x, _v0);
+					store_v4u32(((_dst + _dstOff) + _x) + 4, _v1);
+					store_v4u32(((_dst + _dstOff) + _x) + 8, _v2);
+					store_v4u32(((_dst + _dstOff) + _x) + 12, _v3);
+					_x += 16;
+				}
+				while ((_x + 4) <= _w) {
+					_v0 = load_v4u32((_src + _srcOff) + _x);
+					store_v4u32((_dst + _dstOff) + _x, _v0);
+					_x += 4;
+				}
+				while (_x < _w) {
+					_dst[_dstOff + _x] = _src[_srcOff + _x];
+					_x += 1;
+				}
+			}
+			_dstOff += _dstStep;
+			_srcOff += _srcStep;
+			_row += 1;
+		}
+		return;
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	_row = 0;
+	while (_row < _h) {
+		if (_hDir < 0) {
+			_x = _w;
+			while (_x > 0) {
+				_x -= 1;
+				_dst[_dstOff + _x] = _src[_srcOff + _x];
+			}
+		} else {
+			_x = 0;
+			while (_x < _w) {
+				_dst[_dstOff + _x] = _src[_srcOff + _x];
+				_x += 1;
+			}
+		}
+		_dstOff += _dstStep;
+		_srcOff += _srcStep;
+		_row += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#bitbltBlend34U32:dstPitch:src:srcPitch:width:height: */
+void
+llvmir_simd_bitblt_blend34_u32(uint32_t *_dst, int64_t _dstPitch, const uint32_t *_src, int64_t _srcPitch, int64_t _w, int64_t _h)
+{
+	uint32_t _ag;
+	int64_t _dstOff;
+	uint32_t _dw;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mAllOnes;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mCarry;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mFF;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mOne;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mOpaque;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mRB;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mZero;
+#endif
+	uint32_t _rb;
+	int64_t _row;
+	uint32_t _sAlpha;
+	int64_t _srcOff;
+	uint32_t _sw;
+	uint32_t _unA;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAG;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAlpha;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAMask;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vBlend;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vd;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vNZMask;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vRB;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vs;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vUnA;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vZMask;
+#endif
+	int64_t _x;
+
+	if ((_w <= 0) || (_h <= 0)) {
+		return;
+	}
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_mZero = splat_v4u32(0U);
+		_mOne = splat_v4u32(1U);
+		_mAllOnes = splat_v4u32(4294967295U);
+		_mRB = splat_v4u32(16711935U);
+		_mCarry = splat_v4u32(16777472U);
+		_mFF = splat_v4u32(255U);
+		_mOpaque = splat_v4u32(4278190080U);
+		_row = 0;
+		while (_row < _h) {
+			_dstOff = _row * _dstPitch;
+			_srcOff = _row * _srcPitch;
+			_x = 0;
+			while ((_x + 4) <= _w) {
+				_vs = load_v4u32((_src + _srcOff) + _x);
+				_vAMask = _vs & _mOpaque;
+				if ((any_mask_v4i32(_vAMask != _mZero)) != 0) {
+					if ((any_mask_v4i32(_vAMask != _mOpaque)) == 0) {
+						store_v4u32((_dst + _dstOff) + _x, _vs);
+					} else {
+						_vd = load_v4u32((_dst + _dstOff) + _x);
+						_vAlpha = _vs >> 24;
+						_vUnA = _mFF - _vAlpha;
+						_vZMask = _mZero - ((_vAlpha - _mOne) >> 0x1F);
+						_vNZMask = _vZMask ^ _mAllOnes;
+						_vRB = ((((_vd & _mRB) * _vUnA) >> 8) & _mRB) + (_vs & _mRB);
+						_vAG = (((((_vd >> 8) & _mRB) * _vUnA) >> 8) & _mRB) + ((_vs >> 8) & _mRB);
+						_vRB = (_vRB & _mRB) | (((_vRB & _mCarry) * _mFF) >> 8);
+						_vAG = ((_vAG & _mRB) << 8) | ((_vAG & _mCarry) * _mFF);
+						_vBlend = _vAG | _vRB;
+						store_v4u32((_dst + _dstOff) + _x, (_vd & _vZMask) | (_vBlend & _vNZMask));
+					}
+				}
+				_x += 4;
+			}
+			while (_x < _w) {
+				_sw = _src[_srcOff + _x];
+				_sAlpha = ((uint32_t) _sw ) >> 24;
+				if (_sAlpha != 0U) {
+					if (_sAlpha == 255U) {
+						_dst[_dstOff + _x] = _sw;
+					} else {
+						_dw = _dst[_dstOff + _x];
+						_unA = 255U - _sAlpha;
+						_rb = ((((uint32_t) ((_dw & 16711935U) * _unA) ) >> 8) & 16711935U) + (_sw & 16711935U);
+						_ag = ((((uint32_t) (((((uint32_t) _dw ) >> 8) & 16711935U) * _unA) ) >> 8) & 16711935U) + ((((uint32_t) _sw ) >> 8) & 16711935U);
+						_rb = (_rb & 16711935U) | (((uint32_t) ((_rb & 16777472U) * 255U) ) >> 8);
+						_ag = (((uint32_t) (_ag & 16711935U) ) << 8) | ((uint32_t) ((_ag & 16777472U) * 255U) );
+						_dst[_dstOff + _x] = _ag | _rb;
+					}
+				}
+				_x += 1;
+			}
+			_row += 1;
+		}
+		return;
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	_row = 0;
+	while (_row < _h) {
+		_dstOff = _row * _dstPitch;
+		_srcOff = _row * _srcPitch;
+		_x = 0;
+		while (_x < _w) {
+			_sw = _src[_srcOff + _x];
+			_sAlpha = ((uint32_t) _sw ) >> 24;
+			if (_sAlpha != 0U) {
+				if (_sAlpha == 255U) {
+					_dst[_dstOff + _x] = _sw;
+				} else {
+					_dw = _dst[_dstOff + _x];
+					_unA = 255U - _sAlpha;
+					_rb = ((((uint32_t) ((_dw & 16711935U) * _unA) ) >> 8) & 16711935U) + (_sw & 16711935U);
+					_ag = ((((uint32_t) (((((uint32_t) _dw ) >> 8) & 16711935U) * _unA) ) >> 8) & 16711935U) + ((((uint32_t) _sw ) >> 8) & 16711935U);
+					_rb = (_rb & 16711935U) | (((uint32_t) ((_rb & 16777472U) * 255U) ) >> 8);
+					_ag = (((uint32_t) (_ag & 16711935U) ) << 8) | ((uint32_t) ((_ag & 16777472U) * 255U) );
+					_dst[_dstOff + _x] = _ag | _rb;
+				}
+			}
+			_x += 1;
+		}
+		_row += 1;
+	}
+}
+
+/* =========================================================================
+ * 16. Matrix2x3Plugin 2D affine point/rectangle/compose kernels
+ * ========================================================================= */
+
+/* LLVMIRSimdPrimitives>>#m23TransformPoint:matrix:x:y: */
+void
+llvmir_simd_m23_transform_point(double *_outXY, const float *_m, double _x, double _y)
+{
+#if LLVMIR_HAVE_SIMD128
+	double _c03[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	double _c14[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	double _c25[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vm03;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vm14;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vm25;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vRes;
+#endif
+
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_c03[0] = ((double) (_m[0]) );
+		_c03[1] = ((double) (_m[3]) );
+		_c14[0] = ((double) (_m[1]) );
+		_c14[1] = ((double) (_m[4]) );
+		_c25[0] = ((double) (_m[2]) );
+		_c25[1] = ((double) (_m[5]) );
+		_vm03 = load_v2f64(_c03);
+		_vm14 = load_v2f64(_c14);
+		_vm25 = load_v2f64(_c25);
+		_vRes = (((splat_v2f64(_x)) * _vm03) + ((splat_v2f64(_y)) * _vm14)) + _vm25;
+		store_v2f64(_outXY, _vRes);
+		return;
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	_outXY[0] = ((_x * ((double) (_m[0]) )) + (_y * ((double) (_m[1]) ))) + ((double) (_m[2]) );
+	_outXY[1] = ((_x * ((double) (_m[3]) )) + (_y * ((double) (_m[4]) ))) + ((double) (_m[5]) );
+}
+
+/* LLVMIRSimdPrimitives>>#m23TransformRect:matrix:ox:oy:cx:cy: */
+void
+llvmir_simd_m23_transform_rect(double *_outMinMax4, const float *_m, double _ox, double _oy, double _cx, double _cy)
+{
+	double _m0;
+	double _m1;
+	double _m2;
+	double _m3;
+	double _m4;
+	double _m5;
+	double _maxX;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _maxXVec;
+#endif
+	double _maxY;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _maxYVec;
+#endif
+	double _minX;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _minXVec;
+#endif
+	double _minY;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _minYVec;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	double _px[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	double _py0[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	double _py1[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _rx0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _rx1;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _ry0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _ry1;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vx;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vy0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vy1;
+#endif
+	double _x0;
+	double _y0;
+
+	_m0 = ((double) (_m[0]) );
+	_m1 = ((double) (_m[1]) );
+	_m2 = ((double) (_m[2]) );
+	_m3 = ((double) (_m[3]) );
+	_m4 = ((double) (_m[4]) );
+	_m5 = ((double) (_m[5]) );
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_px[0] = _ox;
+		_px[1] = _cx;
+		_py0[0] = _oy;
+		_py0[1] = _cy;
+		_py1[0] = _cy;
+		_py1[1] = _oy;
+		_vx = load_v2f64(_px);
+		_vy0 = load_v2f64(_py0);
+		_vy1 = load_v2f64(_py1);
+		_rx0 = ((_vx * (splat_v2f64(_m0))) + (_vy0 * (splat_v2f64(_m1)))) + (splat_v2f64(_m2));
+		_ry0 = ((_vx * (splat_v2f64(_m3))) + (_vy0 * (splat_v2f64(_m4)))) + (splat_v2f64(_m5));
+		_rx1 = ((_vx * (splat_v2f64(_m0))) + (_vy1 * (splat_v2f64(_m1)))) + (splat_v2f64(_m2));
+		_ry1 = ((_vx * (splat_v2f64(_m3))) + (_vy1 * (splat_v2f64(_m4)))) + (splat_v2f64(_m5));
+		_minXVec = min_v2f64(_rx0, _rx1);
+		_minXVec = min_v2f64(_minXVec, __builtin_shufflevector(_minXVec, _minXVec, 1, 0));
+		_maxXVec = max_v2f64(_rx0, _rx1);
+		_maxXVec = max_v2f64(_maxXVec, __builtin_shufflevector(_maxXVec, _maxXVec, 1, 0));
+		_minYVec = min_v2f64(_ry0, _ry1);
+		_minYVec = min_v2f64(_minYVec, __builtin_shufflevector(_minYVec, _minYVec, 1, 0));
+		_maxYVec = max_v2f64(_ry0, _ry1);
+		_maxYVec = max_v2f64(_maxYVec, __builtin_shufflevector(_maxYVec, _maxYVec, 1, 0));
+		_outMinMax4[0] = _minXVec[0];
+		_outMinMax4[1] = _minYVec[0];
+		_outMinMax4[2] = _maxXVec[0];
+		_outMinMax4[3] = _maxYVec[0];
+		return;
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	_minX = ((_ox * _m0) + (_oy * _m1)) + _m2;
+	_maxX = _minX;
+	_minY = ((_ox * _m3) + (_oy * _m4)) + _m5;
+	_maxY = _minY;
+	_x0 = ((_cx * _m0) + (_cy * _m1)) + _m2;
+	_y0 = ((_cx * _m3) + (_cy * _m4)) + _m5;
+	_minX = ((_minX < _x0)
+		 ? _minX
+		 : _x0);
+	_maxX = ((_maxX < _x0)
+		 ? _x0
+		 : _maxX);
+	_minY = ((_minY < _y0)
+		 ? _minY
+		 : _y0);
+	_maxY = ((_maxY < _y0)
+		 ? _y0
+		 : _maxY);
+	_x0 = ((_cx * _m0) + (_oy * _m1)) + _m2;
+	_y0 = ((_cx * _m3) + (_oy * _m4)) + _m5;
+	_minX = ((_minX < _x0)
+		 ? _minX
+		 : _x0);
+	_maxX = ((_maxX < _x0)
+		 ? _x0
+		 : _maxX);
+	_minY = ((_minY < _y0)
+		 ? _minY
+		 : _y0);
+	_maxY = ((_maxY < _y0)
+		 ? _y0
+		 : _maxY);
+	_x0 = ((_ox * _m0) + (_cy * _m1)) + _m2;
+	_y0 = ((_ox * _m3) + (_cy * _m4)) + _m5;
+	_minX = ((_minX < _x0)
+		 ? _minX
+		 : _x0);
+	_maxX = ((_maxX < _x0)
+		 ? _x0
+		 : _maxX);
+	_minY = ((_minY < _y0)
+		 ? _minY
+		 : _y0);
+	_maxY = ((_maxY < _y0)
+		 ? _y0
+		 : _maxY);
+	_outMinMax4[0] = _minX;
+	_outMinMax4[1] = _minY;
+	_outMinMax4[2] = _maxX;
+	_outMinMax4[3] = _maxY;
+}
+
+/* LLVMIRSimdPrimitives>>#m23Compose:m1:m2: */
+void
+llvmir_simd_m23_compose(float *_dst, const float *_m1, const float *_m2)
+{
+	double _a11;
+	double _a12;
+	double _a13;
+	double _a21;
+	double _a22;
+	double _a23;
+	double _b11;
+	double _b12;
+	double _b13;
+	double _b21;
+	double _b22;
+	double _b23;
+#if LLVMIR_HAVE_SIMD128
+	double _bRow0[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	double _bRow1[2];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vb0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vb1;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vr0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vr1;
+#endif
+
+	_a11 = ((double) (_m1[0]) );
+	_a12 = ((double) (_m1[1]) );
+	_a13 = ((double) (_m1[2]) );
+	_a21 = ((double) (_m1[3]) );
+	_a22 = ((double) (_m1[4]) );
+	_a23 = ((double) (_m1[5]) );
+	_b11 = ((double) (_m2[0]) );
+	_b12 = ((double) (_m2[1]) );
+	_b13 = ((double) (_m2[2]) );
+	_b21 = ((double) (_m2[3]) );
+	_b22 = ((double) (_m2[4]) );
+	_b23 = ((double) (_m2[5]) );
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_bRow0[0] = _b11;
+		_bRow0[1] = _b12;
+		_bRow1[0] = _b21;
+		_bRow1[1] = _b22;
+		_vb0 = load_v2f64(_bRow0);
+		_vb1 = load_v2f64(_bRow1);
+		_vr0 = ((splat_v2f64(_a11)) * _vb0) + ((splat_v2f64(_a12)) * _vb1);
+		_vr1 = ((splat_v2f64(_a21)) * _vb0) + ((splat_v2f64(_a22)) * _vb1);
+		_dst[0] = ((float) (_vr0[0]) );
+		_dst[1] = ((float) (_vr0[1]) );
+		_dst[2] = ((float) ((_a13 + (_a11 * _b13)) + (_a12 * _b23)) );
+		_dst[3] = ((float) (_vr1[0]) );
+		_dst[4] = ((float) (_vr1[1]) );
+		_dst[5] = ((float) ((_a23 + (_a21 * _b13)) + (_a22 * _b23)) );
+		return;
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	_dst[0] = ((float) ((_a11 * _b11) + (_a12 * _b21)) );
+	_dst[1] = ((float) ((_a11 * _b12) + (_a12 * _b22)) );
+	_dst[2] = ((float) ((_a13 + (_a11 * _b13)) + (_a12 * _b23)) );
+	_dst[3] = ((float) ((_a21 * _b11) + (_a22 * _b21)) );
+	_dst[4] = ((float) ((_a21 * _b12) + (_a22 * _b22)) );
+	_dst[5] = ((float) ((_a23 + (_a21 * _b13)) + (_a22 * _b23)) );
+}
+
+/* =========================================================================
+ * 17. LargeIntegers 32-bit limb kernels
+ * ========================================================================= */
+
+/* LLVMIRSimdPrimitives>>#liCmpU32:with:length: */
+int32_t
+llvmir_simd_li_cmp_u32(const uint32_t *_a, const uint32_t *_b, int64_t _n)
+{
+	uint32_t _da;
+	uint32_t _db;
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	int64_t _k;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _va;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vb;
+#endif
+
+	_i = _n;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while (_i >= 4) {
+			_va = load_v4u32(_a + (_i - 4));
+			_vb = load_v4u32(_b + (_i - 4));
+			if (__builtin_expect(any_mask_v4i32(_va != _vb), 0)) {
+				_k = _i - 1;
+				while (_k >= (_i - 4)) {
+					_da = _a[_k];
+					_db = _b[_k];
+					if (_da != _db) {
+						return ((_da > _db)
+							 ? 1
+							 : -1);
+					}
+					_k -= 1;
+				}
+			}
+			_i -= 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i > 0) {
+		_i -= 1;
+		_da = _a[_i];
+		_db = _b[_i];
+		if (_da != _db) {
+			return ((_da > _db)
+				 ? 1
+				 : -1);
+		}
+	}
+	return 0;
+}
+
+/* LLVMIRSimdPrimitives>>#liAddU32:short:shortLen:long:longLen: */
+uint32_t
+llvmir_simd_li_add_u32(uint32_t *_out, const uint32_t *_shortP, int64_t _shortLen, const uint32_t *_longP, int64_t _longLen)
+{
+	uint64_t _accum;
+	int64_t _i;
+
+	_accum = 0ULL;
+	_i = 0;
+	while ((_i + 4) <= _shortLen) {
+		_accum = ((_accum >> 32) + ((uint64_t) (_shortP[_i]) )) + ((uint64_t) (_longP[_i]) );
+		_out[_i] = ((uint32_t) _accum );
+		_accum = ((_accum >> 32) + ((uint64_t) (_shortP[_i + 1]) )) + ((uint64_t) (_longP[_i + 1]) );
+		_out[_i + 1] = ((uint32_t) _accum );
+		_accum = ((_accum >> 32) + ((uint64_t) (_shortP[_i + 2]) )) + ((uint64_t) (_longP[_i + 2]) );
+		_out[_i + 2] = ((uint32_t) _accum );
+		_accum = ((_accum >> 32) + ((uint64_t) (_shortP[_i + 3]) )) + ((uint64_t) (_longP[_i + 3]) );
+		_out[_i + 3] = ((uint32_t) _accum );
+		_i += 4;
+	}
+	while (_i < _shortLen) {
+		_accum = ((_accum >> 32) + ((uint64_t) (_shortP[_i]) )) + ((uint64_t) (_longP[_i]) );
+		_out[_i] = ((uint32_t) _accum );
+		_i += 1;
+	}
+	while (_i < _longLen) {
+		_accum = (_accum >> 32) + ((uint64_t) (_longP[_i]) );
+		_out[_i] = ((uint32_t) _accum );
+		_i += 1;
+	}
+	return ((uint32_t) (_accum >> 32) );
+}
+/* LLVMIRSimdPrimitives>>#liSubU32:small:smallLen:large:largeLen: */
+uint32_t
+llvmir_simd_li_sub_u32(uint32_t *_out, const uint32_t *_smallP, int64_t _smallLen, const uint32_t *_largeP, int64_t _largeLen)
+{
+	uint64_t _borrow;
+	uint64_t _diff;
+	int64_t _i;
+
+	_borrow = 0ULL;
+	_i = 0;
+	while ((_i + 4) <= _smallLen) {
+		_diff = (((uint64_t) (_largeP[_i]) ) - ((uint64_t) (_smallP[_i]) )) - _borrow;
+		_out[_i] = ((uint32_t) _diff );
+		_borrow = (_diff >> 0x3F) & 1ULL;
+		_diff = (((uint64_t) (_largeP[_i + 1]) ) - ((uint64_t) (_smallP[_i + 1]) )) - _borrow;
+		_out[_i + 1] = ((uint32_t) _diff );
+		_borrow = (_diff >> 0x3F) & 1ULL;
+		_diff = (((uint64_t) (_largeP[_i + 2]) ) - ((uint64_t) (_smallP[_i + 2]) )) - _borrow;
+		_out[_i + 2] = ((uint32_t) _diff );
+		_borrow = (_diff >> 0x3F) & 1ULL;
+		_diff = (((uint64_t) (_largeP[_i + 3]) ) - ((uint64_t) (_smallP[_i + 3]) )) - _borrow;
+		_out[_i + 3] = ((uint32_t) _diff );
+		_borrow = (_diff >> 0x3F) & 1ULL;
+		_i += 4;
+	}
+	while (_i < _smallLen) {
+		_diff = (((uint64_t) (_largeP[_i]) ) - ((uint64_t) (_smallP[_i]) )) - _borrow;
+		_out[_i] = ((uint32_t) _diff );
+		_borrow = (_diff >> 0x3F) & 1ULL;
+		_i += 1;
+	}
+	while (_i < _largeLen) {
+		_diff = ((uint64_t) (_largeP[_i]) ) - _borrow;
+		_out[_i] = ((uint32_t) _diff );
+		_borrow = (_diff >> 0x3F) & 1ULL;
+		_i += 1;
+	}
+	return ((uint32_t) _borrow );
+}
+/* LLVMIRSimdPrimitives>>#liMulU32:short:shortLen:long:longLen: */
+void
+llvmir_simd_li_mul_u32(uint32_t *_out, const uint32_t *_shortP, int64_t _shortLen, const uint32_t *_longP, int64_t _longLen)
+{
+	uint64_t _carry;
+	int64_t _i;
+	int64_t _j;
+	uint64_t _prod;
+	uint64_t _sd;
+	int64_t _totalLen;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vz;
+#endif
+
+	_totalLen = _shortLen + _longLen;
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vz = splat_v4u32(0U);
+		while ((_i + 4) <= _totalLen) {
+			store_v4u32(_out + _i, _vz);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _totalLen) {
+		_out[_i] = 0U;
+		_i += 1;
+	}
+	_i = 0;
+	while (_i < _shortLen) {
+		_sd = ((uint64_t) (_shortP[_i]) );
+		if (_sd != 0ULL) {
+			_carry = 0ULL;
+			_j = 0;
+			while ((_j + 4) <= _longLen) {
+				_prod = ((_sd * ((uint64_t) (_longP[_j]) )) + ((uint64_t) (_out[_i + _j]) )) + _carry;
+				_out[_i + _j] = ((uint32_t) _prod );
+				_carry = _prod >> 32;
+				_prod = ((_sd * ((uint64_t) (_longP[_j + 1]) )) + ((uint64_t) (_out[(_i + _j) + 1]) )) + _carry;
+				_out[(_i + _j) + 1] = ((uint32_t) _prod );
+				_carry = _prod >> 32;
+				_prod = ((_sd * ((uint64_t) (_longP[_j + 2]) )) + ((uint64_t) (_out[(_i + _j) + 2]) )) + _carry;
+				_out[(_i + _j) + 2] = ((uint32_t) _prod );
+				_carry = _prod >> 32;
+				_prod = ((_sd * ((uint64_t) (_longP[_j + 3]) )) + ((uint64_t) (_out[(_i + _j) + 3]) )) + _carry;
+				_out[(_i + _j) + 3] = ((uint32_t) _prod );
+				_carry = _prod >> 32;
+				_j += 4;
+			}
+			while (_j < _longLen) {
+				_prod = ((_sd * ((uint64_t) (_longP[_j]) )) + ((uint64_t) (_out[_i + _j]) )) + _carry;
+				_out[_i + _j] = ((uint32_t) _prod );
+				_carry = _prod >> 32;
+				_j += 1;
+			}
+			_out[_i + _longLen] = ((uint32_t) _carry );
+		}
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#liBitAndU32:short:shortLen:long: */
+void
+llvmir_simd_li_bitand_u32(uint32_t *_out, const uint32_t *_shortP, int64_t _shortLen, const uint32_t *_longP)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v1;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 8) <= _shortLen) {
+			_v0 = (load_v4u32(_shortP + _i)) & (load_v4u32(_longP + _i));
+			_v1 = (load_v4u32((_shortP + _i) + 4)) & (load_v4u32((_longP + _i) + 4));
+			store_v4u32(_out + _i, _v0);
+			store_v4u32((_out + _i) + 4, _v1);
+			_i += 8;
+		}
+		while ((_i + 4) <= _shortLen) {
+			_v0 = (load_v4u32(_shortP + _i)) & (load_v4u32(_longP + _i));
+			store_v4u32(_out + _i, _v0);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _shortLen) {
+		_out[_i] = (_shortP[_i]) & (_longP[_i]);
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#liBitOrU32:short:shortLen:long:longLen: */
+void
+llvmir_simd_li_bitor_u32(uint32_t *_out, const uint32_t *_shortP, int64_t _shortLen, const uint32_t *_longP, int64_t _longLen)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v1;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 8) <= _shortLen) {
+			_v0 = (load_v4u32(_shortP + _i)) | (load_v4u32(_longP + _i));
+			_v1 = (load_v4u32((_shortP + _i) + 4)) | (load_v4u32((_longP + _i) + 4));
+			store_v4u32(_out + _i, _v0);
+			store_v4u32((_out + _i) + 4, _v1);
+			_i += 8;
+		}
+		while ((_i + 4) <= _shortLen) {
+			_v0 = (load_v4u32(_shortP + _i)) | (load_v4u32(_longP + _i));
+			store_v4u32(_out + _i, _v0);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _shortLen) {
+		_out[_i] = (_shortP[_i]) | (_longP[_i]);
+		_i += 1;
+	}
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 4) <= _longLen) {
+			_v0 = load_v4u32(_longP + _i);
+			store_v4u32(_out + _i, _v0);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _longLen) {
+		_out[_i] = _longP[_i];
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#liBitXorU32:short:shortLen:long:longLen: */
+void
+llvmir_simd_li_bitxor_u32(uint32_t *_out, const uint32_t *_shortP, int64_t _shortLen, const uint32_t *_longP, int64_t _longLen)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v0;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v1;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 8) <= _shortLen) {
+			_v0 = (load_v4u32(_shortP + _i)) ^ (load_v4u32(_longP + _i));
+			_v1 = (load_v4u32((_shortP + _i) + 4)) ^ (load_v4u32((_longP + _i) + 4));
+			store_v4u32(_out + _i, _v0);
+			store_v4u32((_out + _i) + 4, _v1);
+			_i += 8;
+		}
+		while ((_i + 4) <= _shortLen) {
+			_v0 = (load_v4u32(_shortP + _i)) ^ (load_v4u32(_longP + _i));
+			store_v4u32(_out + _i, _v0);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _shortLen) {
+		_out[_i] = (_shortP[_i]) ^ (_longP[_i]);
+		_i += 1;
+	}
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 4) <= _longLen) {
+			_v0 = load_v4u32(_longP + _i);
+			store_v4u32(_out + _i, _v0);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _longLen) {
+		_out[_i] = _longP[_i];
+		_i += 1;
+	}
+}
+
+/* =========================================================================
+ * 18. Bulk WordArray (u32), IntegerArray (i32) & Float64Array (f64) kernels (SimdBulkVM)
+ * ========================================================================= */
+
+/* LLVMIRSimdPrimitives>>#u32Sum:length: */
+int64_t
+llvmir_simd_u32_sum(const uint32_t *_a, int64_t _n)
+{
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _accHi;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _accLo;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	int64_t _hiSum;
+#endif
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	int64_t _lim;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	int64_t _loSum;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mLo;
+#endif
+	int64_t _total;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+
+	_total = 0;
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_mLo = splat_v4u32(65535U);
+		while ((_i + 4) <= _n) {
+			_lim = _i + 4096;
+			if (_lim > _n) {
+				_lim = _n;
+			}
+			_accLo = splat_v4u32(0U);
+			_accHi = splat_v4u32(0U);
+			while ((_i + 4) <= _lim) {
+				_v = load_v4u32(_a + _i);
+				_accLo = _accLo + (_v & _mLo);
+				_accHi = _accHi + (_v >> 16);
+				_i += 4;
+			}
+			_loSum = ((((int64_t) (_accLo[0]) ) + ((int64_t) (_accLo[1]) )) + ((int64_t) (_accLo[2]) )) + ((int64_t) (_accLo[3]) );
+			_hiSum = ((((int64_t) (_accHi[0]) ) + ((int64_t) (_accHi[1]) )) + ((int64_t) (_accHi[2]) )) + ((int64_t) (_accHi[3]) );
+			_total = (_total + _loSum) + (_hiSum * 65536);
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_total += ((int64_t) (_a[_i]) );
+		_i += 1;
+	}
+	return _total;
+}
+
+/* LLVMIRSimdPrimitives>>#u32Min:length: */
+uint32_t
+llvmir_simd_u32_min(const uint32_t *_a, int64_t _n)
+{
+	uint32_t _best;
+	int64_t _i;
+	uint32_t _lane;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vBest;
+#endif
+
+	if (_n <= 0) {
+		return 0U;
+	}
+	_best = _a[0];
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		if (_n >= 4) {
+			_vBest = load_v4u32(_a);
+			_i = 4;
+			while ((_i + 4) <= _n) {
+				_v = load_v4u32(_a + _i);
+				_vBest = min_v4u32(_vBest, _v);
+				_i += 4;
+			}
+			_best = _vBest[0];
+			_lane = _vBest[1];
+			if (_lane < _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[2];
+			if (_lane < _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[3];
+			if (_lane < _best) {
+				_best = _lane;
+			}
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_lane = _a[_i];
+		if (_lane < _best) {
+			_best = _lane;
+		}
+		_i += 1;
+	}
+	return _best;
+}
+
+/* LLVMIRSimdPrimitives>>#u32Max:length: */
+uint32_t
+llvmir_simd_u32_max(const uint32_t *_a, int64_t _n)
+{
+	uint32_t _best;
+	int64_t _i;
+	uint32_t _lane;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vBest;
+#endif
+
+	if (_n <= 0) {
+		return 0U;
+	}
+	_best = _a[0];
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		if (_n >= 4) {
+			_vBest = load_v4u32(_a);
+			_i = 4;
+			while ((_i + 4) <= _n) {
+				_v = load_v4u32(_a + _i);
+				_vBest = max_v4u32(_vBest, _v);
+				_i += 4;
+			}
+			_best = _vBest[0];
+			_lane = _vBest[1];
+			if (_lane > _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[2];
+			if (_lane > _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[3];
+			if (_lane > _best) {
+				_best = _lane;
+			}
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_lane = _a[_i];
+		if (_lane > _best) {
+			_best = _lane;
+		}
+		_i += 1;
+	}
+	return _best;
+}
+
+/* LLVMIRSimdPrimitives>>#u32Axpy:x:alpha:length: */
+void
+llvmir_simd_u32_axpy(uint32_t *_y, const uint32_t *_x, uint32_t _alpha, int64_t _n)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAlpha;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vx;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vy;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vAlpha = splat_v4u32(_alpha);
+		while ((_i + 4) <= _n) {
+			_vx = load_v4u32(_x + _i);
+			_vy = load_v4u32(_y + _i);
+			store_v4u32(_y + _i, (_vx * _vAlpha) + _vy);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_y[_i] = ((uint32_t) ((_alpha * (_x[_i])) + (_y[_i])) );
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#u32BitAnd:with:length: */
+void
+llvmir_simd_u32_bitand(uint32_t *_dst, const uint32_t *_src, int64_t _n)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 4) <= _n) {
+			_v = (load_v4u32(_dst + _i)) & (load_v4u32(_src + _i));
+			store_v4u32(_dst + _i, _v);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_dst[_i] = (_dst[_i]) & (_src[_i]);
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#u32BitOr:with:length: */
+void
+llvmir_simd_u32_bitor(uint32_t *_dst, const uint32_t *_src, int64_t _n)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 4) <= _n) {
+			_v = (load_v4u32(_dst + _i)) | (load_v4u32(_src + _i));
+			store_v4u32(_dst + _i, _v);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_dst[_i] = (_dst[_i]) | (_src[_i]);
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#u32BitXor:with:length: */
+void
+llvmir_simd_u32_bitxor(uint32_t *_dst, const uint32_t *_src, int64_t _n)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		while ((_i + 4) <= _n) {
+			_v = (load_v4u32(_dst + _i)) ^ (load_v4u32(_src + _i));
+			store_v4u32(_dst + _i, _v);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_dst[_i] = (_dst[_i]) ^ (_src[_i]);
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#u32Ctpop:length: */
+int64_t
+llvmir_simd_u32_ctpop(const uint32_t *_a, int64_t _n)
+{
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _acc;
+#endif
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	int64_t _lim;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _m0F;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _m33;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _m55;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mFF;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mFFFF;
+#endif
+	int64_t _total;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+	uint32_t _w;
+
+	_total = 0;
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_m55 = splat_v4u32(1431655765U);
+		_m33 = splat_v4u32(858993459U);
+		_m0F = splat_v4u32(252645135U);
+		_mFF = splat_v4u32(16711935U);
+		_mFFFF = splat_v4u32(65535U);
+		while ((_i + 4) <= _n) {
+			_lim = _i + 120;
+			if (_lim > _n) {
+				_lim = _n;
+			}
+			_acc = splat_v4u32(0U);
+			while ((_i + 4) <= _lim) {
+				_v = load_v4u32(_a + _i);
+				_v = _v - ((_v >> 1) & _m55);
+				_v = (_v & _m33) + ((_v >> 2) & _m33);
+				_v = (_v + (_v >> 4)) & _m0F;
+				_acc = _acc + _v;
+				_i += 4;
+			}
+			_acc = (_acc & _mFF) + ((_acc >> 8) & _mFF);
+			_acc = (_acc & _mFFFF) + (_acc >> 16);
+			_total = (((_total + ((int64_t) (_acc[0]) )) + ((int64_t) (_acc[1]) )) + ((int64_t) (_acc[2]) )) + ((int64_t) (_acc[3]) );
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_w = _a[_i];
+		_w = ((uint32_t) (_w - ((((uint32_t) _w ) >> 1) & 1431655765U)) );
+		_w = (_w & 858993459U) + ((((uint32_t) _w ) >> 2) & 858993459U);
+		_w = (_w + (((uint32_t) _w ) >> 4)) & 252645135U;
+		_w = (_w & 16711935U) + ((((uint32_t) _w ) >> 8) & 16711935U);
+		_w = (_w & 65535U) + (((uint32_t) _w ) >> 16);
+		_total += ((int64_t) _w );
+		_i += 1;
+	}
+	return _total;
+}
+
+/* LLVMIRSimdPrimitives>>#u32Hash:length: */
+uint32_t
+llvmir_simd_u32_hash(const uint32_t *_a, int64_t _n)
+{
+	uint32_t _acc0;
+	uint32_t _acc1;
+	uint32_t _acc2;
+	uint32_t _acc3;
+	uint32_t _h;
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	uint32_t _seeds[4];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAcc;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _va;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vMul1;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vMul2;
+#endif
+
+	_acc0 = 2654435761U;
+	_acc1 = 2246822519U;
+	_acc2 = 3266489917U;
+	_acc3 = 668265263U;
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_seeds[0] = _acc0;
+		_seeds[1] = _acc1;
+		_seeds[2] = _acc2;
+		_seeds[3] = _acc3;
+		_vAcc = load_v4u32(_seeds);
+		_vMul1 = splat_v4u32(2654435761U);
+		_vMul2 = splat_v4u32(2246822519U);
+		while ((_i + 4) <= _n) {
+			_va = load_v4u32(_a + _i);
+			_vAcc = (_vAcc ^ (_va * _vMul1)) * _vMul2;
+			_i += 4;
+		}
+		_acc0 = _vAcc[0];
+		_acc1 = _vAcc[1];
+		_acc2 = _vAcc[2];
+		_acc3 = _vAcc[3];
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while ((_i + 4) <= _n) {
+		_acc0 = ((uint32_t) ((_acc0 ^ ((uint32_t) ((_a[_i]) * 2654435761U) )) * 2246822519U) );
+		_acc1 = ((uint32_t) ((_acc1 ^ ((uint32_t) ((_a[_i + 1]) * 2654435761U) )) * 2246822519U) );
+		_acc2 = ((uint32_t) ((_acc2 ^ ((uint32_t) ((_a[_i + 2]) * 2654435761U) )) * 2246822519U) );
+		_acc3 = ((uint32_t) ((_acc3 ^ ((uint32_t) ((_a[_i + 3]) * 2654435761U) )) * 2246822519U) );
+		_i += 4;
+	}
+	_h = ((uint32_t) (((_acc0 + ((((uint32_t) _acc1 ) << 5) | (((uint32_t) _acc1 ) >> 27))) + (((((uint32_t) _acc2 ) << 11) | (((uint32_t) _acc2 ) >> 21)) + ((((uint32_t) _acc3 ) << 17) | (((uint32_t) _acc3 ) >> 15)))) + ((uint32_t) _n )) );
+	while (_i < _n) {
+		_h = ((uint32_t) ((_h ^ ((uint32_t) ((_a[_i]) * 3266489917U) )) * 668265263U) );
+		_i += 1;
+	}
+	_h = _h ^ (((uint32_t) _h ) >> 16);
+	_h = ((uint32_t) (_h * 2246822519U) );
+	_h = _h ^ (((uint32_t) _h ) >> 13);
+	return _h & 536870911U;
+}
+
+/* LLVMIRSimdPrimitives>>#i32Sum:length: */
+int64_t
+llvmir_simd_i32_sum(const int32_t *_a, int64_t _n)
+{
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _accHi;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _accLo;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	int64_t _cnt;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	int64_t _hiSum;
+#endif
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	int64_t _lim;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	int64_t _loSum;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mLo;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _mSign;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	int64_t _start;
+#endif
+	int64_t _total;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _v;
+#endif
+
+	_total = 0;
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_mLo = splat_v4u32(65535U);
+		_mSign = splat_v4u32(2147483648U);
+		while ((_i + 4) <= _n) {
+			_start = _i;
+			_lim = _i + 4096;
+			if (_lim > _n) {
+				_lim = _n;
+			}
+			_accLo = splat_v4u32(0U);
+			_accHi = splat_v4u32(0U);
+			while ((_i + 4) <= _lim) {
+				_v = (load_v4u32(_a + _i)) ^ _mSign;
+				_accLo = _accLo + (_v & _mLo);
+				_accHi = _accHi + (_v >> 16);
+				_i += 4;
+			}
+			_cnt = _i - _start;
+			_loSum = ((((int64_t) (_accLo[0]) ) + ((int64_t) (_accLo[1]) )) + ((int64_t) (_accLo[2]) )) + ((int64_t) (_accLo[3]) );
+			_hiSum = ((((int64_t) (_accHi[0]) ) + ((int64_t) (_accHi[1]) )) + ((int64_t) (_accHi[2]) )) + ((int64_t) (_accHi[3]) );
+			_total = ((_total + _loSum) + (_hiSum * 65536)) - (_cnt * ((int64_t) (1ULL << 0x1F) ));
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_total += ((int64_t) (_a[_i]) );
+		_i += 1;
+	}
+	return _total;
+}
+
+/* LLVMIRSimdPrimitives>>#i32Min:length: */
+int32_t
+llvmir_simd_i32_min(const int32_t *_a, int64_t _n)
+{
+	int32_t _best;
+	int64_t _i;
+	int32_t _lane;
+#if LLVMIR_HAVE_SIMD128
+	v4i32 _v;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4i32 _vBest;
+#endif
+
+	if (_n <= 0) {
+		return 0;
+	}
+	_best = _a[0];
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		if (_n >= 4) {
+			_vBest = load_v4i32(_a);
+			_i = 4;
+			while ((_i + 4) <= _n) {
+				_v = load_v4i32(_a + _i);
+				_vBest = min_v4i32(_vBest, _v);
+				_i += 4;
+			}
+			_best = _vBest[0];
+			_lane = _vBest[1];
+			if (_lane < _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[2];
+			if (_lane < _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[3];
+			if (_lane < _best) {
+				_best = _lane;
+			}
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_lane = _a[_i];
+		if (_lane < _best) {
+			_best = _lane;
+		}
+		_i += 1;
+	}
+	return _best;
+}
+
+/* LLVMIRSimdPrimitives>>#i32Max:length: */
+int32_t
+llvmir_simd_i32_max(const int32_t *_a, int64_t _n)
+{
+	int32_t _best;
+	int64_t _i;
+	int32_t _lane;
+#if LLVMIR_HAVE_SIMD128
+	v4i32 _v;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4i32 _vBest;
+#endif
+
+	if (_n <= 0) {
+		return 0;
+	}
+	_best = _a[0];
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		if (_n >= 4) {
+			_vBest = load_v4i32(_a);
+			_i = 4;
+			while ((_i + 4) <= _n) {
+				_v = load_v4i32(_a + _i);
+				_vBest = max_v4i32(_vBest, _v);
+				_i += 4;
+			}
+			_best = _vBest[0];
+			_lane = _vBest[1];
+			if (_lane > _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[2];
+			if (_lane > _best) {
+				_best = _lane;
+			}
+			_lane = _vBest[3];
+			if (_lane > _best) {
+				_best = _lane;
+			}
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_lane = _a[_i];
+		if (_lane > _best) {
+			_best = _lane;
+		}
+		_i += 1;
+	}
+	return _best;
+}
+
+/* LLVMIRSimdPrimitives>>#i32Axpy:x:alpha:length: */
+void
+llvmir_simd_i32_axpy(int32_t *_y, const int32_t *_x, int32_t _alpha, int64_t _n)
+{
+	int64_t _i;
+	uint32_t _uAlpha;
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAlpha;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vx;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vy;
+#endif
+
+	_uAlpha = ((uint32_t) _alpha );
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vAlpha = splat_v4u32(_uAlpha);
+		while ((_i + 4) <= _n) {
+			_vx = load_v4u32(_x + _i);
+			_vy = load_v4u32(_y + _i);
+			store_v4u32(_y + _i, (_vx * _vAlpha) + _vy);
+			_i += 4;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_y[_i] = ((int32_t) ((uint32_t) ((_uAlpha * ((uint32_t) (_x[_i]) )) + ((uint32_t) (_y[_i]) )) ) );
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#f64Sum:length: */
+double
+llvmir_simd_f64_sum(const double *_a, int64_t _n)
+{
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _acc;
+#endif
+	double _acc0;
+	double _acc1;
+	int64_t _i;
+	double _sum;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _v;
+#endif
+
+	_i = 0;
+	_acc0 = 0.0;
+	_acc1 = 0.0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_acc = splat_v2f64(0.0);
+		while ((_i + 2) <= _n) {
+			_v = load_v2f64(_a + _i);
+			_acc = _acc + _v;
+			_i += 2;
+		}
+		_acc0 = _acc[0];
+		_acc1 = _acc[1];
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while ((_i + 2) <= _n) {
+		_acc0 += _a[_i];
+		_acc1 += _a[_i + 1];
+		_i += 2;
+	}
+	_sum = _acc0 + _acc1;
+	while (_i < _n) {
+		_sum += _a[_i];
+		_i += 1;
+	}
+	return _sum;
+}
+
+/* LLVMIRSimdPrimitives>>#f64Min:length: */
+double
+llvmir_simd_f64_min(const double *_a, int64_t _n)
+{
+	double _best;
+	double _best0;
+	double _best1;
+	double _e0;
+	double _e1;
+	double _elem;
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _v;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vBest;
+#endif
+
+	if (_n <= 0) {
+		return 0.0;
+	}
+	if (_n == 1) {
+		return _a[0];
+	}
+	_best0 = _a[0];
+	_best1 = _a[1];
+	_i = 2;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vBest = load_v2f64(_a);
+		while ((_i + 2) <= _n) {
+			_v = load_v2f64(_a + _i);
+			_vBest = min_v2f64(_vBest, _v);
+			_i += 2;
+		}
+		_best0 = _vBest[0];
+		_best1 = _vBest[1];
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while ((_i + 2) <= _n) {
+		_e0 = _a[_i];
+		_e1 = _a[_i + 1];
+		_best0 = ((_best0 != _best0)
+			 ? _best0
+			 : ((_best0 < _e0)
+				 ? _best0
+				 : _e0));
+		_best1 = ((_best1 != _best1)
+			 ? _best1
+			 : ((_best1 < _e1)
+				 ? _best1
+				 : _e1));
+		_i += 2;
+	}
+	_best = ((_best0 != _best0)
+		 ? _best0
+		 : ((_best0 < _best1)
+			 ? _best0
+			 : _best1));
+	while (_i < _n) {
+		_elem = _a[_i];
+		_best = ((_best != _best)
+			 ? _best
+			 : ((_best < _elem)
+				 ? _best
+				 : _elem));
+		_i += 1;
+	}
+	if (_best == 0.0) {
+		_best = 0.0;
+		_i = 0;
+		while (_i < _n) {
+			_elem = _a[_i];
+			if ((_elem == 0.0) && ((__builtin_signbit(_elem)) != 0)) {
+				return -0.0;
+			}
+			_i += 1;
+		}
+	}
+	return _best;
+}
+
+/* LLVMIRSimdPrimitives>>#f64Max:length: */
+double
+llvmir_simd_f64_max(const double *_a, int64_t _n)
+{
+	double _best;
+	double _best0;
+	double _best1;
+	double _e0;
+	double _e1;
+	double _elem;
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _v;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vBest;
+#endif
+
+	if (_n <= 0) {
+		return 0.0;
+	}
+	if (_n == 1) {
+		return _a[0];
+	}
+	_best0 = _a[0];
+	_best1 = _a[1];
+	_i = 2;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vBest = load_v2f64(_a);
+		while ((_i + 2) <= _n) {
+			_v = load_v2f64(_a + _i);
+			_vBest = max_v2f64(_vBest, _v);
+			_i += 2;
+		}
+		_best0 = _vBest[0];
+		_best1 = _vBest[1];
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while ((_i + 2) <= _n) {
+		_e0 = _a[_i];
+		_e1 = _a[_i + 1];
+		_best0 = ((_best0 != _best0)
+			 ? _best0
+			 : ((_best0 > _e0)
+				 ? _best0
+				 : _e0));
+		_best1 = ((_best1 != _best1)
+			 ? _best1
+			 : ((_best1 > _e1)
+				 ? _best1
+				 : _e1));
+		_i += 2;
+	}
+	_best = ((_best0 != _best0)
+		 ? _best0
+		 : ((_best0 > _best1)
+			 ? _best0
+			 : _best1));
+	while (_i < _n) {
+		_elem = _a[_i];
+		_best = ((_best != _best)
+			 ? _best
+			 : ((_best > _elem)
+				 ? _best
+				 : _elem));
+		_i += 1;
+	}
+	if (_best == 0.0) {
+		_best = -0.0;
+		_i = 0;
+		while (_i < _n) {
+			_elem = _a[_i];
+			if ((_elem == 0.0) && ((__builtin_signbit(_elem)) == 0)) {
+				return 0.0;
+			}
+			_i += 1;
+		}
+	}
+	return _best;
+}
+
+/* LLVMIRSimdPrimitives>>#f64Axpy:x:alpha:length: */
+void
+llvmir_simd_f64_axpy(double *_y, const double *_x, double _alpha, int64_t _n)
+{
+	int64_t _i;
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vAlpha;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vx;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v2f64 _vy;
+#endif
+
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_vAlpha = splat_v2f64(_alpha);
+		while ((_i + 2) <= _n) {
+			_vx = load_v2f64(_x + _i);
+			_vy = load_v2f64(_y + _i);
+			store_v2f64(_y + _i, (_vAlpha * _vx) + _vy);
+			_i += 2;
+		}
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while (_i < _n) {
+		_y[_i] = (_alpha * (_x[_i])) + (_y[_i]);
+		_i += 1;
+	}
+}
+
+/* LLVMIRSimdPrimitives>>#f64Hash:length: */
+uint32_t
+llvmir_simd_f64_hash(const uint32_t *_a, int64_t _nF64)
+{
+	uint32_t _acc0;
+	uint32_t _acc1;
+	uint32_t _acc2;
+	uint32_t _acc3;
+	uint32_t _h;
+	uint32_t _hi0;
+	uint32_t _hi1;
+	int64_t _i;
+	uint32_t _lo0;
+	uint32_t _lo1;
+#if LLVMIR_HAVE_SIMD128
+	uint32_t _norm[4];
+#endif
+	int64_t _nWords;
+#if LLVMIR_HAVE_SIMD128
+	uint32_t _seeds[4];
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vAcc;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _va;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vMul1;
+#endif
+#if LLVMIR_HAVE_SIMD128
+	v4u32 _vMul2;
+#endif
+
+	_nWords = _nF64 * 2;
+	_acc0 = 2654435761U;
+	_acc1 = 2246822519U;
+	_acc2 = 3266489917U;
+	_acc3 = 668265263U;
+	_i = 0;
+	
+#  if LLVMIR_HAVE_SIMD128
+	{
+		_seeds[0] = _acc0;
+		_seeds[1] = _acc1;
+		_seeds[2] = _acc2;
+		_seeds[3] = _acc3;
+		_vAcc = load_v4u32(_seeds);
+		_vMul1 = splat_v4u32(2654435761U);
+		_vMul2 = splat_v4u32(2246822519U);
+		while ((_i + 4) <= _nWords) {
+			_lo0 = _a[_i];
+			_hi0 = _a[_i + 1];
+			if ((_lo0 == 0U) && (_hi0 == 2147483648U)) {
+				_hi0 = 0U;
+			}
+			_lo1 = _a[_i + 2];
+			_hi1 = _a[_i + 3];
+			if ((_lo1 == 0U) && (_hi1 == 2147483648U)) {
+				_hi1 = 0U;
+			}
+			_norm[0] = _lo0;
+			_norm[1] = _hi0;
+			_norm[2] = _lo1;
+			_norm[3] = _hi1;
+			_va = load_v4u32(_norm);
+			_vAcc = (_vAcc ^ (_va * _vMul1)) * _vMul2;
+			_i += 4;
+		}
+		_acc0 = _vAcc[0];
+		_acc1 = _vAcc[1];
+		_acc2 = _vAcc[2];
+		_acc3 = _vAcc[3];
+	}
+#  endif /* LLVMIR_HAVE_SIMD128 */
+	while ((_i + 4) <= _nWords) {
+		_lo0 = _a[_i];
+		_hi0 = _a[_i + 1];
+		if ((_lo0 == 0U) && (_hi0 == 2147483648U)) {
+			_hi0 = 0U;
+		}
+		_lo1 = _a[_i + 2];
+		_hi1 = _a[_i + 3];
+		if ((_lo1 == 0U) && (_hi1 == 2147483648U)) {
+			_hi1 = 0U;
+		}
+		_acc0 = ((uint32_t) ((_acc0 ^ ((uint32_t) (_lo0 * 2654435761U) )) * 2246822519U) );
+		_acc1 = ((uint32_t) ((_acc1 ^ ((uint32_t) (_hi0 * 2654435761U) )) * 2246822519U) );
+		_acc2 = ((uint32_t) ((_acc2 ^ ((uint32_t) (_lo1 * 2654435761U) )) * 2246822519U) );
+		_acc3 = ((uint32_t) ((_acc3 ^ ((uint32_t) (_hi1 * 2654435761U) )) * 2246822519U) );
+		_i += 4;
+	}
+	_h = ((uint32_t) (((_acc0 + ((((uint32_t) _acc1 ) << 5) | (((uint32_t) _acc1 ) >> 27))) + (((((uint32_t) _acc2 ) << 11) | (((uint32_t) _acc2 ) >> 21)) + ((((uint32_t) _acc3 ) << 17) | (((uint32_t) _acc3 ) >> 15)))) + ((uint32_t) _nF64 )) );
+	while ((_i + 2) <= _nWords) {
+		_lo0 = _a[_i];
+		_hi0 = _a[_i + 1];
+		if ((_lo0 == 0U) && (_hi0 == 2147483648U)) {
+			_hi0 = 0U;
+		}
+		_h = ((uint32_t) ((_h ^ ((uint32_t) (_lo0 * 3266489917U) )) * 668265263U) );
+		_h = ((uint32_t) ((_h ^ ((uint32_t) (_hi0 * 3266489917U) )) * 668265263U) );
+		_i += 2;
+	}
+	_h = _h ^ (((uint32_t) _h ) >> 16);
+	_h = ((uint32_t) (_h * 2246822519U) );
+	_h = _h ^ (((uint32_t) _h ) >> 13);
+	return _h & 536870911U;
 }

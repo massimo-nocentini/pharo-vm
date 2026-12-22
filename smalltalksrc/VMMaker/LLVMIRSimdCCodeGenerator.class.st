@@ -69,7 +69,7 @@ LLVMIRSimdCCodeGenerator class >> validIntrinsics [
 { #category : 'constants' }
 LLVMIRSimdCCodeGenerator class >> validSimdTypes [
 
-	^ #( #v16u8 #v4f32 #v2f64 )
+	^ #( #v16u8 #v4u32 #v4i32 #v4f32 #v2f64 )
 ]
 
 { #category : 'constants' }
@@ -391,12 +391,26 @@ LLVMIRSimdCCodeGenerator >> emitSimdPreludeOn: aStream [
 		lf;
 		nextPutAll: 'static inline v16u8 load_v16u8(const uint8_t *p) { v16u8 v; __builtin_memcpy(&v, p, 16); return v; }'; lf;
 		nextPutAll: 'static inline void store_v16u8(uint8_t *p, v16u8 v) { __builtin_memcpy(p, &v, 16); }'; lf;
+		nextPutAll: 'static inline v4u32 load_v4u32(const void *p) { v4u32 v; __builtin_memcpy(&v, p, 16); return v; }'; lf;
+		nextPutAll: 'static inline void store_v4u32(void *p, v4u32 v) { __builtin_memcpy(p, &v, 16); }'; lf;
+		nextPutAll: 'static inline v4i32 load_v4i32(const int32_t *p) { v4i32 v; __builtin_memcpy(&v, p, 16); return v; }'; lf;
+		nextPutAll: 'static inline __attribute__((unused)) void store_v4i32(int32_t *p, v4i32 v) { __builtin_memcpy(p, &v, 16); }'; lf;
 		nextPutAll: 'static inline v4f32 load_v4f32(const float *p) { v4f32 v; __builtin_memcpy(&v, p, 16); return v; }'; lf;
 		nextPutAll: 'static inline v2f64 load_v2f64(const double *p) { v2f64 v; __builtin_memcpy(&v, p, 16); return v; }'; lf;
+		nextPutAll: 'static inline void store_v2f64(double *p, v2f64 v) { __builtin_memcpy(p, &v, 16); }'; lf;
 		lf;
 		nextPutAll: 'static inline v16u8 splat_v16u8(uint8_t x) { return (v16u8){ x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x }; }'; lf;
+		nextPutAll: 'static inline v4u32 splat_v4u32(uint32_t x) { return (v4u32){ x, x, x, x }; }'; lf;
+		nextPutAll: 'static inline __attribute__((unused)) v4i32 splat_v4i32(int32_t x) { return (v4i32){ x, x, x, x }; }'; lf;
 		nextPutAll: 'static inline v4f32 splat_v4f32(float x) { return (v4f32){ x, x, x, x }; }'; lf;
 		nextPutAll: 'static inline v2f64 splat_v2f64(double x) { return (v2f64){ x, x }; }'; lf;
+		lf;
+		nextPutAll: 'static inline v4u32 min_v4u32(v4u32 a, v4u32 b) { v4u32 m = (v4u32)(a < b); return (a & m) | (b & ~m); }'; lf;
+		nextPutAll: 'static inline v4u32 max_v4u32(v4u32 a, v4u32 b) { v4u32 m = (v4u32)(a > b); return (a & m) | (b & ~m); }'; lf;
+		nextPutAll: 'static inline v4i32 min_v4i32(v4i32 a, v4i32 b) { v4u32 m = (v4u32)(a < b); return (v4i32)(((v4u32)a & m) | ((v4u32)b & ~m)); }'; lf;
+		nextPutAll: 'static inline v4i32 max_v4i32(v4i32 a, v4i32 b) { v4u32 m = (v4u32)(a > b); return (v4i32)(((v4u32)a & m) | ((v4u32)b & ~m)); }'; lf;
+		nextPutAll: 'static inline v2f64 min_v2f64(v2f64 a, v2f64 b) { return (v2f64){ (a[0] != a[0]) ? a[0] : ((a[0] < b[0]) ? a[0] : b[0]), (a[1] != a[1]) ? a[1] : ((a[1] < b[1]) ? a[1] : b[1]) }; }'; lf;
+		nextPutAll: 'static inline v2f64 max_v2f64(v2f64 a, v2f64 b) { return (v2f64){ (a[0] != a[0]) ? a[0] : ((a[0] > b[0]) ? a[0] : b[0]), (a[1] != a[1]) ? a[1] : ((a[1] > b[1]) ? a[1] : b[1]) }; }'; lf;
 		lf;
 		nextPutAll: 'static inline v16u8 masked_load_v16u8(const uint8_t *p, int64_t rem) {'; lf;
 		nextPutAll: '    uint8_t tmp[16] = { 0 };'; lf;
@@ -538,6 +552,52 @@ LLVMIRSimdCCodeGenerator >> generateCASTLoadV4F32: tast [
 ]
 
 { #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTLoadV4I32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'load_v4i32')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTLoadV4U32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'load_v4u32')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTLShrU32: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #'>>'
+		  left: (CCastExpressionNode
+				   type: (CTypeNameNode symbol: #uint32_t)
+				   expression: (tast arguments first asCASTExpressionIn: self))
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTShlU32: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #'<<'
+		  left: (CCastExpressionNode
+				   type: (CTypeNameNode symbol: #uint32_t)
+				   expression: (tast arguments first asCASTExpressionIn: self))
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTSignbitF64: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: '__builtin_signbit')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
 LLVMIRSimdCCodeGenerator >> generateCASTMaskedLoadV16U8: tast [
 
 	^ CCallNode
@@ -638,6 +698,66 @@ LLVMIRSimdCCodeGenerator >> generateCASTMatrixTranspose: tast [
 ]
 
 { #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMaxV2F64: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'max_v2f64')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMaxV4I32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'max_v4i32')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMaxV4U32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'max_v4u32')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMinV2F64: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'min_v2f64')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMinV4I32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'min_v4i32')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTMinV4U32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'min_v4u32')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
 LLVMIRSimdCCodeGenerator >> generateCASTZeroM4x4F32: tast [
 
 	^ CCallNode
@@ -698,10 +818,56 @@ LLVMIRSimdCCodeGenerator >> generateCASTSplatV4F32: tast [
 ]
 
 { #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTSplatV4I32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'splat_v4i32')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTSplatV4U32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'splat_v4u32')
+		  arguments: { (tast arguments first asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
 LLVMIRSimdCCodeGenerator >> generateCASTStoreV16U8: tast [
 
 	^ CCallNode
 		  identifier: (CIdentifierNode name: 'store_v16u8')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTStoreV2F64: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'store_v2f64')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTStoreV4I32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'store_v4i32')
+		  arguments: {
+			  (tast arguments first asCASTExpressionIn: self).
+			  (tast arguments second asCASTExpressionIn: self) }
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTStoreV4U32: tast [
+
+	^ CCallNode
+		  identifier: (CIdentifierNode name: 'store_v4u32')
 		  arguments: {
 			  (tast arguments first asCASTExpressionIn: self).
 			  (tast arguments second asCASTExpressionIn: self) }
@@ -727,6 +893,15 @@ LLVMIRSimdCCodeGenerator >> generateCASTVecAdd: tast [
 ]
 
 { #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTVecBitAnd: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #'&'
+		  left: (tast arguments first asCASTExpressionIn: self)
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
 LLVMIRSimdCCodeGenerator >> generateCASTVecBitNot: tast [
 
 	^ CUnaryOperatorNode
@@ -739,6 +914,15 @@ LLVMIRSimdCCodeGenerator >> generateCASTVecBitOr: tast [
 
 	^ CBinaryOperatorNode
 		  operator: #'|'
+		  left: (tast arguments first asCASTExpressionIn: self)
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTVecBitXor: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #'^'
 		  left: (tast arguments first asCASTExpressionIn: self)
 		  right: (tast arguments second asCASTExpressionIn: self)
 ]
@@ -770,6 +954,33 @@ LLVMIRSimdCCodeGenerator >> generateCASTVecNeq: tast [
 		  right: (tast arguments second asCASTExpressionIn: self)
 ]
 
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTVecShl: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #'<<'
+		  left: (tast arguments first asCASTExpressionIn: self)
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTVecShr: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #'>>'
+		  left: (tast arguments first asCASTExpressionIn: self)
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
+{ #category : 'CAST translation' }
+LLVMIRSimdCCodeGenerator >> generateCASTVecSub: tast [
+
+	^ CBinaryOperatorNode
+		  operator: #-
+		  left: (tast arguments first asCASTExpressionIn: self)
+		  right: (tast arguments second asCASTExpressionIn: self)
+]
+
 { #category : 'initialize-release' }
 LLVMIRSimdCCodeGenerator >> initialize [
 
@@ -786,14 +997,28 @@ LLVMIRSimdCCodeGenerator >> initializeCASTTranslationDictionary [
 	super initializeCASTTranslationDictionary.
 	custom := #(
 		#u8:                      #generateCASTCastU8:
+		#u32:                     #generateCASTCastU32:
+		#u64:                     #generateCASTCastU64:
+		#i32:                     #generateCASTCastI32:
+		#i64:                     #generateCASTCastI64:
 		#f32:                     #generateCASTCastF32:
 		#f64:                     #generateCASTCastF64:
+		#lshrU32:by:              #generateCASTLShrU32:
+		#shlU32:by:               #generateCASTShlU32:
+		#signbitF64:              #generateCASTSignbitF64:
 		#isNullU8Ptr:             #generateCASTIsNullU8Ptr:
 		#loadV16U8:               #generateCASTLoadV16U8:
 		#storeV16U8:value:        #generateCASTStoreV16U8:
+		#loadV4U32:               #generateCASTLoadV4U32:
+		#storeV4U32:value:        #generateCASTStoreV4U32:
+		#loadV4I32:               #generateCASTLoadV4I32:
+		#storeV4I32:value:        #generateCASTStoreV4I32:
 		#loadV4F32:               #generateCASTLoadV4F32:
 		#loadV2F64:               #generateCASTLoadV2F64:
+		#storeV2F64:value:        #generateCASTStoreV2F64:
 		#splatV16U8:              #generateCASTSplatV16U8:
+		#splatV4U32:              #generateCASTSplatV4U32:
+		#splatV4I32:              #generateCASTSplatV4I32:
 		#splatV4F32:              #generateCASTSplatV4F32:
 		#splatV2F64:              #generateCASTSplatV2F64:
 		#maskedLoadV16U8:count:   #generateCASTMaskedLoadV16U8:
@@ -805,16 +1030,36 @@ LLVMIRSimdCCodeGenerator >> initializeCASTTranslationDictionary [
 		#vecEqV16U8:with:         #generateCASTVecEq:
 		#vecNeqV16U8:with:        #generateCASTVecNeq:
 		#vecEqV4F32:with:         #generateCASTVecEq:
+		#vecNeqV4U32:with:        #generateCASTVecNeq:
 		#vecBitOrV16I8:with:      #generateCASTVecBitOr:
 		#vecBitOrV4I32:with:      #generateCASTVecBitOr:
 		#vecBitNotV4I32:          #generateCASTVecBitNot:
+		#vecAddV4U32:with:        #generateCASTVecAdd:
+		#vecSubV4U32:with:        #generateCASTVecSub:
+		#vecMulV4U32:with:        #generateCASTVecMul:
+		#vecBitAndV4U32:with:     #generateCASTVecBitAnd:
+		#vecBitOrV4U32:with:      #generateCASTVecBitOr:
+		#vecBitXorV4U32:with:     #generateCASTVecBitXor:
+		#vecShlV4U32:by:          #generateCASTVecShl:
+		#vecShrV4U32:by:          #generateCASTVecShr:
+		#vecMinV4U32:with:        #generateCASTMinV4U32:
+		#vecMaxV4U32:with:        #generateCASTMaxV4U32:
+		#vecAddV4I32:with:        #generateCASTVecAdd:
+		#vecMulV4I32:with:        #generateCASTVecMul:
+		#vecMinV4I32:with:        #generateCASTMinV4I32:
+		#vecMaxV4I32:with:        #generateCASTMaxV4I32:
 		#vecAddV4F32:with:        #generateCASTVecAdd:
 		#vecMulV4F32:with:        #generateCASTVecMul:
 		#vecAddV2F64:with:        #generateCASTVecAdd:
+		#vecSubV2F64:with:        #generateCASTVecSub:
 		#vecMulV2F64:with:        #generateCASTVecMul:
+		#vecMinV2F64:with:        #generateCASTMinV2F64:
+		#vecMaxV2F64:with:        #generateCASTMaxV2F64:
 		#shuffleV16U8:with:mask:  #generateCASTShuffleVector:
 		#shuffleV4F32:with:mask:  #generateCASTShuffleVector:
 		#shuffleV2F64:with:mask:  #generateCASTShuffleVector:
+		#extractLaneV4U32:at:     #generateCASTExtractLane:
+		#extractLaneV4I32:at:     #generateCASTExtractLane:
 		#extractLaneV4F32:at:     #generateCASTExtractLane:
 		#extractLaneV2F64:at:     #generateCASTExtractLane:
 		#matLoadM2x2F32:stride:   #generateCASTMatrixLoad2x2:
@@ -886,13 +1131,37 @@ LLVMIRSimdCCodeGenerator >> returnTypeForSend: sendNode in: aTMethod boundTo: aC
 
 	sendNode selector caseOf: {
 		[ #u8: ] -> [ ^ #uint8_t ].
+		[ #u32: ] -> [ ^ #uint32_t ].
+		[ #u64: ] -> [ ^ #uint64_t ].
+		[ #i32: ] -> [ ^ #int32_t ].
+		[ #i64: ] -> [ ^ #int64_t ].
 		[ #f32: ] -> [ ^ #float ].
 		[ #f64: ] -> [ ^ #double ].
+		[ #lshrU32:by: ] -> [ ^ #uint32_t ].
+		[ #shlU32:by: ] -> [ ^ #uint32_t ].
 		[ #isNullU8Ptr: ] -> [ ^ #int ].
 		[ #loadV16U8: ] -> [ ^ #v16u8 ].
 		[ #splatV16U8: ] -> [ ^ #v16u8 ].
 		[ #maskedLoadV16U8:count: ] -> [ ^ #v16u8 ].
 		[ #shuffleV16U8:with:mask: ] -> [ ^ #v16u8 ].
+		[ #loadV4U32: ] -> [ ^ #v4u32 ].
+		[ #splatV4U32: ] -> [ ^ #v4u32 ].
+		[ #vecAddV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecSubV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecMulV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecBitAndV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecBitOrV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecBitXorV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecShlV4U32:by: ] -> [ ^ #v4u32 ].
+		[ #vecShrV4U32:by: ] -> [ ^ #v4u32 ].
+		[ #vecMinV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #vecMaxV4U32:with: ] -> [ ^ #v4u32 ].
+		[ #loadV4I32: ] -> [ ^ #v4i32 ].
+		[ #splatV4I32: ] -> [ ^ #v4i32 ].
+		[ #vecAddV4I32:with: ] -> [ ^ #v4i32 ].
+		[ #vecMulV4I32:with: ] -> [ ^ #v4i32 ].
+		[ #vecMinV4I32:with: ] -> [ ^ #v4i32 ].
+		[ #vecMaxV4I32:with: ] -> [ ^ #v4i32 ].
 		[ #loadV4F32: ] -> [ ^ #v4f32 ].
 		[ #splatV4F32: ] -> [ ^ #v4f32 ].
 		[ #maskedLoadV4F32:count: ] -> [ ^ #v4f32 ].
@@ -903,7 +1172,10 @@ LLVMIRSimdCCodeGenerator >> returnTypeForSend: sendNode in: aTMethod boundTo: aC
 		[ #splatV2F64: ] -> [ ^ #v2f64 ].
 		[ #maskedLoadV2F64:count: ] -> [ ^ #v2f64 ].
 		[ #vecAddV2F64:with: ] -> [ ^ #v2f64 ].
+		[ #vecSubV2F64:with: ] -> [ ^ #v2f64 ].
 		[ #vecMulV2F64:with: ] -> [ ^ #v2f64 ].
+		[ #vecMinV2F64:with: ] -> [ ^ #v2f64 ].
+		[ #vecMaxV2F64:with: ] -> [ ^ #v2f64 ].
 		[ #shuffleV2F64:with:mask: ] -> [ ^ #v2f64 ].
 		[ #anyMaskV16I8: ] -> [ ^ #int ].
 		[ #anyMaskV4I32: ] -> [ ^ #int ].
@@ -911,11 +1183,17 @@ LLVMIRSimdCCodeGenerator >> returnTypeForSend: sendNode in: aTMethod boundTo: aC
 		[ #vecNeqV16U8:with: ] -> [ ^ #v16i8 ].
 		[ #vecBitOrV16I8:with: ] -> [ ^ #v16i8 ].
 		[ #vecEqV4F32:with: ] -> [ ^ #v4i32 ].
+		[ #vecNeqV4U32:with: ] -> [ ^ #v4i32 ].
 		[ #vecBitOrV4I32:with: ] -> [ ^ #v4i32 ].
 		[ #vecBitNotV4I32: ] -> [ ^ #v4i32 ].
+		[ #extractLaneV4U32:at: ] -> [ ^ #uint32_t ].
+		[ #extractLaneV4I32:at: ] -> [ ^ #int32_t ].
 		[ #extractLaneV4F32:at: ] -> [ ^ #float ].
 		[ #extractLaneV2F64:at: ] -> [ ^ #double ].
 		[ #storeV16U8:value: ] -> [ ^ #void ].
+		[ #storeV4U32:value: ] -> [ ^ #void ].
+		[ #storeV4I32:value: ] -> [ ^ #void ].
+		[ #storeV2F64:value: ] -> [ ^ #void ].
 		[ #maskedStoreV16U8:value:count: ] -> [ ^ #void ].
 		[ #matLoadM2x2F32:stride: ] -> [ ^ #m2x2f32 ].
 		[ #matLoadM2x2F64:stride: ] -> [ ^ #m2x2f64 ].
@@ -977,7 +1255,7 @@ LLVMIRSimdCCodeGenerator >> stripSimAllocFromStatementList: aTStmtList [
 		| isSimAlloc |
 		isSimAlloc := stmt isAssignment and: [
 			stmt expression isSend and: [
-				#( #simAllocU8: #simAllocF32: #simAllocF64: ) includes: stmt expression selector ] ].
+				#( #simAllocU8: #simAllocU32: #simAllocF32: #simAllocF64: ) includes: stmt expression selector ] ].
 		isSimAlloc ifFalse: [
 			stmt nodesDo: [ :sub |
 				(sub ~~ stmt and: [ sub isStatementList ]) ifTrue: [

@@ -5166,6 +5166,10 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                 }
             }
             if (aot_e0) {
+                uint32_t aidx_hit = w[13] & LLVMIR_AOT_W13_IDX_MASK;
+                if (aidx_hit < g_aot_count) {
+                    LLVMIR_AOT_SLOT(aidx_hit)->hits++;
+                }
                 uint32_t mt_ix = (uint32_t)(((uint64_t)callee_m >> 4) & LLVMIR_JIT_MTBL_MASK);
                 g_jit_mtbl[mt_ix].method = callee_m;
                 g_jit_mtbl[mt_ix].code = aot_e0;
@@ -5764,10 +5768,31 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
     interpretGeneric(LLVMIR_HE_SEND, (sqInt)rtag);
     llvmir_write_out_state(st, 0);
 
-    /* If interpretGeneric activated a pure method we already compiled, enter JIT! */
+    /* If interpretGeneric activated a pure method we already compiled, enter JIT or AOT! */
     if (st->out_fp != arg_fp) {
         llvmir_jit_try_osr(st, 0);
         if (st->jitOutEntry) return 2;
+#ifdef LLVM_IR_AOT
+        char *nfp2 = st->out_fp;
+        Oop nm2 = st->out_method;
+        if (*(void **)nfp2 != NULL && *(uint8_t *)(nfp2 - 22) == 0U && *(uint8_t *)(nfp2 - 21) == 0U
+            && OOP_IS_PTR(nm2)) {
+            uint64_t hd2 = *(uint64_t *)((char *)(uintptr_t)nm2 + 8);
+            uint32_t bcs2 = (uint32_t)(hd2 & 0x3FFF8ULL) + 16U;
+            if (st->out_ip == (char *)(uintptr_t)nm2 + bcs2) {
+                int32_t aidx2 = llvmir_aot_lookup_index(nm2);
+                if (aidx2 >= 0) {
+                    LLVMIRAotSlot *as2 = LLVMIR_AOT_SLOT((uint32_t)aidx2);
+                    if ((as2->state == LLVMIR_AOT_SLOT_STATIC || as2->state == LLVMIR_AOT_SLOT_LIVE)
+                        && as2->e.jit_e0 != NULL) {
+                        as2->hits++;
+                        st->jitOutEntry = as2->e.jit_e0;
+                        return 2;
+                    }
+                }
+            }
+        }
+#endif
     } else if (st->out_ip == arg_caller_ip + 1 && st->out_method == arg_method) {
         /* A leaf primitive succeeded in interpretGeneric -> resume caller in JIT! */
         llvmir_jit_try_retmap_after_prim(st, arg_caller_ip);

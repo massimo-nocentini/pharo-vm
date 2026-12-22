@@ -210,6 +210,7 @@ struct UnitRecord {
     bool retired = false;
     bool reclaimed = false;
     bool is_speculative = false;
+    bool is_uffi = false;
     bool is_primitive = false;
     bool is_generic_dispatcher = false;
     uint16_t gen = 1;
@@ -285,11 +286,12 @@ static std::string g_last_error;
 static std::atomic<bool> g_llvm_poisoned{false};
 
 /* Persistent disk ObjectCache state (guarded by g_cache_mutex).
- * Policy version 5: H1/M1 @llvm.matrix.* shape & wide-vector SSA dataflow
+ * Policy version 7: H1/M1 @llvm.matrix.* shape & wide-vector SSA dataflow
  * hardening, -O0 LowerMatrixIntrinsicsPass(Minimal=true), trimmed Spur64
- * PassBuilder pipeline, HotColdSplitting, and preserve_mostcc. */
+ * PassBuilder pipeline, HotColdSplitting, preserve_mostcc, Stage 3 SIMD
+ * extensions, and !llvmir.orc.uffi direct C-ABI callout validation + entryFlags. */
 static constexpr uint64_t kDefaultCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kOrcCachePolicyVersion = 5U;
+static constexpr uint32_t kOrcCachePolicyVersion = 7U;
 static constexpr char kOrcObjMagic[8] = { 'P', 'O', 'R', 'C', '0', '0', '0', '2' };
 static constexpr size_t kOrcObjDigestOffset = 8U + 4U + 4U + 4U + 8U; /* 28 bytes */
 static constexpr size_t kOrcObjHeaderSize = kOrcObjDigestOffset + 32U; /* 60 bytes */
@@ -328,6 +330,7 @@ struct CompiledObjectResult {
     bool ok = false;
     bool cache_hit = false;
     bool is_speculative = false;
+    bool is_uffi = false;
     bool is_primitive = false;
     bool is_generic_dispatcher = false;
     uint64_t spec_epoch = 0;
@@ -642,6 +645,7 @@ static uint32_t tryReclaimRetired() {
         u.in_use = false;
         u.retired = false;
         u.is_speculative = false;
+        u.is_uffi = false;
         u.is_primitive = false;
         u.is_generic_dispatcher = false;
         u.spec_epoch = 0ULL;
@@ -1424,8 +1428,134 @@ static const AllowedHelperProto kAllowedHelperProtos[] = {
     { "llvmir_simd_mat_transpose_f32",     HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
     { "llvmir_simd_mat_transpose_f64",     HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64 } },
     { "llvmir_simd_gemm_f32",              HelperCC::C, HelperArgTy::Void,  10, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Float, HelperArgTy::Float, HelperArgTy::I32, HelperArgTy::I32 } },
-    { "llvmir_simd_gemm_f64",              HelperCC::C, HelperArgTy::Void,  10, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Double, HelperArgTy::Double, HelperArgTy::I32, HelperArgTy::I32 } }
+    { "llvmir_simd_gemm_f64",              HelperCC::C, HelperArgTy::Void,  10, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::Double, HelperArgTy::Double, HelperArgTy::I32, HelperArgTy::I32 } },
+    /* Stage 3 BitBlt, Matrix2x3, LargeIntegers & SimdBulkVM leaf kernels */
+    { "llvmir_simd_bitblt_fill_u32",       HelperCC::C, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I32, HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_simd_bitblt_copy_u32",       HelperCC::C, HelperArgTy::Void,   8, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I32, HelperArgTy::I32 } },
+    { "llvmir_simd_bitblt_blend34_u32",    HelperCC::C, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::I64, HelperArgTy::I64 } },
+    { "llvmir_simd_m23_transform_point",   HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Double, HelperArgTy::Double } },
+    { "llvmir_simd_m23_transform_rect",    HelperCC::C, HelperArgTy::Void,   6, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Double, HelperArgTy::Double, HelperArgTy::Double, HelperArgTy::Double } },
+    { "llvmir_simd_m23_compose",           HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_simd_li_cmp_u32",            HelperCC::C, HelperArgTy::I32,    3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_li_add_u32",            HelperCC::C, HelperArgTy::I32,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_li_sub_u32",            HelperCC::C, HelperArgTy::I32,    5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_li_mul_u32",            HelperCC::C, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_li_bitand_u32",         HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr } },
+    { "llvmir_simd_li_bitor_u32",          HelperCC::C, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_li_bitxor_u32",         HelperCC::C, HelperArgTy::Void,   5, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_sum",               HelperCC::C, HelperArgTy::I64,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_min",               HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_max",               HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_axpy",              HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I32, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_bitand",            HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_bitor",             HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_bitxor",            HelperCC::C, HelperArgTy::Void,   3, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_ctpop",             HelperCC::C, HelperArgTy::I64,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_u32_hash",              HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_i32_sum",               HelperCC::C, HelperArgTy::I64,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_i32_min",               HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_i32_max",               HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_i32_axpy",              HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I32, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_sum",               HelperCC::C, HelperArgTy::Double, 2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_min",               HelperCC::C, HelperArgTy::Double, 2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_max",               HelperCC::C, HelperArgTy::Double, 2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_axpy",              HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Double, HelperArgTy::I64 } },
+    { "llvmir_simd_f64_hash",              HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    /* ORC-compiled UnifiedFFI callout runtime helpers */
+    { "llvmir_ffi_enter",                  HelperCC::C, HelperArgTy::Void,   4, { HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_ffi_after_call_ok",          HelperCC::C, HelperArgTy::I32,    2, { HelperArgTy::Ptr, HelperArgTy::Ptr } },
+    { "llvmir_ffi_complete_return",        HelperCC::C, HelperArgTy::Void,   2, { HelperArgTy::Ptr, HelperArgTy::I64 } },
+    { "llvmir_ffi_current_receiver",       HelperCC::C, HelperArgTy::I64,    0, {} },
+    { "llvmir_ffi_box_pointer",            HelperCC::C, HelperArgTy::I64,    1, { HelperArgTy::Ptr } },
+    { "llvmir_ffi_box_double",             HelperCC::C, HelperArgTy::I64,    1, { HelperArgTy::Double } },
+    { "llvmir_ffi_box_i64",                HelperCC::C, HelperArgTy::I64,    1, { HelperArgTy::I64 } },
+    { "llvmir_ffi_box_u64",                HelperCC::C, HelperArgTy::I64,    1, { HelperArgTy::I64 } },
+    { "llvmir_ffi_follow_fwd",             HelperCC::C, HelperArgTy::I64,    1, { HelperArgTy::I64 } }
 };
+
+static bool isUffiCAbiScalarOrPtrType(const llvm::Type *ty, bool allowVoid) {
+    if (!ty) {
+        return false;
+    }
+    if (allowVoid && ty->isVoidTy()) {
+        return true;
+    }
+    if (ty->isPointerTy() || ty->isFloatTy() || ty->isDoubleTy()) {
+        return true;
+    }
+    if (auto *intTy = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+        unsigned bw = intTy->getBitWidth();
+        return bw == 8 || bw == 16 || bw == 32 || bw == 64;
+    }
+    return false;
+}
+
+static bool isValidUffiIndirectCall(const llvm::CallBase &CB) {
+    if (CB.getCallingConv() != llvm::CallingConv::C || CB.isMustTailCall()) {
+        return false;
+    }
+    const llvm::FunctionType *ft = CB.getFunctionType();
+    if (!ft || ft->isVarArg() || ft->getNumParams() > 16U) {
+        return false;
+    }
+    if (!isUffiCAbiScalarOrPtrType(ft->getReturnType(), /*allowVoid=*/true)) {
+        return false;
+    }
+    for (const llvm::Type *pt : ft->params()) {
+        if (!isUffiCAbiScalarOrPtrType(pt, /*allowVoid=*/false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool extractUffiMetadata(const llvm::Module &M,
+                                const std::unordered_set<std::string> &allowedExternSyms,
+                                bool &outIsUffi,
+                                std::string &errOut) {
+    outIsUffi = false;
+    const llvm::NamedMDNode *umd = M.getNamedMetadata("llvmir.orc.uffi");
+    if (!umd) {
+        return true;
+    }
+    if (umd->getNumOperands() != 1U) {
+        errOut = "!llvmir.orc.uffi must have exactly 1 operand node";
+        return false;
+    }
+    const llvm::MDNode *node = umd->getOperand(0);
+    if (!node || node->getNumOperands() != 1U) {
+        errOut = "!llvmir.orc.uffi node must have exactly 1 operand (i32 1)";
+        return false;
+    }
+    auto *cmd = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(node->getOperand(0).get());
+    auto *ci = cmd ? llvm::dyn_cast<llvm::ConstantInt>(cmd->getValue()) : nullptr;
+    if (!ci || ci->getBitWidth() != 32U || ci->getZExtValue() != 1ULL) {
+        errOut = "!llvmir.orc.uffi operand must be i32 1";
+        return false;
+    }
+    if (!M.getNamedMetadata("llvmir.aot.entries") && !M.getNamedMetadata("llvmir.aot.key")) {
+        errOut = "!llvmir.orc.uffi is only permitted on AOT method entry modules";
+        return false;
+    }
+    if (allowedExternSyms.count("llvmir_ffi_enter") == 0) {
+        errOut = "!llvmir.orc.uffi requires host VM exporting llvmir_ffi_enter";
+        return false;
+    }
+    outIsUffi = true;
+    return true;
+}
+
+static bool hasVmInterfaceSymbol(const char *symName) {
+    if (!g_vm_iface || !g_vm_iface->symbols || !symName) {
+        return false;
+    }
+    for (uint32_t i = 0; i < g_vm_iface->num_symbols; i++) {
+        if (g_vm_iface->symbols[i].name && std::strcmp(g_vm_iface->symbols[i].name, symName) == 0) {
+            return g_vm_iface->symbols[i].addr != nullptr;
+        }
+    }
+    return false;
+}
 
 static bool verifyAllowedHelperPrototype(const llvm::Function &F,
                                          llvm::CallingConv::ID e0CC,
@@ -1488,6 +1618,11 @@ static bool validateModuleSecurity(const llvm::Module &M,
     }
     if (!M.alias_empty()) {
         errOut = "GlobalAlias is forbidden";
+        return false;
+    }
+
+    bool isUffiModule = false;
+    if (!extractUffiMetadata(M, allowedExternSyms, isUffiModule, errOut)) {
         return false;
     }
 
@@ -1637,11 +1772,12 @@ static bool validateModuleSecurity(const llvm::Module &M,
                         }
                     } else {
                         const llvm::FunctionType *cft = CB->getFunctionType();
-                        bool okAot = isExactAotFnSignature(cft)
-                                  && CB->getCallingConv() == llvm::CallingConv::C;
-                        bool okE0  = isExactE0FnSignature(cft)
-                                  && CB->getCallingConv() == e0CC;
-                        if (!okAot && !okE0) {
+                        bool okAot  = isExactAotFnSignature(cft)
+                                   && CB->getCallingConv() == llvm::CallingConv::C;
+                        bool okE0   = isExactE0FnSignature(cft)
+                                   && CB->getCallingConv() == e0CC;
+                        bool okUffi = isUffiModule && isValidUffiIndirectCall(*CB);
+                        if (!okAot && !okE0 && !okUffi) {
                             errOut = "indirect call has unsupported signature or calling convention";
                             return false;
                         }
@@ -2143,7 +2279,8 @@ static bool readObjectCacheFile(const std::string &cacheDir,
                                 int expectedOptLevel,
                                 bool expectedEmitE0,
                                 std::vector<UnitEntry> &outEntries,
-                                std::string &outObjBytes) {
+                                std::string &outObjBytes,
+                                bool &outIsUffi) {
     std::string dirErr;
     if (!verifyCacheDirSafe(cacheDir, dirErr)) {
         return false;
@@ -2229,7 +2366,8 @@ static bool readObjectCacheFile(const std::string &cacheDir,
     /* Skip verified 32-byte digest. */
     pos += 32U;
 
-    const uint32_t expectedFlags = expectedEmitE0 ? 1U : 0U;
+    const uint32_t expectedE0Flag = expectedEmitE0 ? 1U : 0U;
+    bool seenUffi = false;
     std::vector<UnitEntry> parsedEntries;
     parsedEntries.reserve(numEntries);
     for (uint32_t i = 0; i < numEntries; i++) {
@@ -2254,7 +2392,15 @@ static bool readObjectCacheFile(const std::string &cacheDir,
             unlink(path.c_str());
             return false;
         }
-        if (entryFlags != expectedFlags) {
+        if ((entryFlags & ~2U) != expectedE0Flag) {
+            close(fd);
+            unlink(path.c_str());
+            return false;
+        }
+        const bool entryIsUffi = ((entryFlags & 2U) != 0U);
+        if (i == 0U) {
+            seenUffi = entryIsUffi;
+        } else if (entryIsUffi != seenUffi) {
             close(fd);
             unlink(path.c_str());
             return false;
@@ -2275,6 +2421,7 @@ static bool readObjectCacheFile(const std::string &cacheDir,
     outEntries = std::move(parsedEntries);
     outObjBytes.assign(reinterpret_cast<const char *>(buf.data() + pos),
                        static_cast<size_t>(objSize));
+    outIsUffi = seenUffi;
     return true;
 }
 
@@ -2333,6 +2480,7 @@ static bool writeObjectCacheFileAtomic(const std::string &cacheDir,
                                        const std::string &keyHex,
                                        int optLevel,
                                        bool emitE0,
+                                       bool isUffi,
                                        const std::vector<UnitEntry> &entries,
                                        const std::string &objBytes,
                                        uint64_t maxBytes) {
@@ -2354,7 +2502,7 @@ static bool writeObjectCacheFileAtomic(const std::string &cacheDir,
     /* Reserve 32-byte full-file SHA-256 slot at kOrcObjDigestOffset. */
     out.insert(out.end(), 32U, static_cast<uint8_t>(0));
 
-    const uint32_t entryFlags = emitE0 ? 1U : 0U;
+    const uint32_t entryFlags = (emitE0 ? 1U : 0U) | (isUffi ? 2U : 0U);
     for (const UnitEntry &e : entries) {
         appendU32LE(out, static_cast<uint32_t>(e.fn_name.size()));
         out.insert(out.end(), e.fn_name.begin(), e.fn_name.end());
@@ -2713,12 +2861,14 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
     std::string cacheKeyHex;
     if (env.cache_enabled && !maybeSpecText) {
         cacheKeyHex = computeCacheKeyHex(env, isBitcode, unitName, optLevel, srcBytes);
+        bool cachedIsUffi = false;
         if (readObjectCacheFile(env.cache_dir, cacheKeyHex, optLevel, env.emit_e0,
-                                result.entries, result.obj_bytes)) {
+                                result.entries, result.obj_bytes, cachedIsUffi)) {
             {
                 std::lock_guard<std::mutex> lk(g_cache_mutex);
                 g_cache_hits++;
             }
+            result.is_uffi = cachedIsUffi;
             result.ok = true;
             result.cache_hit = true;
             return result;
@@ -2789,6 +2939,12 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
     bool isSpeculative = false;
     uint64_t specEpoch = 0ULL;
     if (!extractSpeculativeMetadata(*M, isSpeculative, specEpoch, errMsg)) {
+        result.error_code = PrimErrBadArgument;
+        result.error_msg = std::move(errMsg);
+        return result;
+    }
+    bool isUffi = false;
+    if (!extractUffiMetadata(*M, env.allowed_extern_syms, isUffi, errMsg)) {
         result.error_code = PrimErrBadArgument;
         result.error_msg = std::move(errMsg);
         return result;
@@ -3025,13 +3181,14 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
     result.obj_bytes.assign(objVec.data(), objVec.size());
     result.entries = std::move(entries);
     result.is_speculative = isSpeculative;
+    result.is_uffi = isUffi;
     result.spec_epoch = specEpoch;
 
     /* 10. Best-effort atomic store to persistent disk ObjectCache (never fails compile;
      *     speculative units are epoch-bound to the live session and never cached on disk). */
     if (!isSpeculative && env.cache_enabled && !cacheKeyHex.empty()) {
         if (writeObjectCacheFileAtomic(env.cache_dir, cacheKeyHex, optLevel,
-                                       env.emit_e0, result.entries, result.obj_bytes,
+                                       env.emit_e0, isUffi, result.entries, result.obj_bytes,
                                        env.cache_max_bytes)) {
             std::lock_guard<std::mutex> lk(g_cache_mutex);
             g_cache_stores++;
@@ -3176,6 +3333,7 @@ static bool materializeObjectUnit(const std::string &unitName,
     rec.retired = false;
     rec.reclaimed = false;
     rec.is_speculative = compiled.is_speculative;
+    rec.is_uffi = compiled.is_uffi;
     rec.is_primitive = compiled.is_primitive;
     rec.is_generic_dispatcher = compiled.is_generic_dispatcher;
     rec.spec_epoch = compiled.spec_epoch;
@@ -3754,7 +3912,7 @@ shutdownModule(void) {
 /* 1. primitiveInfo (0 args) ->
  *    #(abiVersion llvmVersion hostTriple hostCpu hostFeatures enabledBool
  *      pipelineString hotColdSplitBool preserveMostColdHelpersBool
- *      matrixIntrinsicsSupportedBool) */
+ *      matrixIntrinsicsSupportedBool uffiCalloutSupportedBool) */
 ORC_EXPORT(sqInt)
 primitiveInfo(void) {
     return runPrimitiveGuarded([&]() -> sqInt {
@@ -3764,7 +3922,7 @@ primitiveInfo(void) {
         tryReclaimRetired();
 
         sqInt arr = interpreterProxy->instantiateClassindexableSize(
-            interpreterProxy->classArray(), 10);
+            interpreterProxy->classArray(), 11);
         if (!arr) {
             return failWith(PrimErrNoMemory, "VM object allocation failed");
         }
@@ -3785,6 +3943,10 @@ primitiveInfo(void) {
                         : interpreterProxy->falseObject());
         interpreterProxy->storePointerofObjectwithValue(
             9, arr, interpreterProxy->trueObject());
+        interpreterProxy->storePointerofObjectwithValue(
+            10, arr, hasVmInterfaceSymbol("llvmir_ffi_enter")
+                        ? interpreterProxy->trueObject()
+                        : interpreterProxy->falseObject());
 
         interpreterProxy->pushRemappableOop(arr);
         sqInt llvmVer = makeByteString(LLVMORC_LLVM_VERSION, std::strlen(LLVMORC_LLVM_VERSION));
@@ -4093,6 +4255,9 @@ primitiveRegister(void) {
             regFlags |= LLVMIR_AOT_FLAG_SPECULATIVE;
         } else {
             regFlags &= ~static_cast<uint32_t>(LLVMIR_AOT_FLAG_SPECULATIVE);
+        }
+        if (unit.is_uffi) {
+            regFlags |= LLVMIR_AOT_FLAG_LIT_KEYED;
         }
 
         int32_t displacedSlot = -1;

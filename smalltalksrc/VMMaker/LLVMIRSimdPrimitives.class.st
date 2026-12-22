@@ -114,6 +114,45 @@ LLVMIRSimdPrimitives class >> kernelManifest [
 		#matTransposeF64:from:rows:cols:
 		#gemmF32:a:b:m:n:k:alpha:beta:transA:transB:
 		#gemmF64:a:b:m:n:k:alpha:beta:transA:transB:
+
+		'15. BitBltPlugin ARGB32 kernels (solid fill, Rule 3 copy, Rule 34 premultiplied alpha-blend)'
+		#bitbltFillU32:pitch:fill:width:height:
+		#bitbltCopyU32:dstPitch:src:srcPitch:width:height:vDir:hDir:
+		#bitbltBlend34U32:dstPitch:src:srcPitch:width:height:
+
+		'16. Matrix2x3Plugin 2D affine point/rectangle/compose kernels'
+		#m23TransformPoint:matrix:x:y:
+		#m23TransformRect:matrix:ox:oy:cx:cy:
+		#m23Compose:m1:m2:
+
+		'17. LargeIntegers 32-bit limb kernels'
+		#liCmpU32:with:length:
+		#liAddU32:short:shortLen:long:longLen:
+		#liSubU32:small:smallLen:large:largeLen:
+		#liMulU32:short:shortLen:long:longLen:
+		#liBitAndU32:short:shortLen:long:
+		#liBitOrU32:short:shortLen:long:longLen:
+		#liBitXorU32:short:shortLen:long:longLen:
+
+		'18. Bulk WordArray (u32), IntegerArray (i32) & Float64Array (f64) kernels (SimdBulkVM)'
+		#u32Sum:length:
+		#u32Min:length:
+		#u32Max:length:
+		#u32Axpy:x:alpha:length:
+		#u32BitAnd:with:length:
+		#u32BitOr:with:length:
+		#u32BitXor:with:length:
+		#u32Ctpop:length:
+		#u32Hash:length:
+		#i32Sum:length:
+		#i32Min:length:
+		#i32Max:length:
+		#i32Axpy:x:alpha:length:
+		#f64Sum:length:
+		#f64Min:length:
+		#f64Max:length:
+		#f64Axpy:x:alpha:length:
+		#f64Hash:length:
 	)
 ]
 
@@ -2484,4 +2523,1816 @@ LLVMIRSimdPrimitives >> vecMulV4F32: a with: b [
 LLVMIRSimdPrimitives >> vecNeqV16U8: a with: b [
 	<doNotGenerate>
 	^ a u8NeqMask: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> bitXorU32: a with: b [
+	<doNotGenerate>
+	^ (a bitAnd: 16rFFFFFFFF) bitXor: (b bitAnd: 16rFFFFFFFF)
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> extractLaneV4I32: vec at: laneIndex [
+	<doNotGenerate>
+	^ vec at: laneIndex
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> extractLaneV4U32: vec at: laneIndex [
+	<doNotGenerate>
+	^ vec at: laneIndex
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> i32: anInteger [
+	<doNotGenerate>
+	| u |
+	u := anInteger bitAnd: 16rFFFFFFFF.
+	^ u >= 16r80000000
+		  ifTrue: [ u - 16r100000000 ]
+		  ifFalse: [ u ]
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> i64: anInteger [
+	<doNotGenerate>
+	| u |
+	u := anInteger bitAnd: 16rFFFFFFFFFFFFFFFF.
+	^ u >= 16r8000000000000000
+		  ifTrue: [ u - 16r10000000000000000 ]
+		  ifFalse: [ u ]
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> loadV4I32: ptr [
+	<doNotGenerate>
+	^ LLVMIRSimdVector
+		  kind: #v4i32
+		  lanes: ((0 to: 3) collect: [ :k | self i32: (ptr at: k) ])
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> loadV4U32: ptr [
+	<doNotGenerate>
+	^ LLVMIRSimdVector
+		  kind: #v4u32
+		  lanes: ((0 to: 3) collect: [ :k | self u32: (ptr at: k) ])
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> lshr: value by: shiftCount [
+	<doNotGenerate>
+	^ (value bitAnd: 16rFFFFFFFFFFFFFFFF) bitShift: shiftCount negated
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> lshrU32: value by: shiftCount [
+	<doNotGenerate>
+	^ (value bitAnd: 16rFFFFFFFF) bitShift: shiftCount negated
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> shl: value by: shiftCount [
+	<doNotGenerate>
+	^ (value bitShift: shiftCount) bitAnd: 16rFFFFFFFFFFFFFFFF
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> shlU32: value by: shiftCount [
+	<doNotGenerate>
+	^ ((value bitAnd: 16rFFFFFFFF) bitShift: shiftCount) bitAnd: 16rFFFFFFFF
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> signbitF64: aDouble [
+	<doNotGenerate>
+	^ aDouble asFloat signBit
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> simAllocU32: count [
+	<doNotGenerate>
+	^ LLVMIRSimdPointer on: (WordArray new: count)
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> splatV4I32: anInt32 [
+	<doNotGenerate>
+	^ LLVMIRSimdVector splat: (self i32: anInt32) kind: #v4i32 width: 4
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> splatV4U32: aUInt32 [
+	<doNotGenerate>
+	^ LLVMIRSimdVector splat: (self u32: aUInt32) kind: #v4u32 width: 4
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> storeV2F64: ptr value: vec [
+	<doNotGenerate>
+	0 to: 1 do: [ :k | ptr at: k put: (vec at: k) ]
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> storeV4I32: ptr value: vec [
+	<doNotGenerate>
+	0 to: 3 do: [ :k | ptr at: k put: (self i32: (vec at: k)) ]
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> storeV4U32: ptr value: vec [
+	<doNotGenerate>
+	0 to: 3 do: [ :k | ptr at: k put: (self u32: (vec at: k)) ]
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> subU64: a by: b [
+	<doNotGenerate>
+	^ ((a bitAnd: 16rFFFFFFFFFFFFFFFF) - (b bitAnd: 16rFFFFFFFFFFFFFFFF)) bitAnd: 16rFFFFFFFFFFFFFFFF
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> u32: anInteger [
+	<doNotGenerate>
+	^ anInteger bitAnd: 16rFFFFFFFF
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> u64: anInteger [
+	<doNotGenerate>
+	^ anInteger bitAnd: 16rFFFFFFFFFFFFFFFF
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> u64Const: anInteger [
+	<doNotGenerate>
+	^ anInteger bitAnd: 16rFFFFFFFFFFFFFFFF
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecAddV4I32: a with: b [
+	<doNotGenerate>
+	^ a i32Add: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecAddV4U32: a with: b [
+	<doNotGenerate>
+	^ a u32Add: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecBitAndV4U32: a with: b [
+	<doNotGenerate>
+	^ a bitAnd: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecBitOrV4U32: a with: b [
+	<doNotGenerate>
+	^ a bitOr: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecBitXorV4U32: a with: b [
+	<doNotGenerate>
+	^ a bitXor: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMaxV2F64: a with: b [
+	<doNotGenerate>
+	^ a f64Max: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMaxV4I32: a with: b [
+	<doNotGenerate>
+	^ a i32Max: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMaxV4U32: a with: b [
+	<doNotGenerate>
+	^ a u32Max: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMinV2F64: a with: b [
+	<doNotGenerate>
+	^ a f64Min: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMinV4I32: a with: b [
+	<doNotGenerate>
+	^ a i32Min: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMinV4U32: a with: b [
+	<doNotGenerate>
+	^ a u32Min: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMulV4I32: a with: b [
+	<doNotGenerate>
+	^ a i32Mul: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecMulV4U32: a with: b [
+	<doNotGenerate>
+	^ a u32Mul: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecNeqV4U32: a with: b [
+	<doNotGenerate>
+	^ a u32NeqMask: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecShlV4U32: a by: count [
+	<doNotGenerate>
+	^ a u32Shl: count
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecShrV4U32: a by: count [
+	<doNotGenerate>
+	^ a u32Shr: count
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecSubV2F64: a with: b [
+	<doNotGenerate>
+	^ a f64Sub: b
+]
+
+{ #category : 'simulation - intrinsics' }
+LLVMIRSimdPrimitives >> vecSubV4U32: a with: b [
+	<doNotGenerate>
+	^ a u32Sub: b
+]
+
+{ #category : 'kernels - bitblt' }
+LLVMIRSimdPrimitives >> bitbltFillU32: dst pitch: dstPitch fill: fillWord width: w height: h [
+	<llvmirSimdKernel: 'llvmir_simd_bitblt_fill_u32'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'uint32_t *'>
+	<var: #dstPitch type: 'int64_t'>
+	<var: #fillWord type: 'uint32_t'>
+	<var: #w type: 'int64_t'>
+	<var: #h type: 'int64_t'>
+	| row x rowOff vFill |
+	<var: #row type: 'int64_t'>
+	<var: #x type: 'int64_t'>
+	<var: #rowOff type: 'int64_t'>
+	<var: #vFill type: 'v4u32'>
+	(w <= 0 or: [ h <= 0 ]) ifTrue: [ ^ self ].
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vFill := self splatV4U32: fillWord.
+		row := 0.
+		[ row < h ] whileTrue: [
+			rowOff := row * dstPitch.
+			x := 0.
+			[ x + 16 <= w ] whileTrue: [
+				self storeV4U32: dst + rowOff + x value: vFill.
+				self storeV4U32: dst + rowOff + x + 4 value: vFill.
+				self storeV4U32: dst + rowOff + x + 8 value: vFill.
+				self storeV4U32: dst + rowOff + x + 12 value: vFill.
+				x := x + 16 ].
+			[ x + 4 <= w ] whileTrue: [
+				self storeV4U32: dst + rowOff + x value: vFill.
+				x := x + 4 ].
+			[ x < w ] whileTrue: [
+				dst at: rowOff + x put: fillWord.
+				x := x + 1 ].
+			row := row + 1 ].
+		^ self ].
+	row := 0.
+	[ row < h ] whileTrue: [
+		rowOff := row * dstPitch.
+		x := 0.
+		[ x < w ] whileTrue: [
+			dst at: rowOff + x put: fillWord.
+			x := x + 1 ].
+		row := row + 1 ]
+]
+
+{ #category : 'kernels - bitblt' }
+LLVMIRSimdPrimitives >> bitbltCopyU32: dst dstPitch: dstPitch src: src srcPitch: srcPitch width: w height: h vDir: vDir hDir: hDir [
+	<llvmirSimdKernel: 'llvmir_simd_bitblt_copy_u32'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'uint32_t *'>
+	<var: #dstPitch type: 'int64_t'>
+	<var: #src type: 'const uint32_t *'>
+	<var: #srcPitch type: 'int64_t'>
+	<var: #w type: 'int64_t'>
+	<var: #h type: 'int64_t'>
+	<var: #vDir type: 'int32_t'>
+	<var: #hDir type: 'int32_t'>
+	| row x dstOff srcOff dstStep srcStep v0 v1 v2 v3 |
+	<var: #row type: 'int64_t'>
+	<var: #x type: 'int64_t'>
+	<var: #dstOff type: 'int64_t'>
+	<var: #srcOff type: 'int64_t'>
+	<var: #dstStep type: 'int64_t'>
+	<var: #srcStep type: 'int64_t'>
+	<var: #v0 type: 'v4u32'>
+	<var: #v1 type: 'v4u32'>
+	<var: #v2 type: 'v4u32'>
+	<var: #v3 type: 'v4u32'>
+	(w <= 0 or: [ h <= 0 ]) ifTrue: [ ^ self ].
+	vDir < 0
+		ifTrue: [
+			dstOff := (h - 1) * dstPitch.
+			srcOff := (h - 1) * srcPitch.
+			dstStep := 0 - dstPitch.
+			srcStep := 0 - srcPitch ]
+		ifFalse: [
+			dstOff := 0.
+			srcOff := 0.
+			dstStep := dstPitch.
+			srcStep := srcPitch ].
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		row := 0.
+		[ row < h ] whileTrue: [
+			hDir < 0
+				ifTrue: [
+					x := w.
+					[ x >= 4 ] whileTrue: [
+						x := x - 4.
+						v0 := self loadV4U32: src + srcOff + x.
+						self storeV4U32: dst + dstOff + x value: v0 ].
+					[ x > 0 ] whileTrue: [
+						x := x - 1.
+						dst at: dstOff + x put: (src at: srcOff + x) ] ]
+				ifFalse: [
+					x := 0.
+					[ x + 16 <= w ] whileTrue: [
+						v0 := self loadV4U32: src + srcOff + x.
+						v1 := self loadV4U32: src + srcOff + x + 4.
+						v2 := self loadV4U32: src + srcOff + x + 8.
+						v3 := self loadV4U32: src + srcOff + x + 12.
+						self storeV4U32: dst + dstOff + x value: v0.
+						self storeV4U32: dst + dstOff + x + 4 value: v1.
+						self storeV4U32: dst + dstOff + x + 8 value: v2.
+						self storeV4U32: dst + dstOff + x + 12 value: v3.
+						x := x + 16 ].
+					[ x + 4 <= w ] whileTrue: [
+						v0 := self loadV4U32: src + srcOff + x.
+						self storeV4U32: dst + dstOff + x value: v0.
+						x := x + 4 ].
+					[ x < w ] whileTrue: [
+						dst at: dstOff + x put: (src at: srcOff + x).
+						x := x + 1 ] ].
+			dstOff := dstOff + dstStep.
+			srcOff := srcOff + srcStep.
+			row := row + 1 ].
+		^ self ].
+	row := 0.
+	[ row < h ] whileTrue: [
+		hDir < 0
+			ifTrue: [
+				x := w.
+				[ x > 0 ] whileTrue: [
+					x := x - 1.
+					dst at: dstOff + x put: (src at: srcOff + x) ] ]
+			ifFalse: [
+				x := 0.
+				[ x < w ] whileTrue: [
+					dst at: dstOff + x put: (src at: srcOff + x).
+					x := x + 1 ] ].
+		dstOff := dstOff + dstStep.
+		srcOff := srcOff + srcStep.
+		row := row + 1 ]
+]
+
+{ #category : 'kernels - bitblt' }
+LLVMIRSimdPrimitives >> bitbltBlend34U32: dst dstPitch: dstPitch src: src srcPitch: srcPitch width: w height: h [
+	<llvmirSimdKernel: 'llvmir_simd_bitblt_blend34_u32'>
+	<simd: #v4u32>
+	<llvmIntrinsic: #reduceOr>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'uint32_t *'>
+	<var: #dstPitch type: 'int64_t'>
+	<var: #src type: 'const uint32_t *'>
+	<var: #srcPitch type: 'int64_t'>
+	<var: #w type: 'int64_t'>
+	<var: #h type: 'int64_t'>
+	| row x dstOff srcOff mZero mOne mAllOnes mRB mCarry mFF mOpaque vs vAMask vd vAlpha vUnA vZMask vNZMask vRB vAG vBlend sw dw sAlpha unA rb ag |
+	<var: #row type: 'int64_t'>
+	<var: #x type: 'int64_t'>
+	<var: #dstOff type: 'int64_t'>
+	<var: #srcOff type: 'int64_t'>
+	<var: #mZero type: 'v4u32'>
+	<var: #mOne type: 'v4u32'>
+	<var: #mAllOnes type: 'v4u32'>
+	<var: #mRB type: 'v4u32'>
+	<var: #mCarry type: 'v4u32'>
+	<var: #mFF type: 'v4u32'>
+	<var: #mOpaque type: 'v4u32'>
+	<var: #vs type: 'v4u32'>
+	<var: #vAMask type: 'v4u32'>
+	<var: #vd type: 'v4u32'>
+	<var: #vAlpha type: 'v4u32'>
+	<var: #vUnA type: 'v4u32'>
+	<var: #vZMask type: 'v4u32'>
+	<var: #vNZMask type: 'v4u32'>
+	<var: #vRB type: 'v4u32'>
+	<var: #vAG type: 'v4u32'>
+	<var: #vBlend type: 'v4u32'>
+	<var: #sw type: 'uint32_t'>
+	<var: #dw type: 'uint32_t'>
+	<var: #sAlpha type: 'uint32_t'>
+	<var: #unA type: 'uint32_t'>
+	<var: #rb type: 'uint32_t'>
+	<var: #ag type: 'uint32_t'>
+	(w <= 0 or: [ h <= 0 ]) ifTrue: [ ^ self ].
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		mZero := self splatV4U32: (self u32Const: 0).
+		mOne := self splatV4U32: (self u32Const: 1).
+		mAllOnes := self splatV4U32: (self u32Const: 16rFFFFFFFF).
+		mRB := self splatV4U32: (self u32Const: 16r00FF00FF).
+		mCarry := self splatV4U32: (self u32Const: 16r01000100).
+		mFF := self splatV4U32: (self u32Const: 16rFF).
+		mOpaque := self splatV4U32: (self u32Const: 16rFF000000).
+		row := 0.
+		[ row < h ] whileTrue: [
+			dstOff := row * dstPitch.
+			srcOff := row * srcPitch.
+			x := 0.
+			[ x + 4 <= w ] whileTrue: [
+				vs := self loadV4U32: src + srcOff + x.
+				vAMask := self vecBitAndV4U32: vs with: mOpaque.
+				(self anyMaskV4I32: (self vecNeqV4U32: vAMask with: mZero)) ~= 0 ifTrue: [
+					(self anyMaskV4I32: (self vecNeqV4U32: vAMask with: mOpaque)) = 0
+						ifTrue: [ self storeV4U32: dst + dstOff + x value: vs ]
+						ifFalse: [
+							vd := self loadV4U32: dst + dstOff + x.
+							vAlpha := self vecShrV4U32: vs by: 24.
+							vUnA := self vecSubV4U32: mFF with: vAlpha.
+							vZMask := self vecSubV4U32: mZero with: (self vecShrV4U32: (self vecSubV4U32: vAlpha with: mOne) by: 31).
+							vNZMask := self vecBitXorV4U32: vZMask with: mAllOnes.
+							vRB := self
+								       vecAddV4U32: (self
+										        vecBitAndV4U32: (self
+												         vecShrV4U32: (self vecMulV4U32: (self vecBitAndV4U32: vd with: mRB) with: vUnA)
+												         by: 8)
+										        with: mRB)
+								       with: (self vecBitAndV4U32: vs with: mRB).
+							vAG := self
+								       vecAddV4U32: (self
+										        vecBitAndV4U32: (self
+												         vecShrV4U32: (self
+														          vecMulV4U32: (self vecBitAndV4U32: (self vecShrV4U32: vd by: 8) with: mRB)
+														          with: vUnA)
+												         by: 8)
+										        with: mRB)
+								       with: (self vecBitAndV4U32: (self vecShrV4U32: vs by: 8) with: mRB).
+							vRB := self
+								       vecBitOrV4U32: (self vecBitAndV4U32: vRB with: mRB)
+								       with: (self vecShrV4U32: (self vecMulV4U32: (self vecBitAndV4U32: vRB with: mCarry) with: mFF) by: 8).
+							vAG := self
+								       vecBitOrV4U32: (self vecShlV4U32: (self vecBitAndV4U32: vAG with: mRB) by: 8)
+								       with: (self vecMulV4U32: (self vecBitAndV4U32: vAG with: mCarry) with: mFF).
+							vBlend := self vecBitOrV4U32: vAG with: vRB.
+							self
+								storeV4U32: dst + dstOff + x
+								value: (self
+										 vecBitOrV4U32: (self vecBitAndV4U32: vd with: vZMask)
+										 with: (self vecBitAndV4U32: vBlend with: vNZMask)) ] ].
+				x := x + 4 ].
+			[ x < w ] whileTrue: [
+				sw := src at: srcOff + x.
+				sAlpha := self lshrU32: sw by: 24.
+				sAlpha ~= (self u32Const: 0) ifTrue: [
+					sAlpha = (self u32Const: 16rFF)
+						ifTrue: [ dst at: dstOff + x put: sw ]
+						ifFalse: [
+							dw := dst at: dstOff + x.
+							unA := (self u32Const: 16rFF) - sAlpha.
+							rb := ((self lshrU32: ((dw bitAnd: (self u32Const: 16r00FF00FF)) * unA) by: 8) bitAnd: (self u32Const: 16r00FF00FF))
+								+ (sw bitAnd: (self u32Const: 16r00FF00FF)).
+							ag := ((self lshrU32: (((self lshrU32: dw by: 8) bitAnd: (self u32Const: 16r00FF00FF)) * unA) by: 8) bitAnd: (self u32Const: 16r00FF00FF))
+								+ ((self lshrU32: sw by: 8) bitAnd: (self u32Const: 16r00FF00FF)).
+							rb := (rb bitAnd: (self u32Const: 16r00FF00FF))
+								bitOr: (self lshrU32: ((rb bitAnd: (self u32Const: 16r01000100)) * (self u32Const: 16rFF)) by: 8).
+							ag := (self shlU32: (ag bitAnd: (self u32Const: 16r00FF00FF)) by: 8)
+								bitOr: (self u32: ((ag bitAnd: (self u32Const: 16r01000100)) * (self u32Const: 16rFF))).
+							dst at: dstOff + x put: (ag bitOr: rb) ] ].
+				x := x + 1 ].
+			row := row + 1 ].
+		^ self ].
+	row := 0.
+	[ row < h ] whileTrue: [
+		dstOff := row * dstPitch.
+		srcOff := row * srcPitch.
+		x := 0.
+		[ x < w ] whileTrue: [
+			sw := src at: srcOff + x.
+			sAlpha := self lshrU32: sw by: 24.
+			sAlpha ~= (self u32Const: 0) ifTrue: [
+				sAlpha = (self u32Const: 16rFF)
+					ifTrue: [ dst at: dstOff + x put: sw ]
+					ifFalse: [
+						dw := dst at: dstOff + x.
+						unA := (self u32Const: 16rFF) - sAlpha.
+						rb := ((self lshrU32: ((dw bitAnd: (self u32Const: 16r00FF00FF)) * unA) by: 8) bitAnd: (self u32Const: 16r00FF00FF))
+							+ (sw bitAnd: (self u32Const: 16r00FF00FF)).
+						ag := ((self lshrU32: (((self lshrU32: dw by: 8) bitAnd: (self u32Const: 16r00FF00FF)) * unA) by: 8) bitAnd: (self u32Const: 16r00FF00FF))
+							+ ((self lshrU32: sw by: 8) bitAnd: (self u32Const: 16r00FF00FF)).
+						rb := (rb bitAnd: (self u32Const: 16r00FF00FF))
+							bitOr: (self lshrU32: ((rb bitAnd: (self u32Const: 16r01000100)) * (self u32Const: 16rFF)) by: 8).
+						ag := (self shlU32: (ag bitAnd: (self u32Const: 16r00FF00FF)) by: 8)
+							bitOr: (self u32: ((ag bitAnd: (self u32Const: 16r01000100)) * (self u32Const: 16rFF))).
+						dst at: dstOff + x put: (ag bitOr: rb) ] ].
+			x := x + 1 ].
+		row := row + 1 ]
+]
+
+{ #category : 'kernels - matrix2x3' }
+LLVMIRSimdPrimitives >> m23TransformPoint: outXY matrix: m x: x y: y [
+	<llvmirSimdKernel: 'llvmir_simd_m23_transform_point'>
+	<simd: #v2f64>
+	<returnTypeC: 'void'>
+	<var: #outXY type: 'double *'>
+	<var: #m type: 'const float *'>
+	<var: #x type: 'double'>
+	<var: #y type: 'double'>
+	| c03 c14 c25 vm03 vm14 vm25 vRes |
+	<var: #c03 declareC: 'double c03[2]'>
+	<var: #c14 declareC: 'double c14[2]'>
+	<var: #c25 declareC: 'double c25[2]'>
+	<var: #vm03 type: 'v2f64'>
+	<var: #vm14 type: 'v2f64'>
+	<var: #vm25 type: 'v2f64'>
+	<var: #vRes type: 'v2f64'>
+	c03 := self simAllocF64: 2.
+	c14 := self simAllocF64: 2.
+	c25 := self simAllocF64: 2.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		c03 at: 0 put: (self f64: (m at: 0)).
+		c03 at: 1 put: (self f64: (m at: 3)).
+		c14 at: 0 put: (self f64: (m at: 1)).
+		c14 at: 1 put: (self f64: (m at: 4)).
+		c25 at: 0 put: (self f64: (m at: 2)).
+		c25 at: 1 put: (self f64: (m at: 5)).
+		vm03 := self loadV2F64: c03.
+		vm14 := self loadV2F64: c14.
+		vm25 := self loadV2F64: c25.
+		vRes := self
+			        vecAddV2F64: (self
+					         vecAddV2F64: (self vecMulV2F64: (self splatV2F64: x) with: vm03)
+					         with: (self vecMulV2F64: (self splatV2F64: y) with: vm14))
+			        with: vm25.
+		self storeV2F64: outXY value: vRes.
+		^ self ].
+	outXY at: 0 put: ((x * (self f64: (m at: 0))) + (y * (self f64: (m at: 1)))) + (self f64: (m at: 2)).
+	outXY at: 1 put: ((x * (self f64: (m at: 3))) + (y * (self f64: (m at: 4)))) + (self f64: (m at: 5))
+]
+
+{ #category : 'kernels - matrix2x3' }
+LLVMIRSimdPrimitives >> m23TransformRect: outMinMax4 matrix: m ox: ox oy: oy cx: cx cy: cy [
+	<llvmirSimdKernel: 'llvmir_simd_m23_transform_rect'>
+	<simd: #v2f64>
+	<llvmIntrinsic: #shufflevector>
+	<returnTypeC: 'void'>
+	<var: #outMinMax4 type: 'double *'>
+	<var: #m type: 'const float *'>
+	<var: #ox type: 'double'>
+	<var: #oy type: 'double'>
+	<var: #cx type: 'double'>
+	<var: #cy type: 'double'>
+	| px py0 py1 vx vy0 vy1 rx0 ry0 rx1 ry1 minXVec maxXVec minYVec maxYVec m0 m1 m2 m3 m4 m5 x0 y0 minX maxX minY maxY |
+	<var: #px declareC: 'double px[2]'>
+	<var: #py0 declareC: 'double py0[2]'>
+	<var: #py1 declareC: 'double py1[2]'>
+	<var: #vx type: 'v2f64'>
+	<var: #vy0 type: 'v2f64'>
+	<var: #vy1 type: 'v2f64'>
+	<var: #rx0 type: 'v2f64'>
+	<var: #ry0 type: 'v2f64'>
+	<var: #rx1 type: 'v2f64'>
+	<var: #ry1 type: 'v2f64'>
+	<var: #minXVec type: 'v2f64'>
+	<var: #maxXVec type: 'v2f64'>
+	<var: #minYVec type: 'v2f64'>
+	<var: #maxYVec type: 'v2f64'>
+	<var: #m0 type: 'double'>
+	<var: #m1 type: 'double'>
+	<var: #m2 type: 'double'>
+	<var: #m3 type: 'double'>
+	<var: #m4 type: 'double'>
+	<var: #m5 type: 'double'>
+	<var: #x0 type: 'double'>
+	<var: #y0 type: 'double'>
+	<var: #minX type: 'double'>
+	<var: #maxX type: 'double'>
+	<var: #minY type: 'double'>
+	<var: #maxY type: 'double'>
+	px := self simAllocF64: 2.
+	py0 := self simAllocF64: 2.
+	py1 := self simAllocF64: 2.
+	m0 := self f64: (m at: 0).
+	m1 := self f64: (m at: 1).
+	m2 := self f64: (m at: 2).
+	m3 := self f64: (m at: 3).
+	m4 := self f64: (m at: 4).
+	m5 := self f64: (m at: 5).
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		px at: 0 put: ox.
+		px at: 1 put: cx.
+		py0 at: 0 put: oy.
+		py0 at: 1 put: cy.
+		py1 at: 0 put: cy.
+		py1 at: 1 put: oy.
+		vx := self loadV2F64: px.
+		vy0 := self loadV2F64: py0.
+		vy1 := self loadV2F64: py1.
+		rx0 := self
+			       vecAddV2F64: (self
+					        vecAddV2F64: (self vecMulV2F64: vx with: (self splatV2F64: m0))
+					        with: (self vecMulV2F64: vy0 with: (self splatV2F64: m1)))
+			       with: (self splatV2F64: m2).
+		ry0 := self
+			       vecAddV2F64: (self
+					        vecAddV2F64: (self vecMulV2F64: vx with: (self splatV2F64: m3))
+					        with: (self vecMulV2F64: vy0 with: (self splatV2F64: m4)))
+			       with: (self splatV2F64: m5).
+		rx1 := self
+			       vecAddV2F64: (self
+					        vecAddV2F64: (self vecMulV2F64: vx with: (self splatV2F64: m0))
+					        with: (self vecMulV2F64: vy1 with: (self splatV2F64: m1)))
+			       with: (self splatV2F64: m2).
+		ry1 := self
+			       vecAddV2F64: (self
+					        vecAddV2F64: (self vecMulV2F64: vx with: (self splatV2F64: m3))
+					        with: (self vecMulV2F64: vy1 with: (self splatV2F64: m4)))
+			       with: (self splatV2F64: m5).
+		minXVec := self vecMinV2F64: rx0 with: rx1.
+		minXVec := self vecMinV2F64: minXVec with: (self shuffleV2F64: minXVec with: minXVec mask: #(1 0)).
+		maxXVec := self vecMaxV2F64: rx0 with: rx1.
+		maxXVec := self vecMaxV2F64: maxXVec with: (self shuffleV2F64: maxXVec with: maxXVec mask: #(1 0)).
+		minYVec := self vecMinV2F64: ry0 with: ry1.
+		minYVec := self vecMinV2F64: minYVec with: (self shuffleV2F64: minYVec with: minYVec mask: #(1 0)).
+		maxYVec := self vecMaxV2F64: ry0 with: ry1.
+		maxYVec := self vecMaxV2F64: maxYVec with: (self shuffleV2F64: maxYVec with: maxYVec mask: #(1 0)).
+		outMinMax4 at: 0 put: (self extractLaneV2F64: minXVec at: 0).
+		outMinMax4 at: 1 put: (self extractLaneV2F64: minYVec at: 0).
+		outMinMax4 at: 2 put: (self extractLaneV2F64: maxXVec at: 0).
+		outMinMax4 at: 3 put: (self extractLaneV2F64: maxYVec at: 0).
+		^ self ].
+	minX := ((ox * m0) + (oy * m1)) + m2.
+	maxX := minX.
+	minY := ((ox * m3) + (oy * m4)) + m5.
+	maxY := minY.
+	x0 := ((cx * m0) + (cy * m1)) + m2.
+	y0 := ((cx * m3) + (cy * m4)) + m5.
+	minX := minX < x0 ifTrue: [ minX ] ifFalse: [ x0 ].
+	maxX := maxX < x0 ifTrue: [ x0 ] ifFalse: [ maxX ].
+	minY := minY < y0 ifTrue: [ minY ] ifFalse: [ y0 ].
+	maxY := maxY < y0 ifTrue: [ y0 ] ifFalse: [ maxY ].
+	x0 := ((cx * m0) + (oy * m1)) + m2.
+	y0 := ((cx * m3) + (oy * m4)) + m5.
+	minX := minX < x0 ifTrue: [ minX ] ifFalse: [ x0 ].
+	maxX := maxX < x0 ifTrue: [ x0 ] ifFalse: [ maxX ].
+	minY := minY < y0 ifTrue: [ minY ] ifFalse: [ y0 ].
+	maxY := maxY < y0 ifTrue: [ y0 ] ifFalse: [ maxY ].
+	x0 := ((ox * m0) + (cy * m1)) + m2.
+	y0 := ((ox * m3) + (cy * m4)) + m5.
+	minX := minX < x0 ifTrue: [ minX ] ifFalse: [ x0 ].
+	maxX := maxX < x0 ifTrue: [ x0 ] ifFalse: [ maxX ].
+	minY := minY < y0 ifTrue: [ minY ] ifFalse: [ y0 ].
+	maxY := maxY < y0 ifTrue: [ y0 ] ifFalse: [ maxY ].
+	outMinMax4 at: 0 put: minX.
+	outMinMax4 at: 1 put: minY.
+	outMinMax4 at: 2 put: maxX.
+	outMinMax4 at: 3 put: maxY
+]
+
+{ #category : 'kernels - matrix2x3' }
+LLVMIRSimdPrimitives >> m23Compose: dst m1: m1 m2: m2 [
+	<llvmirSimdKernel: 'llvmir_simd_m23_compose'>
+	<simd: #v2f64>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'float *'>
+	<var: #m1 type: 'const float *'>
+	<var: #m2 type: 'const float *'>
+	| a11 a12 a13 a21 a22 a23 b11 b12 b13 b21 b22 b23 bRow0 bRow1 vb0 vb1 vr0 vr1 |
+	<var: #a11 type: 'double'>
+	<var: #a12 type: 'double'>
+	<var: #a13 type: 'double'>
+	<var: #a21 type: 'double'>
+	<var: #a22 type: 'double'>
+	<var: #a23 type: 'double'>
+	<var: #b11 type: 'double'>
+	<var: #b12 type: 'double'>
+	<var: #b13 type: 'double'>
+	<var: #b21 type: 'double'>
+	<var: #b22 type: 'double'>
+	<var: #b23 type: 'double'>
+	<var: #bRow0 declareC: 'double bRow0[2]'>
+	<var: #bRow1 declareC: 'double bRow1[2]'>
+	<var: #vb0 type: 'v2f64'>
+	<var: #vb1 type: 'v2f64'>
+	<var: #vr0 type: 'v2f64'>
+	<var: #vr1 type: 'v2f64'>
+	bRow0 := self simAllocF64: 2.
+	bRow1 := self simAllocF64: 2.
+	a11 := self f64: (m1 at: 0).
+	a12 := self f64: (m1 at: 1).
+	a13 := self f64: (m1 at: 2).
+	a21 := self f64: (m1 at: 3).
+	a22 := self f64: (m1 at: 4).
+	a23 := self f64: (m1 at: 5).
+	b11 := self f64: (m2 at: 0).
+	b12 := self f64: (m2 at: 1).
+	b13 := self f64: (m2 at: 2).
+	b21 := self f64: (m2 at: 3).
+	b22 := self f64: (m2 at: 4).
+	b23 := self f64: (m2 at: 5).
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		bRow0 at: 0 put: b11.
+		bRow0 at: 1 put: b12.
+		bRow1 at: 0 put: b21.
+		bRow1 at: 1 put: b22.
+		vb0 := self loadV2F64: bRow0.
+		vb1 := self loadV2F64: bRow1.
+		vr0 := self
+			       vecAddV2F64: (self vecMulV2F64: (self splatV2F64: a11) with: vb0)
+			       with: (self vecMulV2F64: (self splatV2F64: a12) with: vb1).
+		vr1 := self
+			       vecAddV2F64: (self vecMulV2F64: (self splatV2F64: a21) with: vb0)
+			       with: (self vecMulV2F64: (self splatV2F64: a22) with: vb1).
+		dst at: 0 put: (self f32: (self extractLaneV2F64: vr0 at: 0)).
+		dst at: 1 put: (self f32: (self extractLaneV2F64: vr0 at: 1)).
+		dst at: 2 put: (self f32: ((a13 + (a11 * b13)) + (a12 * b23))).
+		dst at: 3 put: (self f32: (self extractLaneV2F64: vr1 at: 0)).
+		dst at: 4 put: (self f32: (self extractLaneV2F64: vr1 at: 1)).
+		dst at: 5 put: (self f32: ((a23 + (a21 * b13)) + (a22 * b23))).
+		^ self ].
+	dst at: 0 put: (self f32: ((a11 * b11) + (a12 * b21))).
+	dst at: 1 put: (self f32: ((a11 * b12) + (a12 * b22))).
+	dst at: 2 put: (self f32: ((a13 + (a11 * b13)) + (a12 * b23))).
+	dst at: 3 put: (self f32: ((a21 * b11) + (a22 * b21))).
+	dst at: 4 put: (self f32: ((a21 * b12) + (a22 * b22))).
+	dst at: 5 put: (self f32: ((a23 + (a21 * b13)) + (a22 * b23)))
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liCmpU32: a with: b length: n [
+	<llvmirSimdKernel: 'llvmir_simd_li_cmp_u32'>
+	<simd: #v4u32>
+	<llvmIntrinsic: #reduceOr>
+	<returnTypeC: 'int32_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #b type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i k va vb da db |
+	<var: #i type: 'int64_t'>
+	<var: #k type: 'int64_t'>
+	<var: #va type: 'v4u32'>
+	<var: #vb type: 'v4u32'>
+	<var: #da type: 'uint32_t'>
+	<var: #db type: 'uint32_t'>
+	i := n.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i >= 4 ] whileTrue: [
+			va := self loadV4U32: a + (i - 4).
+			vb := self loadV4U32: b + (i - 4).
+			(self unlikely: (self anyMaskV4I32: (self vecNeqV4U32: va with: vb))) ifTrue: [
+				k := i - 1.
+				[ k >= (i - 4) ] whileTrue: [
+					da := a at: k.
+					db := b at: k.
+					da ~= db ifTrue: [ ^ da > db ifTrue: [ 1 ] ifFalse: [ -1 ] ].
+					k := k - 1 ] ].
+			i := i - 4 ] ].
+	[ i > 0 ] whileTrue: [
+		i := i - 1.
+		da := a at: i.
+		db := b at: i.
+		da ~= db ifTrue: [ ^ da > db ifTrue: [ 1 ] ifFalse: [ -1 ] ] ].
+	^ 0
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liAddU32: out short: shortP shortLen: shortLen long: longP longLen: longLen [
+	<llvmirSimdKernel: 'llvmir_simd_li_add_u32'>
+	<returnTypeC: 'uint32_t'>
+	<var: #out type: 'uint32_t *'>
+	<var: #shortP type: 'const uint32_t *'>
+	<var: #shortLen type: 'int64_t'>
+	<var: #longP type: 'const uint32_t *'>
+	<var: #longLen type: 'int64_t'>
+	| i accum |
+	<var: #i type: 'int64_t'>
+	<var: #accum type: 'uint64_t'>
+	accum := self u64Const: 0.
+	i := 0.
+	[ i + 4 <= shortLen ] whileTrue: [
+		accum := ((self lshr: accum by: 32) + (self u64: (shortP at: i))) + (self u64: (longP at: i)).
+		out at: i put: (self u32: accum).
+		accum := ((self lshr: accum by: 32) + (self u64: (shortP at: i + 1))) + (self u64: (longP at: i + 1)).
+		out at: i + 1 put: (self u32: accum).
+		accum := ((self lshr: accum by: 32) + (self u64: (shortP at: i + 2))) + (self u64: (longP at: i + 2)).
+		out at: i + 2 put: (self u32: accum).
+		accum := ((self lshr: accum by: 32) + (self u64: (shortP at: i + 3))) + (self u64: (longP at: i + 3)).
+		out at: i + 3 put: (self u32: accum).
+		i := i + 4 ].
+	[ i < shortLen ] whileTrue: [
+		accum := ((self lshr: accum by: 32) + (self u64: (shortP at: i))) + (self u64: (longP at: i)).
+		out at: i put: (self u32: accum).
+		i := i + 1 ].
+	[ i < longLen ] whileTrue: [
+		accum := (self lshr: accum by: 32) + (self u64: (longP at: i)).
+		out at: i put: (self u32: accum).
+		i := i + 1 ].
+	^ self u32: (self lshr: accum by: 32)
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liSubU32: out small: smallP smallLen: smallLen large: largeP largeLen: largeLen [
+	<llvmirSimdKernel: 'llvmir_simd_li_sub_u32'>
+	<returnTypeC: 'uint32_t'>
+	<var: #out type: 'uint32_t *'>
+	<var: #smallP type: 'const uint32_t *'>
+	<var: #smallLen type: 'int64_t'>
+	<var: #largeP type: 'const uint32_t *'>
+	<var: #largeLen type: 'int64_t'>
+	| i borrow diff |
+	<var: #i type: 'int64_t'>
+	<var: #borrow type: 'uint64_t'>
+	<var: #diff type: 'uint64_t'>
+	borrow := self u64Const: 0.
+	i := 0.
+	[ i + 4 <= smallLen ] whileTrue: [
+		diff := self subU64: (self subU64: (self u64: (largeP at: i)) by: (self u64: (smallP at: i))) by: borrow.
+		out at: i put: (self u32: diff).
+		borrow := (self lshr: diff by: 63) bitAnd: (self u64Const: 1).
+		diff := self subU64: (self subU64: (self u64: (largeP at: i + 1)) by: (self u64: (smallP at: i + 1))) by: borrow.
+		out at: i + 1 put: (self u32: diff).
+		borrow := (self lshr: diff by: 63) bitAnd: (self u64Const: 1).
+		diff := self subU64: (self subU64: (self u64: (largeP at: i + 2)) by: (self u64: (smallP at: i + 2))) by: borrow.
+		out at: i + 2 put: (self u32: diff).
+		borrow := (self lshr: diff by: 63) bitAnd: (self u64Const: 1).
+		diff := self subU64: (self subU64: (self u64: (largeP at: i + 3)) by: (self u64: (smallP at: i + 3))) by: borrow.
+		out at: i + 3 put: (self u32: diff).
+		borrow := (self lshr: diff by: 63) bitAnd: (self u64Const: 1).
+		i := i + 4 ].
+	[ i < smallLen ] whileTrue: [
+		diff := self subU64: (self subU64: (self u64: (largeP at: i)) by: (self u64: (smallP at: i))) by: borrow.
+		out at: i put: (self u32: diff).
+		borrow := (self lshr: diff by: 63) bitAnd: (self u64Const: 1).
+		i := i + 1 ].
+	[ i < largeLen ] whileTrue: [
+		diff := self subU64: (self u64: (largeP at: i)) by: borrow.
+		out at: i put: (self u32: diff).
+		borrow := (self lshr: diff by: 63) bitAnd: (self u64Const: 1).
+		i := i + 1 ].
+	^ self u32: borrow
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liMulU32: out short: shortP shortLen: shortLen long: longP longLen: longLen [
+	<llvmirSimdKernel: 'llvmir_simd_li_mul_u32'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #out type: 'uint32_t *'>
+	<var: #shortP type: 'const uint32_t *'>
+	<var: #shortLen type: 'int64_t'>
+	<var: #longP type: 'const uint32_t *'>
+	<var: #longLen type: 'int64_t'>
+	| totalLen i j vz sd carry prod |
+	<var: #totalLen type: 'int64_t'>
+	<var: #i type: 'int64_t'>
+	<var: #j type: 'int64_t'>
+	<var: #vz type: 'v4u32'>
+	<var: #sd type: 'uint64_t'>
+	<var: #carry type: 'uint64_t'>
+	<var: #prod type: 'uint64_t'>
+	totalLen := shortLen + longLen.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vz := self splatV4U32: (self u32Const: 0).
+		[ i + 4 <= totalLen ] whileTrue: [
+			self storeV4U32: out + i value: vz.
+			i := i + 4 ] ].
+	[ i < totalLen ] whileTrue: [
+		out at: i put: (self u32Const: 0).
+		i := i + 1 ].
+	i := 0.
+	[ i < shortLen ] whileTrue: [
+		sd := self u64: (shortP at: i).
+		sd ~= (self u64Const: 0) ifTrue: [
+			carry := self u64Const: 0.
+			j := 0.
+			[ j + 4 <= longLen ] whileTrue: [
+				prod := ((sd * (self u64: (longP at: j))) + (self u64: (out at: i + j))) + carry.
+				out at: i + j put: (self u32: prod).
+				carry := self lshr: prod by: 32.
+				prod := ((sd * (self u64: (longP at: j + 1))) + (self u64: (out at: i + j + 1))) + carry.
+				out at: i + j + 1 put: (self u32: prod).
+				carry := self lshr: prod by: 32.
+				prod := ((sd * (self u64: (longP at: j + 2))) + (self u64: (out at: i + j + 2))) + carry.
+				out at: i + j + 2 put: (self u32: prod).
+				carry := self lshr: prod by: 32.
+				prod := ((sd * (self u64: (longP at: j + 3))) + (self u64: (out at: i + j + 3))) + carry.
+				out at: i + j + 3 put: (self u32: prod).
+				carry := self lshr: prod by: 32.
+				j := j + 4 ].
+			[ j < longLen ] whileTrue: [
+				prod := ((sd * (self u64: (longP at: j))) + (self u64: (out at: i + j))) + carry.
+				out at: i + j put: (self u32: prod).
+				carry := self lshr: prod by: 32.
+				j := j + 1 ].
+			out at: i + longLen put: (self u32: carry) ].
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liBitAndU32: out short: shortP shortLen: shortLen long: longP [
+	<llvmirSimdKernel: 'llvmir_simd_li_bitand_u32'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #out type: 'uint32_t *'>
+	<var: #shortP type: 'const uint32_t *'>
+	<var: #shortLen type: 'int64_t'>
+	<var: #longP type: 'const uint32_t *'>
+	| i v0 v1 |
+	<var: #i type: 'int64_t'>
+	<var: #v0 type: 'v4u32'>
+	<var: #v1 type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 8 <= shortLen ] whileTrue: [
+			v0 := self vecBitAndV4U32: (self loadV4U32: shortP + i) with: (self loadV4U32: longP + i).
+			v1 := self vecBitAndV4U32: (self loadV4U32: shortP + i + 4) with: (self loadV4U32: longP + i + 4).
+			self storeV4U32: out + i value: v0.
+			self storeV4U32: out + i + 4 value: v1.
+			i := i + 8 ].
+		[ i + 4 <= shortLen ] whileTrue: [
+			v0 := self vecBitAndV4U32: (self loadV4U32: shortP + i) with: (self loadV4U32: longP + i).
+			self storeV4U32: out + i value: v0.
+			i := i + 4 ] ].
+	[ i < shortLen ] whileTrue: [
+		out at: i put: ((shortP at: i) bitAnd: (longP at: i)).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liBitOrU32: out short: shortP shortLen: shortLen long: longP longLen: longLen [
+	<llvmirSimdKernel: 'llvmir_simd_li_bitor_u32'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #out type: 'uint32_t *'>
+	<var: #shortP type: 'const uint32_t *'>
+	<var: #shortLen type: 'int64_t'>
+	<var: #longP type: 'const uint32_t *'>
+	<var: #longLen type: 'int64_t'>
+	| i v0 v1 |
+	<var: #i type: 'int64_t'>
+	<var: #v0 type: 'v4u32'>
+	<var: #v1 type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 8 <= shortLen ] whileTrue: [
+			v0 := self vecBitOrV4U32: (self loadV4U32: shortP + i) with: (self loadV4U32: longP + i).
+			v1 := self vecBitOrV4U32: (self loadV4U32: shortP + i + 4) with: (self loadV4U32: longP + i + 4).
+			self storeV4U32: out + i value: v0.
+			self storeV4U32: out + i + 4 value: v1.
+			i := i + 8 ].
+		[ i + 4 <= shortLen ] whileTrue: [
+			v0 := self vecBitOrV4U32: (self loadV4U32: shortP + i) with: (self loadV4U32: longP + i).
+			self storeV4U32: out + i value: v0.
+			i := i + 4 ] ].
+	[ i < shortLen ] whileTrue: [
+		out at: i put: ((shortP at: i) bitOr: (longP at: i)).
+		i := i + 1 ].
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 4 <= longLen ] whileTrue: [
+			v0 := self loadV4U32: longP + i.
+			self storeV4U32: out + i value: v0.
+			i := i + 4 ] ].
+	[ i < longLen ] whileTrue: [
+		out at: i put: (longP at: i).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - largeintegers' }
+LLVMIRSimdPrimitives >> liBitXorU32: out short: shortP shortLen: shortLen long: longP longLen: longLen [
+	<llvmirSimdKernel: 'llvmir_simd_li_bitxor_u32'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #out type: 'uint32_t *'>
+	<var: #shortP type: 'const uint32_t *'>
+	<var: #shortLen type: 'int64_t'>
+	<var: #longP type: 'const uint32_t *'>
+	<var: #longLen type: 'int64_t'>
+	| i v0 v1 |
+	<var: #i type: 'int64_t'>
+	<var: #v0 type: 'v4u32'>
+	<var: #v1 type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 8 <= shortLen ] whileTrue: [
+			v0 := self vecBitXorV4U32: (self loadV4U32: shortP + i) with: (self loadV4U32: longP + i).
+			v1 := self vecBitXorV4U32: (self loadV4U32: shortP + i + 4) with: (self loadV4U32: longP + i + 4).
+			self storeV4U32: out + i value: v0.
+			self storeV4U32: out + i + 4 value: v1.
+			i := i + 8 ].
+		[ i + 4 <= shortLen ] whileTrue: [
+			v0 := self vecBitXorV4U32: (self loadV4U32: shortP + i) with: (self loadV4U32: longP + i).
+			self storeV4U32: out + i value: v0.
+			i := i + 4 ] ].
+	[ i < shortLen ] whileTrue: [
+		out at: i put: (self bitXorU32: (shortP at: i) with: (longP at: i)).
+		i := i + 1 ].
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 4 <= longLen ] whileTrue: [
+			v0 := self loadV4U32: longP + i.
+			self storeV4U32: out + i value: v0.
+			i := i + 4 ] ].
+	[ i < longLen ] whileTrue: [
+		out at: i put: (longP at: i).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32Sum: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_sum'>
+	<simd: #v4u32>
+	<returnTypeC: 'int64_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i lim total accLo accHi mLo v loSum hiSum |
+	<var: #i type: 'int64_t'>
+	<var: #lim type: 'int64_t'>
+	<var: #total type: 'int64_t'>
+	<var: #accLo type: 'v4u32'>
+	<var: #accHi type: 'v4u32'>
+	<var: #mLo type: 'v4u32'>
+	<var: #v type: 'v4u32'>
+	<var: #loSum type: 'int64_t'>
+	<var: #hiSum type: 'int64_t'>
+	total := 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		mLo := self splatV4U32: (self u32Const: 16rFFFF).
+		[ i + 4 <= n ] whileTrue: [
+			lim := i + 4096.
+			lim > n ifTrue: [ lim := n ].
+			accLo := self splatV4U32: (self u32Const: 0).
+			accHi := self splatV4U32: (self u32Const: 0).
+			[ i + 4 <= lim ] whileTrue: [
+				v := self loadV4U32: a + i.
+				accLo := self vecAddV4U32: accLo with: (self vecBitAndV4U32: v with: mLo).
+				accHi := self vecAddV4U32: accHi with: (self vecShrV4U32: v by: 16).
+				i := i + 4 ].
+			loSum := (((self i64: (self extractLaneV4U32: accLo at: 0))
+				+ (self i64: (self extractLaneV4U32: accLo at: 1)))
+				+ (self i64: (self extractLaneV4U32: accLo at: 2)))
+				+ (self i64: (self extractLaneV4U32: accLo at: 3)).
+			hiSum := (((self i64: (self extractLaneV4U32: accHi at: 0))
+				+ (self i64: (self extractLaneV4U32: accHi at: 1)))
+				+ (self i64: (self extractLaneV4U32: accHi at: 2)))
+				+ (self i64: (self extractLaneV4U32: accHi at: 3)).
+			total := total + loSum + (hiSum * 65536) ] ].
+	[ i < n ] whileTrue: [
+		total := total + (self i64: (a at: i)).
+		i := i + 1 ].
+	^ total
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32Min: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_min'>
+	<simd: #v4u32>
+	<returnTypeC: 'uint32_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i best vBest v lane |
+	<var: #i type: 'int64_t'>
+	<var: #best type: 'uint32_t'>
+	<var: #vBest type: 'v4u32'>
+	<var: #v type: 'v4u32'>
+	<var: #lane type: 'uint32_t'>
+	n <= 0 ifTrue: [ ^ self u32Const: 0 ].
+	best := a at: 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		n >= 4 ifTrue: [
+			vBest := self loadV4U32: a.
+			i := 4.
+			[ i + 4 <= n ] whileTrue: [
+				v := self loadV4U32: a + i.
+				vBest := self vecMinV4U32: vBest with: v.
+				i := i + 4 ].
+			best := self extractLaneV4U32: vBest at: 0.
+			lane := self extractLaneV4U32: vBest at: 1.
+			lane < best ifTrue: [ best := lane ].
+			lane := self extractLaneV4U32: vBest at: 2.
+			lane < best ifTrue: [ best := lane ].
+			lane := self extractLaneV4U32: vBest at: 3.
+			lane < best ifTrue: [ best := lane ] ] ].
+	[ i < n ] whileTrue: [
+		lane := a at: i.
+		lane < best ifTrue: [ best := lane ].
+		i := i + 1 ].
+	^ best
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32Max: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_max'>
+	<simd: #v4u32>
+	<returnTypeC: 'uint32_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i best vBest v lane |
+	<var: #i type: 'int64_t'>
+	<var: #best type: 'uint32_t'>
+	<var: #vBest type: 'v4u32'>
+	<var: #v type: 'v4u32'>
+	<var: #lane type: 'uint32_t'>
+	n <= 0 ifTrue: [ ^ self u32Const: 0 ].
+	best := a at: 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		n >= 4 ifTrue: [
+			vBest := self loadV4U32: a.
+			i := 4.
+			[ i + 4 <= n ] whileTrue: [
+				v := self loadV4U32: a + i.
+				vBest := self vecMaxV4U32: vBest with: v.
+				i := i + 4 ].
+			best := self extractLaneV4U32: vBest at: 0.
+			lane := self extractLaneV4U32: vBest at: 1.
+			lane > best ifTrue: [ best := lane ].
+			lane := self extractLaneV4U32: vBest at: 2.
+			lane > best ifTrue: [ best := lane ].
+			lane := self extractLaneV4U32: vBest at: 3.
+			lane > best ifTrue: [ best := lane ] ] ].
+	[ i < n ] whileTrue: [
+		lane := a at: i.
+		lane > best ifTrue: [ best := lane ].
+		i := i + 1 ].
+	^ best
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32Axpy: y x: x alpha: alpha length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_axpy'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #y type: 'uint32_t *'>
+	<var: #x type: 'const uint32_t *'>
+	<var: #alpha type: 'uint32_t'>
+	<var: #n type: 'int64_t'>
+	| i vAlpha vx vy |
+	<var: #i type: 'int64_t'>
+	<var: #vAlpha type: 'v4u32'>
+	<var: #vx type: 'v4u32'>
+	<var: #vy type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vAlpha := self splatV4U32: alpha.
+		[ i + 4 <= n ] whileTrue: [
+			vx := self loadV4U32: x + i.
+			vy := self loadV4U32: y + i.
+			self storeV4U32: y + i value: (self vecAddV4U32: (self vecMulV4U32: vx with: vAlpha) with: vy).
+			i := i + 4 ] ].
+	[ i < n ] whileTrue: [
+		y at: i put: (self u32: (alpha * (x at: i)) + (y at: i)).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32BitAnd: dst with: src length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_bitand'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'uint32_t *'>
+	<var: #src type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i v |
+	<var: #i type: 'int64_t'>
+	<var: #v type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 4 <= n ] whileTrue: [
+			v := self vecBitAndV4U32: (self loadV4U32: dst + i) with: (self loadV4U32: src + i).
+			self storeV4U32: dst + i value: v.
+			i := i + 4 ] ].
+	[ i < n ] whileTrue: [
+		dst at: i put: ((dst at: i) bitAnd: (src at: i)).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32BitOr: dst with: src length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_bitor'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'uint32_t *'>
+	<var: #src type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i v |
+	<var: #i type: 'int64_t'>
+	<var: #v type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 4 <= n ] whileTrue: [
+			v := self vecBitOrV4U32: (self loadV4U32: dst + i) with: (self loadV4U32: src + i).
+			self storeV4U32: dst + i value: v.
+			i := i + 4 ] ].
+	[ i < n ] whileTrue: [
+		dst at: i put: ((dst at: i) bitOr: (src at: i)).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32BitXor: dst with: src length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_bitxor'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #dst type: 'uint32_t *'>
+	<var: #src type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i v |
+	<var: #i type: 'int64_t'>
+	<var: #v type: 'v4u32'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		[ i + 4 <= n ] whileTrue: [
+			v := self vecBitXorV4U32: (self loadV4U32: dst + i) with: (self loadV4U32: src + i).
+			self storeV4U32: dst + i value: v.
+			i := i + 4 ] ].
+	[ i < n ] whileTrue: [
+		dst at: i put: (self bitXorU32: (dst at: i) with: (src at: i)).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32Ctpop: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_ctpop'>
+	<simd: #v4u32>
+	<returnTypeC: 'int64_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i lim total m55 m33 m0F mFF mFFFF acc v w |
+	<var: #i type: 'int64_t'>
+	<var: #lim type: 'int64_t'>
+	<var: #total type: 'int64_t'>
+	<var: #m55 type: 'v4u32'>
+	<var: #m33 type: 'v4u32'>
+	<var: #m0F type: 'v4u32'>
+	<var: #mFF type: 'v4u32'>
+	<var: #mFFFF type: 'v4u32'>
+	<var: #acc type: 'v4u32'>
+	<var: #v type: 'v4u32'>
+	<var: #w type: 'uint32_t'>
+	total := 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		m55 := self splatV4U32: (self u32Const: 16r55555555).
+		m33 := self splatV4U32: (self u32Const: 16r33333333).
+		m0F := self splatV4U32: (self u32Const: 16r0F0F0F0F).
+		mFF := self splatV4U32: (self u32Const: 16r00FF00FF).
+		mFFFF := self splatV4U32: (self u32Const: 16r0000FFFF).
+		[ i + 4 <= n ] whileTrue: [
+			lim := i + 120.
+			lim > n ifTrue: [ lim := n ].
+			acc := self splatV4U32: (self u32Const: 0).
+			[ i + 4 <= lim ] whileTrue: [
+				v := self loadV4U32: a + i.
+				v := self vecSubV4U32: v with: (self vecBitAndV4U32: (self vecShrV4U32: v by: 1) with: m55).
+				v := self
+					     vecAddV4U32: (self vecBitAndV4U32: v with: m33)
+					     with: (self vecBitAndV4U32: (self vecShrV4U32: v by: 2) with: m33).
+				v := self vecBitAndV4U32: (self vecAddV4U32: v with: (self vecShrV4U32: v by: 4)) with: m0F.
+				acc := self vecAddV4U32: acc with: v.
+				i := i + 4 ].
+			acc := self
+				       vecAddV4U32: (self vecBitAndV4U32: acc with: mFF)
+				       with: (self vecBitAndV4U32: (self vecShrV4U32: acc by: 8) with: mFF).
+			acc := self
+				       vecAddV4U32: (self vecBitAndV4U32: acc with: mFFFF)
+				       with: (self vecShrV4U32: acc by: 16).
+			total := total
+				+ (self i64: (self extractLaneV4U32: acc at: 0))
+				+ (self i64: (self extractLaneV4U32: acc at: 1))
+				+ (self i64: (self extractLaneV4U32: acc at: 2))
+				+ (self i64: (self extractLaneV4U32: acc at: 3)) ] ].
+	[ i < n ] whileTrue: [
+		w := a at: i.
+		w := self u32: w - ((self lshrU32: w by: 1) bitAnd: (self u32Const: 16r55555555)).
+		w := (w bitAnd: (self u32Const: 16r33333333)) + ((self lshrU32: w by: 2) bitAnd: (self u32Const: 16r33333333)).
+		w := (w + (self lshrU32: w by: 4)) bitAnd: (self u32Const: 16r0F0F0F0F).
+		w := (w bitAnd: (self u32Const: 16r00FF00FF)) + ((self lshrU32: w by: 8) bitAnd: (self u32Const: 16r00FF00FF)).
+		w := (w bitAnd: (self u32Const: 16r0000FFFF)) + (self lshrU32: w by: 16).
+		total := total + (self i64: w).
+		i := i + 1 ].
+	^ total
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> u32Hash: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_u32_hash'>
+	<simd: #v4u32>
+	<returnTypeC: 'uint32_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #n type: 'int64_t'>
+	| i seeds vAcc vMul1 vMul2 va acc0 acc1 acc2 acc3 h |
+	<var: #i type: 'int64_t'>
+	<var: #seeds declareC: 'uint32_t seeds[4]'>
+	<var: #vAcc type: 'v4u32'>
+	<var: #vMul1 type: 'v4u32'>
+	<var: #vMul2 type: 'v4u32'>
+	<var: #va type: 'v4u32'>
+	<var: #acc0 type: 'uint32_t'>
+	<var: #acc1 type: 'uint32_t'>
+	<var: #acc2 type: 'uint32_t'>
+	<var: #acc3 type: 'uint32_t'>
+	<var: #h type: 'uint32_t'>
+	seeds := self simAllocU32: 4.
+	acc0 := self u32Const: 16r9E3779B1.
+	acc1 := self u32Const: 16r85EBCA77.
+	acc2 := self u32Const: 16rC2B2AE3D.
+	acc3 := self u32Const: 16r27D4EB2F.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		seeds at: 0 put: acc0.
+		seeds at: 1 put: acc1.
+		seeds at: 2 put: acc2.
+		seeds at: 3 put: acc3.
+		vAcc := self loadV4U32: seeds.
+		vMul1 := self splatV4U32: (self u32Const: 16r9E3779B1).
+		vMul2 := self splatV4U32: (self u32Const: 16r85EBCA77).
+		[ i + 4 <= n ] whileTrue: [
+			va := self loadV4U32: a + i.
+			vAcc := self vecMulV4U32: (self vecBitXorV4U32: vAcc with: (self vecMulV4U32: va with: vMul1)) with: vMul2.
+			i := i + 4 ].
+		acc0 := self extractLaneV4U32: vAcc at: 0.
+		acc1 := self extractLaneV4U32: vAcc at: 1.
+		acc2 := self extractLaneV4U32: vAcc at: 2.
+		acc3 := self extractLaneV4U32: vAcc at: 3 ].
+	[ i + 4 <= n ] whileTrue: [
+		acc0 := self u32: (self bitXorU32: acc0 with: (self u32: (a at: i) * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		acc1 := self u32: (self bitXorU32: acc1 with: (self u32: (a at: i + 1) * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		acc2 := self u32: (self bitXorU32: acc2 with: (self u32: (a at: i + 2) * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		acc3 := self u32: (self bitXorU32: acc3 with: (self u32: (a at: i + 3) * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		i := i + 4 ].
+	h := self u32: ((acc0 + ((self shlU32: acc1 by: 5) bitOr: (self lshrU32: acc1 by: 27)))
+		+ (((self shlU32: acc2 by: 11) bitOr: (self lshrU32: acc2 by: 21))
+			+ ((self shlU32: acc3 by: 17) bitOr: (self lshrU32: acc3 by: 15))))
+		+ (self u32: n).
+	[ i < n ] whileTrue: [
+		h := self u32: (self bitXorU32: h with: (self u32: (a at: i) * (self u32Const: 16rC2B2AE3D))) * (self u32Const: 16r27D4EB2F).
+		i := i + 1 ].
+	h := self bitXorU32: h with: (self lshrU32: h by: 16).
+	h := self u32: h * (self u32Const: 16r85EBCA77).
+	h := self bitXorU32: h with: (self lshrU32: h by: 13).
+	^ h bitAnd: (self u32Const: 16r1FFFFFFF)
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> i32Sum: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_i32_sum'>
+	<simd: #v4u32>
+	<returnTypeC: 'int64_t'>
+	<var: #a type: 'const int32_t *'>
+	<var: #n type: 'int64_t'>
+	| i start lim cnt total accLo accHi mLo mSign v loSum hiSum |
+	<var: #i type: 'int64_t'>
+	<var: #start type: 'int64_t'>
+	<var: #lim type: 'int64_t'>
+	<var: #cnt type: 'int64_t'>
+	<var: #total type: 'int64_t'>
+	<var: #accLo type: 'v4u32'>
+	<var: #accHi type: 'v4u32'>
+	<var: #mLo type: 'v4u32'>
+	<var: #mSign type: 'v4u32'>
+	<var: #v type: 'v4u32'>
+	<var: #loSum type: 'int64_t'>
+	<var: #hiSum type: 'int64_t'>
+	total := 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		mLo := self splatV4U32: (self u32Const: 16rFFFF).
+		mSign := self splatV4U32: (self u32Const: 16r80000000).
+		[ i + 4 <= n ] whileTrue: [
+			start := i.
+			lim := i + 4096.
+			lim > n ifTrue: [ lim := n ].
+			accLo := self splatV4U32: (self u32Const: 0).
+			accHi := self splatV4U32: (self u32Const: 0).
+			[ i + 4 <= lim ] whileTrue: [
+				v := self vecBitXorV4U32: (self loadV4U32: a + i) with: mSign.
+				accLo := self vecAddV4U32: accLo with: (self vecBitAndV4U32: v with: mLo).
+				accHi := self vecAddV4U32: accHi with: (self vecShrV4U32: v by: 16).
+				i := i + 4 ].
+			cnt := i - start.
+			loSum := (((self i64: (self extractLaneV4U32: accLo at: 0))
+				+ (self i64: (self extractLaneV4U32: accLo at: 1)))
+				+ (self i64: (self extractLaneV4U32: accLo at: 2)))
+				+ (self i64: (self extractLaneV4U32: accLo at: 3)).
+			hiSum := (((self i64: (self extractLaneV4U32: accHi at: 0))
+				+ (self i64: (self extractLaneV4U32: accHi at: 1)))
+				+ (self i64: (self extractLaneV4U32: accHi at: 2)))
+				+ (self i64: (self extractLaneV4U32: accHi at: 3)).
+			total := (total + loSum + (hiSum * 65536)) - (cnt * (self i64: (self shl: (self u64Const: 1) by: 31))) ] ].
+	[ i < n ] whileTrue: [
+		total := total + (self i64: (a at: i)).
+		i := i + 1 ].
+	^ total
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> i32Min: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_i32_min'>
+	<simd: #v4i32>
+	<returnTypeC: 'int32_t'>
+	<var: #a type: 'const int32_t *'>
+	<var: #n type: 'int64_t'>
+	| i best vBest v lane |
+	<var: #i type: 'int64_t'>
+	<var: #best type: 'int32_t'>
+	<var: #vBest type: 'v4i32'>
+	<var: #v type: 'v4i32'>
+	<var: #lane type: 'int32_t'>
+	n <= 0 ifTrue: [ ^ 0 ].
+	best := a at: 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		n >= 4 ifTrue: [
+			vBest := self loadV4I32: a.
+			i := 4.
+			[ i + 4 <= n ] whileTrue: [
+				v := self loadV4I32: a + i.
+				vBest := self vecMinV4I32: vBest with: v.
+				i := i + 4 ].
+			best := self extractLaneV4I32: vBest at: 0.
+			lane := self extractLaneV4I32: vBest at: 1.
+			lane < best ifTrue: [ best := lane ].
+			lane := self extractLaneV4I32: vBest at: 2.
+			lane < best ifTrue: [ best := lane ].
+			lane := self extractLaneV4I32: vBest at: 3.
+			lane < best ifTrue: [ best := lane ] ] ].
+	[ i < n ] whileTrue: [
+		lane := a at: i.
+		lane < best ifTrue: [ best := lane ].
+		i := i + 1 ].
+	^ best
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> i32Max: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_i32_max'>
+	<simd: #v4i32>
+	<returnTypeC: 'int32_t'>
+	<var: #a type: 'const int32_t *'>
+	<var: #n type: 'int64_t'>
+	| i best vBest v lane |
+	<var: #i type: 'int64_t'>
+	<var: #best type: 'int32_t'>
+	<var: #vBest type: 'v4i32'>
+	<var: #v type: 'v4i32'>
+	<var: #lane type: 'int32_t'>
+	n <= 0 ifTrue: [ ^ 0 ].
+	best := a at: 0.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		n >= 4 ifTrue: [
+			vBest := self loadV4I32: a.
+			i := 4.
+			[ i + 4 <= n ] whileTrue: [
+				v := self loadV4I32: a + i.
+				vBest := self vecMaxV4I32: vBest with: v.
+				i := i + 4 ].
+			best := self extractLaneV4I32: vBest at: 0.
+			lane := self extractLaneV4I32: vBest at: 1.
+			lane > best ifTrue: [ best := lane ].
+			lane := self extractLaneV4I32: vBest at: 2.
+			lane > best ifTrue: [ best := lane ].
+			lane := self extractLaneV4I32: vBest at: 3.
+			lane > best ifTrue: [ best := lane ] ] ].
+	[ i < n ] whileTrue: [
+		lane := a at: i.
+		lane > best ifTrue: [ best := lane ].
+		i := i + 1 ].
+	^ best
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> i32Axpy: y x: x alpha: alpha length: n [
+	<llvmirSimdKernel: 'llvmir_simd_i32_axpy'>
+	<simd: #v4u32>
+	<returnTypeC: 'void'>
+	<var: #y type: 'int32_t *'>
+	<var: #x type: 'const int32_t *'>
+	<var: #alpha type: 'int32_t'>
+	<var: #n type: 'int64_t'>
+	| i uAlpha vAlpha vx vy |
+	<var: #i type: 'int64_t'>
+	<var: #uAlpha type: 'uint32_t'>
+	<var: #vAlpha type: 'v4u32'>
+	<var: #vx type: 'v4u32'>
+	<var: #vy type: 'v4u32'>
+	uAlpha := self u32: alpha.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vAlpha := self splatV4U32: uAlpha.
+		[ i + 4 <= n ] whileTrue: [
+			vx := self loadV4U32: x + i.
+			vy := self loadV4U32: y + i.
+			self
+				storeV4U32: y + i
+				value: (self vecAddV4U32: (self vecMulV4U32: vx with: vAlpha) with: vy).
+			i := i + 4 ] ].
+	[ i < n ] whileTrue: [
+		y at: i put: (self i32: (self u32: (uAlpha * (self u32: (x at: i))) + (self u32: (y at: i)))).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> f64Sum: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_f64_sum'>
+	<simd: #v2f64>
+	<returnTypeC: 'double'>
+	<var: #a type: 'const double *'>
+	<var: #n type: 'int64_t'>
+	| i acc0 acc1 sum acc v |
+	<var: #i type: 'int64_t'>
+	<var: #acc0 type: 'double'>
+	<var: #acc1 type: 'double'>
+	<var: #sum type: 'double'>
+	<var: #acc type: 'v2f64'>
+	<var: #v type: 'v2f64'>
+	i := 0.
+	acc0 := 0.0.
+	acc1 := 0.0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		acc := self splatV2F64: 0.0.
+		[ i + 2 <= n ] whileTrue: [
+			v := self loadV2F64: a + i.
+			acc := self vecAddV2F64: acc with: v.
+			i := i + 2 ].
+		acc0 := self extractLaneV2F64: acc at: 0.
+		acc1 := self extractLaneV2F64: acc at: 1 ].
+	[ i + 2 <= n ] whileTrue: [
+		acc0 := acc0 + (a at: i).
+		acc1 := acc1 + (a at: i + 1).
+		i := i + 2 ].
+	sum := acc0 + acc1.
+	[ i < n ] whileTrue: [
+		sum := sum + (a at: i).
+		i := i + 1 ].
+	^ sum
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> f64Min: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_f64_min'>
+	<simd: #v2f64>
+	<returnTypeC: 'double'>
+	<var: #a type: 'const double *'>
+	<var: #n type: 'int64_t'>
+	| i best best0 best1 vBest v elem e0 e1 |
+	<var: #i type: 'int64_t'>
+	<var: #best type: 'double'>
+	<var: #best0 type: 'double'>
+	<var: #best1 type: 'double'>
+	<var: #vBest type: 'v2f64'>
+	<var: #v type: 'v2f64'>
+	<var: #elem type: 'double'>
+	<var: #e0 type: 'double'>
+	<var: #e1 type: 'double'>
+	n <= 0 ifTrue: [ ^ 0.0 ].
+	n = 1 ifTrue: [ ^ a at: 0 ].
+	best0 := a at: 0.
+	best1 := a at: 1.
+	i := 2.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vBest := self loadV2F64: a.
+		[ i + 2 <= n ] whileTrue: [
+			v := self loadV2F64: a + i.
+			vBest := self vecMinV2F64: vBest with: v.
+			i := i + 2 ].
+		best0 := self extractLaneV2F64: vBest at: 0.
+		best1 := self extractLaneV2F64: vBest at: 1 ].
+	[ i + 2 <= n ] whileTrue: [
+		e0 := a at: i.
+		e1 := a at: i + 1.
+		best0 := best0 ~= best0
+			         ifTrue: [ best0 ]
+			         ifFalse: [ best0 < e0 ifTrue: [ best0 ] ifFalse: [ e0 ] ].
+		best1 := best1 ~= best1
+			         ifTrue: [ best1 ]
+			         ifFalse: [ best1 < e1 ifTrue: [ best1 ] ifFalse: [ e1 ] ].
+		i := i + 2 ].
+	best := best0 ~= best0
+		        ifTrue: [ best0 ]
+		        ifFalse: [ best0 < best1 ifTrue: [ best0 ] ifFalse: [ best1 ] ].
+	[ i < n ] whileTrue: [
+		elem := a at: i.
+		best := best ~= best
+			        ifTrue: [ best ]
+			        ifFalse: [ best < elem ifTrue: [ best ] ifFalse: [ elem ] ].
+		i := i + 1 ].
+	best = 0.0 ifTrue: [
+		best := 0.0.
+		i := 0.
+		[ i < n ] whileTrue: [
+			elem := a at: i.
+			(elem = 0.0 and: [ (self signbitF64: elem) ~= 0 ]) ifTrue: [
+				^ -0.0 ].
+			i := i + 1 ] ].
+	^ best
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> f64Max: a length: n [
+	<llvmirSimdKernel: 'llvmir_simd_f64_max'>
+	<simd: #v2f64>
+	<returnTypeC: 'double'>
+	<var: #a type: 'const double *'>
+	<var: #n type: 'int64_t'>
+	| i best best0 best1 vBest v elem e0 e1 |
+	<var: #i type: 'int64_t'>
+	<var: #best type: 'double'>
+	<var: #best0 type: 'double'>
+	<var: #best1 type: 'double'>
+	<var: #vBest type: 'v2f64'>
+	<var: #v type: 'v2f64'>
+	<var: #elem type: 'double'>
+	<var: #e0 type: 'double'>
+	<var: #e1 type: 'double'>
+	n <= 0 ifTrue: [ ^ 0.0 ].
+	n = 1 ifTrue: [ ^ a at: 0 ].
+	best0 := a at: 0.
+	best1 := a at: 1.
+	i := 2.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vBest := self loadV2F64: a.
+		[ i + 2 <= n ] whileTrue: [
+			v := self loadV2F64: a + i.
+			vBest := self vecMaxV2F64: vBest with: v.
+			i := i + 2 ].
+		best0 := self extractLaneV2F64: vBest at: 0.
+		best1 := self extractLaneV2F64: vBest at: 1 ].
+	[ i + 2 <= n ] whileTrue: [
+		e0 := a at: i.
+		e1 := a at: i + 1.
+		best0 := best0 ~= best0
+			         ifTrue: [ best0 ]
+			         ifFalse: [ best0 > e0 ifTrue: [ best0 ] ifFalse: [ e0 ] ].
+		best1 := best1 ~= best1
+			         ifTrue: [ best1 ]
+			         ifFalse: [ best1 > e1 ifTrue: [ best1 ] ifFalse: [ e1 ] ].
+		i := i + 2 ].
+	best := best0 ~= best0
+		        ifTrue: [ best0 ]
+		        ifFalse: [ best0 > best1 ifTrue: [ best0 ] ifFalse: [ best1 ] ].
+	[ i < n ] whileTrue: [
+		elem := a at: i.
+		best := best ~= best
+			        ifTrue: [ best ]
+			        ifFalse: [ best > elem ifTrue: [ best ] ifFalse: [ elem ] ].
+		i := i + 1 ].
+	best = 0.0 ifTrue: [
+		best := -0.0.
+		i := 0.
+		[ i < n ] whileTrue: [
+			elem := a at: i.
+			(elem = 0.0 and: [ (self signbitF64: elem) = 0 ]) ifTrue: [
+				^ 0.0 ].
+			i := i + 1 ] ].
+	^ best
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> f64Axpy: y x: x alpha: alpha length: n [
+	<llvmirSimdKernel: 'llvmir_simd_f64_axpy'>
+	<simd: #v2f64>
+	<returnTypeC: 'void'>
+	<var: #y type: 'double *'>
+	<var: #x type: 'const double *'>
+	<var: #alpha type: 'double'>
+	<var: #n type: 'int64_t'>
+	| i vAlpha vx vy |
+	<var: #i type: 'int64_t'>
+	<var: #vAlpha type: 'v2f64'>
+	<var: #vx type: 'v2f64'>
+	<var: #vy type: 'v2f64'>
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		vAlpha := self splatV2F64: alpha.
+		[ i + 2 <= n ] whileTrue: [
+			vx := self loadV2F64: x + i.
+			vy := self loadV2F64: y + i.
+			self storeV2F64: y + i value: (self vecAddV2F64: (self vecMulV2F64: vAlpha with: vx) with: vy).
+			i := i + 2 ] ].
+	[ i < n ] whileTrue: [
+		y at: i put: (alpha * (x at: i)) + (y at: i).
+		i := i + 1 ]
+]
+
+{ #category : 'kernels - bulk' }
+LLVMIRSimdPrimitives >> f64Hash: a length: nF64 [
+	<llvmirSimdKernel: 'llvmir_simd_f64_hash'>
+	<simd: #v4u32>
+	<returnTypeC: 'uint32_t'>
+	<var: #a type: 'const uint32_t *'>
+	<var: #nF64 type: 'int64_t'>
+	| nWords i lo0 hi0 lo1 hi1 norm seeds vAcc vMul1 vMul2 va acc0 acc1 acc2 acc3 h |
+	<var: #nWords type: 'int64_t'>
+	<var: #i type: 'int64_t'>
+	<var: #lo0 type: 'uint32_t'>
+	<var: #hi0 type: 'uint32_t'>
+	<var: #lo1 type: 'uint32_t'>
+	<var: #hi1 type: 'uint32_t'>
+	<var: #norm declareC: 'uint32_t norm[4]'>
+	<var: #seeds declareC: 'uint32_t seeds[4]'>
+	<var: #vAcc type: 'v4u32'>
+	<var: #vMul1 type: 'v4u32'>
+	<var: #vMul2 type: 'v4u32'>
+	<var: #va type: 'v4u32'>
+	<var: #acc0 type: 'uint32_t'>
+	<var: #acc1 type: 'uint32_t'>
+	<var: #acc2 type: 'uint32_t'>
+	<var: #acc3 type: 'uint32_t'>
+	<var: #h type: 'uint32_t'>
+	norm := self simAllocU32: 4.
+	seeds := self simAllocU32: 4.
+	nWords := nF64 * 2.
+	acc0 := self u32Const: 16r9E3779B1.
+	acc1 := self u32Const: 16r85EBCA77.
+	acc2 := self u32Const: 16rC2B2AE3D.
+	acc3 := self u32Const: 16r27D4EB2F.
+	i := 0.
+	self cppIf: #'LLVMIR_HAVE_SIMD128' ifTrue: [
+		seeds at: 0 put: acc0.
+		seeds at: 1 put: acc1.
+		seeds at: 2 put: acc2.
+		seeds at: 3 put: acc3.
+		vAcc := self loadV4U32: seeds.
+		vMul1 := self splatV4U32: (self u32Const: 16r9E3779B1).
+		vMul2 := self splatV4U32: (self u32Const: 16r85EBCA77).
+		[ i + 4 <= nWords ] whileTrue: [
+			lo0 := a at: i.
+			hi0 := a at: i + 1.
+			(lo0 = (self u32Const: 0) and: [ hi0 = (self u32Const: 16r80000000) ]) ifTrue: [
+				hi0 := self u32Const: 0 ].
+			lo1 := a at: i + 2.
+			hi1 := a at: i + 3.
+			(lo1 = (self u32Const: 0) and: [ hi1 = (self u32Const: 16r80000000) ]) ifTrue: [
+				hi1 := self u32Const: 0 ].
+			norm at: 0 put: lo0.
+			norm at: 1 put: hi0.
+			norm at: 2 put: lo1.
+			norm at: 3 put: hi1.
+			va := self loadV4U32: norm.
+			vAcc := self vecMulV4U32: (self vecBitXorV4U32: vAcc with: (self vecMulV4U32: va with: vMul1)) with: vMul2.
+			i := i + 4 ].
+		acc0 := self extractLaneV4U32: vAcc at: 0.
+		acc1 := self extractLaneV4U32: vAcc at: 1.
+		acc2 := self extractLaneV4U32: vAcc at: 2.
+		acc3 := self extractLaneV4U32: vAcc at: 3 ].
+	[ i + 4 <= nWords ] whileTrue: [
+		lo0 := a at: i.
+		hi0 := a at: i + 1.
+		(lo0 = (self u32Const: 0) and: [ hi0 = (self u32Const: 16r80000000) ]) ifTrue: [
+			hi0 := self u32Const: 0 ].
+		lo1 := a at: i + 2.
+		hi1 := a at: i + 3.
+		(lo1 = (self u32Const: 0) and: [ hi1 = (self u32Const: 16r80000000) ]) ifTrue: [
+			hi1 := self u32Const: 0 ].
+		acc0 := self u32: (self bitXorU32: acc0 with: (self u32: lo0 * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		acc1 := self u32: (self bitXorU32: acc1 with: (self u32: hi0 * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		acc2 := self u32: (self bitXorU32: acc2 with: (self u32: lo1 * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		acc3 := self u32: (self bitXorU32: acc3 with: (self u32: hi1 * (self u32Const: 16r9E3779B1))) * (self u32Const: 16r85EBCA77).
+		i := i + 4 ].
+	h := self u32: ((acc0 + ((self shlU32: acc1 by: 5) bitOr: (self lshrU32: acc1 by: 27)))
+		+ (((self shlU32: acc2 by: 11) bitOr: (self lshrU32: acc2 by: 21))
+			+ ((self shlU32: acc3 by: 17) bitOr: (self lshrU32: acc3 by: 15))))
+		+ (self u32: nF64).
+	[ i + 2 <= nWords ] whileTrue: [
+		lo0 := a at: i.
+		hi0 := a at: i + 1.
+		(lo0 = (self u32Const: 0) and: [ hi0 = (self u32Const: 16r80000000) ]) ifTrue: [
+			hi0 := self u32Const: 0 ].
+		h := self u32: (self bitXorU32: h with: (self u32: lo0 * (self u32Const: 16rC2B2AE3D))) * (self u32Const: 16r27D4EB2F).
+		h := self u32: (self bitXorU32: h with: (self u32: hi0 * (self u32Const: 16rC2B2AE3D))) * (self u32Const: 16r27D4EB2F).
+		i := i + 2 ].
+	h := self bitXorU32: h with: (self lshrU32: h by: 16).
+	h := self u32: h * (self u32Const: 16r85EBCA77).
+	h := self bitXorU32: h with: (self lshrU32: h by: 13).
+	^ h bitAnd: (self u32Const: 16r1FFFFFFF)
 ]
