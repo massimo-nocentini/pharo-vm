@@ -404,6 +404,8 @@ enum {
 };
 
 static uint64_t g_aot_epoch = 1ULL;
+static uint64_t g_orc_retire_gen = 0ULL;
+static uint64_t g_orc_last_retired_hash = 0ULL;
 static uint64_t g_aot_fast_flags_epoch = 0ULL;
 static uint32_t g_aot_fast_flags = 0U;
 static uint32_t g_aot_sel_flags  = 0U;
@@ -2868,10 +2870,10 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
             if (as && (as->state == LLVMIR_AOT_SLOT_STATIC || as->state == LLVMIR_AOT_SLOT_LIVE) && as->e.jit_e0 != NULL) {
                 assert((uint32_t)aidx < LLVMIR_AOT_MAX_SLOTS && "AOT index overflows 24-bit methodCache[+52] field");
                 e[7] = (sqIntptr_t)as->e.jit_e0;
-                if (jhints & LLVMIR_JIT_HINT_NEVER) {
-                    /* Keep Pass 3 AOT active with cnt=0 (never promote to Pass 2 JIT) */
+                if ((jhints & LLVMIR_JIT_HINT_NEVER) || as->state == LLVMIR_AOT_SLOT_LIVE) {
+                    /* Keep Pass 3 AOT / live Tier-3 ORC active with cnt=0 (never downgrade Tier-3 ORC to Pass 2 JIT) */
                     w[13] = LLVMIR_AOT_W13_FLAG | ((uint32_t)aidx & LLVMIR_AOT_W13_IDX_MASK);
-                    g_jit_stat_hint_never++;
+                    if (jhints & LLVMIR_JIT_HINT_NEVER) g_jit_stat_hint_never++;
                 } else {
                     uint32_t aot_cnt = (jhints & LLVMIR_JIT_HINT_EAGER) ? 1U : 32U;
                     /* bit31=1, bits[24..30]=7-bit tier-up countdown, bits[0..23]=24-bit aidx */
@@ -3772,12 +3774,32 @@ llvmir_aot_populate_at_cache(Oop rcvr, Oop sel, sqIntptr_t pf, uint32_t lookup_c
 
 /* Handle a back-edge event/heartbeat check from AOT without wasted OSR hashing.
  * Returns 1 to stay in AOT (caller reloads temps/stack/method), 0 to bail to Pass 1. */
+static inline int
+llvmir_aot_stay_allowed_after_safepoint(Oop cur_method, uint64_t ep0, uint64_t rg0)
+{
+    if (__builtin_expect(g_aot_epoch != ep0, 0)) {
+        return 0;
+    }
+    if (__builtin_expect(g_orc_retire_gen == rg0, 1)) {
+        return 1;
+    }
+    if (g_orc_retire_gen - rg0 > 1ULL || !OOP_IS_PTR(cur_method)) {
+        return 0;
+    }
+    int32_t aidx = llvmir_aot_lookup_index_ro(cur_method);
+    if (aidx < 0) {
+        return 0;
+    }
+    return LLVMIR_AOT_SLOT((uint32_t)aidx)->e.hash != g_orc_last_retired_hash;
+}
+
 LLVMIR_AOT_COLD_CC LLVMIR_AOT_COLD_NOINLINE int32_t
 llvmir_rt_aot_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *arg_fp,
                      Oop arg_method, uint32_t arg_bc_off)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     uint64_t ep0 = g_aot_epoch;
+    uint64_t rg0 = g_orc_retire_gen;
     GIV(framePointer)       = arg_fp;
     GIV(instructionPointer) = arg_ip_next - 1;
     GIV(stackPointer)       = arg_sp;
@@ -3796,7 +3818,7 @@ llvmir_rt_aot_events(LLVMIRHotState *st, char *arg_ip_next, char *arg_sp, char *
         && GIV(stackPointer) == arg_sp
         && GIV(instructionPointer) + 1 == (char *)(uintptr_t)GIV(method) + (uintptr_t)arg_bc_off
         && *(Oop *)(arg_fp - 8) == (Oop)GIV(method)
-        && g_aot_epoch == ep0) {
+        && llvmir_aot_stay_allowed_after_safepoint((Oop)GIV(method), ep0, rg0)) {
         llvmir_sync_hot_state_fast(st);
         return 1;
     }
@@ -3812,6 +3834,7 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     uint64_t ep0 = g_aot_epoch;
+    uint64_t rg0 = g_orc_retire_gen;
     sqInt sc0 = GIV(statScavenges);
     sqInt gc0 = GIV(statFullGCs);
     ptrdiff_t ip_off = arg_ip - (char *)(uintptr_t)arg_method;
@@ -3844,7 +3867,7 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
         if (GIV(framePointer) == savedFP && GIV(stackPointer) == savedSP
             && GIV(instructionPointer) == (char *)(uintptr_t)GIV(method) + ip_off
             && *(Oop *)(savedFP - 8) == (Oop)GIV(method)
-            && g_aot_epoch == ep0) {
+            && llvmir_aot_stay_allowed_after_safepoint((Oop)GIV(method), ep0, rg0)) {
             if (GIV(statScavenges) == sc0 && GIV(statFullGCs) == gc0) {
                 llvmir_aot_populate_at_cache(rcvr_before, sel_before, pf, class_before);
             }
@@ -3890,7 +3913,8 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
                                 as->hits++;
                                 LLVMIRAotFn fn = (LLVMIRAotFn)as->e.aot_fn;
                                 int64_t ares = fn(st, GIV(stackPointer), nfp, nm, next_depth);
-                                if (ares != 7 && g_aot_epoch == ep0) {
+                                if (ares != 7
+                                    && llvmir_aot_stay_allowed_after_safepoint(*(Oop *)(savedFP - 8), ep0, rg0)) {
                                     llvmir_sync_hot_state_fast(st);
                                     st->out_tos = (Oop)ares;
                                     g_aot_stat_prim_stays++;
@@ -3952,6 +3976,7 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     uint64_t ep0 = g_aot_epoch;
+    uint64_t rg0 = g_orc_retire_gen;
     sqInt sc0 = GIV(statScavenges);
     sqInt gc0 = GIV(statFullGCs);
     ptrdiff_t ip_off = arg_ip - (char *)(uintptr_t)arg_method;
@@ -3968,7 +3993,7 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
         && GIV(stackPointer) == savedSP
         && GIV(instructionPointer) == (char *)(uintptr_t)GIV(method) + ip_off + 1
         && *(Oop *)(arg_fp - 8) == (Oop)GIV(method)
-        && g_aot_epoch == ep0) {
+        && llvmir_aot_stay_allowed_after_safepoint((Oop)GIV(method), ep0, rg0)) {
         if (GIV(statScavenges) == sc0 && GIV(statFullGCs) == gc0) {
             llvmir_aot_populate_at_cache(rcvr_before, arg_selector, (sqIntptr_t)primitiveFunctionPointer, arg_class_tag);
         }
@@ -3997,7 +4022,8 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
                         as->hits++;
                         LLVMIRAotFn fn = (LLVMIRAotFn)as->e.aot_fn;
                         int64_t ares = fn(st, GIV(stackPointer), nfp, nm, arg_depth + 1U);
-                        if (ares != 7 && g_aot_epoch == ep0) {
+                        if (ares != 7
+                            && llvmir_aot_stay_allowed_after_safepoint(*(Oop *)(arg_fp - 8), ep0, rg0)) {
                             llvmir_sync_hot_state_fast(st);
                             st->out_tos = (Oop)ares;
                             g_aot_stat_miss_stays++;
@@ -4239,6 +4265,12 @@ llvmir_aot_flush_vm_caches(int bump_epoch)
     for (sqInt i = 1; i <= AtCacheTotalSize; i += 1) {
         GIV(atCache)[i] = 0;
     }
+    if (g_hot_state_synced_ptr != NULL) {
+        LLVMIRHotState *synced = (LLVMIRHotState *)(uintptr_t)g_hot_state_synced_ptr;
+        synced->aotOutEntry = NULL;
+        synced->aotOutPc    = 0U;
+        synced->aotOutEpoch = 0ULL;
+    }
 #ifdef LLVM_IR_JIT
     llvmir_jit_flush_all_impl(bump_epoch);
 #else
@@ -4461,6 +4493,8 @@ llvmir_orc_register_entry(uintptr_t method_oop, uint32_t flags, void *aot_fn,
             }
             inherited_static = llvmir_aot_get_shadowed_static(old_idx);
             llvmir_aot_set_shadowed_static(old_idx, -1);
+            g_orc_last_retired_hash = old_s->e.hash;
+            g_orc_retire_gen++;
             old_s->state      = LLVMIR_AOT_SLOT_RETIRED;
             old_s->e.aot_fn   = (void *)(uintptr_t)&llvmir_aot_retired_stub;
             old_s->e.jit_e0   = NULL;
@@ -4535,6 +4569,8 @@ llvmir_orc_retire_slot(int32_t slot_idx)
     llvmir_aot_htab_remove_slot(slot_idx);
     free((void *)s->e.bc_bytes);
     if (g_aot_live_count > 0U) g_aot_live_count--;
+    g_orc_last_retired_hash = s->e.hash;
+    g_orc_retire_gen++;
     s->e.bc_bytes = NULL;
     s->e.aot_fn   = (void *)(uintptr_t)&llvmir_aot_retired_stub;
     s->e.jit_e0   = NULL;
@@ -4548,7 +4584,7 @@ llvmir_orc_retire_slot(int32_t slot_idx)
     } else {
         llvmir_aot_bloom_rebuild();
     }
-    llvmir_aot_flush_vm_caches(1);
+    llvmir_aot_flush_vm_caches(0);
     return 1;
 }
 
@@ -4574,6 +4610,8 @@ llvmir_orc_retire_unit(uint32_t unit_id)
             }
             llvmir_aot_htab_remove_slot((int32_t)i);
             free((void *)s->e.bc_bytes);
+            g_orc_last_retired_hash = s->e.hash;
+            g_orc_retire_gen++;
             s->e.bc_bytes = NULL;
             s->e.aot_fn   = (void *)(uintptr_t)&llvmir_aot_retired_stub;
             s->e.jit_e0   = NULL;
@@ -4590,7 +4628,7 @@ llvmir_orc_retire_unit(uint32_t unit_id)
         } else {
             llvmir_aot_bloom_rebuild();
         }
-        llvmir_aot_flush_vm_caches(1);
+        llvmir_aot_flush_vm_caches(0);
     }
     return retired;
 }
@@ -5033,10 +5071,13 @@ llvmir_orc_unregister_all_primitives(void)
  *   - Detects frame marriage / divorce / base-frame transitions after C return
  *     and completes the return safely via GIV(framePointer) + llvmir_rt_return.
  * ========================================================================= */
+static const LLVMIRHotState *g_ffi_outer_hot_state = NULL;
+
 static void
 llvmir_ffi_enter(char *fp, char *sp, char *ip, Oop method_oop)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    g_ffi_outer_hot_state   = g_hot_state_synced_ptr;
     GIV(framePointer)       = fp;
     GIV(stackPointer)       = sp;
     GIV(instructionPointer) = ip;
@@ -5049,6 +5090,10 @@ static int32_t
 llvmir_ffi_after_call_ok(char *fp, char *sp)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (__builtin_expect(g_hot_state_synced_ptr != g_ffi_outer_hot_state, 0)) {
+        g_hot_state_synced_ptr = NULL;
+        return 0;
+    }
     if (__builtin_expect(GIV(framePointer) != fp || GIV(stackPointer) != sp, 0)) {
         return 0;
     }
@@ -8168,6 +8213,7 @@ interpret(void)
     if (GIV(stackLimit) == 0) {
         return interpretGeneric(LLVMIR_HE_INIT, 0);
     }
+    const LLVMIRHotState *prev_synced_hot_state = g_hot_state_synced_ptr;
     llvmir_sync_hot_state(&local_state);
     char *start_ip = GIV(instructionPointer) + 1;
     char *start_sp = GIV(stackPointer);
@@ -8238,5 +8284,8 @@ interpret(void)
         start_fp,
         0,
         start_m);
+    if (g_hot_state_synced_ptr == &local_state) {
+        g_hot_state_synced_ptr = prev_synced_hot_state;
+    }
     return interp_res;
 }

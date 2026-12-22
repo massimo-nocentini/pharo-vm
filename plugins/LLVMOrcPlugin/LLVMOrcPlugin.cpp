@@ -120,9 +120,13 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
+#include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/IPO/HotColdSplitting.h"
+#include "llvm/Transforms/IPO/Inliner.h"
+#include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/ConstraintElimination.h"
 #include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
 #include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -136,6 +140,7 @@
 #include "llvm/Transforms/Scalar/LoopPredication.h"
 #include "llvm/Transforms/Scalar/LoopRotation.h"
 #include "llvm/Transforms/Scalar/LoopUnrollPass.h"
+#include "llvm/Transforms/Scalar/LoopVersioningLICM.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
 #include "llvm/Transforms/Scalar/LowerMatrixIntrinsics.h"
 #include "llvm/Transforms/Scalar/LowerWidenableCondition.h"
@@ -286,12 +291,13 @@ static std::string g_last_error;
 static std::atomic<bool> g_llvm_poisoned{false};
 
 /* Persistent disk ObjectCache state (guarded by g_cache_mutex).
- * Policy version 7: H1/M1 @llvm.matrix.* shape & wide-vector SSA dataflow
- * hardening, -O0 LowerMatrixIntrinsicsPass(Minimal=true), trimmed Spur64
- * PassBuilder pipeline, HotColdSplitting, preserve_mostcc, Stage 3 SIMD
- * extensions, and !llvmir.orc.uffi direct C-ABI callout validation + entryFlags. */
+ * Policy version 8: Spur64 parameter/pointer/cold-helper attributes,
+ * safepoint-scoped !invariant.group + @llvm.launder/strip.invariant.group,
+ * multi-method PIC cluster IPSCCP + ModuleInlinerWrapperPass + SROA,
+ * ConstraintEliminationPass, non-trivial SimpleLoopUnswitchPass at -O3,
+ * and LoopVersioningLICMPass before LoopVectorizePass. */
 static constexpr uint64_t kDefaultCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kOrcCachePolicyVersion = 7U;
+static constexpr uint32_t kOrcCachePolicyVersion = 8U;
 static constexpr char kOrcObjMagic[8] = { 'P', 'O', 'R', 'C', '0', '0', '0', '2' };
 static constexpr size_t kOrcObjDigestOffset = 8U + 4U + 4U + 4U + 8U; /* 28 bytes */
 static constexpr size_t kOrcObjHeaderSize = kOrcObjDigestOffset + 32U; /* 60 bytes */
@@ -918,6 +924,8 @@ static bool isAllowedIntrinsic(llvm::StringRef name) {
         "llvm.expect.",
         "llvm.assume",
         "llvm.experimental.widenable.condition",
+        "llvm.launder.invariant.group.",
+        "llvm.strip.invariant.group.",
         "llvm.fabs.",
         "llvm.sqrt.",
         "llvm.fma.",
@@ -2751,15 +2759,65 @@ static bool runOptimizationPasses(llvm::Module &M,
     }
 
     /* Custom trimmed Spur64 PassBuilder pipeline (optLevel 2 or 3):
-     * Skips C++/ObjC/Coroutines/OpenMP/heavy CGSCC passes while running the
-     * exact high-ROI scalar, guard-widening, loop, vectorization, and
-     * hot/cold splitting passes for single-method Spur64 AOT IR. */
-    MPM.addPass(llvm::AlwaysInlinerPass(/*InsertLifetime=*/false));
+     * Skips C++/ObjC/Coroutines/OpenMP overhead while running IPSCCP +
+     * bottom-up CGSCC inlining + SROA when multi-method cluster callees are
+     * present, plus high-ROI scalar, ConstraintElimination, guard-widening,
+     * loop unswitch/versioning, vectorization, and hot/cold splitting passes. */
+    bool hasInlinableInternalCallee = false;
+    for (const llvm::Function &F : M) {
+        if (!F.isDeclaration()
+            && F.hasLocalLinkage()
+            && !F.hasFnAttribute(llvm::Attribute::NoInline)
+            && !F.use_empty()) {
+            for (const llvm::User *U : F.users()) {
+                if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(U)) {
+                    if (CB->getCalledFunction() == &F
+                        && !CB->hasFnAttr(llvm::Attribute::NoInline)) {
+                        hasInlinableInternalCallee = true;
+                        break;
+                    }
+                }
+            }
+            if (hasInlinableInternalCallee) {
+                break;
+            }
+        }
+    }
+
+    if (hasInlinableInternalCallee) {
+        llvm::FunctionPassManager PreInlFPM;
+        PreInlFPM.addPass(llvm::LowerExpectIntrinsicPass());
+        PreInlFPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+        PreInlFPM.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/false));
+        PreInlFPM.addPass(llvm::SimplifyCFGPass());
+        PreInlFPM.addPass(llvm::InstCombinePass());
+        MPM.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(PreInlFPM)));
+        MPM.addPass(llvm::IPSCCPPass());
+
+        llvm::ModuleInlinerWrapperPass MIWP(
+            llvm::getInlineParamsFromOptLevel(static_cast<unsigned>(optLevel)));
+        llvm::FunctionPassManager PostInlCGFPM;
+        PostInlCGFPM.addPass(llvm::InstCombinePass());
+        PostInlCGFPM.addPass(llvm::SimplifyCFGPass());
+        PostInlCGFPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+        PostInlCGFPM.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
+        PostInlCGFPM.addPass(llvm::InstCombinePass());
+        PostInlCGFPM.addPass(llvm::SimplifyCFGPass());
+        MIWP.getPM().addPass(
+            llvm::createCGSCCToFunctionPassAdaptor(std::move(PostInlCGFPM)));
+        MIWP.addLateModulePass(llvm::GlobalDCEPass());
+        MPM.addPass(std::move(MIWP));
+        MPM.addPass(llvm::IPSCCPPass());
+    } else {
+        MPM.addPass(llvm::AlwaysInlinerPass(/*InsertLifetime=*/false));
+    }
 
     llvm::FunctionPassManager FPM;
 
     /* Phase 1: SSA promotion & early canonicalization. */
-    FPM.addPass(llvm::LowerExpectIntrinsicPass());
+    if (!hasInlinableInternalCallee) {
+        FPM.addPass(llvm::LowerExpectIntrinsicPass());
+    }
     FPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
     if (hasMatrix) {
         FPM.addPass(llvm::LowerMatrixIntrinsicsPass());
@@ -2785,17 +2843,23 @@ static bool runOptimizationPasses(llvm::Module &M,
         FPM.addPass(llvm::SimplifyCFGPass());
     }
 
-    /* Phase 3: Value numbering, threading & range propagation. */
+    /* Phase 3: Value numbering, threading, constraint elimination & range propagation. */
     FPM.addPass(llvm::JumpThreadingPass());
     FPM.addPass(llvm::CorrelatedValuePropagationPass());
     FPM.addPass(llvm::SimplifyCFGPass());
     FPM.addPass(llvm::InstCombinePass());
+    FPM.addPass(llvm::ConstraintEliminationPass());
     FPM.addPass(llvm::GVNPass());
     FPM.addPass(llvm::SCCPPass());
     FPM.addPass(llvm::InstCombinePass());
+    if (hasInlinableInternalCallee) {
+        FPM.addPass(llvm::SimplifyCFGPass());
+        FPM.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    }
 
     /* Phase 4: Loop canonicalization, LICM, unswitching (hoists invariant
-     * epoch/class guards), IndVarSimplify, deletion, and full unrolling.
+     * epoch/class/mode guards; non-trivial unswitch enabled at -O3),
+     * IndVarSimplify, deletion, and full unrolling.
      * Split into two LoopPassManager adaptors matching upstream
      * PassBuilderPipelines.cpp so MemorySSA is maintained only across LPM1
      * and not invalidated by IndVarSimplify/LoopDeletion/LoopFullUnroll. */
@@ -2806,7 +2870,7 @@ static bool runOptimizationPasses(llvm::Module &M,
         LPM1.addPass(llvm::LoopRotatePass());
         LPM1.addPass(llvm::LICMPass(llvm::LICMOptions()));
         LPM1.addPass(llvm::SimpleLoopUnswitchPass(
-            /*NonTrivial=*/false, /*Trivial=*/true));
+            /*NonTrivial=*/(optLevel >= 3), /*Trivial=*/true));
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
             std::move(LPM1), /*UseMemorySSA=*/true));
 
@@ -2816,6 +2880,24 @@ static bool runOptimizationPasses(llvm::Module &M,
         LPM2.addPass(llvm::LoopFullUnrollPass(optLevel));
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
             std::move(LPM2), /*UseMemorySSA=*/false));
+    }
+
+    /* Post-IndVarSimplify constraint elimination (folds redundant Spur64
+     * `i - 1` / `i` / `i + 1` stencil bounds checks) and -O3 LoopVersioningLICM
+     * before LoopVectorizePass. */
+    FPM.addPass(llvm::SimplifyCFGPass());
+    FPM.addPass(llvm::InstCombinePass());
+    FPM.addPass(llvm::ConstraintEliminationPass());
+    if (optLevel >= 3) {
+        llvm::LoopPassManager VerLPM;
+        VerLPM.addPass(llvm::LoopVersioningLICMPass());
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            std::move(VerLPM), /*UseMemorySSA=*/false));
+
+        llvm::LoopPassManager PostVerLPM;
+        PostVerLPM.addPass(llvm::LICMPass(llvm::LICMOptions()));
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            std::move(PostVerLPM), /*UseMemorySSA=*/true));
     }
 
     /* Phase 5: Auto-vectorization & partial/pragma loop unrolling. */
@@ -3049,6 +3131,25 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
             aotFnTy, llvm::GlobalValue::ExternalLinkage, wName, M.get());
         wrapper->addFnAttr(llvm::Attribute::NoUnwind);
         wrapper->addFnAttr(llvm::Attribute::NoInline);
+        for (unsigned ai = 0; ai < userFn->arg_size() && ai < wrapper->arg_size(); ++ai) {
+            const llvm::Argument *srcArg = userFn->getArg(ai);
+            llvm::Argument *dstArg = wrapper->getArg(ai);
+            if (srcArg->hasNoAliasAttr()) {
+                dstArg->addAttr(llvm::Attribute::NoAlias);
+            }
+            if (srcArg->hasNonNullAttr()) {
+                dstArg->addAttr(llvm::Attribute::NonNull);
+            }
+            if (srcArg->hasAttribute(llvm::Attribute::NoUndef)) {
+                dstArg->addAttr(llvm::Attribute::NoUndef);
+            }
+            if (llvm::MaybeAlign ma = srcArg->getParamAlign()) {
+                dstArg->addAttr(llvm::Attribute::getWithAlignment(*ctx, *ma));
+            }
+            if (uint64_t db = srcArg->getDereferenceableBytes()) {
+                dstArg->addAttr(llvm::Attribute::getWithDereferenceableBytes(*ctx, db));
+            }
+        }
 
         llvm::BasicBlock *bb = llvm::BasicBlock::Create(*ctx, "entry", wrapper);
         llvm::IRBuilder<> B(bb);
@@ -3065,13 +3166,15 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
         llvm::Value *h1 = B.CreateAdd(h0, one64);
         B.CreateStore(h1, hitsElemPtr, /*isVolatile=*/false);
 
-        /* Call user function (non-tail so active decrement runs on return). */
+        /* Call user function (non-tail & NoInline so active decrement runs on return
+         * and userFn keeps its formal parameter attributes & hot/cold structure). */
         llvm::SmallVector<llvm::Value *, 5> args;
         for (llvm::Argument &arg : wrapper->args()) {
             args.push_back(&arg);
         }
         llvm::CallInst *res = B.CreateCall(userFn, args);
         res->setTailCallKind(llvm::CallInst::TCK_None);
+        res->addFnAttr(llvm::Attribute::NoInline);
 
         /* Decrement active counter. */
         llvm::Value *a2 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
@@ -5690,6 +5793,7 @@ static CompiledObjectResult compilePrimitivePayloadToObject(const std::string &s
     B.CreateStore(B.CreateAdd(h0, one64), hitsElemPtr, /*isVolatile=*/false);
     llvm::CallInst *ci = B.CreateCall(userFn);
     ci->setTailCallKind(llvm::CallInst::TCK_None);
+    ci->addFnAttr(llvm::Attribute::NoInline);
     llvm::Value *a2 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
     B.CreateStore(B.CreateSub(a2, one64), activeGV, /*isVolatile=*/true);
     B.CreateRetVoid();
@@ -6200,6 +6304,7 @@ static CompiledObjectResult compileGenericDispatcherPayloadToObject(const std::s
     }
     llvm::CallInst *ci = B.CreateCall(userFn, callArgs);
     ci->setTailCallKind(llvm::CallInst::TCK_None);
+    ci->addFnAttr(llvm::Attribute::NoInline);
 
     llvm::Value *a2 = B.CreateLoad(i64Ty, activeGV, /*isVolatile=*/true);
     B.CreateStore(B.CreateSub(a2, one64), activeGV, /*isVolatile=*/true);

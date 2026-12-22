@@ -229,6 +229,12 @@ typedef struct LLVMIRJitMethod {
     uint64_t          key_hash;
     uint64_t          key_lit_hash;
     uint64_t          pic_epoch;
+    uint64_t          entry_epoch;
+    uint32_t          entry_rcvr_ci;
+    uint32_t          entry_arg_ci[4];
+    uint8_t           entry_mono_mask;
+    uint8_t           entry_nargs;
+    uint16_t          entry_pad;
 #endif
     LLVMIRJitPcEntry *pcs;
     LLVMIRPic        *pics;
@@ -258,6 +264,7 @@ static pid_t     g_jit_perf_map_pid = 0;
 
 static LLVMIRJitMethod    g_jit_methods[LLVMIR_JIT_MAX_METHODS];
 static int32_t            g_jit_mhash[LLVMIR_JIT_MHASH_SIZE];
+static Oop                g_jit_declined_blk[256];
 
 #ifdef LLVM_IR_AOT
 /* =========================================================================
@@ -285,6 +292,12 @@ typedef struct LLVMIRP2TelemEntry {
     uint32_t               pad1;
     uint64_t               last_seen_seq;
     uint64_t               pic_epoch;
+    uint64_t               entry_epoch;
+    uint32_t               entry_rcvr_ci;
+    uint32_t               entry_arg_ci[4];
+    uint8_t                entry_mono_mask;
+    uint8_t                entry_nargs;
+    uint16_t               entry_pad;
     LLVMIRPicSiteProfileV4 pic_sites[LLVMIR_P2_TELEM_MAX_PICS];
 } LLVMIRP2TelemEntry;
 
@@ -322,7 +335,8 @@ llvmir_p2_telemetry_find(uint64_t header_oop, uint64_t hash, uint32_t bc_len, ui
     LLVMIRP2TelemEntry *dst = empty_slot;
     if (!dst) {
         if (!victim) return NULL;
-        if (victim->hot_score > incoming_score && victim->pic_epoch == g_aot_epoch) {
+        if (victim->hot_score > incoming_score
+            && (victim->pic_epoch == g_aot_epoch || victim->entry_epoch == g_aot_epoch)) {
             return NULL;
         }
         dst = victim;
@@ -442,14 +456,202 @@ llvmir_p2_telemetry_merge_site(LLVMIRPicSiteProfileV4 *dst, const LLVMIRJitPicMe
     dst->pic_flags      = merged_flags;
 }
 
+static inline uint32_t
+llvmir_p2_oop_class_idx(Oop o)
+{
+    uint32_t tag = (uint32_t)((uint64_t)o & 7ULL);
+    if (tag != 0U) return tag;
+    if (o == 0) return 0U;
+    uint32_t ci = (*(const uint32_t *)(uintptr_t)o) & SPUR_CLASS_INDEX_MASK;
+    return (ci == SPUR_FWD_PUN) ? 0U : ci;
+}
+
+static void
+llvmir_jit_merge_entry_sample(LLVMIRJitMethod *jm, uint32_t na, uint32_t rci, const uint32_t aci[4], uint8_t mask)
+{
+    if (!jm || !jm->valid || rci == 0U) return;
+    uint32_t lim = (na < 4U) ? na : 4U;
+    if (jm->entry_epoch != g_aot_epoch || (jm->entry_mono_mask & 0x80U) == 0U) {
+        jm->entry_epoch     = g_aot_epoch;
+        jm->entry_rcvr_ci   = rci;
+        jm->entry_nargs     = (uint8_t)na;
+        jm->entry_mono_mask = (uint8_t)(mask | 0x80U);
+        for (uint32_t k = 0U; k < 4U; k++) jm->entry_arg_ci[k] = aci[k];
+        return;
+    }
+    if (jm->entry_rcvr_ci != rci) {
+        jm->entry_rcvr_ci = 0U;
+        jm->entry_mono_mask &= (uint8_t)~1U;
+    }
+    int init_hi_args = ((jm->entry_mono_mask & 0x40U) != 0U);
+    if (init_hi_args) {
+        jm->entry_mono_mask &= (uint8_t)~0x40U;
+    }
+    for (uint32_t k = 0U; k < lim; k++) {
+        uint8_t bit = (uint8_t)(1U << (k + 1U));
+        if (init_hi_args && k >= 2U) {
+            jm->entry_arg_ci[k] = aci[k];
+            if ((mask & bit) != 0U && aci[k] != 0U) {
+                jm->entry_mono_mask |= bit;
+            }
+            continue;
+        }
+        if ((jm->entry_mono_mask & bit) != 0U && (aci[k] == 0U || jm->entry_arg_ci[k] != aci[k])) {
+            jm->entry_arg_ci[k] = 0U;
+            jm->entry_mono_mask &= (uint8_t)~bit;
+        }
+    }
+}
+
+static void
+llvmir_jit_meet_pending_pic_slot(LLVMIRJitMethod *jm, uint32_t na, const LLVMIRPicSlot *ps)
+{
+    if (!jm || !jm->valid || !ps) return;
+    uint32_t rci = ps->class_tag & SPUR_CLASS_INDEX_MASK;
+    if (rci == 0U) return;
+    uint32_t a0 = (na >= 1U) ? ((uint32_t)(ps->reserved & 0xFFFFFFFFULL) & SPUR_CLASS_INDEX_MASK) : 0U;
+    uint32_t a1 = (na >= 2U) ? ((uint32_t)((ps->reserved >> 32) & 0xFFFFFFFFULL) & SPUR_CLASS_INDEX_MASK) : 0U;
+    if (jm->entry_epoch != g_aot_epoch || (jm->entry_mono_mask & 0x80U) == 0U) {
+        jm->entry_epoch     = g_aot_epoch;
+        jm->entry_rcvr_ci   = rci;
+        jm->entry_nargs     = (uint8_t)na;
+        jm->entry_arg_ci[0] = a0;
+        jm->entry_arg_ci[1] = a1;
+        jm->entry_arg_ci[2] = 0U;
+        jm->entry_arg_ci[3] = 0U;
+        jm->entry_mono_mask = (uint8_t)(0x80U
+                            | ((na > 2U) ? 0x40U : 0U)
+                            | 1U
+                            | (a0 != 0U ? 2U : 0U)
+                            | (a1 != 0U ? 4U : 0U));
+        return;
+    }
+    if (jm->entry_rcvr_ci != rci) {
+        jm->entry_rcvr_ci = 0U;
+        jm->entry_mono_mask &= (uint8_t)~1U;
+    }
+    if (na >= 1U && (jm->entry_mono_mask & 2U) != 0U && (a0 == 0U || jm->entry_arg_ci[0] != a0)) {
+        jm->entry_arg_ci[0] = 0U;
+        jm->entry_mono_mask &= (uint8_t)~2U;
+    }
+    if (na >= 2U && (jm->entry_mono_mask & 4U) != 0U && (a1 == 0U || jm->entry_arg_ci[1] != a1)) {
+        jm->entry_arg_ci[1] = 0U;
+        jm->entry_mono_mask &= (uint8_t)~4U;
+    }
+}
+
+static void
+llvmir_jit_record_frame_types(LLVMIRJitMethod *jm, Oop m, const char *fp)
+{
+    if (!jm || !jm->valid || !fp || !OOP_IS_PTR(m)) return;
+    if (*(const Oop *)(fp - 8) != m || *(const uint8_t *)(fp - 22) != 0U) return;
+    uint64_t hd = *(const uint64_t *)((const char *)(uintptr_t)m + 8U);
+    uint32_t na = (uint32_t)((hd >> SPUR_METHOD_ARG_SHIFT) & 15ULL);
+    uint32_t rci = llvmir_p2_oop_class_idx(*(const Oop *)(fp + SPUR_FOX_IF_RECEIVER));
+    if (rci == 0U) return;
+    uint32_t aci[4] = { 0U, 0U, 0U, 0U };
+    uint8_t mask = 1U;
+    uint32_t lim = (na < 4U) ? na : 4U;
+    for (uint32_t k = 0U; k < lim; k++) {
+        Oop ao = *(const Oop *)(fp + 8 + (size_t)(na - k) * 8U);
+        uint32_t ci = llvmir_p2_oop_class_idx(ao);
+        aci[k] = ci;
+        if (ci != 0U) mask |= (uint8_t)(1U << (k + 1U));
+    }
+    llvmir_jit_merge_entry_sample(jm, na, rci, aci, mask);
+}
+
+static void
+llvmir_jit_record_call_types(LLVMIRJitMethod *jm, uint32_t na, const char *sp)
+{
+    if (!jm || !jm->valid || !sp) return;
+    uint32_t rci = llvmir_p2_oop_class_idx(*(const Oop *)(sp + (size_t)na * 8U));
+    if (rci == 0U) return;
+    uint32_t aci[4] = { 0U, 0U, 0U, 0U };
+    uint8_t mask = 1U;
+    uint32_t lim = (na < 4U) ? na : 4U;
+    for (uint32_t k = 0U; k < lim; k++) {
+        Oop ao = *(const Oop *)(sp + (size_t)(na - 1U - k) * 8U);
+        uint32_t ci = llvmir_p2_oop_class_idx(ao);
+        aci[k] = ci;
+        if (ci != 0U) mask |= (uint8_t)(1U << (k + 1U));
+    }
+    llvmir_jit_merge_entry_sample(jm, na, rci, aci, mask);
+}
+
+static void
+llvmir_p2_telemetry_merge_entry_types(LLVMIRP2TelemEntry *e, const LLVMIRJitMethod *jm)
+{
+    if (!e || !jm || jm->entry_epoch != g_aot_epoch || (jm->entry_mono_mask & 0x80U) == 0U) return;
+    int jm_hi_unsampled = ((jm->entry_mono_mask & 0x40U) != 0U);
+    if (e->entry_epoch != g_aot_epoch || (e->entry_mono_mask & 0x80U) == 0U) {
+        e->entry_epoch     = g_aot_epoch;
+        e->entry_rcvr_ci   = jm->entry_rcvr_ci;
+        e->entry_nargs     = jm->entry_nargs;
+        e->entry_mono_mask = (uint8_t)((jm->entry_mono_mask & (31U | 0x40U)) | 0x80U);
+        for (uint32_t k = 0U; k < 4U; k++) e->entry_arg_ci[k] = jm->entry_arg_ci[k];
+        return;
+    }
+    if ((e->entry_mono_mask & 1U) != 0U) {
+        if ((jm->entry_mono_mask & 1U) == 0U || e->entry_rcvr_ci != jm->entry_rcvr_ci) {
+            e->entry_rcvr_ci = 0U;
+            e->entry_mono_mask &= (uint8_t)~1U;
+        }
+    }
+    int e_init_hi = (!jm_hi_unsampled && (e->entry_mono_mask & 0x40U) != 0U);
+    if (e_init_hi) {
+        e->entry_mono_mask &= (uint8_t)~0x40U;
+    }
+    uint32_t lim = (jm->entry_nargs < 4U) ? jm->entry_nargs : 4U;
+    for (uint32_t k = 0U; k < lim; k++) {
+        uint8_t bit = (uint8_t)(1U << (k + 1U));
+        if (k >= 2U && jm_hi_unsampled) {
+            continue;
+        }
+        if (k >= 2U && e_init_hi) {
+            e->entry_arg_ci[k] = jm->entry_arg_ci[k];
+            if ((jm->entry_mono_mask & bit) != 0U && jm->entry_arg_ci[k] != 0U) {
+                e->entry_mono_mask |= bit;
+            }
+            continue;
+        }
+        if ((e->entry_mono_mask & bit) != 0U) {
+            if ((jm->entry_mono_mask & bit) == 0U || e->entry_arg_ci[k] != jm->entry_arg_ci[k]) {
+                e->entry_arg_ci[k] = 0U;
+                e->entry_mono_mask &= (uint8_t)~bit;
+            }
+        }
+    }
+}
+
+static void
+llvmir_p2_fill_entry_profile_v4(LLVMIRPicSiteProfileV4 *dst, uint8_t nargs, uint8_t mask,
+                                uint32_t rci, const uint32_t aci[4])
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->bc_off         = 0xFFFFU;
+    dst->nargs          = nargs;
+    dst->state          = LLVMIR_PIC_STATE_EMPTY;
+    dst->rcvr_class_idx = (mask & 1U) ? rci : 0U;
+    dst->arg0_class_idx = (mask & 2U) ? aci[0] : 0U;
+    dst->arg1_class_idx = (mask & 4U) ? aci[1] : 0U;
+    dst->callee_prim_idx = (mask & 8U) ? aci[2] : 0U;
+    dst->callee_bc_len   = (mask & 16U) ? aci[3] : 0U;
+    dst->pic_flags      = ((mask & 2U) ? LLVMIR_PIC_FLAG_ARG0_MONO : 0U)
+                        | ((mask & 4U) ? LLVMIR_PIC_FLAG_ARG1_MONO : 0U)
+                        | ((uint32_t)(mask & 31U) << 8);
+}
+
 static void
 llvmir_p2_telemetry_snapshot_method(LLVMIRJitMethod *jm)
 {
     if (!jm || !jm->valid || !jm->has_aot_key) return;
     uint32_t d_score = (uint32_t)(jm->hot_score - jm->snapshotted_score);
     uint32_t d_osr   = (uint32_t)(jm->osr_count - jm->snapshotted_osr);
-    /* Avoid creating a brand-new 0-score entry right after reset_telemetry() */
-    int create = (jm->hot_score != 0U || jm->osr_count != 0U);
+    /* Avoid creating a brand-new 0-score entry right after reset_telemetry(),
+     * while preserving valid current-epoch entry signatures across Scavenge JIT flushes. */
+    int create = (jm->hot_score != 0U || jm->osr_count != 0U
+                  || (jm->entry_epoch == g_aot_epoch && (jm->entry_mono_mask & 0x80U) != 0U));
     LLVMIRP2TelemEntry *e = llvmir_p2_telemetry_find(
         jm->key_header_oop, jm->key_hash, jm->key_bc_len, jm->key_lit_hash,
         create, (uint64_t)jm->hot_score);
@@ -460,6 +662,7 @@ llvmir_p2_telemetry_snapshot_method(LLVMIRJitMethod *jm)
     e->last_seen_seq = ++g_p2_telem_seq;
     jm->snapshotted_score = jm->hot_score;
     jm->snapshotted_osr   = jm->osr_count;
+    llvmir_p2_telemetry_merge_entry_types(e, jm);
 
     if (jm->pic_meta && jm->num_pics > 0U && jm->pic_epoch == g_aot_epoch) {
         uint16_t n = jm->num_pics;
@@ -511,6 +714,7 @@ llvmir_p2_telemetry_reset(void)
         g_jit_methods[i].osr_count         = 0U;
         g_jit_methods[i].snapshotted_score = 0U;
         g_jit_methods[i].snapshotted_osr   = 0U;
+        g_jit_methods[i].entry_mono_mask   = 0U;
     }
 }
 
@@ -602,8 +806,9 @@ llvmir_p2_get_pic_profile_v4(uintptr_t method_oop, LLVMIRPicSiteProfileV4 *out,
 
     const LLVMIRP2TelemEntry *e = llvmir_p2_telemetry_find(
         key.header_oop, key.hash, key.bc_len, key.lit_hash, 0, 0ULL);
+    uint32_t copy_n = 0U;
     if (e && e->pic_epoch == g_aot_epoch) {
-        uint32_t copy_n = e->num_pic_sites;
+        copy_n = e->num_pic_sites;
         if (copy_n > max_sites) copy_n = max_sites;
         if (copy_n > 0U) {
             memcpy(out, e->pic_sites, (size_t)copy_n * sizeof(LLVMIRPicSiteProfileV4));
@@ -617,17 +822,23 @@ llvmir_p2_get_pic_profile_v4(uintptr_t method_oop, LLVMIRPicSiteProfileV4 *out,
             }
             copy_n = total;
         }
-        return copy_n;
-    }
-
-    if (jm && jm->valid && jm->pic_meta && jm->pic_epoch == g_aot_epoch && jm->num_pics > 0U) {
-        uint32_t copy_n = jm->num_pics;
+    } else if (jm && jm->valid && jm->pic_meta && jm->pic_epoch == g_aot_epoch && jm->num_pics > 0U) {
+        copy_n = jm->num_pics;
         if (copy_n > max_sites) copy_n = max_sites;
         for (uint32_t p = 0U; p < copy_n; p++) {
             llvmir_p2_telemetry_copy_meta_to_profile_v4(&out[p], &jm->pic_meta[p]);
         }
-        return copy_n;
     }
+    if (copy_n < max_sites) {
+        if (e && e->entry_epoch == g_aot_epoch && (e->entry_mono_mask & 31U) != 0U) {
+            llvmir_p2_fill_entry_profile_v4(&out[copy_n++], e->entry_nargs, e->entry_mono_mask,
+                                            e->entry_rcvr_ci, e->entry_arg_ci);
+        } else if (jm && jm->valid && jm->entry_epoch == g_aot_epoch && (jm->entry_mono_mask & 31U) != 0U) {
+            llvmir_p2_fill_entry_profile_v4(&out[copy_n++], jm->entry_nargs, jm->entry_mono_mask,
+                                            jm->entry_rcvr_ci, jm->entry_arg_ci);
+        }
+    }
+    if (copy_n > 0U) return copy_n;
 
     return 0U;
 }
@@ -1971,6 +2182,7 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     memset(g_jit_mtbl, 0, sizeof(g_jit_mtbl));
     memset(g_jit_mega_cache, 0, sizeof(g_jit_mega_cache));
     memset(g_jit_blk_cnts, 0, sizeof(g_jit_blk_cnts));
+    memset(g_jit_declined_blk, 0, sizeof(g_jit_declined_blk));
     memset(g_jit_seen_bloom, 0, sizeof(g_jit_seen_bloom));
     llvmir_jit_ns_seen_clear();
     for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
@@ -3874,9 +4086,14 @@ llvmir_jit_compile_method(Oop m)
     {
         int32_t aidx = llvmir_aot_lookup_index(m);
         if (aidx >= 0) {
+            const LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)aidx);
+            if (as->state == LLVMIR_AOT_SLOT_LIVE) {
+                g_jit_stat_aot_pin_declines++;
+                return NULL;
+            }
             uint8_t pin_mode = llvmir_jit_get_aot_pin_mode();
             uint32_t pin_mask = (pin_mode == 0U) ? 8U : ((pin_mode == 1U) ? 2U : 0U);
-            if (pin_mask != 0U && (LLVMIR_AOT_SLOT((uint32_t)aidx)->e.flags & pin_mask) != 0U) {
+            if (pin_mask != 0U && (as->e.flags & pin_mask) != 0U) {
                 g_jit_stat_aot_pin_declines++;
                 return NULL;
             }
@@ -4402,6 +4619,15 @@ llvmir_jit_compile_method(Oop m)
     jm->key_bc_len        = 0U;
     jm->pad1              = 0U;
     jm->pic_epoch         = g_aot_epoch;
+    jm->entry_epoch       = 0ULL;
+    jm->entry_rcvr_ci     = 0U;
+    jm->entry_arg_ci[0]   = 0U;
+    jm->entry_arg_ci[1]   = 0U;
+    jm->entry_arg_ci[2]   = 0U;
+    jm->entry_arg_ci[3]   = 0U;
+    jm->entry_mono_mask   = 0U;
+    jm->entry_nargs       = 0U;
+    jm->entry_pad         = 0U;
     if (!is_block) {
         LLVMIRAotMethodKey aot_key;
         if (llvmir_aot_compute_key_impl((uintptr_t)m, &aot_key)) {
@@ -4434,6 +4660,9 @@ llvmir_jit_compile_method(Oop m)
             }
             if (ps->callee_method == m) {
                 ps->target_entry = jit_entry;
+#ifdef LLVM_IR_AOT
+                if (!is_block) llvmir_jit_meet_pending_pic_slot(jm, num_args, ps);
+#endif
                 continue;
             }
             g_jit_pending_pics[write_i++] = ps;
@@ -4448,6 +4677,9 @@ llvmir_jit_compile_method(Oop m)
                     if (other->pics[p].ways[w].callee_method == m
                         && other->pics[p].ways[w].target_entry == (void *)&llvmir_jit_callee_tierup_stub) {
                         other->pics[p].ways[w].target_entry = jit_entry;
+#ifdef LLVM_IR_AOT
+                        if (!is_block) llvmir_jit_meet_pending_pic_slot(jm, num_args, &other->pics[p].ways[w]);
+#endif
                     }
                 }
             }
@@ -4488,6 +4720,10 @@ llvmir_rt_jit_compile(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_
     LLVMIRJitMethod *jm = llvmir_jit_compile_method(arg_method);
     if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
     if (jm) {
+#ifdef LLVM_IR_AOT
+        llvmir_jit_record_frame_types(jm, arg_method, arg_fp);
+        llvmir_p2_telemetry_snapshot_method(jm);
+#endif
         if (arg_mc_entry && arg_mc_entry[MethodCacheMethod] == (sqInt)arg_method) {
             arg_mc_entry[7] = (sqIntptr_t)jm->code;
         }
@@ -4514,13 +4750,45 @@ llvmir_rt_jit_compile_block(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char
                             Oop arg_method)
 {
     (void)arg_ip; (void)arg_sp; (void)arg_fp;
+    uint32_t cix = (uint32_t)(((uint64_t)arg_method >> 4) & LLVMIR_BLK_CNT_MASK);
+    g_jit_blk_cnts[cix] = 0U;
+    if (g_jit_declined_blk[cix & 255U] == arg_method) {
+        st->jitOutEntry = NULL;
+        return 0;
+    }
     uint64_t fg = g_jit_stat_flushes;
     LLVMIRJitMethod *jm = llvmir_jit_compile_method(arg_method);
     if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
+    g_jit_blk_cnts[cix] = 0U;
     if (jm) {
-        g_jit_blk_cnts[((uint64_t)arg_method >> 4) & LLVMIR_BLK_CNT_MASK] = 0U;
+#ifdef LLVM_IR_AOT
+        llvmir_jit_record_frame_types(jm, arg_method, arg_fp);
+        llvmir_p2_telemetry_snapshot_method(jm);
+#endif
         st->jitOutEntry = jm->code;
         return 1;
+    }
+#ifdef LLVM_IR_AOT
+    if (OOP_IS_PTR(arg_method)) {
+        int32_t aidx = llvmir_aot_lookup_index(arg_method);
+        if (aidx >= 0) {
+            LLVMIRAotSlot *as = LLVMIR_AOT_SLOT((uint32_t)aidx);
+            if (as->e.jit_e0 != NULL) {
+                as->hits++;
+                uint32_t mt_ix = (uint32_t)(((uint64_t)arg_method >> 4) & LLVMIR_JIT_MTBL_MASK);
+                g_jit_mtbl[mt_ix].method = arg_method;
+                g_jit_mtbl[mt_ix].code   = as->e.jit_e0;
+                if (llvmir_oop_in_newspace(arg_method)) g_jit_has_newspace_refs = 1U;
+                llvmir_jit_mark_seen(arg_method);
+                st->jitOutEntry = as->e.jit_e0;
+                return 1;
+            }
+        }
+    }
+#endif
+    if (OOP_IS_PTR(arg_method)) {
+        g_jit_declined_blk[cix & 255U] = arg_method;
+        if (llvmir_oop_in_newspace(arg_method)) g_jit_has_newspace_refs = 1U;
     }
     st->jitOutEntry = NULL;
     return 0;
@@ -4584,6 +4852,12 @@ llvmir_jit_try_eager_on_send_miss(LLVMIRHotState *st, char *arg_fp)
     uint64_t fg = g_jit_stat_flushes;
     LLVMIRJitMethod *jm = llvmir_jit_compile_method(m);
     if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
+#ifdef LLVM_IR_AOT
+    if (jm) {
+        llvmir_jit_record_frame_types(jm, m, st->out_fp);
+        llvmir_p2_telemetry_snapshot_method(jm);
+    }
+#endif
     if (has_mc && GIV(methodCache)[p + MethodCacheMethod] == (sqInt)m) {
         if (jm) {
             GIV(methodCache)[p + 7] = (sqIntptr_t)jm->code;
@@ -4628,6 +4902,7 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
                     jm_fast->osr_count++;
                     jm_fast->hot_score += 32U;
 #ifdef LLVM_IR_AOT
+                    llvmir_jit_record_frame_types(jm_fast, m, st->out_fp);
                     llvmir_p2_telemetry_snapshot_method(jm_fast);
 #endif
                 }
@@ -4652,6 +4927,7 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
         jm->osr_count++;
         jm->hot_score += 32U;
 #ifdef LLVM_IR_AOT
+        llvmir_jit_record_frame_types(jm, m, st->out_fp);
         llvmir_p2_telemetry_snapshot_method(jm);
 #endif
         return;
@@ -4669,6 +4945,7 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
             jm->osr_count++;
             jm->hot_score += 32U;
 #ifdef LLVM_IR_AOT
+            llvmir_jit_record_frame_types(jm, m, st->out_fp);
             llvmir_p2_telemetry_snapshot_method(jm);
 #endif
             return;
@@ -5244,6 +5521,14 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
             if (callee_already_compiled && jm && jm->valid) {
                 jm->hot_score += 2U;
             }
+#ifdef LLVM_IR_AOT
+            if (jm && jm->valid) {
+                llvmir_jit_record_call_types(jm, nargs, arg_sp);
+                if (!callee_already_compiled || (uint32_t)(jm->hot_score - jm->snapshotted_score) >= 32U) {
+                    llvmir_p2_telemetry_snapshot_method(jm);
+                }
+            }
+#endif
             /* Only write to caller's PIC if compilation did not reset the arena! */
             if (pic && g_jit_stat_flushes == flush_gen) {
                 uint64_t packed_a = llvmir_jit_pack_arg_tags(arg_sp, nargs);
@@ -5507,6 +5792,11 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
                                 }
                             }
                         }
+#ifdef LLVM_IR_AOT
+                        if (t_jm && t_jm->valid) {
+                            llvmir_jit_record_call_types(t_jm, nargs, arg_sp);
+                        }
+#endif
                     }
 
                     Oop rcvr  = *(Oop *)(arg_sp + (size_t)nargs * 8U);
