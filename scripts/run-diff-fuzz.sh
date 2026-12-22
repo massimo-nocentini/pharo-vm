@@ -3,7 +3,7 @@
 #                    Fuzzer driver (`llvm.st` `LLVMDiffFuzzHarness`).
 #
 # Zero-Python cross-tier differential fuzzer driver (`LLVMDiffFuzzHarness`):
-#   - Generates the deterministic 74-case targeted corpus + seeded random AST
+#   - Generates the deterministic 76-case targeted corpus + seeded random AST
 #     SistaV1 corpus via `LLVMDiffFuzzHarness` running on a locked per-user
 #     `0700` content-addressed cached Pharo image;
 #   - Copies the target `--image` into an isolated disposable `/tmp` directory

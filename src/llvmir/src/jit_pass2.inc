@@ -217,7 +217,7 @@ typedef struct LLVMIRJitMethod {
     uint8_t           valid;
     uint8_t           in_newspace;
     uint8_t           has_aot_key;
-    uint8_t           pad0;
+    uint8_t           hints;       /* LLVMIR_JIT_HINT_* read when `method` was compiled */
     uint32_t          hot_score;
     uint32_t          osr_count;
 #ifdef LLVM_IR_AOT
@@ -2711,6 +2711,24 @@ llvmir_stencil_return(uint8_t op, uint32_t na, uint8_t s)
 }
 
 static inline int
+llvmir_stencil_is_fused_add_imm(uint16_t st)
+{
+    switch (st) {
+    case ST_STENCIL_FUSED_ADD_ONE_S0:
+    case ST_STENCIL_FUSED_ADD_ONE_S1:
+    case ST_STENCIL_FUSED_SUB_ONE_S0:
+    case ST_STENCIL_FUSED_SUB_ONE_S1:
+    case ST_STENCIL_FUSED_SUB_TWO_S0:
+    case ST_STENCIL_FUSED_SUB_TWO_S1:
+    case ST_STENCIL_FUSED_ADD_IMM_S0:
+    case ST_STENCIL_FUSED_ADD_IMM_S1:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline int
 llvmir_stencil_guarantees_smi_tos(uint16_t st)
 {
     /* ONLY stencils that NEVER reach code_end with a non-SmallInt TOS (no float/send
@@ -2724,17 +2742,9 @@ llvmir_stencil_guarantees_smi_tos(uint16_t st)
     case ST_STENCIL_PUSH_ONE_S1:
     case ST_STENCIL_PUSH_SMI_IMM_S0:
     case ST_STENCIL_PUSH_SMI_IMM_S1:
-    case ST_STENCIL_FUSED_ADD_ONE_S0:
-    case ST_STENCIL_FUSED_ADD_ONE_S1:
-    case ST_STENCIL_FUSED_SUB_ONE_S0:
-    case ST_STENCIL_FUSED_SUB_ONE_S1:
-    case ST_STENCIL_FUSED_SUB_TWO_S0:
-    case ST_STENCIL_FUSED_SUB_TWO_S1:
-    case ST_STENCIL_FUSED_ADD_IMM_S0:
-    case ST_STENCIL_FUSED_ADD_IMM_S1:
         return 1;
     default:
-        return 0;
+        return llvmir_stencil_is_fused_add_imm(st);
     }
 }
 
@@ -2791,6 +2801,9 @@ typedef struct {
     uint32_t code_end;       /* right after main stencil (before optional post_flush) */
     uint32_t total_end;      /* after optional post_flush */
     uint32_t cold_off;       /* offset in cold tail from code_dst */
+    uint16_t cmp_pc;         /* fused compare+jump: offset of the comparison bytecode (from bc_start) */
+    uint16_t resume_stencil_id; /* fused compare+jump: out-of-line jump taking the comparison's result; 0xFFFF = none */
+    uint32_t resume_off;     /* offset of that jump in cold tail from code_dst */
 } LLVMIRJitInsn;
 
 static inline uint16_t
@@ -2798,6 +2811,16 @@ llvmir_cold_companion(uint16_t stencil_id)
 {
     if (stencil_id >= ST_COUNT) return 0xFFFFU;
     return llvmir_stencils[stencil_id].cold_companion;
+}
+
+/* A comparison (at `cmp_pc`) fused with its conditional jump has no code address where its
+ * result would be pushed. When the comparison is answered elsewhere (C, a real send) execution
+ * comes back to an out-of-line copy of the jump, which pops the result like the plain bytecode. */
+static inline void
+llvmir_jit_set_compare_resume(LLVMIRJitInsn *ins, uint32_t cmp_pc, int jump_if_true)
+{
+    ins->cmp_pc = (uint16_t)cmp_pc;
+    ins->resume_stencil_id = jump_if_true ? ST_STENCIL_JUMP_TRUE_COLD_S1 : ST_STENCIL_JUMP_FALSE_COLD_S1;
 }
 
 static void
@@ -3140,6 +3163,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
                       LLVMIRJitInsn *ins)
 {
     memset(ins, 0, sizeof(*ins));
+    ins->resume_stencil_id = 0xFFFFU;
     ins->pc = (uint16_t)pc;
     ins->in_tos = in_tos;
     uint8_t op = bc[pc];
@@ -3423,6 +3447,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
                         ins->stencil_id = (op2 == 100U)
                             ? ST_STENCIL_FUSED_LE_TEMP_JFALSE_S1
                             : ST_STENCIL_FUSED_LT_TEMP_JFALSE_S1;
+                        llvmir_jit_set_compare_resume(ins, op2_pc, 0);
                         return 1;
                     }
                 }
@@ -3472,6 +3497,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
                             } else {
                                 ins->stencil_id = in_tos ? ST_STENCIL_FUSED_LE_IMM_JFALSE_S1 : ST_STENCIL_FUSED_LE_IMM_JFALSE_S0;
                             }
+                            llvmir_jit_set_compare_resume(ins, op2_pc, 0);
                             return 1;
                         }
                     }
@@ -3514,6 +3540,7 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
                     ins->has_target = 1U;
                     ins->out_tos = 0U;
                     ins->stencil_id = (jkind == 1) ? jf[ci][in_tos] : jt[ci][in_tos];
+                    if (op <= 103U) llvmir_jit_set_compare_resume(ins, pc, jkind != 1);
                     return 1;
                 }
             }
@@ -3636,10 +3663,10 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
 
     case 96:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_ADD_FAST_S1 : ST_STENCIL_SEND_ADD_S0; return 1;
     case 97:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_SUB_FAST_S1 : ST_STENCIL_SEND_SUB_S0; return 1;
-    case 98:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_LT_S1 : ST_STENCIL_SEND_LT_S0; return 1;
-    case 99:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_GT_S1 : ST_STENCIL_SEND_GT_S0; return 1;
-    case 100: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_LE_S1 : ST_STENCIL_SEND_LE_S0; return 1;
-    case 101: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_GE_S1 : ST_STENCIL_SEND_GE_S0; return 1;
+    case 98:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_LT_FAST_S1 : ST_STENCIL_SEND_LT_FAST_S0; return 1;
+    case 99:  ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_GT_FAST_S1 : ST_STENCIL_SEND_GT_FAST_S0; return 1;
+    case 100: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_LE_FAST_S1 : ST_STENCIL_SEND_LE_FAST_S0; return 1;
+    case 101: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_GE_FAST_S1 : ST_STENCIL_SEND_GE_FAST_S0; return 1;
     case 102: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_EQ_FAST_S1 : ST_STENCIL_SEND_EQ_FAST_S0; return 1;
     case 103: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_NE_FAST_S1 : ST_STENCIL_SEND_NE_FAST_S0; return 1;
     case 104: ins->byte_len = 1; ins->out_tos = 1; ins->is_send = 1; ins->stencil_id = in_tos ? ST_STENCIL_SEND_MUL_FAST_S1 : ST_STENCIL_SEND_MUL_S0; return 1;
@@ -4385,6 +4412,30 @@ llvmir_jit_compile_method(Oop m)
         /* Count PC map entries (entry PC 0, back-edge targets, and send resume points) */
         if (ins->pc == 0 || is_back_target[ins->pc]) num_pcs++;
         if (ins->is_send) num_pcs++;
+        if (ins->resume_stencil_id != 0xFFFFU) {
+            num_pcs++;
+            if (ins->stencil_id == ST_STENCIL_FUSED_LT_TEMP_JFALSE_S1
+                || ins->stencil_id == ST_STENCIL_FUSED_LE_TEMP_JFALSE_S1
+                || ins->stencil_id == ST_STENCIL_FUSED_LT_IMM_JFALSE_S0
+                || ins->stencil_id == ST_STENCIL_FUSED_LT_IMM_JFALSE_S1
+                || ins->stencil_id == ST_STENCIL_FUSED_LE_IMM_JFALSE_S0
+                || ins->stencil_id == ST_STENCIL_FUSED_LE_IMM_JFALSE_S1) {
+                /* Their cold companions name the comparison bytecode: byte offset from the method oop */
+                ins->imm1 = (int32_t)(bc_start + ins->cmp_pc);
+            }
+        }
+    }
+
+    /* `x + 1` with a Float x adds in C: let it come back here, unless the next stencil was
+     * specialized above on a SmallInteger result. */
+    for (uint32_t i = skip_push_rcvr ? 1U : 0U; i < n_insns; i++) {
+        LLVMIRJitInsn *ins = &insns[i];
+        if (ins->byte_len > 1U && ins->out_tos == 1U && !ins->is_send
+            && llvmir_stencil_is_fused_add_imm(ins->stencil_id)
+            && !(i + 1U < n_insns && insns[i + 1U].stencil_id == ST_STENCIL_SEND_PIC_0_SMI_S1)) {
+            ins->is_send = 1U;
+            num_pcs++;
+        }
     }
 
     /* Lay out cold tail immediately after hot body (offsets relative to jm->code) */
@@ -4395,6 +4446,10 @@ llvmir_jit_compile_method(Oop m)
         if (insns[i].cold_stencil_id != 0xFFFFU) {
             insns[i].cold_off = total_code;
             total_code += llvmir_stencils[insns[i].cold_stencil_id].size;
+        }
+        if (insns[i].resume_stencil_id != 0xFFFFU) {
+            insns[i].resume_off = total_code;
+            total_code += llvmir_stencils[insns[i].resume_stencil_id].size;
         }
     }
     uint32_t total_cold = total_code - hot_body_bytes;
@@ -4538,6 +4593,17 @@ llvmir_jit_compile_method(Oop m)
                 break;
             }
         }
+        if (ins->resume_stencil_id != 0xFFFFU) {
+            LLVMIRJitInsn jmp = *ins; /* same target and fallthrough, but at the jump bytecode */
+            jmp.pc = (uint16_t)(ins->cmp_pc + 1U);
+            jmp.byte_len = (uint16_t)(ins->pc + ins->byte_len - jmp.pc);
+            if (!llvmir_patch_stencil(code_dst + ins->resume_off, code_dst,
+                                      &llvmir_stencils[ins->resume_stencil_id], &jmp, bc_start,
+                                      pc_to_code_off, pics, u32_pool, &u32_len, u32_cap)) {
+                patch_ok = 0;
+                break;
+            }
+        }
         if (ins->need_post_flush) {
             const LLVMIRStencilDesc *fsd = &llvmir_stencils[flush_st_id];
             memcpy(llvmir_jit_wptr(code_dst + ins->code_end), fsd->code, fsd->size);
@@ -4590,6 +4656,15 @@ llvmir_jit_compile_method(Oop m)
             pc_i++;
             llvmir_retmap_put((char *)(uintptr_t)m + cip_off, code_dst + ins->code_end);
         }
+        if (ins->resume_stencil_id != 0xFFFFU) {
+            uint16_t cip_off = (uint16_t)(bc_start + ins->cmp_pc);
+            pcs[pc_i].bc_off   = cip_off;
+            pcs[pc_i].code_off = (uint16_t)ins->resume_off;
+            pcs[pc_i].in_tos   = 1U;
+            pcs[pc_i].is_send  = 1U;
+            pc_i++;
+            llvmir_retmap_put((char *)(uintptr_t)m + cip_off, code_dst + ins->resume_off);
+        }
     }
 
     /* Record JitMethod in metadata table + hash map + direct-mapped block cache */
@@ -4604,7 +4679,7 @@ llvmir_jit_compile_method(Oop m)
     jm->valid       = 1U;
     jm->in_newspace = (uint8_t)llvmir_oop_in_newspace(m);
     jm->has_aot_key = 0U;
-    jm->pad0        = 0U;
+    jm->hints       = (uint8_t)jhints;
     jm->hot_score   = (uint32_t)LLVMIR_JIT_THRESHOLD;
     jm->osr_count   = 0U;
     jm->pcs         = pcs;
@@ -4831,6 +4906,11 @@ llvmir_rt_jit_return_miss(LLVMIRHotState *st, char *arg_next_ip, Oop arg_caller_
         }
     }
     if (__builtin_expect(g_jit_prof_enabled, 0)) g_jit_prof_rm_no_pc++;
+    /* Compiled, but this bytecode has no resume point: do not search for it every time.
+     * Compiling the method again overwrites the entries it does have. */
+    if (!llvmir_oop_in_newspace(arg_caller_method)) {
+        llvmir_retmap_put(cip, (void *)&llvmir_jit_resume_p1_s1);
+    }
     return NULL;
 }
 
@@ -4840,8 +4920,6 @@ llvmir_jit_try_eager_on_send_miss(LLVMIRHotState *st, char *arg_fp)
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     if (st->out_fp == arg_fp) return;
     Oop m = st->out_method;
-    uint32_t jh = llvmir_jit_method_hints(m);
-    if ((jh & LLVMIR_JIT_HINT_EAGER) == 0U || (jh & LLVMIR_JIT_HINT_NEVER) != 0U) return;
     sqInt p = GIV(lastMethodCacheProbeWrite);
     int has_mc = (p >= 0 && p < MethodCacheSize
                   && GIV(methodCache)[p + MethodCacheMethod] == (sqInt)m);
@@ -4849,6 +4927,8 @@ llvmir_jit_try_eager_on_send_miss(LLVMIRHotState *st, char *arg_fp)
         if (GIV(methodCache)[p + MethodCachePrimFunction] != 0) return;
         if (((int32_t *)&GIV(methodCache)[p])[13] == -1) return;
     }
+    uint32_t jh = llvmir_jit_method_hints(m); /* last: it reads the pragmas of the method */
+    if ((jh & LLVMIR_JIT_HINT_EAGER) == 0U || (jh & LLVMIR_JIT_HINT_NEVER) != 0U) return;
     uint64_t fg = g_jit_stat_flushes;
     LLVMIRJitMethod *jm = llvmir_jit_compile_method(m);
     if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
@@ -4875,18 +4955,11 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
 {
     st->jitOutEntry = NULL;
     Oop m = st->out_method;
-    uint32_t jhints = llvmir_jit_method_hints(m);
-    if ((jhints & LLVMIR_JIT_HINT_NEVER) != 0U) return;
     int is_method_entry = 0;
     if (OOP_IS_PTR(m)) {
         uint64_t hd = *(uint64_t *)((char *)(uintptr_t)m + 8);
         char *entry_ip = (char *)(uintptr_t)m + ((hd & 262136ULL) + 16ULL);
         is_method_entry = (st->out_ip == entry_ip);
-    }
-    if ((jhints & LLVMIR_JIT_HINT_NO_OSR) != 0U && !is_method_entry) {
-        /* Disable mid-method / back-edge heartbeat OSR while keeping normal PC-0 entry-point JIT tier-up intact. */
-        g_jit_stat_hint_no_osr++;
-        return;
     }
     /* Ultra-fast O(1) g_jit_mtbl lookup for method-entry OSR (covers ~99% of stack-overflow OSRs!) */
     if (is_method_entry) {
@@ -4910,8 +4983,19 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
             }
         }
     }
+    /* Reading the hints walks the pragmas of the method, so look for compiled code first. Compiled
+     * code never belongs to a <llvmJit: #never> method and remembers its own hints; it is dropped
+     * whenever the method is written to, moved, or becomes another object. */
     LLVMIRJitMethod *jm = llvmir_jit_find_method(m);
-    if (!jm && (allow_compile || (is_method_entry && (jhints & LLVMIR_JIT_HINT_EAGER) != 0U))) {
+    if (!jm && !allow_compile && !is_method_entry) return;
+    uint32_t jhints = jm ? jm->hints : llvmir_jit_method_hints(m);
+    if ((jhints & LLVMIR_JIT_HINT_NEVER) != 0U) return;
+    if ((jhints & LLVMIR_JIT_HINT_NO_OSR) != 0U && !is_method_entry) {
+        /* Disable mid-method / back-edge heartbeat OSR while keeping normal PC-0 entry-point JIT tier-up intact. */
+        g_jit_stat_hint_no_osr++;
+        return;
+    }
+    if (!jm && (allow_compile || (jhints & LLVMIR_JIT_HINT_EAGER) != 0U)) {
         uint64_t fg = g_jit_stat_flushes;
         jm = llvmir_jit_compile_method(m);
         if (g_jit_stat_flushes != fg) llvmir_sync_hot_state(st);
@@ -4951,6 +5035,17 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
             return;
         }
     }
+}
+
+/* After interpretGeneric ran a whole arithmetic or comparison bytecode without leaving the frame:
+ * its result is on the stack, so resume in the JIT after it, if there is code for that point. */
+static inline int
+llvmir_jit_try_resume_after_arith(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method)
+{
+    if (st->out_fp != arg_fp || st->out_method != arg_method
+        || st->out_ip != arg_ip + 1 || st->out_sp != arg_sp + 8) return 0;
+    llvmir_jit_try_retmap_after_prim(st, arg_ip);
+    return st->jitOutEntry != NULL;
 }
 
 /* Check if a leaf C primitive can resume straight into a JIT caller via ReturnMap
