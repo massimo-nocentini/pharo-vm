@@ -1609,6 +1609,7 @@ static void  llvmir_jit_prof_record_decline(const char *reason, uint32_t op);
 static void *llvmir_jit_lookup_code(Oop m);
 static void  llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile);
 static inline int llvmir_jit_try_resume_after_arith(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, Oop arg_method);
+static void  llvmir_jit_tick_generic_activation(LLVMIRHotState *st);
 static void  llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip);
 static void  llvmir_jit_flush_all(void);
 static void  llvmir_jit_flush_all_gc(void);
@@ -3246,7 +3247,12 @@ llvmir_rt_generic(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp, 
 #ifdef LLVM_IR_AOT
     if (!st->aotOutEntry)
 #endif
+    {
         llvmir_jit_try_osr(st, 0);
+        if (!st->jitOutEntry && st->out_fp != arg_fp) {
+            llvmir_jit_tick_generic_activation(st);
+        }
+    }
 #endif
 }
 

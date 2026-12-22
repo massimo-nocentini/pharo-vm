@@ -3096,6 +3096,46 @@ llvmir_sista_op_len(uint8_t op)
     return 3U;
 }
 
+/* A literal send (234) or super send (235) with its optional extA / extB prefixes. */
+typedef struct {
+    uint32_t byte_len;    /* prefixes + the 2-byte send */
+    uint32_t lit_idx;     /* iiiii + extA * 32 */
+    uint32_t nargs;       /* jjj + extB * 8 (without the directed super flag) */
+    uint8_t  is_super;
+    uint8_t  is_directed; /* superSend with extB >= 64: send to the superclass of the stacked class */
+} LLVMIRExtSend;
+
+/* Decode `[extA a] [extB b] send/superSend iiiiijjj` at `pc`: at most one of each prefix, in either order.
+ * Returns 0 for every other sequence. */
+static int
+llvmir_decode_ext_send(const uint8_t *bc, uint32_t bc_len, uint32_t pc, LLVMIRExtSend *out)
+{
+    uint32_t p = pc, ext_a = 0U;
+    int32_t  ext_b = 0;
+    int has_a = 0, has_b = 0;
+    while (p + 1U < bc_len && (bc[p] == 224U || bc[p] == 225U)) {
+        if (bc[p] == 224U) {
+            if (has_a) return 0;
+            has_a = 1;
+            ext_a = (uint32_t)bc[p + 1U];
+        } else {
+            if (has_b) return 0;
+            has_b = 1;
+            ext_b = (int32_t)(int8_t)bc[p + 1U]; /* the first extB byte is signed */
+        }
+        p += 2U;
+    }
+    if (p + 1U >= bc_len || (bc[p] != 234U && bc[p] != 235U)) return 0;
+    if (ext_b < 0) return 0; /* a negative argument count is not a legal send */
+    out->is_super    = (uint8_t)(bc[p] == 235U);
+    out->is_directed = (uint8_t)(out->is_super && ext_b >= 64);
+    if (out->is_directed) ext_b -= 64;
+    out->byte_len = p + 2U - pc;
+    out->lit_idx  = (uint32_t)(bc[p + 1U] >> 3) + (ext_a << 5);
+    out->nargs    = (uint32_t)(bc[p + 1U] & 7U) + ((uint32_t)ext_b << 3);
+    return 1;
+}
+
 /* Decode a conditional jump starting at `jpc` (not a jump target).
  * Returns 1 if jumpFalse, 2 if jumpTrue, 0 otherwise. */
 static int
@@ -3155,6 +3195,38 @@ llvmir_decode_const_smi(Oop method, uint32_t num_lits, const uint8_t *bc, uint32
         }
     }
     return 0;
+}
+
+/* Stencil for a decoded literal send or super send with 0..15 arguments. */
+static int
+llvmir_choose_ext_send(const LLVMIRExtSend *snd, uint32_t pc, uint32_t num_lits, int is_block,
+                       uint8_t in_tos, LLVMIRJitInsn *ins)
+{
+    static const uint16_t pic[2][4][2] = {
+        { { ST_STENCIL_SEND_PIC_0_S0,       ST_STENCIL_SEND_PIC_0_S1 },
+          { ST_STENCIL_SEND_PIC_1_S0,       ST_STENCIL_SEND_PIC_1_S1 },
+          { ST_STENCIL_SEND_PIC_2_S0,       ST_STENCIL_SEND_PIC_2_S1 },
+          { ST_STENCIL_SEND_PIC_N_S0,       ST_STENCIL_SEND_PIC_N_S1 } },
+        { { ST_STENCIL_SEND_SUPER_PIC_0_S0, ST_STENCIL_SEND_SUPER_PIC_0_S1 },
+          { ST_STENCIL_SEND_SUPER_PIC_1_S0, ST_STENCIL_SEND_SUPER_PIC_1_S1 },
+          { ST_STENCIL_SEND_SUPER_PIC_2_S0, ST_STENCIL_SEND_SUPER_PIC_2_S1 },
+          { ST_STENCIL_SEND_SUPER_PIC_N_S0, ST_STENCIL_SEND_SUPER_PIC_N_S1 } },
+    };
+    uint32_t na = snd->nargs;
+    if (snd->lit_idx >= num_lits) return 0;
+    ins->byte_len = (uint16_t)snd->byte_len; ins->out_tos = 1; ins->is_send = 1;
+    if (snd->is_directed || na > 15U || (snd->is_super && is_block)) {
+        /* A directed super send (super inside a block) takes the class from the stack, and a CompiledBlock
+         * has no methodClass: the interpreter runs this one send, and the callee returns to code_end. */
+        ins->stencil_id = in_tos ? ST_STENCIL_JIT_COLD_FALLBACK_S1 : ST_STENCIL_JIT_COLD_FALLBACK_S0;
+        return 1;
+    }
+    ins->uses_pic = 1;
+    ins->pic_bc_off = (uint16_t)pc; ins->pic_nargs = (uint8_t)na; ins->pic_is_super = snd->is_super;
+    ins->lit_off = 16U + snd->lit_idx * 8U;
+    ins->imm0 = (int32_t)na;
+    ins->stencil_id = pic[snd->is_super][(na < 3U) ? na : 3U][in_tos ? 1U : 0U];
+    return 1;
 }
 
 static int
@@ -3738,6 +3810,10 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
     /* Extended 2-byte and 3-byte bytecodes */
     case 224: { /* extA: extends literal/ivar/send/closure index of immediately following op! */
         if (pc + 3U >= bc_len) return 0;
+        LLVMIRExtSend snd;
+        if (llvmir_decode_ext_send(bc, bc_len, pc, &snd)) {
+            return llvmir_choose_ext_send(&snd, pc, num_lits, is_block, in_tos, ins);
+        }
         uint32_t ext_a = (uint32_t)bc[pc + 1U];
         uint8_t op2 = bc[pc + 2U];
         uint8_t b1 = bc[pc + 3U];
@@ -3761,20 +3837,6 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
             ins->stencil_id = in_tos ? ST_STENCIL_PUSH_CHAR_U8_S1 : ST_STENCIL_PUSH_CHAR_U8_S0;
             return 1;
         }
-        if (op2 == 234U) {
-            uint32_t lidx = (uint32_t)(b1 >> 3) + (ext_a << 5);
-            uint32_t na = (uint32_t)(b1 & 7U);
-            if (lidx >= num_lits) return 0;
-            ins->byte_len = 4; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
-            ins->pic_bc_off = (uint16_t)pc; ins->pic_nargs = (uint8_t)na; ins->pic_is_super = 0U;
-            ins->lit_off = 16U + lidx * 8U;
-            ins->imm0 = (int32_t)na;
-            if (na == 0U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_0_S1 : ST_STENCIL_SEND_PIC_0_S0;
-            else if (na == 1U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_1_S1 : ST_STENCIL_SEND_PIC_1_S0;
-            else if (na == 2U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_2_S1 : ST_STENCIL_SEND_PIC_2_S0;
-            else ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_N_S1 : ST_STENCIL_SEND_PIC_N_S0;
-            return 1;
-        }
         if (op2 == 240U) {
             ins->byte_len = 4; ins->imm0 = (int32_t)((ext_a << 8) | b1); ins->out_tos = 0;
             ins->stencil_id = in_tos ? ST_STENCIL_POP_STORE_IVAR_U8_S1 : ST_STENCIL_POP_STORE_IVAR_U8_S0;
@@ -3792,7 +3854,11 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
         }
         return 0;
     }
-    case 225: /* extB */
+    case 225: { /* extB */
+        LLVMIRExtSend snd;
+        if (llvmir_decode_ext_send(bc, bc_len, pc, &snd)) {
+            return llvmir_choose_ext_send(&snd, pc, num_lits, is_block, in_tos, ins);
+        }
         if (pc + 3U < bc_len && bc[pc + 2U] == 237U) {
             int32_t delta = (int32_t)bc[pc + 3U] + ((int32_t)(int8_t)bc[pc + 1U] * 256);
             int32_t tgt = (int32_t)(pc + 4U) + delta;
@@ -3834,13 +3900,8 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
             ins->stencil_id = in_tos ? ST_STENCIL_PUSH_SMI_IMM_S1 : ST_STENCIL_PUSH_SMI_IMM_S0;
             return 1;
         }
-        if (pc + 3U < bc_len && (bc[pc + 2U] == 234U || bc[pc + 2U] == 235U)) {
-            /* Rare extB + send/superSend: cold-fallback this single op instead of declining the whole method! */
-            ins->byte_len = 4; ins->out_tos = 0; ins->is_cold_fallback = 1;
-            ins->stencil_id = in_tos ? ST_STENCIL_JIT_COLD_FALLBACK_S1 : ST_STENCIL_JIT_COLD_FALLBACK_S0;
-            return 1;
-        }
         return 0; /* Multi-extB or rare extended op: let Pass 1 run this method */
+    }
 
     case 226: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_IVAR_U8_S1 : ST_STENCIL_PUSH_IVAR_U8_S0; return 1;
     case 227: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_LIT_VAR_U8_S1 : ST_STENCIL_PUSH_LIT_VAR_U8_S0; return 1;
@@ -3854,37 +3915,11 @@ llvmir_choose_stencil(Oop method, uint32_t num_args, uint32_t num_lits, const ui
     case 231: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_NEW_ARRAY_S1 : ST_STENCIL_PUSH_NEW_ARRAY_S0; return 1;
     case 232: ins->byte_len = 2; ins->imm0 = (int32_t)SMI_FROM((int64_t)bc[pc + 1]); ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_SMI_IMM_S1 : ST_STENCIL_PUSH_SMI_IMM_S0; return 1;
     case 233: ins->byte_len = 2; ins->imm0 = bc[pc + 1]; ins->out_tos = 1; ins->stencil_id = in_tos ? ST_STENCIL_PUSH_CHAR_U8_S1 : ST_STENCIL_PUSH_CHAR_U8_S0; return 1;
-    case 234: {
-        uint8_t b = bc[pc + 1];
-        uint32_t lidx = b >> 3;
-        uint32_t na = b & 7U;
-        ins->byte_len = 2; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
-        ins->pic_bc_off = (uint16_t)pc; ins->pic_nargs = (uint8_t)na; ins->pic_is_super = 0U;
-        ins->lit_off = 16U + lidx * 8U;
-        ins->imm0 = (int32_t)na;
-        if (na == 0U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_0_S1 : ST_STENCIL_SEND_PIC_0_S0;
-        else if (na == 1U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_1_S1 : ST_STENCIL_SEND_PIC_1_S0;
-        else if (na == 2U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_2_S1 : ST_STENCIL_SEND_PIC_2_S0;
-        else ins->stencil_id = in_tos ? ST_STENCIL_SEND_PIC_N_S1 : ST_STENCIL_SEND_PIC_N_S0;
-        return 1;
-    }
+    case 234:
     case 235: {
-        uint8_t b = bc[pc + 1];
-        uint32_t lidx = b >> 3;
-        uint32_t na = b & 7U;
-        if (!is_block && na <= 2U && lidx < num_lits) {
-            ins->byte_len = 2; ins->out_tos = 1; ins->is_send = 1; ins->uses_pic = 1;
-            ins->pic_bc_off = (uint16_t)pc; ins->pic_nargs = (uint8_t)na; ins->pic_is_super = 1U;
-            ins->lit_off = 16U + lidx * 8U;
-            ins->imm0 = (int32_t)na;
-            if (na == 0U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_SUPER_PIC_0_S1 : ST_STENCIL_SEND_SUPER_PIC_0_S0;
-            else if (na == 1U) ins->stencil_id = in_tos ? ST_STENCIL_SEND_SUPER_PIC_1_S1 : ST_STENCIL_SEND_SUPER_PIC_1_S0;
-            else ins->stencil_id = in_tos ? ST_STENCIL_SEND_SUPER_PIC_2_S1 : ST_STENCIL_SEND_SUPER_PIC_2_S0;
-            return 1;
-        }
-        ins->byte_len = 2; ins->imm0 = b; ins->out_tos = 1; ins->is_send = 1;
-        ins->stencil_id = in_tos ? ST_STENCIL_SEND_SUPER_EXT_S1 : ST_STENCIL_SEND_SUPER_EXT_S0;
-        return 1;
+        LLVMIRExtSend snd;
+        if (!llvmir_decode_ext_send(bc, bc_len, pc, &snd)) return 0;
+        return llvmir_choose_ext_send(&snd, pc, num_lits, is_block, in_tos, ins);
     }
     case 237: {
         uint32_t tgt = pc + 2U + bc[pc + 1];
@@ -4165,11 +4200,16 @@ llvmir_jit_compile_method(Oop m)
         valid_pc[pc] = 1U;
         uint8_t op = bc[pc];
         if (op == 93U || op == 94U) has_block_ret = 1;
+        LLVMIRExtSend snd;
+        if (op >= 224U && llvmir_decode_ext_send(bc, max_len, pc, &snd)) { /* [extA] [extB] send/superSend */
+            pc += snd.byte_len;
+            continue;
+        }
         if (op == 224U) { /* extA: extends literal/ivar/send/closure index of next bytecode */
             if (pc + 3U >= max_len) { g_jit_stat_declined++; llvmir_jit_prof_record_decline("extA_len", op); return NULL; }
             uint8_t op2 = bc[pc + 2U];
             if (op2 == 226U || op2 == 227U || op2 == 228U || op2 == 233U
-                || op2 == 234U || op2 == 240U || op2 == 243U) {
+                || op2 == 240U || op2 == 243U) {
                 pc += 4U;
                 continue;
             }
@@ -4192,7 +4232,7 @@ llvmir_jit_compile_method(Oop m)
                 pc += 4U;
                 continue;
             }
-            if (op2 == 232U || op2 == 234U || op2 == 235U) {
+            if (op2 == 232U) {
                 pc += 4U;
                 continue;
             }
@@ -4976,7 +5016,11 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
                     jm_fast->hot_score += 32U;
 #ifdef LLVM_IR_AOT
                     llvmir_jit_record_frame_types(jm_fast, m, st->out_fp);
-                    llvmir_p2_telemetry_snapshot_method(jm_fast);
+                    /* A callee entered from an interpreted send takes this path on every call: copy its
+                     * score only every 32 entries (readers and flushes take a snapshot of their own). */
+                    if ((uint32_t)(jm_fast->hot_score - jm_fast->snapshotted_score) >= 1024U) {
+                        llvmir_p2_telemetry_snapshot_method(jm_fast);
+                    }
 #endif
                 }
                 return;
@@ -5046,6 +5090,29 @@ llvmir_jit_try_resume_after_arith(LLVMIRHotState *st, char *arg_ip, char *arg_sp
         || st->out_ip != arg_ip + 1 || st->out_sp != arg_sp + 8) return 0;
     llvmir_jit_try_retmap_after_prim(st, arg_ip);
     return st->jitOutEntry != NULL;
+}
+
+/* A bytecode run by llvmir_rt_generic activated a method or block that is not compiled yet. Such
+ * activations bypass the methodCache and PIC tier-up counters, so count them here. */
+static void
+llvmir_jit_tick_generic_activation(LLVMIRHotState *st)
+{
+    Oop m = st->out_method;
+    if (!OOP_IS_PTR(m)) return;
+    uint64_t hd = *(uint64_t *)((char *)(uintptr_t)m + 8);
+    if (st->out_ip != (char *)(uintptr_t)m + ((hd & 0x3FFF8ULL) + 16ULL)) return; /* e.g. a return */
+    uint32_t cix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_BLK_CNT_MASK);
+    if (++g_jit_blk_cnts[cix] < (uint32_t)LLVMIR_JIT_THRESHOLD) return;
+    g_jit_blk_cnts[cix] = 0U;
+    if (g_jit_declined_blk[cix & 255U] == m) return;
+    llvmir_jit_try_osr(st, 1);
+#ifdef LLVM_IR_AOT
+    if (llvmir_aot_lookup_index(m) >= 0) return; /* never mark a Pass 3 method as declined */
+#endif
+    if (!st->jitOutEntry && llvmir_jit_find_method(m) == NULL) {
+        g_jit_declined_blk[cix & 255U] = m;
+        if (llvmir_oop_in_newspace(m)) g_jit_has_newspace_refs = 1U;
+    }
 }
 
 /* Check if a leaf C primitive can resume straight into a JIT caller via ReturnMap
@@ -5457,8 +5524,13 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
         }
         if (sup_tag == 0U) {
             /* Forwarded receiver or non-standard superclass: execute exact bytecode via StackInterpreter */
+            LLVMIRJitPicMeta *spm = llvmir_jit_find_pic_meta(llvmir_jit_find_method(arg_method), pic);
             GIV(framePointer)       = arg_fp;
-            GIV(instructionPointer) = arg_caller_ip - 1;
+            /* Restart at the first prefix byte: arg_caller_ip is the last byte of a 2..6-byte super send */
+            GIV(instructionPointer) = spm
+                ? (char *)(uintptr_t)arg_method
+                      + ((*(uint64_t *)((char *)(uintptr_t)arg_method + 8)) & 0x3FFF8ULL) + 16U + spm->bc_off
+                : arg_caller_ip - 1;
             GIV(stackPointer)       = arg_sp;
             GIV(method)             = (usqInt)arg_method;
             interpretGeneric(LLVMIR_HE_DISPATCH, 0);
