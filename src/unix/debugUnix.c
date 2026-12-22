@@ -161,21 +161,30 @@ void sigsegv(int sig, siginfo_t *info, ucontext_t *uap)
 
 	doReport(fault, uap);
 
-	exit(-1);
+	ioExitWithErrorCode(-1);
 }
 
 void terminateHandler(int sig, siginfo_t *info, ucontext_t *uap)
 {
-	char *fault = strsignal(sig);
+	/* See exit code guideline: https://tldp.org/LDP/abs/html/exitcodes.html */
+	int exit_code = 128 + sig;
+	char *fault;
+
+	/* First of all: when the signal interrupted a plugin that may hold the lock of
+	 * the allocator, everything below (even strsignal(), which translates) can
+	 * deadlock. The hooks answer 0 then. */
+	if(!ioPrepareExit()) {
+		fflush(NULL);
+		_exit(exit_code);
+	}
+
+	fault = strsignal(sig);
 
 	logWarn("VM terminated with signal %s", fault);
 
 	if(getLogLevel() >= LOG_DEBUG) {
 		doReport(fault, uap);
 	}
-
-	/* See exit code guideline: https://tldp.org/LDP/abs/html/exitcodes.html */
-	int exit_code = 128 + sig;
 
 	logWarn("Exiting with error code %d", exit_code);
 	exit(exit_code);

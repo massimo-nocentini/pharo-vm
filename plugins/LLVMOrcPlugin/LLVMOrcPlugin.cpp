@@ -28,12 +28,15 @@
  *   - All extern "C" entry points catch C++ exceptions and LLVM fatal errors
  *     at the plugin boundary so errors fail the primitive instead of aborting
  *     the VM.
+ *   - One optional compiler thread (primitiveCompileAsync). At process exit it is
+ *     stopped by an exit hook of the VM, before exit() destroys LLVM's statics.
  */
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -93,6 +96,9 @@
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/DiagnosticHandler.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -103,6 +109,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PassInstrumentation.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
@@ -297,7 +304,7 @@ static std::atomic<bool> g_llvm_poisoned{false};
  * ConstraintEliminationPass, non-trivial SimpleLoopUnswitchPass at -O3,
  * and LoopVersioningLICMPass before LoopVectorizePass. */
 static constexpr uint64_t kDefaultCacheMaxBytes = 128ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kOrcCachePolicyVersion = 8U;
+static constexpr uint32_t kOrcCachePolicyVersion = 9U; /* 9: objects emitted despite an LLVM error are no longer trusted */
 static constexpr char kOrcObjMagic[8] = { 'P', 'O', 'R', 'C', '0', '0', '0', '2' };
 static constexpr size_t kOrcObjDigestOffset = 8U + 4U + 4U + 4U + 8U; /* 28 bytes */
 static constexpr size_t kOrcObjHeaderSize = kOrcObjDigestOffset + 32U; /* 60 bytes */
@@ -384,22 +391,47 @@ static std::atomic<bool> g_async_exiting{false};
 static uint64_t g_async_cancel_seq = 0;
 static std::once_flag g_async_atexit_once;
 static pthread_t g_async_worker{};
+static pid_t g_async_worker_pid = 0;                 /* a fork()ed child has no worker thread */
+static std::atomic<bool> g_async_worker_alive{false}; /* false once the worker is past all LLVM code */
+static std::atomic<bool> g_async_abort{false};        /* abandon the job being compiled (module unload) */
 
-static void shutdownAsyncWorker(bool permanent = false);
+/* The VM thread is inside a primitive of this plugin, hence possibly inside LLVM.
+ * g_primitive_thread is valid while g_in_primitive is true. */
+static std::atomic<bool> g_in_primitive{false};
+static pthread_t g_primitive_thread{};
 
+/* How long a quitting VM waits for a compilation to stop (PHARO_LLVM_ORC_EXIT_WAIT_MS). */
+static constexpr long kDefaultExitWaitMs = 1000;
+static constexpr long kMaxExitWaitMs = 60000;
+static long g_exit_wait_ms = kDefaultExitWaitMs;
+
+/* VM core exit hooks (src/utils.c), looked up dynamically: absent in older VMs. */
+typedef int (*VMExitHookFn)(void);
+typedef int (*RegisterExitHookFn)(VMExitHookFn);
+
+static bool stopCompilationForExit() noexcept;
+
+/* Runs inside ioExitWithErrorCode(), before exit(). Answers 0 when LLVM code is
+ * still running: the VM must then leave without running static destructors. */
+static int orcVMExitHook(void) {
+    return stopCompilationForExit() ? 1 : 0;
+}
+
+/* Backstop for a process that calls exit() without going through the VM's exit
+ * hooks. It cannot replace them: LLVM creates function-local statics while it
+ * compiles (value type tables, X86 fold tables, ...), so their destructors are
+ * registered after this handler and exit() runs them BEFORE it, under the feet
+ * of the worker. If LLVM does not stop in time, leave before more of its state
+ * is destroyed (the exit status is not known here). */
 static void orcAtExitStopAsyncWorker() {
-    try {
-        shutdownAsyncWorker(true);
-    } catch (...) {
+    if (!stopCompilationForExit()) {
+        _exit(EXIT_FAILURE);
     }
 }
 
 struct AsyncWorkerAutoStop {
     ~AsyncWorkerAutoStop() noexcept {
-        try {
-            shutdownAsyncWorker(true);
-        } catch (...) {
-        }
+        orcAtExitStopAsyncWorker();
     }
 };
 static AsyncWorkerAutoStop g_async_auto_stop;
@@ -476,8 +508,24 @@ static inline sqInt failWithCurrent(sqInt errCode) {
     return interpreterProxy->primitiveFailFor(errCode);
 }
 
+/* Marks the VM thread as being inside this plugin (see g_in_primitive). */
+struct InPrimitiveScope {
+    InPrimitiveScope() {
+        g_primitive_thread = pthread_self();
+        g_in_primitive.store(true, std::memory_order_seq_cst);
+    }
+    ~InPrimitiveScope() {
+        g_in_primitive.store(false, std::memory_order_seq_cst);
+    }
+};
+
 template <typename Fn>
 static sqInt runPrimitiveGuarded(Fn &&fn) {
+    InPrimitiveScope inPrimitive;
+    if (g_async_exiting.load(std::memory_order_seq_cst)) {
+        /* Another thread is already in exit(). */
+        return interpreterProxy->primitiveFailFor(PrimErrNoModification);
+    }
     try {
         return fn();
     } catch (const LLVMFatalErrorException &ex) {
@@ -2645,6 +2693,55 @@ static CompileEnvSnapshot captureCompileEnv() {
     return env;
 }
 
+/* Records the first error LLVM reports through a context. LLVM only prints such
+ * errors ("error: ...") and then goes on with undefined values, so the object
+ * emitted afterwards must never be installed or cached. */
+struct CompileDiagnosticHandler final : public llvm::DiagnosticHandler {
+    explicit CompileDiagnosticHandler(std::string &out) : first_error(out) {}
+
+    bool handleDiagnostics(const llvm::DiagnosticInfo &DI) override {
+        if (DI.getSeverity() != llvm::DS_Error) {
+            return false;
+        }
+        if (first_error.empty()) {
+            llvm::raw_string_ostream os(first_error);
+            llvm::DiagnosticPrinterRawOStream printer(os);
+            DI.print(printer);
+            os.flush();
+            if (first_error.empty()) {
+                first_error = "unspecified LLVM error";
+            }
+        }
+        return true;
+    }
+
+    std::string &first_error;
+};
+
+/* True once the result of the compilation in progress is not wanted any more
+ * because the VM quits or the module is being unloaded. */
+static bool compileAborted() {
+    return g_async_exiting.load(std::memory_order_acquire)
+        || g_async_abort.load(std::memory_order_acquire);
+}
+
+/* Called after the optimization passes and after code generation. */
+static bool checkCompileOutcome(const std::string &unitName,
+                                const std::string &llvmError,
+                                CompiledObjectResult &result) {
+    if (compileAborted()) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "compilation abandoned: the VM is shutting down";
+        return false;
+    }
+    if (!llvmError.empty()) {
+        result.error_code = PrimErrGenericFailure;
+        result.error_msg = "LLVM error in unit '" + unitName + "': " + llvmError;
+        return false;
+    }
+    return true;
+}
+
 static bool moduleDeclaresPrefix(const llvm::Module &M, llvm::StringRef prefix) {
     for (const llvm::Function &F : M) {
         if (F.isDeclaration() && F.getName().starts_with(prefix)) {
@@ -2689,7 +2786,13 @@ static bool runOptimizationPasses(llvm::Module &M,
     llvm::CGSCCAnalysisManager CGAM;
     llvm::ModuleAnalysisManager MAM;
 
-    llvm::PassBuilder PB(&TM);
+    /* Let a quitting VM stop the pipeline early: skipping the optional passes
+     * leaves valid IR, which checkCompileOutcome() then discards. */
+    llvm::PassInstrumentationCallbacks PIC;
+    PIC.registerShouldRunOptionalPassCallback(
+        [](llvm::StringRef, llvm::Any) { return !compileAborted(); });
+
+    llvm::PassBuilder PB(&TM, llvm::PipelineTuningOptions(), std::nullopt, &PIC);
     FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
@@ -2967,7 +3070,9 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
         return result;
     }
 
+    std::string llvmError; /* outlives ctx, whose handler writes to it */
     auto ctx = std::make_unique<llvm::LLVMContext>();
+    ctx->setDiagnosticHandler(std::make_unique<CompileDiagnosticHandler>(llvmError));
     std::unique_ptr<llvm::Module> M;
 
     if (isBitcode) {
@@ -3249,6 +3354,9 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
         result.error_msg = std::move(errMsg);
         return result;
     }
+    if (!checkCompileOutcome(unitName, llvmError, result)) {
+        return result;
+    }
 
     if (env.verify_each) {
         std::string verStr;
@@ -3273,6 +3381,9 @@ static CompiledObjectResult compilePayloadToObject(const std::string &srcBytes,
             return result;
         }
         codegenPM.run(*M);
+    }
+    if (!checkCompileOutcome(unitName, llvmError, result)) {
+        return result;
     }
 
     if (objVec.empty()) {
@@ -3654,42 +3765,44 @@ static void *asyncWorkerThreadMain(void * /*arg*/) {
     (void)pthread_sigmask(SIG_BLOCK, &mask, nullptr);
 
     asyncWorkerLoop();
+    g_async_worker_alive.store(false, std::memory_order_release);
     return nullptr;
 }
 
-static void shutdownAsyncWorker(bool permanent) {
-    if (permanent) {
-        g_async_exiting.store(true, std::memory_order_release);
+/* With g_async_mutex held: make the worker leave its loop after the current job. */
+static void requestAsyncWorkerStop() {
+    g_async_shutdown = true;
+    g_async_queue.clear();
+    for (AsyncJobRecord &job : g_async_jobs) {
+        if (job.status == AsyncJobStatus::COMPILING) {
+            job.cancel_requested = true;
+            job.polled_cancelled = true;
+            job.sema_index = 0;
+        } else if (job.status != AsyncJobStatus::FREE) {
+            resetAsyncJobSlot(job, /*bumpGen=*/true);
+        }
     }
+}
+
+/* Module unload: the code of the worker is about to be unmapped, so wait for it
+ * without a limit. The abort flag keeps that short. */
+static void shutdownAsyncWorker() {
     bool haveWorker = false;
     pthread_t workerToJoin{};
     {
         std::lock_guard<std::mutex> lk(g_async_mutex);
-        g_async_shutdown = true;
-        g_async_queue.clear();
-        for (AsyncJobRecord &job : g_async_jobs) {
-            if (job.status == AsyncJobStatus::COMPILING) {
-                job.cancel_requested = true;
-                job.polled_cancelled = true;
-                job.sema_index = 0;
-            } else if (job.status != AsyncJobStatus::FREE) {
-                resetAsyncJobSlot(job, /*bumpGen=*/true);
-            }
-        }
+        g_async_abort.store(true, std::memory_order_release);
+        requestAsyncWorkerStop();
         if (g_async_worker_started) {
             workerToJoin = g_async_worker;
-            haveWorker = true;
+            haveWorker = g_async_worker_pid == getpid();
             g_async_worker_started = false;
         }
     }
     g_async_cv.notify_all();
 
     if (haveWorker) {
-        if (!pthread_equal(pthread_self(), workerToJoin)) {
-            (void)pthread_join(workerToJoin, nullptr);
-        } else {
-            (void)pthread_detach(workerToJoin);
-        }
+        (void)pthread_join(workerToJoin, nullptr);
     }
 
     {
@@ -3698,7 +3811,68 @@ static void shutdownAsyncWorker(bool permanent) {
         for (AsyncJobRecord &job : g_async_jobs) {
             resetAsyncJobSlot(job, /*bumpGen=*/true);
         }
-        g_async_shutdown = permanent;
+        g_async_shutdown = false;
+        g_async_abort.store(false, std::memory_order_release);
+    }
+}
+
+/* Process exit: stop every compilation, waiting at most g_exit_wait_ms. Answers
+ * true when no LLVM code runs any more, so that static destructors may run.
+ * May be called from a signal handler of the VM (SIGTERM, SIGSEGV), on any
+ * thread, even one that was interrupted inside LLVM or inside this plugin:
+ * hence the polling instead of blocking on a mutex or a condition variable. */
+static bool stopCompilationForExit() noexcept {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point deadline =
+        Clock::now() + std::chrono::milliseconds(g_exit_wait_ms);
+    auto waitUntil = [&](auto &&condition) {
+        while (!condition()) {
+            if (Clock::now() >= deadline) {
+                return false;
+            }
+            usleep(1000);
+        }
+        return true;
+    };
+
+    g_async_exiting.store(true, std::memory_order_seq_cst);
+
+    if (g_in_primitive.load(std::memory_order_seq_cst)) {
+        if (pthread_equal(pthread_self(), g_primitive_thread)) {
+            return false; /* this very thread was interrupted in the plugin */
+        }
+        if (!waitUntil([] { return !g_in_primitive.load(std::memory_order_seq_cst); })) {
+            return false;
+        }
+    }
+
+    if (!g_async_worker_started || g_async_worker_pid != getpid()) {
+        return true;
+    }
+    if (pthread_equal(pthread_self(), g_async_worker)) {
+        return false; /* the compiler thread itself crashed */
+    }
+    if (!waitUntil([] { return g_async_mutex.try_lock(); })) {
+        return false;
+    }
+    requestAsyncWorkerStop();
+    g_async_mutex.unlock();
+    g_async_cv.notify_all();
+
+    if (!waitUntil([] { return !g_async_worker_alive.load(std::memory_order_acquire); })) {
+        return false;
+    }
+    /* Only the end of the thread is left (its thread_local destructors). */
+    (void)pthread_join(g_async_worker, nullptr);
+    g_async_worker_started = false;
+    return true;
+}
+
+static void registerVMExitHook(bool install) {
+    auto fn = reinterpret_cast<RegisterExitHookFn>(
+        dlsym(RTLD_DEFAULT, install ? "ioRegisterExitHook" : "ioUnregisterExitHook"));
+    if (fn) {
+        (void)fn(orcVMExitHook);
     }
 }
 
@@ -3821,6 +3995,16 @@ initialiseModule(void) {
         g_vm_abi_version = negotiatedAbi;
         g_layout = layout;
         g_async_exiting.store(false, std::memory_order_release);
+
+        g_exit_wait_ms = kDefaultExitWaitMs;
+        if (const char *waitEnv = std::getenv("PHARO_LLVM_ORC_EXIT_WAIT_MS")) {
+            char *endPtr = nullptr;
+            long ms = std::strtol(waitEnv, &endPtr, 10);
+            if (endPtr != waitEnv && *endPtr == '\0' && ms >= 0L) {
+                g_exit_wait_ms = std::min(ms, kMaxExitWaitMs);
+            }
+        }
+        registerVMExitHook(true);
 
         g_preserve_most_cold_helpers = false;
         if (auto *pmFlag = reinterpret_cast<const uint32_t *>(
@@ -3953,7 +4137,8 @@ ORC_EXPORT(sqInt)
 shutdownModule(void) {
     try {
         /* Join background compiler thread first before touching g_units / g_jit. */
-        shutdownAsyncWorker(false);
+        shutdownAsyncWorker();
+        registerVMExitHook(false);
 
         if (g_vm_iface) {
             if (g_vm_abi_version >= LLVMIR_ORC_ABI_VERSION_V3 && g_vm_iface->unregister_all_primitives) {
@@ -5061,9 +5246,12 @@ primitiveCompileAsync(void) {
                     return failWith(PrimErrGenericFailure,
                                     std::string("pthread_attr_setstacksize failed: ") + std::strerror(stackRc));
                 }
+                g_async_worker_pid = getpid();
+                g_async_worker_alive.store(true, std::memory_order_release);
                 int createRc = pthread_create(&g_async_worker, &attr, asyncWorkerThreadMain, nullptr);
                 pthread_attr_destroy(&attr);
                 if (createRc != 0) {
+                    g_async_worker_alive.store(false, std::memory_order_release);
                     return failWith(PrimErrNoMemory,
                                     std::string("pthread_create failed: ") + std::strerror(createRc));
                 }
@@ -5691,7 +5879,9 @@ static CompiledObjectResult compilePrimitivePayloadToObject(const std::string &s
         return result;
     }
 
+    std::string llvmError; /* outlives ctx, whose handler writes to it */
     auto ctx = std::make_unique<llvm::LLVMContext>();
+    ctx->setDiagnosticHandler(std::make_unique<CompileDiagnosticHandler>(llvmError));
     llvm::SMDiagnostic diag;
     std::unique_ptr<llvm::Module> M = llvm::parseAssemblyString(
         llvm::StringRef(srcBytes.data(), srcBytes.size()), diag, *ctx);
@@ -5830,6 +6020,9 @@ static CompiledObjectResult compilePrimitivePayloadToObject(const std::string &s
         result.error_msg = std::move(errMsg);
         return result;
     }
+    if (!checkCompileOutcome(unitName, llvmError, result)) {
+        return result;
+    }
 
     llvm::SmallVector<char, 0> objVec;
     {
@@ -5842,6 +6035,9 @@ static CompiledObjectResult compilePrimitivePayloadToObject(const std::string &s
             return result;
         }
         codegenPM.run(*M);
+    }
+    if (!checkCompileOutcome(unitName, llvmError, result)) {
+        return result;
     }
     if (objVec.empty()) {
         result.error_code = PrimErrGenericFailure;
@@ -6187,7 +6383,9 @@ static CompiledObjectResult compileGenericDispatcherPayloadToObject(const std::s
         return result;
     }
 
+    std::string llvmError; /* outlives ctx, whose handler writes to it */
     auto ctx = std::make_unique<llvm::LLVMContext>();
+    ctx->setDiagnosticHandler(std::make_unique<CompileDiagnosticHandler>(llvmError));
     llvm::SMDiagnostic diag;
     std::unique_ptr<llvm::Module> M = llvm::parseAssemblyString(
         llvm::StringRef(srcBytes.data(), srcBytes.size()), diag, *ctx);
@@ -6342,6 +6540,9 @@ static CompiledObjectResult compileGenericDispatcherPayloadToObject(const std::s
         result.error_msg = std::move(errMsg);
         return result;
     }
+    if (!checkCompileOutcome(unitName, llvmError, result)) {
+        return result;
+    }
 
     llvm::SmallVector<char, 0> objVec;
     {
@@ -6354,6 +6555,9 @@ static CompiledObjectResult compileGenericDispatcherPayloadToObject(const std::s
             return result;
         }
         codegenPM.run(*M);
+    }
+    if (!checkCompileOutcome(unitName, llvmError, result)) {
+        return result;
     }
     if (objVec.empty()) {
         result.error_code = PrimErrGenericFailure;

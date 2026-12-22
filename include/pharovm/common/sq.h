@@ -188,6 +188,11 @@ extern VM_EXPORT sqInt sendWheelEvents;
 
 sqInt ioExit(void);
 sqInt ioExitWithErrorCode(int);
+/* Hooks run by ioPrepareExit(), hence by ioExitWithErrorCode(), before exit(); see utils.c */
+int ioPrepareExit(void);
+typedef int (*VMExitHook)(void);
+VM_EXPORT int ioRegisterExitHook(VMExitHook hook);
+VM_EXPORT int ioUnregisterExitHook(VMExitHook hook);
 sqInt crashInThisOrAnotherThread(sqInt flags);
 sqInt ioSeconds(void);
 sqInt ioSecondsNow(void);

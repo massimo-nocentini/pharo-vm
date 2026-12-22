@@ -5,6 +5,7 @@
 #ifndef _WIN32
 #include <libgen.h>
 #include <sys/param.h>
+#include <unistd.h>
 #else
 #include <windows.h>
 /* Maximum length of file name */
@@ -355,10 +356,77 @@ getPluginPaths(){
 	return (char**) pluginPaths;
 }
 
+/* Exit hooks.
+ *
+ * exit() runs the static destructors of all the loaded libraries while the other
+ * threads of the process are still running. A plugin with a thread that uses such
+ * state has to stop it before exit() is called: an atexit() handler is too late,
+ * as the statics that a library creates lazily are destroyed before it runs.
+ *
+ * A hook answers non-zero once it is safe to run static destructors, or 0 when
+ * its threads could not be stopped. It must not wait without a limit, and it may
+ * run in a signal handler and on any thread. It is registered and unregistered
+ * (before its code is unloaded) on the VM thread.
+ */
+#define MAX_EXIT_HOOKS 8
+
+static VMExitHook volatile exitHooks[MAX_EXIT_HOOKS];
+static int runningExitHooks = 0;
+
+EXPORT(int)
+ioRegisterExitHook(VMExitHook hook)
+{
+	int i, freeIndex = -1;
+
+	for (i = MAX_EXIT_HOOKS - 1; i >= 0; i--) {
+		if (exitHooks[i] == hook) return 1;
+		if (exitHooks[i] == NULL) freeIndex = i;
+	}
+	if (hook == NULL || freeIndex < 0) return 0;
+	exitHooks[freeIndex] = hook;
+	return 1;
+}
+
+EXPORT(int)
+ioUnregisterExitHook(VMExitHook hook)
+{
+	int i;
+
+	for (i = 0; i < MAX_EXIT_HOOKS; i++) {
+		if (hook != NULL && exitHooks[i] == hook) {
+			exitHooks[i] = NULL;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* Run the exit hooks; non-zero when exit() may be called. When it answers 0 some
+ * thread still uses state that exit() would destroy, or the hooks are already
+ * running, below this signal handler or on another thread: leave with _exit().
+ */
+int
+ioPrepareExit(void)
+{
+	int i, safe = 1;
+
+	if (__sync_lock_test_and_set(&runningExitHooks, 1)) return 0;
+
+	for (i = 0; i < MAX_EXIT_HOOKS; i++) {
+		VMExitHook hook = exitHooks[i];
+		if (hook != NULL && !hook()) safe = 0;
+	}
+	return safe;
+}
+
 sqInt
 ioExitWithErrorCode(int errorCode)
 {
-    exit(errorCode);
+	if (!ioPrepareExit()) {
+		fflush(NULL);
+		_exit(errorCode);
+	}
+	exit(errorCode);
 }
 
 /* New filename converting function; used by the interpreterProxy function
