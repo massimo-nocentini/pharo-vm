@@ -1497,6 +1497,11 @@ jobs:
           bash scripts/run-stress-runtime.sh \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$img"
+          # Again with a small code arena, which is flushed many times in each case
+          bash scripts/run-stress-runtime.sh \
+            --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
+            --image "$img" \
+            --env LLVMIR_JIT_ARENA_KB=1024
           bash scripts/compile-aot-profile.sh \
             --vm "$RUNNER_TEMP/vm-llvmir/pharo" \
             --image "$img" \

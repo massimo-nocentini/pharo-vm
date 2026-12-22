@@ -2,7 +2,7 @@
 # run-stress-runtime.sh - Zero-Python, Pharo-native adversarial runtime hardening
 #                         stress suite driver (`LLVMRuntimeStressSuite` in `llvm.st`).
 #
-# Emits all 9 adversarial runtime stress `.st` snippets (`s1`..`s9`) via
+# Emits all 12 adversarial runtime stress `.st` snippets (`s1`..`s12`) via
 # `LLVMRuntimeStressSuite`, executes each selected case in an isolated disposable
 # copy of `--image` under timeout (never mutating original `.image`/`.changes`
 # files), verifies exact `STRESS_OK:PASS_S*` sentinel outputs via
@@ -119,7 +119,8 @@ Options:
   --case <substr>               Filter case names by substring (repeatable)
   --only <substr>               Alias for --case (repeatable; comma-separated supported)
   --filter <substr>             Alias for --case (repeatable; comma-separated supported)
-  --env <KEY=VAL>               Extra per-case environment variable override (repeatable)
+  --env <KEY=VAL>               Extra per-case environment variable override (repeatable), such as
+                                LLVMIR_JIT_ARENA_KB=1024 for a small JIT code arena, flushed often
   --host-vm <path>              Host Pharo VM used to load llvm.st driver (default: --vm)
   --host-image <path>           Host Pharo .image used to load llvm.st driver (default: --image)
   --llvm-st <dir>               llvm.st repository root containing src/BaselineOfLLVM (env: LLVMIR_LLVM_ST_DIR / LLVM_ST_DIR)

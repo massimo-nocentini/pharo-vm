@@ -158,6 +158,7 @@ Implemented directly on top of Pass 1 inside native x86-64 `StackVM` behind the 
 | Pharo 15 `0 tinyBenchmarks` (M bc/s, med / range) | 857 (852–857) | 1,168 (1,168–1,168) | **2,457** (2,230–2,570) | **2.87×** (**1.15× Cogit**) | 2,143 (2,141–2,302) |
 | Pharo 15 `0 tinyBenchmarks` (M sends/s, med / range) | 49.3 (48.0–49.3) | 66.0 (65.7–66.2) | **181.6** (165.1–181.6) | **3.69×** (84% Cogit) | 216.6 (216.3–229.8) |
 
+- **Code arena limit for tests (`LLVMIR_JIT_ARENA_KB=<n>`)**: uses only the first `<n>` KB of the 16 MB code arena (at least 32), so that it fills and is flushed often. The value can only lower the limit; anything else is reported on stderr and ignored. A method whose code cannot fit is not compiled. A flush keeps the `methodCache` entries that hold Pass 3 code, and in a build with `DEBUGVM=1` it asserts that no entry and no AOT slot points into the arena. `scripts/run-stress-runtime.sh --env LLVMIR_JIT_ARENA_KB=1024` runs the stress cases this way, and an exported variable reaches the VMs of `scripts/run-diff-fuzz.sh`.
 - **Zero-LLVM Runtime Compile Latency** (`LLVMIR_JIT_STATS=1`):
   - `0 tinyBenchmarks`: `1,401` methods compiled, **median `12.6 µs/method`** (mean `15.1 µs`, p95 `30.0 µs`).
   - Full Pharo 13 7,500-test workload: `20,229` methods compiled across `48` full arena flushes, **median `14.9 µs/method`** (mean `18.7 µs`, p95 `44.8 µs`).

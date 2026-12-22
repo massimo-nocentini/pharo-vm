@@ -141,6 +141,7 @@ extern void llvmir_jit_mega_send_2(void);
  * W^X Slab Arena & Metadata Tables (demand-paged: untouched pages use 0 RSS)
  * ========================================================================= */
 #define LLVMIR_JIT_CODE_BYTES   (16U * 1024U * 1024U)
+#define LLVMIR_JIT_MIN_CODE_BYTES (32U * 1024U)
 #define LLVMIR_JIT_DATA_BYTES   (8U  * 1024U * 1024U)
 #define LLVMIR_JIT_MAX_METHODS  16384U
 #define LLVMIR_JIT_MHASH_SIZE   32768U
@@ -248,6 +249,9 @@ static uint8_t        g_jit_pending_pic_overflow = 0;
 static uint32_t       g_jit_pic_evict_rr = 0;
 
 static uint8_t  *g_jit_code_base = NULL;
+/* Bytes of the code arena that are used before it is flushed: LLVMIR_JIT_CODE_BYTES, or less when a
+ * test sets LLVMIR_JIT_ARENA_KB to provoke flushes (see llvmir_jit_read_arena_limit). */
+static uint32_t  g_jit_code_limit = LLVMIR_JIT_CODE_BYTES;
 static uint8_t  *g_jit_code_rw = NULL;
 static ptrdiff_t g_jit_rw_delta = 0;
 static uint8_t  *g_jit_data_base = NULL;
@@ -1164,6 +1168,9 @@ llvmir_extract_prim_index(Oop callee_m, sqIntptr_t pf)
 {
     if (pf > 0 && pf <= MaxQuickPrimitiveIndex) return (uint32_t)pf;
     if (!OOP_IS_PTR(callee_m)) return 0U;
+    /* A method dictionary may hold any object (it gets #run:with:in:, primitiveInvokeObjectAsMethod).
+     * Such an object has no method header: its fields must not be read as one. */
+    if ((((*(uint32_t *)(uintptr_t)callee_m) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK) < SPUR_FMT_FIRST_METHOD) return 0U;
     uint64_t hd = *(uint64_t *)((char *)(uintptr_t)callee_m + 8);
     if (!(hd & SPUR_METHOD_HAS_PRIM_FLAG)) return 0U;
     uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
@@ -1811,6 +1818,26 @@ llvmir_a64_in_adrp_range(const uint8_t *code_base, const uint8_t *data_base)
 }
 #endif
 
+/* LLVMIR_JIT_ARENA_KB=<n>, for tests: flush the code arena after n KB of machine code instead of
+ * 16 MB, so that short programs run through many flushes. It can only lower the limit. The value is
+ * raised to 32 KB when it is smaller; methods whose code does not fit are not compiled. The mapping
+ * keeps its full size. A value that is not a positive number is ignored with a warning. */
+static void
+llvmir_jit_read_arena_limit(void)
+{
+    const char *env = getenv("LLVMIR_JIT_ARENA_KB");
+    if (!env || !env[0]) return;
+    char *end = NULL;
+    unsigned long kb = strtoul(env, &end, 10);
+    if (*end != '\0' || env[0] == '-' || kb == 0UL) {
+        fprintf(stderr, "[LLVM-IR Pass 2 JIT] WARNING: ignoring LLVMIR_JIT_ARENA_KB='%s' (expected a number of KB)\n", env);
+        return;
+    }
+    if (kb >= LLVMIR_JIT_CODE_BYTES / 1024U) return;
+    uint32_t bytes = (uint32_t)kb * 1024U;
+    g_jit_code_limit = (bytes < LLVMIR_JIT_MIN_CODE_BYTES) ? LLVMIR_JIT_MIN_CODE_BYTES : bytes;
+}
+
 static void
 llvmir_jit_init_arena(void)
 {
@@ -1980,6 +2007,7 @@ llvmir_jit_init_arena(void)
 
     if (!g_jit_stats_registered) {
         g_jit_stats_registered = 1;
+        llvmir_jit_read_arena_limit();
         const char *env = getenv("LLVMIR_JIT_STATS");
         if (env && (env[0] == '1' || env[0] == '2')) {
             if (env[0] == '2') g_jit_prof_enabled = 1;
@@ -2139,6 +2167,59 @@ llvmir_jit_pack_arg_tags(const char *sp, uint32_t nargs)
     return (uint64_t)a0 | ((uint64_t)a1 << 32);
 }
 
+/* Does `p` point into the code arena? Such an address is only valid until the next flush. */
+static inline int
+llvmir_jit_in_code_arena(const void *p)
+{
+    return g_jit_code_base != NULL
+        && (uintptr_t)p >= (uintptr_t)g_jit_code_base
+        && (uintptr_t)p < (uintptr_t)g_jit_code_base + (uintptr_t)LLVMIR_JIT_CODE_BYTES;
+}
+
+#ifdef LLVM_IR_AOT
+/* w[13] of a methodCache entry says that the method has AOT code in the slot it names: AOT callers
+ * and llvmir_rt_arith_mixed call that directly. e[7], for the callers from Pass 1, is the entry of
+ * the same slot until the method is compiled by Pass 2, and then its code in the arena. The flush of
+ * the arena puts the entry of the slot back, with a new tier-up count, and answers 1.
+ * It answers 0 when there is no such slot: the caller must clear e[7]. */
+static inline int
+llvmir_jit_restore_aot_mc_entry(sqIntptr_t *e)
+{
+    uint32_t *w = (uint32_t *)e;
+    if ((w[13] & LLVMIR_AOT_W13_FLAG) == 0U) return 0;
+    uint32_t aidx = w[13] & LLVMIR_AOT_W13_IDX_MASK;
+    if (aidx >= g_aot_count) return 0;
+    const LLVMIRAotSlot *as = LLVMIR_AOT_SLOT(aidx);
+    if ((as->state != LLVMIR_AOT_SLOT_STATIC && as->state != LLVMIR_AOT_SLOT_LIVE)
+        || as->e.jit_e0 == NULL) return 0;
+    if ((const void *)e[7] != as->e.jit_e0) {
+        e[7] = (sqIntptr_t)as->e.jit_e0;
+        w[13] = LLVMIR_AOT_W13_FLAG | (LLVMIR_AOT_TIERUP_COUNT << LLVMIR_AOT_W13_CNT_SHIFT) | aidx;
+    }
+    return 1;
+}
+#endif
+
+#if defined(DEBUGVM) && DEBUGVM
+/* After a flush no table that survives it may hold an address in the code arena. The ReturnMap,
+ * g_jit_mtbl, the megamorphic cache and the method table have just been cleared, the PICs are only
+ * reachable from them and from arena code; what is left is the methodCache and the AOT slots. */
+static void
+llvmir_jit_assert_no_arena_refs(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        assert(!llvmir_jit_in_code_arena((const void *)GIV(methodCache)[i + 7]));
+    }
+#ifdef LLVM_IR_AOT
+    for (uint32_t i = 0U; i < g_aot_count; i++) {
+        assert(!llvmir_jit_in_code_arena(LLVMIR_AOT_SLOT(i)->e.jit_e0));
+        assert(!llvmir_jit_in_code_arena(LLVMIR_AOT_SLOT(i)->e.aot_fn));
+    }
+#endif
+}
+#endif
+
 static void
 llvmir_jit_flush_all_impl(int bump_aot_epoch)
 {
@@ -2187,8 +2268,8 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     llvmir_jit_ns_seen_clear();
     for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
     /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache).
-     * When !bump_aot_epoch (arena exhaustion / GC flush), preserve static AOT entries
-     * (bit31 set in w[13] -> e[7] points to static llvmir_aot_e0_*, not the JIT arena!). */
+     * When !bump_aot_epoch (arena exhaustion / GC flush), keep the entries of
+     * methods with AOT code (bit31 set in w[13]), which then hold the llvmir_aot_e0_* of the slot. */
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheSelector] != 0
             && GIV(methodCache)[i + MethodCacheMethod] != 0) {
@@ -2196,21 +2277,15 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
         }
         if (GIV(methodCache)[i + 7]) {
 #ifdef LLVM_IR_AOT
-            uint32_t w13 = ((uint32_t *)&GIV(methodCache)[i])[13];
-            if (!bump_aot_epoch && (w13 & LLVMIR_AOT_W13_FLAG) != 0U) {
-                uint32_t aidx = w13 & LLVMIR_AOT_W13_IDX_MASK;
-                if (aidx < g_aot_count) {
-                    uint32_t st_s = LLVMIR_AOT_SLOT(aidx)->state;
-                    if (st_s == LLVMIR_AOT_SLOT_STATIC || st_s == LLVMIR_AOT_SLOT_LIVE) {
-                        continue;
-                    }
-                }
-            }
+            if (!bump_aot_epoch && llvmir_jit_restore_aot_mc_entry(&GIV(methodCache)[i])) continue;
 #endif
             GIV(methodCache)[i + 7] = 0;
             ((uint32_t *)&GIV(methodCache)[i])[13] = (uint32_t)LLVMIR_JIT_THRESHOLD;
         }
     }
+#if defined(DEBUGVM) && DEBUGVM
+    llvmir_jit_assert_no_arena_refs();
+#endif
 }
 
 static void
@@ -4516,13 +4591,13 @@ llvmir_jit_compile_method(Oop m)
     uint32_t est_data = (uint32_t)num_pics * (sizeof(LLVMIRPic) + sizeof(LLVMIRJitPicMeta))
                       + u32_alloc_bytes
                       + (uint32_t)num_pcs * sizeof(LLVMIRJitPcEntry) + 256U;
+    if (code_aligned > g_jit_code_limit || est_data > LLVMIR_JIT_DATA_BYTES) {
+        g_jit_stat_declined++; return NULL; /* never fits: do not flush for it */
+    }
     if (g_jit_num_methods >= LLVMIR_JIT_MAX_METHODS
-        || g_jit_code_used + code_aligned > LLVMIR_JIT_CODE_BYTES
+        || g_jit_code_used + code_aligned > g_jit_code_limit
         || g_jit_data_used + est_data > LLVMIR_JIT_DATA_BYTES) {
         llvmir_jit_flush_all_impl(0);
-        if (code_aligned > LLVMIR_JIT_CODE_BYTES || est_data > LLVMIR_JIT_DATA_BYTES) {
-            g_jit_stat_declined++; return NULL;
-        }
     }
 
     /* Allocate RW data pool structures (u32_pool LAST so unused slack is reclaimed cleanly!) */
@@ -4840,6 +4915,8 @@ llvmir_rt_jit_compile(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_
         llvmir_p2_telemetry_snapshot_method(jm);
 #endif
         if (arg_mc_entry && arg_mc_entry[MethodCacheMethod] == (sqInt)arg_method) {
+            /* An AOT entry that has counted down to here keeps its flag and slot in w[13], for the AOT
+             * callers; a flush replaces this address (llvmir_jit_restore_aot_mc_entry). */
             arg_mc_entry[7] = (sqIntptr_t)jm->code;
         }
         st->jitOutEntry = jm->code;
@@ -5006,8 +5083,7 @@ llvmir_jit_try_osr(LLVMIRHotState *st, int allow_compile)
         uint32_t mt_ix = (uint32_t)(((uint64_t)m >> 4) & LLVMIR_JIT_MTBL_MASK);
         if (g_jit_mtbl[mt_ix].method == m) {
             uintptr_t raw = (uintptr_t)g_jit_mtbl[mt_ix].code & ~(uintptr_t)3U;
-            if (raw >= (uintptr_t)g_jit_code_base
-                && raw < (uintptr_t)g_jit_code_base + (uintptr_t)LLVMIR_JIT_CODE_BYTES) {
+            if (llvmir_jit_in_code_arena((void *)raw)) {
                 st->jitOutEntry = (void *)raw;
                 g_jit_stat_osr_entries++;
                 LLVMIRJitMethod *jm_fast = llvmir_jit_find_method(m);
@@ -5621,7 +5697,8 @@ llvmir_rt_jit_pic_miss(LLVMIRHotState *st, char *arg_caller_ip, char *arg_sp, ch
              * hardware call/ret RSB + monomorphic inline PICs (avoiding the
              * tierup_stub + pcMap-bsearch trampoline on every tiny call).
              * If Pass 2 JIT declines the method, keep Pass 3 AOT active! */
-            void *aot_e0 = (((int32_t *)w)[13] < -1) ? (void *)mc_hit[7] : NULL;
+            void *aot_e0 = (((int32_t *)w)[13] < -1 && !llvmir_jit_in_code_arena((void *)mc_hit[7]))
+                         ? (void *)mc_hit[7] : NULL;
             if (aot_e0 && ((w[13] & LLVMIR_AOT_W13_CNT_MASK) != 0U)) {
                 LLVMIRJitMethod *jm_up = llvmir_jit_compile_method(callee_m);
                 if (g_jit_stat_flushes != flush_gen) llvmir_sync_hot_state(st);

@@ -166,6 +166,7 @@ typedef struct LLVMIRAotEntry {
 /* Hybrid w[13] bit layout: bit31=AOT flag, bits[24..30]=7-bit countdown,
  * bits[0..23]=24-bit aidx field (usable indices 0..65535 for 256x256 chunk table). */
 #define LLVMIR_AOT_W13_FLAG          0x80000000U
+#define LLVMIR_AOT_TIERUP_COUNT      32U          /* calls of an AOT method before Pass 2 compiles it */
 #define LLVMIR_AOT_W13_CNT_SHIFT     24U
 #define LLVMIR_AOT_W13_CNT_MASK      0x7F000000U
 #define LLVMIR_AOT_W13_IDX_MASK      0x00FFFFFFU

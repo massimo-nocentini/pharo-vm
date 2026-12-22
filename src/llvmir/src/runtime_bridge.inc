@@ -2896,7 +2896,7 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
                     w[13] = LLVMIR_AOT_W13_FLAG | ((uint32_t)aidx & LLVMIR_AOT_W13_IDX_MASK);
                     if (jhints & LLVMIR_JIT_HINT_NEVER) g_jit_stat_hint_never++;
                 } else {
-                    uint32_t aot_cnt = (jhints & LLVMIR_JIT_HINT_EAGER) ? 1U : 32U;
+                    uint32_t aot_cnt = (jhints & LLVMIR_JIT_HINT_EAGER) ? 1U : LLVMIR_AOT_TIERUP_COUNT;
                     /* bit31=1, bits[24..30]=7-bit tier-up countdown, bits[0..23]=24-bit aidx */
                     w[13] = LLVMIR_AOT_W13_FLAG | (aot_cnt << LLVMIR_AOT_W13_CNT_SHIFT)
                           | ((uint32_t)aidx & LLVMIR_AOT_W13_IDX_MASK);
@@ -3600,6 +3600,9 @@ fallback_send: {
                     }
                     char *new_fp = sp1 + 32;
                     llvmir_sync_hot_state_fast(st);
+#ifdef LLVM_IR_JIT
+                    st->jitOutEntry = NULL;
+#endif
                     int64_t ares = fn(st, sp2, new_fp, callee_m, 0);
                     if (ares != 7) {
                         st->out_ip     = arg_ip + 1;
@@ -3609,7 +3612,13 @@ fallback_send: {
                         st->out_tos    = (Oop)ares;
                         return 1;
                     }
-                    /* Bailout: callee wrote its out_* state; let Pass 1 continue! */
+                    /* Bailout: callee wrote its out_* state. If it left an entry into JIT code
+                     * (llvmir_rt_aot_tierup_jit, or an operation of its own that resumes in State 1
+                     * and has moved its result from the stack to out_tos), continue there: State 1
+                     * passes out_tos, which State 0 code ignores. Otherwise let Pass 1 continue! */
+#ifdef LLVM_IR_JIT
+                    if (st->jitOutEntry) return 3;
+#endif
                     return 0;
                 }
             }
