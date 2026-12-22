@@ -87,6 +87,28 @@ crashReportWatchdogExpired(int sig)
 	_exit(128 + SIGABRT);
 }
 
+/* The name of a signal, as strsignal() gives it. strsignal() translates the name and
+ * allocates: when the signal interrupted the allocator it deadlocks, and it did so
+ * before doReport() had armed its watchdog. */
+static char *
+signalName(int sig)
+{
+	switch (sig) {
+	case SIGSEGV: return "Segmentation fault";
+	case SIGBUS:  return "Bus error";
+	case SIGILL:  return "Illegal instruction";
+	case SIGFPE:  return "Floating point exception";
+	case SIGTRAP: return "Trace/breakpoint trap";
+	case SIGQUIT: return "Quit";
+	case SIGSYS:  return "Bad system call";
+	case SIGALRM: return "Alarm clock";
+	case SIGABRT: return "Aborted";
+	case SIGHUP:  return "Hangup";
+	case SIGTERM: return "Terminated";
+	default:      return "Unknown signal";
+	}
+}
+
 void doReport(char* fault, ucontext_t *uap){
 	static volatile sig_atomic_t reporting = 0;
 	struct sigaction prevAlarm, watchdog;
@@ -157,9 +179,7 @@ void sigusr1(int sig, siginfo_t *info, ucontext_t *uap)
 
 void sigsegv(int sig, siginfo_t *info, ucontext_t *uap)
 {
-	char *fault = strsignal(sig);
-
-	doReport(fault, uap);
+	doReport(signalName(sig), uap);
 
 	ioExitWithErrorCode(-1);
 }
@@ -171,14 +191,13 @@ void terminateHandler(int sig, siginfo_t *info, ucontext_t *uap)
 	char *fault;
 
 	/* First of all: when the signal interrupted a plugin that may hold the lock of
-	 * the allocator, everything below (even strsignal(), which translates) can
-	 * deadlock. The hooks answer 0 then. */
+	 * the allocator, everything below can deadlock. The hooks answer 0 then. */
 	if(!ioPrepareExit()) {
 		fflush(NULL);
 		_exit(exit_code);
 	}
 
-	fault = strsignal(sig);
+	fault = signalName(sig);
 
 	logWarn("VM terminated with signal %s", fault);
 
