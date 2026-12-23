@@ -7188,7 +7188,11 @@ llvmir_simd_prim_m23_transform_point(void)
             }
         }
     }
-    g_simd_orig_m23_transform_point();
+    if (g_simd_orig_m23_transform_point != NULL) {
+        g_simd_orig_m23_transform_point();
+        return;
+    }
+    GIV(primFailCode) = PrimErrGenericFailure;
 }
 
 static void
@@ -7213,34 +7217,46 @@ llvmir_simd_prim_m23_transform_rect(void)
             uint8_t sns = *(const uint8_t *)((const char *)(uintptr_t)src_o + 7U);
             uint8_t dns = *(const uint8_t *)((const char *)(uintptr_t)dst_o + 7U);
             if (sns == 2U && dns == 2U
-                && (sh & SPUR_CLASS_INDEX_MASK) == (dh & SPUR_CLASS_INDEX_MASK)
-                && (dh & SPUR_IMMUTABLE_BIT) == 0U
-                && (usqInt)GIV(freeStart) + 48ULL <= (usqInt)GIV(scavengeThreshold)) {
-                double ox = 0.0, oy = 0.0, cx = 0.0, cy = 0.0;
-                if (llvmir_m23_load_point(src_s[0], pci, &ox, &oy)
-                    && llvmir_m23_load_point(src_s[1], pci, &cx, &cy)) {
-                    double mm[4];
-                    llvmir_simd_m23_transform_rect(mm, m, ox, oy, cx, cy);
-                    double r0 = __builtin_round(mm[0]);
-                    double r1 = __builtin_round(mm[1]);
-                    double r2 = __builtin_round(mm[2]);
-                    double r3 = __builtin_round(mm[3]);
-                    if (llvmir_m23_okay_int(r0) && llvmir_m23_okay_int(r1)
-                        && llvmir_m23_okay_int(r2) && llvmir_m23_okay_int(r3)) {
-                        Oop p_orig = llvmir_m23_alloc_eden_point(phdr, (int64_t)r0, (int64_t)r1);
-                        Oop p_corn = llvmir_m23_alloc_eden_point(phdr, (int64_t)r2, (int64_t)r3);
-                        storePointerofObjectwithValue(0, (sqInt)dst_o, (sqInt)p_orig);
-                        storePointerofObjectwithValue(1, (sqInt)dst_o, (sqInt)p_corn);
-                        char *nsp = sp + 16;
-                        *(Oop *)nsp = dst_o;
-                        GIV(stackPointer) = nsp;
-                        return;
+                && (sh & SPUR_CLASS_INDEX_MASK) == (dh & SPUR_CLASS_INDEX_MASK)) {
+                if ((dh & SPUR_IMMUTABLE_BIT) != 0U) {
+                    if (g_simd_orig_m23_transform_rect != NULL) {
+                        g_simd_orig_m23_transform_rect();
+                    } else {
+                        GIV(primFailCode) = PrimErrNoModification;
+                    }
+                    return;
+                }
+                if ((usqInt)GIV(freeStart) + 48ULL <= (usqInt)GIV(scavengeThreshold)) {
+                    double ox = 0.0, oy = 0.0, cx = 0.0, cy = 0.0;
+                    if (llvmir_m23_load_point(src_s[0], pci, &ox, &oy)
+                        && llvmir_m23_load_point(src_s[1], pci, &cx, &cy)) {
+                        double mm[4];
+                        llvmir_simd_m23_transform_rect(mm, m, ox, oy, cx, cy);
+                        double r0 = __builtin_round(mm[0]);
+                        double r1 = __builtin_round(mm[1]);
+                        double r2 = __builtin_round(mm[2]);
+                        double r3 = __builtin_round(mm[3]);
+                        if (llvmir_m23_okay_int(r0) && llvmir_m23_okay_int(r1)
+                            && llvmir_m23_okay_int(r2) && llvmir_m23_okay_int(r3)) {
+                            Oop p_orig = llvmir_m23_alloc_eden_point(phdr, (int64_t)r0, (int64_t)r1);
+                            Oop p_corn = llvmir_m23_alloc_eden_point(phdr, (int64_t)r2, (int64_t)r3);
+                            storePointerofObjectwithValue(0, (sqInt)dst_o, (sqInt)p_orig);
+                            storePointerofObjectwithValue(1, (sqInt)dst_o, (sqInt)p_corn);
+                            char *nsp = sp + 16;
+                            *(Oop *)nsp = dst_o;
+                            GIV(stackPointer) = nsp;
+                            return;
+                        }
                     }
                 }
             }
         }
     }
-    g_simd_orig_m23_transform_rect();
+    if (g_simd_orig_m23_transform_rect != NULL) {
+        g_simd_orig_m23_transform_rect();
+        return;
+    }
+    GIV(primFailCode) = PrimErrGenericFailure;
 }
 
 static void
@@ -7254,9 +7270,17 @@ llvmir_simd_prim_m23_compose(void)
         Oop m1_o = *(const Oop *)(sp + 16);
         float *m1 = NULL, *m2 = NULL, *m3 = NULL;
         int m3_immut = 0;
-        if (llvmir_m23_load_matrix(m3_o, &m3, &m3_immut) && !m3_immut
+        if (llvmir_m23_load_matrix(m3_o, &m3, &m3_immut)
             && llvmir_m23_load_matrix(m2_o, &m2, NULL)
             && llvmir_m23_load_matrix(m1_o, &m1, NULL)) {
+            if (m3_immut) {
+                if (g_simd_orig_m23_compose != NULL) {
+                    g_simd_orig_m23_compose();
+                } else {
+                    GIV(primFailCode) = PrimErrNoModification;
+                }
+                return;
+            }
             llvmir_simd_m23_compose(m3, m1, m2);
             char *nsp = sp + 16;
             *(Oop *)nsp = m3_o;
@@ -7264,7 +7288,11 @@ llvmir_simd_prim_m23_compose(void)
             return;
         }
     }
-    g_simd_orig_m23_compose();
+    if (g_simd_orig_m23_compose != NULL) {
+        g_simd_orig_m23_compose();
+        return;
+    }
+    GIV(primFailCode) = PrimErrGenericFailure;
 }
 
 static void
@@ -7281,7 +7309,11 @@ llvmir_simd_prim_m23_is_identity(void)
             return;
         }
     }
-    g_simd_orig_m23_is_identity();
+    if (g_simd_orig_m23_is_identity != NULL) {
+        g_simd_orig_m23_is_identity();
+        return;
+    }
+    GIV(primFailCode) = PrimErrGenericFailure;
 }
 
 static void
@@ -7297,7 +7329,11 @@ llvmir_simd_prim_m23_is_pure_trans(void)
             return;
         }
     }
-    g_simd_orig_m23_is_pure_trans();
+    if (g_simd_orig_m23_is_pure_trans != NULL) {
+        g_simd_orig_m23_is_pure_trans();
+        return;
+    }
+    GIV(primFailCode) = PrimErrGenericFailure;
 }
 
 /* LargeIntegers Stage 3 helpers */
@@ -8116,8 +8152,37 @@ static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
         }
         return orig;
     }
-    if (orig == NULL || mod_len <= 0 || fn_len <= 0) {
+    if (mod_len <= 0 || fn_len <= 0) {
         return orig;
+    }
+    /* Stage 3 Matrix2x3Plugin primitives resolve even when FEATURE_PLUGIN_MATRIX2X3=OFF
+     * (orig == NULL on native builds): fast paths execute the Stage 3 SIMD kernels directly
+     * and fall back to orig when present or primFailCode when absent. */
+    if (mod_len == 15 && memcmp(mod_p, "Matrix2x3Plugin", 15) == 0) {
+        if (fn_len == 23 && memcmp(fn_p, "primitiveTransformPoint", 23) == 0) {
+            g_simd_orig_m23_transform_point = orig;
+            return llvmir_simd_prim_m23_transform_point;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveTransformRectInto", 26) == 0) {
+            g_simd_orig_m23_transform_rect = orig;
+            return llvmir_simd_prim_m23_transform_rect;
+        }
+        if (fn_len == 22 && memcmp(fn_p, "primitiveComposeMatrix", 22) == 0) {
+            g_simd_orig_m23_compose = orig;
+            return llvmir_simd_prim_m23_compose;
+        }
+        if (fn_len == 19 && memcmp(fn_p, "primitiveIsIdentity", 19) == 0) {
+            g_simd_orig_m23_is_identity = orig;
+            return llvmir_simd_prim_m23_is_identity;
+        }
+        if (fn_len == 26 && memcmp(fn_p, "primitiveIsPureTranslation", 26) == 0) {
+            g_simd_orig_m23_is_pure_trans = orig;
+            return llvmir_simd_prim_m23_is_pure_trans;
+        }
+        return orig;
+    }
+    if (orig == NULL) {
+        return NULL;
     }
     if (mod_len == 19 && memcmp(mod_p, "MiscPrimitivePlugin", 19) == 0) {
         if (fn_len == 29 && memcmp(fn_p, "primitiveIndexOfAsciiInString", 29) == 0) {
@@ -8185,29 +8250,6 @@ static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
         if (fn_len == 17 && memcmp(fn_p, "primitiveCopyBits", 17) == 0) {
             g_simd_orig_bitblt_copy_bits = orig;
             return llvmir_simd_prim_bitblt_copy_bits;
-        }
-        return orig;
-    }
-    if (mod_len == 15 && memcmp(mod_p, "Matrix2x3Plugin", 15) == 0) {
-        if (fn_len == 23 && memcmp(fn_p, "primitiveTransformPoint", 23) == 0) {
-            g_simd_orig_m23_transform_point = orig;
-            return llvmir_simd_prim_m23_transform_point;
-        }
-        if (fn_len == 26 && memcmp(fn_p, "primitiveTransformRectInto", 26) == 0) {
-            g_simd_orig_m23_transform_rect = orig;
-            return llvmir_simd_prim_m23_transform_rect;
-        }
-        if (fn_len == 22 && memcmp(fn_p, "primitiveComposeMatrix", 22) == 0) {
-            g_simd_orig_m23_compose = orig;
-            return llvmir_simd_prim_m23_compose;
-        }
-        if (fn_len == 19 && memcmp(fn_p, "primitiveIsIdentity", 19) == 0) {
-            g_simd_orig_m23_is_identity = orig;
-            return llvmir_simd_prim_m23_is_identity;
-        }
-        if (fn_len == 26 && memcmp(fn_p, "primitiveIsPureTranslation", 26) == 0) {
-            g_simd_orig_m23_is_pure_trans = orig;
-            return llvmir_simd_prim_m23_is_pure_trans;
         }
         return orig;
     }
