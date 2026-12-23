@@ -1096,6 +1096,8 @@ BitBltSimulation >> copyBits [
 	"This function is exported for the Balloon engine"
 	<export: true>
 	<inline: false>
+	"answered by rule 32, also when there is nothing to do"
+	bitCount := 0.
 	self clipRange.
 	(bbW <= 0 or: [bbH <= 0]) ifTrue:
 		["zero width or height; noop"

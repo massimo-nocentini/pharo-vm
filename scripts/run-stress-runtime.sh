@@ -2,7 +2,7 @@
 # run-stress-runtime.sh - Zero-Python, Pharo-native adversarial runtime hardening
 #                         stress suite driver (`LLVMRuntimeStressSuite` in `llvm.st`).
 #
-# Emits all 12 adversarial runtime stress `.st` snippets (`s1`..`s12`) via
+# Emits all 13 adversarial runtime stress `.st` snippets (`s1`..`s13`) via
 # `LLVMRuntimeStressSuite`, executes each selected case in an isolated disposable
 # copy of `--image` under timeout (never mutating original `.image`/`.changes`
 # files), verifies exact `STRESS_OK:PASS_S*` sentinel outputs via

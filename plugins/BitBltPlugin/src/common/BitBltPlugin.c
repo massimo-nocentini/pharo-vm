@@ -1235,6 +1235,9 @@ clipRange(void)
 EXPORT(sqInt)
 copyBits(void)
 {
+
+	/* answered by rule 32, also when there is nothing to do */
+	bitCount = 0;
 	clipRange();
 	if ((bbW <= 0)
 	 || (bbH <= 0)) {
