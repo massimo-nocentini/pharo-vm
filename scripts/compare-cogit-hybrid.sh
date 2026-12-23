@@ -576,7 +576,8 @@ export TMPDIR="$WORK/tmp"
 export LLVMIR_COMPILER_CACHE_DIR="$WORK/cache/llvm-st"
 # What a caller's environment may set would change some of the VMs only
 for _var in $(env | sed -n 's/^\(PHARO_LLVM_ORC[A-Z_]*\)=.*/\1/p') \
-  LLVMIR_AOT_STATS LLVMIR_JIT_STATS LLVMIR_AOT_PIN LLVMIR_PERF_MAP; do unset "$_var"; done
+  LLVMIR_AOT_STATS LLVMIR_JIT_STATS LLVMIR_AOT_PIN LLVMIR_PERF_MAP \
+  LLVMIR_JIT_ARENA_KB; do unset "$_var"; done
 
 # ---------------------------------------------------------------- the builds
 
