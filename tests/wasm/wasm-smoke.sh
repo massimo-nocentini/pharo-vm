@@ -324,6 +324,8 @@ on the host: written by Pharo' s4
     # on, SimdCSVPlugin when it turns FEATURE_PLUGIN_SIMDCSV on,
     # PCRE2Plugin when it turns FEATURE_PLUGIN_PCRE2 on,
     # SQLitePlugin when it turns FEATURE_PLUGIN_SQLITE on,
+    # MonocypherPlugin when it turns FEATURE_PLUGIN_MONOCYPHER on,
+    # Utf8ProcPlugin when it turns FEATURE_PLUGIN_UTF8PROC on,
     # Matrix2x3Plugin when it turns FEATURE_PLUGIN_MATRIX2X3 on,
     # BMPReadWriterPlugin when it turns FEATURE_PLUGIN_BMPREADWRITER on,
     # ZipPlugin when it turns FEATURE_PLUGIN_ZIP on,
@@ -362,6 +364,12 @@ on the host: written by Pharo' s4
 	modules=$((modules + 1))
     fi
     if grep -Eiq '^FEATURE_PLUGIN_SQLITE:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
+	modules=$((modules + 1))
+    fi
+    if grep -Eiq '^FEATURE_PLUGIN_MONOCYPHER:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
+	modules=$((modules + 1))
+    fi
+    if grep -Eiq '^FEATURE_PLUGIN_UTF8PROC:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then
 	modules=$((modules + 1))
     fi
     if grep -Eiq '^FEATURE_PLUGIN_MATRIX2X3:BOOL=(ON|TRUE|YES|Y|1)$' "$WASM_DIR/cmake/CMakeCache.txt" 2>/dev/null; then

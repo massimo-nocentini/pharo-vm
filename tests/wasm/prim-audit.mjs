@@ -40,6 +40,8 @@
 //     FEATURE_PLUGIN_MD5 on, AsyncJobsPlugin when it turns
 //     FEATURE_ASYNC_JOBS on, ZstdPlugin when it turns FEATURE_PLUGIN_ZSTD
 //     on, TreeSitterPlugin when it turns FEATURE_PLUGIN_TREESITTER on,
+//     MonocypherPlugin when it turns FEATURE_PLUGIN_MONOCYPHER on,
+//     Utf8ProcPlugin when it turns FEATURE_PLUGIN_UTF8PROC on,
 //     CallbackKitTestPlugin when it turns
 //     FEATURE_PLUGIN_CALLBACKKIT_TEST on, and CairoPlugin
 //     when it turns FEATURE_PLUGIN_CAIRO on and its PHARO_CAIRO_PLUGIN_BUILT
@@ -473,6 +475,12 @@ function audit(js, srcdir, prims) {
     // (the TreeSitterPlugin: tree-sitter 0.27.3 and bundled grammars; lane 94)
     if (/^FEATURE_PLUGIN_TREESITTER:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('TreeSitterPlugin');
+    // (the MonocypherPlugin: Monocypher 4.0.3)
+    if (/^FEATURE_PLUGIN_MONOCYPHER:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('MonocypherPlugin');
+    // (the Utf8ProcPlugin: utf8proc 2.12.0)
+    if (/^FEATURE_PLUGIN_UTF8PROC:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
+        expected.add('Utf8ProcPlugin');
     // (the CallbackKitTestPlugin: the callback kit's test vehicle, every operation refused on wasm)
     if (/^FEATURE_PLUGIN_CALLBACKKIT_TEST:BOOL=(ON|TRUE|YES|Y|1)$/mi.test(cacheText))
         expected.add('CallbackKitTestPlugin');
