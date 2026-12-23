@@ -116,7 +116,7 @@ function wrongFonts(p, fonts) {
     const cls = p.fonts[which];
     if (freetype ? cls !== 'FreeTypeFont' : !cls || cls === 'FreeTypeFont') wrong.push(which + ' ' + cls);
   }
-  // (an image with a fonts.st family set — NotoSansFonts ('Noto Sans' + 'Noto Sans Mono') in the batteries image, or GoogleSans / GoogleSansFonts — keeps it; the others have the stock fonts)
+  // (an image with a fonts.st family set — ModernBluecurveFonts ('Luxi Sans' + 'Noto Sans Mono') in the batteries image, or NotoSansFonts / GoogleSans / GoogleSansFonts — keeps it; the others have the stock fonts)
   const sets = p.fonts.sets || [];
   const activeSet = ('inUse' in p.fonts) ? p.fonts.inUse
     : (sets.includes('NotoSansFonts') ? 'NotoSansFonts'
@@ -128,12 +128,17 @@ function wrongFonts(p, fonts) {
     GoogleSansFlexFonts: ['Google Sans Flex', 'Google Sans Code'],
     NotoSansFonts: ['Noto Sans', 'Noto Sans Mono'],
     NotoFonts: ['Noto Sans', 'Noto Sans Mono'],
+    ModernBluecurveFonts: ['Luxi Sans', 'Noto Sans Mono'],
+    LuxiSansFonts: ['Luxi Sans', 'Luxi Mono'],
+    LuxiFonts: ['Luxi Sans', 'Luxi Mono'],
   };
   const expected = familyBySet[activeSet] || null;
   const expectedUi = expected ? expected[0] : 'Source Sans Pro';
   if (freetype && p.fonts.family !== expectedUi) wrong.push('family ' + p.fonts.family);
   if (freetype && expected && p.fonts.codeFamily !== expected[1]) wrong.push('code family ' + p.fonts.codeFamily);
-  if (p.glyphs !== freetype) wrong.push('glyphs for \u03bb\u2026 ' + p.glyphs);
+  // (Luxi has no \u03bb)
+  if (freetype && p.latinGlyphs !== true) wrong.push('glyphs for \u00e9\u2026 ' + p.latinGlyphs);
+  if (p.glyphs !== (freetype && !/^Luxi/.test(expectedUi))) wrong.push('glyphs for \u03bb\u2026 ' + p.glyphs);
   return wrong.length ? `not the ${fonts} fonts of the build: ${wrong.join(', ')}` : '';
 }
 // The fonts that a preparation sets up, as world.js names them
