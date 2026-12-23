@@ -270,6 +270,18 @@ static LLVMIRJitMethod    g_jit_methods[LLVMIR_JIT_MAX_METHODS];
 static int32_t            g_jit_mhash[LLVMIR_JIT_MHASH_SIZE];
 static Oop                g_jit_declined_blk[256];
 
+static inline LLVMIRJitPicMeta *
+llvmir_jit_find_pic_meta(LLVMIRJitMethod *caller_jm, LLVMIRPic *pic)
+{
+    if (!caller_jm || !caller_jm->valid || !caller_jm->pics || !caller_jm->pic_meta || !pic) {
+        return NULL;
+    }
+    if (pic >= caller_jm->pics && pic < caller_jm->pics + caller_jm->num_pics) {
+        return &caller_jm->pic_meta[(uint32_t)(pic - caller_jm->pics)];
+    }
+    return NULL;
+}
+
 #ifdef LLVM_IR_AOT
 /* =========================================================================
  * Pass 2 Persistent GC-Safe Hotness & Monomorphic PIC Telemetry Side Table
@@ -894,18 +906,6 @@ llvmir_p2_get_pic_profile(uintptr_t method_oop, LLVMIRPicSiteProfile *out,
     }
 
     return 0U;
-}
-
-static inline LLVMIRJitPicMeta *
-llvmir_jit_find_pic_meta(LLVMIRJitMethod *caller_jm, LLVMIRPic *pic)
-{
-    if (!caller_jm || !caller_jm->valid || !caller_jm->pics || !caller_jm->pic_meta || !pic) {
-        return NULL;
-    }
-    if (pic >= caller_jm->pics && pic < caller_jm->pics + caller_jm->num_pics) {
-        return &caller_jm->pic_meta[(uint32_t)(pic - caller_jm->pics)];
-    }
-    return NULL;
 }
 
 static void
