@@ -51,7 +51,7 @@ One line per failure and error, then
 ending in FAILED instead of ok when anything went wrong; exit status 0 for ok, 1 otherwise.  Nothing is saved
 (--no-source keeps the .changes as it is)."
 
-| environment out lineEnd line problems mode classes suites optional run passed skipped failed errors ok |
+| environment out lineEnd line problems mode classes suites optional run passed skipped failed errors ok holdUI uiDone |
 environment := OSEnvironment current.
 out := Stdio stdout.
 lineEnd := OSPlatform current lineEnding.
@@ -61,6 +61,16 @@ mode := (environment at: 'BATTERIES_SMOKE' ifAbsent: [ '' ]) trimBoth ifEmpty: [
 (#( 'basic' 'native' ) includes: mode) ifFalse: [
 	line value: 'Batteries smoke: BATTERIES_SMOKE is ' , mode , ', not basic or native'.
 	Smalltalk exitFailure ].
+
+"The UI process waits, between two of its cycles, until the end: the checks and the tests change the theme, and lay out and
+ draw the open windows, as it does, and the two of them would break each other's paragraphs and font caches (an error in the UI
+ process ends the image).  Not UIManager default defer:, which runs the block at once, in this process, in an image without a UI."
+holdUI := [ | held |
+	held := Semaphore new.
+	uiDone := Semaphore new.
+	uiDone in: [ :done | MorphicRenderLoop new defer: [ held signal. done wait ] ].
+	(held waitTimeoutSeconds: 60) ifTrue: [ problems add: 'the UI process did not stop between two cycles in 60 s' ] ].
+holdUI value.
 
 [
 "1. a class or two of every project, the fork's RTree and Roassal"
@@ -387,7 +397,13 @@ suites do: [ :packageName |
 			suite := TestSuite named: packageName.
 			(classes select: [ :each | (each inheritsFrom: TestCase) and: [ each isAbstract not ] ])
 				do: [ :each | suite addTests: each buildSuite tests ].
-			ms := Time millisecondsToRun: [ result := suite run ].
+			ms := Time millisecondsToRun: [
+				packageName = 'CMark-Calypso-Tests'
+					ifFalse: [ result := suite run ]
+					ifTrue: [ "its tests run in the UI process, and wait for it"
+						uiDone signal.
+						result := suite run.
+						holdUI value ] ].
 			line value: 'Batteries smoke: ' , packageName , ' run ' , result runCount printString , ' passed '
 				, result passedCount printString , ' skipped ' , result skippedCount printString , ' failed '
 				, result failureCount printString , ' errors ' , result errorCount printString , ' ('
@@ -410,6 +426,7 @@ suites do: [ :packageName |
 	on: Error
 	do: [ :error | problems add: 'error in smoke.st ' , error class name , ': ' , (error messageText ifNil: [ '' ]) asString ].
 
+uiDone signal.
 problems do: [ :each | line value: 'Batteries smoke: ' , each ].
 ok := problems isEmpty.
 line value: 'Batteries smoke ' , mode , ' classes ' , classes size printString , ' tests ' , run printString , ' passed '
