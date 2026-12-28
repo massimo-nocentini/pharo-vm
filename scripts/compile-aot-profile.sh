@@ -1728,8 +1728,8 @@ SMALLTALK_MIN_CANON
       -o "$p2_hdr" >/dev/null
     [ -s "$p2_hdr" ] || { echo "ERROR: Pass 2 extract-stencils produced empty header for ${p2_arch}" >&2; exit 1; }
     if [ "$p2_full_canon" -eq 1 ]; then
-      if ! grep -Eq "ST_(X86_64|AARCH64)_COUNT = 562" "$p2_hdr"; then
-        echo "ERROR: Pass 2 header for ${p2_arch} missing expected 562 stencils" >&2
+      if ! grep -Eq "ST_(X86_64|AARCH64)_COUNT = 579" "$p2_hdr"; then
+        echo "ERROR: Pass 2 header for ${p2_arch} missing expected 579 stencils" >&2
         exit 1
       fi
       if [ "$p2_arch" = "x86_64" ] && ! grep -Eq "0x[0-9a-f]*[1-9a-f][0-9a-f]*U," "$p2_hdr"; then
