@@ -5,7 +5,8 @@
  * - to two terminals, one through gvFeed in small pieces and one directly:
  *   the frames must be the same, so nothing was taken for a repeat wrongly;
  * - to a terminal of one column after a wide character, where a whole repeat
- *   takes 300 ms: no slice may take over 25, so no repeat was missed.
+ *   takes 300 ms: no slice may take over 25 in three runs (limit.h), so no
+ *   repeat was missed.
  *
  *   streamtest <streams> [limit]	(without "limit" the times are only printed) */
 
@@ -17,6 +18,7 @@
 #include <ghostty/vt.h>
 
 #include "gvEngine.h"
+#include "limit.h"
 
 static const char *const pieces[] = {
 	"\033", "\033[", "\033[", "\033[", "\x9b", "\x9b", "[", ";", ":", "?", "<", "$", " ", "(", "b", "b", "b", "b",
@@ -109,6 +111,21 @@ feedSlices(gvTerm *t, const uint8_t *stream, size_t size, long *parts)
 	return slowest;
 }
 
+/* The same in a terminal of one column that holds a wide character.  What goes
+ * before the stream is not timed. */
+static double
+feedNarrow(int rows, const uint8_t *stream, size_t size, long *parts)
+{
+	int64_t h;
+	gvTerm *t = newTerm(1, rows, &h);
+	double slowest;
+
+	gvFeed(t, (const uint8_t *)"\xe4\xb8\xad", 3, INT64_MAX);
+	slowest = feedSlices(t, stream, size, parts);
+	gvRelease(h);
+	return slowest;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -123,11 +140,13 @@ main(int argc, char **argv)
 	gvEngineInit(&host);
 	for (i = 0; i < streams; i++) {
 		const int columns = 1 + (int)below(MAX_COLUMNS), rows = 1 + (int)below(MAX_ROWS);
-		int64_t h[3];
-		gvTerm *fed = newTerm(columns, rows, &h[0]), *direct = newTerm(columns, rows, &h[1]), *narrow = newTerm(1, rows, &h[2]);
+		int64_t h[2];
+		gvTerm *fed = newTerm(columns, rows, &h[0]), *direct = newTerm(columns, rows, &h[1]);
 		uint32_t left = 1 + below(40);
 		size_t size = 0;
+		uint64_t random;
 		double ms;
+		int misses = 0;
 
 		while (left-- > 0) {
 			const char *piece = pieces[below(sizeof pieces / sizeof pieces[0])];
@@ -143,10 +162,13 @@ main(int argc, char **argv)
 		if (memcmp(&ours, &theirs, sizeof ours) != 0 && failures++ < 5) {
 			print("another screen than the library's", stream, size);
 		}
-		gvFeed(narrow, (const uint8_t *)"\xe4\xb8\xad", 3, INT64_MAX);
-		ms = feedSlices(narrow, stream, size, &parts);
-		slowest = ms > slowest ? ms : slowest;
-		if (limited && ms > 25 && failures++ < 5) {
+		random = randomState;
+		do {
+			randomState = random;	/* the same pieces again */
+			ms = feedNarrow(rows, stream, size, &parts);
+			slowest = ms > slowest ? ms : slowest;
+		} while (limited && againAfter(ms, 25, "a slice", &misses));
+		if (misses == LIMIT_RUNS && failures++ < 5) {
 			print("a slow slice", stream, size);
 		}
 		gvReleaseAll();

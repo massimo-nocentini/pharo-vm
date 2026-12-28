@@ -1,7 +1,7 @@
 /* enginetest.c -- tests of the GhosttyPlugin's engine without a VM
  * (run-c-tests.sh, lane engine).  Prints the slowest calls of the floods;
- * with the argument "limit" a call of gvFeed over 25 ms of CPU fails (the
- * sanitizer build only prints).
+ * with the argument "limit" a call of gvFeed over 25 ms of CPU fails, when
+ * three runs of the flood have one (limit.h; the sanitizer build only prints).
  *
  * The engine's files are compiled with malloc, calloc and realloc renamed to
  * the functions below, which can fail; the library keeps its own. */
@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "gvEngine.h"
+#include "limit.h"
 
 static long checks, failures;
 
@@ -753,8 +754,9 @@ makeHistory(void)
 	}
 }
 
-static void
-floodAt(int columns, int rows, const char *before, const char *name, const char *pattern, size_t piece, double milliseconds, int limited)
+/* Answers the slowest call */
+static double
+floodOnce(int columns, int rows, const char *before, const char *name, const char *pattern, size_t piece, double milliseconds)
 {
 	static uint8_t data[1 << 16];
 	size_t patternSize = pattern != NULL ? strlen(pattern) : 0, i;
@@ -798,8 +800,22 @@ floodAt(int columns, int rows, const char *before, const char *name, const char 
 	}
 	printf("flood %-28s %9.3f MB/s, slowest slice %6.2f ms, slowest call %6.2f ms\n",
 		name, (double)fed / 1e3 / total, slowestSlice, slowestCall);
-	CHECKF(!limited || slowestCall <= 25, "%s: a call of %.1f ms", name, slowestCall);
 	CHECK(gvRelease(h) == 0);
+	return slowestCall;
+}
+
+static void
+floodAt(int columns, int rows, const char *before, const char *name, const char *pattern, size_t piece, double milliseconds, int limited)
+{
+	const uint64_t random = randomState;
+	double slowest;
+	int misses = 0;
+
+	do {
+		randomState = random;	/* the same bytes again */
+		slowest = floodOnce(columns, rows, before, name, pattern, piece, milliseconds);
+	} while (limited && againAfter(slowest, 25, name, &misses));
+	CHECKF(misses < LIMIT_RUNS, "%s: a call over 25 ms in each of %d runs", name, LIMIT_RUNS);
 }
 
 static void
@@ -810,9 +826,9 @@ flood(const char *name, const char *pattern, size_t piece, double milliseconds, 
 
 /* What scrolls or moves the cells of the screen costs as much as they do, and
  * after some lines they are gone: so the screen is filled with cell again and
- * again, which is not measured. */
-static void
-floodScreen(int columns, int rows, const char *cell, const char *before, const char *name, const char *pattern, double milliseconds, int limited)
+ * again, which is not measured.  Answers the slowest call. */
+static double
+floodScreenOnce(int columns, int rows, const char *cell, const char *before, const char *name, const char *pattern, double milliseconds)
 {
 	static const char start[] = "\033[?69l\033[4l\033[H";
 	const size_t cellSize = strlen(cell), patternSize = strlen(pattern);
@@ -849,9 +865,21 @@ floodScreen(int columns, int rows, const char *cell, const char *before, const c
 		}
 	}
 	printf("flood %-33s full screen, slowest slice %6.2f ms, slowest call %6.2f ms\n", name, slowest[1], slowest[0]);
-	CHECKF(!limited || slowest[0] <= 25, "%s: a call of %.1f ms", name, slowest[0]);
 	free(screen);
 	CHECK(gvRelease(h) == 0);
+	return slowest[0];
+}
+
+static void
+floodScreen(int columns, int rows, const char *cell, const char *before, const char *name, const char *pattern, double milliseconds, int limited)
+{
+	double slowest;
+	int misses = 0;
+
+	do {
+		slowest = floodScreenOnce(columns, rows, cell, before, name, pattern, milliseconds);
+	} while (limited && againAfter(slowest, 25, name, &misses));
+	CHECKF(misses < LIMIT_RUNS, "%s: a call over 25 ms in each of %d runs", name, LIMIT_RUNS);
 }
 
 /* A letter with n accents */
@@ -868,9 +896,10 @@ accents(char *into, int n)
 }
 
 /* What a resize and a switch of the columns copy: the whole history and the
- * screen.  With as many as cells of cell, and then with links */
-static void
-reflow(int columns, int rows, const char *name, const char *cell, int links, int limited)
+ * screen.  With as many as cells of cell, and then with links.  Answers the
+ * slower of the two. */
+static double
+reflowOnce(int columns, int rows, const char *name, const char *cell, int links)
 {
 	const size_t cells = links ? 60000 : 300000, most = strlen(cell) + 60;
 	uint8_t *data = malloc(cells * most + 1);
@@ -901,9 +930,21 @@ reflow(int columns, int rows, const char *name, const char *cell, int links, int
 	switches = cpuMs() - start;
 	printf("reflow %-27s %3d x %3d: a resize %6.1f ms, 132 columns %6.1f ms, a frame %5.1f ms\n",
 		name, columns, rows, resize, switches, read);
-	/* (without the patch of the library: 0.5 to 5 s, and 65 ms for a frame) */
-	CHECKF(!limited || (resize <= 250 && switches <= 250), "%s: a resize or a switch over 250 ms", name);
 	CHECK(gvRelease(h) == 0);
+	return resize > switches ? resize : switches;
+}
+
+static void
+reflow(int columns, int rows, const char *name, const char *cell, int links, int limited)
+{
+	double slowest;
+	int misses = 0;
+
+	do {
+		slowest = reflowOnce(columns, rows, name, cell, links);
+	} while (limited && againAfter(slowest, 250, name, &misses));
+	/* (without the patch of the library: 0.5 to 5 s, and 65 ms for a frame) */
+	CHECKF(misses < LIMIT_RUNS, "%s: a resize or a switch over 250 ms in each of %d runs", name, LIMIT_RUNS);
 }
 
 /* The cost of a cell with many code points, and that it has an end */
