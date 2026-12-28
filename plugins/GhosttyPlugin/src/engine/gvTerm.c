@@ -29,6 +29,13 @@
 #define POSITION_MAX 16777216.0		/* 2^24 pixels: exact in a float, and an int in the library */
 #define UTF8_MOUSE_MAX 2015		/* the last cell that the mouse format of mode 1005 can say */
 
+/* What the painter, which does not see these headers, reads in the cells */
+_Static_assert(GV_ATTR_BOLD == GHOSTTY_STYLE_FLAG_BOLD && GV_ATTR_ITALIC == GHOSTTY_STYLE_FLAG_ITALIC
+	&& GV_ATTR_STRIKE == GHOSTTY_STYLE_FLAG_STRIKETHROUGH && GV_ATTR_OVERLINE == GHOSTTY_STYLE_FLAG_OVERLINE,
+	"GV_ATTR_*: the bits of GhosttyStyleFlags");
+_Static_assert(GV_ATTR_UNDERLINE == GHOSTTY_STYLE_UNDERLINE_MASK, "GV_ATTR_UNDERLINE");
+_Static_assert(GHOSTTY_CELL_WIDE_WIDE == GV_WIDE, "GV_WIDE");
+
 struct gvTerm {
 	GhosttyTerminal terminal;	/* the first: tests/streamtest.c */
 	GhosttyRenderState state;
@@ -866,4 +873,10 @@ gvTermScrollToBottom(gvTerm *t)
 	GhosttyTerminalScrollViewport s = { .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM };
 
 	return ghostty_terminal_scroll_viewport(t->terminal, s);
+}
+
+GV_API int
+gvColumns(uint32_t codePoint)
+{
+	return ghostty_unicode_codepoint_width(codePoint);
 }

@@ -2,8 +2,9 @@
 # run-c-tests.sh - C-level tests of the GhosttyPlugin (docs/Ghostty.md).
 #
 #   sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vt LIBRARY --vt-include DIR
-#       [--vm-build DIR] [--zig PATH] [--build DIR] [--only LIST]
-#       [--fuzz-seconds N] [--glue-rounds N]
+#       [--vm-build DIR] [--cairo LIBRARY] [--cairo-include DIR] [--font NAME]
+#       [--zig PATH] [--build DIR] [--only LIST] [--fuzz-seconds N]
+#       [--glue-rounds N]
 #
 # Lanes, each with -Wall -Wextra -Werror for the plugin's files:
 #
@@ -17,6 +18,13 @@
 #                engine, again without a VM and at -O2 (a pump over 25 ms of
 #                CPU fails), then under ASan and UBSan; at the end no child, no
 #                descriptor and no memory may be left
+#   paint        tests/painttest.c: random pictures, and what a terminal shows
+#                after random output, with the stand-in for cairo of
+#                tests/fakecairo.c and with a real one; at -O2, where a row over
+#                25 ms of CPU fails (100 with glyphs that cairo has not drawn
+#                before; the figures are printed), then under ASan and UBSan.
+#                With --cairo-include also the plugin's declarations of cairo
+#                against cairo.h
 #   glue         tests/gluetest.c: the primitives against the stand-in for the
 #                VM of tests/fakevm.c, under ASan and UBSan
 #   fuzz         tests/fuzz_engine.c, libFuzzer with ASan (needs clang)
@@ -35,6 +43,11 @@
 #   --vt LIBRARY    libghostty-vt.a; default: that of the --vm-build tree
 #   --vt-include DIR  its headers (the directory of ghostty/vt.h); same default
 #   --vm-build DIR  a built VM tree with -DFEATURE_PLUGIN_GHOSTTY=ON
+#   --cairo LIBRARY  the real cairo of the lane paint (1.16 or later), which finds
+#                   the libraries it needs next to itself; default: that of the
+#                   --vm-build tree, if it has one, else the lane does without
+#   --cairo-include DIR  the directory of its cairo.h
+#   --font NAME     a monospaced font with accents; default: DejaVu Sans Mono
 #   --zig PATH      a zig, for its C compiler and its macOS headers
 #   --build DIR     where to build; default: a temporary directory, removed
 #   --only LIST     comma-separated lanes; default: all that can run here
@@ -49,7 +62,8 @@ set -e
 plugin=$(cd "$(dirname "$0")/.." && pwd)
 repository=$(cd "$plugin/../.." && pwd)
 vt= include= vmbuild= zig= build= only= seconds=30 rounds=20000
-all="engine pty glue fuzz symbols licences cross-macos"
+cairo= cairoinclude= font="DejaVu Sans Mono"
+all="engine pty paint glue fuzz symbols licences cross-macos"
 
 usage() {
     echo "run-c-tests: $1" >&2
@@ -62,6 +76,9 @@ while test $# -gt 0; do
     --vt) vt=$2 ;;
     --vt-include) include=$2 ;;
     --vm-build) vmbuild=$2 ;;
+    --cairo) cairo=$2 ;;
+    --cairo-include) cairoinclude=$2 ;;
+    --font) font=$2 ;;
     --zig) zig=$2 ;;
     --build) build=$2 ;;
     --only) only=$2 ;;
@@ -80,6 +97,11 @@ if test -n "$vmbuild"; then
 fi
 test -f "$vt" || usage "no library '$vt' (--vt or --vm-build)"
 test -f "$include/ghostty/vt.h" || usage "no headers in '$include' (--vt-include or --vm-build)"
+if test -z "$cairo" -a -n "$vmbuild"; then
+    cairo=$(find "$vmbuild/build" -name libcairo.so.2 -o -name libcairo.2.dylib | head -1)
+fi
+test -z "$cairo" -o -f "$cairo" || usage "no cairo '$cairo' (--cairo)"
+test -z "$cairoinclude" -o -f "$cairoinclude/cairo.h" || usage "no cairo.h in '$cairoinclude' (--cairo-include)"
 if test -z "$CC"; then
     if command -v clang > /dev/null; then CC=clang; else CC=cc; fi
 fi
@@ -170,11 +192,39 @@ lane_pty() {
     done
 }
 
+lane_paint() {
+    if test -n "$cairoinclude"; then
+        compile "$CC" "$build/paint-prototypes" "$strict -DGV_CAIRO_H -isystem $cairoinclude -I$plugin/include/common" \
+            "$plugin/src/engine/gvCairo.c" "$plugin/src/engine/gvPaint.c" || return 1
+        echo "paint: the declarations are those of $cairoinclude/cairo.h"
+    fi
+    if test -n "$cairo"; then
+        cairo=$(cd "$(dirname "$cairo")" && pwd)/$(basename "$cairo")
+        export LD_LIBRARY_PATH="$(dirname "$cairo")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        # (a fontconfig that is not the system's does not know where that has its configuration)
+        if test -z "$FONTCONFIG_FILE" -a -f /etc/fonts/fonts.conf; then export FONTCONFIG_FILE=/etc/fonts/fonts.conf; fi
+    else
+        echo "paint: no --cairo, so only the stand-in is tried"
+    fi
+    # fontconfig loses some 1.5 KB once, when it reads its configuration
+    mkdir -p "$build"
+    echo "leak:libfontconfig" > "$build/lsan-paint"
+    for variant in plain sanitized; do
+        d=$build/paint-$variant
+        if test $variant = plain; then flags=-O2 argument=limit; else flags=$sanitize argument=; fi
+        engine_objects "$d" "$flags $failing_memory" &&
+        compile "$CC" "$d" "$strict $flags -I$plugin/include/common" "$plugin/tests/painttest.c" "$plugin/tests/fakecairo.c" &&
+        $CC $flags "$d"/*.o "$vt" -lm -ldl -o "$d/painttest" &&
+        echo "paint, $variant" &&
+        LSAN_OPTIONS="suppressions=$build/lsan-paint:print_suppressions=0" "$d/painttest" "$font" "$cairo" $argument || return 1
+    done
+}
+
 lane_glue() {
     d=$build/glue
     engine_objects "$d" "$sanitize" &&
     compile "$CC" "$d" "$strict $sanitize $(vm_flags $host)" "$plugin/src/common/GhosttyPlugin.c" \
-        "$plugin/tests/gluetest.c" "$plugin/tests/fakevm.c" "$plugin/tests/pollhost.c" &&
+        "$plugin/tests/gluetest.c" "$plugin/tests/fakevm.c" "$plugin/tests/pollhost.c" "$plugin/tests/fakecairo.c" &&
     $CC $sanitize "$d"/*.o "$vt" -lm -o "$d/gluetest" &&
     "$d/gluetest" "$rounds"
 }

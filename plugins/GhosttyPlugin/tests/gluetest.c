@@ -16,12 +16,14 @@
 #include "pharovm/common/aio.h"
 #include "gvEngine.h"
 #include "pollhost.h"
+#include "fakecairo.h"
 
 #define PRIMITIVES(P) \
 	P(Info) P(ErrorString) P(Release) P(ReleaseAll) P(TerminalNew) P(TerminalResize) P(TerminalFeed) \
 	P(TerminalTakeReply) P(TerminalFrame) P(TerminalKey) P(TerminalMouse) P(TerminalPaste) P(TerminalFocus) \
 	P(TerminalScroll) P(TerminalSetColors) P(TerminalTitle) P(TerminalIsHeld) \
-	P(PtySpawn) P(PtyPump) P(PtyWrite) P(PtyResize) P(PtySignal) P(PtyStatus) P(PtyClose) P(PtyPid)
+	P(PtySpawn) P(PtyPump) P(PtyWrite) P(PtyResize) P(PtySignal) P(PtyStatus) P(PtyClose) P(PtyPid) \
+	P(CairoBind) P(PainterNew) P(PainterPaint)
 
 #define DECLARE(name) sqInt primitive##name(void); extern signed char primitive##name##AccessorDepth;
 PRIMITIVES(DECLARE)
@@ -144,18 +146,29 @@ newPty(const char *script)
 	return a.value;
 }
 
+/* The cairo of these tests is that of fakecairo.h: cells of 8 x 16 */
+static sqInt
+newPainter(void)
+{
+	FakeAnswer a = CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), newWords(3));
+
+	CHECKF(a.code == 0 && fake_is_int(a.value) && fake_int_value(a.value) > 0, "PainterNew failed with %d", (int)a.code);
+	return a.value;
+}
+
 
 /*** Every argument of every primitive ***/
 
-/* The kinds: t a terminal, p a pseudo-terminal, h any handle, z strings that
- * end with a 0, d the name of a file, i an integer in lo .. hi, n an
- * integer or nil, x an index or a count, o a Boolean, f a Float, b bytes
- * read, B bytes written, W words written */
+/* The kinds: t a terminal, p a pseudo-terminal, g a painter, h any handle, z
+ * strings that end with a 0, d the name of a file or a font, s the name of a
+ * library, a String, i an integer in lo .. hi, n an integer or nil, x an index
+ * or a count, o a Boolean, f a Float, b bytes read, B bytes written, w words
+ * read, W words written, P pixels written */
 typedef struct {
 	const char *name;
 	sqInt (*primitive)(void);
 	const char *kinds;
-	sqInt lo[9], hi[9];
+	sqInt lo[12], hi[12];
 } Spec;
 
 static const Spec specs[] = {
@@ -182,6 +195,9 @@ static const Spec specs[] = {
 	{ "PtyStatus", primitivePtyStatus, "p", { 0 }, { 0 } },
 	{ "PtyPid", primitivePtyPid, "p", { 0 }, { 0 } },
 	{ "PtyClose", primitivePtyClose, "p", { 0 }, { 0 } },
+	{ "CairoBind", primitiveCairoBind, "s", { 0 }, { 0 } },
+	{ "PainterNew", primitivePainterNew, "dfW", { 0 }, { 0 } },
+	{ "PainterPaint", primitivePainterPaint, "gPiiwiiwxbxw", { 0, 0, 1, 1, 0, 1, 1 }, { 0, 0, 65535, 65535, 0, 65535, 65535 } },
 	{ "Release", primitiveRelease, "h", { 0 }, { 0 } },
 	{ "ReleaseAll", primitiveReleaseAll, "", { 0 }, { 0 } },
 };
@@ -189,8 +205,9 @@ static const Spec specs[] = {
 
 /* Valid arguments, in objects of their own */
 static void
-validArguments(const Spec *s, sqInt terminal, sqInt pty, sqInt *args)
+validArguments(const Spec *s, sqInt terminal, sqInt pty, sqInt painter, sqInt *args)
 {
+	const int isPaint = strcmp(s->name, "PainterPaint") == 0;
 	int i, isFrame = strcmp(s->name, "TerminalFrame") == 0, isKey = strcmp(s->name, "TerminalKey") == 0;
 	int isSignal = strcmp(s->name, "PtySignal") == 0;
 
@@ -198,17 +215,24 @@ validArguments(const Spec *s, sqInt terminal, sqInt pty, sqInt *args)
 		switch (s->kinds[i]) {
 		case 't': case 'h': args[i] = terminal; break;
 		case 'p': args[i] = pty; break;
+		case 'g': args[i] = painter; break;
+		case 's': args[i] = fake_bytes(fakeByteString, "fake", 4); break;
+		case 'P': args[i] = fake_new(fakeBitmap, 20 * 20); break;
+		case 'w': args[i] = newWords(32); break;
 		case 'd': args[i] = bytes(i == 0 ? "/bin/sleep" : "/"); break;
 		case 'z': args[i] = i == 1 ? BLOCK("sleep\0" "100\0") : BLOCK("A=1\0"); break;
 		case 'i': args[i] = I(isSignal ? 0 : s->lo[i] > 20 ? s->lo[i] : s->hi[i] < 20 ? s->lo[i] : isKey ? 21 : 20); break;
 		case 'n': args[i] = I(-1); break;
-		case 'x': args[i] = I(1); break;
+		case 'x': args[i] = I(isPaint && i == 10 ? 0 : 1); break;
 		case 'o': args[i] = fakeTrueObject; break;
 		case 'f': args[i] = fake_small_float(20.0); break;
 		case 'b': args[i] = bytes("b"); break;
 		case 'B': args[i] = newBytes(64); break;
 		case 'W': args[i] = newWords(isFrame && i == 2 ? 20 * 5 * 4 : 32); break;
 		}
+	}
+	if (isPaint) {		/* one cell in 20 x 20 pixels */
+		args[5] = args[6] = I(1);
 	}
 }
 
@@ -248,16 +272,18 @@ isRight(char kind, int wrong)
 	case 'i': case 'x': return wrong == 2;
 	case 'f': return wrong == 4;
 	case 'b': case 'B': case 'd': return wrong == 12;
-	case 'W': return wrong == 13;
+	case 'W': case 'w': return wrong == 13;
+	case 's': return wrong == 6;
+	case 'P': return wrong == 8;
 	default: return 0;
 	}
 }
 
 typedef struct {
 	int n;
-	sqInt oop[8];
-	size_t size[8];
-	unsigned char *copy[8];
+	sqInt oop[13];
+	size_t size[13];
+	unsigned char *copy[13];
 } Snapshot;
 
 static void
@@ -310,17 +336,18 @@ testArguments(const Spec *s)
 	const sqInt terminal = newTerminal(), stale = newTerminal();
 	const sqInt forged = I(fake_int_value(terminal) ^ ((sqInt)3 << 57));	/* a pseudo-terminal's, of no slot */
 	const sqInt pty = newPty("exec sleep 100"), stalePty = newPty("exec sleep 100");
-	sqInt args[11];
+	const sqInt painter = newPainter(), stalePainter = newPainter();
+	sqInt args[13];
 	FakeAnswer a;
 	int i, j;
 
-	CHECK(CALL(Release, 1, stale).code == 0 && CALL(Release, 1, stalePty).code == 0);
+	CHECK(CALL(Release, 1, stale).code == 0 && CALL(Release, 1, stalePty).code == 0 && CALL(Release, 1, stalePainter).code == 0);
 	/* the arguments are good; Release and ReleaseAll come last, by themselves */
 	if (s->kinds[0] != 'h' && strcmp(s->name, "ReleaseAll") != 0) {
-		validArguments(s, terminal, pty, args);
+		validArguments(s, terminal, pty, painter, args);
 		a = call(__LINE__, s->name, s->primitive, n, args);
 		CHECKF(a.code == 0 && a.returned, "%s: the good call fails with %d", s->name, (int)a.code);
-		if (strcmp(s->name, "TerminalNew") == 0 || strcmp(s->name, "PtySpawn") == 0) {
+		if (strcmp(s->name, "TerminalNew") == 0 || strcmp(s->name, "PtySpawn") == 0 || strcmp(s->name, "PainterNew") == 0) {
 			CHECK(CALL(Release, 1, a.value).code == 0);
 		}
 	}
@@ -335,13 +362,13 @@ testArguments(const Spec *s)
 
 		for (j = 0; j < WRONG; j++) {
 			if (!isRight(kind, j)) {
-				validArguments(s, terminal, pty, args);
+				validArguments(s, terminal, pty, painter, args);
 				args[i] = wrongObject(j);
 				mustFail(s, n, args, BAD_ARGUMENT, "wrong class", i + 1);
 			}
 		}
 		if (kind == 't' || kind == 'h') {
-			validArguments(s, terminal, pty, args);
+			validArguments(s, terminal, pty, painter, args);
 			args[i] = stale;
 			mustFail(s, n, args, PrimErrNotFound, "released", i + 1);
 			args[i] = forged;
@@ -350,26 +377,41 @@ testArguments(const Spec *s)
 			mustFail(s, n, args, BAD_ARGUMENT, "-1", i + 1);
 		}
 		if (kind == 'p') {
-			validArguments(s, terminal, pty, args);
+			validArguments(s, terminal, pty, painter, args);
 			args[i] = stalePty;
 			mustFail(s, n, args, PrimErrNotFound, "released", i + 1);
 			args[i] = terminal;
 			mustFail(s, n, args, BAD_ARGUMENT, "a terminal's handle", i + 1);
 		}
+		if (kind == 'g') {
+			validArguments(s, terminal, pty, painter, args);
+			args[i] = stalePainter;
+			mustFail(s, n, args, PrimErrNotFound, "released", i + 1);
+			args[i] = terminal;
+			mustFail(s, n, args, BAD_ARGUMENT, "a terminal's handle", i + 1);
+		}
+		if (kind == 's') {
+			args[i] = fake_new(fakeByteString, 0);
+			mustFail(s, n, args, BAD_ARGUMENT, "empty", i + 1);
+			args[i] = fake_bytes(fakeByteString, "fake\0", 5);
+			mustFail(s, n, args, BAD_ARGUMENT, "with a 0", i + 1);
+			args[i] = fake_bytes(fakeByteString, memset((char[256]){ 0 }, 'a', 256), 256);
+			mustFail(s, n, args, BAD_ARGUMENT, "of 256 bytes", i + 1);
+		}
 		if (kind == 'd') {
-			validArguments(s, terminal, pty, args);
+			validArguments(s, terminal, pty, painter, args);
 			args[i] = newBytes(0);
 			mustFail(s, n, args, BAD_ARGUMENT, "empty", i + 1);
 			args[i] = BLOCK("/bin\0");
 			mustFail(s, n, args, BAD_ARGUMENT, "with a 0", i + 1);
 		}
 		if (kind == 'z') {
-			validArguments(s, terminal, pty, args);
+			validArguments(s, terminal, pty, painter, args);
 			args[i] = BLOCK("a\0b");
 			mustFail(s, n, args, BAD_ARGUMENT, "without the last 0", i + 1);
 		}
 		if (kind == 'i') {
-			validArguments(s, terminal, pty, args);
+			validArguments(s, terminal, pty, painter, args);
 			args[i] = I(s->lo[i] - 1);
 			mustFail(s, n, args, BAD_ARGUMENT, "below its range", i + 1);
 			if (s->hi[i] < ((sqInt)1 << 60) - 1) {
@@ -381,30 +423,31 @@ testArguments(const Spec *s)
 			args[i] = I(-((sqInt)1 << 60));
 			mustFail(s, n, args, BAD_ARGUMENT, "the smallest", i + 1);
 		}
-		if (kind == 'B' || kind == 'W') {
-			validArguments(s, terminal, pty, args);
+		if (kind == 'B' || kind == 'W' || kind == 'P') {
+			validArguments(s, terminal, pty, painter, args);
 			fake_set_immutable(args[i], 1);
 			mustFail(s, n, args, PrimErrNoModification, "read-only", i + 1);
 			for (j = 0; j < n; j++) {
 				if (j != i && ((kind == 'W' && s->kinds[j] == 'W') || (kind == 'B' && s->kinds[j] == 'b'))) {
-					validArguments(s, terminal, pty, args);
+					validArguments(s, terminal, pty, painter, args);
 					args[i] = args[j];
 					mustFail(s, n, args, BAD_ARGUMENT, "shared", i + 1);
 				}
 			}
 		}
-		if (kind == 'b' || kind == 'd' || kind == 'z') {	/* what is only read may be read-only */
-			validArguments(s, terminal, pty, args);
+		if (strchr("bdzsw", kind) != NULL) {	/* what is only read may be read-only */
+			validArguments(s, terminal, pty, painter, args);
 			fake_set_immutable(args[i], 1);
 			a = call(__LINE__, s->name, s->primitive, n, args);
 			CHECK(a.code == 0);
-			if (strcmp(s->name, "PtySpawn") == 0) {
+			if (strcmp(s->name, "PtySpawn") == 0 || strcmp(s->name, "PainterNew") == 0) {
 				CHECK(CALL(Release, 1, a.value).code == 0);
 			}
 		}
 	}
 	CHECK(CALL(Release, 1, terminal).code == 0);
 	CHECK(CALL(Release, 1, pty).code == 0);
+	CHECK(CALL(Release, 1, painter).code == 0);
 	fake_release(mark);
 }
 
@@ -615,12 +658,88 @@ testPty(void)
 	CHECK(CALL(Release, 1, t).code == 0);
 }
 
+static void
+testPainter(void)
+{
+	const uint32_t red[4] = { 'e', 0xFF0000, 0x000080, 1u << 20 };
+	sqInt g, metrics = newWords(3), bits = fake_new(fakeBitmap, 8 * 16), grid = fake_words(fakeWordArray, red, 4);
+	sqInt dirty = newWords(1), clusters = BLOCK("\0\0\0\0\3\0\0\0e\314\201\0"), cursor = newWords(4), painters[64], max = ((sqInt)1 << 60) - 1;
+	const uint32_t *m = fake_body(metrics), *pixels = fake_body(bits);
+	int i, ink = 0;
+
+	CHECK(CALL(CairoBind, 1, fake_bytes(fakeByteString, "nothing", 7)).code == PrimErrNotFound);
+	CHECK(CALL(CairoBind, 1, fake_bytes(fakeByteString, "without cairo_show_glyphs", 25)).code == PrimErrNotFound);
+	CHECK(CALL(CairoBind, 1, fake_bytes(fakeByteString, "old", 3)).code == PrimErrUnsupported);
+	CHECK(CALL(CairoBind, 1, fake_bytes(fakeByteString, "fake", 4)).value == I(FAKECAIRO_VERSION));
+
+	g = CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), metrics).value;
+	CHECK(m[0] == 8 && m[1] == 16 && m[2] == 12);
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_boxed_float(1e300), metrics).code == BAD_ARGUMENT);
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(0.5), metrics).code == BAD_ARGUMENT);
+	CHECK(CALL(PainterNew, 3, bytes("Any \377"), fake_small_float(14), metrics).code == BAD_ARGUMENT);
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), newWords(2)).code == BAD_ARGUMENT);
+	CHECK(fake_slot(fake_slot(CALL(Info, 0, 0).value, 5), 2) == I(1));
+
+#define PAINT(bits, w, h, grid, c, r, dirty, n, clusters, size, cursor) \
+	CALL(PainterPaint, 12, g, bits, I(w), I(h), grid, I(c), I(r), dirty, I(n), clusters, I(size), cursor)
+	/* one too small, or too large */
+	CHECK(PAINT(fake_new(fakeBitmap, 8 * 16 - 1), 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	CHECK(PAINT(fake_new(fakeBitmap, 8 * 16 + 1), 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	CHECK(PAINT(bits, 16, 8, grid, 1, 1, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	CHECK(PAINT(bits, 8, 16, newWords(3), 1, 1, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	CHECK(PAINT(bits, 8, 16, newWords(8), 2, 1, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	CHECK(PAINT(bits, 8, 16, grid, 65535, 65535, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 12, newWords(3)).code == BAD_ARGUMENT);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 2, clusters, 12, cursor).code == PrimErrBadIndex);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, -1, clusters, 12, cursor).code == PrimErrBadIndex);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, max, clusters, 12, cursor).code == PrimErrBadIndex);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 13, cursor).code == PrimErrBadIndex);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, -1, cursor).code == PrimErrBadIndex);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 10, cursor).code == PrimErrBadIndex);
+	((uint32_t *)fake_body(dirty))[0] = 1;
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).code == PrimErrBadIndex);
+	((uint32_t *)fake_body(dirty))[0] = 0;
+	((uint32_t *)fake_body(cursor))[2] = 5;
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).code == BAD_ARGUMENT);
+	((uint32_t *)fake_body(cursor))[2] = 0;
+	for (i = 0; i < 8 * 16; i++) {
+		CHECK(pixels[i] == 0);
+	}
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 0, newBytes(0), 0, cursor).value == I(0));
+	CHECK(pixels[0] == 0);
+	CHECK(PAINT(bits, 8, 16, newWords(100), 1, 1, dirty, 1, newBytes(0), 0, cursor).value == I(0));	/* a larger grid */
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).value == I(0));
+	for (i = 0; i < 8 * 16; i++) {
+		CHECK(pixels[i] == 0xFF000080 || pixels[i] == 0xFFFF0000);
+		ink += pixels[i] == 0xFFFF0000;
+	}
+	CHECK(ink > 0);
+	/* what cairo answers */
+	fakecairo_fail(0, 11);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).value == I(-11));
+	fakecairo_fail(1, 11);
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), metrics).value == I(-11));
+	fakecairo_fail(1, 1);
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), metrics).code == PrimErrNoCMemory);
+	fakecairo_fail(-1, 0);
+	for (i = 1; i < 64; i++) {
+		painters[i] = newPainter();
+	}
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), metrics).code == LIMIT_EXCEEDED);
+	for (i = 1; i < 64; i++) {
+		CHECK(CALL(Release, 1, painters[i]).value == fakeTrueObject);
+	}
+	CHECK(CALL(Release, 1, g).value == fakeTrueObject);
+	CHECK(PAINT(bits, 8, 16, grid, 1, 1, dirty, 1, clusters, 12, cursor).code == PrimErrNotFound);
+	CHECK(fakecairo_objects() == 0);
+}
+
 /* Any primitive with any arguments: no crash, no broken rule of the VM */
 static void
 testRandom(long rounds)
 {
 	const size_t mark = fake_mark();
-	sqInt terminals[4], ptys[4], args[11];
+	sqInt terminals[4], ptys[4], painters[2], args[13];
 	long round;
 	int i;
 
@@ -628,6 +747,8 @@ testRandom(long rounds)
 		terminals[i] = newTerminal();
 		ptys[i] = newPty("exec cat");
 	}
+	painters[0] = newPainter();
+	painters[1] = newPainter();
 	for (round = 0; round < rounds; round++) {
 		const Spec *s = &specs[below(SPECS)];
 		const int n = (int)strlen(s->kinds);
@@ -636,7 +757,7 @@ testRandom(long rounds)
 		if (below(50) != 0 && (s->kinds[0] == 'h' || strcmp(s->name, "ReleaseAll") == 0)) {
 			continue;	/* (else there is seldom a live terminal) */
 		}
-		validArguments(s, terminals[below(4)], ptys[below(4)], args);
+		validArguments(s, terminals[below(4)], ptys[below(4)], painters[below(2)], args);
 		for (i = 0; i < n; i++) {
 			if (below(8) == 0) {
 				args[i] = wrongObject((int)below(WRONG));
@@ -657,10 +778,35 @@ testRandom(long rounds)
 				}
 			} else if (s->kinds[i] == 'W') {
 				args[i] = newWords(below(3) == 0 ? below(500) : 2000);
+			} else if (s->kinds[i] == 'w') {
+				args[i] = newWords(2000);
+				if (below(3) == 0) {
+					size_t k;
+
+					for (k = 0; k < 2000; k++) {
+						((uint32_t *)fake_body(args[i]))[k] = below(4) == 0 ? below(0x7FFFFFFF) : below(i == 4 ? 200 : 4);
+					}
+				}
+			}
+			/* (else no picture fits) */
+			if (strcmp(s->name, "PainterPaint") == 0 && s->kinds[i] == 'i' && below(8) != 0) {
+				args[i] = i < 4 ? I(100) : I(1 + (sqInt)below(i == 5 ? 13 : 7));
+			}
+			if (s->kinds[i] == 'P' && below(8) != 0) {
+				args[i] = fake_new(fakeBitmap, 100 * 100);
 			}
 		}
 		a = call(__LINE__, s->name, s->primitive, n + (below(50) == 0), args);
 		CHECKF(a.code >= 0 && a.code <= 15, "%s failed with %d", s->name, (int)a.code);
+		if (strcmp(s->name, "PainterNew") == 0 && a.code == 0) {
+			CALL(Release, 1, a.value);
+		}
+		for (i = 0; i < 2; i++) {
+			if (CALL(PainterPaint, 12, painters[i], fake_new(fakeBitmap, 128), I(8), I(16), newWords(4), I(1), I(1), newWords(1), I(1),
+				newBytes(0), I(0), newWords(4)).code != 0) {
+				painters[i] = newPainter();
+			}
+		}
 		if (strcmp(s->name, "TerminalNew") == 0 && a.code == 0) {
 			CALL(Release, 1, terminals[0]);
 			terminals[0] = a.value;
@@ -695,20 +841,25 @@ main(int argc, char **argv)
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	fake_on_signal(pollhost_signal);
+	fake_on_load(fakecairo_load, fakecairo_find);
 	CHECK(setInterpreter(vm) != 0);
 	CHECK(initialiseModule() == 1);
 	CHECK(strncmp(getModuleName(), "GhosttyPlugin", 13) == 0);
 #define DEPTH(name) CHECK(primitive##name##AccessorDepth == 0);
 	PRIMITIVES(DEPTH)
+	CHECK(CALL(PainterNew, 3, bytes("Any Mono"), fake_small_float(14), newWords(3)).code == PrimErrUnsupported);
+	CHECK(CALL(CairoBind, 1, fake_bytes(fakeByteString, "fake", 4)).value == I(FAKECAIRO_VERSION));
 	for (i = 0; i < SPECS; i++) {
 		testArguments(&specs[i]);
 	}
 	testModule();
 	testTerminal();
 	testPty();
+	testPainter();
 	testRandom(argc > 1 ? atol(argv[1]) : 20000);
 	/* loaded again: the old handles are stale */
 	t = newTerminal();
+	newPainter();
 	newPty("exec cat");
 #ifdef __GLIBC__
 	CHECK(shutdownModule() == 1);
@@ -724,6 +875,7 @@ main(int argc, char **argv)
 	CHECK(t == 1 && pollhost_enabled() == 0);
 #endif
 	CHECK(pollhost_mistakes() == 0);
+	CHECK(fakecairo_objects() == 0);
 	fake_free_all();
 	printf("gluetest: %ld checks, %ld failures\n", checks, failures);
 	return failures != 0;

@@ -4,14 +4,13 @@ The GhosttyPlugin gives Pharo on 64-bit Linux and macOS the terminal of [Ghostty
 Its Smalltalk side is the repository `ghostty.st`.
 It starts a program on a pseudo-terminal, moves the bytes between the program and the terminal, and says when the program ends.
 The image asks for the rows that changed, and gets the bytes to send for a key, a mouse event or a paste, all in buffers that belong to the image.
-
-**Now in the plugin: the module, the terminals and the pseudo-terminals.** Painting is not in it yet; `primitiveInfo` already gives its limit.
+It can have those rows painted into a 32-bit Form, with the glyphs of cairo.
 
 Files, in `plugins/GhosttyPlugin`:
 
 - `src/common/GhosttyPlugin.c`: the glue, the only file that includes the VM's headers: the module functions, the primitives, their argument checks, the objects they answer (C99);
-- `src/engine/`: the engine, without a VM type: `gvTable.c` (handles, the clock, error texts), `gvTerm.c` (terminals), `gvPty.c` (pseudo-terminals: the traffic and the end of a program), `gvSpawn.c` (the start of a program, and what differs between Linux and macOS);
-- `include/common/gvEngine.h`: the interface between the two;
+- `src/engine/`: the engine, without a VM type: `gvTable.c` (handles, the clock, error texts), `gvTerm.c` (terminals), `gvPty.c` (pseudo-terminals: the traffic and the end of a program), `gvSpawn.c` (the start of a program, and what differs between Linux and macOS), `gvCairo.c` (finds the functions of cairo), `gvPaint.c` (the painter);
+- `include/common/gvEngine.h`: the interface between the two; `gvCairo.h`: the part of cairo's interface that the painter uses, so that no header of cairo is needed;
 - `tests/`: the C tests (`run-c-tests.sh`) and the probe `ci-load.st`;
 - `LICENSE.ghostty-plugin` (MIT), and `LICENSE.hoehrmann-utf8` and `LICENSE.x11-rgb`, two licences that Ghostty's archives name and do not hold.
 
@@ -47,7 +46,7 @@ Nothing of it is exported from the plugin.
 - **Checks**, in this order: the number of arguments, the handle, the classes, the ranges of the integers, whether what is written is mutable (`#'no modification'`), its size; then the limits (`#'resource limit exceeded'`). A call that fails has changed nothing.
 - **Failures are for misuse and exhaustion.** What libghostty-vt answers is an answer: a negative integer, its `GhosttyResult` (-1 no memory, -2 invalid value, -3 out of space, -4 no value).
 - **Memory**: `#'insufficient C memory'` when C has none for the plugin's own objects. **libghostty-vt 1.1.0 itself is not safe then**: when an allocation fails while a terminal is fed, for example under `ulimit -v`, the library can crash, and the VM with it (6 of 40 runs of a test with such a limit). `#'insufficient object memory'` (the VM collects and calls again) only from Info, ErrorString and Title, which change nothing.
-- **Limits**: columns and rows, and the pixels of a cell, 1 to 65535; columns * rows at most 2^17 (131072; a window that fills a 5K screen has 640 x 180); 64 KB of replies that wait to be taken; 256 pseudo-terminals; 64 MB of input that waits for one program, the last 64 KB of them for the terminal's replies.
+- **Limits**: columns and rows, and the pixels of a cell, 1 to 65535; columns * rows at most 2^17 (131072; a window that fills a 5K screen has 640 x 180); 64 KB of replies that wait to be taken; 256 pseudo-terminals; 64 painters, with fonts of 1 to 1000 pixels and a grid of at most 32767 pixels in width (cairo's limit); 64 MB of input that waits for one program, the last 64 KB of them for the terminal's replies.
 - Every call runs on the VM thread. The buffers are used only during the call.
 
 ### Nothing freezes the VM
@@ -186,6 +185,47 @@ Measured by the lane `pty` with real programs (120 x 40 unless said, a history f
 
 **Unloading** the plugin releases everything: the programs are hung up, and one that goes on is nobody's any more, a zombie from its end to the VM's. On macOS, once a program was started, the plugin refuses to be unloaded, because the handler of `fork()` cannot be taken back there.
 
+## Painting
+
+A painter holds a monospaced font in its four styles.
+`primitivePainterPaint` takes the grid, the rows to paint and the records of their clusters as `primitiveTerminalFrame` wrote them, and the bits of a 32-bit Form.
+
+    CairoBind(path of the cairo library)            "once in each session"
+    g := PainterNew(family, size, metrics)          "metrics: the cell's width, height and ascent"
+    PainterPaint(g, form bits, form width, form height, grid, columns, rows,
+        dirtyRows, count, clusters, clusterBytes, cursor)
+
+- **cairo** is not linked: the image names the library that it uses itself, 1.16 or later, and the plugin looks its functions up. The VM keeps the library loaded. A painter goes on with the cairo that it was made with when another is bound.
+- **A row is the smallest unit.** Every cell of it is painted, and nothing leaves the row: painting some rows gives the pixels that painting all would give them. The rows may come in any order. What is right of the grid and below it is not touched. Every pixel written is opaque.
+- **The cursor** is painted when its row is among the rows. So the image also paints the row that the cursor left, and the one it is in when only its look has changed.
+- **Everything is checked before a pixel is written**, and a call that fails has written none. Only what cairo answers can come later: a negative number, its `cairo_status_t`, for example -32 for a grid that is too wide. Some rows may be painted then. A font that failed stays in error: release the painter and make another.
+- **Glyphs**: a run of ASCII cells of the same look is one call of cairo. Each other cell is drawn alone, at its own place, so a glyph from another font with another width does not move the rest of the row.
+- **Clusters**: there is no shaping, only places.
+  - A mark goes to the letter before it. Fonts have the ink of their marks in a cell of its own, left of the origin or around it (Cousine has both of these), so the painter looks where it is: the diacritics of Latin, Greek and Cyrillic have their middle over that of the letter, a horn (o with U+031B) ends where the letter does, a tie over two letters has its middle there, and other marks (vowels of Thai and of India) are drawn after the letter, as their font expects. Marks do not stack: a second one lies over the first.
+  - Code points with a width of their own that a program put into one cell with mode 2027 (a Devanagari consonant with its vowel sign, Thai with SARA AM, the two letters of a flag) stand one after the other. When they are wider than the cell they overlap evenly: three signs of Devanagari can be read, but the two letters of a flag, each as wide as the cell, lie over each other. A vowel sign that belongs before its consonant (U+093F) comes after it, and conjuncts are not made.
+  - The members of an emoji (a family, a skin tone) and the parts of a decomposed Korean syllable are drawn over each other.
+  - A code point that has no look of its own (joiners, variation selectors, tags) is not drawn after the first of a cell; it would be a box over the letter. One that is no character (U+FFFF, U+FDD0, a surrogate) looks like U+FFFD: cairo 1.17.4 refuses it (1.18 does not), and all that comes after it in that font.
+- **Lines**: an underline (all its kinds are one line for now) one pixel below the baseline's, a strike at two thirds of the ascent, an overline at the top, each one pixel high.
+
+### How long it takes
+
+The time is proportional to the cells, so an image bounds it by the rows of each call: a call for each row costs about a tenth more than one for all.
+CPU time in ms with cairo 1.18.6 (DejaVu Sans Mono 14, Linux x86_64, a busy machine; the lane `paint` prints these):
+
+| each cell | a row of 120 | a row of 640 | 120 x 40 | 480 x 135 | 640 x 180 |
+|---|---:|---:|---:|---:|---:|
+| 12 colours in a row | 0.07 | 0.37 | 2.5 | 32 | 57 |
+| a colour of its own | 0.14 | 0.76 | 5.1 | 69 | 128 |
+| the same, a style and three lines | 0.21 | 1.2 | 8.2 | 111 | 206 |
+| the same, a glyph that the font lacks | 0.25 | 1.4 | 8.9 | 121 | 223 |
+| 17 code points that the font lacks | 0.56 | 3.7 | 21 | 290 | 524 |
+| a letter and 16 accents, a colour and a style | 0.65 | 3.8 | 25 | 358 | 649 |
+
+**The first time a glyph is drawn** cairo makes its picture, which takes 15 to 50 us. That happens once for each glyph of a font and size, as long as cairo keeps it, but a program can bring many into one row: 640 letters not seen before took 24 ms with cairo 1.18.6 and 11 with 1.17.4, and 640 cells of 17 code points, with 2300 new glyphs among them, 87 and 45 ms (at 28 pixels 110 and 79), then 7. The same rows of 120 cells took 6 and 28 ms with 1.18.6. A row cannot be split.
+**Colour emoji are slower by far**, 0.4 to 1 ms each the first time. The painter takes all glyphs from its one family, so this needs a painter whose family is an emoji font: a row of 60 emoji not seen before took 25 to 47 ms with cairo 1.18.6 and 47 to 73 with 1.17.4, one of 320 emoji 133 to 193 and 247 to 331, then 0.2 to 4 (Noto Color Emoji, 14 and 28 pixels). So 0.1 s is no limit for such a row.
+
+So an image that wants calls of about 5 ms paints the rows in batches and looks at the clock between them: 8 rows of 120 cells, or one of 640, take some 5 ms at most at this size when their glyphs are known.
+
 ## Primitives
 
 Module `GhosttyPlugin`, protocol 1. `t` is a terminal's handle, `p` a pseudo-terminal's, Int a SmallInteger, BA a ByteArray, WA a WordArray.
@@ -234,6 +274,20 @@ Every primitive may fail with `#'bad number of arguments'`, `#'bad argument'` an
 `arguments` (the first is the program's name for itself; at least one) and `environment` (`NAME=value`; may be empty) are UTF-8 strings, each ended by a 0; path and directory are UTF-8 without a 0, and not empty.
 There is no primitive for the foreground job: Ctrl-C goes through the terminal, as a byte 3 of input (above).
 
+### Painter
+
+`g` is a painter's handle.
+
+| primitive | arguments | answer | also fails |
+|---|---|---|---|
+| `primitiveCairoBind` | the path of the library, a ByteString (the VM's loader takes nothing else) of 1 to 255 bytes, without a 0 | cairo's version, for example 11806 | not found (no such library, or one without these functions), unsupported operation (older than 1.16). What was bound stays bound |
+| `primitivePainterNew` | family BA (UTF-8), size Float (1 to 1000 pixels), metrics WA (3 or more) | g, and in `metrics` the width, the height and the ascent of a cell; or a negative `cairo_status_t` | unsupported operation (no cairo is bound), resource limit exceeded, insufficient C memory, no modification |
+| `primitivePainterPaint` | g, bits Bitmap (exactly width * height words), width, height Int, grid WA, columns, rows Int, dirtyRows WA, count Int, clusters BA, clusterBytes Int, cursor WA (4 or more) | 0 or a negative `cairo_status_t` | bad index (a row, the cursor's place, a record of a cluster, a count beyond its buffer), bad argument (also: the grid does not fit into the pixels), insufficient C memory, no modification |
+
+- `cursor`: column, row, look, colour (0xRRGGBB). The look is 0 none, 1 a bar, 2 a block, 3 an underline, 4 a hollow block: 1 more than the style in the header of a frame. The image puts the text's colour where the header has 16rFFFFFFFF.
+- `bits`: a Form that hibernates has a ByteArray there, a bad argument; `unhibernate` it first.
+- `clusters`: records as a frame writes them, by ascending cells, each padded to 4 bytes (the last one may be cut there), with 2 to 17 code points of well-formed UTF-8, none of them 0. Records of cells that are not painted are passed over. A cell that says it has a cluster and has no record shows its first code point.
+
 ### Numbers and buffers
 
 Actions, keys, buttons and modifiers are the numbers of `ghostty/vt/key/event.h` and `ghostty/vt/mouse/event.h`: actions 0 to 2, keys 0 to 175, buttons 0 to 11, modifiers of 16 bits; others are bad arguments.
@@ -252,9 +306,9 @@ In the old UTF-8 mouse mode (1005) a position at cell 2015 or beyond answers 0: 
     sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vm-build <build> [--zig <zig>]
     <vm>/pharo --headless <image> --no-default-preferences st plugins/GhosttyPlugin/tests/ci-load.st
 
-`run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the table of the slowest steps is from programs that are not in the lane; for a resize and 80/132 columns with a history full of clusters or links it allows 250 ms) and under ASan and UBSan, the pseudo-terminals the same way with real programs, the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
+`run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the table of the slowest steps is from programs that are not in the lane; for a resize and 80/132 columns with a history full of clusters or links it allows 250 ms) and under ASan and UBSan, the pseudo-terminals the same way with real programs, the painter with random pictures against a stand-in for cairo, which can fail at each call, and with a real one (`--cairo <libcairo>`), the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
 `--vt <libghostty-vt.a> --vt-include <dir>` instead of `--vm-build` needs no VM.
-The probe compiles its own primitive methods, so any image will do; it runs a terminal and three programs (one that prints and exits 3, a silent one, and one that is not there), beside a process that never ends; it prints `GhosttyPlugin <platform> 1.1.0 1 ok` and exits 0, or exits 1.
+The probe compiles its own primitive methods, so any image will do; it runs a terminal and three programs (one that prints and exits 3, a silent one, and one that is not there), beside a process that never ends, and sees a painter refused without a cairo; it prints `GhosttyPlugin <platform> 1.1.0 1 ok` and exits 0, or exits 1.
 
 ## A new libghostty-vt
 

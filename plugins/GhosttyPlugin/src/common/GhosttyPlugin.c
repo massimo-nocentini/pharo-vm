@@ -1,9 +1,9 @@
 /* GhosttyPlugin.c -- the VM side of the GhosttyPlugin: the module functions
  * and the primitives of the package GhosttyVT (the Smalltalk repository
- * ghostty.st), which call the engine (src/engine/gv*.c: libghostty-vt 1.1.0
- * and the pseudo-terminals) through gvEngine.h.  This is the only file of the plugin that includes VM
- * headers.  docs/Ghostty.md gives every primitive with its arguments,
- * answers and failures.
+ * ghostty.st), which call the engine (src/engine/gv*.c: libghostty-vt 1.1.0,
+ * the pseudo-terminals and the painters) through gvEngine.h.  This is the only
+ * file of the plugin that includes VM headers.  docs/Ghostty.md gives every
+ * primitive with its arguments, answers and failures.
  *
  * Every primitive checks its arguments in the same order and fails at the
  * first wrong one, with nothing changed:
@@ -11,15 +11,17 @@
  *   2. the handle: a SmallInteger of the kind the   PrimErrBadArgument
  *      primitive takes, and alive                   PrimErrNotFound
  *   3. the classes of the objects, which are exact  PrimErrBadArgument
- *      (ByteArray, WordArray); one that the
- *      primitive writes differs from every other
+ *      (ByteArray, WordArray, Bitmap, ByteString
+ *      for a path); one that the primitive writes
+ *      differs from every other
  *   4. the ranges of the integers                   PrimErrBadArgument
  *      offsets and counts                           PrimErrBadIndex
  *   5. what the primitive writes is mutable         PrimErrNoModification
  *   6. and large enough                             PrimErrBadArgument
  * The limits come last (PrimErrLimitExceeded).  What libghostty-vt answers
  * (a GhosttyResult, -1 to -10) is an answer, not a failure, and so is what the
- * system answers for a program (a negative errno).
+ * system answers for a program (a negative errno) and cairo for a painter (a
+ * negative cairo_status_t).
  *
  * GC: the buffers belong to the image and are used only during the call.
  * Nothing allocates in the heap while a pointer into an object is held; the
@@ -70,8 +72,11 @@ static struct VirtualMachine *interpreterProxy;
 
 EXPORT(const char*) getModuleName(void);
 EXPORT(sqInt) initialiseModule(void);
+EXPORT(sqInt) primitiveCairoBind(void);
 EXPORT(sqInt) primitiveErrorString(void);
 EXPORT(sqInt) primitiveInfo(void);
+EXPORT(sqInt) primitivePainterNew(void);
+EXPORT(sqInt) primitivePainterPaint(void);
 EXPORT(sqInt) primitivePtyClose(void);
 EXPORT(sqInt) primitivePtyPid(void);
 EXPORT(sqInt) primitivePtyPump(void);
@@ -150,6 +155,19 @@ hostDisable(int fd)
 	aioDisable(fd);
 }
 
+/* The VM's loader, as the FFI uses it, so that both get the same library */
+static void *
+hostLoad(const char *path, size_t size)
+{
+	return interpreterProxy->ioLoadModuleOfLength(oopForPointer((void *)path), (sqInt)size);
+}
+
+static void *
+hostFind(void *library, const char *name)
+{
+	return interpreterProxy->ioLoadSymbolOfLengthFromModule(oopForPointer((void *)name), (sqInt)strlen(name), library);
+}
+
 EXPORT(const char*)
 getModuleName(void)
 {
@@ -160,7 +178,8 @@ EXPORT(sqInt)
 initialiseModule(void)
 {
 	const gvHost host = {
-		.seed = loadSeed(), .signal = hostSignal, .enable = hostEnable, .arm = hostArm, .disable = hostDisable
+		.seed = loadSeed(), .signal = hostSignal, .enable = hostEnable, .arm = hostArm, .disable = hostDisable,
+		.load = hostLoad, .find = hostFind
 	};
 
 	gvEngineInit(&host);
@@ -214,7 +233,9 @@ answerEngine(int64_t value)
 	switch (value) {
 	case GV_E_KIND:
 	case GV_E_ARGUMENT: return fail(PrimErrBadArgument);
+	case GV_E_INDEX: return fail(PrimErrBadIndex);
 	case GV_E_NOTFOUND: return fail(PrimErrNotFound);
+	case GV_E_UNSUPPORTED: return fail(PrimErrUnsupported);
 	case GV_E_LIMIT: return fail(PrimErrLimitExceeded);
 	case GV_E_NOMEM: return fail(PrimErrNoCMemory);
 	case GV_E_CLOSED: return fail(PrimErrInappropriate);
@@ -342,15 +363,21 @@ bytesAt(int i, Buffer *b)
 }
 
 static int
-wordsAt(int i, Buffer *b)
+wordsOf(int i, const char *cls, Buffer *b)
 {
 	b->oop = arg(i);
-	if (!interpreterProxy->isWords(b->oop) || !interpreterProxy->isMemberOf(b->oop, (char *)"WordArray")) {
+	if (!interpreterProxy->isWords(b->oop) || !interpreterProxy->isMemberOf(b->oop, (char *)cls)) {
 		return 0;
 	}
 	b->base = interpreterProxy->firstIndexableField(b->oop);
 	b->size = (size_t)interpreterProxy->byteSizeOf(b->oop) / 4;
 	return 1;
+}
+
+static int
+wordsAt(int i, Buffer *b)
+{
+	return wordsOf(i, "WordArray", b);
 }
 
 static int
@@ -904,8 +931,100 @@ primitivePtyPid(void)
 	return answerEngine(gvPtyPid(p));
 }
 
+
+/*** Painters ***/
+
+/* libraryPath, a ByteString of 1 to 255 bytes: the version of cairo */
+EXPORT(sqInt)
+primitiveCairoBind(void)
+{
+	const char *path;
+	sqInt oop, size;
+
+	if (!argCount(1)) {
+		return 0;
+	}
+	oop = arg(0);
+	if (!interpreterProxy->isBytes(oop) || interpreterProxy->fetchClassOf(oop) != interpreterProxy->classString()) {
+		return fail(PrimErrBadArgument);
+	}
+	path = interpreterProxy->firstIndexableField(oop);
+	size = interpreterProxy->byteSizeOf(oop);
+	/* (the VM's loader takes 255 bytes) */
+	if (size < 1 || size > 255 || memchr(path, 0, (size_t)size) != NULL) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerEngine(gvCairoBind(path, (size_t)size));
+}
+
+/* family size metrics */
+EXPORT(sqInt)
+primitivePainterNew(void)
+{
+	Buffer family, metrics;
+	double size;
+
+	if (!argCount(3)) {
+		return 0;
+	}
+	if (!nameAt(0, &family) || !floatAt(1, &size) || !wordsAt(2, &metrics)
+	 || !(size >= GV_MIN_FONT && size <= GV_MAX_FONT)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (isReadOnly(&metrics)) {
+		return fail(PrimErrNoModification);
+	}
+	if (metrics.size < 3) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerEngine(gvPainterNew(family.base, family.size, size, metrics.base));
+}
+
+/* g bits width height grid columns rows dirtyRows count clusters clusterBytes
+   cursor */
+EXPORT(sqInt)
+primitivePainterPaint(void)
+{
+	gvPainter *p;
+	Buffer bits, grid, dirtyRows, clusters, cursor;
+	sqInt width, height, columns, rows, count, clusterBytes;
+	gvPicture picture;
+
+	if (!argCount(12) || !(p = objectAt(0, GV_KIND_PAINTER))) {
+		return 0;
+	}
+	if (!wordsOf(1, "Bitmap", &bits) || !wordsAt(4, &grid) || !wordsAt(7, &dirtyRows) || !bytesAt(9, &clusters)
+	 || !wordsAt(11, &cursor)
+	 || !integerAt(2, 1, GV_MAX_SIDE, &width) || !integerAt(3, 1, GV_MAX_SIDE, &height)
+	 || !integerAt(5, 1, GV_MAX_SIDE, &columns) || !integerAt(6, 1, GV_MAX_SIDE, &rows)
+	 || !integerAt(8, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &count)
+	 || !integerAt(10, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &clusterBytes)) {
+		return fail(PrimErrBadArgument);
+	}
+	if (count < 0 || (size_t)count > dirtyRows.size || clusterBytes < 0 || (size_t)clusterBytes > clusters.size) {
+		return fail(PrimErrBadIndex);
+	}
+	if (isReadOnly(&bits)) {
+		return fail(PrimErrNoModification);
+	}
+	/* (the grid may be larger: gvTermFrame takes such a one) */
+	if (bits.size != (size_t)width * (size_t)height || grid.size < (size_t)columns * (size_t)rows * GV_CELL_WORDS
+	 || cursor.size < 4) {
+		return fail(PrimErrBadArgument);
+	}
+	picture = (gvPicture){
+		.grid = grid.base, .columns = (int)columns, .rows = (int)rows,
+		.dirtyRows = dirtyRows.base, .count = (size_t)count,
+		.clusters = clusters.base, .clusterBytes = (size_t)clusterBytes, .cursor = cursor.base
+	};
+	return answerEngine(gvPainterPaint(p, bits.base, (int)width, (int)height, &picture));
+}
+
+EXPORT(signed char) primitiveCairoBindAccessorDepth = 0;
 EXPORT(signed char) primitiveErrorStringAccessorDepth = 0;
 EXPORT(signed char) primitiveInfoAccessorDepth = 0;
+EXPORT(signed char) primitivePainterNewAccessorDepth = 0;
+EXPORT(signed char) primitivePainterPaintAccessorDepth = 0;
 EXPORT(signed char) primitivePtyCloseAccessorDepth = 0;
 EXPORT(signed char) primitivePtyPidAccessorDepth = 0;
 EXPORT(signed char) primitivePtyPumpAccessorDepth = 0;

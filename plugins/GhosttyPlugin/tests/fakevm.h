@@ -153,6 +153,10 @@ typedef struct {
 /* What signalSemaphoreWithIndex calls (it answers false without one) */
 void fake_on_signal(void (*handler)(long index));
 
+/* What ioLoadModuleOfLength and ioLoadSymbolOfLengthFromModule call (they
+   answer NULL without) */
+void fake_on_load(void *(*load)(const char *path, size_t size), void *(*find)(void *library, const char *name));
+
 /* The session ID that getThisSessionID answers */
 void fake_set_session(sqInt id);
 

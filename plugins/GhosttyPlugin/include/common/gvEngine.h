@@ -1,8 +1,9 @@
 /* gvEngine.h -- the engine of the GhosttyPlugin: terminals (libghostty-vt
- * 1.1.0), and pseudo-terminals with their programs, behind handles.  It knows nothing of the VM: the glue
- * (src/common/GhosttyPlugin.c) checks the arguments of the primitives and
- * passes pointers for the time of one call, and tests/enginetest.c and
- * tests/ptytest.c run the engine without a VM.  Every function is called on the VM thread.
+ * 1.1.0), pseudo-terminals with their programs, and painters (cairo), behind
+ * handles.  It knows nothing of the VM: the glue (src/common/GhosttyPlugin.c)
+ * checks the arguments of the primitives and passes pointers for the time of
+ * one call, and tests/enginetest.c, tests/ptytest.c and tests/painttest.c run
+ * the engine without a VM.  Every function is called on the VM thread.
  * docs/Ghostty.md.
  *
  * The names start with gv, never with ghostty_: the plugin's link hides
@@ -43,7 +44,9 @@ enum {
 	GV_E_ARGUMENT = -1002,
 	GV_E_LIMIT = -1003,
 	GV_E_NOMEM = -1004,
-	GV_E_CLOSED = -1005	/* a pseudo-terminal after gvPtyClose */
+	GV_E_CLOSED = -1005,	/* a pseudo-terminal after gvPtyClose */
+	GV_E_UNSUPPORTED = -1006,	/* no cairo, or too old a one */
+	GV_E_INDEX = -1007
 };
 
 
@@ -63,6 +66,9 @@ typedef struct {
 	void (*enable)(int fd, void *data);
 	void (*arm)(int fd, int directions);
 	void (*disable)(int fd);
+	/* a shared library by its name of size bytes, or NULL; it stays loaded */
+	void *(*load)(const char *path, size_t size);
+	void *(*find)(void *library, const char *name);
 } gvHost;
 
 GV_API void gvEngineInit(const gvHost *host);
@@ -114,11 +120,20 @@ enum {
 /* A cell of the grid: code point, foreground, background (0xRRGGBB),
  * attributes: bits 0-15 GhosttyStyleFlags, 16-17 GhosttyCellWide, and */
 enum { GV_CELL_WORDS = 4 };
+#define GV_ATTR_BOLD (1u << 0)
+#define GV_ATTR_ITALIC (1u << 1)
+#define GV_ATTR_STRIKE (1u << 6)
+#define GV_ATTR_OVERLINE (1u << 7)
+#define GV_ATTR_UNDERLINE (7u << 8)	/* not 0: one of its styles */
 #define GV_ATTR_WIDE_SHIFT 16
+#define GV_WIDE 1			/* there: the cell and the next one are a wide character */
 #define GV_ATTR_SELECTED (1u << 18)
 #define GV_ATTR_OWN_BACKGROUND (1u << 19)
 #define GV_ATTR_CLUSTER (1u << 20)	/* the whole text is in the clusters */
 #define GV_NO_COLOR 0xFFFFFFFFu
+
+/* The code points of a cell, at most: libghostty-vt is patched for this */
+#define GV_MAX_CLUSTER 17
 
 /* The version of libghostty-vt */
 GV_API const char *gvLibraryVersion(void);
@@ -183,6 +198,9 @@ GV_API size_t gvTermTitle(gvTerm *t, const uint8_t **title);
 
 /* Whether the program asked to hold the display (mode 2026) */
 GV_API int gvTermIsHeld(gvTerm *t);
+
+/* The columns that a terminal gives to a code point alone: 0 (a mark), 1 or 2 */
+GV_API int gvColumns(uint32_t codePoint);
 
 
 /*** Pseudo-terminals and their programs (gvPty.c, gvSpawn.c) ***/
@@ -276,5 +294,48 @@ GV_API void gvPtyForgetReleased(void);
 
 /* What aio calls: fd, which was armed, is ready */
 GV_API void gvReady(int fd, void *data);
+
+
+/*** Painters (gvCairo.c, gvPaint.c) ***/
+
+/* Looks up what the painters need in the cairo at path, for the painters made
+ * from now on: its version (11806 is 1.18.6), GV_E_NOTFOUND (the library, or a
+ * function), or GV_E_UNSUPPORTED (before 1.16).  A failure leaves the last
+ * success as it is. */
+GV_API int gvCairoBind(const char *path, size_t size);
+
+typedef struct gvPainter gvPainter;
+
+/* The font sizes that are taken, in pixels */
+#define GV_MIN_FONT 1.0
+#define GV_MAX_FONT 1000.0
+
+/* For the font of that name (UTF-8) as cairo's toy text finds it, in four
+ * styles.  metrics: the width and height of a cell, and where the base line
+ * is.  A handle, a cairo_status_t as a negative number, GV_E_ARGUMENT,
+ * GV_E_UNSUPPORTED (nothing is bound), GV_E_LIMIT or GV_E_NOMEM. */
+GV_API int64_t gvPainterNew(const uint8_t *family, size_t size, double fontSize, uint32_t metrics[3]);
+GV_API void gvPainterFree(gvPainter *p);
+
+enum { GV_CURSOR_NONE = 0, GV_CURSOR_BAR, GV_CURSOR_BLOCK, GV_CURSOR_UNDERLINE, GV_CURSOR_HOLLOW };
+
+/* What there is to paint: count rows of a frame's grid (columns * rows cells),
+ * in any order; the records of their clusters as gvTermFrame writes them,
+ * where records of other cells are passed over, and a cell without one shows
+ * its first code point; the cursor: column, row, GV_CURSOR_*, colour. */
+typedef struct {
+	const uint32_t *grid, *dirtyRows, *cursor;
+	const uint8_t *clusters;
+	size_t count, clusterBytes;
+	int columns, rows;
+} gvPicture;
+
+/* Paints those rows, whole, with the cursor if it is in one of them, into the
+ * width * height pixels, which hold the grid from the top left corner on;
+ * nothing outside them is written.  Everything is checked before a pixel is
+ * written: GV_E_ARGUMENT (the grid does not fit, a cursor that is none),
+ * GV_E_INDEX (a row, the cursor's place, a record of a cluster), GV_E_NOMEM.
+ * Then 0, or a cairo_status_t as a negative number. */
+GV_API int gvPainterPaint(gvPainter *p, uint32_t *pixels, int width, int height, const gvPicture *picture);
 
 #endif /* GV_ENGINE_H */

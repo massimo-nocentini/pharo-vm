@@ -9,7 +9,8 @@ Asks primitiveInfo (protocol 1, libghostty-vt 1.1.0, the platform and the limits
 - runs a program on a pseudo-terminal while a process of a lower priority never ends: its output
   arrives in the terminal, its exit status is 3; then one that writes nothing, and one that is not
   there, whose failure names the errno;
-- checks that a wrong argument, a buffer that is too small and a released handle are refused.
+- checks that a wrong argument, a buffer that is too small and a released handle are refused, and
+  that without a cairo there is no painter, and no harm.
 Prints
 
 	GhosttyPlugin <platform> 1.1.0 1 ok
@@ -31,6 +32,8 @@ Object compile: 'ghosttyCiTitle: t <primitive: ''primitiveTerminalTitle'' module
 Object compile: 'ghosttyCiRelease: t <primitive: ''primitiveRelease'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 Object compile: 'ghosttyCiSpawn: p arguments: a environment: e directory: d columns: c rows: r width: w height: h semaphore: s <primitive: ''primitivePtySpawn'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 Object compile: 'ghosttyCiPump: p into: t budget: b <primitive: ''primitivePtyPump'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
+Object compile: 'ghosttyCiCairo: p <primitive: ''primitiveCairoBind'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
+Object compile: 'ghosttyCiPainter: f size: s metrics: m <primitive: ''primitivePainterNew'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 Object compile: 'ghosttyCiStatus: p <primitive: ''primitivePtyStatus'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 
 fail := [ :message |
@@ -154,6 +157,10 @@ answer = -3 ifFalse: [ fail value: 'a frame without room answers ' , answer prin
 (nil ghosttyCiRelease: term) == true ifFalse: [ fail value: 'the release' ].
 answer := nil ghosttyCiTitle: term.
 answer = #'not found' ifFalse: [ fail value: 'a released terminal answers ' , answer printString ].
+answer := nil ghosttyCiCairo: '/no/such/libcairo'.
+answer = #'not found' ifFalse: [ fail value: 'a cairo that is not there answers ' , answer printString ].
+answer := nil ghosttyCiPainter: 'monospace' asByteArray size: 14.0 metrics: (WordArray new: 3).
+answer = #'unsupported operation' ifFalse: [ fail value: 'a painter without cairo answers ' , answer printString ].
 
 Stdio stdout
 	nextPutAll: 'GhosttyPlugin '; nextPutAll: (info at: 4);

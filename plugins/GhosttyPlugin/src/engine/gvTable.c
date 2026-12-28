@@ -198,6 +198,8 @@ releaseSlot(uint32_t index)
 		gvTermFree(object);
 	} else if (s->kind == GV_KIND_PTY) {
 		gvPtyFree(object);
+	} else {
+		gvPainterFree(object);
 	}
 }
 

@@ -705,6 +705,37 @@ fSignalSemaphoreWithIndex(sqInt index)
 	return 1;
 }
 
+static void *(*onLoad)(const char *path, size_t size);
+static void *(*onFind)(void *library, const char *name);
+
+void
+fake_on_load(void *(*load)(const char *path, size_t size), void *(*find)(void *library, const char *name))
+{
+	onLoad = load;
+	onFind = find;
+}
+
+static void *
+fIoLoadModuleOfLength(sqInt path, sqInt size)
+{
+	return onLoad == NULL ? NULL : onLoad(pointerForOop(path), (size_t)size);
+}
+
+/* (the VM searches the whole process when library is NULL) */
+static void *
+fIoLoadSymbolOfLengthFromModule(sqInt name, sqInt size, void *library)
+{
+	char text[256];
+
+	if (library == NULL || size < 0 || size > 255) {
+		protocolError("ioLoadSymbolOfLengthFromModule");
+		return NULL;
+	}
+	memcpy(text, pointerForOop(name), (size_t)size);
+	text[size] = 0;
+	return onFind(library, text);
+}
+
 void
 fake_set_session(sqInt id)
 {
@@ -930,6 +961,8 @@ fake_init(void)
 	proxy.isYoung = fIsYoung;
 	proxy.getThisSessionID = fGetThisSessionID;
 	proxy.signalSemaphoreWithIndex = fSignalSemaphoreWithIndex;
+	proxy.ioLoadModuleOfLength = fIoLoadModuleOfLength;
+	proxy.ioLoadSymbolOfLengthFromModule = fIoLoadSymbolOfLengthFromModule;
 	return &proxy;
 }
 

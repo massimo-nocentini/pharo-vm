@@ -852,8 +852,16 @@ if(FEATURE_PLUGIN_GHOSTTY)
     set(gv_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/GhosttyPlugin)
     add_vm_plugin(GhosttyPlugin FALSE FALSE)
     target_sources(GhosttyPlugin PRIVATE ${gv_dir}/src/engine/gvTable.c ${gv_dir}/src/engine/gvTerm.c
-        ${gv_dir}/src/engine/gvPty.c ${gv_dir}/src/engine/gvSpawn.c)
+        ${gv_dir}/src/engine/gvPty.c ${gv_dir}/src/engine/gvSpawn.c
+        ${gv_dir}/src/engine/gvCairo.c ${gv_dir}/src/engine/gvPaint.c)
     target_link_libraries(GhosttyPlugin PRIVATE pharo_ghostty_vt)
+    # The painter finds cairo at run time, as the CairoPlugin does.  With the headers of the cairo
+    # stack its prototypes are compared with cairo's (include/common/gvCairo.h)
+    if(PHARO_CAIRO_STACK_INCLUDE_DIRS AND FEATURE_LIB_CAIRO)
+        target_include_directories(GhosttyPlugin PRIVATE ${PHARO_CAIRO_STACK_INCLUDE_DIRS})
+        target_compile_definitions(GhosttyPlugin PRIVATE GV_CAIRO_H)
+        add_dependencies(GhosttyPlugin pharo_cairo_stack_bundle)
+    endif()
     if(APPLE)
         target_link_options(GhosttyPlugin PRIVATE "LINKER:-unexported_symbol,_ghostty_*")
     else()
