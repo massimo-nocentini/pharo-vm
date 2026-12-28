@@ -22,6 +22,11 @@
 
 #include <signal.h>
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <errno.h>
+#include "aio.h"
+#endif
+
 char _imageName[PATH_MAX];
 char vmFullPath[PATH_MAX];
 char vmPath[PATH_MAX];
@@ -63,10 +68,28 @@ static const char* systemSearchPaths[] = {
 char** pluginPaths = NULL;
 char* emptyPaths[] = {NULL};
 
+/*
+ * Called from every event check, on the VM thread (ioSynchronousCheckForEvents).
+ * Event checks can follow each other closely, so poll at most once per heartbeat.
+ * errno is kept: the running process may be about to read that of its last FFI call.
+ */
 sqInt
 ioProcessEvents(void)
 {
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    static unsigned long lastBeat = 0;
+    unsigned long beat = ioHeartbeatCount();
+    int savedErrno;
+
+    if (beat == lastBeat)
+        return 0;
+    lastBeat = beat;
+    savedErrno = errno;
+    aioPollReady();
+    errno = savedErrno;
+#else
     aioPoll(0);
+#endif
     return 0;
 }
 

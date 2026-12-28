@@ -49,6 +49,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/epoll.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 
@@ -210,6 +211,59 @@ aioPoll(long microSeconds){
 
 	return aio_handle_events(timeout);
 }
+
+#if !defined(__EMSCRIPTEN__)
+/*
+ * Deliver the events that are ready now; called from the event check, while Smalltalk
+ * processes run. aioPoll builds its epoll set anew in every call, which costs too much
+ * there with many descriptors, so one poll(2) looks first whether there is anything.
+ * That costs about 0.1 us for each armed socket: with many of them skip some turns,
+ * so that a busy image spends about 1 % of its time here at most.
+ */
+#define ARMED_DESCRIPTORS_PER_TURN	128
+
+void
+aioPollReady(void){
+	static struct pollfd* pollFds = NULL;
+	static int capacity = 0;
+	static int turnsToSkip = 0;
+	AioUnixDescriptor* descriptor;
+	int count = 0;
+
+	if(turnsToSkip > 0){
+		turnsToSkip--;
+		return;
+	}
+
+	for(descriptor = descriptorList; descriptor != NULL; descriptor = descriptor->next){
+		if(descriptor->mask == 0)
+			continue;
+
+		if(count == capacity){
+			int newCapacity = capacity ? capacity * 2 : 64;
+			struct pollfd* newFds = realloc(pollFds, newCapacity * sizeof(struct pollfd));
+
+			if(newFds == NULL){
+				aioPoll(0);
+				return;
+			}
+			pollFds = newFds;
+			capacity = newCapacity;
+		}
+
+		pollFds[count].fd = descriptor->fd;
+		pollFds[count].events = ((descriptor->mask & AIO_R) ? POLLIN : 0)
+								| ((descriptor->mask & AIO_W) ? POLLOUT : 0);
+		count++;
+	}
+
+	turnsToSkip = count / ARMED_DESCRIPTORS_PER_TURN;
+
+	/* A poll that fails (more descriptors than RLIMIT_NOFILE, say) tells nothing: let aioPoll look */
+	if(count > 0 && poll(pollFds, count, 0) != 0)
+		aioPoll(0);
+}
+#endif
 
 /* Answer 0, or -1 with errno set by epoll_ctl; the caller decides what to log */
 static int addFDToEPoll(int epollDescriptor, sqInt fd, int events, void* userData){

@@ -309,6 +309,17 @@ aioPoll(long microSeconds){
 }
 
 /*
+ * Deliver the events that are ready now; called from the event check, while Smalltalk
+ * processes run. The kqueue is persistent, so this is one kevent(2), however many
+ * descriptors there are.
+ */
+void
+aioPollReady(void){
+	if(descriptorList != NULL)
+		aioPoll(0);
+}
+
+/*
  * With this is is possible to interrupt a long AIO poll.
  * The external semaphores uses this function to interrupt the poll loop.
  * It is called from signal handlers too, so it takes no lock: kevent(2) and the

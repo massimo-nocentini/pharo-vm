@@ -72,6 +72,9 @@ EXPORT(void) aioEnable(sqInt fd, void *clientData, int flags);
  * A hangup or an error that comes without readiness is reported to every
  * armed direction: the read or write that follows answers what happened.
  *
+ * Handlers run on the VM thread, from the idle process or from the event
+ * check of a busy image, and must not touch objects.
+ *
  * NOTE: Windows keeps one handler and one mask per descriptor: there an
  * aioHandle replaces what an earlier one asked for.
  */
@@ -92,3 +95,12 @@ EXPORT(void) aioDisable(sqInt fd);
  * handler(s) being called before returning.
  */
 EXPORT(long) aioPoll(long microSeconds);
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* Call the handlers of the events that are ready now, if any.  Unlike
+ * aioPoll(0) it is made to be called every few milliseconds: it is cheap
+ * when there are none, and with hundreds of armed descriptors it looks in
+ * some of the calls only.  VM thread only.
+ */
+void aioPollReady(void);
+#endif

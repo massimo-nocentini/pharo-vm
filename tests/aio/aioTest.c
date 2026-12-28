@@ -21,11 +21,14 @@
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 /* The VM functions that aio.c calls. */
 
-void heartbeat_poll_enter(long microSeconds) { (void)microSeconds; }
+static int aioPolls;	/* every aioPoll that looks at the descriptors passes here */
+
+void heartbeat_poll_enter(long microSeconds) { (void)microSeconds; aioPolls++; }
 void heartbeat_poll_exit(long microSeconds) { (void)microSeconds; }
 int isPendingSemaphores() { return 0; }
 sqInt forceInterruptCheck(void) { return 0; }
@@ -33,6 +36,10 @@ void logMessage(int level, const char *file, const char *function, int line, ...
 { (void)level; (void)file; (void)function; (void)line; }
 void logMessageFromErrno(int level, const char *msg, const char *file, const char *function, int line)
 { (void)level; (void)msg; (void)file; (void)function; (void)line; }
+
+#if !AIO_HAS_POLL_READY	/* run.sh --source with an aio.c from before it */
+static void aioPollReady(void) {}
+#endif
 
 /* The checks. */
 
@@ -240,7 +247,7 @@ halfClosedPeer(void)
 static int
 cumulative(void)
 {
-	int s[2], i;
+	int s[2];
 
 	must(tcpPair(s));
 	must(fill(s[0]));
@@ -251,7 +258,7 @@ cumulative(void)
 	check(pollUntil(&readerCalls.reads));
 	check(readerCalls.reads == 1 && readerCalls.writes == 0 && writerCalls.writes == 0);
 	/* the write side is still armed */
-	for (i = 0; i < 200 && !writerCalls.writes; i++) {
+	while (!writerCalls.writes && aioPolls < 1000) {
 		must(drain(s[1]));
 		aioPoll(10 * 1000);
 	}
@@ -391,6 +398,85 @@ disableInHandler(void)
 	return 1;
 }
 
+#define Idle 1000
+#define Turns 10	/* with many descriptors aioPollReady looks in some calls only */
+
+static void
+pollsReady(int n)
+{
+	while (n-- > 0) aioPollReady();
+}
+
+/* aioPollReady delivers what is ready, and costs no aioPoll when nothing is */
+static int
+pollReady(void)
+{
+	Calls idle = { 0 }, calls = { 0 };
+	struct rlimit limit;
+	char name[] = "/tmp/aioTest.XXXXXX";
+	int p[2], q[2], i, fd, before;
+
+	check(AIO_HAS_POLL_READY);
+	must(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+	if (limit.rlim_cur < Idle + 100) {
+		limit.rlim_cur = Idle + 100;
+		must(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+	}
+	aioPollReady();		/* no descriptor */
+	check(aioPolls == 0);
+
+	must(pipe(p) == 0 && pipe(q) == 0);
+	aioEnable(p[0], &calls, AIO_EXT);
+	aioPollReady();		/* one, not armed */
+	check(calls.reads == 0);
+	aioHandle(p[0], count, AIO_R);
+	before = aioPolls;
+	aioPollReady();		/* armed, not ready */
+	check(calls.reads == 0);
+	must(write(p[1], "x", 1) == 1);
+	aioPollReady();
+	check(calls.reads == 1 && aioPolls >= before + 1);
+	aioPollReady();		/* one-shot */
+	check(calls.reads == 1);
+
+	for (i = 0; i < Idle; i++) {
+		must((fd = dup(q[0])) >= 0);
+		aioEnable(fd, &idle, AIO_EXT);
+		aioHandle(fd, count, AIO_R);
+	}
+	before = aioPolls;
+	pollsReady(100);
+	check(idle.reads == 0);
+#if defined(__linux__)	/* a kqueue is cheap to ask: there aioPollReady is one aioPoll */
+	check(aioPolls == before);
+#endif
+	aioHandle(p[0], count, AIO_R);	/* it still has its byte */
+	pollsReady(Turns);
+	check(calls.reads == 2 && calls.lastFd == p[0] && idle.reads == 0);
+
+#if defined(__linux__)	/* a kqueue forgets a descriptor that is closed */
+	/* closed underneath aio: reported as an error, once */
+	must((fd = dup(q[0])) >= 0);
+	aioEnable(fd, &calls, AIO_EXT);
+	aioHandle(fd, count, AIO_R);
+	close(fd);
+	pollsReady(Turns);
+	check(calls.reads == 3 && calls.errors == 1 && calls.lastFd == fd);
+	aioDisable(fd);
+#endif
+
+	/* a regular file, which epoll refuses, is always ready */
+	memset(&calls, 0, sizeof(calls));
+	must((fd = mkstemp(name)) >= 0);
+	unlink(name);
+	must(write(fd, "x", 1) == 1 && lseek(fd, 0, SEEK_SET) == 0);
+	aioEnable(fd, &calls, AIO_EXT);
+	aioHandle(fd, count, AIO_R);
+	pollsReady(Turns);
+	check(calls.reads == 1 && calls.lastFd == fd && idle.reads == 0);
+	return 1;
+}
+
 static struct { const char *name; int (*run)(void); } cases[] = {
 	{ "hangup-pipe", hangupPipe },
 	{ "hangup-pty", hangupPty },
@@ -404,6 +490,7 @@ static struct { const char *name; int (*run)(void); } cases[] = {
 	{ "unarmed-direction", unarmedDirection },
 	{ "one-shot", oneShot },
 	{ "disable-in-handler", disableInHandler },
+	{ "poll-ready", pollReady },
 };
 
 int

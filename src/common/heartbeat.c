@@ -57,6 +57,13 @@ static unsigned long long utcStartMicroseconds; /* for the ioMSecs clock. */
 static long long vmGMTOffset = 0;
 static unsigned long long frequencyMeasureStart = 0;
 static unsigned long heartbeats;
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* All the beats, for ioProcessEvents().  Not heartbeats, which the frequency
+ * statistics reset, and not the clock, which stands still while the system's
+ * clock is behind it.
+ */
+static unsigned long beatCount = 0;
+#endif
 
 #define microToMilliseconds(usecs) ((((usecs) - utcStartMicroseconds) \
 									/ MicrosecondsPerMillisecond) \
@@ -364,6 +371,9 @@ heartbeat()
 {
 	int saved_errno = errno;
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+	__atomic_fetch_add(&beatCount, 1, __ATOMIC_RELAXED);
+#endif
 	updateMicrosecondClock();
 	if (get64(frequencyMeasureStart) == 0) {
 		set64(frequencyMeasureStart,utcMicrosecondClock);
@@ -564,6 +574,12 @@ ioSetHeartbeatMilliseconds(int ms)
 
 int
 ioHeartbeatMilliseconds() { return beatMilliseconds; }
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* Answer how many times the heart has beaten; it wraps around. */
+unsigned long
+ioHeartbeatCount(void) { return __atomic_load_n(&beatCount, __ATOMIC_RELAXED); }
+#endif
 
 
 /* Answer the average heartbeats per second since the stats were last reset.

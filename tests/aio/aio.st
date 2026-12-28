@@ -1,11 +1,13 @@
-"aio.st - sockets on a real VM.  A wait to receive (src/unix/aio.c, src/osx/aioOSX.c) used to
-cancel a wait to send, and an ICMP error ended a UDP socket or its wait.
+"aio.st - sockets while the image is busy, and full duplex, on a real VM.  The i/o events of
+a VM (src/unix/aio.c, src/osx/aioOSX.c) used to be delivered only when no process ran, a wait
+to receive cancelled a wait to send, and an ICMP error ended a UDP socket or its wait.  With
+a process looping at priority 20 (below every other one here) and without:
 
   connect      a connection to the loopback interface is made and accepted
   refused      a connection to a port that nobody has, with a process waiting to receive on
                it: the socket is not connected, and its error says why
   echo         round trips of 64 bytes; the median must be below 50 ms
-  throughput   200 MB within 60 s
+  throughput   200 MB idle, 64 MB busy, within 60 s
   sendDone     a socket with a full send buffer, and a process waiting to receive on it,
                reports that it can send again, 8 times out of 8
   udp          a socket that gets an ICMP error for a datagram it sent, while it waits to
@@ -108,8 +110,9 @@ udp := [ :timeout | | socket peer closed buffer received waiter address wait ref
 		received asArray = #( 0 3 ) ifFalse: [ Error signal: order key , ': received ' , received asArray printString ] ].
 	'received #(0 3) twice' ] ensure: [ { socket. peer. closed } do: [ :each | each destroy ]. waiter ifNotNil: [ waiter terminate ] ] ].
 
-{ 'idle' -> nil } do: [ :load |
-	check value: load key , ' connect' value: [ both value: [ :a :b | (a isConnected and: [ b isConnected ]) printString ] ].
+{ 'idle' -> nil. 'busy' -> [ [ true ] whileTrue: [ ] ] } do: [ :load | | busy |
+	busy := load value ifNotNil: [ :loop | loop forkAt: 20 ].
+	[ check value: load key , ' connect' value: [ both value: [ :a :b | (a isConnected and: [ b isConnected ]) printString ] ].
 	check value: load key , ' refused' value: [ | listener socket port |
 		listener := Socket newTCP.
 		[ listener listenOn: 0 backlogSize: 1 interface: loopback.
@@ -121,9 +124,9 @@ udp := [ :timeout | | socket peer closed buffer received waiter address wait ref
 		(socket isUnconnected and: [ refused includes: socket socketError ]) ifFalse: [
 			Error signal: 'state ' , (socket primSocketConnectionStatus: socket socketHandle) printString , ', error ' , socket socketError printString ].
 		'error ' , socket socketError printString ] ensure: [ socket destroy ] ].
-	check value: load key , ' echo' value: [ echo value: 5000 ].
-	3 timesRepeat: [
-		check value: load key , ' throughput' value: [ throughput value: 200 ] ].
+	check value: load key , ' echo' value: [ echo value: (busy ifNil: [ 5000 ] ifNotNil: [ 300 ]) ].
+	(busy ifNil: [ 3 ] ifNotNil: [ 1 ]) timesRepeat: [
+		check value: load key , ' throughput' value: [ throughput value: (busy ifNil: [ 200 ] ifNotNil: [ 64 ]) ] ].
 	check value: load key , ' sendDone' value: [ | done |
 		done := (1 to: 8) count: [ :i | both value: [ :a :b | | sent received reader buffer start |
 			sent := fill value: a.
@@ -142,6 +145,7 @@ udp := [ :timeout | | socket peer closed buffer received waiter address wait ref
 			a sendDone ] ].
 		done = 8 ifFalse: [ Error signal: done printString , ' of 8' ].
 		'8 of 8' ].
-	check value: load key , ' udp' value: [ udp value: 5 ] ].
+	check value: load key , ' udp' value: [ udp value: 5 ] ]
+		ensure: [ busy ifNotNil: [ busy terminate ] ] ].
 
 Smalltalk exit: (failed ifTrue: [ 1 ] ifFalse: [ 0 ])

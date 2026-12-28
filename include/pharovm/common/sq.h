@@ -123,6 +123,9 @@ unsigned          long long  ioUTCStartMicroseconds();
 sqInt	ioLocalSecondsOffset();
 void	ioUpdateVMTimezone();
 void	ioSynchronousCheckForEvents();
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+sqInt	ioProcessEvents(void);
+#endif
 void	checkHighPriorityTickees(usqLong);
 # if ITIMER_HEARTBEAT		/* Hack; allow heartbeat to avoid */
 extern int numAsyncTickees; /* prodHighPriorityThread unless necessary */
@@ -228,6 +231,9 @@ void  ioInitHeartbeat(void);
 int   ioHeartbeatMilliseconds(void);
 void  ioSetHeartbeatMilliseconds(int);
 unsigned long ioHeartbeatFrequency(int);
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+unsigned long ioHeartbeatCount(void);
+#endif
 #endif /* STACKVM */
 
 #if COGMTVM
