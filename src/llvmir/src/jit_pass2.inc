@@ -2301,12 +2301,6 @@ llvmir_jit_flush_all_gc(void)
 }
 
 static void
-llvmir_jit_flush_mega_cache(void)
-{
-    memset(g_jit_mega_cache, 0, sizeof(g_jit_mega_cache));
-}
-
-static void
 llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;

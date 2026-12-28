@@ -1632,7 +1632,6 @@ static void  llvmir_jit_tick_generic_activation(LLVMIRHotState *st);
 static void  llvmir_jit_try_retmap_after_prim(LLVMIRHotState *st, char *caller_ip);
 static void  llvmir_jit_flush_all(void);
 static void  llvmir_jit_flush_all_gc(void);
-static void  llvmir_jit_flush_mega_cache(void);
 static void  llvmir_jit_on_scavenge(void);
 /* Seen-method tracking:
  * - OldSpace/PermSpace: 256 Kbit Bloom filter (3 hashes, <0.01% FP at 10k methods).
