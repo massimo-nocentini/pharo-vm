@@ -23,12 +23,27 @@ It is the Phase 2 specification's section 5 (shared machinery) as built: the asy
 | export | protocol | thread | what |
 |---|---|---|---|
 | `signalSemaphoreWithIndex` | (always there) | any | signals an external semaphore; the only VM function a foreign thread may call |
+| `aioEnable`, `aioHandle`, `aioSuspend`, `aioDisable` of `include/pharovm/common/aio.h` | none | VM thread only | calls a C function of the plugin when a descriptor is ready; see below |
 | the 15 `async_*` of `include/pharovm/asyncJobs.h` | `async_protocol()` = 1 | as the header says | the asynchronous jobs: owners, submits, states, cancels, the completion ring, the slice runner |
 
 - The `async_*` functions are compiled into the core with `FEATURE_ASYNC_JOBS` (on for every target) and exported with `EXPORT` (Windows: `-export:` directives).
 - A plugin that calls them (the AsyncJobsPlugin, the ZstdPlugin) links libPharoVMCore. The plugins load with `RTLD_NOW`, so on an older VM without these functions such a plugin does not load at all, its synchronous primitives included, and the image reports it unavailable (`AsyncJobsUnavailable`, `ZstdUnavailable`).
   The plugins ship in the zip of their VM.
 - `include/pharovm/services.h` was not created: this page is enough while the only new exports are those of one header.
+
+### Waiting for a descriptor: aio
+
+A plugin that waits for a socket, a pipe or a terminal needs no thread: aio calls its handler when the descriptor is ready, and the handler signals an external semaphore.
+The SocketPlugin and the FilePlugin work this way.
+
+- `aioEnable(fd, clientData, flags)` makes a descriptor known, with nothing armed. With flags 0 aio takes the descriptor over: it makes it non-blocking and has it raise `SIGIO`. With `AIO_EXT` ("external") it changes nothing, and unloading the SocketPlugin (`aioFini`) leaves the descriptor alone: the flag for every plugin but the SocketPlugin.
+- `aioHandle(fd, handler, mask)` arms `AIO_R`, `AIO_W` or both (`AIO_X` only adds the error flag of the delivery). It is **cumulative**: the direction that the mask does not name keeps its handler and stays armed. It is **one-shot**: a direction is disarmed before its handler is called, and must be armed again. On Windows a call replaces the one before.
+- A hangup or an error that comes alone is delivered to every armed direction. The `read` or `write` that follows says what happened. A descriptor that has hung up stays ready, so a handler that always arms again keeps the VM busy.
+- `aioDisable(fd)` forgets the descriptor. Call it **before** `close`: the number may belong to another file right after. It may be called in a handler. A plugin disables all its descriptors in `shutdownModule`, or aio keeps pointers into unloaded code.
+- **All of them are for the VM thread only.** The handlers run there too, from the idle process or from the event check of the interpreter, and must not touch objects: they may set C state and call `signalSemaphoreWithIndex`. On macOS `aioHandle` and `aioDisable` may run handlers before they return.
+- **A busy image gets its events too**: on Linux and macOS the event check polls at most once per heartbeat (2 ms), so an event takes about 1 ms to reach a waiting process of higher priority; with more than 128 armed descriptors Linux polls less often (1000: every 16 ms), to bound the cost. On Windows and WebAssembly events are delivered only when the image is idle.
+
+Tests: `tests/aio/run.sh` (C) and `tests/aio/aio.st` (sockets of an idle and of a busy image).
 
 ## Static libraries for plugins
 

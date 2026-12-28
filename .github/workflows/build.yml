@@ -123,7 +123,10 @@
 # backend, which every native zip must have), and on Windows the exports
 # and the winpthreads of libPharoVMCore; the external semaphore table's C
 # test (tests/semtable) and its smoke test on the VM of the zip
-# (tests/semtable/smoke) run on Linux only.
+# (tests/semtable/smoke) run on Linux only.  The C tests of aio, the VM's
+# notification of descriptors (tests/aio/run.sh), run on Linux and macOS, and
+# its socket test, idle and busy, on the VM of the zip (tests/aio/aio.st) on
+# Linux.
 #
 # The batteries image (docs/Batteries.md) is the stock Pharo 15 image of
 # the site with the Smalltalk projects of this VM's plugins and libraries
@@ -638,17 +641,19 @@ jobs:
       # lane that runs on Linux: unit, asan, tsan, stress, fork, signals,
       # forksig, forkprep, and semtable, the external semaphore table under
       # TSan and ASan and against malloc in signal handlers, which runs on
-      # Linux only), and the callback kit with its test plugin
+      # Linux only), aio (tests/aio/run.sh: which events reach a handler, and
+      # that the event check polls), and the callback kit with its test plugin
       # (plugins/CallbackKit/tests/run-c-tests.sh: the rules R, core, and coro
       # and coro-asan against the headers of this configured tree).  The
       # kernels of the runners can randomise mmap with more bits than TSan
       # maps cleanly around: cap to 28 for this job
-      - name: Run the C tests of the asynchronous jobs and of the callback kit
+      - name: Run the C tests of the asynchronous jobs, of aio and of the callback kit
         shell: bash
         run: |
           set -euo pipefail
           sudo sysctl -w vm.mmap_rnd_bits=28
           sh tests/async/run-c-tests.sh
+          sh tests/aio/run.sh
           sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build
 
       # The VM core's asynchronous jobs and their first users, on the VMMaker
@@ -689,6 +694,17 @@ jobs:
         run: |
           set -euo pipefail
           sh tests/semtable/smoke/run.sh "$RUNNER_TEMP/vm/pharo" build/build/vmmaker/image/VMMaker.image
+
+      # Sockets on the VM of the zip, on the loopback interface, with an idle
+      # image and with a process that never stops running: connect, a refused
+      # connection, echo, throughput, full duplex, an ICMP error on a UDP
+      # socket, and a new socket after the SocketPlugin was unloaded.  aio.st
+      # prints one line per check and exits 1 when one fails
+      - name: Test the sockets of an idle and of a busy image on the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/aio/aio.st
 
       # The CairoPlugin (C, and the C++ engine of the SimdUTFPlugin for its
       # text, cmake/plugins.cmake): bound to the libcairo of the zip that the
@@ -2375,8 +2391,9 @@ jobs:
             echo "libSQLitePlugin.dylib imports names of SQLite"; exit 1
           fi
 
-      # As on Linux, the C tests of the asynchronous jobs and of the callback
-      # kit: the lanes of tests/async that run on macOS (unit, asan, tsan,
+      # As on Linux, the C tests of the asynchronous jobs, of aio (on kqueue
+      # here, without the cases that name epoll) and of the callback kit: the
+      # lanes of tests/async that run on macOS (unit, asan, tsan,
       # stress, fork, forksig; the external semaphore table's lane runs on
       # Linux only, decision D7), without LeakSanitizer, which macOS does
       # not have; and the kit's rules, core and coro (the switch in Mach-O's
@@ -2390,7 +2407,7 @@ jobs:
       # than its 5.3 ms (run 48255739110), a turn lost to the host, while all
       # else stayed well inside; a slice that ignored its deadline would still
       # run the case's 36 ms of steps at once
-      - name: Run the C tests of the asynchronous jobs and of the callback kit
+      - name: Run the C tests of the asynchronous jobs, of aio and of the callback kit
         shell: bash
         env:
           ASYNC_TEST_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '5' || '3' }}
@@ -2398,6 +2415,7 @@ jobs:
         run: |
           set -euo pipefail
           ASAN_OPTIONS=detect_leaks=0 sh tests/async/run-c-tests.sh --only "$ASYNC_LANES"
+          sh tests/aio/run.sh
           sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build --only R,core,coro
 
       # As on Linux: the AsyncJobsPlugin's probe jobs on the pool (kevent
