@@ -397,7 +397,8 @@ else
 AOT_PROFILE_ABS :=
 endif
 # The host tree builds the VMMaker VM and generates the sources: it needs no
-# SimdUTFPlugin, whose C++ it would compile, with simdutf fetched from GitHub.
+# SimdUTFPlugin, whose C++ it would compile, with simdutf fetched from GitHub,
+# and no GhosttyPlugin, which would fetch a Zig and compile for minutes.
 # config-host.make records the flag, so that a host tree configured before it
 # is configured again.  The host takes the archives of WASM_DEPS_DIR too (the
 # simdjson of its SimdJSONPlugin), but that setting is not recorded there: a
@@ -407,7 +408,7 @@ endif
 # changed (host/.deps-dir): the cache would keep the first one, where CMake,
 # configuring the host again by itself after a change of cmake/, would look
 # for archives that may have moved
-HOST_PLUGIN_FLAGS := -DFEATURE_PLUGIN_SIMDUTF=OFF
+HOST_PLUGIN_FLAGS := -DFEATURE_PLUGIN_SIMDUTF=OFF -DFEATURE_PLUGIN_GHOSTTY=OFF
 BUILD_TYPE := $(if $(filter-out 0,$(WASM_DEBUG)),Debug,Release)
 
 WASM_CMAKE_FLAGS = \

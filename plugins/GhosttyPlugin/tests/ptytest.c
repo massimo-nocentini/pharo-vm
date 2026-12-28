@@ -640,7 +640,7 @@ testFailures(void)
 	gvReleaseAll();
 	for (k = 0;; k++) {
 		allocationsLeft = k;
-		h = tryToStart("/", "/bin/true", 2);
+		h = tryToStart("/", "/usr/bin/true", 2);
 		allocationsLeft = -1;
 		if (h != GV_E_NOMEM) {
 			break;
@@ -1018,8 +1018,9 @@ flood(const char *name, int columns, int rows, const char *const *argv, double m
 	CHECKF(gvPtyStatus(s.pty) == 256 + (interrupt ? SIGINT : SIGHUP), "%s: the status is %d, %lld bytes waited", name, gvPtyStatus(s.pty), queued);
 	CHECKF(!limited || (slowest <= 25 && s.slowest <= 25), "%s: a pump of %.1f ms", name, slowest > s.slowest ? slowest : s.slowest);
 	CHECKF(!limited || ended < 500, "%s: the end came %.0f ms after Ctrl-C or the close", name, ended);
-	/* (the replies that still waited are echoed, an ESC as two characters) */
-	CHECKF(rest <= 3 * 4096 + (strcmp(name, "queries") == 0 ? 2 * GV_MAX_REPLY : 0), "%s: %llu bytes were fed after the program had ended", name, (unsigned long long)rest);
+	/* (the replies that still waited are echoed, an ESC as two characters: seen
+	 * 22 KB, and nothing else in it) */
+	CHECKF(rest <= 3 * 4096 + (strstr(name, "queries") != NULL ? 2 * GV_MAX_REPLY : 0), "%s: %llu bytes were fed after the program had ended", name, (unsigned long long)rest);
 	gvPtyClose(s.pty);
 	finish(&s);
 }

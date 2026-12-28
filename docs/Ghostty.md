@@ -11,7 +11,7 @@ Files, in `plugins/GhosttyPlugin`:
 - `src/common/GhosttyPlugin.c`: the glue, the only file that includes the VM's headers: the module functions, the primitives, their argument checks, the objects they answer (C99);
 - `src/engine/`: the engine, without a VM type: `gvTable.c` (handles, the clock, error texts), `gvTerm.c` (terminals), `gvPty.c` (pseudo-terminals: the traffic and the end of a program), `gvSpawn.c` (the start of a program, and what differs between Linux and macOS), `gvCairo.c` (finds the functions of cairo), `gvPaint.c` (the painter);
 - `include/common/gvEngine.h`: the interface between the two; `gvCairo.h`: the part of cairo's interface that the painter uses, so that no header of cairo is needed;
-- `tests/`: the C tests (`run-c-tests.sh`) and the probe `ci-load.st`;
+- `tests/`: the C tests (`run-c-tests.sh`), the probe `ci-load.st` and the runner of the Smalltalk tests (`run-st-tests.sh`);
 - `LICENSE.ghostty-plugin` (MIT), and `LICENSE.hoehrmann-utf8` and `LICENSE.x11-rgb`, two licences that Ghostty's archives name and do not hold.
 
 ## Building
@@ -309,6 +309,18 @@ In the old UTF-8 mouse mode (1005) a position at cell 2015 or beyond answers 0: 
 `run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the table of the slowest steps is from programs that are not in the lane; for a resize and 80/132 columns with a history full of clusters or links it allows 250 ms) and under ASan and UBSan, the pseudo-terminals the same way with real programs, the painter with random pictures against a stand-in for cairo, which can fail at each call, and with a real one (`--cairo <libcairo>`), the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
 `--vt <libghostty-vt.a> --vt-include <dir>` instead of `--vm-build` needs no VM.
 The probe compiles its own primitive methods, so any image will do; it runs a terminal and three programs (one that prints and exits 3, a silent one, and one that is not there), beside a process that never ends, and sees a painter refused without a cairo; it prints `GhosttyPlugin <platform> 1.1.0 1 ok` and exits 0, or exits 1.
+
+The tests of `ghostty.st`, from its checkout in `plugins/GhosttyPlugin/ghostty.st` (or `GHOSTTY_ST_DIR`), in a stock Pharo 15 image and with a cairo, a FreeType and an SDL2 that the VM finds (the zips have them):
+
+    sh plugins/GhosttyPlugin/tests/run-st-tests.sh <vm>/pharo <Pharo 15 image, zipped or not>
+
+**CI** (`.github/workflows/build.yml`): the `linux` and `macos` jobs build the VM with the plugin.
+On the VM of each zip they run the probe; they check the licences, the exported and imported symbols, and that the plugin needs no newer glibc or macOS than the VM; then they run the C tests and, once the submodule is there, those of `ghostty.st`.
+These steps run also when an earlier one failed, and leave what they printed in the artifact `ghostty-logs-<system>-<architecture>`; on macOS with a description of the machine and of the plugin, and with the crash reports.
+There each lane runs by itself under `tests/ci-watch.sh`, which stops one that hangs and writes down where; the lane `fuzz` does not run (Xcode's clang has no libFuzzer), and a failure of `ghostty.st` does not fail the job yet.
+Zig is not installed on the runners: `cmake/ghostty.cmake` fetches the archive for the architecture.
+The three archives are cached, and so is the library, except on the runs that publish a release.
+The jobs that build a VM for other ends (`generate`, `llvm-ir`, `llvm-ir-macos`, the host tree of `make wasm`) say `-DFEATURE_PLUGIN_GHOSTTY=OFF`.
 
 ## A new libghostty-vt
 

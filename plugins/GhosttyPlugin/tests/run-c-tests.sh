@@ -116,7 +116,8 @@ strict="-std=gnu99 -Wall -Wextra -Werror"
 sanitize="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
 failing_memory="-Dmalloc=gvTestMalloc -Dcalloc=gvTestCalloc -Drealloc=gvTestRealloc"
 engine_sources=$(ls "$plugin"/src/engine/*.c)
-export ASAN_OPTIONS=detect_leaks=1
+# (macOS has no LeakSanitizer: asked for, it stops the program)
+test $(uname) = Darwin || export ASAN_OPTIONS=detect_leaks=1
 
 # What the VM's headers take from its build tree
 mkdir -p "$build/vm"
