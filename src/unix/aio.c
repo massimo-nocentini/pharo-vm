@@ -316,7 +316,7 @@ static int fillEPollDescriptor(AioUnixDescriptor** refused, int* refusedCount){
 			}
 
 			if(addErrno != ENOMEM && addErrno != ENOSPC
-					&& (descriptor->readHandlerFn || descriptor->writeHandlerFn)){
+					&& (hasRead || hasWrite)){
 				if(refusedPosition < nextRefusedPosition){
 					if(wrappedCount < MAX_REFUSED_DESCRIPTORS)
 						wrapped[wrappedCount++] = descriptor;
@@ -354,14 +354,32 @@ static int fillEPollDescriptor(AioUnixDescriptor** refused, int* refusedCount){
 static uint32_t refusedDescriptorEvents(AioUnixDescriptor* descriptor){
 	uint32_t events = 0;
 
-	if(descriptor->readHandlerFn)
+	if(descriptor->mask & AIO_R)
 		events |= EPOLLIN;
-	if(descriptor->writeHandlerFn)
+	if(descriptor->mask & AIO_W)
 		events |= EPOLLOUT;
 	if(descriptor->addErrno != EPERM)
 		events |= EPOLLERR;
 
 	return events;
+}
+
+/*
+ * Answer the handler of a direction (AIO_R or AIO_W), or NULL if it is not armed, and
+ * disarm it: handlers are one-shot, and aioHandle arms them again. The other direction
+ * stays armed. AIO_X has no handler of its own, so it goes with the last of the two.
+ */
+static aioHandler disarm(AioUnixDescriptor* descriptor, int direction){
+
+	int wasArmed = descriptor->mask & direction;
+
+	descriptor->mask &= ~direction;
+	if((descriptor->mask & AIO_RW) == 0)
+		descriptor->mask = 0;
+
+	if(!wasArmed)
+		return NULL;
+	return direction == AIO_R ? descriptor->readHandlerFn : descriptor->writeHandlerFn;
 }
 
 static int
@@ -373,7 +391,7 @@ aio_handle_events(long microSecondsTimeout){
 	int epollReturn;
 	int withError = 0;
 	uint32_t events;
-	int armed;
+	aioHandler handler;
 	AioUnixDescriptor* triggeredDescriptor;
 
 	int epollDescriptor = -1;
@@ -470,16 +488,12 @@ aio_handle_events(long microSecondsTimeout){
 				events |= EPOLLIN | EPOLLOUT;
 			}
 
-			// Only what is armed is delivered. Clearing the mask aioHandle will re add it
-			armed = triggeredDescriptor->mask;
-			triggeredDescriptor->mask = 0;
-
-			if((events & EPOLLIN) && (armed & AIO_R) && triggeredDescriptor->readHandlerFn){
-				triggeredDescriptor->readHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_R | withError);
+			if((events & EPOLLIN) && (handler = disarm(triggeredDescriptor, AIO_R)) != NULL){
+				handler(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_R | withError);
 			}
-			// The read handler may have disabled the descriptor: then its write handler is NULL
-			if((events & EPOLLOUT) && (armed & AIO_W) && triggeredDescriptor->writeHandlerFn){
-				triggeredDescriptor->writeHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_W | withError);
+			// The read handler may have disabled the descriptor: then nothing is armed
+			if((events & EPOLLOUT) && (handler = disarm(triggeredDescriptor, AIO_W)) != NULL){
+				handler(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_W | withError);
 			}
 		}
 	}
@@ -534,13 +548,17 @@ aioEnable(sqInt fd, void *clientData, int flags)
 
 	if(descriptor == NULL){
 		descriptor = malloc(sizeof(AioUnixDescriptor));
-		descriptor->readHandlerFn = NULL;
-		descriptor->writeHandlerFn = NULL;
 		descriptor->next = descriptorList;
 		descriptorList = descriptor;
-		descriptor->mask = 0;
 	}
 
+	/*
+	 * Nothing is armed, also when fd is known already: that may be the watch of an
+	 * earlier owner of the same number, which closed it without aioDisable
+	 */
+	descriptor->readHandlerFn = NULL;
+	descriptor->writeHandlerFn = NULL;
+	descriptor->mask = 0;
 	descriptor->fd = fd;
 	descriptor->clientData = clientData;
 	descriptor->addErrno = 0;
@@ -591,7 +609,10 @@ aioEnable(sqInt fd, void *clientData, int flags)
 }
 
 
-/* install/change the handler for a descriptor */
+/*
+ * install/change the handler for the events in mask, one-shot; a direction that mask
+ * does not name keeps its handler and stays armed as it was
+ */
 
 void 
 aioHandle(sqInt fd, aioHandler handlerFn, int mask)
@@ -606,9 +627,11 @@ aioHandle(sqInt fd, aioHandler handlerFn, int mask)
 	int hasRead = (mask & AIO_R) == AIO_R;
 	int hasWrite = (mask & AIO_W) == AIO_W;
 
-	descriptor->readHandlerFn = hasRead ? handlerFn : NULL;
-	descriptor->writeHandlerFn = hasWrite ? handlerFn : NULL;
-	descriptor->mask = mask;
+	if(hasRead)
+		descriptor->readHandlerFn = handlerFn;
+	if(hasWrite)
+		descriptor->writeHandlerFn = handlerFn;
+	descriptor->mask |= mask & AIO_RWX;
 }
 
 

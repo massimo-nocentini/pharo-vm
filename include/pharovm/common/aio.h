@@ -48,7 +48,8 @@ EXPORT(void) aioFini(void);
 /* Initialise `fd' for handling by AIO.  `flags' can be 0 (aio takes
  * over the descriptor entirely and the application should not assume
  * anything about its subsequent behaviour) or AIO_EXT (aio will never
- * set NBIO on `fd' or close it on behalf of the client).
+ * set NBIO on `fd' or close it on behalf of the client).  No event is
+ * armed yet, also when `fd' was enabled before.
  */
 EXPORT(void) aioEnable(sqInt fd, void *clientData, int flags);
 
@@ -70,6 +71,9 @@ EXPORT(void) aioEnable(sqInt fd, void *clientData, int flags);
  *
  * A hangup or an error that comes without readiness is reported to every
  * armed direction: the read or write that follows answers what happened.
+ *
+ * NOTE: Windows keeps one handler and one mask per descriptor: there an
+ * aioHandle replaces what an earlier one asked for.
  */
 typedef void (*aioHandler)(sqInt fd, void *clientData, int flag);
 EXPORT(void) aioHandle(sqInt fd, aioHandler handlerFn, int mask);

@@ -1,16 +1,20 @@
-"aio.st - sockets on a real VM.  An ICMP error used to end a UDP socket, or its wait
-(src/unix/aio.c).
+"aio.st - sockets on a real VM.  A wait to receive (src/unix/aio.c, src/osx/aioOSX.c) used to
+cancel a wait to send, and an ICMP error ended a UDP socket or its wait.
 
   connect      a connection to the loopback interface is made and accepted
+  refused      a connection to a port that nobody has, with a process waiting to receive on
+               it: the socket is not connected, and its error says why
   echo         round trips of 64 bytes; the median must be below 50 ms
   throughput   200 MB within 60 s
+  sendDone     a socket with a full send buffer, and a process waiting to receive on it,
+               reports that it can send again, 8 times out of 8
   udp          a socket that gets an ICMP error for a datagram it sent, while it waits to
                receive or before, records it, goes on waiting and receives the next datagram;
                an empty one is no end
 
 Runs on a stock Pharo image (<vm>/pharo --headless <image> st aio.st).  Prints one line per
 check, 'AIO <check> <numbers>: ok' or 'FAILED <reason>', and exits 1 when one failed."
-| out failed check pair both echo throughput udp median loopback refused |
+| out failed check pair both echo throughput fill udp median loopback refused |
 out := Stdio stdout.
 failed := false.
 loopback := #[127 0 0 1].
@@ -66,6 +70,13 @@ throughput := [ :megabytes | both value: [ :a :b | | chunk size received done st
 	received = size ifFalse: [ Error signal: received printString , ' of ' , size printString , ' bytes' ].
 	megabytes printString , ' MB at ' , (received // (duration max: 1)) printString , ' MB/s' ] ].
 
+"write to a socket until it takes no more; answer how many bytes it took"
+fill := [ :socket | | chunk sent count |
+	chunk := ByteArray new: 65536.
+	sent := 0.
+	[ (count := socket primSocket: socket socketHandle sendData: chunk startIndex: 1 count: chunk size) > 0 ] whileTrue: [ sent := sent + count ].
+	sent ].
+
 udp := [ :timeout | | socket peer closed buffer received waiter address wait refuse |
 	buffer := ByteArray new: 100.
 	socket := Socket newUDP.
@@ -99,9 +110,38 @@ udp := [ :timeout | | socket peer closed buffer received waiter address wait ref
 
 { 'idle' -> nil } do: [ :load |
 	check value: load key , ' connect' value: [ both value: [ :a :b | (a isConnected and: [ b isConnected ]) printString ] ].
+	check value: load key , ' refused' value: [ | listener socket port |
+		listener := Socket newTCP.
+		[ listener listenOn: 0 backlogSize: 1 interface: loopback.
+		port := listener localPort ] ensure: [ listener destroy ].
+		socket := Socket newTCP.
+		[ socket connectNonBlockingTo: loopback port: port.
+		socket dataAvailable.	"arms the wait to receive"
+		(Delay forMilliseconds: 100) wait.
+		(socket isUnconnected and: [ refused includes: socket socketError ]) ifFalse: [
+			Error signal: 'state ' , (socket primSocketConnectionStatus: socket socketHandle) printString , ', error ' , socket socketError printString ].
+		'error ' , socket socketError printString ] ensure: [ socket destroy ] ].
 	check value: load key , ' echo' value: [ echo value: 5000 ].
 	3 timesRepeat: [
 		check value: load key , ' throughput' value: [ throughput value: 200 ] ].
+	check value: load key , ' sendDone' value: [ | done |
+		done := (1 to: 8) count: [ :i | both value: [ :a :b | | sent received reader buffer start |
+			sent := fill value: a.
+			reader := [ [ a waitForDataFor: 10 ] on: Error do: [ :e | ] ] forkAt: 45.
+			(Delay forMilliseconds: 20) wait.
+			buffer := ByteArray new: 65536.
+			received := 0.
+			start := Time millisecondClockValue.
+			[ received < sent and: [ (Time millisecondsSince: start) < 5000 ] ] whileTrue: [
+				b dataAvailable
+					ifTrue: [ received := received + (b receiveDataInto: buffer) ]
+					ifFalse: [ (Delay forMilliseconds: 1) wait ] ].
+			start := Time millisecondClockValue.
+			[ a sendDone or: [ (Time millisecondsSince: start) > 1000 ] ] whileFalse: [ (Delay forMilliseconds: 5) wait ].
+			reader terminate.
+			a sendDone ] ].
+		done = 8 ifFalse: [ Error signal: done printString , ' of 8' ].
+		'8 of 8' ].
 	check value: load key , ' udp' value: [ udp value: 5 ] ].
 
 Smalltalk exit: (failed ifTrue: [ 1 ] ifFalse: [ 0 ])

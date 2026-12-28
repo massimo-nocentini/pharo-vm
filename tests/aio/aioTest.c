@@ -57,9 +57,15 @@ count(sqInt fd, void *clientData, int flag)
 	calls->lastFd = fd;
 }
 
+/* two handlers, to see which one is called */
+static Calls readerCalls, writerCalls;
+static void reader(sqInt fd, void *clientData, int flag) { (void)clientData; count(fd, &readerCalls, flag); }
+static void writer(sqInt fd, void *clientData, int flag) { (void)clientData; count(fd, &writerCalls, flag); }
+
 static int rearm = 1;
 static void rearmingWriter(sqInt fd, void *clientData, int flag) { count(fd, clientData, flag); if (rearm) aioHandle(fd, rearmingWriter, AIO_WX); }
 static void disabler(sqInt fd, void *clientData, int flag) { count(fd, clientData, flag); aioDisable(fd); }
+static void suspender(sqInt fd, void *clientData, int flag) { count(fd, clientData, flag); aioSuspend(fd, AIO_W); }
 
 static void
 polls(int n)
@@ -230,6 +236,74 @@ halfClosedPeer(void)
 	return 1;
 }
 
+/* a writer waits, then a reader arms the same descriptor: both are served */
+static int
+cumulative(void)
+{
+	int s[2], i;
+
+	must(tcpPair(s));
+	must(fill(s[0]));
+	aioEnable(s[0], NULL, AIO_EXT);
+	aioHandle(s[0], writer, AIO_WX);
+	aioHandle(s[0], reader, AIO_RX);
+	must(write(s[1], "x", 1) == 1);
+	check(pollUntil(&readerCalls.reads));
+	check(readerCalls.reads == 1 && readerCalls.writes == 0 && writerCalls.writes == 0);
+	/* the write side is still armed */
+	for (i = 0; i < 200 && !writerCalls.writes; i++) {
+		must(drain(s[1]));
+		aioPoll(10 * 1000);
+	}
+	polls(3);
+	check(writerCalls.writes == 1 && writerCalls.reads == 0 && readerCalls.reads == 1);
+	return 1;
+}
+
+/* one handler for both directions is called for each, and once */
+static int
+sameHandler(void)
+{
+	Calls calls = { 0 };
+	int s[2];
+
+	must(tcpPair(s));
+	must(write(s[1], "x", 1) == 1);
+	usleep(20 * 1000);
+	aioEnable(s[0], &calls, AIO_EXT);
+	aioHandle(s[0], count, AIO_W);
+	aioHandle(s[0], count, AIO_R);
+	polls(5);
+	check(calls.reads == 1 && calls.writes == 1);
+	aioHandle(s[0], count, AIO_RW);
+	polls(5);
+	check(calls.reads == 2 && calls.writes == 2);
+	return 1;
+}
+
+/* a descriptor enabled anew starts with nothing armed: it may be another file by now */
+static int
+enabledAnew(void)
+{
+	Calls old = { 0 }, new = { 0 };
+	int s[2];
+
+	must(tcpPair(s));
+	aioEnable(s[0], &old, AIO_EXT);
+	must(fill(s[0]));
+	aioHandle(s[0], count, AIO_W);
+	aioEnable(s[0], &new, AIO_EXT);
+	aioHandle(s[0], count, AIO_R);
+	must(drain(s[1]));
+	usleep(20 * 1000);
+	must(drain(s[1]));
+	must(write(s[1], "x", 1) == 1);
+	check(pollUntil(&new.reads));
+	polls(3);
+	check(new.reads == 1 && new.writes == 0 && old.reads == 0 && old.writes == 0);
+	return 1;
+}
+
 /* only what is armed is delivered, also at a hangup, which makes both sides ready */
 static int
 unarmedDirection(void)
@@ -290,7 +364,7 @@ oneShot(void)
 	return 1;
 }
 
-/* a handler may disable its descriptor, both directions being ready */
+/* a handler may disable its descriptor, or suspend the other direction, both being ready */
 static int
 disableInHandler(void)
 {
@@ -301,6 +375,13 @@ disableInHandler(void)
 	must(write(s[1], "x", 1) == 1);
 	usleep(20 * 1000);
 	aioEnable(s[0], &calls, AIO_EXT);
+	aioHandle(s[0], suspender, AIO_RW);
+	polls(5);
+	check(calls.reads + calls.writes >= 1);
+#if defined(__linux__)	/* the read side comes first; kqueue gives them in any order */
+	check(calls.reads == 1 && calls.writes == 0);
+#endif
+	memset(&calls, 0, sizeof(calls));
 	aioHandle(s[0], disabler, AIO_RWX);
 	polls(5);
 	check(calls.reads + calls.writes == 1);
@@ -317,6 +398,9 @@ static struct { const char *name; int (*run)(void); } cases[] = {
 	{ "udp-error", udpError },
 #endif
 	{ "half-closed-peer", halfClosedPeer },
+	{ "cumulative", cumulative },
+	{ "same-handler", sameHandler },
+	{ "enabled-anew", enabledAnew },
 	{ "unarmed-direction", unarmedDirection },
 	{ "one-shot", oneShot },
 	{ "disable-in-handler", disableInHandler },
