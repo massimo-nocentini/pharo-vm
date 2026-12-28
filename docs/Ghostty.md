@@ -255,7 +255,7 @@ Every primitive may fail with `#'bad number of arguments'`, `#'bad argument'` an
 | `primitiveTerminalPaste` | t, text BA, into BA (12 bytes more than the text) | same | no modification, insufficient C memory |
 | `primitiveTerminalFocus` | t, gained Boolean, into BA | same (0 when the program did not ask) | no modification |
 | `primitiveTerminalScroll` | t, rows Int (negative: into the history), or nil: to the bottom | 0 or a negative result | - |
-| `primitiveTerminalSetColors` | t, foreground, background Int, 0xRRGGBB | 0 or a negative result | - |
+| `primitiveTerminalSetColors` | t, foreground, background Int, 0xRRGGBB: the default colours, white on black in a new terminal, until the program sets others (OSC 10 and 11) and again when it resets them | 0 or a negative result | - |
 | `primitiveTerminalTitle` | t | the title, BA of UTF-8 | insufficient object memory |
 | `primitiveTerminalIsHeld` | t | whether the program holds the display (mode 2026) | - |
 
@@ -299,7 +299,7 @@ In the old UTF-8 mouse mode (1005) a position at cell 2015 or beyond answers 0: 
 
 - `header`, one word each: 0 changed rows, 1 columns, 2 rows, 3 and 4 the cursor's column and row, 5 cursor visible, 6 its style (0 bar, 1 block, 2 underline, 3 hollow block), 7 its colour (16rFFFFFFFF: none of its own), 8 foreground, 9 background, 10 bytes used in `clusters`, 11 alternate screen, 12 the program wants the mouse, 13 bells and 14 changes of the title so far, 15 rows of the screen and its history, 16 the first one shown, 17 how many are shown, 18 the cursor is on the second half of a wide character, 19 the cursor blinks; the others are 0.
 - `grid`, four words a cell, row by row: the code point (0: empty), foreground, background (0xRRGGBB, with the palette, inverse, faint and invisible already applied), and attributes: bits 0 to 15 `GhosttyStyleFlags` (bold is bit 0), 16 and 17 the width (0 narrow, 1 wide, 2 and 3 the spacers after and before a wide one), 18 selected, 19 a background of its own, 20 the cell has a cluster.
-- `dirtyRows`: the numbers of the rows written, from 0, ascending.
+- `dirtyRows`: the numbers of the rows written, from 0, ascending. All of them when the default colours have changed: the cells hold those too.
 - `clusters`: for each cell of several code points in those rows, the cell's index in the grid (from 0) and the size of its text, 32 bits each in the machine's order, then the text in UTF-8, padded to 4 bytes. A cell has at most 17 code points, so 76 bytes a cell always suffice. A cell whose record has no room keeps only its first code point.
 
 ## Tests
@@ -307,7 +307,7 @@ In the old UTF-8 mouse mode (1005) a position at cell 2015 or beyond answers 0: 
     sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vm-build <build> [--zig <zig>]
     <vm>/pharo --headless <image> --no-default-preferences st plugins/GhosttyPlugin/tests/ci-load.st
 
-`run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the table of the slowest steps is from programs that are not in the lane; for a resize and 80/132 columns with a history full of clusters or links it allows 250 ms) and under ASan and UBSan, the pseudo-terminals the same way with real programs, the painter with random pictures against a stand-in for cairo, which can fail at each call, and with a real one (`--cairo <libcairo>`), the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
+`run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the table of the slowest steps is from programs that are not in the lane; for a resize and 80/132 columns with a history full of clusters or links it allows 250 ms; on a busy machine such a limit is missed by chance, so a flood that misses it runs again, and fails when three runs missed it: `tests/limit.h`) and under ASan and UBSan, the pseudo-terminals the same way with real programs, the painter with random pictures against a stand-in for cairo, which can fail at each call, and with a real one (`--cairo <libcairo>`), the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
 `--vt <libghostty-vt.a> --vt-include <dir>` instead of `--vm-build` needs no VM.
 The probe compiles its own primitive methods, so any image will do; it runs a terminal and three programs (one that prints and exits 3, a silent one, and one that is not there), beside a process that never ends, and sees a painter refused without a cairo; it prints `GhosttyPlugin <platform> 1.1.0 1 ok` and exits 0, or exits 1.
 

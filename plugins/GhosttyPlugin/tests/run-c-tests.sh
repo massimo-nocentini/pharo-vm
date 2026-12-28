@@ -6,7 +6,9 @@
 #       [--zig PATH] [--build DIR] [--only LIST] [--fuzz-seconds N]
 #       [--glue-rounds N]
 #
-# Lanes, each with -Wall -Wextra -Werror for the plugin's files:
+# Lanes, each with -Wall -Wextra -Werror for the plugin's files.  What misses a
+# time limit runs again, up to three times in all, and fails when every run
+# missed it; each miss is printed (tests/limit.h):
 #
 #   engine       tests/enginetest.c with the engine and libghostty-vt, without
 #                a VM: at -O2, where a call that feeds a terminal fails when it

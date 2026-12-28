@@ -7,7 +7,7 @@
  * functions; then the same pictures, and those that need real glyphs, with the
  * library CAIRO ("": none) and the monospaced font FAMILY.  With "limit" also
  * the times of slow screens, and of their rows: one row may take 25 ms of CPU,
- * and 100 when it has glyphs that cairo has not drawn before.
+ * and 100 when it has glyphs that cairo has not drawn before (limit.h).
  *
  * The pictures are random: grids with every attribute, clusters as the frames
  * of a terminal have them, and what a terminal showed after random output.  No
@@ -24,6 +24,7 @@
 
 #include "gvCairo.h"
 #include "fakecairo.h"
+#include "limit.h"
 
 static long checks, failures;
 
@@ -1272,11 +1273,52 @@ scene(int kind, int columns, int rows)
 	return p;
 }
 
+/* Answers the slowest row, and the whole screen in *whole: the best of three,
+ * but for glyphs that are new only once */
+static double
+timeScene(int kind, int columns, int rows, double *whole)
+{
+	static double fresh = 14.0;
+	const int64_t g = newPainter(kind == NEW_GLYPHS ? (fresh += 0.01) : 14);
+	Picture p = scene(kind, columns, rows);
+	uint32_t *pixels = newPixels(&p);
+	double slowest = 1e9;
+	int y, k;
+
+	*whole = 1e9;
+	for (k = 0; k < (kind == NEW_GLYPHS ? 1 : 3); k++) {
+		double worst = 0, start, one;
+
+		if (kind != NEW_GLYPHS) {
+			start = cpuMs();
+			CHECK(paintAll(painterOf(g), &p, pixels) == 0);
+			one = cpuMs() - start;
+			*whole = one < *whole ? one : *whole;
+		}
+		start = cpuMs();
+		for (y = 0; y < p.rows; y++) {
+			const double from = cpuMs();
+
+			p.dirty[0] = (uint32_t)y;
+			CHECK(paint(painterOf(g), &p, pixels, 1) == 0);
+			one = cpuMs() - from;
+			worst = one > worst ? one : worst;
+		}
+		if (kind == NEW_GLYPHS) {
+			*whole = cpuMs() - start;
+		}
+		slowest = worst < slowest ? worst : slowest;
+	}
+	CHECK(gvRelease(g) == 0);
+	free(pixels);
+	freePicture(&p);
+	return slowest;
+}
+
 static void
 testTimes(void)
 {
 	static const int sizes[][2] = { { 120, 40 }, { 480, 135 }, { 640, 180 } };
-	static double fresh = 14.0;
 	int s, kind;
 
 	printf("%-54s %9s %9s %9s %9s %9s\n", "paint, CPU ms", "120 x 40", "480 x 135", "640 x 180", "a row 120", "a row 640");
@@ -1284,39 +1326,14 @@ testTimes(void)
 		double whole[3], slowest[3];
 
 		for (s = 0; s < 3; s++) {
-			const int64_t g = newPainter(kind == NEW_GLYPHS ? (fresh += 0.01) : 14);
-			Picture p = scene(kind, sizes[s][0], sizes[s][1]);
-			uint32_t *pixels = newPixels(&p);
-			int y, k;
+			char name[100];
+			int misses = 0;
 
-			whole[s] = slowest[s] = 1e9;
-			for (k = 0; k < (kind == NEW_GLYPHS ? 1 : 3); k++) {
-				double worst = 0, start, one;
-
-				if (kind != NEW_GLYPHS) {
-					start = cpuMs();
-					CHECK(paintAll(painterOf(g), &p, pixels) == 0);
-					one = cpuMs() - start;
-					whole[s] = one < whole[s] ? one : whole[s];
-				}
-				start = cpuMs();
-				for (y = 0; y < p.rows; y++) {
-					const double from = cpuMs();
-
-					p.dirty[0] = (uint32_t)y;
-					CHECK(paint(painterOf(g), &p, pixels, 1) == 0);
-					one = cpuMs() - from;
-					worst = one > worst ? one : worst;
-				}
-				if (kind == NEW_GLYPHS) {
-					whole[s] = cpuMs() - start;
-				}
-				slowest[s] = worst < slowest[s] ? worst : slowest[s];
-			}
-			CHECKF(slowest[s] < (kind == NEW_GLYPHS ? 100 : 25), "a row of %d cells, %s: %.1f ms", p.columns, sceneNames[kind], slowest[s]);
-			CHECK(gvRelease(g) == 0);
-			free(pixels);
-			freePicture(&p);
+			sprintf(name, "a row of %d cells, %s", sizes[s][0], sceneNames[kind]);
+			do {
+				slowest[s] = timeScene(kind, sizes[s][0], sizes[s][1], &whole[s]);
+			} while (againAfter(slowest[s], kind == NEW_GLYPHS ? 100 : 25, name, &misses));
+			CHECKF(misses < LIMIT_RUNS, "%s: over the limit in each of %d runs", name, LIMIT_RUNS);
 		}
 		printf("%-54s %9.2f %9.2f %9.2f %9.3f %9.3f\n", sceneNames[kind], whole[0], whole[1], whole[2], slowest[0], slowest[2]);
 	}
