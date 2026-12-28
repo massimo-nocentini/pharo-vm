@@ -315,13 +315,14 @@ The tests of `ghostty.st`, from its checkout in `plugins/GhosttyPlugin/ghostty.s
 
     sh plugins/GhosttyPlugin/tests/run-st-tests.sh <vm>/pharo <Pharo 15 image, zipped or not>
 
-**CI** (`.github/workflows/build.yml`): the `linux` and `macos` jobs build the VM with the plugin.
-On the VM of each zip they run the probe; they check the licences, the exported and imported symbols, and that the plugin needs no newer glibc or macOS than the VM; then they run the C tests and those of `ghostty.st`.
-These steps run also when an earlier one failed, and leave what they printed in the artifact `ghostty-logs-<system>-<architecture>`; on macOS with a description of the machine and of the plugin, and with the crash reports.
-There each lane runs by itself under `tests/ci-watch.sh`, which stops one that hangs and writes down where; the lane `fuzz` does not run (Xcode's clang has no libFuzzer), and a failure of `ghostty.st` does not fail the job yet.
+**CI** (`.github/workflows/build.yml`): the `linux` and `macos` jobs build the VM with the plugin, and so do `llvm-ir` and `llvm-ir-macos` for the zips of the LLVM-IR VM.
+On the VM of each zip `tests/check-zip.sh` runs the probe, and checks the licences, the exported and imported symbols, and that the plugin needs no library that the zip lacks and no newer glibc or macOS than the VM.
+The first two jobs then run the C tests, which need no VM, and all but `llvm-ir-macos` the tests of `ghostty.st`.
+These steps run also when an earlier one failed, and leave what they printed in the artifact `ghostty-logs-<system>-<architecture>` (`-llvmir` at its end for the LLVM-IR VM); on macOS with a description of the machine and of the plugin, and with the crash reports.
+On macOS each lane of the C tests runs by itself under `tests/ci-watch.sh`, which stops one that hangs and writes down where; the lane `fuzz` does not run (Xcode's clang has no libFuzzer), and a failure of `ghostty.st` does not fail the job yet.
 The step "Install Zig 0.17.1" installs the pinned Zig (`scripts/fetch-zig.sh`), and the configure gets it as `GHOSTTY_ZIG_EXECUTABLE`.
-The three archives are cached, and so is the library, except on the runs that publish a release.
-The jobs that build a VM for other ends (`generate`, `llvm-ir`, `llvm-ir-macos`, the host tree of `make wasm`) say `-DFEATURE_PLUGIN_GHOSTTY=OFF`.
+The three archives are cached, and so is the library, except on the runs that publish a release; the jobs of one system and architecture share the caches.
+The trees that build a VM for other ends (that of `generate`, those of the LLVM-IR jobs but the one of the zip, the host tree of `make wasm`) say `-DFEATURE_PLUGIN_GHOSTTY=OFF`.
 
 ## A new libghostty-vt
 
