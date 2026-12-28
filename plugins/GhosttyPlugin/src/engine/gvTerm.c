@@ -25,6 +25,8 @@
 #define SLICE_LETTERS_WORK (1 << 15)	/* letters of a slice * the longer side */
 #define COLUMNS_132 132			/* a program can switch to them, which gvTerm's columns do not follow */
 #define ESC 0x1b
+#define GV_DEFAULT_FOREGROUND 0xFFFFFF
+#define GV_DEFAULT_BACKGROUND 0x000000
 #define SCROLL_MAX (INT64_C(1) << 31)
 #define POSITION_MAX 16777216.0		/* 2^24 pixels: exact in a float, and an int in the library */
 #define UTF8_MOUSE_MAX 2015		/* the last cell that the mouse format of mode 1005 can say */
@@ -58,6 +60,7 @@ struct gvTerm {
 	bool held;
 	uint32_t bells, titles;
 	uint32_t columns, rows, cellWidth, cellHeight;
+	uint32_t foreground, background;	/* the default colours of the last frame */
 };
 
 static uint64_t repliesDropped;
@@ -234,7 +237,9 @@ setOptions(gvTerm *t, uint64_t scrollbackBytes)
 			return code;
 		}
 	}
-	return 0;
+	/* While one of the two is unset the library neither says what a program does
+	 * to them (OSC 10 and 11, reverse video) nor answers one that asks. */
+	return gvTermSetColors(t, GV_DEFAULT_FOREGROUND, GV_DEFAULT_BACKGROUND);
 }
 
 GV_API int64_t
@@ -696,6 +701,18 @@ fillCluster(gvTerm *t, uint32_t cell, uint8_t *pool, size_t used, size_t size)
 	return n < size - used ? n : size - used;
 }
 
+/* The iterator to the next row that changed, or to the next one of all; *y is
+ * its number, and UINT16_MAX before the first */
+static bool
+nextRow(gvTerm *t, bool all, uint16_t *y)
+{
+	if (!all) {
+		return ghostty_render_state_row_iterator_next_dirty(t->rowIterator, y);
+	}
+	++*y;
+	return ghostty_render_state_row_iterator_next(t->rowIterator);
+}
+
 GV_API int
 gvTermFrame(gvTerm *t, uint32_t header[GV_HEADER_WORDS], uint32_t *grid, size_t gridWords,
 	uint32_t *dirtyRows, size_t dirtyWords, uint8_t *clusters, size_t clusterSize)
@@ -703,7 +720,8 @@ gvTermFrame(gvTerm *t, uint32_t header[GV_HEADER_WORDS], uint32_t *grid, size_t 
 	const uint32_t columns = t->columns, rows = t->rows;
 	uint32_t dirty = 0, foreground, background;
 	size_t pool = 0;
-	uint16_t y;
+	uint16_t y = UINT16_MAX;
+	bool all;
 	int code;
 
 	memset(header, 0, GV_HEADER_WORDS * sizeof *header);
@@ -719,7 +737,9 @@ gvTermFrame(gvTerm *t, uint32_t header[GV_HEADER_WORDS], uint32_t *grid, size_t 
 	}
 	foreground = header[GV_H_FOREGROUND];
 	background = header[GV_H_BACKGROUND];
-	while (dirty < rows && ghostty_render_state_row_iterator_next_dirty(t->rowIterator, &y)) {
+	/* the cells hold these two, and the library marks no row when they change */
+	all = foreground != t->foreground || background != t->background;
+	while (dirty < rows && nextRow(t, all, &y)) {
 		uint32_t *out, x;
 
 		if (y >= rows) {
@@ -753,6 +773,8 @@ gvTermFrame(gvTerm *t, uint32_t header[GV_HEADER_WORDS], uint32_t *grid, size_t 
 	if ((code = ghostty_render_state_clean(t->state)) != 0) {
 		return code;
 	}
+	t->foreground = foreground;
+	t->background = background;
 	return (int)dirty;
 }
 
