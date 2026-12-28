@@ -31,3 +31,6 @@
 [submodule "plugins/LLVMOrcPlugin/llvm.st"]
 	path = plugins/LLVMOrcPlugin/llvm.st
 	url = https://github.com/massimo-nocentini/llvm.st.git
+[submodule "plugins/GhosttyPlugin/ghostty.st"]
+	path = plugins/GhosttyPlugin/ghostty.st
+	url = https://github.com/massimo-nocentini/ghostty.st.git

@@ -1027,6 +1027,13 @@ jobs:
           needed=$(readelf -d "$plugin" | grep NEEDED)
           echo "$needed"
           case $needed in *libstdc++*|*libgcc_s*|*libcairo*) bad "needs one library too many" ;; esac
+          # what the plugin loads is in the zip, or the C library: nothing of Zig
+          # or of libghostty-vt is a file of its own, all of it is in the plugin
+          loads=$(ldd "$plugin")
+          echo "$loads"
+          if grep 'not found' <<<"$loads"; then bad "needs a library that is not there"; fi
+          others=$(grep '=> /' <<<"$loads" | grep -v -F "=> $lib/" | grep -v -E '^[[:space:]]*(libc|libm|libdl|libpthread|librt)\.so' || true)
+          test -z "$others" || bad "takes from the machine what the zip should hold: $others"
           # the newest GLIBC_ version that the files need
           glibc() { objdump -T "$@" | { grep -o 'GLIBC_[0-9.]*' || true; } | sort -uV | tail -n 1; }
           mine=$(glibc "$plugin")
@@ -1053,12 +1060,12 @@ jobs:
             --cairo-include "$RUNNER_TEMP/cairo-stack/include/cairo" \
             --zig "$RUNNER_TEMP/zig/zig" 2>&1 | tee "$RUNNER_TEMP/ghostty/c-tests.txt"
 
-      # The tests of its Smalltalk side, once the submodule
-      # plugins/GhosttyPlugin/ghostty.st is there (without it the step is
-      # skipped), in the stock Pharo 15 image: sessions, windows, and floods
-      # beside which a process of the UI's priority must get its turns
+      # The tests of its Smalltalk side, the submodule
+      # plugins/GhosttyPlugin/ghostty.st, in the stock Pharo 15 image: sessions,
+      # windows, and floods beside which a process of the UI's priority must get
+      # its turns
       - name: Test ghostty.st on the zip
-        if: ${{ !cancelled() && steps.vm.outcome == 'success' && hashFiles('plugins/GhosttyPlugin/ghostty.st/src/BaselineOfGhosttyVT/**') != '' }}
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
         timeout-minutes: 30
         shell: bash
         run: |
@@ -2775,6 +2782,9 @@ jobs:
           if grep -E ' _+(ghostty_|gv[A-Z])' <<<"$exported"; then bad "exports names of libghostty-vt or of the engine"; fi
           imported=$(nm -u "$plugin")
           if grep -E '(^| )_+(ghostty_|gv[A-Z]|cairo_|pthread_create)' <<<"$imported"; then bad "imports what it must not"; fi
+          # as on Linux: all else that it loads is in the app, or part of macOS
+          others=$(otool -L "$plugin" | sed 1d | grep -v -E '^[[:space:]]*(@|/usr/lib/|/System/Library/)' || true)
+          test -z "$others" || bad "takes from the machine what the zip should hold: $others"
           minos() { otool -l "$1" | awk '$1 == "minos" { v = $2 } END { print v }'; }
           mine=$(minos "$plugin") vm=$(minos "$app/MacOS/Plugins/libPharoVMCore.dylib")
           echo "libGhosttyPlugin.dylib needs macOS $mine, the VM $vm"
@@ -2804,7 +2814,7 @@ jobs:
       # Linux only for now, and some of its tests read /proc.  The figures and
       # failures are in the log; drop continue-on-error when they are mended
       - name: Test ghostty.st on the zip
-        if: ${{ !cancelled() && steps.vm.outcome == 'success' && hashFiles('plugins/GhosttyPlugin/ghostty.st/src/BaselineOfGhosttyVT/**') != '' }}
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 30
         shell: bash

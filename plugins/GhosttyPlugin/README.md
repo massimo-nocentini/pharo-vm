@@ -1,6 +1,6 @@
 # GhosttyPlugin
 
-The GhosttyPlugin gives Pharo on 64-bit Linux and macOS a terminal and the programs that run in it: libghostty-vt 1.1.0, the core of [Ghostty](https://ghostty.org), linked statically into the plugin, pseudo-terminals over the VM's aio, and a painter that draws the rows of a terminal into a Form with cairo, which it finds at run time. Its Smalltalk side is the repository `ghostty.st`. OFF by default: `-DFEATURE_PLUGIN_GHOSTTY=ON` (Zig 0.17.1, which the build fetches, compiles the library in 3 to 5 minutes).
+The GhosttyPlugin gives Pharo on 64-bit Linux and macOS a terminal and the programs that run in it: libghostty-vt 1.1.0, the core of [Ghostty](https://ghostty.org), linked statically into the plugin, pseudo-terminals over the VM's aio, and a painter that draws the rows of a terminal into a Form with cairo, which it finds at run time. Its Smalltalk side is the submodule `ghostty.st`. OFF by default: `-DFEATURE_PLUGIN_GHOSTTY=ON` (Zig 0.17.1, which the build fetches, compiles the library in 3 to 5 minutes).
 
 **Layout:**
 - `src/common/GhosttyPlugin.c`: the glue, the only file that includes the VM's headers: the module functions, the 4 module, 13 terminal, 8 pseudo-terminal and 3 painter primitives, their argument checks and the objects they answer.

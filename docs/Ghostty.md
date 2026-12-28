@@ -1,10 +1,10 @@
 # Ghostty: a terminal in the VM
 
 The GhosttyPlugin gives Pharo on 64-bit Linux and macOS the terminal of [Ghostty](https://ghostty.org): libghostty-vt 1.1.0 (escape sequences, screen, history, keys, mouse, paste), linked statically into the plugin.
-Its Smalltalk side is the repository `ghostty.st`.
 It starts a program on a pseudo-terminal, moves the bytes between the program and the terminal, and says when the program ends.
 The image asks for the rows that changed, and gets the bytes to send for a key, a mouse event or a paste, all in buffers that belong to the image.
 It can have those rows painted into a 32-bit Form, with the glyphs of cairo.
+The Smalltalk side is the submodule `plugins/GhosttyPlugin/ghostty.st`, the repository [ghostty.st](https://github.com/massimo-nocentini/ghostty.st) (`git submodule update --init plugins/GhosttyPlugin/ghostty.st`).
 
 Files, in `plugins/GhosttyPlugin`:
 
@@ -316,7 +316,7 @@ The tests of `ghostty.st`, from its checkout in `plugins/GhosttyPlugin/ghostty.s
     sh plugins/GhosttyPlugin/tests/run-st-tests.sh <vm>/pharo <Pharo 15 image, zipped or not>
 
 **CI** (`.github/workflows/build.yml`): the `linux` and `macos` jobs build the VM with the plugin.
-On the VM of each zip they run the probe; they check the licences, the exported and imported symbols, and that the plugin needs no newer glibc or macOS than the VM; then they run the C tests and, once the submodule is there, those of `ghostty.st`.
+On the VM of each zip they run the probe; they check the licences, the exported and imported symbols, and that the plugin needs no newer glibc or macOS than the VM; then they run the C tests and those of `ghostty.st`.
 These steps run also when an earlier one failed, and leave what they printed in the artifact `ghostty-logs-<system>-<architecture>`; on macOS with a description of the machine and of the plugin, and with the crash reports.
 There each lane runs by itself under `tests/ci-watch.sh`, which stops one that hangs and writes down where; the lane `fuzz` does not run (Xcode's clang has no libFuzzer), and a failure of `ghostty.st` does not fail the job yet.
 The step "Install Zig 0.17.1" installs the pinned Zig (`scripts/fetch-zig.sh`), and the configure gets it as `GHOSTTY_ZIG_EXECUTABLE`.
