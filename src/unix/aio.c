@@ -66,6 +66,7 @@ typedef struct _AioUnixDescriptor {
 	aioHandler writeHandlerFn;
 	struct _AioUnixDescriptor* next;
 	int mask;
+	int flags;		/* as given to aioEnable */
 	int addErrno;	/* why epoll_ctl last refused fd (0 if it did not); it is logged once */
 
 } AioUnixDescriptor;
@@ -89,7 +90,7 @@ static int dispatchDepth = 0;
  */
 AioUnixDescriptor* AioUnixDescriptor_find(sqInt fd);
 void AioUnixDescriptor_remove(sqInt fd);
-void AioUnixDescriptor_removeAll();
+void AioUnixDescriptor_removeInternal();
 static void AioUnixDescriptor_freeRetired();
 
 /*
@@ -147,15 +148,17 @@ aioInit(void)
 #endif
 }
 
-/* disable handlers and close all handled non-exteral descriptors */
+/*
+ * Forget the descriptors aio took over. Those of AIO_EXT belong to other clients, which
+ * still wait for them: the SocketPlugin calls this when it is unloaded, not when the VM
+ * ends. For the same reason aio goes on working, and SIGIO keeps its handler: a socket
+ * opened later, or left open, raises it, and its default action ends the process.
+ */
 
 void 
 aioFini(void)
 {	
-	AioUnixDescriptor_removeAll();
-#if !defined(__EMSCRIPTEN__)
-	signal(SIGIO, SIG_DFL);
-#endif
+	AioUnixDescriptor_removeInternal();
 }
 
 
@@ -615,6 +618,7 @@ aioEnable(sqInt fd, void *clientData, int flags)
 	descriptor->mask = 0;
 	descriptor->fd = fd;
 	descriptor->clientData = clientData;
+	descriptor->flags = flags;
 	descriptor->addErrno = 0;
 
 	logTrace("Enabling FD: %d", (int) descriptor->fd);
@@ -799,12 +803,17 @@ void AioUnixDescriptor_remove(sqInt fd){
 
 }
 
-void AioUnixDescriptor_removeAll(){
+/* Remove the descriptors that are not external (AIO_EXT) */
+void AioUnixDescriptor_removeInternal(){
+	AioUnixDescriptor** link = &descriptorList;
 	AioUnixDescriptor* current;
 
-	while(descriptorList != NULL){
-		current = descriptorList;
-		descriptorList = current->next;
-		AioUnixDescriptor_retire(current);
+	while((current = *link) != NULL){
+		if((current->flags & AIO_EXT) == AIO_EXT){
+			link = &current->next;
+		}else{
+			*link = current->next;
+			AioUnixDescriptor_retire(current);
+		}
 	}
 }

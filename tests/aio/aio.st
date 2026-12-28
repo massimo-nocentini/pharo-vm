@@ -13,6 +13,7 @@ a process looping at priority 20 (below every other one here) and without:
   udp          a socket that gets an ICMP error for a datagram it sent, while it waits to
                receive or before, records it, goes on waiting and receives the next datagram;
                an empty one is no end
+  reload       after the SocketPlugin was unloaded a new socket works
 
 Runs on a stock Pharo image (<vm>/pharo --headless <image> st aio.st).  Prints one line per
 check, 'AIO <check> <numbers>: ok' or 'FAILED <reason>', and exits 1 when one failed."
@@ -148,4 +149,8 @@ udp := [ :timeout | | socket peer closed buffer received waiter address wait ref
 	check value: load key , ' udp' value: [ udp value: 5 ] ]
 		ensure: [ busy ifNotNil: [ busy terminate ] ] ].
 
+check value: 'reload' value: [
+	Smalltalk vm unloadModule: 'SocketPlugin'.
+	NetNameResolver initializeNetwork.
+	echo value: 100 ].
 Smalltalk exit: (failed ifTrue: [ 1 ] ifFalse: [ 0 ])

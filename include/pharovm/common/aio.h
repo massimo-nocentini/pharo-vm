@@ -43,6 +43,10 @@
 #define AIO_RWX	(AIO_R | AIO_W | AIO_X)
 
 EXPORT(void) aioInit(void);
+
+/* Forget the descriptors aio took over (enabled without AIO_EXT), without
+ * calling their handlers.  The external ones, and aio itself, go on working.
+ */
 EXPORT(void) aioFini(void);
 
 /* Initialise `fd' for handling by AIO.  `flags' can be 0 (aio takes

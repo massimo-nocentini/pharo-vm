@@ -477,6 +477,38 @@ pollReady(void)
 	return 1;
 }
 
+/* aioFini forgets what aio took over, keeps the external descriptors, and aio goes on */
+static int
+fini(void)
+{
+	Calls external = { 0 }, own = { 0 }, later = { 0 };
+	int p[2], s[2], t[2];
+
+	must(pipe(p) == 0 && tcpPair(s));
+	aioEnable(s[0], &own, 0);
+	aioHandle(s[0], count, AIO_RX);
+	aioEnable(p[0], &external, AIO_EXT);
+	aioHandle(p[0], count, AIO_R);
+	aioFini();
+#if defined(__linux__)	/* the other one is empty */
+	must(write(s[1], "x", 1) == 1);	/* raises SIGIO: nobody disabled that */
+	usleep(20 * 1000);
+	polls(3);
+	check(own.reads == 0);
+#endif
+	must(write(p[1], "x", 1) == 1);
+	check(pollUntil(&external.reads));
+
+	/* a socket opened afterwards, as by a SocketPlugin loaded again */
+	must(tcpPair(t));
+	aioEnable(t[0], &later, 0);
+	aioHandle(t[0], count, AIO_RX);
+	must(write(t[1], "x", 1) == 1);
+	check(pollUntil(&later.reads));
+	check(later.reads == 1 && external.reads == 1);
+	return 1;
+}
+
 static struct { const char *name; int (*run)(void); } cases[] = {
 	{ "hangup-pipe", hangupPipe },
 	{ "hangup-pty", hangupPty },
@@ -491,6 +523,7 @@ static struct { const char *name; int (*run)(void); } cases[] = {
 	{ "one-shot", oneShot },
 	{ "disable-in-handler", disableInHandler },
 	{ "poll-ready", pollReady },
+	{ "fini", fini },
 };
 
 int
