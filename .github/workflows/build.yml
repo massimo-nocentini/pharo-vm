@@ -237,7 +237,7 @@ jobs:
       # SDL, which links none of them; libssl-dev is for SqueakSSL (the
       # OpenSSL of libssh2 is the stack's, built with perl and make).  For the
       # GhosttyPlugin: patch (its library is patched) and DejaVu Sans Mono (the
-      # font of its tests); Zig is not installed, cmake/ghostty.cmake fetches it
+      # font of its tests); Zig has a step of its own
       - name: Install the dependencies
         run: |
           sudo apt-get update
@@ -330,6 +330,15 @@ jobs:
             build/downloads/libghostty-vt-*
           key: ghostty-archives-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake') }}
 
+      # The official archive of ziglang.org for this runner.  The script reads the
+      # version and the SHA256 from cmake/ghostty.cmake: the pin that a build
+      # outside the CI uses too, and the Zig this library was developed with
+      - name: Install Zig 0.17.1
+        run: |
+          sh scripts/fetch-zig.sh --prefix "$RUNNER_TEMP/zig" --downloads build/downloads
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
       - name: Restore libghostty-vt
         if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -353,6 +362,7 @@ jobs:
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
             -DFEATURE_PLUGIN_GHOSTTY=ON \
+            -DGHOSTTY_ZIG_EXECUTABLE="$RUNNER_TEMP/zig/zig" \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure.txt"
           grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure.txt"
@@ -1041,7 +1051,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ghostty"
           sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vm-build build \
             --cairo-include "$RUNNER_TEMP/cairo-stack/include/cairo" \
-            --zig "$(ls "$PWD"/build/deps/zig/*/zig)" 2>&1 | tee "$RUNNER_TEMP/ghostty/c-tests.txt"
+            --zig "$RUNNER_TEMP/zig/zig" 2>&1 | tee "$RUNNER_TEMP/ghostty/c-tests.txt"
 
       # The tests of its Smalltalk side, once the submodule
       # plugins/GhosttyPlugin/ghostty.st is there (without it the step is
@@ -2276,6 +2286,13 @@ jobs:
             build/downloads/libghostty-vt-*
           key: ghostty-archives-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake') }}
 
+      # As on Linux
+      - name: Install Zig 0.17.1
+        run: |
+          sh scripts/fetch-zig.sh --prefix "$RUNNER_TEMP/zig" --downloads build/downloads
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
       - name: Restore libghostty-vt
         if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2300,6 +2317,7 @@ jobs:
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
             -DFEATURE_PLUGIN_GHOSTTY=ON \
+            -DGHOSTTY_ZIG_EXECUTABLE="$RUNNER_TEMP/zig/zig" \
             -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
             -DCMAKE_OSX_SYSROOT=macosx \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"

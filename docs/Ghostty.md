@@ -30,6 +30,7 @@ ON stops the configuration on Windows, Emscripten and 32 bits, on other processo
 | `zig-<host>-0.17.1.tar.xz`, the compiler (x86_64 Linux) | 57 MB |
 
 With the three in one of the two directories the build is offline.
+`sh scripts/fetch-zig.sh --prefix <dir>` installs that Zig, with the version and the SHA256 of `cmake/ghostty.cmake`, as the CI does.
 `-DGHOSTTY_ZIG_EXECUTABLE=<zig>` takes another Zig 0.17.1; one on the PATH is used when it is an unpacked archive of ziglang.org of exactly that version.
 `-DGHOSTTY_VT_SOURCE_DIR` and `-DGHOSTTY_VT_DEPS_DIR` take extracted trees; the first must have the patch already.
 The release is **patched** (`cmake/ghostty/0001-bounded-time.patch`, with GNU `patch`): without that, some output of a program stops the VM for seconds (below).
@@ -318,7 +319,7 @@ The tests of `ghostty.st`, from its checkout in `plugins/GhosttyPlugin/ghostty.s
 On the VM of each zip they run the probe; they check the licences, the exported and imported symbols, and that the plugin needs no newer glibc or macOS than the VM; then they run the C tests and, once the submodule is there, those of `ghostty.st`.
 These steps run also when an earlier one failed, and leave what they printed in the artifact `ghostty-logs-<system>-<architecture>`; on macOS with a description of the machine and of the plugin, and with the crash reports.
 There each lane runs by itself under `tests/ci-watch.sh`, which stops one that hangs and writes down where; the lane `fuzz` does not run (Xcode's clang has no libFuzzer), and a failure of `ghostty.st` does not fail the job yet.
-Zig is not installed on the runners: `cmake/ghostty.cmake` fetches the archive for the architecture.
+The step "Install Zig 0.17.1" installs the pinned Zig (`scripts/fetch-zig.sh`), and the configure gets it as `GHOSTTY_ZIG_EXECUTABLE`.
 The three archives are cached, and so is the library, except on the runs that publish a release.
 The jobs that build a VM for other ends (`generate`, `llvm-ir`, `llvm-ir-macos`, the host tree of `make wasm`) say `-DFEATURE_PLUGIN_GHOSTTY=OFF`.
 
