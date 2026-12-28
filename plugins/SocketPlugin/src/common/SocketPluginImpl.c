@@ -555,6 +555,7 @@ static int socketReadable(int s, int type)
   }
 
   if (n > 0) return 1;
+  if ((n == 0) && (type == UDPSocketType)) return 1;	/* an empty datagram, not EOF */
   if ((n < 0) && ((error = getLastSocketError()) == ERROR_WOULD_BLOCK)) return 0;
 
 #ifdef _WIN32
@@ -737,9 +738,11 @@ static void dataHandler(sqInt fd, void *data, int flags)
       return;
     }
 
-  if (flags & AIO_R)
+  /* while connect() runs, the event and its error are connectHandler's: do not read */
+  if ((flags & AIO_R) && (pss->sockState != WaitingForConnection))
     {
       int n= socketReadable(fd, pss->socketType);
+      int readError= getLastSocketError();
       if (n == 0){
     	  //Maybe getting OOB data
           char buf[1];
@@ -750,7 +753,17 @@ static void dataHandler(sqInt fd, void *data, int flags)
     	  aioHandle(fd, dataHandler, AIO_RX);
     	  return;
       }
-      if (n != 1){
+      if ((n != 1) && (pss->socketType != TCPSocketType))
+	{
+	  /* An ICMP error for an earlier datagram.  It does not end the socket:
+	     keep the state and go on waiting.  recv() took the error, so SO_ERROR
+	     is 0 already. */
+	  pss->sockError= readError;
+	  aioHandle(fd, dataHandler, AIO_RX);
+	  return;
+	}
+      if ((n != 1) && (pss->sockState == Connected))
+	{
 	  pss->sockError= socketError(fd);
 	  pss->sockState= OtherEndClosed;
 	}
@@ -950,7 +963,7 @@ void sqSocketCreateRawProtoTypeRecvBytesSendBytesSemaIDReadSemaIDWriteSemaID(Soc
   pss->connSema= semaIndex;
   pss->readSema= readSemaIndex;
   pss->writeSema= writeSemaIndex;
-  pss->socketType=s->socketType;
+  pss->socketType= RAWSocketType;
 
   /* RAW sockets are born "connected" */
   pss->sockState= Connected;
@@ -1350,6 +1363,7 @@ sqInt sqSocketRemotePort(SocketPtr s)
    if the socket is open and no data is currently readable, answer "false";
    if the socket is closed by peer, change the state to OtherEndClosed
 	and answer "false";
+   if a UDP or raw socket has a pending error, record it and answer "false".
 */
 sqInt sqSocketReceiveDataAvailable(SocketPtr s)
 {
@@ -1358,10 +1372,17 @@ sqInt sqSocketReceiveDataAvailable(SocketPtr s)
     {
       int fd= SOCKET(s);
       int n=  socketReadable(fd, s->socketType);
+      int readError= getLastSocketError();
       if (n > 0)
 	{
 	  logTrace( "receiveDataAvailable(%d) -> true\n", fd);
 	  return true;
+	}
+      else if ((n < 0) && (s->socketType != TCPSocketType))
+	{
+	  /* an ICMP error for an earlier datagram does not end the socket: see dataHandler */
+	  logTrace( "receiveDataAvailable(%d): error %d\n", fd, readError);
+	  SOCKETERROR(s)= readError;
 	}
       else if (n < 0)
 	{

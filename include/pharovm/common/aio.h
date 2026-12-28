@@ -43,12 +43,17 @@
 #define AIO_RWX	(AIO_R | AIO_W | AIO_X)
 
 EXPORT(void) aioInit(void);
+
+/* Forget the descriptors aio took over (enabled without AIO_EXT), without
+ * calling their handlers.  The external ones, and aio itself, go on working.
+ */
 EXPORT(void) aioFini(void);
 
 /* Initialise `fd' for handling by AIO.  `flags' can be 0 (aio takes
  * over the descriptor entirely and the application should not assume
  * anything about its subsequent behaviour) or AIO_EXT (aio will never
- * set NBIO on `fd' or close it on behalf of the client).
+ * set NBIO on `fd' or close it on behalf of the client).  No event is
+ * armed yet, also when `fd' was enabled before.
  */
 EXPORT(void) aioEnable(sqInt fd, void *clientData, int flags);
 
@@ -67,6 +72,15 @@ EXPORT(void) aioEnable(sqInt fd, void *clientData, int flags);
  * implicitly from the current mask before calling `handlerFn') .
  * (Calls to aioHandle are cumulative: successive `mask's are ORed
  * with the mask currently in effect for `fd'.)
+ *
+ * A hangup or an error that comes without readiness is reported to every
+ * armed direction: the read or write that follows answers what happened.
+ *
+ * Handlers run on the VM thread, from the idle process or from the event
+ * check of a busy image, and must not touch objects.
+ *
+ * NOTE: Windows keeps one handler and one mask per descriptor: there an
+ * aioHandle replaces what an earlier one asked for.
  */
 typedef void (*aioHandler)(sqInt fd, void *clientData, int flag);
 EXPORT(void) aioHandle(sqInt fd, aioHandler handlerFn, int mask);
@@ -85,3 +99,12 @@ EXPORT(void) aioDisable(sqInt fd);
  * handler(s) being called before returning.
  */
 EXPORT(long) aioPoll(long microSeconds);
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* Call the handlers of the events that are ready now, if any.  Unlike
+ * aioPoll(0) it is made to be called every few milliseconds: it is cheap
+ * when there are none, and with hundreds of armed descriptors it looks in
+ * some of the calls only.  VM thread only.
+ */
+void aioPollReady(void);
+#endif

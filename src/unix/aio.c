@@ -49,6 +49,7 @@
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/epoll.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 
@@ -65,6 +66,7 @@ typedef struct _AioUnixDescriptor {
 	aioHandler writeHandlerFn;
 	struct _AioUnixDescriptor* next;
 	int mask;
+	int flags;		/* as given to aioEnable */
 	int addErrno;	/* why epoll_ctl last refused fd (0 if it did not); it is logged once */
 
 } AioUnixDescriptor;
@@ -88,7 +90,7 @@ static int dispatchDepth = 0;
  */
 AioUnixDescriptor* AioUnixDescriptor_find(sqInt fd);
 void AioUnixDescriptor_remove(sqInt fd);
-void AioUnixDescriptor_removeAll();
+void AioUnixDescriptor_removeInternal();
 static void AioUnixDescriptor_freeRetired();
 
 /*
@@ -146,15 +148,17 @@ aioInit(void)
 #endif
 }
 
-/* disable handlers and close all handled non-exteral descriptors */
+/*
+ * Forget the descriptors aio took over. Those of AIO_EXT belong to other clients, which
+ * still wait for them: the SocketPlugin calls this when it is unloaded, not when the VM
+ * ends. For the same reason aio goes on working, and SIGIO keeps its handler: a socket
+ * opened later, or left open, raises it, and its default action ends the process.
+ */
 
 void 
 aioFini(void)
 {	
-	AioUnixDescriptor_removeAll();
-#if !defined(__EMSCRIPTEN__)
-	signal(SIGIO, SIG_DFL);
-#endif
+	AioUnixDescriptor_removeInternal();
 }
 
 
@@ -210,6 +214,59 @@ aioPoll(long microSeconds){
 
 	return aio_handle_events(timeout);
 }
+
+#if !defined(__EMSCRIPTEN__)
+/*
+ * Deliver the events that are ready now; called from the event check, while Smalltalk
+ * processes run. aioPoll builds its epoll set anew in every call, which costs too much
+ * there with many descriptors, so one poll(2) looks first whether there is anything.
+ * That costs about 0.1 us for each armed socket: with many of them skip some turns,
+ * so that a busy image spends about 1 % of its time here at most.
+ */
+#define ARMED_DESCRIPTORS_PER_TURN	128
+
+void
+aioPollReady(void){
+	static struct pollfd* pollFds = NULL;
+	static int capacity = 0;
+	static int turnsToSkip = 0;
+	AioUnixDescriptor* descriptor;
+	int count = 0;
+
+	if(turnsToSkip > 0){
+		turnsToSkip--;
+		return;
+	}
+
+	for(descriptor = descriptorList; descriptor != NULL; descriptor = descriptor->next){
+		if(descriptor->mask == 0)
+			continue;
+
+		if(count == capacity){
+			int newCapacity = capacity ? capacity * 2 : 64;
+			struct pollfd* newFds = realloc(pollFds, newCapacity * sizeof(struct pollfd));
+
+			if(newFds == NULL){
+				aioPoll(0);
+				return;
+			}
+			pollFds = newFds;
+			capacity = newCapacity;
+		}
+
+		pollFds[count].fd = descriptor->fd;
+		pollFds[count].events = ((descriptor->mask & AIO_R) ? POLLIN : 0)
+								| ((descriptor->mask & AIO_W) ? POLLOUT : 0);
+		count++;
+	}
+
+	turnsToSkip = count / ARMED_DESCRIPTORS_PER_TURN;
+
+	/* A poll that fails (more descriptors than RLIMIT_NOFILE, say) tells nothing: let aioPoll look */
+	if(count > 0 && poll(pollFds, count, 0) != 0)
+		aioPoll(0);
+}
+#endif
 
 /* Answer 0, or -1 with errno set by epoll_ctl; the caller decides what to log */
 static int addFDToEPoll(int epollDescriptor, sqInt fd, int events, void* userData){
@@ -274,9 +331,14 @@ static int fillEPollDescriptor(AioUnixDescriptor** refused, int* refusedCount){
 		int hasExceptions = (descriptor->mask & AIO_X) == AIO_X;
 
 		int events = 0;
+		/*
+		 * EPOLLRDHUP goes with the read side only. A peer that has shut down its
+		 * sending side is no news for a writer: with a full buffer it would come alone
+		 * in every turn, and a handler that arms itself again would never let the VM sleep.
+		 */
 		events |= hasRead ? (EPOLLIN | EPOLLRDHUP) : 0;
-		events |= hasWrite ? (EPOLLOUT | EPOLLRDHUP) : 0;
-		events |= hasExceptions ? (EPOLLERR | EPOLLRDHUP) : 0;
+		events |= hasWrite ? EPOLLOUT : 0;
+		events |= hasExceptions ? EPOLLERR : 0;
 
 		/*
 		 * AIO handlers are one-shot: after delivery the mask is reset to 0 until
@@ -311,7 +373,7 @@ static int fillEPollDescriptor(AioUnixDescriptor** refused, int* refusedCount){
 			}
 
 			if(addErrno != ENOMEM && addErrno != ENOSPC
-					&& (descriptor->readHandlerFn || descriptor->writeHandlerFn)){
+					&& (hasRead || hasWrite)){
 				if(refusedPosition < nextRefusedPosition){
 					if(wrappedCount < MAX_REFUSED_DESCRIPTORS)
 						wrapped[wrappedCount++] = descriptor;
@@ -349,14 +411,32 @@ static int fillEPollDescriptor(AioUnixDescriptor** refused, int* refusedCount){
 static uint32_t refusedDescriptorEvents(AioUnixDescriptor* descriptor){
 	uint32_t events = 0;
 
-	if(descriptor->readHandlerFn)
+	if(descriptor->mask & AIO_R)
 		events |= EPOLLIN;
-	if(descriptor->writeHandlerFn)
+	if(descriptor->mask & AIO_W)
 		events |= EPOLLOUT;
 	if(descriptor->addErrno != EPERM)
 		events |= EPOLLERR;
 
 	return events;
+}
+
+/*
+ * Answer the handler of a direction (AIO_R or AIO_W), or NULL if it is not armed, and
+ * disarm it: handlers are one-shot, and aioHandle arms them again. The other direction
+ * stays armed. AIO_X has no handler of its own, so it goes with the last of the two.
+ */
+static aioHandler disarm(AioUnixDescriptor* descriptor, int direction){
+
+	int wasArmed = descriptor->mask & direction;
+
+	descriptor->mask &= ~direction;
+	if((descriptor->mask & AIO_RW) == 0)
+		descriptor->mask = 0;
+
+	if(!wasArmed)
+		return NULL;
+	return direction == AIO_R ? descriptor->readHandlerFn : descriptor->writeHandlerFn;
 }
 
 static int
@@ -367,6 +447,8 @@ aio_handle_events(long microSecondsTimeout){
 	int refusedCount = 0;
 	int epollReturn;
 	int withError = 0;
+	uint32_t events;
+	aioHandler handler;
 	AioUnixDescriptor* triggeredDescriptor;
 
 	int epollDescriptor = -1;
@@ -446,25 +528,29 @@ aio_handle_events(long microSecondsTimeout){
 				continue;
 			}
 
-			// Clearing the mask aioHandle will re add it
-			triggeredDescriptor->mask = 0;
-			
-			if((incomingEvents[index].events & EPOLLERR) == EPOLLERR){
+			events = incomingEvents[index].events;
+
+			if((events & EPOLLERR) == EPOLLERR){
 				withError = AIO_X;
 			}else{
 				withError = 0;
 			}
 
-			if((incomingEvents[index].events & EPOLLIN) == EPOLLIN){
-				if(triggeredDescriptor->readHandlerFn){
-					triggeredDescriptor->readHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_R | withError);
-				}
+			/*
+			 * A hangup or an error may come alone (a PTY whose program ended, a pipe
+			 * whose writer closed, an ICMP error on a UDP socket). Reading and writing
+			 * do not block then: they answer what happened. So both sides are ready.
+			 */
+			if((events & (EPOLLIN | EPOLLOUT)) == 0){
+				events |= EPOLLIN | EPOLLOUT;
 			}
-			// The read handler may have disabled the descriptor: then its write handler is NULL
-			if((incomingEvents[index].events & EPOLLOUT) == EPOLLOUT){
-				if(triggeredDescriptor->writeHandlerFn){
-					triggeredDescriptor->writeHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_W | withError);
-				}
+
+			if((events & EPOLLIN) && (handler = disarm(triggeredDescriptor, AIO_R)) != NULL){
+				handler(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_R | withError);
+			}
+			// The read handler may have disabled the descriptor: then nothing is armed
+			if((events & EPOLLOUT) && (handler = disarm(triggeredDescriptor, AIO_W)) != NULL){
+				handler(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_W | withError);
 			}
 		}
 	}
@@ -519,15 +605,20 @@ aioEnable(sqInt fd, void *clientData, int flags)
 
 	if(descriptor == NULL){
 		descriptor = malloc(sizeof(AioUnixDescriptor));
-		descriptor->readHandlerFn = NULL;
-		descriptor->writeHandlerFn = NULL;
 		descriptor->next = descriptorList;
 		descriptorList = descriptor;
-		descriptor->mask = 0;
 	}
 
+	/*
+	 * Nothing is armed, also when fd is known already: that may be the watch of an
+	 * earlier owner of the same number, which closed it without aioDisable
+	 */
+	descriptor->readHandlerFn = NULL;
+	descriptor->writeHandlerFn = NULL;
+	descriptor->mask = 0;
 	descriptor->fd = fd;
 	descriptor->clientData = clientData;
+	descriptor->flags = flags;
 	descriptor->addErrno = 0;
 
 	logTrace("Enabling FD: %d", (int) descriptor->fd);
@@ -576,7 +667,10 @@ aioEnable(sqInt fd, void *clientData, int flags)
 }
 
 
-/* install/change the handler for a descriptor */
+/*
+ * install/change the handler for the events in mask, one-shot; a direction that mask
+ * does not name keeps its handler and stays armed as it was
+ */
 
 void 
 aioHandle(sqInt fd, aioHandler handlerFn, int mask)
@@ -591,9 +685,11 @@ aioHandle(sqInt fd, aioHandler handlerFn, int mask)
 	int hasRead = (mask & AIO_R) == AIO_R;
 	int hasWrite = (mask & AIO_W) == AIO_W;
 
-	descriptor->readHandlerFn = hasRead ? handlerFn : NULL;
-	descriptor->writeHandlerFn = hasWrite ? handlerFn : NULL;
-	descriptor->mask = mask;
+	if(hasRead)
+		descriptor->readHandlerFn = handlerFn;
+	if(hasWrite)
+		descriptor->writeHandlerFn = handlerFn;
+	descriptor->mask |= mask & AIO_RWX;
 }
 
 
@@ -707,12 +803,17 @@ void AioUnixDescriptor_remove(sqInt fd){
 
 }
 
-void AioUnixDescriptor_removeAll(){
+/* Remove the descriptors that are not external (AIO_EXT) */
+void AioUnixDescriptor_removeInternal(){
+	AioUnixDescriptor** link = &descriptorList;
 	AioUnixDescriptor* current;
 
-	while(descriptorList != NULL){
-		current = descriptorList;
-		descriptorList = current->next;
-		AioUnixDescriptor_retire(current);
+	while((current = *link) != NULL){
+		if((current->flags & AIO_EXT) == AIO_EXT){
+			link = &current->next;
+		}else{
+			*link = current->next;
+			AioUnixDescriptor_retire(current);
+		}
 	}
 }

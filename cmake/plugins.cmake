@@ -822,3 +822,51 @@ if(NOT EMSCRIPTEN)
         endif()
     endif()
 endif()
+
+# GhosttyPlugin: a terminal, the core of Ghostty (libghostty-vt 1.1.0, cmake/ghostty.cmake: Zig
+# compiles it from its pinned release) linked in statically, whose bytes, frames, keys and pastes the
+# image exchanges with it in buffers of its own (ghostty.st).  docs/Ghostty.md.  The pseudo-terminal
+# and its program need a Unix: refused on Windows and Emscripten, and on 32 bits (the handles are
+# SmallIntegers above 2^56).  OFF by default for now: Zig is a new tool of 70 MB, and the library
+# compiles in about 3 minutes; nothing is fetched while it is OFF.  C keeps the default visibility:
+# the VM looks up the entry points; the engine is hidden by GV_API, the 211 ghostty_* of the archive
+# by the linker.
+set(pharo_ghostty_default OFF)
+option(FEATURE_PLUGIN_GHOSTTY "Build the GhosttyPlugin (libghostty-vt terminal, its PTY and painter, C; Zig builds the library)" ${pharo_ghostty_default})
+if(FEATURE_PLUGIN_GHOSTTY AND (WIN OR EMSCRIPTEN OR NOT SIZEOF_VOID_P EQUAL 8))
+    message(FATAL_ERROR "FEATURE_PLUGIN_GHOSTTY needs a 64-bit Linux or macOS")
+endif()
+if(FEATURE_PLUGIN_GHOSTTY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # how the programs start (glibc 2.34; musl has none)
+    include(CMakePushCheckState)
+    cmake_push_check_state()
+    list(APPEND CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+    check_symbol_exists(posix_spawn_file_actions_addclosefrom_np spawn.h HAVE_POSIX_SPAWN_CLOSEFROM)
+    cmake_pop_check_state()
+    if(NOT HAVE_POSIX_SPAWN_CLOSEFROM)
+        message(FATAL_ERROR "FEATURE_PLUGIN_GHOSTTY needs posix_spawn_file_actions_addclosefrom_np (glibc 2.34)")
+    endif()
+endif()
+if(FEATURE_PLUGIN_GHOSTTY)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ghostty.cmake)
+    set(gv_dir ${CMAKE_CURRENT_SOURCE_DIR}/plugins/GhosttyPlugin)
+    add_vm_plugin(GhosttyPlugin FALSE FALSE)
+    target_sources(GhosttyPlugin PRIVATE ${gv_dir}/src/engine/gvTable.c ${gv_dir}/src/engine/gvTerm.c
+        ${gv_dir}/src/engine/gvPty.c ${gv_dir}/src/engine/gvSpawn.c
+        ${gv_dir}/src/engine/gvCairo.c ${gv_dir}/src/engine/gvPaint.c)
+    target_link_libraries(GhosttyPlugin PRIVATE pharo_ghostty_vt)
+    # The painter finds cairo at run time, as the CairoPlugin does.  With the headers of the cairo
+    # stack its prototypes are compared with cairo's (include/common/gvCairo.h)
+    if(PHARO_CAIRO_STACK_INCLUDE_DIRS AND FEATURE_LIB_CAIRO)
+        target_include_directories(GhosttyPlugin PRIVATE ${PHARO_CAIRO_STACK_INCLUDE_DIRS})
+        target_compile_definitions(GhosttyPlugin PRIVATE GV_CAIRO_H)
+        add_dependencies(GhosttyPlugin pharo_cairo_stack_bundle)
+    endif()
+    if(APPLE)
+        target_link_options(GhosttyPlugin PRIVATE "LINKER:-unexported_symbol,_ghostty_*")
+    else()
+        target_link_options(GhosttyPlugin PRIVATE "LINKER:--exclude-libs,ALL")
+    endif()
+    target_compile_options(GhosttyPlugin PRIVATE -O2)
+    set_target_properties(GhosttyPlugin PROPERTIES C_STANDARD 99)       # no C_VISIBILITY_PRESET
+endif()

@@ -129,6 +129,13 @@ ioSynchronousCheckForEvents()
 	if (shouldYieldToHighPriorityTickerThread)
 		yieldToHighPriorityTickerThread();
 #endif
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+	/* Deliver the i/o events that are ready.  The idle process polls for them
+	 * too, but it does not run while any other process does: without this
+	 * call a busy image gets none.
+	 */
+	ioProcessEvents();
+#endif
 	for (i = 0; i < numSyncTickees; i++)
 		if (synch[i].tickee
 		 && ioUTCMicroseconds() >= synch[i].tickeeDeadlineUsecs) {

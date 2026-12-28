@@ -309,6 +309,17 @@ aioPoll(long microSeconds){
 }
 
 /*
+ * Deliver the events that are ready now; called from the event check, while Smalltalk
+ * processes run. The kqueue is persistent, so this is one kevent(2), however many
+ * descriptors there are.
+ */
+void
+aioPollReady(void){
+	if(descriptorList != NULL)
+		aioPoll(0);
+}
+
+/*
  * With this is is possible to interrupt a long AIO poll.
  * The external semaphores uses this function to interrupt the poll loop.
  * It is called from signal handlers too, so it takes no lock: kevent(2) and the
@@ -343,12 +354,16 @@ aioEnable(sqInt fd, void *clientData, int flags){
 
 	if(descriptor == NULL){
 		descriptor = malloc(sizeof(AioOSXDescriptor));
-		descriptor->readHandlerFn = NULL;
-		descriptor->writeHandlerFn = NULL;
 		descriptor->next = descriptorList;
 		descriptorList = descriptor;
 	}
 
+	/*
+	 * Without handlers, also when fd is known already: they may be those of an earlier
+	 * owner of the same number, which closed it without aioDisable
+	 */
+	descriptor->readHandlerFn = NULL;
+	descriptor->writeHandlerFn = NULL;
 	descriptor->fd = fd;
 	descriptor->clientData = clientData;
 
@@ -438,6 +453,7 @@ aioDisable(sqInt fd){
  *
  * Once the event arrives and the handle is notified, it will be disabled.
  * If the same event is desired again, it should be re-register.
+ * An event that the mask does not name keeps its handler and stays registered as it was.
  */
 
 EXPORT(void)
@@ -456,18 +472,23 @@ aioHandle(sqInt fd, aioHandler handlerFn, int mask){
 	int nextIndex = 0;
 
 #if AIO_HAS_EVFILT_EXCEPT
-	int hasExceptions = (mask & AIO_X) == AIO_X;
-	EV_SET(&newEvents[nextIndex], fd, EVFILT_EXCEPT, hasExceptions?(EV_ADD | EV_ONESHOT):EV_DELETE, 0, 0, descriptor);
-	nextIndex++;
+	if((mask & AIO_X) == AIO_X){
+		EV_SET(&newEvents[nextIndex], fd, EVFILT_EXCEPT, EV_ADD | EV_ONESHOT, 0, 0, descriptor);
+		nextIndex++;
+	}
 #endif
 
-	descriptor->readHandlerFn = hasRead ? handlerFn : NULL;
-	EV_SET(&newEvents[nextIndex], fd, EVFILT_READ, hasRead?(EV_ADD | EV_ONESHOT):EV_DELETE, 0, 0, descriptor);
-	nextIndex++;
+	if(hasRead){
+		descriptor->readHandlerFn = handlerFn;
+		EV_SET(&newEvents[nextIndex], fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, descriptor);
+		nextIndex++;
+	}
 
-	descriptor->writeHandlerFn = hasWrite ? handlerFn : NULL;
-	EV_SET(&newEvents[nextIndex], fd, EVFILT_WRITE, hasWrite?(EV_ADD | EV_ONESHOT):EV_DELETE, 0, 0, descriptor);
-	nextIndex++;
+	if(hasWrite){
+		descriptor->writeHandlerFn = handlerFn;
+		EV_SET(&newEvents[nextIndex], fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, descriptor);
+		nextIndex++;
+	}
 
 	aio_handle_events(newEvents, nextIndex, 0);
 }

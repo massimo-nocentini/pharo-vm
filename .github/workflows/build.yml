@@ -123,7 +123,15 @@
 # backend, which every native zip must have), and on Windows the exports
 # and the winpthreads of libPharoVMCore; the external semaphore table's C
 # test (tests/semtable) and its smoke test on the VM of the zip
-# (tests/semtable/smoke) run on Linux only.
+# (tests/semtable/smoke) run on Linux only.  The C tests of aio, the VM's
+# notification of descriptors (tests/aio/run.sh), run on Linux and macOS, and
+# its socket test, idle and busy, on the VM of the zip (tests/aio/aio.st) on
+# Linux.
+#
+# The GhosttyPlugin (docs/Ghostty.md), OFF by default in CMake, is ON in the
+# linux and macos jobs and in the trees of the LLVM-IR jobs that make a zip,
+# and explicitly OFF where the sources are generated and in the other trees of
+# the LLVM-IR jobs.
 #
 # The batteries image (docs/Batteries.md) is the stock Pharo 15 image of
 # the site with the Smalltalk projects of this VM's plugins and libraries
@@ -228,11 +236,13 @@ jobs:
       # Poppler needs no GLIBCXX newer than 3.4.32.  The cairo of the zip has
       # no X11: no libx11-6 or libxext6.  SDL_DEV_PACKAGES (above) are for
       # SDL, which links none of them; libssl-dev is for SqueakSSL (the
-      # OpenSSL of libssh2 is the stack's, built with perl and make)
+      # OpenSSL of libssh2 is the stack's, built with perl and make).  For the
+      # GhosttyPlugin: patch (its library is patched) and DejaVu Sans Mono (the
+      # font of its tests); Zig has a step of its own
       - name: Install the dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd cmake make unzip uuid-dev libssl-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth
+          sudo apt-get install -y --no-install-recommends zstd cmake make unzip uuid-dev libssl-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth patch fonts-dejavu-core
 
       # Upstream LLVM 23.1.7 (llvm/llvm-project llvmorg-23.1.7), SHA-256
       # verified by scripts/fetch-llvm.sh and cached across runs
@@ -304,6 +314,41 @@ jobs:
             --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
             --downloads "$RUNNER_TEMP/cairo-stack-dl" --glibc-max 2.38
 
+      # libghostty-vt, inside the GhosttyPlugin (cmake/ghostty.cmake): its
+      # release, the archive of the Zig packages it needs and the Zig of the
+      # runner's architecture, about 70 MB from release.files.ghostty.org and
+      # ziglang.org.  They are cached on every run, as LLVM is, because the
+      # configure checks the SHA256 of each, wherever it comes from.  The
+      # library, which takes 3 to 5 minutes, is cached as the cairo stack is,
+      # by the pins and the patch, and compiled anew on the runs that publish a
+      # release.  (Its .flags file says what it was made of: CMake compiles it
+      # again when that is not what this tree wants)
+      - name: Restore the archives of libghostty-vt and Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/downloads/zig-*
+            build/downloads/libghostty-vt-*
+          key: ghostty-archives-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake') }}
+
+      # The official archive of ziglang.org for this runner.  The script reads the
+      # version and the SHA256 from cmake/ghostty.cmake: the pin that a build
+      # outside the CI uses too, and the Zig this library was developed with
+      - name: Install Zig 0.17.1
+        run: |
+          sh scripts/fetch-zig.sh --prefix "$RUNNER_TEMP/zig" --downloads build/downloads
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
+      - name: Restore libghostty-vt
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/deps/ghostty-vt-out
+            build/deps/ghostty-vt-out.flags
+          key: libghostty-vt-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake', 'cmake/ghostty/**') }}
+
       # With the sources of the generate job (GENERATE_SOURCES off: no
       # VMMaker here) and the cairo stack of the steps above, whose manifest
       # CMake checks (pins, platform, architecture, features, patches); the
@@ -317,6 +362,8 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=ON \
+            -DGHOSTTY_ZIG_EXECUTABLE="$RUNNER_TEMP/zig/zig" \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure.txt"
           grep -q "libffi: the cairo stack's" "$RUNNER_TEMP/configure.txt"
@@ -324,6 +371,10 @@ jobs:
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build
+
+      # Alone, so that its time, or its failure, can be told from the VM's
+      - name: Build libghostty-vt
+        run: cmake --build build --target pharo_ghostty_vt_build
 
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
@@ -341,6 +392,7 @@ jobs:
       # shell: bash runs the step with pipefail, so that an image that prints
       # and then exits with an error (a startup error in headless mode) fails it
       - name: Run the VM of the zip
+        id: vm
         shell: bash
         run: |
           unzip -q build/build/packages/PharoVM-*-Linux-${{ matrix.arch }}-bin.zip -d "$RUNNER_TEMP/vm"
@@ -638,17 +690,19 @@ jobs:
       # lane that runs on Linux: unit, asan, tsan, stress, fork, signals,
       # forksig, forkprep, and semtable, the external semaphore table under
       # TSan and ASan and against malloc in signal handlers, which runs on
-      # Linux only), and the callback kit with its test plugin
+      # Linux only), aio (tests/aio/run.sh: which events reach a handler, and
+      # that the event check polls), and the callback kit with its test plugin
       # (plugins/CallbackKit/tests/run-c-tests.sh: the rules R, core, and coro
       # and coro-asan against the headers of this configured tree).  The
       # kernels of the runners can randomise mmap with more bits than TSan
       # maps cleanly around: cap to 28 for this job
-      - name: Run the C tests of the asynchronous jobs and of the callback kit
+      - name: Run the C tests of the asynchronous jobs, of aio and of the callback kit
         shell: bash
         run: |
           set -euo pipefail
           sudo sysctl -w vm.mmap_rnd_bits=28
           sh tests/async/run-c-tests.sh
+          sh tests/aio/run.sh
           sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build
 
       # The VM core's asynchronous jobs and their first users, on the VMMaker
@@ -689,6 +743,17 @@ jobs:
         run: |
           set -euo pipefail
           sh tests/semtable/smoke/run.sh "$RUNNER_TEMP/vm/pharo" build/build/vmmaker/image/VMMaker.image
+
+      # Sockets on the VM of the zip, on the loopback interface, with an idle
+      # image and with a process that never stops running: connect, a refused
+      # connection, echo, throughput, full duplex, an ICMP error on a UDP
+      # socket, and a new socket after the SocketPlugin was unloaded.  aio.st
+      # prints one line per check and exits 1 when one fails
+      - name: Test the sockets of an idle and of a busy image on the zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/vm/pharo" --headless build/build/vmmaker/image/VMMaker.image --no-default-preferences st tests/aio/aio.st
 
       # The CairoPlugin (C, and the C++ engine of the SimdUTFPlugin for its
       # text, cmake/plugins.cmake): bound to the libcairo of the zip that the
@@ -926,6 +991,56 @@ jobs:
           LIBPANGOCAIRO_DIR="$PWD/bindings/libpangocairo.st" sh bindings/libpoppler.st/ci/run.sh "$RUNNER_TEMP/vm" build/build/vmmaker/image/VMMaker.image | tee "$RUNNER_TEMP/libpoppler.txt"
           grep -Eq '^LibPoppler [0-9][0-9.]* loaded .* poppler [0-9.]+ ok$' "$RUNNER_TEMP/libpoppler.txt"
 
+      # The GhosttyPlugin (C, docs/Ghostty.md, cmake/ghostty.cmake): libghostty-vt
+      # 1.1.0, static and hidden, pseudo-terminals and the painter.  These steps
+      # run also when an earlier one failed, and each after the other, so that
+      # one run tells all; their output is in the artifact ghostty-logs.
+      # tests/check-zip.sh runs a terminal and programs in it (tests/ci-load.st),
+      # and checks the licences, the exported and imported symbols, and that the
+      # plugin needs no library that the zip lacks, and no newer glibc than the VM
+      - name: Load the GhosttyPlugin of the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        run: bash plugins/GhosttyPlugin/tests/check-zip.sh "$RUNNER_TEMP/vm" build/build/vmmaker/image/VMMaker.image "$RUNNER_TEMP/ghostty"
+
+      # Its C tests (tests/run-c-tests.sh, which lists the lanes), without a VM:
+      # floods and random streams, real programs on pseudo-terminals, the painter
+      # with the cairo of the stack, the glue against a stand-in for the VM, each
+      # also under ASan and UBSan, libFuzzer, the symbols and licences of this
+      # tree, and with the pinned Zig a compilation for macOS.  All lanes run,
+      # also when one fails
+      - name: Run the C tests of the GhosttyPlugin
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ghostty"
+          sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vm-build build \
+            --cairo-include "$RUNNER_TEMP/cairo-stack/include/cairo" \
+            --zig "$RUNNER_TEMP/zig/zig" 2>&1 | tee "$RUNNER_TEMP/ghostty/c-tests.txt"
+
+      # The tests of its Smalltalk side, the submodule
+      # plugins/GhosttyPlugin/ghostty.st, in the stock Pharo 15 image: sessions,
+      # windows, and floods beside which a process of the UI's priority must get
+      # its turns
+      - name: Test ghostty.st on the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ghostty"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pharo15.zip" "$PHARO15_URL"
+          echo "$PHARO15_SHA256  $RUNNER_TEMP/pharo15.zip" | sha256sum -c -
+          sh plugins/GhosttyPlugin/tests/run-st-tests.sh "$RUNNER_TEMP/vm/pharo" "$RUNNER_TEMP/pharo15.zip" 2>&1 | tee "$RUNNER_TEMP/ghostty/st-tests.txt"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        with:
+          name: ghostty-logs-Linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ghostty
+          if-no-files-found: ignore
+
       - uses: actions/upload-artifact@v7
         with:
           path: build/build/packages/PharoVM-*-Linux-${{ matrix.arch }}-bin.zip
@@ -998,7 +1113,7 @@ jobs:
       - name: Install the dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd cmake make unzip python3 uuid-dev libssl-dev libffi-dev gperf python3-venv nasm g++-13 $SDL_DEV_PACKAGES xvfb xauth
+          sudo apt-get install -y --no-install-recommends zstd cmake make unzip python3 uuid-dev libssl-dev libffi-dev gperf python3-venv nasm g++-13 patch fonts-dejavu-core $SDL_DEV_PACKAGES xvfb xauth
 
       - name: Restore LLVM 23.1.7
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1066,6 +1181,7 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=OFF \
             -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
             -DFEATURE_LIB_FREETYPE2=OFF
@@ -1114,6 +1230,37 @@ jobs:
             echo "pgo_use=" >> "$GITHUB_OUTPUT"
           fi
 
+      # The GhosttyPlugin, as in the linux job, with its caches: the paths are
+      # those of that job (a cache is found by its key and its paths), so the tree
+      # of the zip takes build/deps and build/downloads for its own
+      - name: Restore the archives of libghostty-vt and Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/downloads/zig-*
+            build/downloads/libghostty-vt-*
+          key: ghostty-archives-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake') }}
+
+      - name: Install Zig 0.17.1
+        run: |
+          sh scripts/fetch-zig.sh --prefix "$RUNNER_TEMP/zig" --downloads build/downloads
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
+      - name: Restore libghostty-vt
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/deps/ghostty-vt-out
+            build/deps/ghostty-vt-out.flags
+          key: libghostty-vt-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake', 'cmake/ghostty/**') }}
+
+      - name: Share the caches of the GhosttyPlugin with the tree of the zip
+        run: |
+          mkdir -p build/deps build/downloads build-llvmir-hybrid
+          ln -s ../build/deps ../build/downloads build-llvmir-hybrid/
+
       - name: Configure bundled Hybrid LLVM-IR VM (Pass 1 + Pass 2 JIT + Pass 3 AOT + SIMD + ThinLTO)
         shell: bash
         run: |
@@ -1144,6 +1291,8 @@ jobs:
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=ON \
+            -DGHOSTTY_ZIG_EXECUTABLE="$RUNNER_TEMP/zig/zig" \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" \
             "${extra_cmake_args[@]}" 2>&1 | tee "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
           grep -q 'PHARO_CAIRO_STACK_DIR, manifest checked' "$RUNNER_TEMP/configure-llvmir-hybrid.txt"
@@ -1162,6 +1311,10 @@ jobs:
 
       - name: Check that CMake uses LLVM 23.1.7 clang and clang++
         run: sh scripts/check-clang.sh --version "$LLVM_VERSION" build-llvmir-hybrid
+
+      # Alone, as in the linux job
+      - name: Build libghostty-vt
+        run: cmake --build build-llvmir-hybrid --target pharo_ghostty_vt_build
 
       - name: Build bundled Hybrid LLVM-IR VM
         run: cmake --build build-llvmir-hybrid --parallel "$(nproc)"
@@ -1186,6 +1339,7 @@ jobs:
           ls -l PharoVM-*-Linux-${{ matrix.arch }}-llvmir-bin.zip
 
       - name: Verify packaged zip (cairo stack, zero runtime LLVM linkage, JIT+AOT & SUnit)
+        id: vm
         shell: bash
         run: |
           set -euo pipefail
@@ -1262,6 +1416,7 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=OFF \
             -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
             -DFEATURE_LIB_FREETYPE2=OFF
@@ -1480,6 +1635,7 @@ jobs:
               -DGENERATE_SOURCES=OFF \
               -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
               -DBUILD_WITH_GRAPHVIZ=OFF \
+              -DFEATURE_PLUGIN_GHOSTTY=OFF \
               -DBUILD_BUNDLE=OFF \
               -DFEATURE_LIB_CAIRO=OFF \
               -DFEATURE_LIB_FREETYPE2=OFF
@@ -1556,6 +1712,30 @@ jobs:
             --profile src/llvmir/profiles/aot_core_profile.json \
             --image "$img" \
             --workload --check-pragmas --min-match-rate 95.0
+
+      # As in the linux job, also when a step before failed.  Its C tests, which
+      # need no VM, run there only
+      - name: Load the GhosttyPlugin of the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        run: bash plugins/GhosttyPlugin/tests/check-zip.sh "$RUNNER_TEMP/vm-llvmir" build/build/vmmaker/image/VMMaker.image "$RUNNER_TEMP/ghostty"
+
+      - name: Test ghostty.st on the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ghostty"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pharo15.zip" "$PHARO15_URL"
+          echo "$PHARO15_SHA256  $RUNNER_TEMP/pharo15.zip" | sha256sum -c -
+          sh plugins/GhosttyPlugin/tests/run-st-tests.sh "$RUNNER_TEMP/vm-llvmir/pharo" "$RUNNER_TEMP/pharo15.zip" 2>&1 | tee "$RUNNER_TEMP/ghostty/st-tests.txt"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        with:
+          name: ghostty-logs-Linux-${{ matrix.arch }}-llvmir
+          path: ${{ runner.temp }}/ghostty
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         with:
@@ -1688,6 +1868,7 @@ jobs:
               -DGENERATE_SOURCES=OFF \
               -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
               -DBUILD_WITH_GRAPHVIZ=OFF \
+              -DFEATURE_PLUGIN_GHOSTTY=OFF \
               -DBUILD_BUNDLE=OFF \
               -DFEATURE_LIB_CAIRO=OFF \
               -DFEATURE_LIB_FREETYPE2=OFF \
@@ -1711,12 +1892,44 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=OFF \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_SYSROOT=macosx \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack"
           sh scripts/check-clang.sh build-llvmir-stock
           cmake --build build-llvmir-stock --target Pharo FilePlugin NewFilePlugin FileAttributesPlugin LargeIntegers MiscPrimitivePlugin FloatArrayPlugin LocalePlugin UUIDPlugin --parallel "$ncpu"
           test -f build-llvmir-stock/build/vm/Debug/Pharo.app/Contents/MacOS/Plugins/libfreetype.dylib
+
+      # The GhosttyPlugin, as in the macos job, with its caches: the paths are
+      # those of that job (a cache is found by its key and its paths), so the tree
+      # of the zip takes build/deps and build/downloads for its own
+      - name: Restore the archives of libghostty-vt and Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/downloads/zig-*
+            build/downloads/libghostty-vt-*
+          key: ghostty-archives-${{ runner.os }}-arm64-${{ hashFiles('cmake/ghostty.cmake') }}
+
+      - name: Install Zig 0.17.1
+        run: |
+          sh scripts/fetch-zig.sh --prefix "$RUNNER_TEMP/zig" --downloads build/downloads
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
+      - name: Restore libghostty-vt
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/deps/ghostty-vt-out
+            build/deps/ghostty-vt-out.flags
+          key: libghostty-vt-${{ runner.os }}-arm64-${{ hashFiles('cmake/ghostty.cmake', 'cmake/ghostty/**') }}-${{ steps.toolchain.outputs.fp }}
+
+      - name: Share the caches of the GhosttyPlugin with the tree of the zip
+        run: |
+          mkdir -p build/deps build/downloads build-llvmir-hybrid
+          ln -s ../build/deps ../build/downloads build-llvmir-hybrid/
 
       - name: Configure bundled Hybrid LLVM-IR VM (arm64)
         shell: bash
@@ -1735,6 +1948,8 @@ jobs:
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=ON \
+            -DGHOSTTY_ZIG_EXECUTABLE="$RUNNER_TEMP/zig/zig" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_SYSROOT=macosx \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure-build-llvmir-hybrid.txt"
@@ -1750,6 +1965,10 @@ jobs:
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh build-llvmir-hybrid
+
+      # Alone, as in the macos job
+      - name: Build libghostty-vt
+        run: cmake --build build-llvmir-hybrid --target pharo_ghostty_vt_build
 
       - name: Build bundled Hybrid LLVM-IR VM (arm64)
         run: cmake --build build-llvmir-hybrid --parallel "$(sysctl -n hw.ncpu)"
@@ -1782,6 +2001,7 @@ jobs:
           security verify-cert -c server.pem -p ssl -s localhost || echo "::warning::security verify-cert does not trust server.pem yet"
 
       - name: Verify packaged macOS zip (zero LLVM/Homebrew linkage & cairo stack)
+        id: vm
         shell: bash
         run: |
           set -euo pipefail
@@ -1935,6 +2155,7 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DGENERATED_SOURCE_DIR="$PWD/build-stackvm" \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=OFF \
             -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
             -DFEATURE_LIB_FREETYPE2=OFF \
@@ -2025,6 +2246,30 @@ jobs:
             " | tee "$RUNNER_TEMP/orc-tests.txt"
             grep -Eq '^LLVM-Orc-Tests ok: [1-9][0-9]* passed, 0 failed, 0 errors, 0 skipped$' "$RUNNER_TEMP/orc-tests.txt"
           )
+
+      # As in the macos job, also when a step before failed.  Its C tests, which
+      # need no VM, and those of ghostty.st run there only
+      - name: Load the GhosttyPlugin of the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        run: bash plugins/GhosttyPlugin/tests/check-zip.sh "$RUNNER_TEMP/vm-llvmir" build/build/vmmaker/image/VMMaker.image "$RUNNER_TEMP/ghostty"
+
+      - name: Gather the logs of the GhosttyPlugin
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ghostty"
+          sleep 5
+          for f in "$HOME"/Library/Logs/DiagnosticReports/* crash.dmp; do
+            if [ -f "$f" ]; then cp "$f" "$RUNNER_TEMP/ghostty/"; fi
+          done
+          ls -l "$RUNNER_TEMP/ghostty"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        with:
+          name: ghostty-logs-macOS-arm64-llvmir
+          path: ${{ runner.temp }}/ghostty
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         with:
@@ -2118,6 +2363,33 @@ jobs:
             --arch ${{ matrix.arch }} --prefix "$RUNNER_TEMP/cairo-stack" --work "$RUNNER_TEMP/cairo-stack-work" \
             --downloads "$RUNNER_TEMP/cairo-stack-dl"
 
+      # As on Linux: the pinned archives and the library of the GhosttyPlugin.
+      # Its C++ parts take the headers of Xcode's SDK, so the key of the library
+      # has the fingerprint of the toolchain too
+      - name: Restore the archives of libghostty-vt and Zig
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/downloads/zig-*
+            build/downloads/libghostty-vt-*
+          key: ghostty-archives-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake') }}
+
+      # As on Linux
+      - name: Install Zig 0.17.1
+        run: |
+          sh scripts/fetch-zig.sh --prefix "$RUNNER_TEMP/zig" --downloads build/downloads
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+
+      - name: Restore libghostty-vt
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/pharo-12') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/deps/ghostty-vt-out
+            build/deps/ghostty-vt-out.flags
+          key: libghostty-vt-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('cmake/ghostty.cmake', 'cmake/ghostty/**') }}-${{ steps.toolchain.outputs.fp }}
+
       # The VM links the stack's libffi.8.dylib on both architectures
       # (cmake/importLibFFI.cmake), not Apple's.  The sources are
       # those of the generate job (GENERATE_SOURCES off), the cairo stack the
@@ -2132,6 +2404,8 @@ jobs:
             -DGENERATE_SOURCES=OFF \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=ON \
+            -DGHOSTTY_ZIG_EXECUTABLE="$RUNNER_TEMP/zig/zig" \
             -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
             -DCMAKE_OSX_SYSROOT=macosx \
             -DPHARO_CAIRO_STACK_DIR="$RUNNER_TEMP/cairo-stack" 2>&1 | tee "$RUNNER_TEMP/configure.txt"
@@ -2141,6 +2415,10 @@ jobs:
 
       - name: Check that CMake uses clang and clang++
         run: sh scripts/check-clang.sh build
+
+      # Alone, as on Linux
+      - name: Build libghostty-vt
+        run: cmake --build build --target pharo_ghostty_vt_build
 
       - name: Build
         run: cmake --build build --parallel "$(sysctl -n hw.ncpu)"
@@ -2159,6 +2437,7 @@ jobs:
       # libgit2 at startup, and a headless image whose startup fails exits 1,
       # maybe after printing 7 (libgit2 without libz.1.dylib, 2026-11-30)
       - name: Run the VM of the zip
+        id: vm
         shell: bash
         run: |
           unzip -q build/build/packages/PharoVM-*-Darwin-${{ matrix.arch }}-bin.zip -d "$RUNNER_TEMP/vm"
@@ -2375,8 +2654,9 @@ jobs:
             echo "libSQLitePlugin.dylib imports names of SQLite"; exit 1
           fi
 
-      # As on Linux, the C tests of the asynchronous jobs and of the callback
-      # kit: the lanes of tests/async that run on macOS (unit, asan, tsan,
+      # As on Linux, the C tests of the asynchronous jobs, of aio (on kqueue
+      # here, without the cases that name epoll) and of the callback kit: the
+      # lanes of tests/async that run on macOS (unit, asan, tsan,
       # stress, fork, forksig; the external semaphore table's lane runs on
       # Linux only, decision D7), without LeakSanitizer, which macOS does
       # not have; and the kit's rules, core and coro (the switch in Mach-O's
@@ -2390,7 +2670,7 @@ jobs:
       # than its 5.3 ms (run 48255739110), a turn lost to the host, while all
       # else stayed well inside; a slice that ignored its deadline would still
       # run the case's 36 ms of steps at once
-      - name: Run the C tests of the asynchronous jobs and of the callback kit
+      - name: Run the C tests of the asynchronous jobs, of aio and of the callback kit
         shell: bash
         env:
           ASYNC_TEST_TIME_SCALE: ${{ matrix.arch == 'x86_64' && '5' || '3' }}
@@ -2398,6 +2678,7 @@ jobs:
         run: |
           set -euo pipefail
           ASAN_OPTIONS=detect_leaks=0 sh tests/async/run-c-tests.sh --only "$ASYNC_LANES"
+          sh tests/aio/run.sh
           sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build --only R,core,coro
 
       # As on Linux: the AsyncJobsPlugin's probe jobs on the pool (kevent
@@ -2546,6 +2827,74 @@ jobs:
           grep -q '^IcebergNet badssl refused 4/4$' "$RUNNER_TEMP/net-bad.txt"
           grep -q '^IcebergNet ssh kex ok auth refused' "$RUNNER_TEMP/net-bad.txt"
 
+      # As on Linux; the engine has parts of its own here (src/engine/gvSpawn.c:
+      # the slave opened by the parent, POSIX_SPAWN_CLOEXEC_DEFAULT, a kqueue that
+      # tells of the end of a program).  about.txt, in the artifact ghostty-logs,
+      # says what the machine and the plugin are, for a failure below.  Instead of
+      # a glibc, the oldest macOS the plugin runs on must be the VM's
+      - name: Load the GhosttyPlugin of the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        run: bash plugins/GhosttyPlugin/tests/check-zip.sh "$RUNNER_TEMP/vm" build/build/vmmaker/image/VMMaker.image "$RUNNER_TEMP/ghostty"
+
+      # As on Linux, each lane by itself and with an end, so that one that hangs
+      # leaves the others and a log that says where.  No lane fuzz: Xcode's clang
+      # has no libFuzzer; and no LeakSanitizer.  Menlo is the font that macOS has
+      - name: Run the C tests of the GhosttyPlugin
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        timeout-minutes: 60
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs=$RUNNER_TEMP/ghostty
+          mkdir -p "$logs"
+          failed=
+          for lane in engine pty paint glue symbols licences; do
+            bash plugins/GhosttyPlugin/tests/ci-watch.sh 900 "$logs/c-$lane.txt" \
+              sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vm-build build --only "$lane" \
+              --cairo-include "$RUNNER_TEMP/cairo-stack/include/cairo" --font Menlo || failed="$failed $lane"
+          done
+          test -z "$failed" || { echo "failed:$failed"; exit 1; }
+
+      # As on Linux, but a failure does not fail the job: ghostty.st supports
+      # Linux only for now, and some of its tests read /proc.  The figures and
+      # failures are in the log; drop continue-on-error when they are mended
+      - name: Test ghostty.st on the zip
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs=$RUNNER_TEMP/ghostty
+          mkdir -p "$logs"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pharo15.zip" "$PHARO15_URL"
+          echo "$PHARO15_SHA256  $RUNNER_TEMP/pharo15.zip" | shasum -a 256 -c -
+          status=0
+          GHOSTTY_WORK_DIR=$RUNNER_TEMP/ghostty-st bash plugins/GhosttyPlugin/tests/ci-watch.sh 1200 "$logs/st-tests.txt" \
+            sh plugins/GhosttyPlugin/tests/run-st-tests.sh "$RUNNER_TEMP/vm/Pharo.app/Contents/MacOS/Pharo" "$RUNNER_TEMP/pharo15.zip" || status=$?
+          echo "macOS ${{ matrix.arch }}: ghostty.st, $(grep -c '^ok ' "$logs/st-tests.txt" || true) tests passed, $(grep -c '^FAIL ' "$logs/st-tests.txt" || true) failed" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # The crash reports of macOS (written some seconds after the crash) and of
+      # the VM, if there are any
+      - name: Gather the logs of the GhosttyPlugin
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ghostty"
+          sleep 5
+          for f in "$HOME"/Library/Logs/DiagnosticReports/* crash.dmp "$RUNNER_TEMP"/ghostty-st/crash.dmp "$RUNNER_TEMP"/ghostty-st/PharoDebug.log; do
+            if [ -f "$f" ]; then cp "$f" "$RUNNER_TEMP/ghostty/"; fi
+          done
+          ls -l "$RUNNER_TEMP/ghostty"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.vm.outcome == 'success' }}
+        with:
+          name: ghostty-logs-macOS-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ghostty
+          if-no-files-found: ignore
+
       - uses: actions/upload-artifact@v7
         with:
           path: build/build/packages/PharoVM-*-Darwin-${{ matrix.arch }}-bin.zip
@@ -2610,6 +2959,7 @@ jobs:
             -DFLAVOUR=CoInterpreter \
             -DICEBERG_DEFAULT_REMOTE=httpsUrl \
             -DBUILD_WITH_GRAPHVIZ=OFF \
+            -DFEATURE_PLUGIN_GHOSTTY=OFF \
             -DBUILD_BUNDLE=OFF \
             -DFEATURE_LIB_CAIRO=OFF \
             -DFEATURE_LIB_FREETYPE2=OFF \
