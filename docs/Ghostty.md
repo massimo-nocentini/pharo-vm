@@ -2,14 +2,15 @@
 
 The GhosttyPlugin gives Pharo on 64-bit Linux and macOS the terminal of [Ghostty](https://ghostty.org): libghostty-vt 1.1.0 (escape sequences, screen, history, keys, mouse, paste), linked statically into the plugin.
 Its Smalltalk side is the repository `ghostty.st`.
-The image feeds a terminal what a program wrote, asks for the rows that changed, and gets the bytes to send for a key, a mouse event or a paste, all in buffers that belong to the image.
+It starts a program on a pseudo-terminal, moves the bytes between the program and the terminal, and says when the program ends.
+The image asks for the rows that changed, and gets the bytes to send for a key, a mouse event or a paste, all in buffers that belong to the image.
 
-**Now in the plugin: the module and the terminals.** Starting a program in a pseudo-terminal, and painting, are not in it yet; `primitiveInfo` already gives their limits.
+**Now in the plugin: the module, the terminals and the pseudo-terminals.** Painting is not in it yet; `primitiveInfo` already gives its limit.
 
 Files, in `plugins/GhosttyPlugin`:
 
 - `src/common/GhosttyPlugin.c`: the glue, the only file that includes the VM's headers: the module functions, the primitives, their argument checks, the objects they answer (C99);
-- `src/engine/`: the engine, without a VM type: `gvTable.c` (handles, the clock, error texts), `gvTerm.c` (terminals);
+- `src/engine/`: the engine, without a VM type: `gvTable.c` (handles, the clock, error texts), `gvTerm.c` (terminals), `gvPty.c` (pseudo-terminals: the traffic and the end of a program), `gvSpawn.c` (the start of a program, and what differs between Linux and macOS);
 - `include/common/gvEngine.h`: the interface between the two;
 - `tests/`: the C tests (`run-c-tests.sh`) and the probe `ci-load.st`;
 - `LICENSE.ghostty-plugin` (MIT), and `LICENSE.hoehrmann-utf8` and `LICENSE.x11-rgb`, two licences that Ghostty's archives name and do not hold.
@@ -31,7 +32,8 @@ ON stops the configuration on Windows, Emscripten and 32 bits, on other processo
 
 With the three in one of the two directories the build is offline.
 `-DGHOSTTY_ZIG_EXECUTABLE=<zig>` takes another Zig 0.17.1; one on the PATH is used when it is an unpacked archive of ziglang.org of exactly that version.
-`-DGHOSTTY_VT_SOURCE_DIR` and `-DGHOSTTY_VT_DEPS_DIR` take extracted trees.
+`-DGHOSTTY_VT_SOURCE_DIR` and `-DGHOSTTY_VT_DEPS_DIR` take extracted trees; the first must have the patch already.
+The release is **patched** (`cmake/ghostty/0001-bounded-time.patch`, with GNU `patch`): without that, some output of a program stops the VM for seconds (below).
 The library compiles in 3 to 5 minutes with 1.4 GB of memory, once per build tree.
 
 It is compiled with `-Doptimize=ReleaseFast -Dcpu=baseline` and an explicit target (glibc 2.28, macOS 11): a native build would take the build machine's CPU and die with SIGILL on an older one.
@@ -45,7 +47,7 @@ Nothing of it is exported from the plugin.
 - **Checks**, in this order: the number of arguments, the handle, the classes, the ranges of the integers, whether what is written is mutable (`#'no modification'`), its size; then the limits (`#'resource limit exceeded'`). A call that fails has changed nothing.
 - **Failures are for misuse and exhaustion.** What libghostty-vt answers is an answer: a negative integer, its `GhosttyResult` (-1 no memory, -2 invalid value, -3 out of space, -4 no value).
 - **Memory**: `#'insufficient C memory'` when C has none for the plugin's own objects. **libghostty-vt 1.1.0 itself is not safe then**: when an allocation fails while a terminal is fed, for example under `ulimit -v`, the library can crash, and the VM with it (6 of 40 runs of a test with such a limit). `#'insufficient object memory'` (the VM collects and calls again) only from Info, ErrorString and Title, which change nothing.
-- **Limits**: columns and rows, and the pixels of a cell, 1 to 65535; columns * rows at most 2^18; 64 KB of replies that wait to be taken.
+- **Limits**: columns and rows, and the pixels of a cell, 1 to 65535; columns * rows at most 2^17 (131072; a window that fills a 5K screen has 640 x 180); 64 KB of replies that wait to be taken; 256 pseudo-terminals; 64 MB of input that waits for one program, the last 64 KB of them for the terminal's replies.
 - Every call runs on the VM thread. The buffers are used only during the call.
 
 ### Nothing freezes the VM
@@ -60,17 +62,23 @@ So a slice has at most 2^16 / (columns * rows) line feeds and 2^15 / (the longer
 One sequence has no bound of its own, though: a single `CSI 65535 b` takes 60 ms at 120 columns with margins set, and 300 ms in a terminal of 2000 columns, or of one with a wide character.
 So the engine recognises a repeat of more letters than a slice may have and feeds it in parts of that many, each a slice; the screen is the same (`tests/streamtest.c` compares it with the library's).
 
-A call then takes 3 ms and one slice at most, and what is slow in a slice is one sequence or one line feed, which cannot be split.
-The slowest ones known (CPU time; the larger figures are for a screen where each cell has a cluster, a colour and a link of its own):
+A call then takes 3 ms and one slice at most, and what is slow in a slice is one sequence, one line feed or one letter, which cannot be split.
 
-| terminal | 80/132 columns | a line feed, or a line inserted or deleted, between margins |
+**Many code points in a cell, and long links**, made libghostty-vt 1.1.0 itself slow: its search for free memory passed the same full places again and again, so with 40 accents on each letter one letter took up to 0.5 s and a resize 1.7 to 5.9 s, and with links of 700 bytes in the history a resize or a switch between 80 and 132 columns took 0.5 to 2 s.
+The patch corrects the search, copies the address of a link once and not for each of its cells, and lets a cell keep **16 code points after its first** (the release: 64), which is more than the longest emoji has (9); others are dropped.
+
+The slowest steps known (CPU time). The first figure is for a screen where each cell has an accent, a colour and a link of its own, the second for 16 accents instead of one:
+
+| terminal | 80/132 columns | a line feed, or a line inserted or deleted, between margins, or a letter that scrolls |
 |---|---:|---:|
-| 120 x 40 | 11 to 15 ms | under 1 ms |
-| 480 x 135 (a 4K screen) | 14 to 39 | 0.1 to 24 |
-| 512 x 512 (the limit of the cells) | 13 to 130 | 0.5 to 180 |
-| 4 x 65535, 65535 x 4 (letters without colours) | 60 to 90 | 3 to 32 |
+| 120 x 40 | 15, 25 ms | 1, 7 ms |
+| 480 x 135 (a 4K screen) | 43, 84 | 26, 52 |
+| 640 x 180 (a 5K screen) | 67, 97 | 48, 72 |
+| 512 x 256, 640 x 204 (the limit of the cells) | 79, 96 | 73, 100 |
+| 2 x 65535, 8 x 16384 | 167, 212 | 29, 32 |
 
-The image chooses the size, a program cannot: **an image that wants calls of under 50 ms keeps to the size of a screen.**
+The image chooses the size, a program cannot: **an image that wants calls of about 50 ms at most, whatever a program does, keeps to 120 x 40 or so; at the size of a 4K or 5K screen a program written for it can cause calls of up to 0.1 s.**
+A letter in a stream of such cells costs up to 20 ms now and then, when a page of the history grows.
 
 Measured by the lane `engine` (120 x 40, 10 MB of scrollback full of coloured text; Linux x86_64, a busy machine; CPU time of the thread):
 
@@ -82,24 +90,105 @@ Measured by the lane `engine` (120 x 40, 10 MB of scrollback full of coloured te
 | random bytes | 0.07 | 3.0 | 18 |
 | colours and clears | 0.03 | 3.0 | 6 |
 | repeat 65535 | 0.09 | 3.1 | 0.011 |
-| the same in insert mode, 2000 x 100 | 0.2 | 3.1 | under 0.001 |
+| the same in insert mode, 1300 x 100 | 0.2 | 3.1 | under 0.001 |
 | full reset | 2.9 | 5.5 | 0.22 |
 | 80/132 columns | 13.8 | 13.7 | under 0.001 |
 | queries | 0.03 | 3.0 | 22 |
 | line feeds between margins, every cell a cluster | 3.3 | 3.3 | - |
-| the same, 480 x 135 | 8.2 | 8.0 | - |
-| the same without clusters, 512 x 512 | 0.5 | 3.4 | - |
+| the same, 480 x 135 | 8.1 | 8.4 | - |
+| the same, 640 x 180 | 15.0 | 15.1 | - |
+| the same without clusters, 512 x 256 | 0.2 | 3.2 | - |
+| letters with 40 accents | 0.9 | 9.4 | 30 |
+| the same, 480 x 135 | 0.6 | 10.3 | 27 |
+| the same, 640 x 180 | 0.2 | 19.9 | 21 |
+| an endless family (men and joiners, mode 2027), 640 x 180 | 0.4 | 6.4 | 18 |
 
 (Plain text goes into a terminal without history at 340 MB/s, and at 240 at 480 x 135.)
 
 Images of the Kitty protocol are off: one of 87 KB took 53 ms in its last bytes.
-What a program's size bounds: a frame of all rows 0.7 ms at 120 x 40, 5.5 at 480 x 100, 33 at 512 x 512; a resize with a full history 4 ms at 120 x 40 and 48 at 512 x 512; a release 3 ms at most.
+What the size of the terminal bounds (a full history, a colour and a cluster in every cell of the screen): a frame of all rows 0.5 ms at 120 x 40, 12 at 480 x 135, 22 at 640 x 180, 25 at 512 x 256; a resize 10, 33, 62 and 74 ms; a release 3 ms at most.
+With 16 accents in every cell of the history too: a frame 2 to 3, 28 to 34 and 44 to 67 ms, a resize up to 70, 95 and 145.
 
 A program that asks (`ESC [ 6 n`) and whose replies nobody takes cannot fill the memory: when the waiting replies of a terminal would pass 64 KB, those of the slice are dropped whole, and counted in `primitiveInfo`.
 
+## Programs
+
+There is no thread, and no handler of SIGCHLD.
+The master side of a pseudo-terminal does not block, and the VM's aio watches it; a second descriptor for each program, which aio watches too, becomes readable when the program ends (Linux: a pidfd; macOS: a kqueue with `EVFILT_PROC`).
+Either only signals the semaphore given at the start.
+The image then pumps:
+
+    [ code := (pump: p into: t budget: 3000) bitAnd: 3. code = 0 ] whileFalse: [
+        code = 1 ifTrue: [ "let others run" ].
+        code = 2 ifTrue: [ semaphore waitTimeoutMilliseconds: 100 ].
+        code = 3 ifTrue: [ semaphore wait ] ]
+
+`primitivePtyPump` writes the input that waits, reads what the program wrote, feeds it to the terminal and queues the terminal's replies, for the time of its budget and one slice more at most.
+It answers `bytes fed << 2 | code`:
+
+| code | when |
+|---|---|
+| 0 END | the program has ended and all it wrote is in the terminal, even if a job that it left still holds the terminal open |
+| 1 MORE | the budget is used: call again. The bytes can be 0, inside a long repeat, and the screen may have changed all the same |
+| 2 RETRY | look again when the semaphore is signalled, or after 100 ms: the program lives but has closed its terminal (it may open `/dev/tty` again), or there is no descriptor for its end |
+| 3 WAIT | nothing now; the semaphore will be signalled |
+
+- **The semaphore may be signalled more often than needed**; a pump too many is harmless. It is signalled also when `primitivePtyStatus`, `primitivePtySignal` or `primitivePtyWrite` is the first to see the end, because no descriptor will tell of it then.
+- **The end of a program** is known by `waitpid` for its own pid only, so plugins that wait for their own children are not disturbed. The status is kept until the handle is released. When somebody else has reaped the program it is -1.
+- **A program that is not there**, a directory that cannot be opened or a pseudo-terminal that cannot be made is an answer of `primitivePtySpawn`, `-(stage << 16 | errno)`, with the stage 1 pseudo-terminal, 2 directory, 3 program.
+- **What the program gets**: a session of its own with the pseudo-terminal as its controlling terminal and as descriptors 0, 1 and 2, no other descriptor, default handling of every signal, none blocked, and exactly the environment given. A relative path of the program starts at the directory.
+- **Closing** hangs the program up (SIGHUP). One that ignores it goes on: the image waits, sends SIGKILL, and releases the handle. A released program that still runs is reaped when it ends, and signals nobody.
+- **Without a descriptor for the end** (Linux before 5.3, a full table of descriptors) everything works with the 100 ms of RETRY. The environment variable `PHARO_GHOSTTY_NO_PIDFD`, looked at by each start, forces this, for tests.
+- **Ctrl-C** (or `Ctrl-\`, or Ctrl-Z: what the program's terminal turns into a signal) makes the kernel forget the input and the output that wait. But the kernel looks at it only when it arrives, and a program that does not read (`cat /dev/urandom`, after one Enter) leaves its 4 KB buffer full. So `primitivePtyWrite` drops both itself, with what waits in the plugin, before it writes that character, and accepts it with a full queue too. It is a byte like others when the program has asked for that: raw mode, after Ctrl-V, or `stty noflsh`, which keeps the input, so that Ctrl-C waits for its turn.
+- **Resizing**: `primitiveTerminalResize`, then `primitivePtyResize`, which sends SIGWINCH, then one pump: a program can ask for a report of the size (mode 2048), which only a pump sends.
+
+### What can wait, and what a flood does
+
+| call | can it wait for something? |
+|---|---|
+| `primitivePtyPump`, `primitivePtyWrite`, `primitivePtyStatus`, `primitivePtySignal`: `read`, `write` and `tcflush` of the master, `waitpid(WNOHANG)`, `kill` | no. A Ctrl-C takes up to 13 ms while programs write |
+| `primitivePtyClose`, `primitivePtyResize`, and the release: `close` and `ioctl` of the master | **yes, without a bound, when a program has asked its terminal for bytes (closing) or for its size (resizing) into memory that is a page of a file on a file system that does not answer.** Only a program that maps such a file does that. Else closing takes 15 to 40 us for each process that uses the terminal: 7 ms with 500, 110 with 3000 |
+| `primitivePtySpawn`: the `open` of the directory, and `posix_spawn`, which answers when the program runs | **yes, without a bound, when the directory or the program is on a network file system that does not answer**, as a file primitive of the VM does. Else under 1 ms |
+
+At most 4 KB of a program's output is read ahead of the terminal, and less while the terminal is slow, down to 64 bytes.
+So this, or 4 KB that the kernel still has on its way, is what the terminal takes in after a Ctrl-C: at once in general, up to 0.5 s for the repeats below, up to 8 s for a program that did nothing but switch between 80 and 132 columns. The program has ended by then, the calls stay short, and closing does not wait for it.
+
+Measured by the lane `pty` with real programs (120 x 40 unless said, a history full of coloured text; Linux x86_64, a busy machine; CPU time of the thread; budget 3 ms):
+
+| program | MB/s | slowest pump | with a budget of 0.1 ms | end after Ctrl-C, or closing |
+|---|---:|---:|---:|---:|
+| `yes` | 5.4 | 3.0 ms | 0.2 ms | 6.1 ms |
+| `cat /dev/urandom` | 16.7 | 3.2 ms | 0.3 ms | 0.4 ms |
+| colours and clears | 6.5 | 3.0 ms | 0.1 ms | 0.7 ms |
+| colours and clears, 2 bytes at a time | 2.2 | 2.4 ms | 0.1 ms | 0.2 ms |
+| repeat 65535 | 0.012 | 3.1 ms | 0.2 ms | 3.1 ms |
+| full reset | 0.23 | 5.4 ms | 3.2 ms | 3.1 ms |
+| 80/132 columns | under 0.002 | 12.5 ms | 12.4 ms | 12.3 ms |
+| queries, and never reads | 17.7 | 3.0 ms | 0.2 ms | 19.1 ms |
+| the same without echo, closed | 17.9 | 3.0 ms | 0.1 ms | 0.2 ms |
+| line feeds between margins, every cell a cluster | 3.7 | 6.0 ms | 2.1 ms | 0.5 ms |
+| the same, 480 x 135 | 0.65 | 9.2 ms | 7.0 ms | 6.0 ms |
+| the same, 640 x 180 | 0.58 | 11.2 ms | 7.3 ms | 3.7 ms |
+| `yes`, closed | 5.7 | 3.1 ms | 0.2 ms | 0.4 ms |
+| letters with 40 accents | 14 | 8.6 ms | 0.9 ms | 0.8 ms |
+| the same, 480 x 135 | 15 | 12.0 ms | 0.6 ms | 0.8 ms |
+| the same, 640 x 180 | 14 | 20.4 ms | 0.2 ms | 0.6 ms |
+| an endless family, 480 x 135 | 14 | 12.8 ms | 0.8 ms | 0.7 ms |
+| Enter typed first, `cat /dev/urandom` | 13 | 3.1 ms | 0.3 ms | 0.8 ms |
+| Enter typed first, queries | 13 | 3.5 ms | 0.1 ms | 6.9 ms |
+| 200 KB of lines pasted first, `yes` | 4.9 | 3.1 ms | 0.3 ms | 6.7 ms |
+
+`yes` is bound by the kernel here, which gives 12 bytes to a read: reading alone reaches 6 MB/s.
+
+**Several busy terminals** each take 3 ms at a time, so the image must see to it that together they leave time to others: a process that pumps above the priority of the UI does not give way to it by `Processor yield`.
+
+**fork()**: when a primitive of the image forks the VM (OSProcess does), every handle is stale in the copy: it does not read what the programs of its parent write, signals and reaps nobody, and does not hold their terminals open.
+
+**Unloading** the plugin releases everything: the programs are hung up, and one that goes on is nobody's any more, a zombie from its end to the VM's. On macOS, once a program was started, the plugin refuses to be unloaded, because the handler of `fork()` cannot be taken back there.
+
 ## Primitives
 
-Module `GhosttyPlugin`, protocol 1. `t` is a terminal's handle, Int a SmallInteger, BA a ByteArray, WA a WordArray.
+Module `GhosttyPlugin`, protocol 1. `t` is a terminal's handle, `p` a pseudo-terminal's, Int a SmallInteger, BA a ByteArray, WA a WordArray.
 Every primitive may fail with `#'bad number of arguments'`, `#'bad argument'` and, with a handle, `#'not found'`; the last column has the others.
 
 ### Module
@@ -129,6 +218,24 @@ Every primitive may fail with `#'bad number of arguments'`, `#'bad argument'` an
 | `primitiveTerminalTitle` | t | the title, BA of UTF-8 | insufficient object memory |
 | `primitiveTerminalIsHeld` | t | whether the program holds the display (mode 2026) | - |
 
+### Program
+
+| primitive | arguments | answer | also fails |
+|---|---|---|---|
+| `primitivePtySpawn` | path, arguments, environment, directory BA; columns, rows (1 to 65535), pixelWidth, pixelHeight (0 or more, clamped to 65535), semaphoreIndex Int (1 or more, of `registerExternalObject:`) | p, or `-(stage << 16 \| errno)` | resource limit exceeded, insufficient C memory |
+| `primitivePtyPump` | p, t, budget Int, 100 to 100000 microseconds | `bytes << 2 \| code` | inappropriate operation (closed) |
+| `primitivePtyWrite` | p, bytes BA, start (from 1), count Int | how many bytes wait: it writes at once what the kernel takes, 64 KB at most, and a pump the rest; 0 when the program has ended. A Ctrl-C drops what waits before it | bad index, resource limit exceeded, insufficient C memory, inappropriate operation (closed) |
+| `primitivePtyResize` | p, columns, rows, pixelWidth, pixelHeight Int, as above | 0 or -errno | inappropriate operation (closed) |
+| `primitivePtySignal` | p, signal Int | 0 or -errno; -3 (ESRCH) when the program has ended | - |
+| `primitivePtyStatus` | p | nil while it runs, 0 to 255 its exit status, 256 + the signal that ended it, -1 ended, but how is not known | - |
+| `primitivePtyClose` | p | true, also when it is closed already. Status, Signal, Pid and Close still work | - |
+| `primitivePtyPid` | p | Int | - |
+
+`arguments` (the first is the program's name for itself; at least one) and `environment` (`NAME=value`; may be empty) are UTF-8 strings, each ended by a 0; path and directory are UTF-8 without a 0, and not empty.
+There is no primitive for the foreground job: Ctrl-C goes through the terminal, as a byte 3 of input (above).
+
+### Numbers and buffers
+
 Actions, keys, buttons and modifiers are the numbers of `ghostty/vt/key/event.h` and `ghostty/vt/mouse/event.h`: actions 0 to 2, keys 0 to 175, buttons 0 to 11, modifiers of 16 bits; others are bad arguments.
 A mouse position is finite and at most 2^24 pixels from the origin.
 In the old UTF-8 mouse mode (1005) a position at cell 2015 or beyond answers 0: the library writes the cell as one character without a check, and its behaviour is undefined for some of them.
@@ -138,17 +245,17 @@ In the old UTF-8 mouse mode (1005) a position at cell 2015 or beyond answers 0: 
 - `header`, one word each: 0 changed rows, 1 columns, 2 rows, 3 and 4 the cursor's column and row, 5 cursor visible, 6 its style (0 bar, 1 block, 2 underline, 3 hollow block), 7 its colour (16rFFFFFFFF: none of its own), 8 foreground, 9 background, 10 bytes used in `clusters`, 11 alternate screen, 12 the program wants the mouse, 13 bells and 14 changes of the title so far, 15 rows of the screen and its history, 16 the first one shown, 17 how many are shown, 18 the cursor is on the second half of a wide character, 19 the cursor blinks; the others are 0.
 - `grid`, four words a cell, row by row: the code point (0: empty), foreground, background (0xRRGGBB, with the palette, inverse, faint and invisible already applied), and attributes: bits 0 to 15 `GhosttyStyleFlags` (bold is bit 0), 16 and 17 the width (0 narrow, 1 wide, 2 and 3 the spacers after and before a wide one), 18 selected, 19 a background of its own, 20 the cell has a cluster.
 - `dirtyRows`: the numbers of the rows written, from 0, ascending.
-- `clusters`: for each cell of several code points in those rows, the cell's index in the grid (from 0) and the size of its text, 32 bits each in the machine's order, then the text in UTF-8, padded to 4 bytes. A cell whose record has no room keeps only its first code point.
+- `clusters`: for each cell of several code points in those rows, the cell's index in the grid (from 0) and the size of its text, 32 bits each in the machine's order, then the text in UTF-8, padded to 4 bytes. A cell has at most 17 code points, so 76 bytes a cell always suffice. A cell whose record has no room keeps only its first code point.
 
 ## Tests
 
     sh plugins/GhosttyPlugin/tests/run-c-tests.sh --vm-build <build> [--zig <zig>]
     <vm>/pharo --headless <image> --no-default-preferences st plugins/GhosttyPlugin/tests/ci-load.st
 
-`run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the figures for a screen where each cell is dear are from a program that is not in the lane) and under ASan and UBSan, the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
+`run-c-tests.sh` lists its lanes at its head: the engine with the floods above (at `-O2` a call over 25 ms of CPU fails; the table of the slowest steps is from programs that are not in the lane; for a resize and 80/132 columns with a history full of clusters or links it allows 250 ms) and under ASan and UBSan, the pseudo-terminals the same way with real programs, the glue against a stand-in for the VM, libFuzzer, the exported symbols, the sections of `LICENSE.ghostty-vt`, and a compilation for both macOS targets with Zig.
 `--vt <libghostty-vt.a> --vt-include <dir>` instead of `--vm-build` needs no VM.
-The probe compiles its own primitive methods, so any image will do; it prints `GhosttyPlugin <platform> 1.1.0 1 ok` and exits 0, or exits 1.
+The probe compiles its own primitive methods, so any image will do; it runs a terminal and three programs (one that prints and exits 3, a silent one, and one that is not there), beside a process that never ends; it prints `GhosttyPlugin <platform> 1.1.0 1 ok` and exits 0, or exits 1.
 
 ## A new libghostty-vt
 
-Change the version and the hashes in `cmake/ghostty.cmake` (the comment there says where they come from) and Zig's when the release's `minimum_zig_version` asks for it; compare `deps/libghostty-vt-third-party.json` with the list `pharo_ghostty_licences`, and look for notices inside the sources, which that file does not name (the lane `licences` checks for those known now); run the C tests, whose floods show a sequence that became slow and whose `streamtest` shows a parser that changed, and the probe, which names the version.
+Change the version and the hashes in `cmake/ghostty.cmake` (the comment there says where they come from) and Zig's when the release's `minimum_zig_version` asks for it; see whether the patch still applies and is still needed (its head says what for; the lane `engine` fails without it), and run the library's own tests as it says; compare `deps/libghostty-vt-third-party.json` with the list `pharo_ghostty_licences`, and look for notices inside the sources, which that file does not name (the lane `licences` checks for those known now); run the C tests, whose floods show a sequence that became slow and whose `streamtest` shows a parser that changed, and the probe, which names the version.

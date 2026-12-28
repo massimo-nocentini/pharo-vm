@@ -13,11 +13,16 @@
 #                then under ASan and UBSan, which only print; and
 #                tests/streamtest.c: random streams, fed by the engine and to
 #                the library directly, must give the same screen
+#   pty          tests/ptytest.c: real programs on pseudo-terminals of the
+#                engine, again without a VM and at -O2 (a pump over 25 ms of
+#                CPU fails), then under ASan and UBSan; at the end no child, no
+#                descriptor and no memory may be left
 #   glue         tests/gluetest.c: the primitives against the stand-in for the
 #                VM of tests/fakevm.c, under ASan and UBSan
 #   fuzz         tests/fuzz_engine.c, libFuzzer with ASan (needs clang)
 #   symbols      (with --vm-build) the plugin of that tree exports the module
-#                functions and the primitives, and nothing of the library
+#                functions and the primitives, and nothing of the library; it
+#                has no thread of its own (no pthread_create)
 #   licences     (with --vm-build) LICENSE.ghostty-vt of that tree has a
 #                section for each part that the plugin holds
 #   cross-macos  (with --zig) every source of the plugin compiles for
@@ -44,7 +49,7 @@ set -e
 plugin=$(cd "$(dirname "$0")/.." && pwd)
 repository=$(cd "$plugin/../.." && pwd)
 vt= include= vmbuild= zig= build= only= seconds=30 rounds=20000
-all="engine glue fuzz symbols licences cross-macos"
+all="engine pty glue fuzz symbols licences cross-macos"
 
 usage() {
     echo "run-c-tests: $1" >&2
@@ -152,11 +157,24 @@ lane_engine() {
     done
 }
 
+lane_pty() {
+    for variant in plain sanitized; do
+        d=$build/pty-$variant
+        if test $variant = plain; then flags=-O2 argument=limit; else flags=$sanitize argument=; fi
+        engine_objects "$d" "$flags $failing_memory" &&
+        compile "$CC" "$d" "$strict $flags -I$plugin/include/common" "$plugin/tests/ptytest.c" "$plugin/tests/pollhost.c" &&
+        $CC $flags "$d"/*.o "$vt" -lm -o "$d/ptytest" &&
+        $CC $strict -O2 "$plugin/tests/ptychild.c" -o "$d/ptychild" &&
+        echo "pty, $variant" &&
+        "$d/ptytest" "$d/ptychild" $argument || return 1
+    done
+}
+
 lane_glue() {
     d=$build/glue
     engine_objects "$d" "$sanitize" &&
     compile "$CC" "$d" "$strict $sanitize $(vm_flags $host)" "$plugin/src/common/GhosttyPlugin.c" \
-        "$plugin/tests/gluetest.c" "$plugin/tests/fakevm.c" &&
+        "$plugin/tests/gluetest.c" "$plugin/tests/fakevm.c" "$plugin/tests/pollhost.c" &&
     $CC $sanitize "$d"/*.o "$vt" -lm -o "$d/gluetest" &&
     "$d/gluetest" "$rounds"
 }
@@ -189,6 +207,7 @@ lane_symbols() {
     sed -n 's/^EXPORT([^)]*) \([A-Za-z]*\)(.*);$/\1/p; s/^EXPORT(signed char) \([A-Za-z]*\) = 0;$/\1/p' \
         "$plugin/src/common/GhosttyPlugin.c" | sort > "$d/expected"
     diff "$d/expected" "$d/exported" || { echo "$library: < missing, > not expected"; return 1; }
+    if { nm "$library"; nm -D "$library"; } 2> /dev/null | grep pthread_create; then echo "$library starts threads"; return 1; fi
     echo "$library exports $(wc -l < "$d/exported") names: the module functions and the primitives with their depths"
 }
 

@@ -38,6 +38,7 @@ static uint32_t freeHead, freeTail;	/* index + 1 */
 static uint32_t live[GV_KINDS];
 static uint32_t nonce;
 static uint64_t rng;
+static gvHost theHost;
 
 /* splitmix64 */
 static uint64_t
@@ -64,8 +65,15 @@ newNonce(void)
 GV_API void
 gvEngineInit(const gvHost *host)
 {
+	theHost = *host;
 	rng ^= host->seed;
 	newNonce();
+}
+
+GV_API const gvHost *
+gvTheHost(void)
+{
+	return &theHost;
 }
 
 GV_API int64_t
@@ -188,6 +196,8 @@ releaseSlot(uint32_t index)
 	live[s->kind]--;
 	if (s->kind == GV_KIND_TERMINAL) {
 		gvTermFree(object);
+	} else if (s->kind == GV_KIND_PTY) {
+		gvPtyFree(object);
 	}
 }
 
@@ -208,6 +218,7 @@ gvReleaseAll(void)
 {
 	uint32_t i, n = 0;
 
+	gvPtyMuteAll();
 	for (i = 0; i < slotCount; i++) {
 		if (slots[i].object != NULL) {
 			releaseSlot(i);

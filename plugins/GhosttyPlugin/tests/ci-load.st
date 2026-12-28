@@ -6,6 +6,9 @@ Asks primitiveInfo (protocol 1, libghostty-vt 1.1.0, the platform and the limits
 - asks for the cursor's position and takes the reply; encodes a key, a mouse press and a paste;
 - feeds a megabyte of the slowest sequence (the switch between 80 and 132 columns): no call may
   take over 1 s (the bound of one call, not of the whole run);
+- runs a program on a pseudo-terminal while a process of a lower priority never ends: its output
+  arrives in the terminal, its exit status is 3; then one that writes nothing, and one that is not
+  there, whose failure names the errno;
 - checks that a wrong argument, a buffer that is too small and a released handle are refused.
 Prints
 
@@ -14,7 +17,7 @@ Prints
 and exits 0 (no exclamation mark in this file: the chunk reader would split there); else prints
 'GhosttyPlugin FAILED ...' or 'GhosttyPlugin did not load' and exits 1."
 
-| lineEnd fail info term esc feed header grid dirty clusters answer bytes keys slow ms at slowest calls |
+| lineEnd fail info term esc feed header grid dirty clusters answer bytes keys slow ms at slowest calls strings semaphore index spawn runToEnd busy pty |
 lineEnd := OSPlatform current lineEnding.
 Object compile: 'ghosttyCiInfo <primitive: ''primitiveInfo'' module: ''GhosttyPlugin''> ^ nil' classified: 'probe'.
 Object compile: 'ghosttyCiNew: c rows: r width: w height: h scrollback: b <primitive: ''primitiveTerminalNew'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
@@ -26,6 +29,9 @@ Object compile: 'ghosttyCiMouse: t action: a button: k modifiers: m any: p x: x 
 Object compile: 'ghosttyCiPaste: t bytes: x into: b <primitive: ''primitiveTerminalPaste'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 Object compile: 'ghosttyCiTitle: t <primitive: ''primitiveTerminalTitle'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 Object compile: 'ghosttyCiRelease: t <primitive: ''primitiveRelease'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
+Object compile: 'ghosttyCiSpawn: p arguments: a environment: e directory: d columns: c rows: r width: w height: h semaphore: s <primitive: ''primitivePtySpawn'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
+Object compile: 'ghosttyCiPump: p into: t budget: b <primitive: ''primitivePtyPump'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
+Object compile: 'ghosttyCiStatus: p <primitive: ''primitivePtyStatus'' module: ''GhosttyPlugin'' error: ec> ^ ec' classified: 'probe'.
 
 fail := [ :message |
 	Stdio stdout nextPutAll: 'GhosttyPlugin FAILED '; nextPutAll: message; nextPutAll: lineEnd; flush.
@@ -37,7 +43,7 @@ info ifNil: [
 	Smalltalk exitFailure ].
 (info isArray and: [ info size = 6 and: [ info first = 1 and: [ (info at: 3) = '1.1.0'
 	and: [ (#('linux-x86_64' 'linux-aarch64' 'macos-x86_64' 'macos-aarch64') includes: (info at: 4))
-	and: [ (info at: 5) = { 1 bitShift: 18. 256. 64 bitShift: 20. 64 } ] ] ] ] ])
+	and: [ (info at: 5) = { 1 bitShift: 17. 256. 64 bitShift: 20. 64 } ] ] ] ] ])
 		ifFalse: [ fail value: 'primitiveInfo answers ' , info printString ].
 
 term := nil ghosttyCiNew: 20 rows: 5 width: 8 height: 16 scrollback: 1000000.
@@ -98,6 +104,47 @@ at := 0. calls := 0. slowest := 0.
 	calls := calls + 1.
 	slowest := slowest max: ms ].
 slowest > 1000 ifTrue: [ fail value: 'a feed took ' , slowest printString , ' ms' ].
+
+"programs: 0 END, 1 MORE, 2 RETRY, 3 WAIT"
+strings := [ :all | ByteArray streamContents: [ :s | all do: [ :each | s nextPutAll: each asByteArray; nextPut: 0 ] ] ].
+semaphore := Semaphore new.
+index := Smalltalk registerExternalObject: semaphore.
+spawn := [ :path :script |
+	nil ghosttyCiSpawn: path asByteArray arguments: (strings value: { 'sh'. '-c'. script }) environment: (strings value: #( 'PATH=/bin:/usr/bin' ))
+		directory: '/' asByteArray columns: 20 rows: 5 width: 160 height: 80 semaphore: index ].
+runToEnd := [ :program | | code end fed |
+	program > 0 ifFalse: [ fail value: 'a program does not start: ' , program printString ].
+	end := Time millisecondClockValue + 10000.
+	fed := 0.
+	[ code := nil ghosttyCiPump: program into: term budget: 3000.
+	(code isInteger and: [ Time millisecondClockValue < end ]) ifFalse: [ fail value: 'a pump answers ' , code printString ].
+	fed := fed + (code bitShift: -2).
+	(code bitAnd: 3) = 0 ] whileFalse: [
+		(code bitAnd: 3) = 1 ifFalse: [
+			semaphore waitTimeoutMilliseconds: ((code bitAnd: 3) = 2 ifTrue: [ 100 ] ifFalse: [ 5000 ]) ] ].
+	fed ].
+feed value: esc , 'c'.
+busy := [ [ true ] whileTrue: [ ] ] forkAt: Processor userBackgroundPriority.
+pty := spawn value: '/bin/sh' value: 'sleep 0.2; printf ready; exit 3'.
+answer := runToEnd value: pty.
+answer = 5 ifFalse: [ fail value: 'the pumps of a program fed ' , answer printString ].
+answer := nil ghosttyCiStatus: pty.
+answer = 3 ifFalse: [ fail value: 'the exit status is ' , answer printString ].
+nil ghosttyCiFrame: term header: header grid: grid dirty: dirty clusters: clusters.
+((1 to: 5) collect: [ :i | (grid at: i - 1 * 4 + 1) asCharacter ] as: String) = 'ready'
+	ifFalse: [ fail value: 'the program wrote ' , (grid copyFrom: 1 to: 20) printString ].
+(nil ghosttyCiRelease: pty) == true ifFalse: [ fail value: 'the release of a program' ].
+pty := spawn value: '/bin/sh' value: 'sleep 0.2; exit 4'.
+ms := Time millisecondsToRun: [ answer := runToEnd value: pty ].
+(answer = 0 and: [ (nil ghosttyCiStatus: pty) = 4 and: [ ms < 2000 ] ])
+	ifFalse: [ fail value: 'a silent program: ' , answer printString , ' bytes, ' , ms printString , ' ms' ].
+nil ghosttyCiRelease: pty.
+busy terminate.
+answer := spawn value: '/no/such' value: ''.
+answer = ((3 bitShift: 16) + 2) negated ifFalse: [ fail value: 'a program that is not there answers ' , answer printString ].
+answer := nil ghosttyCiInfo last.
+(answer copyFrom: 1 to: 4) = #( 1 0 0 0 ) ifFalse: [ fail value: 'the live counts are ' , answer printString ].
+Smalltalk unregisterExternalObject: semaphore.
 
 "what is refused"
 answer := nil ghosttyCiFeed: term bytes: 'a string' from: 1 count: 1.

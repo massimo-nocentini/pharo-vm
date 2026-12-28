@@ -687,6 +687,24 @@ fIntegerValueOf(sqInt oop)
 
 static sqInt fGetThisSessionID(void) { return sessionID; }
 
+static void (*onSignal)(long index);
+
+void
+fake_on_signal(void (*handler)(long index))
+{
+	onSignal = handler;
+}
+
+static sqInt
+fSignalSemaphoreWithIndex(sqInt index)
+{
+	if (onSignal == NULL) {
+		return 0;
+	}
+	onSignal((long)index);
+	return 1;
+}
+
 void
 fake_set_session(sqInt id)
 {
@@ -911,6 +929,7 @@ fake_init(void)
 	proxy.isImmediate = fIsImmediate;
 	proxy.isYoung = fIsYoung;
 	proxy.getThisSessionID = fGetThisSessionID;
+	proxy.signalSemaphoreWithIndex = fSignalSemaphoreWithIndex;
 	return &proxy;
 }
 

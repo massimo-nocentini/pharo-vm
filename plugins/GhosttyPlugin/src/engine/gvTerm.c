@@ -42,6 +42,7 @@ struct gvTerm {
 	size_t replySize, replyCapacity;
 	size_t replyMark;		/* replySize when the present slice began */
 	uint32_t sliceReplies;		/* replies since then */
+	uint32_t waitingReplies;	/* replies in reply */
 	bool sliceLost;			/* no room for one of them: the slice sends none */
 	bool insideSequence;		/* the last slice may have ended inside an escape sequence */
 	uint8_t parser;			/* where the library's parser is: PARSER_* */
@@ -100,7 +101,11 @@ onWritePty(GhosttyTerminal terminal, void *data, const uint8_t *bytes, size_t si
 		}
 	}
 	if (t->sliceLost || needed > GV_MAX_REPLY || needed > t->replyCapacity) {
-		repliesDropped += t->sliceLost ? 1 : t->sliceReplies + 1;
+		if (!t->sliceLost) {
+			t->waitingReplies -= t->sliceReplies;
+			repliesDropped += t->sliceReplies;
+		}
+		repliesDropped++;
 		t->sliceLost = true;
 		t->replySize = t->replyMark;
 		return;
@@ -110,6 +115,7 @@ onWritePty(GhosttyTerminal terminal, void *data, const uint8_t *bytes, size_t si
 	}
 	t->replySize = needed;
 	t->sliceReplies++;
+	t->waitingReplies++;
 }
 
 static void
@@ -494,8 +500,28 @@ gvTermTakeReply(gvTerm *t, uint8_t *out, size_t size)
 		memcpy(out, t->reply, n);
 		memmove(t->reply, t->reply + n, t->replySize - n);
 		t->replySize -= n;
+		if (t->replySize == 0) {
+			t->waitingReplies = 0;
+		}
 	}
 	return n;
+}
+
+GV_API size_t
+gvTermReplies(gvTerm *t, const uint8_t **replies)
+{
+	*replies = t->reply;
+	return t->replySize;
+}
+
+GV_API void
+gvTermForgetReplies(gvTerm *t, int dropped)
+{
+	if (dropped) {
+		repliesDropped += t->waitingReplies;
+	}
+	t->replySize = 0;
+	t->waitingReplies = 0;
 }
 
 GV_API int

@@ -204,12 +204,13 @@ testLimits(void)
 	CHECK(gvTermNew(80, 24, 0, 16, 0) == GV_E_ARGUMENT);
 	CHECK(gvTermNew(80, 24, 8, 65536, 0) == GV_E_ARGUMENT);
 	CHECK(gvTermNew(65535, 65535, 8, 16, 0) == GV_E_LIMIT);
-	CHECK(gvTermNew(513, 512, 8, 16, 0) == GV_E_LIMIT);
-	CHECK(gvTermResize(t, 513, 512, 8, 16) == GV_E_LIMIT);
+	CHECK(gvTermNew(513, 256, 8, 16, 0) == GV_E_LIMIT);
+	CHECK(gvTermResize(t, 513, 256, 8, 16) == GV_E_LIMIT);
 	CHECK(gvTermResize(t, 80, 0, 8, 16) == GV_E_ARGUMENT);
-	CHECK(gvTermResize(t, 512, 512, 65535, 65535) == 0);
-	CHECK(gvTermResize(t, 65535, 4, 8, 16) == 0);
-	CHECK(gvTermResize(t, 4, 65535, 8, 16) == 0);
+	CHECK(gvTermResize(t, 512, 256, 65535, 65535) == 0);
+	CHECK(gvTermResize(t, 640, 180, 8, 16) == 0);	/* a 5K screen */
+	CHECK(gvTermResize(t, 65535, 2, 8, 16) == 0);
+	CHECK(gvTermResize(t, 2, 65535, 8, 16) == 0);
 	CHECK(gvTermResize(t, 1, 1, 1, 1) == 0);
 	CHECK(gvRelease(h) == 0);
 }
@@ -419,7 +420,7 @@ testInput(void)
 	CHECK(encoded(gvTermMouse(t, 2, 0, 0, 1, 16777216.0, -16777216.0, out, 256), out, "\033[<35;16777216;-16777216M"));
 	/* mode 1005 says a cell as one character, and cells 55264 on would be surrogates */
 	feed(t, "\033[?1016l\033[?1006l\033[?1005h");
-	CHECK(gvTermResize(t, 4, 65535, 1, 1) == 0);
+	CHECK(gvTermResize(t, 2, 65535, 1, 1) == 0);
 	CHECK(encoded(gvTermMouse(t, 0, 1, 0, 1, 1, 2014, out, 256), out, "\033[M \"\xdf\xbf"));
 	CHECK(gvTermMouse(t, 0, 1, 0, 1, 1, 2015, out, 256) == 0);
 	CHECK(gvTermMouse(t, 0, 1, 0, 1, 1, 55300, out, 256) == 0);
@@ -576,8 +577,8 @@ static void
 testSliceSizes(void)
 {
 	static const struct { int columns, rows; size_t lines, letters; } sizes[] = {
-		{ 80, 24, 20, 248 }, { 120, 40, 12, 248 }, { 240, 67, 4, 136 }, { 480, 135, 1, 68 }, { 512, 512, 1, 64 },
-		{ 65535, 4, 1, 1 }, { 4, 65535, 1, 1 }
+		{ 80, 24, 20, 248 }, { 120, 40, 12, 248 }, { 240, 67, 4, 136 }, { 480, 135, 1, 68 }, { 512, 256, 1, 64 },
+		{ 640, 180, 1, 51 }, { 65535, 2, 1, 1 }, { 2, 65535, 1, 1 }
 	};
 	static uint8_t lines[600], letters[600];
 	size_t i;
@@ -684,7 +685,7 @@ testRepeats(void)
 		Frame frames[2];
 
 		for (w = 0; w < 2; w++) {
-			t[w] = newTerm(40, 6000, &h[w]);
+			t[w] = newTerm(20, 6000, &h[w]);
 			feed(t[w], before[m]);
 			feed(t[w], letters[1]);
 		}
@@ -697,11 +698,11 @@ testRepeats(void)
 		}
 		for (w = 0; w < 2; w++) {
 			feed(t[w], "z");
-			frameInit(&frames[w], 40, 6000, 0);
+			frameInit(&frames[w], 20, 6000, 0);
 			CHECK(frame(t[w], &frames[w]) == 6000);
 		}
 		CHECK(memcmp(frames[0].header, frames[1].header, sizeof frames[0].header) == 0);
-		CHECK(memcmp(frames[0].grid, frames[1].grid, 40 * 6000 * 16) == 0);
+		CHECK(memcmp(frames[0].grid, frames[1].grid, 20 * 6000 * 16) == 0);
 		for (w = 0; w < 2; w++) {
 			frameFree(&frames[w]);
 			CHECK(gvRelease(h[w]) == 0);
@@ -853,6 +854,106 @@ floodScreen(int columns, int rows, const char *cell, const char *before, const c
 	CHECK(gvRelease(h) == 0);
 }
 
+/* A letter with n accents */
+static const char *
+accents(char *into, int n)
+{
+	int i;
+
+	strcpy(into, "e");
+	for (i = 0; i < n; i++) {
+		strcpy(into + 1 + 2 * i, "\xcc\x81");
+	}
+	return into;
+}
+
+/* What a resize and a switch of the columns copy: the whole history and the
+ * screen.  With as many as cells of cell, and then with links */
+static void
+reflow(int columns, int rows, const char *name, const char *cell, int links, int limited)
+{
+	const size_t cells = links ? 60000 : 300000, most = strlen(cell) + 60;
+	uint8_t *data = malloc(cells * most + 1);
+	size_t size = 0, i;
+	int64_t h;
+	gvTerm *t = newTerm(columns, rows, &h);
+	Frame f;
+	double start, resize, switches, read;
+
+	for (i = 0; i < cells; i++) {
+		size += (size_t)(links
+			? sprintf((char *)data + size, "\033]8;;%s%d\033\\%30d", cell, (int)i, (int)i)
+			: sprintf((char *)data + size, "%s", cell));
+	}
+	CHECK(gvFeed(t, data, size, FOREVER) == size);
+	free(data);
+	frameInit(&f, (size_t)columns, (size_t)rows, (size_t)columns * rows * 64);
+	start = cpuMs();
+	CHECK(frame(t, &f) == rows);
+	read = cpuMs() - start;
+	frameFree(&f);
+	start = cpuMs();
+	CHECK(gvTermResize(t, columns - 1, rows, 8, 16) == 0);
+	resize = cpuMs() - start;
+	feed(t, "\033[?40h");
+	start = cpuMs();
+	gvFeed(t, (const uint8_t *)"\033[?3h", 5, 0);
+	switches = cpuMs() - start;
+	printf("reflow %-27s %3d x %3d: a resize %6.1f ms, 132 columns %6.1f ms, a frame %5.1f ms\n",
+		name, columns, rows, resize, switches, read);
+	/* (without the patch of the library: 0.5 to 5 s, and 65 ms for a frame) */
+	CHECKF(!limited || (resize <= 250 && switches <= 250), "%s: a resize or a switch over 250 ms", name);
+	CHECK(gvRelease(h) == 0);
+}
+
+/* The cost of a cell with many code points, and that it has an end */
+static void
+testClusters(int limited)
+{
+	static const int sizes[][2] = { { 80, 24 }, { 120, 40 }, { 480, 135 }, { 640, 180 } };
+	static const char family[] = "\xf0\x9f\x91\xa8\xe2\x80\x8d";	/* a man, and a joiner */
+	const double ms = limited ? 200 : 30;
+	char pattern[200], uri[700], name[40];
+	int64_t h;
+	gvTerm *t = newTerm(100, 30, &h);
+	Frame f;
+	size_t i;
+
+	frameInit(&f, 100, 30, 100 * 30 * 64);
+	feed(t, accents(pattern, 70));
+	feed(t, "x\r\n\033[?2027h");
+	/* the longest emoji there is, a kiss with two tones of skin */
+	feed(t, "\xf0\x9f\x91\xa8\xf0\x9f\x8f\xbb\xe2\x80\x8d\xe2\x9d\xa4\xef\xb8\x8f\xe2\x80\x8d\xf0\x9f\x92\x8b\xe2\x80\x8d\xf0\x9f\x91\xa8\xf0\x9f\x8f\xbfx\r\n");
+	for (i = 0; i < 100; i++) {
+		feed(t, family);
+	}
+	CHECK(frame(t, &f) == 30);
+	CHECKF(((uint32_t *)(void *)f.clusters)[1] == 1 + 16 * 2, "%u bytes", ((uint32_t *)(void *)f.clusters)[1]);
+	CHECK(f.grid[GV_CELL_WORDS] == 'x');
+	CHECK(((uint32_t *)(void *)(f.clusters + 44))[0] == 100 && ((uint32_t *)(void *)(f.clusters + 44))[1] == 35);
+	CHECK(f.grid[102 * GV_CELL_WORDS] == 'x');
+	/* 9 men and 8 joiners, and what follows is another family */
+	CHECK(((uint32_t *)(void *)(f.clusters + 88))[0] == 200 && ((uint32_t *)(void *)(f.clusters + 88))[1] == 60);
+	frameFree(&f);
+	CHECK(gvRelease(h) == 0);
+
+	memset(uri, 'u', sizeof uri);
+	memcpy(uri, "http://h/", 9);
+	uri[sizeof uri - 1] = 0;
+	for (i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+		const int columns = sizes[i][0], rows = sizes[i][1];
+
+		sprintf(name, "40 accents, %dx%d", columns, rows);
+		floodAt(columns, rows, "", name, accents(pattern, 40), 1 << 16, ms, limited);
+		sprintf(name, "10 accents, %dx%d", columns, rows);
+		floodAt(columns, rows, "", name, accents(pattern, 10), 1 << 16, ms, limited);
+		sprintf(name, "endless family, %dx%d", columns, rows);
+		floodAt(columns, rows, "\033[?2027h", name, family, 1 << 16, ms, limited);
+		reflow(columns, rows, "40 accents", accents(pattern, 40), 0, limited);
+		reflow(columns, rows, "links of 700 bytes", uri, 1, limited);
+	}
+}
+
 static void
 testFloods(int limited)
 {
@@ -873,20 +974,22 @@ testFloods(int limited)
 	/* repeats where one letter is slowest, in terminals of other sizes too */
 	floodAt(120, 40, "\033[?69h\033[2;30s", "repeat, margins", "\xf0\x9f\x87\xae\033[65535b", 1 << 16, ms, limited);
 	floodAt(480, 135, "\033[?69h\033[2;30s", "repeat, margins, 480x135", "\xf0\x9f\x87\xae\033[65535;b", 1 << 16, ms, limited);
-	floodAt(2000, 100, "\033[?69h\033[2;30s", "repeat, margins, 2000x100", "\xf0\x9f\x87\xae\033[65535b", 1 << 16, ms, limited);
-	floodAt(2000, 100, "\033[4h", "repeat, inserting, 2000x100", "a\033[65535b", 1 << 16, ms, limited);
+	floodAt(1300, 100, "\033[?69h\033[2;30s", "repeat, margins, 1300x100", "\xf0\x9f\x87\xae\033[65535b", 1 << 16, ms, limited);
+	floodAt(1300, 100, "\033[4h", "repeat, inserting, 1300x100", "a\033[65535b", 1 << 16, ms, limited);
 	floodAt(1, 40, "", "repeat, wide, 1x40", "\xe4\xb8\xad\033[65535b", 1 << 16, ms, limited);
 	floodAt(3, 100, "", "repeat, wide, 3x100", "\033[38;2;1;2;3m\xe4\xb8\xad\033[65535b", 1 << 16, ms, limited);
+	testClusters(limited);
 	free(history);
 	/* line feeds and letters that move cells: as many as a slice had without
 	 * regard to the size took 30 to 600 ms */
 	floodScreen(120, 40, "e\xcc\x81", "\033[?69h\033[2;120s\033[40;2H", "LF, margins, clusters", "\n", ms, limited);
 	floodScreen(480, 135, "x", "\033[?69h\033[2;480s\033[135;2H", "LF, margins, 480x135", "\n", ms, limited);
 	floodScreen(480, 135, "e\xcc\x81", "\033[?69h\033[2;480s\033[135;2H", "LF, margins, clusters, 480x135", "\n", ms, limited);
-	floodScreen(512, 512, "x", "\033[?69h\033[2;512s\033[512;2H", "LF, margins, 512x512", "\n", ms, limited);
-	floodScreen(512, 512, "x", "\033[?69h\033[2;512s\033[512;2H", "VT and FF, margins, 512x512", "\v\f", ms, limited);
-	floodScreen(2000, 100, "x", "\033[4h\033[H", "inserting clusters, 2000x100", "e\xcc\x81\r", ms, limited);
-	floodScreen(4, 65535, "x", "\033[?69h\033[2;3s\033[65535;2H", "letters, margins, 4x65535", "abcdefg", ms, limited);
+	floodScreen(640, 180, "e\xcc\x81", "\033[?69h\033[2;640s\033[180;2H", "LF, margins, clusters, 640x180", "\n", ms, limited);
+	floodScreen(512, 256, "x", "\033[?69h\033[2;512s\033[256;2H", "LF, margins, 512x256", "\n", ms, limited);
+	floodScreen(512, 256, "x", "\033[?69h\033[2;512s\033[256;2H", "VT and FF, margins, 512x256", "\v\f", ms, limited);
+	floodScreen(1300, 100, "x", "\033[4h\033[H", "inserting clusters, 1300x100", "e\xcc\x81\r", ms, limited);
+	floodScreen(4, 32767, "x", "\033[?69h\033[2;3s\033[32767;2H", "letters, margins, 4x32767", "abcdefg", ms, limited);
 }
 
 int

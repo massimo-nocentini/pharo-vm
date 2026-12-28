@@ -150,6 +150,9 @@ typedef struct {
 	int protocolErrors;	/* see above; fake_last_error says the first */
 } FakeAnswer;
 
+/* What signalSemaphoreWithIndex calls (it answers false without one) */
+void fake_on_signal(void (*handler)(long index));
+
 /* The session ID that getThisSessionID answers */
 void fake_set_session(sqInt id);
 

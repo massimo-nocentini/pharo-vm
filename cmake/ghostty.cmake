@@ -11,6 +11,9 @@
 # extracted trees instead, -DGHOSTTY_ZIG_EXECUTABLE a Zig: a Zig on the PATH
 # is used too when it is exactly the pinned version.
 #
+# The sources are patched: cmake/ghostty/0001-bounded-time.patch, which says
+# why.  A tree given as GHOSTTY_VT_SOURCE_DIR must have the patch already.
+#
 # The three PHARO_GHOSTTY_VT_... lines stay literal one-liners:
 # packaging/batteries/welcome/libraries.sh reads them.  The hashes are those
 # of SHA256SUMS of the release, whose minisign signature was checked with
@@ -46,7 +49,7 @@ set(PHARO_ZIG_SHA256_aarch64-macos 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a8
 set(PHARO_GHOSTTY_VT_GLIBC 2.28)      # of the libc symbols the archive refers to
 
 set(GHOSTTY_VT_SOURCE_DIR "" CACHE PATH
-    "A libghostty-vt ${PHARO_GHOSTTY_VT_VERSION} release tree to use instead of the pinned archive")
+    "A libghostty-vt ${PHARO_GHOSTTY_VT_VERSION} release tree, patched, to use instead of the pinned archive")
 set(GHOSTTY_VT_DEPS_DIR "" CACHE PATH
     "The unpacked -deps archive of that release, to use instead of the pinned archive")
 set(GHOSTTY_ZIG_EXECUTABLE "" CACHE FILEPATH
@@ -136,6 +139,7 @@ endif()
 get_filename_component(pharo_zig "${pharo_zig}" REALPATH)
 message(STATUS "GhosttyPlugin: Zig ${PHARO_ZIG_VERSION} ${pharo_zig}, target ${pharo_ghostty_target}")
 
+set(pharo_ghostty_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ghostty/0001-bounded-time.patch")
 if(GHOSTTY_VT_SOURCE_DIR)
     get_filename_component(ghostty-vt_SOURCE_DIR "${GHOSTTY_VT_SOURCE_DIR}" ABSOLUTE)
 else()
@@ -144,7 +148,8 @@ else()
         URL "${PHARO_GHOSTTY_VT_URL}"
         SHA256 ${PHARO_GHOSTTY_VT_SHA256}
         FILE libghostty-vt-${PHARO_GHOSTTY_VT_VERSION}.tar.gz
-        LICENSES LICENSE)
+        LICENSES LICENSE
+        PATCHES "${pharo_ghostty_patch}")
 endif()
 if(GHOSTTY_VT_DEPS_DIR)
     get_filename_component(ghostty-vt-deps_SOURCE_DIR "${GHOSTTY_VT_DEPS_DIR}" ABSOLUTE)
@@ -166,6 +171,12 @@ if(NOT pharo_ghostty_mark STREQUAL PHARO_GHOSTTY_VT_VERSION OR NOT EXISTS "${gho
     message(FATAL_ERROR "GhosttyPlugin: ${ghostty-vt_SOURCE_DIR} is not the release libghostty-vt ${PHARO_GHOSTTY_VT_VERSION} (LIB_VERSION '${pharo_ghostty_mark}')")
 endif()
 
+# Without the patch some output stops the VM for seconds
+file(STRINGS "${ghostty-vt_SOURCE_DIR}/src/terminal/page.zig" pharo_ghostty_mark REGEX "^pub const grapheme_max_len = 16;")
+if(NOT pharo_ghostty_mark)
+    message(FATAL_ERROR "GhosttyPlugin: ${ghostty-vt_SOURCE_DIR} is not patched (there: patch -p1 -i ${pharo_ghostty_patch})")
+endif()
+
 set(pharo_ghostty_out "${CMAKE_CURRENT_BINARY_DIR}/deps/ghostty-vt-out")
 set(pharo_ghostty_cache "${CMAKE_CURRENT_BINARY_DIR}/deps/ghostty-vt-cache")
 set(pharo_ghostty_library "${pharo_ghostty_out}/lib/libghostty-vt.a")
@@ -175,7 +186,8 @@ if(CMAKE_STRIP MATCHES "llvm-strip")      # (with clang; GNU strip refuses the a
 endif()
 # What the library is made of: built again when this changes, not at every edit of this file
 set(pharo_ghostty_flags -Demit-lib-vt -Doptimize=ReleaseFast -Dstrip=true -Dcpu=baseline -Dtarget=${pharo_ghostty_target})
-set(pharo_ghostty_text "${PHARO_GHOSTTY_VT_SHA256} ${PHARO_GHOSTTY_VT_DEPS_SHA256} zig ${PHARO_ZIG_VERSION} ${pharo_ghostty_flags}\n")
+file(SHA256 "${pharo_ghostty_patch}" pharo_ghostty_hash)
+set(pharo_ghostty_text "${PHARO_GHOSTTY_VT_SHA256} ${pharo_ghostty_hash} ${PHARO_GHOSTTY_VT_DEPS_SHA256} zig ${PHARO_ZIG_VERSION} ${pharo_ghostty_flags}\n")
 set(pharo_ghostty_old "")
 if(EXISTS "${pharo_ghostty_out}.flags")
     file(READ "${pharo_ghostty_out}.flags" pharo_ghostty_old)

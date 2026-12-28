@@ -12,12 +12,16 @@
 #include <string.h>
 
 #include "fakevm.h"
+#include "sqPlatformSpecific.h"
+#include "pharovm/common/aio.h"
 #include "gvEngine.h"
+#include "pollhost.h"
 
 #define PRIMITIVES(P) \
 	P(Info) P(ErrorString) P(Release) P(ReleaseAll) P(TerminalNew) P(TerminalResize) P(TerminalFeed) \
 	P(TerminalTakeReply) P(TerminalFrame) P(TerminalKey) P(TerminalMouse) P(TerminalPaste) P(TerminalFocus) \
-	P(TerminalScroll) P(TerminalSetColors) P(TerminalTitle) P(TerminalIsHeld)
+	P(TerminalScroll) P(TerminalSetColors) P(TerminalTitle) P(TerminalIsHeld) \
+	P(PtySpawn) P(PtyPump) P(PtyWrite) P(PtyResize) P(PtySignal) P(PtyStatus) P(PtyClose) P(PtyPid)
 
 #define DECLARE(name) sqInt primitive##name(void); extern signed char primitive##name##AccessorDepth;
 PRIMITIVES(DECLARE)
@@ -60,6 +64,37 @@ below(uint32_t n)
 	return (uint32_t)(randomState >> 33) % n;
 }
 
+/*** The VM's aio, over pollhost.h ***/
+
+static aioHandler ready;	/* the plugin has one */
+
+static void
+callReady(int fd, void *data)
+{
+	ready(fd, data, AIO_R);
+}
+
+void
+aioEnable(sqInt fd, void *data, int flags)
+{
+	CHECK(flags == AIO_EXT);	/* (what a fork, or unloading another plugin, depends on) */
+	pollhost_enable((int)fd, data);
+}
+
+void
+aioHandle(sqInt fd, aioHandler handler, int mask)
+{
+	CHECK(mask != 0 && (mask & ~AIO_RW) == 0);
+	ready = handler;
+	pollhost_arm((int)fd, callReady, ((mask & AIO_R) != 0 ? POLLHOST_READ : 0) | ((mask & AIO_W) != 0 ? POLLHOST_WRITE : 0));
+}
+
+void
+aioDisable(sqInt fd)
+{
+	pollhost_disable((int)fd);
+}
+
 /* Calls and checks that the protocol of the VM was followed */
 static FakeAnswer
 call(int line, const char *name, sqInt (*primitive)(void), int nargs, const sqInt *args)
@@ -77,6 +112,10 @@ static sqInt bytes(const char *s) { return fake_bytes(fakeByteArray, s, strlen(s
 static sqInt newBytes(size_t n) { return fake_new(fakeByteArray, n); }
 static sqInt newWords(size_t n) { return fake_new(fakeWordArray, n); }
 
+/* n bytes, which may hold a 0 */
+static sqInt block(const char *s, size_t n) { return fake_bytes(fakeByteArray, s, n); }
+#define BLOCK(s) block(s, sizeof s - 1)
+
 static int
 holds(sqInt oop, sqInt cls, const char *s)
 {
@@ -92,17 +131,31 @@ newTerminal(void)
 	return a.value;
 }
 
+/* A program that sleeps, unless script says something else */
+static sqInt
+newPty(const char *script)
+{
+	char arguments[300];
+	const int n = snprintf(arguments, sizeof arguments, "sh%c-c%c%s", 0, 0, script);
+	FakeAnswer a = CALL(PtySpawn, 9, bytes("/bin/sh"), block(arguments, (size_t)n + 1), BLOCK("PATH=/bin:/usr/bin\0"), bytes("/"),
+		I(20), I(5), I(160), I(80), I(7));
+
+	CHECKF(a.code == 0 && fake_is_int(a.value) && fake_int_value(a.value) > 0, "PtySpawn failed with %d", (int)a.code);
+	return a.value;
+}
+
 
 /*** Every argument of every primitive ***/
 
-/* The kinds: t a terminal, h any handle, i an integer in lo .. hi, n an
+/* The kinds: t a terminal, p a pseudo-terminal, h any handle, z strings that
+ * end with a 0, d the name of a file, i an integer in lo .. hi, n an
  * integer or nil, x an index or a count, o a Boolean, f a Float, b bytes
  * read, B bytes written, W words written */
 typedef struct {
 	const char *name;
 	sqInt (*primitive)(void);
 	const char *kinds;
-	sqInt lo[8], hi[8];
+	sqInt lo[9], hi[9];
 } Spec;
 
 static const Spec specs[] = {
@@ -121,6 +174,14 @@ static const Spec specs[] = {
 	{ "TerminalSetColors", primitiveTerminalSetColors, "tii", { 0 }, { 0, 0xFFFFFF, 0xFFFFFF } },
 	{ "TerminalTitle", primitiveTerminalTitle, "t", { 0 }, { 0 } },
 	{ "TerminalIsHeld", primitiveTerminalIsHeld, "t", { 0 }, { 0 } },
+	{ "PtySpawn", primitivePtySpawn, "dzzdiiiii", { 0, 0, 0, 0, 1, 1, 0, 0, 1 }, { 0, 0, 0, 0, 65535, 65535, INT32_MAX, INT32_MAX, INT32_MAX } },
+	{ "PtyPump", primitivePtyPump, "pti", { 0, 0, 100 }, { 0, 0, 100000 } },
+	{ "PtyWrite", primitivePtyWrite, "pbxx", { 0 }, { 0 } },
+	{ "PtyResize", primitivePtyResize, "piiii", { 0, 1, 1, 0, 0 }, { 0, 65535, 65535, INT32_MAX, INT32_MAX } },
+	{ "PtySignal", primitivePtySignal, "pi", { 0 }, { 0, INT32_MAX } },
+	{ "PtyStatus", primitivePtyStatus, "p", { 0 }, { 0 } },
+	{ "PtyPid", primitivePtyPid, "p", { 0 }, { 0 } },
+	{ "PtyClose", primitivePtyClose, "p", { 0 }, { 0 } },
 	{ "Release", primitiveRelease, "h", { 0 }, { 0 } },
 	{ "ReleaseAll", primitiveReleaseAll, "", { 0 }, { 0 } },
 };
@@ -128,14 +189,18 @@ static const Spec specs[] = {
 
 /* Valid arguments, in objects of their own */
 static void
-validArguments(const Spec *s, sqInt terminal, sqInt *args)
+validArguments(const Spec *s, sqInt terminal, sqInt pty, sqInt *args)
 {
 	int i, isFrame = strcmp(s->name, "TerminalFrame") == 0, isKey = strcmp(s->name, "TerminalKey") == 0;
+	int isSignal = strcmp(s->name, "PtySignal") == 0;
 
 	for (i = 0; s->kinds[i] != 0; i++) {
 		switch (s->kinds[i]) {
 		case 't': case 'h': args[i] = terminal; break;
-		case 'i': args[i] = I(s->lo[i] > 20 ? s->lo[i] : s->hi[i] < 20 ? s->lo[i] : isKey ? 21 : 20); break;
+		case 'p': args[i] = pty; break;
+		case 'd': args[i] = bytes(i == 0 ? "/bin/sleep" : "/"); break;
+		case 'z': args[i] = i == 1 ? BLOCK("sleep\0" "100\0") : BLOCK("A=1\0"); break;
+		case 'i': args[i] = I(isSignal ? 0 : s->lo[i] > 20 ? s->lo[i] : s->hi[i] < 20 ? s->lo[i] : isKey ? 21 : 20); break;
 		case 'n': args[i] = I(-1); break;
 		case 'x': args[i] = I(1); break;
 		case 'o': args[i] = fakeTrueObject; break;
@@ -182,7 +247,7 @@ isRight(char kind, int wrong)
 	case 'o': return wrong == 1;
 	case 'i': case 'x': return wrong == 2;
 	case 'f': return wrong == 4;
-	case 'b': case 'B': return wrong == 12;
+	case 'b': case 'B': case 'd': return wrong == 12;
 	case 'W': return wrong == 13;
 	default: return 0;
 	}
@@ -243,18 +308,19 @@ testArguments(const Spec *s)
 	const int n = (int)strlen(s->kinds);
 	const size_t mark = fake_mark();
 	const sqInt terminal = newTerminal(), stale = newTerminal();
-	const sqInt pty = I(fake_int_value(terminal) ^ ((sqInt)3 << 57));
-	sqInt args[10];
+	const sqInt forged = I(fake_int_value(terminal) ^ ((sqInt)3 << 57));	/* a pseudo-terminal's, of no slot */
+	const sqInt pty = newPty("exec sleep 100"), stalePty = newPty("exec sleep 100");
+	sqInt args[11];
 	FakeAnswer a;
 	int i, j;
 
-	CHECK(CALL(Release, 1, stale).code == 0);
+	CHECK(CALL(Release, 1, stale).code == 0 && CALL(Release, 1, stalePty).code == 0);
 	/* the arguments are good; Release and ReleaseAll come last, by themselves */
 	if (s->kinds[0] != 'h' && strcmp(s->name, "ReleaseAll") != 0) {
-		validArguments(s, terminal, args);
+		validArguments(s, terminal, pty, args);
 		a = call(__LINE__, s->name, s->primitive, n, args);
 		CHECKF(a.code == 0 && a.returned, "%s: the good call fails with %d", s->name, (int)a.code);
-		if (strcmp(s->name, "TerminalNew") == 0) {
+		if (strcmp(s->name, "TerminalNew") == 0 || strcmp(s->name, "PtySpawn") == 0) {
 			CHECK(CALL(Release, 1, a.value).code == 0);
 		}
 	}
@@ -269,22 +335,41 @@ testArguments(const Spec *s)
 
 		for (j = 0; j < WRONG; j++) {
 			if (!isRight(kind, j)) {
-				validArguments(s, terminal, args);
+				validArguments(s, terminal, pty, args);
 				args[i] = wrongObject(j);
 				mustFail(s, n, args, BAD_ARGUMENT, "wrong class", i + 1);
 			}
 		}
 		if (kind == 't' || kind == 'h') {
-			validArguments(s, terminal, args);
+			validArguments(s, terminal, pty, args);
 			args[i] = stale;
 			mustFail(s, n, args, PrimErrNotFound, "released", i + 1);
-			args[i] = pty;
+			args[i] = forged;
 			mustFail(s, n, args, kind == 't' ? BAD_ARGUMENT : PrimErrNotFound, "a PTY's handle", i + 1);
 			args[i] = I(-1);
 			mustFail(s, n, args, BAD_ARGUMENT, "-1", i + 1);
 		}
+		if (kind == 'p') {
+			validArguments(s, terminal, pty, args);
+			args[i] = stalePty;
+			mustFail(s, n, args, PrimErrNotFound, "released", i + 1);
+			args[i] = terminal;
+			mustFail(s, n, args, BAD_ARGUMENT, "a terminal's handle", i + 1);
+		}
+		if (kind == 'd') {
+			validArguments(s, terminal, pty, args);
+			args[i] = newBytes(0);
+			mustFail(s, n, args, BAD_ARGUMENT, "empty", i + 1);
+			args[i] = BLOCK("/bin\0");
+			mustFail(s, n, args, BAD_ARGUMENT, "with a 0", i + 1);
+		}
+		if (kind == 'z') {
+			validArguments(s, terminal, pty, args);
+			args[i] = BLOCK("a\0b");
+			mustFail(s, n, args, BAD_ARGUMENT, "without the last 0", i + 1);
+		}
 		if (kind == 'i') {
-			validArguments(s, terminal, args);
+			validArguments(s, terminal, pty, args);
 			args[i] = I(s->lo[i] - 1);
 			mustFail(s, n, args, BAD_ARGUMENT, "below its range", i + 1);
 			if (s->hi[i] < ((sqInt)1 << 60) - 1) {
@@ -297,24 +382,29 @@ testArguments(const Spec *s)
 			mustFail(s, n, args, BAD_ARGUMENT, "the smallest", i + 1);
 		}
 		if (kind == 'B' || kind == 'W') {
-			validArguments(s, terminal, args);
+			validArguments(s, terminal, pty, args);
 			fake_set_immutable(args[i], 1);
 			mustFail(s, n, args, PrimErrNoModification, "read-only", i + 1);
 			for (j = 0; j < n; j++) {
 				if (j != i && ((kind == 'W' && s->kinds[j] == 'W') || (kind == 'B' && s->kinds[j] == 'b'))) {
-					validArguments(s, terminal, args);
+					validArguments(s, terminal, pty, args);
 					args[i] = args[j];
 					mustFail(s, n, args, BAD_ARGUMENT, "shared", i + 1);
 				}
 			}
 		}
-		if (kind == 'b') {	/* what is only read may be read-only */
-			validArguments(s, terminal, args);
+		if (kind == 'b' || kind == 'd' || kind == 'z') {	/* what is only read may be read-only */
+			validArguments(s, terminal, pty, args);
 			fake_set_immutable(args[i], 1);
-			CHECK(call(__LINE__, s->name, s->primitive, n, args).code == 0);
+			a = call(__LINE__, s->name, s->primitive, n, args);
+			CHECK(a.code == 0);
+			if (strcmp(s->name, "PtySpawn") == 0) {
+				CHECK(CALL(Release, 1, a.value).code == 0);
+			}
 		}
 	}
 	CHECK(CALL(Release, 1, terminal).code == 0);
+	CHECK(CALL(Release, 1, pty).code == 0);
 	fake_release(mark);
 }
 
@@ -324,11 +414,15 @@ testArguments(const Spec *s)
 static void
 testModule(void)
 {
-	const int64_t limits[] = { 1 << 18, 256, 64 << 20, 64 };
+	const int64_t limits[] = { 1 << 17, 256, 64 << 20, 64 };
 	sqInt t = newTerminal(), u;
-	FakeAnswer a = CALL(Info, 0, 0);
+	FakeAnswer a;
 	int i;
 
+	for (i = 0; i < 3000 && gvChildren() != 0; i++) {	/* (of the tests before) */
+		pollhost_run(1);
+	}
+	a = CALL(Info, 0, 0);
 	CHECK(a.code == 0 && fake_class_of(a.value) == fakeArray && fake_size(a.value) == 6);
 	CHECK(fake_slot(a.value, 0) == I(1));
 	CHECK(holds(fake_slot(a.value, 1), fakeByteString, GV_VERSION));
@@ -441,7 +535,83 @@ testTerminal(void)
 	CHECK(CALL(TerminalResize, 5, t, I(21), I(5), I(8), I(16)).value == I(0));
 	CHECK(CALL(TerminalFrame, 5, t, header, grid, dirty, clusters).value == I(-3));
 	CHECK(h[GV_H_COLUMNS] == 21 && h[GV_H_ROWS] == 5);
-	CHECK(CALL(TerminalNew, 5, I(513), I(512), I(8), I(16), I(0)).code == LIMIT_EXCEEDED);
+	CHECK(CALL(TerminalNew, 5, I(513), I(256), I(8), I(16), I(0)).code == LIMIT_EXCEEDED);
+	CHECK(CALL(TerminalResize, 5, t, I(513), I(256), I(8), I(16)).code == LIMIT_EXCEEDED);
+	CHECK(CALL(Release, 1, t).code == 0);
+}
+
+/* Until the program has ended, as the image does; answers the bytes fed */
+static sqInt
+pumpToTheEnd(sqInt p, sqInt t)
+{
+	sqInt fed = 0;
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		const FakeAnswer a = CALL(PtyPump, 3, p, t, I(3000));
+		const sqInt v = fake_int_value(a.value);
+
+		CHECK(a.code == 0 && v >= 0);
+		fed += v >> 2;
+		if ((v & 3) == 0) {
+			return fed;
+		}
+		if ((v & 3) != 1) {
+			pollhost_wait(7, 100);
+		}
+	}
+	CHECKF(0, "the program does not end");
+	return fed;
+}
+
+static void
+testPty(void)
+{
+	sqInt t = newTerminal(), p = newPty("printf hello; exit 3"), info, big;
+	FakeAnswer a;
+	int i;
+
+	CHECK(fake_is_int(CALL(PtyPid, 1, p).value) && fake_int_value(CALL(PtyPid, 1, p).value) > 0);
+	info = CALL(Info, 0, 0).value;
+	CHECK(fake_slot(fake_slot(info, 5), 1) == I(1) && fake_slot(fake_slot(info, 5), 3) == I(1));
+	CHECK(pollhost_wait(7, 2000));		/* the signal came through the VM */
+	CHECK(pumpToTheEnd(p, t) == 5);
+	CHECK(CALL(PtyStatus, 1, p).value == I(3));
+	info = CALL(Info, 0, 0).value;
+	CHECK(fake_slot(fake_slot(info, 5), 1) == I(1) && fake_slot(fake_slot(info, 5), 3) == I(0));
+	CHECK(CALL(PtySignal, 2, p, I(15)).value == I(-3));	/* ESRCH */
+	CHECK(CALL(Release, 1, p).value == fakeTrueObject);
+
+	p = newPty("stty raw -echo; printf go; head -c 100; exit 0");
+	CHECK(CALL(PtyStatus, 1, p).value == fakeNil);
+	CHECK(CALL(PtyWrite, 4, p, bytes("xcdy"), I(2), I(3)).code == 0);
+	CHECK(CALL(PtyWrite, 4, p, bytes("xcdy"), I(1), I(1)).code == 0);
+	CHECK(CALL(PtyWrite, 4, p, bytes("xy"), I(3), I(0)).value == I(0));
+	CHECK(CALL(PtyWrite, 4, p, bytes("xy"), I(0), I(1)).code == PrimErrBadIndex);
+	CHECK(CALL(PtyWrite, 4, p, bytes("xy"), I(2), I(2)).code == PrimErrBadIndex);
+	CHECK(CALL(PtyWrite, 4, p, bytes("xy"), I(1), I(-1)).code == PrimErrBadIndex);
+	big = newBytes((64 << 20) - (64 << 10) + 1);
+	CHECK(CALL(PtyWrite, 4, p, big, I(1), I((sqInt)fake_size(big))).code == LIMIT_EXCEEDED);
+	CHECK(CALL(PtyResize, 5, p, I(30), I(10), I(0), I(INT32_MAX)).value == I(0));
+	CHECK(CALL(PtySignal, 2, p, I(9999)).value == I(-22));	/* EINVAL */
+	CHECK(CALL(PtySignal, 2, p, I(9)).value == I(0));
+	CHECK(CALL(PtyClose, 1, p).value == fakeTrueObject);
+	CHECK(CALL(PtyClose, 1, p).value == fakeTrueObject);
+	CHECK(CALL(PtyPump, 3, p, t, I(3000)).code == PrimErrInappropriate);
+	CHECK(CALL(PtyWrite, 4, p, bytes("xy"), I(1), I(1)).code == PrimErrInappropriate);
+	CHECK(CALL(PtyResize, 5, p, I(30), I(10), I(0), I(0)).code == PrimErrInappropriate);
+	for (i = 0; i < 100 && (a = CALL(PtyStatus, 1, p)).value == fakeNil; i++) {
+		pollhost_wait(7, 100);
+	}
+	CHECK(a.value == I(256 + 9));
+	CHECK(CALL(Release, 1, p).value == fakeTrueObject);
+	CHECK(CALL(PtyStatus, 1, p).code == PrimErrNotFound);
+
+	/* where a start fails: the stage and the errno */
+#define SPAWN(path, directory) CALL(PtySpawn, 9, bytes(path), BLOCK("a\0"), bytes(""), bytes(directory), I(80), I(24), I(0), I(0), I(7))
+	CHECK(SPAWN("/no/such", "/").value == I(-(3 << 16 | 2)));
+	CHECK(SPAWN("/bin/sh", "/no/such").value == I(-(2 << 16 | 2)));
+	CHECK(CALL(PtySpawn, 9, bytes("/bin/sh"), bytes(""), bytes(""), bytes("/"), I(80), I(24), I(0), I(0), I(7)).code == BAD_ARGUMENT);
 	CHECK(CALL(Release, 1, t).code == 0);
 }
 
@@ -450,12 +620,13 @@ static void
 testRandom(long rounds)
 {
 	const size_t mark = fake_mark();
-	sqInt terminals[4], args[10];
+	sqInt terminals[4], ptys[4], args[11];
 	long round;
 	int i;
 
 	for (i = 0; i < 4; i++) {
 		terminals[i] = newTerminal();
+		ptys[i] = newPty("exec cat");
 	}
 	for (round = 0; round < rounds; round++) {
 		const Spec *s = &specs[below(SPECS)];
@@ -465,10 +636,12 @@ testRandom(long rounds)
 		if (below(50) != 0 && (s->kinds[0] == 'h' || strcmp(s->name, "ReleaseAll") == 0)) {
 			continue;	/* (else there is seldom a live terminal) */
 		}
-		validArguments(s, terminals[below(4)], args);
+		validArguments(s, terminals[below(4)], ptys[below(4)], args);
 		for (i = 0; i < n; i++) {
 			if (below(8) == 0) {
 				args[i] = wrongObject((int)below(WRONG));
+			} else if (strcmp(s->name, "PtySignal") == 0) {
+				args[i] = i == 0 ? args[0] : I((sqInt)below(20) * 10);	/* 0, 10, 20... */
 			} else if (s->kinds[i] == 'i') {
 				args[i] = I(below(4) != 0 ? (sqInt)below(300) : (sqInt)below(70000));
 			} else if (s->kinds[i] == 'x' || s->kinds[i] == 'n') {
@@ -497,6 +670,17 @@ testRandom(long rounds)
 				terminals[i] = newTerminal();
 			}
 		}
+		if (strcmp(s->name, "PtySpawn") == 0 && a.code == 0 && fake_int_value(a.value) > 0) {
+			CALL(Release, 1, ptys[0]);
+			ptys[0] = a.value;
+		}
+		for (i = 0; i < 4 && (s->kinds[0] == 'h' || s->kinds[0] == 0 || s->kinds[0] == 'p'); i++) {
+			if (CALL(PtyWrite, 4, ptys[i], newBytes(1), I(1), I(1)).code != 0) {	/* released, or closed */
+				CALL(Release, 1, ptys[i]);
+				ptys[i] = newPty("exec cat");
+			}
+		}
+		pollhost_run(0);
 		fake_release(mark);
 	}
 	CALL(ReleaseAll, 0, 0);
@@ -510,6 +694,7 @@ main(int argc, char **argv)
 	sqInt t;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	fake_on_signal(pollhost_signal);
 	CHECK(setInterpreter(vm) != 0);
 	CHECK(initialiseModule() == 1);
 	CHECK(strncmp(getModuleName(), "GhosttyPlugin", 13) == 0);
@@ -520,13 +705,25 @@ main(int argc, char **argv)
 	}
 	testModule();
 	testTerminal();
+	testPty();
 	testRandom(argc > 1 ? atol(argv[1]) : 20000);
 	/* loaded again: the old handles are stale */
 	t = newTerminal();
+	newPty("exec cat");
+#ifdef __GLIBC__
 	CHECK(shutdownModule() == 1);
+#else
+	CHECK(shutdownModule() == 0);	/* a program was started: the handler of fork() stays */
+	CHECK(CALL(TerminalIsHeld, 1, t).code == 0);
+	CALL(ReleaseAll, 0, 0);
+#endif
 	CHECK(initialiseModule() == 1);
 	CHECK(CALL(TerminalIsHeld, 1, t).code == PrimErrNotFound);
-	CHECK(shutdownModule() == 1);
+	t = shutdownModule();
+#ifdef __GLIBC__
+	CHECK(t == 1 && pollhost_enabled() == 0);
+#endif
+	CHECK(pollhost_mistakes() == 0);
 	fake_free_all();
 	printf("gluetest: %ld checks, %ld failures\n", checks, failures);
 	return failures != 0;

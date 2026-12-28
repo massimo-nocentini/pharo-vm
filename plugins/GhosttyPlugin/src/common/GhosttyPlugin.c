@@ -1,7 +1,7 @@
 /* GhosttyPlugin.c -- the VM side of the GhosttyPlugin: the module functions
  * and the primitives of the package GhosttyVT (the Smalltalk repository
- * ghostty.st), which call the engine (src/engine/gv*.c: libghostty-vt 1.1.0)
- * through gvEngine.h.  This is the only file of the plugin that includes VM
+ * ghostty.st), which call the engine (src/engine/gv*.c: libghostty-vt 1.1.0
+ * and the pseudo-terminals) through gvEngine.h.  This is the only file of the plugin that includes VM
  * headers.  docs/Ghostty.md gives every primitive with its arguments,
  * answers and failures.
  *
@@ -18,7 +18,8 @@
  *   5. what the primitive writes is mutable         PrimErrNoModification
  *   6. and large enough                             PrimErrBadArgument
  * The limits come last (PrimErrLimitExceeded).  What libghostty-vt answers
- * (a GhosttyResult, -1 to -10) is an answer, not a failure.
+ * (a GhosttyResult, -1 to -10) is an answer, not a failure, and so is what the
+ * system answers for a program (a negative errno).
  *
  * GC: the buffers belong to the image and are used only during the call.
  * Nothing allocates in the heap while a pointer into an object is held; the
@@ -40,6 +41,7 @@
 #include "sqConfig.h"			/* Configuration options */
 #include "virtualMachine.h"		/* The virtual machine proxy definition */
 #include "sqPlatformSpecific.h"	/* Platform specific definitions (EXPORT) */
+#include "pharovm/common/aio.h"
 
 #include "gvEngine.h"
 
@@ -70,6 +72,14 @@ EXPORT(const char*) getModuleName(void);
 EXPORT(sqInt) initialiseModule(void);
 EXPORT(sqInt) primitiveErrorString(void);
 EXPORT(sqInt) primitiveInfo(void);
+EXPORT(sqInt) primitivePtyClose(void);
+EXPORT(sqInt) primitivePtyPid(void);
+EXPORT(sqInt) primitivePtyPump(void);
+EXPORT(sqInt) primitivePtyResize(void);
+EXPORT(sqInt) primitivePtySignal(void);
+EXPORT(sqInt) primitivePtySpawn(void);
+EXPORT(sqInt) primitivePtyStatus(void);
+EXPORT(sqInt) primitivePtyWrite(void);
 EXPORT(sqInt) primitiveRelease(void);
 EXPORT(sqInt) primitiveReleaseAll(void);
 EXPORT(sqInt) primitiveTerminalFeed(void);
@@ -107,6 +117,39 @@ loadSeed(void)
 	return z ^ (z >> 31);
 }
 
+/* What the engine calls: the VM's aio, whose handlers run on the VM thread
+   while no primitive runs (or, on macOS, inside these calls) */
+static void
+hostSignal(int64_t semaphore)
+{
+	interpreterProxy->signalSemaphoreWithIndex((sqInt)semaphore);
+}
+
+static void
+onReady(sqInt fd, void *data, int flag)
+{
+	(void)flag;
+	gvReady((int)fd, data);
+}
+
+static void
+hostEnable(int fd, void *data)
+{
+	aioEnable(fd, data, AIO_EXT);
+}
+
+static void
+hostArm(int fd, int directions)
+{
+	aioHandle(fd, onReady, ((directions & GV_READ) != 0 ? AIO_R : 0) | ((directions & GV_WRITE) != 0 ? AIO_W : 0));
+}
+
+static void
+hostDisable(int fd)
+{
+	aioDisable(fd);
+}
+
 EXPORT(const char*)
 getModuleName(void)
 {
@@ -116,18 +159,20 @@ getModuleName(void)
 EXPORT(sqInt)
 initialiseModule(void)
 {
-	gvHost host = { .seed = loadSeed() };
+	const gvHost host = {
+		.seed = loadSeed(), .signal = hostSignal, .enable = hostEnable, .arm = hostArm, .disable = hostDisable
+	};
 
 	gvEngineInit(&host);
 	return 1;
 }
 
-/* Only at Smalltalk unloadModule:, never at exit */
+/* Only at Smalltalk unloadModule:, never at exit.  0: the module stays (macOS,
+   once a program was started) */
 EXPORT(sqInt)
 shutdownModule(void)
 {
-	gvReleaseAll();
-	return 1;
+	return gvEngineShutdown();
 }
 
 EXPORT(sqInt)
@@ -172,6 +217,7 @@ answerEngine(int64_t value)
 	case GV_E_NOTFOUND: return fail(PrimErrNotFound);
 	case GV_E_LIMIT: return fail(PrimErrLimitExceeded);
 	case GV_E_NOMEM: return fail(PrimErrNoCMemory);
+	case GV_E_CLOSED: return fail(PrimErrInappropriate);
 	default: return answer(interpreterProxy->integerObjectOf((sqInt)value));
 	}
 }
@@ -313,22 +359,72 @@ isReadOnly(const Buffer *b)
 	return interpreterProxy->isOopImmutable(b->oop) != 0;
 }
 
-/* The first argument is a live terminal, or 0 with the failure set */
-static gvTerm *
-terminal(void)
+/* Argument i is a live object of kind, or NULL with the failure set */
+static void *
+objectAt(int i, int kind)
 {
-	void *t;
+	void *object;
 	sqInt handle;
 
-	if (!integerAt(0, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &handle)) {
+	if (!integerAt(i, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &handle)) {
 		fail(PrimErrBadArgument);
 		return NULL;
 	}
-	switch (gvFind((int64_t)handle, GV_KIND_TERMINAL, &t)) {
-	case 0: return t;
+	switch (gvFind((int64_t)handle, kind, &object)) {
+	case 0: return object;
 	case GV_E_NOTFOUND: fail(PrimErrNotFound); return NULL;
 	default: fail(PrimErrBadArgument); return NULL;
 	}
+}
+
+/* The first argument is a live terminal, or pseudo-terminal */
+static gvTerm *
+terminal(void)
+{
+	return objectAt(0, GV_KIND_TERMINAL);
+}
+
+static gvPty *
+pty(void)
+{
+	return objectAt(0, GV_KIND_PTY);
+}
+
+/* Arguments 1 to 3 are bytes, start and count: count bytes from *data on, or
+   0 with the failure set */
+static int
+bytesPart(const uint8_t **data, size_t *count)
+{
+	Buffer bytes;
+	sqInt start, n;
+
+	if (!bytesAt(1, &bytes)
+	 || !integerAt(2, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &start)
+	 || !integerAt(3, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &n)) {
+		fail(PrimErrBadArgument);
+		return 0;
+	}
+	if (start < 1 || n < 0 || (size_t)n > bytes.size || (size_t)(start - 1) > bytes.size - (size_t)n) {
+		fail(PrimErrBadIndex);
+		return 0;
+	}
+	*data = (const uint8_t *)bytes.base + start - 1;
+	*count = (size_t)n;
+	return 1;
+}
+
+/* Argument i is the name of a file: bytes, one at least, none of them 0 */
+static int
+nameAt(int i, Buffer *b)
+{
+	return bytesAt(i, b) && b->size != 0 && memchr(b->base, 0, b->size) == NULL;
+}
+
+/* Argument i is a block of strings that each end with a 0 */
+static int
+stringsAt(int i, Buffer *b)
+{
+	return bytesAt(i, b) && (b->size == 0 || ((const char *)b->base)[b->size - 1] == 0);
 }
 
 
@@ -351,7 +447,7 @@ primitiveInfo(void)
 	live[0] = gvLive(GV_KIND_TERMINAL);
 	live[1] = gvLive(GV_KIND_PTY);
 	live[2] = gvLive(GV_KIND_PAINTER);
-	live[3] = 0;
+	live[3] = gvChildren();
 	live[4] = (int64_t)gvRepliesDropped();
 	parts[0] = interpreterProxy->integerObjectOf(GV_PROTOCOL);
 	/* (an allocation never moves an object: Spur's instantiate does not collect) */
@@ -455,21 +551,13 @@ EXPORT(sqInt)
 primitiveTerminalFeed(void)
 {
 	gvTerm *t;
-	Buffer bytes;
-	sqInt start, count;
+	const uint8_t *data;
+	size_t count;
 
-	if (!argCount(4) || !(t = terminal())) {
+	if (!argCount(4) || !(t = terminal()) || !bytesPart(&data, &count)) {
 		return 0;
 	}
-	if (!bytesAt(1, &bytes)
-	 || !integerAt(2, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &start)
-	 || !integerAt(3, SMALLINTEGER_MIN, SMALLINTEGER_MAX, &count)) {
-		return fail(PrimErrBadArgument);
-	}
-	if (start < 1 || count < 0 || (size_t)count > bytes.size || (size_t)(start - 1) > bytes.size - (size_t)count) {
-		return fail(PrimErrBadIndex);
-	}
-	return answerEngine((int64_t)gvFeed(t, (const uint8_t *)bytes.base + start - 1, (size_t)count, gvNow() + GV_FEED_BUDGET));
+	return answerEngine((int64_t)gvFeed(t, data, count, gvNow() + GV_FEED_BUDGET));
 }
 
 /* t into */
@@ -666,8 +754,166 @@ primitiveTerminalIsHeld(void)
 	return answerBoolean(gvTermIsHeld(t));
 }
 
+
+/*** Pseudo-terminals and their programs ***/
+
+/* Arguments i to i + 3: columns, rows, pixelWidth, pixelHeight (the kernel
+   keeps 65535 pixels at most, of which gvSetSize takes care) */
+static int
+sizeAt(int i, int *size)
+{
+	sqInt v;
+	int k;
+
+	for (k = 0; k < 4; k++) {
+		if (!integerAt(i + k, k < 2 ? 1 : 0, k < 2 ? GV_MAX_SIDE : INT32_MAX, &v)) {
+			return 0;
+		}
+		size[k] = (int)v;
+	}
+	return 1;
+}
+
+/* path arguments environment directory columns rows pixelWidth pixelHeight
+   semaphoreIndex */
+EXPORT(sqInt)
+primitivePtySpawn(void)
+{
+	Buffer path, arguments, environment, directory;
+	gvProgram program;
+	int size[4];
+	sqInt semaphore;
+
+	if (!argCount(9)) {
+		return 0;
+	}
+	if (!nameAt(0, &path) || !stringsAt(1, &arguments) || arguments.size == 0
+	 || !stringsAt(2, &environment) || !nameAt(3, &directory)
+	 || !sizeAt(4, size) || !integerAt(8, 1, INT32_MAX, &semaphore)) {
+		return fail(PrimErrBadArgument);
+	}
+	program = (gvProgram){
+		.path = path.base, .pathSize = path.size,
+		.arguments = arguments.base, .argumentsSize = arguments.size,
+		.environment = environment.base, .environmentSize = environment.size,
+		.directory = directory.base, .directorySize = directory.size,
+		.columns = size[0], .rows = size[1], .pixelWidth = size[2], .pixelHeight = size[3]
+	};
+	return answerEngine(gvPtySpawn(&program, semaphore));
+}
+
+/* p t budget, microseconds: bytes fed << 2 | END 0, MORE 1, RETRY 2, WAIT 3 */
+EXPORT(sqInt)
+primitivePtyPump(void)
+{
+	gvPty *p;
+	gvTerm *t;
+	sqInt budget;
+
+	if (!argCount(3) || !(p = pty()) || !(t = objectAt(1, GV_KIND_TERMINAL))) {
+		return 0;
+	}
+	if (!integerAt(2, GV_MIN_BUDGET, GV_MAX_BUDGET, &budget)) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerEngine(gvPtyPump(p, t, budget));
+}
+
+/* p bytes start count: how many bytes wait */
+EXPORT(sqInt)
+primitivePtyWrite(void)
+{
+	gvPty *p;
+	const uint8_t *data;
+	size_t count;
+
+	if (!argCount(4) || !(p = pty()) || !bytesPart(&data, &count)) {
+		return 0;
+	}
+	return answerEngine(gvPtyWrite(p, data, count));
+}
+
+/* p columns rows pixelWidth pixelHeight */
+EXPORT(sqInt)
+primitivePtyResize(void)
+{
+	gvPty *p;
+	int size[4];
+
+	if (!argCount(5) || !(p = pty())) {
+		return 0;
+	}
+	if (!sizeAt(1, size)) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerEngine(gvPtyResize(p, size[0], size[1], size[2], size[3]));
+}
+
+/* p signal */
+EXPORT(sqInt)
+primitivePtySignal(void)
+{
+	gvPty *p;
+	sqInt number;
+
+	if (!argCount(2) || !(p = pty())) {
+		return 0;
+	}
+	if (!integerAt(1, 0, INT32_MAX, &number)) {
+		return fail(PrimErrBadArgument);
+	}
+	return answerEngine(gvPtySignal(p, (int)number));
+}
+
+/* p: nil while it runs, 0 to 255 its exit status, 256 + a signal, -1 unknown */
+EXPORT(sqInt)
+primitivePtyStatus(void)
+{
+	gvPty *p;
+	int status;
+
+	if (!argCount(1) || !(p = pty())) {
+		return 0;
+	}
+	status = gvPtyStatus(p);
+	return status == GV_RUNNING ? answer(interpreterProxy->nilObject()) : answerEngine(status);
+}
+
+/* p */
+EXPORT(sqInt)
+primitivePtyClose(void)
+{
+	gvPty *p;
+
+	if (!argCount(1) || !(p = pty())) {
+		return 0;
+	}
+	gvPtyClose(p);
+	return answerBoolean(1);
+}
+
+/* p */
+EXPORT(sqInt)
+primitivePtyPid(void)
+{
+	gvPty *p;
+
+	if (!argCount(1) || !(p = pty())) {
+		return 0;
+	}
+	return answerEngine(gvPtyPid(p));
+}
+
 EXPORT(signed char) primitiveErrorStringAccessorDepth = 0;
 EXPORT(signed char) primitiveInfoAccessorDepth = 0;
+EXPORT(signed char) primitivePtyCloseAccessorDepth = 0;
+EXPORT(signed char) primitivePtyPidAccessorDepth = 0;
+EXPORT(signed char) primitivePtyPumpAccessorDepth = 0;
+EXPORT(signed char) primitivePtyResizeAccessorDepth = 0;
+EXPORT(signed char) primitivePtySignalAccessorDepth = 0;
+EXPORT(signed char) primitivePtySpawnAccessorDepth = 0;
+EXPORT(signed char) primitivePtyStatusAccessorDepth = 0;
+EXPORT(signed char) primitivePtyWriteAccessorDepth = 0;
 EXPORT(signed char) primitiveReleaseAccessorDepth = 0;
 EXPORT(signed char) primitiveReleaseAllAccessorDepth = 0;
 EXPORT(signed char) primitiveTerminalFeedAccessorDepth = 0;
