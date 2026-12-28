@@ -274,9 +274,14 @@ static int fillEPollDescriptor(AioUnixDescriptor** refused, int* refusedCount){
 		int hasExceptions = (descriptor->mask & AIO_X) == AIO_X;
 
 		int events = 0;
+		/*
+		 * EPOLLRDHUP goes with the read side only. A peer that has shut down its
+		 * sending side is no news for a writer: with a full buffer it would come alone
+		 * in every turn, and a handler that arms itself again would never let the VM sleep.
+		 */
 		events |= hasRead ? (EPOLLIN | EPOLLRDHUP) : 0;
-		events |= hasWrite ? (EPOLLOUT | EPOLLRDHUP) : 0;
-		events |= hasExceptions ? (EPOLLERR | EPOLLRDHUP) : 0;
+		events |= hasWrite ? EPOLLOUT : 0;
+		events |= hasExceptions ? EPOLLERR : 0;
 
 		/*
 		 * AIO handlers are one-shot: after delivery the mask is reset to 0 until
@@ -367,6 +372,8 @@ aio_handle_events(long microSecondsTimeout){
 	int refusedCount = 0;
 	int epollReturn;
 	int withError = 0;
+	uint32_t events;
+	int armed;
 	AioUnixDescriptor* triggeredDescriptor;
 
 	int epollDescriptor = -1;
@@ -446,25 +453,33 @@ aio_handle_events(long microSecondsTimeout){
 				continue;
 			}
 
-			// Clearing the mask aioHandle will re add it
-			triggeredDescriptor->mask = 0;
-			
-			if((incomingEvents[index].events & EPOLLERR) == EPOLLERR){
+			events = incomingEvents[index].events;
+
+			if((events & EPOLLERR) == EPOLLERR){
 				withError = AIO_X;
 			}else{
 				withError = 0;
 			}
 
-			if((incomingEvents[index].events & EPOLLIN) == EPOLLIN){
-				if(triggeredDescriptor->readHandlerFn){
-					triggeredDescriptor->readHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_R | withError);
-				}
+			/*
+			 * A hangup or an error may come alone (a PTY whose program ended, a pipe
+			 * whose writer closed, an ICMP error on a UDP socket). Reading and writing
+			 * do not block then: they answer what happened. So both sides are ready.
+			 */
+			if((events & (EPOLLIN | EPOLLOUT)) == 0){
+				events |= EPOLLIN | EPOLLOUT;
+			}
+
+			// Only what is armed is delivered. Clearing the mask aioHandle will re add it
+			armed = triggeredDescriptor->mask;
+			triggeredDescriptor->mask = 0;
+
+			if((events & EPOLLIN) && (armed & AIO_R) && triggeredDescriptor->readHandlerFn){
+				triggeredDescriptor->readHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_R | withError);
 			}
 			// The read handler may have disabled the descriptor: then its write handler is NULL
-			if((incomingEvents[index].events & EPOLLOUT) == EPOLLOUT){
-				if(triggeredDescriptor->writeHandlerFn){
-					triggeredDescriptor->writeHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_W | withError);
-				}
+			if((events & EPOLLOUT) && (armed & AIO_W) && triggeredDescriptor->writeHandlerFn){
+				triggeredDescriptor->writeHandlerFn(triggeredDescriptor->fd, triggeredDescriptor->clientData, AIO_W | withError);
 			}
 		}
 	}

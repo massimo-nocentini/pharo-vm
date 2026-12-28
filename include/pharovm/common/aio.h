@@ -67,6 +67,9 @@ EXPORT(void) aioEnable(sqInt fd, void *clientData, int flags);
  * implicitly from the current mask before calling `handlerFn') .
  * (Calls to aioHandle are cumulative: successive `mask's are ORed
  * with the mask currently in effect for `fd'.)
+ *
+ * A hangup or an error that comes without readiness is reported to every
+ * armed direction: the read or write that follows answers what happened.
  */
 typedef void (*aioHandler)(sqInt fd, void *clientData, int flag);
 EXPORT(void) aioHandle(sqInt fd, aioHandler handlerFn, int mask);
