@@ -9,7 +9,8 @@
 # sees wrong arguments refused.  The licences must be in the zip; the plugin
 # must export its primitives and no name of libghostty-vt or of the engine,
 # start no thread, need nothing that neither the zip nor the system's own C
-# library has, and no newer glibc, on macOS no other macOS, than the VM itself.
+# library has and the VM itself does without, and no newer glibc, on macOS no
+# other macOS, than the VM itself.
 # All checks run, also when one fails; the exit status is then 1.  <logs> gets
 # ci-load.txt, on macOS also about.txt, which says what the machine and the
 # plugin are.
@@ -71,6 +72,10 @@ else
     echo "$loads"
     if grep 'not found' <<<"$loads"; then bad "needs a library that is not there"; fi
     others=$(grep '=> /' <<<"$loads" | grep -v -F "=> $lib/" | grep -v -E '^[[:space:]]*(libc|libm|libdl|libpthread|librt)\.so' || true)
+    # and what the VM itself takes from the machine it has anyway: the hybrid
+    # LLVM-IR VM of aarch64 needs libgcc_s.so.1
+    of_vm=$(ldd "$lib/libPharoVMCore.so" | awk '$2 == "=>" { printf "%s ", $1 }')
+    others=$(awk -v of_vm="$of_vm" 'BEGIN { n = split(of_vm, a); for (i = 1; i <= n; i++) known[a[i]] = 1 } NF && !($1 in known)' <<<"$others")
     # the newest GLIBC_ version that the files need
     glibc() { objdump -T "$@" | { grep -o 'GLIBC_[0-9.]*' || true; } | sort -uV | tail -n 1; }
     mine=$(glibc "$plugin")
