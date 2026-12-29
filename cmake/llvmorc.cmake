@@ -338,10 +338,13 @@ else()
                 endif()
             endif()
         elseif(APPLE AND (
-               _syslib MATCHES "^-l(curses|ncurses|tinfo|edit|ffi)$"
-               OR _syslib MATCHES "(^|/)lib(curses|ncurses|tinfo|edit|ffi)(\\.[0-9]+)*\\.(a|so|dylib|tbd)$"))
+               _syslib MATCHES "^-l(curses|ncurses|tinfo|edit|ffi|z3)$"
+               OR _syslib MATCHES "(^|/)lib(curses|ncurses|tinfo|edit|ffi|z3)(\\.[0-9]+)*\\.(a|so|dylib|tbd)$"))
             # Unused by core/irreader/asmparser/bitreader/passes/orcjit/orcdebugging/native;
             # omit on macOS to keep otool -L strictly within the system allowlist.
+            # (Homebrew's LLVM has Z3 for Clang's analyzer: only Z3Solver.cpp.o of
+            # libLLVMSupport.a calls it, which nothing here needs.  Were that to
+            # change, the link would fail.)
         elseif(_syslib MATCHES "^-l(.+)$")
             list(APPEND _llvmorc_sys_libs "${CMAKE_MATCH_1}")
         elseif(EXISTS "${_syslib}")
