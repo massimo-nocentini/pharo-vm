@@ -402,7 +402,13 @@ testOpensAgain(void)
 			pollhost_wait(s.semaphore, 100);
 		}
 	}
-	CHECK(s.code == GV_PUMP_END && gvPtyStatus(s.pty) == 6);
+	/* (1: it could not open it again, which is for the kernel to say; Linux lets it) */
+#ifdef __APPLE__
+	CHECKF(s.code == GV_PUMP_END && (gvPtyStatus(s.pty) == 6 || gvPtyStatus(s.pty) == 1), "code %d, status %d", s.code, gvPtyStatus(s.pty));
+	printf("a terminal that its program closed: status %d, %d times RETRY\n", gvPtyStatus(s.pty), retries);
+#else
+	CHECKF(s.code == GV_PUMP_END && gvPtyStatus(s.pty) == 6, "code %d, status %d", s.code, gvPtyStatus(s.pty));
+#endif
 	CHECKF(retries >= 2 && retries < 20, "%d times RETRY", retries);
 	finish(&s);
 	NOTHING_LEFT();
@@ -841,13 +847,18 @@ testQueue(void)
 	queued = gvPtyWrite(s.pty, big, most - (size_t)queued);
 	CHECKF(queued == (int64_t)most, "%lld bytes wait", (long long)queued);
 	CHECK(gvPtyWrite(s.pty, big, 1) == GV_E_LIMIT);
-	for (i = 0; i < 100 && pump(&s, 3000) != GV_PUMP_MORE; i++) {	/* (the kernel of macOS holds little output) */
-		usleep(1000);
+	for (i = 0; i < 2; i++) {
+		const uint64_t end = s.bytes + 1000;
+		int turns = 0;
+
+		/* (WAIT too: the kernel of macOS holds little output) */
+		allocationsLeft = i == 0 ? -1 : 0;	/* a reply without memory: dropped, no failure */
+		while (s.bytes < end && turns++ < 1000 && (pump(&s, 3000) == GV_PUMP_MORE || s.code == GV_PUMP_WAIT)) {
+			usleep(100);
+		}
+		allocationsLeft = -1;
+		CHECKF(s.bytes >= end, "code %d after %d turns", s.code, turns);
 	}
-	CHECK(s.code == GV_PUMP_MORE);
-	allocationsLeft = 0;	/* a reply without memory: dropped, no failure */
-	CHECK(pump(&s, 3000) == GV_PUMP_MORE);
-	allocationsLeft = -1;
 	/* a full queue does not keep out a Ctrl-C, and is gone after it */
 	queued = gvPtyWrite(s.pty, (const uint8_t *)"\003", 1);
 	CHECKF(queued == 0, "%lld bytes wait after Ctrl-C", (long long)queued);

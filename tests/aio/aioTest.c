@@ -71,6 +71,7 @@ static void writer(sqInt fd, void *clientData, int flag) { (void)clientData; cou
 
 static int rearm = 1;
 static void rearmingWriter(sqInt fd, void *clientData, int flag) { count(fd, clientData, flag); if (rearm) aioHandle(fd, rearmingWriter, AIO_WX); }
+static void fillingWriter(sqInt fd, void *clientData, int flag);
 static void disabler(sqInt fd, void *clientData, int flag) { count(fd, clientData, flag); aioDisable(fd); }
 static void suspender(sqInt fd, void *clientData, int flag) { count(fd, clientData, flag); aioSuspend(fd, AIO_W); }
 
@@ -112,6 +113,22 @@ fillUp(int fd)
 	} while (total > 0);
 	return 1;
 }
+
+/* uses the room it is told of, as a real one does */
+static void
+fillingWriter(sqInt fd, void *clientData, int flag)
+{
+	while (write(fd, buffer, sizeof(buffer)) > 0) ;
+	rearmingWriter(fd, clientData, flag);
+}
+
+/* How often a writer may be called although nobody reads: macOS makes the buffers of a
+   connection larger as time goes by, so there is room again */
+#if defined(__linux__)
+# define GROWTH 0
+#else
+# define GROWTH 20
+#endif
 
 static int
 drain(int fd)
@@ -235,11 +252,12 @@ halfClosedPeer(void)
 	must(shutdown(s[1], SHUT_WR) == 0);
 	usleep(20 * 1000);
 	aioEnable(s[0], &calls, AIO_EXT);
-	aioHandle(s[0], rearmingWriter, AIO_WX);
+	aioHandle(s[0], fillingWriter, AIO_WX);
 	polls(200);
-	check(calls.writes == 0);
+	check(calls.writes <= GROWTH);
 	/* it still waits, and is called when there is room */
 	rearm = 0;
+	calls.writes = 0;
 	for (i = 0; i < 200 && !calls.writes; i++) {
 		must(drain(s[1]));
 		aioPoll(10 * 1000);
@@ -281,7 +299,7 @@ cumulative(void)
 	aioHandle(s[0], reader, AIO_RX);
 	must(write(s[1], "x", 1) == 1);
 	check(pollUntil(&readerCalls.reads));
-	check(readerCalls.reads == 1 && readerCalls.writes == 0 && writerCalls.writes == 0);
+	check(readerCalls.reads == 1 && readerCalls.writes == 0 && writerCalls.writes <= GROWTH);
 	/* the write side is still armed */
 	while (!writerCalls.writes && aioPolls < 1000) {
 		must(drain(s[1]));
