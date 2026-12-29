@@ -3,7 +3,8 @@
  *
  * posix_spawn and not fork: it does not copy the page tables of the VM (0.6 ms
  * against 68 with a heap of 3 GB) nor run handlers of pthread_atfork, and it
- * answers the errno of the exec.  It returns when the program runs, so opening
+ * answers the errno of the exec.  (On macOS a fork cannot be spared, see
+ * spawnInSession.)  It returns when the program runs, so opening
  * the directory or the program can block, without a bound, on a file system
  * that does not answer.  So can gvSetSize, and the close of the master, when
  * a program has asked its terminal for something (its size, or bytes) into
@@ -16,11 +17,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -162,14 +165,77 @@ stringsOf(const uint8_t *block, size_t size)
 	return strings;
 }
 
-/* 0 or an errno; *noMemory when the lists of posix_spawn had none */
+#ifdef __APPLE__
+/* On macOS a terminal that posix_spawn opens for a child does not become its
+ * controlling one, although the child leads a new session: then Ctrl-C, a new
+ * size and a hangup reach nobody.  So a fork makes the session and takes the
+ * terminal, as login_tty does, and then becomes the program (SETEXEC).  All
+ * that needs memory is done before, and the errno comes back through a pipe
+ * that the exec closes.  0 or an errno. */
 static int
-spawnOn(const char *slave, int directory, const char *path, char **arguments, char **environment, int *pid, int *noMemory)
+spawnInSession(pid_t *child, int slave, const char *path, const posix_spawn_file_actions_t *actions,
+	const posix_spawnattr_t *attributes, char **arguments, char **environment)
+{
+	int report[2], end, code = 0;
+	sigset_t all, old;
+	ssize_t n;
+	pid_t pid;
+
+	if (pipe(report) == -1) {
+		return errno;
+	}
+	/* (not one of 0 to 2, which the actions replace) */
+	end = fcntl(report[1], F_DUPFD_CLOEXEC, 3);
+	code = errno;
+	close(report[1]);
+	if (end == -1) {
+		close(report[0]);
+		return code;
+	}
+	fcntl(report[0], F_SETFD, FD_CLOEXEC);
+	/* no handler of the VM runs in the child */
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	pid = fork();
+	if (pid == 0) {
+		if (setsid() == -1 || ioctl(slave, TIOCSCTTY, 0) == -1) {
+			code = errno;
+		} else {
+			code = posix_spawn(NULL, path, actions, attributes, arguments, environment);
+		}
+		while (write(end, &code, sizeof code) == -1 && errno == EINTR) {
+		}
+		_exit(127);
+	}
+	code = pid == -1 ? errno : 0;
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	close(end);
+	if (pid != -1) {
+		do {
+			n = read(report[0], &code, sizeof code);
+		} while (n == -1 && errno == EINTR);
+		if (n != (ssize_t)sizeof code) {
+			code = 0;	/* the program runs */
+			*child = pid;
+		} else {
+			while (waitpid(pid, NULL, 0) == -1 && errno == EINTR) {
+			}
+		}
+	}
+	close(report[0]);
+	return code;
+}
+#endif
+
+/* 0 or an errno; *noMemory when the lists of posix_spawn had none.  The slave
+ * is given by its name and as a descriptor of ours */
+static int
+spawnOn(const char *slave, int slaveDescriptor, int directory, const char *path, char **arguments, char **environment, int *pid, int *noMemory)
 {
 	posix_spawnattr_t attributes;
 	posix_spawn_file_actions_t actions;
 	sigset_t all, none;
-	short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+	short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
 	pid_t child = 0;
 	int code;
 
@@ -184,23 +250,36 @@ spawnOn(const char *slave, int directory, const char *path, char **arguments, ch
 	sigfillset(&all);
 	sigemptyset(&none);
 #ifdef __APPLE__
-	flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-#endif
+	(void)slave;
+	flags |= POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETEXEC;
+#else
 	/* the leader of a new session: the terminal that it opens first, by its
 	 * name, becomes the controlling one */
+	(void)slaveDescriptor;
+	flags |= POSIX_SPAWN_SETSID;
+#endif
 	if ((code = posix_spawnattr_setflags(&attributes, flags)) == 0
 	    && (code = posix_spawnattr_setsigdefault(&attributes, &all)) == 0
 	    && (code = posix_spawnattr_setsigmask(&attributes, &none)) == 0
+	    /* (first: the descriptor may be one of 0 to 2) */
+	    && (code = posix_spawn_file_actions_addfchdir_np(&actions, directory)) == 0
+#ifdef __APPLE__
+	    && (code = posix_spawn_file_actions_adddup2(&actions, slaveDescriptor, 0)) == 0
+#else
 	    && (code = posix_spawn_file_actions_addopen(&actions, 0, slave, O_RDWR, 0)) == 0
+#endif
 	    && (code = posix_spawn_file_actions_adddup2(&actions, 0, 1)) == 0
 	    && (code = posix_spawn_file_actions_adddup2(&actions, 0, 2)) == 0
-	    && (code = posix_spawn_file_actions_addfchdir_np(&actions, directory)) == 0
 #ifndef __APPLE__
 	    && (code = posix_spawn_file_actions_addclosefrom_np(&actions, 3)) == 0
 #endif
 	    ) {
 		*noMemory = 0;
+#ifdef __APPLE__
+		code = spawnInSession(&child, slaveDescriptor, path, &actions, &attributes, arguments, environment);
+#else
 		code = posix_spawn(&child, path, &actions, &attributes, arguments, environment);
+#endif
 	}
 	posix_spawn_file_actions_destroy(&actions);
 	posix_spawnattr_destroy(&attributes);
@@ -236,7 +315,7 @@ gvSpawn(const gvProgram *program, int *master, int *pid)
 		} while (start == -1 && errno == EINTR);
 		if (start == -1) {
 			answer = failure(GV_STAGE_DIRECTORY, errno);
-		} else if ((code = spawnOn(name, start, path, arguments, environment, pid, &noMemory)) != 0) {
+		} else if ((code = spawnOn(name, slave, start, path, arguments, environment, pid, &noMemory)) != 0) {
 			answer = noMemory ? GV_E_NOMEM : failure(GV_STAGE_PROGRAM, code);
 		}
 	}

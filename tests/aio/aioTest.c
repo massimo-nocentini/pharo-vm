@@ -98,11 +98,19 @@ nonBlocking(int fd)
 	return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0;
 }
 
+/* until it stays full: a connection moves on for a while, and macOS makes its buffers larger */
 static int
-fill(int fd)
+fillUp(int fd)
 {
-	while (write(fd, buffer, sizeof(buffer)) > 0) ;
-	return errno == EAGAIN;
+	ssize_t written;
+	long total;
+
+	do {
+		for (total = 0; (written = write(fd, buffer, sizeof(buffer))) > 0; total += written) ;
+		if (errno != EAGAIN) return 0;
+		usleep(20 * 1000);
+	} while (total > 0);
+	return 1;
 }
 
 static int
@@ -223,9 +231,7 @@ halfClosedPeer(void)
 	int s[2], i;
 
 	must(tcpPair(s));
-	must(fill(s[0]));
-	usleep(20 * 1000);
-	must(fill(s[0]));
+	must(fillUp(s[0]));
 	must(shutdown(s[1], SHUT_WR) == 0);
 	usleep(20 * 1000);
 	aioEnable(s[0], &calls, AIO_EXT);
@@ -243,6 +249,25 @@ halfClosedPeer(void)
 	return 1;
 }
 
+/* a handler that arms itself again, with its event ready already, is called by the next poll
+   and not inside itself */
+static int
+rearmedInHandler(void)
+{
+	Calls calls = { 0 };
+	int s[2];
+
+	must(tcpPair(s));
+	aioEnable(s[0], &calls, AIO_EXT);
+	aioHandle(s[0], rearmingWriter, AIO_W);
+	check(calls.writes == 0);
+	check(pollUntil(&calls.writes));
+	check(calls.writes == 1);
+	polls(4);
+	check(calls.writes == 5 && calls.reads == 0);
+	return 1;
+}
+
 /* a writer waits, then a reader arms the same descriptor: both are served */
 static int
 cumulative(void)
@@ -250,7 +275,7 @@ cumulative(void)
 	int s[2];
 
 	must(tcpPair(s));
-	must(fill(s[0]));
+	must(fillUp(s[0]));
 	aioEnable(s[0], NULL, AIO_EXT);
 	aioHandle(s[0], writer, AIO_WX);
 	aioHandle(s[0], reader, AIO_RX);
@@ -297,7 +322,7 @@ enabledAnew(void)
 
 	must(tcpPair(s));
 	aioEnable(s[0], &old, AIO_EXT);
-	must(fill(s[0]));
+	must(fillUp(s[0]));
 	aioHandle(s[0], count, AIO_W);
 	aioEnable(s[0], &new, AIO_EXT);
 	aioHandle(s[0], count, AIO_R);
@@ -516,6 +541,7 @@ static struct { const char *name; int (*run)(void); } cases[] = {
 	{ "udp-error", udpError },
 #endif
 	{ "half-closed-peer", halfClosedPeer },
+	{ "rearmed-in-handler", rearmedInHandler },
 	{ "cumulative", cumulative },
 	{ "same-handler", sameHandler },
 	{ "enabled-anew", enabledAnew },

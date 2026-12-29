@@ -15,6 +15,9 @@ void pollhost_enable(int fd, void *data);
 void pollhost_arm(int fd, PollHandler handler, int directions);
 void pollhost_disable(int fd);
 
+/* After a fork on macOS, where a kqueue is not inherited: nothing is enabled */
+void pollhost_forget(void);
+
 /* Waits at most ms for an armed descriptor and calls the handlers of those
  * that are ready: answers how many it called */
 int pollhost_run(int ms);

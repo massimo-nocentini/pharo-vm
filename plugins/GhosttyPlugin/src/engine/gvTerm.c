@@ -786,6 +786,7 @@ gvTermKey(gvTerm *t, int action, int key, uint32_t modifiers, uint32_t consumed,
 	const uint8_t *text, size_t textSize, uint32_t unshifted, uint8_t *out, size_t size)
 {
 	GhosttyString s = { .ptr = text, .len = textSize };
+	const GhosttyOptionAsAlt alt = GHOSTTY_OPTION_AS_ALT_TRUE;
 	size_t n = 0;
 	int code;
 
@@ -794,6 +795,8 @@ gvTermKey(gvTerm *t, int action, int key, uint32_t modifiers, uint32_t consumed,
 		return GV_E_ARGUMENT;
 	}
 	ghostty_key_encoder_set_from_terminal(t->keyEncoder, t->terminal);
+	/* (macOS only: the image has decided already whether the key composes a character) */
+	ghostty_key_encoder_set(t->keyEncoder, GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, &alt);
 	ghostty_key_event_set_mods(t->keyEvent, (GhosttyMods)modifiers);
 	ghostty_key_event_set_consumed_mods(t->keyEvent, (GhosttyMods)consumed);
 	ghostty_key_event_set_utf8(t->keyEvent, s);

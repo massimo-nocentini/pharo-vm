@@ -1329,7 +1329,7 @@ testTimes(void)
 			char name[100];
 			int misses = 0;
 
-			sprintf(name, "a row of %d cells, %s", sizes[s][0], sceneNames[kind]);
+			snprintf(name, sizeof name, "a row of %d cells, %s", sizes[s][0], sceneNames[kind]);
 			do {
 				slowest[s] = timeScene(kind, sizes[s][0], sizes[s][1], &whole[s]);
 			} while (againAfter(slowest[s], kind == NEW_GLYPHS ? 100 : 25, name, &misses));

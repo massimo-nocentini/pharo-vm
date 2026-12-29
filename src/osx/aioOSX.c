@@ -75,7 +75,7 @@ AioOSXDescriptor* descriptorList = NULL;
 
 /*
  * A handler may disable its own descriptor, or another one, while aio_handle_events
- * dispatches (aioDisable even runs a nested aio_handle_events), and a later event of
+ * dispatches, and a later event of
  * the same batch can still name that descriptor in its udata: kqueue reports the read
  * and the write readiness of a descriptor as two events. So during a dispatch a
  * removed descriptor is not freed: it is parked in this list, with fd -1 and no
@@ -103,7 +103,7 @@ int kqueueDescriptor;
 void heartbeat_poll_enter(long microSeconds);
 void heartbeat_poll_exit(long microSeconds);
 
-static int aio_handle_events(struct kevent* changes, int numberOfChanges, long microSecondsTimeout);
+static int aio_handle_events(long microSecondsTimeout);
 
 /*
  * This is important, the AIO poll should only do a long pause if there is no pending signals for semaphores.
@@ -139,7 +139,7 @@ aioInit(void){
 }
 
 /*
- * I process the changes and then process the events calling the handlers
+ * I process the events calling the handlers
  * if there is one.
  *
  * I return if messages has been processed.
@@ -147,7 +147,7 @@ aioInit(void){
  */
 
 static int
-aio_handle_events(struct kevent* changes, int numberOfChanges, long microSecondsTimeout){
+aio_handle_events(long microSecondsTimeout){
 
 	struct kevent incomingEvents[INCOMING_EVENTS_SIZE];
 	int keventReturn;
@@ -177,7 +177,7 @@ aio_handle_events(struct kevent* changes, int numberOfChanges, long microSeconds
 
 	timeout.tv_nsec = (microSecondsTimeout % 1000000) * 1000;
 	timeout.tv_sec = microSecondsTimeout / 1000000;
-	keventReturn = kevent(kqueueDescriptor, changes, numberOfChanges, incomingEvents, INCOMING_EVENTS_SIZE, &timeout);
+	keventReturn = kevent(kqueueDescriptor, NULL, 0, incomingEvents, INCOMING_EVENTS_SIZE, &timeout);
 
 	sqLowLevelMFence();
 	isPooling = 0;
@@ -279,6 +279,42 @@ aio_handle_events(struct kevent* changes, int numberOfChanges, long microSeconds
 }
 
 /*
+ * I only register the changes. The events that are ready stay in the kqueue for the next
+ * poll (EV_RECEIPT): a handler may arm its descriptor again, and with the event ready
+ * already, collecting it here would call that handler again inside itself, without end.
+ */
+static void
+aio_change_events(struct kevent* changes, int numberOfChanges){
+
+	struct kevent receipts[3];
+	struct timespec noWait = {0, 0};
+	int previousErrno = errno;
+	int answered;
+
+	for(int index = 0; index < numberOfChanges; index++){
+		changes[index].flags |= EV_RECEIPT;
+	}
+
+	do {
+		answered = kevent(kqueueDescriptor, changes, numberOfChanges, receipts, numberOfChanges, &noWait);
+	} while(answered == -1 && errno == EINTR);
+
+	if(answered == -1){
+		logErrorFromErrno("kevent");
+	}
+
+	for(int index = 0; index < answered; index++){
+		//To delete an event that is not there, or was delivered, is no error
+		if((receipts[index].flags & EV_ERROR) && receipts[index].data != 0 && (changes[index].flags & EV_ADD)){
+			logError("Error registering FD: %d", (int) receipts[index].ident);
+			errno = receipts[index].data;
+			logErrorFromErrno("Registering event");
+		}
+	}
+	errno = previousErrno;
+}
+
+/*
  * There is no implementation of the shutdown.
  */
 EXPORT(void)
@@ -305,7 +341,7 @@ aioPoll(long microSeconds){
 		timeout = microSeconds;
 	}
 
-	return aio_handle_events(NULL, 0, timeout);
+	return aio_handle_events(timeout);
 }
 
 /*
@@ -431,7 +467,7 @@ aioSuspend(sqInt fd, int mask){
 		cant++;
 	}
 	
-	aio_handle_events(newEvents, cant, 0);
+	aio_change_events(newEvents, cant);
 }
 
 /*
@@ -490,7 +526,7 @@ aioHandle(sqInt fd, aioHandler handlerFn, int mask){
 		nextIndex++;
 	}
 
-	aio_handle_events(newEvents, nextIndex, 0);
+	aio_change_events(newEvents, nextIndex);
 }
 
 AioOSXDescriptor* AioOSXDescriptor_find(sqInt fd){

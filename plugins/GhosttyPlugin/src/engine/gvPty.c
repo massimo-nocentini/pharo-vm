@@ -321,6 +321,7 @@ flush(gvPty *p, size_t most, int64_t deadline)
  * So every handle is stale here. */
 static pthread_t vmThread;
 static int handlesFork;
+static int spawning;	/* on macOS gvSpawn forks, and that copy becomes the program */
 
 #ifdef __APPLE__
 static void
@@ -333,19 +334,20 @@ noDisable(int fd)
 static void
 afterFork(void)
 {
+#ifdef __APPLE__
+	gvHost host, quiet;
+#endif
 	Child *c;
 
 	/* another thread's fork ends in an exec, and may have interrupted the engine */
-	if (!pthread_equal(pthread_self(), vmThread)) {
+	if (spawning || !pthread_equal(pthread_self(), vmThread)) {
 		return;
 	}
 #ifdef __APPLE__
-	{	/* (a kqueue is not inherited: there is nothing to disable) */
-		gvHost host = *gvTheHost();
-
-		host.disable = noDisable;
-		gvEngineInit(&host);
-	}
+	/* (a kqueue is not inherited: there is nothing to disable) */
+	host = quiet = *gvTheHost();
+	quiet.disable = noDisable;
+	gvEngineInit(&quiet);
 #endif
 	for (c = children; c != NULL; c = c->next) {
 		c->status = -1;
@@ -353,6 +355,9 @@ afterFork(void)
 	}
 	gvReleaseAll();
 	gvPtyForgetReleased();
+#ifdef __APPLE__
+	gvEngineInit(&host);
+#endif
 }
 
 GV_API int
@@ -404,7 +409,9 @@ gvPtySpawn(const gvProgram *program, int64_t semaphore)
 	    || (p->first = p->last = newChunk(CHUNK_SIZE)) == NULL) {
 		code = GV_E_NOMEM;
 	} else {
+		spawning = 1;
 		code = gvSpawn(program, &p->master, &c->pid);
+		spawning = 0;
 	}
 	if (code != 0) {
 		if (p != NULL) {

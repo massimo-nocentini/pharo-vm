@@ -81,6 +81,12 @@ pollhost_disable(int fd)
 	*w = watches[--count];
 }
 
+void
+pollhost_forget(void)
+{
+	count = 0;
+}
+
 int
 pollhost_run(int ms)
 {
@@ -107,6 +113,9 @@ pollhost_run(int ms)
 		}
 		if ((fds[i].revents & POLLNVAL) != 0) {
 			mistake("closed and still armed:", fds[i].fd);
+			if (w != NULL) {
+				w->armed = 0;	/* (once is enough) */
+			}
 			continue;
 		}
 		if ((fds[i].revents & (POLLIN | POLLOUT)) == 0) {

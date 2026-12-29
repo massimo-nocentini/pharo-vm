@@ -352,6 +352,7 @@ testBackgroundJob(void)
 {
 	Session s;
 	double before = nowMs();
+	siginfo_t info;
 	int i;
 
 	SHELL(&s, "(trap '' HUP; sleep 2) & sleep 0.1; exit 5");
@@ -364,7 +365,8 @@ testBackgroundJob(void)
 	SHELL(&s, "(trap '' HUP; sleep 1) & sleep 0.1; exit 5");
 	while (gvPtyPid(s.pty) > 0 && pump(&s, 3000) == GV_PUMP_MORE) {
 	}
-	usleep(200000);
+	/* (it has ended, and is still to be waited for) */
+	CHECK(waitid(P_PID, (id_t)gvPtyPid(s.pty), &info, WEXITED | WNOWAIT) == 0);
 	pollhost_signals(s.semaphore);
 	CHECK(gvPtyStatus(s.pty) == 5);
 	CHECK(pollhost_signals(s.semaphore) > 0);
@@ -807,6 +809,7 @@ testQueue(void)
 	Session s;
 	uint64_t dropped;
 	int64_t queued;
+	int i;
 
 	START(&s, child, "stubborn");
 	runFor(&s, 50);
@@ -831,7 +834,10 @@ testQueue(void)
 	queued = gvPtyWrite(s.pty, big, most - (size_t)queued);
 	CHECKF(queued == (int64_t)most, "%lld bytes wait", (long long)queued);
 	CHECK(gvPtyWrite(s.pty, big, 1) == GV_E_LIMIT);
-	CHECK(pump(&s, 3000) == GV_PUMP_MORE);
+	for (i = 0; i < 100 && pump(&s, 3000) != GV_PUMP_MORE; i++) {	/* (the kernel of macOS holds little output) */
+		usleep(1000);
+	}
+	CHECK(s.code == GV_PUMP_MORE);
 	allocationsLeft = 0;	/* a reply without memory: dropped, no failure */
 	CHECK(pump(&s, 3000) == GV_PUMP_MORE);
 	allocationsLeft = -1;
@@ -871,6 +877,9 @@ testFork(void)
 		void *found;
 		int bad = 0;
 
+#ifdef __APPLE__
+		pollhost_forget();
+#endif
 		bad |= gvFind(s.handle, GV_KIND_PTY, &found) != GV_E_NOTFOUND;
 		bad |= (gvFind(s.terminalHandle, GV_KIND_TERMINAL, &found) != GV_E_NOTFOUND) << 1;
 		bad |= (gvLive(GV_KIND_PTY) != 0 || gvLive(GV_KIND_TERMINAL) != 0) << 2;
