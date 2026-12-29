@@ -3374,6 +3374,9 @@ llvmir_rt_call_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp
 #ifdef LLVM_IR_JIT
         if (GIV(framePointer) == savedFP && GIV(stackPointer) == savedSP && GIV(instructionPointer) == arg_ip) {
             llvmir_jit_try_retmap_after_prim(st, arg_ip);
+        } else if (GIV(framePointer) != savedFP) {
+            st->out_tos = 0;
+            llvmir_jit_try_osr(st, 0);
         }
 #endif
         return;
@@ -4001,6 +4004,12 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
             g_aot_stat_prim_bail_ip++;
         }
         llvmir_write_out_state(st, 1);
+#ifdef LLVM_IR_JIT
+        if (GIV(framePointer) != savedFP) {
+            st->out_tos = 0;
+            llvmir_jit_try_osr(st, 0);
+        }
+#endif
         g_aot_stat_prim_bails++;
         return 0;
     }
@@ -4103,6 +4112,12 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
         }
     }
     llvmir_write_out_state(st, 0);
+#ifdef LLVM_IR_JIT
+    if (st->out_fp != arg_fp && !st->aotOutEntry) {
+        st->out_tos = 0;
+        llvmir_jit_try_osr(st, 0);
+    }
+#endif
     g_aot_stat_miss_bails++;
     return 0;
 }
@@ -6015,40 +6030,177 @@ llvmir_simd_prim_f32_hash(void)
 }
 
 /* =========================================================================
- * Phase 4 Track 4B.2: O(1) One-Shot StackPage Slicing Primitives (DelimccVM)
- *   - primitiveCaptureStackSlice: (aContext, promptObj, delimitMethodObj, includeDelim)
- *       Slices [sliceTopFP .. bottomFP] onto a real GC-traced StackPage without
- *       marrying intermediate frames. Fails cleanly on multi-page / unwind cases.
+ * Multi-Page StackPage Slicing, Raw Multi-Shot & Fast call/cc Primitives (DelimccVM)
+ *   - primitiveCaptureStackSlice: (aContext, promptObj, delimitMethodObj, includeDelim, outPair)
+ *       Multi-page O(1) page-chain relinking across up to 64 StackPages / 4096 frames.
  *   - primitiveResumeOneShotSlice: (topCtx, returnValue)
- *       O(1) base-frame stitch + StackPage switch directly into the sliced page.
+ *       O(1) multi-page base-frame stitch + StackPage switch directly into topSlicePage.
  *   - primitiveDivorceStackSlice: (topCtx)
- *       Explicit lazy divorce to heap Contexts (for multi-shot / debugger / snapshot).
+ *       Divorces every StackPage along the slice chain into heap Contexts.
  *   - primitiveIsStackSliceMarried: (topCtx)
- *       O(1) check whether topCtx still lives on a live StackPage slice.
+ *       O(1) check whether a Context still lives on a detached StackPage.
+ *   - primitiveSnapshotAndResumeSlice: (topCtx, templateClass, returnValue)
+ *       Snapshots plain live StackPage slice into a new templateClass({ oopsArray . metaBytes })
+ *       stored directly in PartialContinuation's template slot and resumes topSlicePage for shot 1.
+ *   - primitiveResumeRawSlice: (oopsArray, metaBytes, returnValue)
+ *       Unpacks { oopsArray . metaBytes } directly onto fresh StackPages without heap Contexts.
+ *   - primitiveCallCCClassifyAndFindPrompt: (aBlock, promptObj, delimitMethodObj)
+ *       Single-pass SistaV1 bytecode + multi-page prompt/handler/eligibility bitmask classifier.
+ *   - primitiveCaptureCallCCRawSlice: (promptObj, delimitMethodObj, outPair)
+ *       Zero-marriage raw StackPage snapshot [callccCallerFP .. delimFP] sharing temp vectors.
+ *   - primitiveReenterCallCCRawSlice: (oopsArray, metaBytes, promptObj, delimitMethodObj, returnValue)
+ *       Aborts to current prompt's caller and unpacks escaped call/cc raw slice directly.
  * ========================================================================= */
+#define LLVMIR_DELIMCC_MAX_PAGES      64
+#define LLVMIR_DELIMCC_MAX_SLICE_FRMS 4096
+#define LLVMIR_DELIMCC_MAX_RAW_FRAMES 2048
+
+typedef struct {
+    char    *fp;
+    char    *hotSP;
+    char    *resumeIP;
+    uint32_t flags32;
+    uint32_t numArgs;
+    uint32_t numBelow;
+    uint32_t ipOffset;
+    uint8_t  allowMarried;
+} LLVMIRDelimccRawFrameDesc;
+
+typedef struct {
+    StackPage *pages[LLVMIR_DELIMCC_MAX_PAGES];
+    char      *lowFP[LLVMIR_DELIMCC_MAX_PAGES];
+    char      *highFP[LLVMIR_DELIMCC_MAX_PAGES];
+    int        numPages;
+    Oop        selfContOop;
+    Oop        plainMemo[32];
+} LLVMIRDelimccSliceBounds;
+
+static LLVMIRDelimccRawFrameDesc g_delimcc_raw_desc[LLVMIR_DELIMCC_MAX_RAW_FRAMES];
+static uint32_t g_delimcc_raw_oop_offs[LLVMIR_DELIMCC_MAX_RAW_FRAMES];
+static uint32_t g_delimcc_clean_ci  = 0U;
+static uint32_t g_delimcc_const_ci  = 0U;
+static uint64_t g_delimcc_clean_ep  = 0ULL;
+
+static inline Oop
+llvmir_delimcc_follow_fwd(Oop o)
+{
+    for (int hop = 0; hop < 8 && o != 0 && OOP_IS_PTR(o); hop++) {
+        uint32_t ci = (*(const uint32_t *)(uintptr_t)o) & SPUR_CLASS_INDEX_MASK;
+        if (ci != SPUR_FWD_PUN) break;
+        o = *(const Oop *)((const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    }
+    return o;
+}
+
+static inline int
+llvmir_delimcc_is_ctx_oop(Oop o)
+{
+    if (o == 0 || !OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(const uint32_t *)(uintptr_t)o;
+    return (h & SPUR_CLASS_INDEX_MASK) == ClassMethodContextCompactIndex;
+}
+
 static inline int
 llvmir_delimcc_is_married_ctx(Oop o)
 {
-    if (!OOP_IS_PTR(o)) return 0;
-    uint32_t h = *(uint32_t *)(uintptr_t)o;
+    if (o == 0 || !OOP_IS_PTR(o)) return 0;
+    uint32_t h = *(const uint32_t *)(uintptr_t)o;
     if ((h & SPUR_CLASS_INDEX_MASK) != ClassMethodContextCompactIndex) return 0;
-    Oop sender = *(Oop *)((char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
+    Oop sender = *(const Oop *)((const char *)(uintptr_t)o + SPUR_BASE_HEADER_SIZE);
     if ((sender & 1ULL) == 0ULL) return 0;
     return !isWidowedContext((sqInt)o);
 }
 
 static inline int
+llvmir_delimcc_eden_has_headroom(size_t needed_bytes)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    return (usqInt)GIV(freeStart) + (usqInt)needed_bytes <= (usqInt)((eden()).limit);
+}
+
+/* Reject mirror-primitive invocations (Context>>#tryNamedPrimitiveIn:for:withArgs: prim 218 / 118)
+ * so debugger single-stepping and Context>>#runSimulated: simulate the Smalltalk fallback on the
+ * target Context instead of inspecting or switching the debugger's own StackPage! */
+static inline int
+llvmir_delimcc_is_direct_prim_call(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    Oop nm = (Oop)GIV(newMethod);
+    if (nm == 0 || !OOP_IS_PTR(nm)) return 0;
+    uint32_t hdr0 = *(const uint32_t *)(uintptr_t)nm;
+    uint32_t fmt = (hdr0 >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 24U || fmt > 31U) return 0;
+    Oop mhOop = *(const Oop *)((const char *)(uintptr_t)nm + SPUR_BASE_HEADER_SIZE);
+    if (!OOP_IS_SMI(mhOop)) return 0;
+    int64_t hval = SMI_VAL(mhOop);
+    if ((hval & 0x10000LL) == 0LL) return 0;
+    uint32_t nlits = (uint32_t)(hval & 0x7FFFLL);
+    const uint8_t *bc = (const uint8_t *)((const char *)(uintptr_t)nm + SPUR_BASE_HEADER_SIZE + ((size_t)(nlits + 1U) * 8U));
+    if (bc[0] != 248U) return 0;
+    uint32_t primIdx = (uint32_t)bc[1] | ((uint32_t)bc[2] << 8);
+    return primIdx == 117U;
+}
+
+/* Returns: 0 = neither, 1 = CleanBlockClosure, 2 = ConstantBlockClosure subclass */
+static __attribute__((noinline)) int
+llvmir_delimcc_closure_kind_uncached(uint32_t ci)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (ci <= SPUR_FWD_PUN || ci >= 0x400000U || !GIV(nilObj)) return 0;
+    Oop cur = llvmir_delimcc_follow_fwd((Oop)classOrNilAtIndex((sqInt)ci));
+    int isConst = 0;
+    for (int hop = 0; hop < 6 && cur != 0 && OOP_IS_PTR(cur) && cur != (Oop)GIV(nilObj); hop++) {
+        uint32_t ch = *(const uint32_t *)(uintptr_t)cur;
+        uint32_t cfmt = (ch >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+        if (cfmt > 5U) return 0;
+        uint64_t cns = (uint64_t)*(const uint8_t *)((const char *)(uintptr_t)cur + 7U);
+        if (cns == 255ULL) {
+            cns = (*(const uint64_t *)((const char *)(uintptr_t)cur - 8U)) & 0x00FFFFFFFFFFFFFFULL;
+        }
+        if (cns <= (uint64_t)GIV(classNameIndex)) return 0;
+        Oop name_sym = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)cur + 8U + (size_t)GIV(classNameIndex) * 8U));
+        if (llvmir_aot_sym_eq(name_sym, "ConstantBlockClosure", 20U)) {
+            isConst = 1;
+        } else if (llvmir_aot_sym_eq(name_sym, "CleanBlockClosure", 17U)) {
+            if (g_delimcc_clean_ep != g_become_epoch) {
+                g_delimcc_clean_ci = 0U;
+                g_delimcc_const_ci = 0U;
+                g_delimcc_clean_ep = g_become_epoch;
+            }
+            if (isConst) {
+                g_delimcc_const_ci = ci;
+                return 2;
+            }
+            g_delimcc_clean_ci = ci;
+            return 1;
+        }
+        cur = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)cur + 8U));
+    }
+    return 0;
+}
+
+static inline int
+llvmir_delimcc_closure_kind(uint32_t ci)
+{
+    if (g_clean_closure_ci != 0U && ci == g_clean_closure_ci) return 1;
+    if (g_delimcc_clean_ep == g_become_epoch) {
+        if (g_delimcc_clean_ci != 0U && ci == g_delimcc_clean_ci) return 1;
+        if (g_delimcc_const_ci != 0U && ci == g_delimcc_const_ci) return 2;
+    }
+    return llvmir_delimcc_closure_kind_uncached(ci);
+}
+
+static inline int
 llvmir_delimcc_method_is_unwind_or_handler(Oop methodObj)
 {
-    if (!OOP_IS_PTR(methodObj)) return 1;
-    Oop hdr = *(Oop *)((char *)(uintptr_t)methodObj + SPUR_BASE_HEADER_SIZE);
-    /* Bit 16 of SmallInteger-tagged header value = bit 19 in raw Oop? No:
-     * check methodHeaderHasPrimitive via header integer value: (hdr >> 3) & 0x10000 */
+    methodObj = llvmir_delimcc_follow_fwd(methodObj);
+    if (methodObj == 0 || !OOP_IS_PTR(methodObj)) return 1;
+    Oop hdr = *(const Oop *)((const char *)(uintptr_t)methodObj + SPUR_BASE_HEADER_SIZE);
+    if (!OOP_IS_SMI(hdr)) return 1;
     int64_t hval = SMI_VAL(hdr);
     if ((hval & 0x10000LL) == 0LL) return 0;
-    /* Extract primitive index from first 3 bytecodes (SistaV1 callPrimitive = 248, lo, hi) */
     uint32_t nlits = (uint32_t)(hval & 0x7FFFLL);
-    const uint8_t *bc = (const uint8_t *)((char *)(uintptr_t)methodObj + SPUR_BASE_HEADER_SIZE + ((size_t)(nlits + 1U) * 8U));
+    const uint8_t *bc = (const uint8_t *)((const char *)(uintptr_t)methodObj + SPUR_BASE_HEADER_SIZE + ((size_t)(nlits + 1U) * 8U));
     if (bc[0] == 248U) {
         uint32_t primIdx = (uint32_t)bc[1] | ((uint32_t)bc[2] << 8);
         if (primIdx == 198U || primIdx == 199U) {
@@ -6056,6 +6208,559 @@ llvmir_delimcc_method_is_unwind_or_handler(Oop methodObj)
         }
     }
     return 0;
+}
+
+static inline int
+llvmir_delimcc_method_selector_is_delimit(Oop codeOop)
+{
+    for (int hop = 0; hop < 4; hop++) {
+        codeOop = llvmir_delimcc_follow_fwd(codeOop);
+        if (codeOop == 0 || !OOP_IS_PTR(codeOop)) return 0;
+        uint32_t fmt = ((*(const uint32_t *)(uintptr_t)codeOop) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+        if (fmt < 24U || fmt > 31U) return 0;
+        Oop mhOop = *(const Oop *)((const char *)(uintptr_t)codeOop + SPUR_BASE_HEADER_SIZE);
+        if (!OOP_IS_SMI(mhOop)) return 0;
+        uint32_t nlits = (uint32_t)(SMI_VAL(mhOop) & 0x7FFFLL);
+        if (nlits < 2U) return 0;
+        Oop ult = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)codeOop + 16U + (size_t)(nlits - 1U) * 8U));
+        if (ult != 0 && OOP_IS_PTR(ult)) {
+            uint32_t ufmt = ((*(const uint32_t *)(uintptr_t)ult) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+            if (ufmt >= 24U && ufmt <= 31U) {
+                codeOop = ult;
+                continue;
+            }
+        }
+        Oop pen = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)codeOop + 16U + (size_t)(nlits - 2U) * 8U));
+        if (llvmir_aot_sym_eq(pen, "delimit:", 8U)) return 1;
+        if (pen != 0 && OOP_IS_PTR(pen)) {
+            uint32_t pfmt = ((*(const uint32_t *)(uintptr_t)pen) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+            if (pfmt <= 5U && numSlotsOf((sqInt)pen) >= 2) {
+                Oop sel = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)pen + 16U));
+                if (llvmir_aot_sym_eq(sel, "delimit:", 8U)) return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static inline int
+llvmir_delimcc_is_delimiter_frame(Oop rcvrOop, Oop mOop, Oop promptOop, Oop delimitMethOop)
+{
+    if (llvmir_delimcc_follow_fwd(rcvrOop) != promptOop) return 0;
+    mOop = llvmir_delimcc_follow_fwd(mOop);
+    if (mOop == delimitMethOop) return 1;
+    return llvmir_delimcc_method_selector_is_delimit(mOop);
+}
+
+static int
+llvmir_delimcc_code_bounds(Oop codeOop, const uint8_t **out_base, size_t *out_start, size_t *out_end, uint32_t *out_nlits)
+{
+    if (codeOop == 0 || !OOP_IS_PTR(codeOop)) return 0;
+    uint32_t hdr0 = *(const uint32_t *)(uintptr_t)codeOop;
+    uint32_t fmt = (hdr0 >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (fmt < 24U || fmt > 31U) return 0;
+    Oop mhOop = *(const Oop *)((const char *)(uintptr_t)codeOop + SPUR_BASE_HEADER_SIZE);
+    if (!OOP_IS_SMI(mhOop)) return 0;
+    int64_t hval = SMI_VAL(mhOop);
+    uint32_t nlits = (uint32_t)(hval & 0x7FFFLL);
+    size_t bcStart = 8U + (size_t)(nlits + 1U) * 8U;
+    uint64_t ns = (uint64_t)*(const uint8_t *)((const char *)(uintptr_t)codeOop + 7U);
+    if (ns == 255ULL) {
+        ns = (*(const uint64_t *)((const char *)(uintptr_t)codeOop - 8U)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    size_t maxEndBytes = 8U + (size_t)(ns * 8ULL) - (size_t)(fmt & 7U);
+    if (bcStart >= maxEndBytes) return 0;
+    const uint8_t *base = (const uint8_t *)(uintptr_t)codeOop;
+    if ((hval & 0x10000LL) != 0LL) {
+        if (bcStart + 3U > maxEndBytes) return 0;
+        if (base[bcStart] == 248U) {
+            uint32_t primIdx = (uint32_t)base[bcStart + 1U] | ((uint32_t)base[bcStart + 2U] << 8);
+            if (primIdx == 198U || primIdx == 199U) return 0;
+            bcStart += 3U;
+        }
+    }
+    /* Cogit-style SistaV1 endPC discovery: stops cleanly before any CompiledMethod source-pointer trailer */
+    size_t latest_cont = bcStart;
+    size_t endBytes = 0U;
+    int32_t extB = 0;
+    for (size_t pos = bcStart; pos < maxEndBytes; ) {
+        uint8_t op = base[pos];
+        size_t step = (op < 224U) ? 1U : ((op < 248U) ? 2U : 3U);
+        if (pos + step > maxEndBytes) return 0;
+        if (op == 224U) {
+            pos += 2U;
+            continue;
+        }
+        if (op == 225U) {
+            uint8_t b1 = base[pos + 1U];
+            extB = (extB == 0 && b1 >= 128U) ? ((int32_t)b1 - 256) : ((extB << 8) | (int32_t)b1);
+            pos += 2U;
+            continue;
+        }
+        int32_t curExtB = extB;
+        extB = 0;
+        if (op >= 88U && op <= 94U && pos >= latest_cont) {
+            endBytes = pos + 1U;
+            break;
+        }
+        if (op >= 176U && op <= 199U) {
+            size_t tgt = pos + 1U + (size_t)(op & 7U) + 1U;
+            if (tgt >= maxEndBytes) return 0;
+            if (tgt > latest_cont) latest_cont = tgt;
+        } else if (op >= 237U && op <= 239U) {
+            int32_t dist = (int32_t)base[pos + 1U] + (curExtB << 8);
+            ptrdiff_t tgt = (ptrdiff_t)(pos + 2U) + (ptrdiff_t)dist;
+            if (tgt < (ptrdiff_t)bcStart || (size_t)tgt >= maxEndBytes) return 0;
+            if ((size_t)tgt > latest_cont) latest_cont = (size_t)tgt;
+        }
+        pos += step;
+    }
+    if (endBytes == 0U) return 0;
+    *out_base  = base;
+    *out_start = bcStart;
+    *out_end   = endBytes;
+    *out_nlits = nlits;
+    return 1;
+}
+
+static int
+llvmir_delimcc_code_scan_raw_flags_rec(Oop codeOop, int depth, int *out_has_temp_vec, int *out_has_nlr_or_tc)
+{
+    if (depth > 4) {
+        *out_has_nlr_or_tc = 1;
+        return 1;
+    }
+    const uint8_t *base = NULL;
+    size_t pos = 0U, endBytes = 0U;
+    uint32_t nlits = 0U;
+    if (!llvmir_delimcc_code_bounds(codeOop, &base, &pos, &endBytes, &nlits)) {
+        return 0;
+    }
+    uint32_t extA = 0U;
+    while (pos < endBytes) {
+        uint8_t op = base[pos];
+        size_t step = (op < 224U) ? 1U : ((op < 248U) ? 2U : 3U);
+        if (pos + step > endBytes) return 0;
+        if (op == 224U) {
+            extA = (extA << 8) | (uint32_t)base[pos + 1U];
+            pos += 2U;
+            continue;
+        }
+        if (op == 225U) {
+            pos += 2U;
+            continue;
+        }
+        uint32_t curExtA = extA;
+        extA = 0U;
+        if (op == 82U) {
+            *out_has_nlr_or_tc = 1;
+        } else if (depth > 0 && op >= 88U && op <= 92U) {
+            /* Nested CompiledBlock contains a non-local method return ^ */
+            *out_has_nlr_or_tc = 1;
+        } else if (depth == 0 && op == 231U && (base[pos + 1U] & 0x80U) == 0U) {
+            *out_has_temp_vec = 1;
+        } else if (op == 249U) {
+            uint32_t litIdx = (uint32_t)base[pos + 1U] + (curExtA << 8);
+            if (litIdx >= nlits) {
+                *out_has_nlr_or_tc = 1;
+            } else {
+                Oop subCB = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)codeOop + 16U + (size_t)litIdx * 8U));
+                int dummy_tv = 0;
+                if (!llvmir_delimcc_code_scan_raw_flags_rec(subCB, depth + 1, &dummy_tv, out_has_nlr_or_tc)) {
+                    *out_has_nlr_or_tc = 1;
+                }
+            }
+        }
+        pos += step;
+    }
+    return 1;
+}
+
+static inline int
+llvmir_delimcc_code_scan_raw_flags(Oop codeOop, int *out_has_temp_vec, int *out_has_nlr_or_tc)
+{
+    *out_has_temp_vec  = 0;
+    *out_has_nlr_or_tc = 0;
+    return llvmir_delimcc_code_scan_raw_flags_rec(codeOop, 0, out_has_temp_vec, out_has_nlr_or_tc);
+}
+
+static inline int
+llvmir_delimcc_fp_in_bounds(char *cfp, const LLVMIRDelimccSliceBounds *b)
+{
+    StackPage *pg = stackPageFor(cfp);
+    if (!pg) return 0;
+    for (int i = 0; i < b->numPages; i++) {
+        if (b->pages[i] == pg) {
+            return (cfp >= b->lowFP[i] && cfp <= b->highFP[i]);
+        }
+    }
+    return 0;
+}
+
+/* Returns 1 iff outerCtx (or any enclosing lexical Context along closure->outerContext, Rule R9)
+ * belongs to one of the frames in the slice `b`. Returns 0 when outerCtx is nil or strictly
+ * outside/below the slice (e.g. a block created before #reset, which DelimccSliceCopier shares). */
+static int
+llvmir_delimcc_closure_outer_in_slice(Oop outerCtx, const LLVMIRDelimccSliceBounds *b)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    Oop ctx = llvmir_delimcc_follow_fwd(outerCtx);
+    if (ctx == 0 || ctx == (Oop)GIV(nilObj)) return 0;
+    for (int hop = 0; hop < 16; hop++) {
+        if (ctx == 0 || ctx == (Oop)GIV(nilObj)) return 0;
+        if (!llvmir_delimcc_is_ctx_oop(ctx)) return 1;
+        if (llvmir_delimcc_is_married_ctx(ctx)) {
+            char *cfp = (char *)(uintptr_t)((*(const Oop *)((const char *)(uintptr_t)ctx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+            if (llvmir_delimcc_fp_in_bounds(cfp, b)) {
+                return 1;
+            }
+        }
+        Oop clos = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)ctx + 8U + (size_t)ClosureIndex * 8U));
+        if (clos == 0 || clos == (Oop)GIV(nilObj) || !OOP_IS_PTR(clos)) {
+            return 0;
+        }
+        if (((*(const uint32_t *)(uintptr_t)clos) & SPUR_CLASS_INDEX_MASK) != ClassFullBlockClosureCompactIndex
+            || numSlotsOf((sqInt)clos) < 4) {
+            return 0;
+        }
+        ctx = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)clos + 8U));
+    }
+    return 1;
+}
+
+static int
+llvmir_delimcc_slot_is_plain_rec(Oop rawOop, LLVMIRDelimccSliceBounds *bounds,
+                                 Oop *ancestors, int depth)
+{
+    Oop o = llvmir_delimcc_follow_fwd(rawOop);
+    if (o == 0 || !OOP_IS_PTR(o) || o == bounds->selfContOop) return 1;
+    uint32_t mslot = (uint32_t)(((uintptr_t)o >> 4) & 31U);
+    if (bounds->plainMemo[mslot] == o) return 1;
+    for (int a = 0; a < depth; a++) {
+        if (ancestors[a] == o) return 1; /* Coinductive cycle (e.g. self-recursive closure <-> tempVector) */
+    }
+    uint32_t h = *(const uint32_t *)(uintptr_t)o;
+    uint32_t ci = h & SPUR_CLASS_INDEX_MASK;
+    if (ci == ClassMethodContextCompactIndex) return 0;
+    uint32_t fmt = (h >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    uint64_t ns = (uint64_t)*(const uint8_t *)((const char *)(uintptr_t)o + 7U);
+    if (ns == 255ULL) {
+        ns = (*(const uint64_t *)((const char *)(uintptr_t)o - 8U)) & 0x00FFFFFFFFFFFFFFULL;
+    }
+    if (ci == ClassFullBlockClosureCompactIndex) {
+        if (ns < 4ULL || ns > 36ULL || depth >= 8) return 0;
+        Oop outer = *(const Oop *)((const char *)(uintptr_t)o + 8U);
+        if (llvmir_delimcc_closure_outer_in_slice(outer, bounds)) {
+            Oop cb = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)o + 16U));
+            if (cb == 0 || !OOP_IS_PTR(cb)) return 0;
+            Oop cbmh = *(const Oop *)((const char *)(uintptr_t)cb + SPUR_BASE_HEADER_SIZE);
+            if (!OOP_IS_SMI(cbmh) || (SMI_VAL(cbmh) & 0x10000LL) != 0LL) return 0;
+            int dummy_tv = 0, sub_nlr_tc = 0;
+            if (!llvmir_delimcc_code_scan_raw_flags_rec(cb, 1, &dummy_tv, &sub_nlr_tc) || sub_nlr_tc != 0) {
+                return 0;
+            }
+        }
+        ancestors[depth] = o;
+        for (uint64_t s = 3ULL; s < ns; s++) {
+            Oop sub = *(const Oop *)((const char *)(uintptr_t)o + 8U + (size_t)s * 8U);
+            if (!llvmir_delimcc_slot_is_plain_rec(sub, bounds, ancestors, depth + 1)) return 0;
+        }
+        if (depth == 0) bounds->plainMemo[mslot] = o;
+        return 1;
+    }
+    if (ci == ClassArrayCompactIndex) {
+        if (depth >= 8) return 0;
+        if (ns <= 64ULL) {
+            ancestors[depth] = o;
+            for (uint64_t s = 0ULL; s < ns; s++) {
+                Oop sub = *(const Oop *)((const char *)(uintptr_t)o + 8U + (size_t)s * 8U);
+                if (!llvmir_delimcc_slot_is_plain_rec(sub, bounds, ancestors, depth + 1)) return 0;
+            }
+        }
+        if (depth == 0) bounds->plainMemo[mslot] = o;
+        return 1;
+    }
+    if (fmt == 1U && ns >= 1ULL && ns <= 32ULL) {
+        /* Reject Exception (or any fixed-pointer object) holding a Context in this slice (Rule R4) */
+        for (uint64_t s = 0ULL; s < ns; s++) {
+            Oop fld = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)o + 8U + (size_t)s * 8U));
+            if (fld != 0 && OOP_IS_PTR(fld)
+                && ((*(const uint32_t *)(uintptr_t)fld) & SPUR_CLASS_INDEX_MASK) == ClassMethodContextCompactIndex
+                && llvmir_delimcc_closure_outer_in_slice(fld, bounds)) {
+                return 0;
+            }
+        }
+    }
+    if (depth == 0) bounds->plainMemo[mslot] = o;
+    return 1;
+}
+
+static inline int
+llvmir_delimcc_slot_is_plain(Oop rawOop, LLVMIRDelimccSliceBounds *bounds)
+{
+    Oop ancestors[8];
+    return llvmir_delimcc_slot_is_plain_rec(rawOop, bounds, ancestors, 0);
+}
+
+static int
+llvmir_delimcc_check_and_describe_raw_frame(char *fp, char *hotSP, char *resumeIP,
+                                            int allow_married_boundary, int allow_temp_vectors,
+                                            LLVMIRDelimccSliceBounds *bounds,
+                                            LLVMIRDelimccRawFrameDesc *out_desc)
+{
+    Oop methodOop = llvmir_delimcc_follow_fwd(*(Oop *)(fp + FoxMethod));
+    if (llvmir_delimcc_method_is_unwind_or_handler(methodOop)) {
+        return 0;
+    }
+    int has_tv = 0, has_tc = 0;
+    if (!llvmir_delimcc_code_scan_raw_flags(methodOop, &has_tv, &has_tc)) {
+        return 0;
+    }
+    if (has_tc) {
+        return 0;
+    }
+    if (!allow_temp_vectors && has_tv) {
+        return 0;
+    }
+    uint32_t rawFlags = *(const uint32_t *)(fp + FoxIFrameFlags);
+    uint32_t flags32  = rawFlags & ~0x00FF0000U;
+    uint32_t numArgs  = (flags32 >> 8) & 0xFFU;
+    if (numArgs > 15U) return 0;
+
+    ptrdiff_t belowBytes = (fp + FoxIFReceiver) - hotSP;
+    if (belowBytes < 0 || (belowBytes & 7) != 0) return 0;
+    uint32_t numBelow = (uint32_t)(belowBytes >> 3);
+    if (numBelow > 64U) return 0;
+
+    ptrdiff_t ipDiff = resumeIP - (char *)(uintptr_t)methodOop;
+    if (ipDiff < 15 || ipDiff >= 65536) return 0;
+
+    Oop rcvrOop = *(Oop *)(fp + FoxIFReceiver);
+    if (!llvmir_delimcc_slot_is_plain(rcvrOop, bounds)) return 0;
+
+    int64_t rcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)numArgs * 8);
+    Oop stackedOop = *(Oop *)(fp + rcvrOff);
+    if (!llvmir_delimcc_slot_is_plain(stackedOop, bounds)) return 0;
+
+    for (uint32_t j = 0U; j < numArgs; j++) {
+        Oop argOop = *(Oop *)(fp + 16 + (int64_t)(numArgs - 1U - j) * 8);
+        if (!llvmir_delimcc_slot_is_plain(argOop, bounds)) return 0;
+    }
+    for (uint32_t j = 0U; j < numBelow; j++) {
+        Oop subOop = *(Oop *)(fp - 40 - (int64_t)j * 8);
+        if (!llvmir_delimcc_slot_is_plain(subOop, bounds)) return 0;
+    }
+
+    if (out_desc) {
+        out_desc->fp           = fp;
+        out_desc->hotSP        = hotSP;
+        out_desc->resumeIP     = resumeIP;
+        out_desc->flags32      = flags32;
+        out_desc->numArgs      = numArgs;
+        out_desc->numBelow     = numBelow;
+        out_desc->ipOffset     = (uint32_t)ipDiff;
+        out_desc->allowMarried = (uint8_t)allow_married_boundary;
+    }
+    return 1;
+}
+
+static void
+llvmir_delimcc_pack_raw_frames(uint32_t nframes, Oop oopsOop, Oop metaOop)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    Oop *oopsDst = (Oop *)((char *)(uintptr_t)oopsOop + SPUR_BASE_HEADER_SIZE);
+    uint32_t *metaDst = (uint32_t *)((char *)(uintptr_t)metaOop + SPUR_BASE_HEADER_SIZE);
+    int oopsInOld = (((oopsOop & GIV(memoryMap)->spaceMaskToUse) == GIV(memoryMap)->oldSpaceMask)
+                     || ((usqInt)oopsOop >= 0x20000000000ULL));
+    int sawYoungVal = 0;
+    uint32_t idx = 0U;
+    for (uint32_t k = 0U; k < nframes; k++) {
+        const LLVMIRDelimccRawFrameDesc *d = &g_delimcc_raw_desc[k];
+        char *fp = d->fp;
+        uint32_t numArgs  = d->numArgs;
+        uint32_t numBelow = d->numBelow;
+        int64_t rcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)numArgs * 8);
+
+        metaDst[k * 4U + 0U] = d->flags32;
+        metaDst[k * 4U + 1U] = numArgs;
+        metaDst[k * 4U + 2U] = numBelow;
+        metaDst[k * 4U + 3U] = d->ipOffset;
+
+        Oop mOop = llvmir_delimcc_follow_fwd(*(Oop *)(fp + FoxMethod));
+        Oop rOop = llvmir_delimcc_follow_fwd(*(Oop *)(fp + FoxIFReceiver));
+        Oop sOop = llvmir_delimcc_follow_fwd(*(Oop *)(fp + rcvrOff));
+        oopsDst[idx++] = mOop;
+        oopsDst[idx++] = rOop;
+        oopsDst[idx++] = sOop;
+        if (oopsInOld && !sawYoungVal) {
+            if ((OOP_IS_PTR(mOop) && (usqInt)mOop >= GIV(memoryMap)->newSpaceStart && (usqInt)mOop < GIV(memoryMap)->newSpaceEnd)
+                || (OOP_IS_PTR(rOop) && (usqInt)rOop >= GIV(memoryMap)->newSpaceStart && (usqInt)rOop < GIV(memoryMap)->newSpaceEnd)
+                || (OOP_IS_PTR(sOop) && (usqInt)sOop >= GIV(memoryMap)->newSpaceStart && (usqInt)sOop < GIV(memoryMap)->newSpaceEnd)) {
+                sawYoungVal = 1;
+            }
+        }
+        for (uint32_t j = 0U; j < numArgs; j++) {
+            Oop aOop = llvmir_delimcc_follow_fwd(*(Oop *)(fp + 16 + (int64_t)(numArgs - 1U - j) * 8));
+            oopsDst[idx++] = aOop;
+            if (oopsInOld && !sawYoungVal && OOP_IS_PTR(aOop)
+                && (usqInt)aOop >= GIV(memoryMap)->newSpaceStart && (usqInt)aOop < GIV(memoryMap)->newSpaceEnd) {
+                sawYoungVal = 1;
+            }
+        }
+        for (uint32_t j = 0U; j < numBelow; j++) {
+            Oop bOop = llvmir_delimcc_follow_fwd(*(Oop *)(fp - 40 - (int64_t)j * 8));
+            oopsDst[idx++] = bOop;
+            if (oopsInOld && !sawYoungVal && OOP_IS_PTR(bOop)
+                && (usqInt)bOop >= GIV(memoryMap)->newSpaceStart && (usqInt)bOop < GIV(memoryMap)->newSpaceEnd) {
+                sawYoungVal = 1;
+            }
+        }
+    }
+    if (oopsInOld && sawYoungVal) {
+        if ((((uint64_t)*(const uint64_t *)(uintptr_t)oopsOop >> rememberedBitShift()) & 1ULL) == 0ULL) {
+            if ((usqInt)oopsOop >= 0x20000000000ULL) {
+                remember(getFromPermToNewSpaceRememberedSet(), (sqInt)oopsOop);
+            } else {
+                remember(GIV(fromOldSpaceRememberedSet), (sqInt)oopsOop);
+            }
+        }
+    }
+}
+
+static int
+llvmir_delimcc_validate_raw_template(Oop oopsOop, Oop metaOop, uint32_t *out_nframes)
+{
+    if (oopsOop == 0 || !OOP_IS_PTR(oopsOop) || !isArray((sqInt)oopsOop)) return 0;
+    if (metaOop == 0 || !OOP_IS_PTR(metaOop) || !isBytes((sqInt)metaOop)) return 0;
+    size_t metaLen = (size_t)byteSizeOf((sqInt)metaOop);
+    if (metaLen == 0U || (metaLen & 15U) != 0U) return 0;
+    uint32_t nframes = (uint32_t)(metaLen >> 4);
+    if (nframes == 0U || nframes > LLVMIR_DELIMCC_MAX_RAW_FRAMES) return 0;
+
+    uint32_t totalSlots = (uint32_t)numSlotsOf((sqInt)oopsOop);
+    const Oop *oopsSrc = (const Oop *)((const char *)(uintptr_t)oopsOop + SPUR_BASE_HEADER_SIZE);
+    const uint32_t *metaSrc = (const uint32_t *)((const char *)(uintptr_t)metaOop + SPUR_BASE_HEADER_SIZE);
+    uint32_t idx = 0U;
+    for (uint32_t k = 0U; k < nframes; k++) {
+        uint32_t flags32  = metaSrc[k * 4U + 0U];
+        uint32_t numArgs  = metaSrc[k * 4U + 1U];
+        uint32_t numBelow = metaSrc[k * 4U + 2U];
+        uint32_t ipOffset = metaSrc[k * 4U + 3U];
+        if ((flags32 & 1U) != 1U || (flags32 & 0x00FF0000U) != 0U) return 0;
+        if (((flags32 >> 8) & 0xFFU) != numArgs || numArgs > 15U || numBelow > 64U) return 0;
+        if (ipOffset < 15U || ipOffset >= 65536U) return 0;
+        uint32_t need = 3U + numArgs + numBelow;
+        if (idx + need > totalSlots) return 0;
+        Oop mOop = llvmir_delimcc_follow_fwd(oopsSrc[idx]);
+        if (mOop == 0 || !OOP_IS_PTR(mOop)) return 0;
+        uint32_t mfmt = ((*(const uint32_t *)(uintptr_t)mOop) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+        if (mfmt < 24U || mfmt > 31U) return 0;
+        g_delimcc_raw_oop_offs[k] = idx;
+        idx += need;
+    }
+    if (idx != totalSlots) return 0;
+    *out_nframes = nframes;
+    return 1;
+}
+
+static void
+llvmir_delimcc_unpack_raw_slice_onto(Oop oopsOop, Oop metaOop, uint32_t nframes,
+                                     Oop baseCallerCtx, Oop retVal)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    const Oop *oopsSrc = (const Oop *)((const char *)(uintptr_t)oopsOop + SPUR_BASE_HEADER_SIZE);
+    const uint32_t *metaSrc = (const uint32_t *)((const char *)(uintptr_t)metaOop + SPUR_BASE_HEADER_SIZE);
+
+    StackPage *curUnpackPage = newStackPage();
+    markStackPageMostRecentlyUsed(curUnpackPage);
+    *(Oop *)(curUnpackPage->baseAddress)     = baseCallerCtx;
+    *(Oop *)(curUnpackPage->baseAddress - 8) = (Oop)GIV(nilObj);
+    char *curSP = curUnpackPage->baseAddress - 8;
+    char *curFP = NULL;
+    char *prevResumeIP = NULL;
+    Oop topMethodOop = 0;
+
+    for (int32_t k = (int32_t)nframes - 1; k >= 0; k--) {
+        uint32_t uk       = (uint32_t)k;
+        uint32_t flags32  = metaSrc[uk * 4U + 0U];
+        uint32_t numArgs  = metaSrc[uk * 4U + 1U];
+        uint32_t numBelow = metaSrc[uk * 4U + 2U];
+        uint32_t ipOffset = metaSrc[uk * 4U + 3U];
+        uint32_t oopIdx   = g_delimcc_raw_oop_offs[uk];
+
+        ptrdiff_t frameBytes = (ptrdiff_t)(8U + numArgs + numBelow) * 8;
+        if (curFP != NULL && (curSP - frameBytes) < (curUnpackPage->realStackLimit + 64)) {
+            curSP -= 8;
+            *(char **)curSP = prevResumeIP;
+            curUnpackPage->headFP = curFP;
+            curUnpackPage->headSP = curSP;
+            Oop joinCtx = (Oop)marryFrameSP(curFP, curSP + 8);
+            StackPage *nextPage = newStackPage();
+            markStackPageMostRecentlyUsed(nextPage);
+            *(Oop *)(nextPage->baseAddress)     = joinCtx;
+            *(Oop *)(nextPage->baseAddress - 8) = (Oop)GIV(nilObj);
+            curUnpackPage = nextPage;
+            curSP = nextPage->baseAddress - 8;
+            curFP = NULL;
+        }
+
+        Oop methodOop   = llvmir_delimcc_follow_fwd(oopsSrc[oopIdx + 0U]);
+        Oop receiverOop = llvmir_delimcc_follow_fwd(oopsSrc[oopIdx + 1U]);
+        Oop stackedOop  = llvmir_delimcc_follow_fwd(oopsSrc[oopIdx + 2U]);
+
+        curSP -= 8;
+        *(Oop *)curSP = stackedOop;
+        for (uint32_t j = 0U; j < numArgs; j++) {
+            curSP -= 8;
+            *(Oop *)curSP = llvmir_delimcc_follow_fwd(oopsSrc[oopIdx + 3U + j]);
+        }
+        curSP -= 8;
+        if (curFP == NULL) {
+            *(Oop *)curSP = (Oop)GIV(nilObj);
+        } else {
+            *(char **)curSP = prevResumeIP;
+        }
+        curSP -= 8;
+        *(char **)curSP = curFP;
+        char *newFP = curSP;
+        if (curFP == NULL) {
+            curUnpackPage->baseFP = newFP;
+        }
+        curSP -= 8;
+        *(Oop *)curSP = methodOop;
+        curSP -= 8;
+        *(Oop *)curSP = (Oop)GIV(nilObj);
+        curSP -= 8;
+        *(uint64_t *)curSP = (uint64_t)flags32;
+        curSP -= 8;
+        *(Oop *)curSP = receiverOop;
+        for (uint32_t j = 0U; j < numBelow; j++) {
+            curSP -= 8;
+            *(Oop *)curSP = llvmir_delimcc_follow_fwd(oopsSrc[oopIdx + 3U + numArgs + j]);
+        }
+
+        curFP = newFP;
+        prevResumeIP = (char *)(uintptr_t)methodOop + ipOffset;
+        if (k == 0) {
+            topMethodOop = methodOop;
+        }
+    }
+
+    curSP -= 8;
+    *(Oop *)curSP = retVal;
+    curUnpackPage->headFP = curFP;
+    curUnpackPage->headSP = curSP;
+
+    GIV(stackPage) = curUnpackPage;
+    if (GIV(stackLimit) != (char *)(usqInt)-1) {
+        GIV(stackLimit) = curUnpackPage->stackLimit;
+    }
+    markStackPageMostRecentlyUsed(curUnpackPage);
+    GIV(framePointer)       = curFP;
+    GIV(stackPointer)       = curSP;
+    GIV(instructionPointer) = prevResumeIP;
+    GIV(method)             = (usqInt)topMethodOop;
 }
 
 static inline Oop
@@ -6067,6 +6772,67 @@ llvmir_delimcc_ensure_married(char *fp)
     return (Oop)marryFrameSP(fp, fp + FoxIFReceiver);
 }
 
+static inline int
+llvmir_delimcc_page_has_married_frame(StackPage *pg)
+{
+    for (char *f = pg->headFP; f != NULL; f = *(char **)(f + FoxSavedFP)) {
+        if (byteAt((sqInt)(f + FoxIFrameFlags) + 2) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void
+llvmir_delimcc_retire_abandoned_page(StackPage *pg)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (pg->baseFP == NULL) return;
+    if (llvmir_delimcc_page_has_married_frame(pg)) {
+        *(Oop *)(pg->baseAddress) = (Oop)GIV(nilObj);
+        divorceFramesIn(pg);
+    } else {
+        freeStackPage(pg);
+    }
+}
+
+/* Walk a detached married StackPage slice chain from topCtx down to terminal nilObj.
+ * Returns number of live StackPages (>= 1) on success, or 0 if any page was divorced,
+ * active, cyclic, or does not terminate at nilObj. */
+static int
+llvmir_delimcc_collect_slice_pages(Oop topCtx, StackPage *curPage,
+                                   StackPage **out_pages, int max_pages)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!llvmir_delimcc_is_married_ctx(topCtx)) return 0;
+    char *topFP = (char *)(uintptr_t)((*(const Oop *)((const char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+    StackPage *pg = stackPageFor(topFP);
+    if (!pg || pg == curPage || pg->baseFP == NULL || pg->headFP != topFP) {
+        return 0;
+    }
+    int n = 0;
+    out_pages[n++] = pg;
+    while (1) {
+        Oop baseCaller = *(Oop *)(pg->baseAddress);
+        if (baseCaller == (Oop)GIV(nilObj)) {
+            return n;
+        }
+        if (n >= max_pages || !llvmir_delimcc_is_married_ctx(baseCaller)) {
+            return 0;
+        }
+        char *nextFP = (char *)(uintptr_t)((*(const Oop *)((const char *)(uintptr_t)baseCaller + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+        StackPage *nextPg = stackPageFor(nextFP);
+        if (!nextPg || nextPg == curPage || nextPg->baseFP == NULL || nextPg->headFP != nextFP) {
+            return 0;
+        }
+        for (int i = 0; i < n; i++) {
+            if (out_pages[i] == nextPg) return 0;
+        }
+        out_pages[n++] = nextPg;
+        pg = nextPg;
+    }
+}
+
 static void
 llvmir_delimcc_prim_capture_slice(void)
 {
@@ -6076,7 +6842,9 @@ llvmir_delimcc_prim_capture_slice(void)
         return;
     }
     StackPage *curPage = GIV(stackPage);
-    if (!curPage || curPage != mostRecentlyUsedPage()) {
+    if (!curPage || curPage != mostRecentlyUsedPage()
+        || !llvmir_delimcc_is_direct_prim_call()
+        || !llvmir_delimcc_eden_has_headroom(16U * 512U)) {
         GIV(primFailCode) = PrimErrGenericFailure;
         return;
     }
@@ -6086,11 +6854,11 @@ llvmir_delimcc_prim_capture_slice(void)
     curPage->headFP = cutFP;
     curPage->headSP = sp;
 
-    Oop outPairOop     = *(Oop *)sp;
-    Oop incDelimOop    = *(Oop *)(sp + 8);
-    Oop delimitMethOop = *(Oop *)(sp + 16);
-    Oop promptOop      = *(Oop *)(sp + 24);
-    Oop aContextOop    = *(Oop *)(sp + 32);
+    Oop outPairOop     = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop incDelimOop    = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
+    Oop delimitMethOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+    Oop promptOop      = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 24));
+    Oop aContextOop    = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 32));
     int includeDelim;
     if (incDelimOop == (Oop)GIV(trueObj)) {
         includeDelim = 1;
@@ -6116,124 +6884,227 @@ llvmir_delimcc_prim_capture_slice(void)
         return;
     }
 
-    /* Scan raw native StackPage frames from aFP's caller down to delimiter (zero Context marriages!) */
-    char *cur = *(char **)(aFP + FoxSavedFP);
-    char *prev = NULL;
-    char *delimFP = NULL;
-    char *aboveFP = NULL;
-    int depth = 0;
-    while (cur != NULL) {
-        if (*(Oop *)(cur + FoxIFReceiver) == promptOop
-            && *(Oop *)(cur + FoxMethod) == delimitMethOop) {
-            delimFP = cur;
-            aboveFP = prev;
+    /* Walk raw frames across StackPages from aFP's caller down to delimiter */
+    StackPage *visitedPages[LLVMIR_DELIMCC_MAX_PAGES];
+    int numVisited = 0;
+    visitedPages[numVisited++] = curPage;
+
+    StackPage *walkPage  = curPage;
+    char *cur            = *(char **)(aFP + FoxSavedFP);
+    char *prev           = NULL;
+    StackPage *prevPage  = NULL;
+    char *delimFP        = NULL;
+    StackPage *delimPage = NULL;
+    char *aboveFP        = NULL;
+    StackPage *abovePage = NULL;
+    int depth            = 0;
+
+    while (1) {
+        if (cur == NULL) {
+            Oop baseCaller = *(Oop *)(walkPage->baseAddress);
+            if (baseCaller == (Oop)GIV(nilObj)) {
+                GIV(primFailCode) = PrimErrNotFound;
+                return;
+            }
+            if (!llvmir_delimcc_is_married_ctx(baseCaller) || numVisited >= LLVMIR_DELIMCC_MAX_PAGES) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            char *nextFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)baseCaller + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+            StackPage *nextPage = stackPageFor(nextFP);
+            if (!nextPage || nextPage->baseFP == NULL || nextPage->headFP != nextFP) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            for (int i = 0; i < numVisited; i++) {
+                if (visitedPages[i] == nextPage) {
+                    GIV(primFailCode) = PrimErrGenericFailure;
+                    return;
+                }
+            }
+            visitedPages[numVisited++] = nextPage;
+            walkPage = nextPage;
+            cur = nextFP;
+        }
+        if (llvmir_delimcc_is_delimiter_frame(*(Oop *)(cur + FoxIFReceiver),
+                                              *(Oop *)(cur + FoxMethod),
+                                              promptOop, delimitMethOop)) {
+            delimFP   = cur;
+            delimPage = walkPage;
+            aboveFP   = prev;
+            abovePage = prevPage;
             break;
         }
-        /* Conservatively decline if any intermediate frame is an unwind/exception handler */
         if (llvmir_delimcc_method_is_unwind_or_handler(*(Oop *)(cur + FoxMethod))) {
             GIV(primFailCode) = PrimErrGenericFailure;
             return;
         }
         prev = cur;
+        prevPage = walkPage;
         cur = *(char **)(cur + FoxSavedFP);
         depth++;
-        if (depth > 512) {
+        if (depth > LLVMIR_DELIMCC_MAX_SLICE_FRMS) {
             GIV(primFailCode) = PrimErrGenericFailure;
             return;
         }
     }
-    if (delimFP == NULL) {
-        GIV(primFailCode) = PrimErrNotFound;
-        return;
-    }
-    char *delimCallerFP = *(char **)(delimFP + FoxSavedFP);
-    if (delimCallerFP == NULL) {
-        /* Delimiter is base frame of curPage; fall back to general Smalltalk path */
-        GIV(primFailCode) = PrimErrGenericFailure;
-        return;
-    }
+
     if (!includeDelim && aboveFP == NULL) {
-        /* Empty continuation; let Smalltalk path handle cleanly */
+        /* Empty continuation; let Smalltalk path return PartialContinuation with empty template */
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    if (numVisited + 4 > (int)GIV(numStackPages)) {
         GIV(primFailCode) = PrimErrGenericFailure;
         return;
     }
 
-    /* Marry ONLY delimCallerFP (1 Context!) before Split 1 */
-    Oop delimCallerCtx = llvmir_delimcc_ensure_married(delimCallerFP);
-
-    /* Split 1: move [delimFP .. cutFP] onto fresh slicePage; curPage ends cleanly at delimCallerFP */
-    StackPage *slicePage = newStackPage();
-    if (!slicePage) {
-        GIV(primFailCode) = PrimErrNoMemory;
-        return;
-    }
-    moveFramesInthroughtoPage(curPage, delimFP, slicePage);
-    markStackPageMostRecentlyUsed(slicePage);
-
-    if (!includeDelim) {
-        /* Find the frame immediately above slicePage->baseFP (which is delimFP on slicePage) */
-        char *f = slicePage->headFP;
-        char *aboveOnSlice = NULL;
-        while (f != NULL && f != slicePage->baseFP) {
-            char *nextF = *(char **)(f + FoxSavedFP);
-            if (nextF == slicePage->baseFP) {
-                aboveOnSlice = f;
-                break;
-            }
-            f = nextF;
-        }
-        if (aboveOnSlice == NULL) {
-            divorceFramesIn(slicePage);
+    char *delimCallerFP = *(char **)(delimFP + FoxSavedFP);
+    Oop delimCallerCtx = 0;
+    if (delimCallerFP == NULL) {
+        Oop baseCtx = *(Oop *)(delimPage->baseAddress);
+        if (baseCtx == (Oop)GIV(nilObj) || !llvmir_delimcc_is_ctx_oop(baseCtx)) {
             GIV(primFailCode) = PrimErrGenericFailure;
             return;
         }
-        StackPage *slicePage2 = newStackPage();
-        if (!slicePage2) {
-            divorceFramesIn(slicePage);
-            GIV(primFailCode) = PrimErrNoMemory;
-            return;
-        }
-        moveFramesInthroughtoPage(slicePage, aboveOnSlice, slicePage2);
-        if (slicePage->baseFP != NULL && byteAt((sqInt)(slicePage->baseFP + FoxIFrameFlags) + 2) != 0) {
-            divorceFramesIn(slicePage);
-        } else {
-            freeStackPage(slicePage);
-        }
-        slicePage = slicePage2;
-        markStackPageMostRecentlyUsed(slicePage);
+        delimCallerCtx = baseCtx;
     }
 
-    /* Split 2: move [aFP .. cutFP] from slicePage onto activePage!
-     * aContextOop's SenderIndex was updated automatically by moveFramesInthroughtoPage. */
+    /* Protect ALL visited pages of the slice from LRU eviction during newStackPage()! */
+    for (int i = numVisited - 1; i >= 0; i--) {
+        markStackPageMostRecentlyUsed(visitedPages[i]);
+    }
+
+    if (delimPage == curPage) {
+        /* === Single-Page Path (including delimFP == curPage->baseFP boundary!) === */
+        StackPage *slicePage = NULL;
+        if (delimCallerFP != NULL) {
+            delimCallerCtx = llvmir_delimcc_ensure_married(delimCallerFP);
+            slicePage = newStackPage();
+            moveFramesInthroughtoPage(curPage, delimFP, slicePage);
+            markStackPageMostRecentlyUsed(slicePage);
+            if (!includeDelim) {
+                char *f = slicePage->headFP;
+                char *aboveOnSlice = NULL;
+                while (f != NULL && f != slicePage->baseFP) {
+                    char *nextF = *(char **)(f + FoxSavedFP);
+                    if (nextF == slicePage->baseFP) {
+                        aboveOnSlice = f;
+                        break;
+                    }
+                    f = nextF;
+                }
+                StackPage *slicePage2 = newStackPage();
+                moveFramesInthroughtoPage(slicePage, aboveOnSlice, slicePage2);
+                llvmir_delimcc_retire_abandoned_page(slicePage);
+                slicePage = slicePage2;
+                markStackPageMostRecentlyUsed(slicePage);
+            }
+        } else {
+            /* delimFP == curPage->baseFP */
+            if (includeDelim) {
+                slicePage = curPage;
+            } else {
+                llvmir_delimcc_ensure_married(curPage->baseFP);
+                slicePage = newStackPage();
+                moveFramesInthroughtoPage(curPage, aboveFP, slicePage);
+                markStackPageMostRecentlyUsed(slicePage);
+                llvmir_delimcc_retire_abandoned_page(curPage);
+            }
+        }
+
+        char *aFPNow = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)aContextOop + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+        char *sliceTopFP = *(char **)(aFPNow + FoxSavedFP);
+        Oop sliceTopCtx = llvmir_delimcc_ensure_married(sliceTopFP);
+        Oop sliceBottomCtx = llvmir_delimcc_ensure_married(slicePage->baseFP);
+
+        StackPage *activePage = newStackPage();
+        moveFramesInthroughtoPage(slicePage, aFPNow, activePage);
+        *(Oop *)(activePage->baseAddress) = delimCallerCtx;
+        *(Oop *)(slicePage->baseAddress)  = (Oop)GIV(nilObj);
+
+        storePointerofObjectwithValue(0, (sqInt)outPairOop, (sqInt)sliceTopCtx);
+        storePointerofObjectwithValue(1, (sqInt)outPairOop, (sqInt)sliceBottomCtx);
+
+        GIV(stackPage) = activePage;
+        if (GIV(stackLimit) != (char *)(usqInt)-1) {
+            GIV(stackLimit) = activePage->stackLimit;
+        }
+        markStackPageMostRecentlyUsed(activePage);
+        GIV(framePointer) = activePage->headFP;
+        char *nsp = activePage->headSP + (5 * 8);
+        *(Oop *)nsp = outPairOop;
+        GIV(stackPointer) = nsp;
+        return;
+    }
+
+    /* === Multi-Page O(1) Page-Chain Relinking Path (delimPage != curPage) === */
+    if (delimCallerFP != NULL) {
+        delimCallerCtx = llvmir_delimcc_ensure_married(delimCallerFP);
+    }
+
+    Oop sliceBottomCtx = 0;
+    if (includeDelim) {
+        StackPage *bottomSlicePage = NULL;
+        if (delimCallerFP == NULL) {
+            bottomSlicePage = delimPage;
+        } else {
+            bottomSlicePage = newStackPage();
+            moveFramesInthroughtoPage(delimPage, delimFP, bottomSlicePage);
+            markStackPageMostRecentlyUsed(bottomSlicePage);
+        }
+        *(Oop *)(bottomSlicePage->baseAddress) = (Oop)GIV(nilObj);
+        sliceBottomCtx = llvmir_delimcc_ensure_married(bottomSlicePage->baseFP);
+    } else {
+        /* control0: / withSubCont: (exclude delimFP) */
+        if (abovePage != delimPage) {
+            /* delimFP == delimPage->headFP and aboveFP == abovePage->baseFP */
+            *(Oop *)(abovePage->baseAddress) = (Oop)GIV(nilObj);
+            sliceBottomCtx = llvmir_delimcc_ensure_married(abovePage->baseFP);
+            if (delimCallerFP == NULL) {
+                llvmir_delimcc_retire_abandoned_page(delimPage);
+            } else {
+                StackPage *tmpPage = newStackPage();
+                moveFramesInthroughtoPage(delimPage, delimFP, tmpPage);
+                llvmir_delimcc_retire_abandoned_page(tmpPage);
+            }
+        } else {
+            /* aboveFP is strictly above delimFP on delimPage */
+            llvmir_delimcc_ensure_married(delimFP);
+            StackPage *bottomSlicePage = newStackPage();
+            moveFramesInthroughtoPage(delimPage, aboveFP, bottomSlicePage);
+            markStackPageMostRecentlyUsed(bottomSlicePage);
+            if (delimCallerFP == NULL) {
+                llvmir_delimcc_retire_abandoned_page(delimPage);
+            } else {
+                StackPage *tmpPage = newStackPage();
+                moveFramesInthroughtoPage(delimPage, delimFP, tmpPage);
+                llvmir_delimcc_retire_abandoned_page(tmpPage);
+            }
+            *(Oop *)(bottomSlicePage->baseAddress) = (Oop)GIV(nilObj);
+            sliceBottomCtx = llvmir_delimcc_ensure_married(bottomSlicePage->baseFP);
+        }
+    }
+
     char *aFPNow = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)aContextOop + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
     char *sliceTopFP = *(char **)(aFPNow + FoxSavedFP);
+    Oop sliceTopCtx = 0;
+    StackPage *activePage = NULL;
     if (sliceTopFP == NULL) {
-        divorceFramesIn(slicePage);
-        GIV(primFailCode) = PrimErrGenericFailure;
-        return;
+        /* [aFPNow .. cutFP] occupies ALL of curPage! */
+        sliceTopCtx = *(Oop *)(curPage->baseAddress);
+        activePage = curPage;
+        *(Oop *)(activePage->baseAddress) = delimCallerCtx;
+    } else {
+        sliceTopCtx = llvmir_delimcc_ensure_married(sliceTopFP);
+        activePage = newStackPage();
+        moveFramesInthroughtoPage(curPage, aFPNow, activePage);
+        *(Oop *)(activePage->baseAddress) = delimCallerCtx;
     }
-    Oop sliceTopCtx = llvmir_delimcc_ensure_married(sliceTopFP);
-    Oop sliceBottomCtx = llvmir_delimcc_ensure_married(slicePage->baseFP);
 
-    StackPage *activePage = newStackPage();
-    if (!activePage) {
-        divorceFramesIn(slicePage);
-        GIV(primFailCode) = PrimErrNoMemory;
-        return;
-    }
-    moveFramesInthroughtoPage(slicePage, aFPNow, activePage);
-
-    /* Rewire base caller contexts in O(1):
-     * - activePage returns directly to delimCallerCtx
-     * - slicePage terminates at nilObj (delimited!) */
-    *(Oop *)(activePage->baseAddress) = delimCallerCtx;
-    *(Oop *)(slicePage->baseAddress)  = (Oop)GIV(nilObj);
-
-    /* Store { sliceTopCtx. sliceBottomCtx } into caller-provided pair array (zero GC) */
     storePointerofObjectwithValue(0, (sqInt)outPairOop, (sqInt)sliceTopCtx);
     storePointerofObjectwithValue(1, (sqInt)outPairOop, (sqInt)sliceBottomCtx);
 
-    /* Activate activePage and return outPairOop */
     GIV(stackPage) = activePage;
     if (GIV(stackLimit) != (char *)(usqInt)-1) {
         GIV(stackLimit) = activePage->stackLimit;
@@ -6254,36 +7125,54 @@ llvmir_delimcc_prim_resume_one_shot(void)
         return;
     }
     StackPage *curPage = GIV(stackPage);
-    if (!curPage) {
+    if (!curPage
+        || !llvmir_delimcc_is_direct_prim_call()
+        || !llvmir_delimcc_eden_has_headroom(4U * 512U)) {
         GIV(primFailCode) = PrimErrGenericFailure;
         return;
     }
     curPage->headFP = GIV(framePointer);
     curPage->headSP = GIV(stackPointer);
     char *sp = GIV(stackPointer);
-    Oop retVal = *(Oop *)sp;
-    Oop topCtx = *(Oop *)(sp + 8);
+    Oop retVal = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop topCtx = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
     if (!llvmir_delimcc_is_married_ctx(topCtx)) {
         GIV(primFailCode) = PrimErrBadArgument;
         return;
     }
 
-    char *sliceFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
-    StackPage *slicePage = stackPageFor(sliceFP);
-    if (!slicePage || slicePage == curPage || slicePage->baseFP == NULL
-        || slicePage->headFP != sliceFP
-        || *(Oop *)(slicePage->baseAddress) != (Oop)GIV(nilObj)) {
+    StackPage *slicePages[LLVMIR_DELIMCC_MAX_PAGES];
+    int numSlicePages = llvmir_delimcc_collect_slice_pages(topCtx, curPage, slicePages, LLVMIR_DELIMCC_MAX_PAGES);
+    if (numSlicePages <= 0 || numSlicePages + 2 > (int)GIV(numStackPages)) {
         GIV(primFailCode) = PrimErrGenericFailure;
         return;
     }
+    StackPage *topSlicePage    = slicePages[0];
+    StackPage *bottomSlicePage = slicePages[numSlicePages - 1];
+
+    Oop rcvrOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+    if (rcvrOop != 0 && OOP_IS_PTR(rcvrOop)
+        && (((*(const uint32_t *)(uintptr_t)rcvrOop) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK) == 1U
+        && numSlotsOf((sqInt)rcvrOop) >= 6) {
+        Oop rBot = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(4, (sqInt)rcvrOop));
+        if (rBot != (Oop)GIV(nilObj)) {
+            if (byteAt((sqInt)(bottomSlicePage->baseFP + FoxIFrameFlags) + 2) == 0
+                || llvmir_delimcc_follow_fwd(*(Oop *)(bottomSlicePage->baseFP + FoxThisContext)) != rBot) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+        }
+    }
 
     char *voFP = GIV(framePointer);
-    /* Decline if valueOnce:'s own frame was married (e.g., being stepped in debugger)
-     * or is a block activation rather than a normal method frame. */
     if (byteAt((sqInt)(voFP + FoxIFrameFlags) + 2) != 0
         || byteAt((sqInt)(voFP + FoxIFrameFlags) + 3) != 0) {
         GIV(primFailCode) = PrimErrGenericFailure;
         return;
+    }
+
+    for (int i = numSlicePages - 1; i >= 0; i--) {
+        markStackPageMostRecentlyUsed(slicePages[i]);
     }
 
     char *voCallerFP = *(char **)(voFP + FoxSavedFP);
@@ -6298,29 +7187,26 @@ llvmir_delimcc_prim_resume_one_shot(void)
         curPage->headFP = voCallerFP;
         curPage->headSP = voFP + voRcvrOff;
         *(char **)(curPage->headSP) = voRetIP;
-        /* marryFrameSP expects SP pointing at the hottest oop on the frame's stack,
-         * NOT at the saved return IP slot (same as StackInterpreter>>divorceFramesIn:). */
         voCallerCtx = (byteAt((sqInt)(voCallerFP + FoxIFrameFlags) + 2) != 0)
             ? *(Oop *)(voCallerFP + FoxThisContext)
             : (Oop)marryFrameSP(voCallerFP, curPage->headSP + 8);
+        markStackPageMostRecentlyUsed(curPage);
     }
 
-    /* Stitch slicePage's base caller context directly to valueOnce:'s sender in O(1)! */
-    *(Oop *)(slicePage->baseAddress) = voCallerCtx;
+    *(Oop *)(bottomSlicePage->baseAddress) = voCallerCtx;
 
-    /* Switch active StackPage to slicePage and deliver retVal into the capture send slot */
-    GIV(stackPage) = slicePage;
+    GIV(stackPage) = topSlicePage;
     if (GIV(stackLimit) != (char *)(usqInt)-1) {
-        GIV(stackLimit) = slicePage->stackLimit;
+        GIV(stackLimit) = topSlicePage->stackLimit;
     }
-    markStackPageMostRecentlyUsed(slicePage);
+    markStackPageMostRecentlyUsed(topSlicePage);
 
-    char *savedIP = *(char **)(slicePage->headSP);
-    *(Oop *)(slicePage->headSP) = retVal;
-    GIV(framePointer)       = slicePage->headFP;
-    GIV(stackPointer)       = slicePage->headSP;
+    char *savedIP = *(char **)(topSlicePage->headSP);
+    *(Oop *)(topSlicePage->headSP) = retVal;
+    GIV(framePointer)       = topSlicePage->headFP;
+    GIV(stackPointer)       = topSlicePage->headSP;
     GIV(instructionPointer) = savedIP;
-    GIV(method)             = (usqInt)(*(Oop *)(slicePage->headFP + FoxMethod));
+    GIV(method)             = (usqInt)(*(Oop *)(topSlicePage->headFP + FoxMethod));
 }
 
 static void
@@ -6336,14 +7222,29 @@ llvmir_delimcc_prim_divorce_slice(void)
         GIV(stackPage)->headSP = GIV(stackPointer);
     }
     char *sp = GIV(stackPointer);
-    Oop topCtx = *(Oop *)sp;
+    Oop curCtx = llvmir_delimcc_follow_fwd(*(Oop *)sp);
     int didDivorce = 0;
-    if (llvmir_delimcc_is_married_ctx(topCtx)) {
-        char *sliceFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
-        StackPage *slicePage = stackPageFor(sliceFP);
-        if (slicePage && slicePage != GIV(stackPage) && slicePage->baseFP != NULL) {
-            divorceFramesIn(slicePage);
+    int guard = 0;
+    while (curCtx != 0 && OOP_IS_PTR(curCtx) && curCtx != (Oop)GIV(nilObj) && guard++ < 8192) {
+        curCtx = llvmir_delimcc_follow_fwd(curCtx);
+        if (!llvmir_delimcc_is_ctx_oop(curCtx)) {
+            break;
+        }
+        if (llvmir_delimcc_is_married_ctx(curCtx)) {
+            if (!llvmir_delimcc_eden_has_headroom(96U * 512U)) {
+                break;
+            }
+            char *fp = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)curCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+            StackPage *pg = stackPageFor(fp);
+            if (!pg || pg == GIV(stackPage) || pg->baseFP == NULL) {
+                break;
+            }
+            Oop nextBase = *(Oop *)(pg->baseAddress);
+            divorceFramesIn(pg);
             didDivorce = 1;
+            curCtx = nextBase;
+        } else {
+            curCtx = *(Oop *)((char *)(uintptr_t)curCtx + SPUR_BASE_HEADER_SIZE);
         }
     }
     char *nsp = sp + 8;
@@ -6364,7 +7265,7 @@ llvmir_delimcc_prim_is_slice_married(void)
         GIV(stackPage)->headSP = GIV(stackPointer);
     }
     char *sp = GIV(stackPointer);
-    Oop topCtx = *(Oop *)sp;
+    Oop topCtx = llvmir_delimcc_follow_fwd(*(Oop *)sp);
     int married = 0;
     if (llvmir_delimcc_is_married_ctx(topCtx)) {
         char *sliceFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)topCtx + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
@@ -6376,6 +7277,1021 @@ llvmir_delimcc_prim_is_slice_married(void)
     char *nsp = sp + 8;
     *(Oop *)nsp = married ? (Oop)GIV(trueObj) : (Oop)GIV(falseObj);
     GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_delimcc_prim_snapshot_and_resume_slice(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 3) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage
+        || !llvmir_delimcc_is_direct_prim_call()
+        || !llvmir_delimcc_eden_has_headroom(8U * 512U)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    char *voFP = GIV(framePointer);
+    char *sp   = GIV(stackPointer);
+    curPage->headFP = voFP;
+    curPage->headSP = sp;
+
+    if (byteAt((sqInt)(voFP + FoxIFrameFlags) + 2) != 0
+        || byteAt((sqInt)(voFP + FoxIFrameFlags) + 3) != 0) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    Oop retVal           = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop templateClassOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
+    Oop topCtx           = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+    Oop rcvrOop          = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 24));
+
+    if (rcvrOop == 0 || !OOP_IS_PTR(rcvrOop) || isObjImmutable((sqInt)rcvrOop)) {
+        GIV(primFailCode) = PrimErrBadReceiver;
+        return;
+    }
+    uint32_t rh = *(const uint32_t *)(uintptr_t)rcvrOop;
+    uint32_t rfmt = (rh >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
+    if (rfmt != 1U || numSlotsOf((sqInt)rcvrOop) < 6) {
+        GIV(primFailCode) = PrimErrBadReceiver;
+        return;
+    }
+    if (templateClassOop == 0 || !OOP_IS_PTR(templateClassOop) || !objCouldBeClassObj((sqInt)templateClassOop)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    Oop clsSpecOop = *(const Oop *)((const char *)(uintptr_t)templateClassOop + 8U + (size_t)InstanceSpecificationIndex * 8U);
+    if (!OOP_IS_SMI(clsSpecOop)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    uint64_t clsFmt = (uint64_t)SMI_VAL(clsSpecOop);
+    uint32_t instFmt = (uint32_t)((clsFmt >> 16) & SPUR_FORMAT_MASK);
+    uint32_t nfixed  = (uint32_t)(clsFmt & 0xFFFFULL);
+    if (instFmt != 1U || nfixed < 2U) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+
+    Oop rFrom = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(0, (sqInt)rcvrOop));
+    Oop rTpl  = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(2, (sqInt)rcvrOop));
+    Oop rOrig = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(3, (sqInt)rcvrOop));
+    Oop rBot  = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(4, (sqInt)rcvrOop));
+    Oop rSpnt = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(5, (sqInt)rcvrOop));
+    if (rFrom != topCtx || rTpl != (Oop)GIV(nilObj) || rOrig != (Oop)GIV(nilObj) || rSpnt != (Oop)GIV(nilObj)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    StackPage *slicePages[LLVMIR_DELIMCC_MAX_PAGES];
+    int numSlicePages = llvmir_delimcc_collect_slice_pages(topCtx, curPage, slicePages, LLVMIR_DELIMCC_MAX_PAGES);
+    if (numSlicePages <= 0 || numSlicePages + 3 > (int)GIV(numStackPages)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    if (rBot != (Oop)GIV(nilObj)) {
+        StackPage *botChkPage = slicePages[numSlicePages - 1];
+        if (byteAt((sqInt)(botChkPage->baseFP + FoxIFrameFlags) + 2) == 0
+            || llvmir_delimcc_follow_fwd(*(Oop *)(botChkPage->baseFP + FoxThisContext)) != rBot) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+    }
+
+    LLVMIRDelimccSliceBounds bounds;
+    memset(&bounds, 0, sizeof(bounds));
+    bounds.numPages    = numSlicePages;
+    bounds.selfContOop = rcvrOop;
+    for (int p = 0; p < numSlicePages; p++) {
+        bounds.pages[p]  = slicePages[p];
+        bounds.lowFP[p]  = slicePages[p]->headFP;
+        bounds.highFP[p] = slicePages[p]->baseFP;
+    }
+
+    uint32_t nframes = 0U;
+    uint32_t totalOops = 0U;
+    for (int p = 0; p < numSlicePages; p++) {
+        StackPage *pg = slicePages[p];
+        char *fp       = pg->headFP;
+        char *resumeIP = *(char **)(pg->headSP);
+        char *hotSP    = pg->headSP + 8;
+        while (fp != NULL) {
+            if (nframes >= LLVMIR_DELIMCC_MAX_RAW_FRAMES) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            char *nextFP = *(char **)(fp + FoxSavedFP);
+            int isBoundary = (fp == pg->headFP) || (nextFP == NULL);
+            if (!llvmir_delimcc_check_and_describe_raw_frame(fp, hotSP, resumeIP,
+                                                             isBoundary, 0, &bounds,
+                                                             &g_delimcc_raw_desc[nframes])) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            totalOops += 3U + g_delimcc_raw_desc[nframes].numArgs + g_delimcc_raw_desc[nframes].numBelow;
+            nframes++;
+            if (nextFP == NULL) break;
+            uint32_t prevNumArgs = (uint32_t)byteAt((sqInt)(fp + FoxIFrameFlags) + 1);
+            int64_t prevRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)prevNumArgs * 8);
+            resumeIP = *(char **)(fp + FoxCallerSavedIP);
+            hotSP    = fp + prevRcvrOff + 8;
+            fp       = nextFP;
+        }
+    }
+    if (nframes == 0U) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    for (int i = numSlicePages - 1; i >= 0; i--) {
+        markStackPageMostRecentlyUsed(slicePages[i]);
+    }
+    markStackPageMostRecentlyUsed(curPage);
+
+    /* Allocate rawTplOop, pairOop, oopsOop, metaOop ONLY AFTER 100% plainness scan succeeded!
+     * Root intermediate allocations via PartialContinuation's template slot (ivar 2) and reload
+     * every Oop across instantiateClassindexableSize calls for strict Spur64 GC safety. */
+    Oop rawTplOop = (Oop)instantiateClassindexableSize((sqInt)templateClassOop, 0);
+    if (!rawTplOop) {
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    rcvrOop = llvmir_delimcc_follow_fwd(*(Oop *)(GIV(stackPointer) + 24));
+    storePointerofObjectwithValue(2, (sqInt)rcvrOop, (sqInt)rawTplOop);
+
+    Oop pairOop = (Oop)instantiateClassindexableSize(splObj(ClassArray), 2);
+    if (!pairOop) {
+        rcvrOop = llvmir_delimcc_follow_fwd(*(Oop *)(GIV(stackPointer) + 24));
+        storePointerofObjectwithValue(2, (sqInt)rcvrOop, GIV(nilObj));
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    rcvrOop   = llvmir_delimcc_follow_fwd(*(Oop *)(GIV(stackPointer) + 24));
+    rawTplOop = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(2, (sqInt)rcvrOop));
+    storePointerofObjectwithValue(0, (sqInt)rawTplOop, (sqInt)pairOop);
+
+    Oop oopsOop = (Oop)instantiateClassindexableSize(splObj(ClassArray), (sqInt)totalOops);
+    if (!oopsOop) {
+        rcvrOop = llvmir_delimcc_follow_fwd(*(Oop *)(GIV(stackPointer) + 24));
+        storePointerofObjectwithValue(2, (sqInt)rcvrOop, GIV(nilObj));
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    rcvrOop   = llvmir_delimcc_follow_fwd(*(Oop *)(GIV(stackPointer) + 24));
+    rawTplOop = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(2, (sqInt)rcvrOop));
+    pairOop   = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(0, (sqInt)rawTplOop));
+    storePointerofObjectwithValue(0, (sqInt)pairOop, (sqInt)oopsOop);
+
+    Oop metaOop = (Oop)instantiateClassindexableSize(splObj(ClassByteArray), (sqInt)(nframes * 16U));
+    if (!metaOop) {
+        rcvrOop = llvmir_delimcc_follow_fwd(*(Oop *)(GIV(stackPointer) + 24));
+        storePointerofObjectwithValue(2, (sqInt)rcvrOop, GIV(nilObj));
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    sp        = GIV(stackPointer);
+    retVal    = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    rcvrOop   = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 24));
+    rawTplOop = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(2, (sqInt)rcvrOop));
+    pairOop   = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(0, (sqInt)rawTplOop));
+    oopsOop   = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(0, (sqInt)pairOop));
+    storePointerofObjectwithValue(1, (sqInt)pairOop, (sqInt)metaOop);
+
+    llvmir_delimcc_pack_raw_frames(nframes, oopsOop, metaOop);
+
+    storePointerofObjectwithValue(0, (sqInt)rcvrOop, GIV(nilObj));
+    storePointerofObjectwithValue(4, (sqInt)rcvrOop, GIV(nilObj));
+
+    /* Now resume slicePages[0] directly for Shot 1 (zero extra unpack on Shot 1!) */
+    StackPage *topSlicePage    = slicePages[0];
+    StackPage *bottomSlicePage = slicePages[numSlicePages - 1];
+
+    char *voCallerFP = *(char **)(voFP + FoxSavedFP);
+    Oop voCallerCtx;
+    if (voCallerFP == NULL) {
+        voCallerCtx = *(Oop *)(curPage->baseAddress);
+        freeStackPage(curPage);
+    } else {
+        uint32_t voNumArgs = (uint32_t)byteAt((sqInt)(voFP + FoxIFrameFlags) + 1);
+        int64_t voRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)voNumArgs * 8);
+        char *voRetIP = *(char **)(voFP + FoxCallerSavedIP);
+        curPage->headFP = voCallerFP;
+        curPage->headSP = voFP + voRcvrOff;
+        *(char **)(curPage->headSP) = voRetIP;
+        voCallerCtx = (byteAt((sqInt)(voCallerFP + FoxIFrameFlags) + 2) != 0)
+            ? *(Oop *)(voCallerFP + FoxThisContext)
+            : (Oop)marryFrameSP(voCallerFP, curPage->headSP + 8);
+        markStackPageMostRecentlyUsed(curPage);
+    }
+
+    *(Oop *)(bottomSlicePage->baseAddress) = voCallerCtx;
+
+    GIV(stackPage) = topSlicePage;
+    if (GIV(stackLimit) != (char *)(usqInt)-1) {
+        GIV(stackLimit) = topSlicePage->stackLimit;
+    }
+    markStackPageMostRecentlyUsed(topSlicePage);
+
+    char *savedIP = *(char **)(topSlicePage->headSP);
+    *(Oop *)(topSlicePage->headSP) = retVal;
+    GIV(framePointer)       = topSlicePage->headFP;
+    GIV(stackPointer)       = topSlicePage->headSP;
+    GIV(instructionPointer) = savedIP;
+    GIV(method)             = (usqInt)(*(Oop *)(topSlicePage->headFP + FoxMethod));
+}
+
+static void
+llvmir_delimcc_prim_resume_raw_slice(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 3) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage
+        || !llvmir_delimcc_is_direct_prim_call()
+        || !llvmir_delimcc_eden_has_headroom(64U * 512U)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    char *voFP = GIV(framePointer);
+    char *sp   = GIV(stackPointer);
+    curPage->headFP = voFP;
+    curPage->headSP = sp;
+
+    if (byteAt((sqInt)(voFP + FoxIFrameFlags) + 2) != 0
+        || byteAt((sqInt)(voFP + FoxIFrameFlags) + 3) != 0) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    Oop retVal  = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop metaOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
+    Oop oopsOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+    uint32_t nframes = 0U;
+    if (!llvmir_delimcc_validate_raw_template(oopsOop, metaOop, &nframes)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if ((int)(nframes / 36U) + 4 > (int)GIV(numStackPages)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    char *voCallerFP = *(char **)(voFP + FoxSavedFP);
+    Oop voCallerCtx;
+    if (voCallerFP == NULL) {
+        voCallerCtx = *(Oop *)(curPage->baseAddress);
+        freeStackPage(curPage);
+    } else {
+        uint32_t voNumArgs = (uint32_t)byteAt((sqInt)(voFP + FoxIFrameFlags) + 1);
+        int64_t voRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)voNumArgs * 8);
+        char *voRetIP = *(char **)(voFP + FoxCallerSavedIP);
+        curPage->headFP = voCallerFP;
+        curPage->headSP = voFP + voRcvrOff;
+        *(char **)(curPage->headSP) = voRetIP;
+        voCallerCtx = (byteAt((sqInt)(voCallerFP + FoxIFrameFlags) + 2) != 0)
+            ? *(Oop *)(voCallerFP + FoxThisContext)
+            : (Oop)marryFrameSP(voCallerFP, curPage->headSP + 8);
+        markStackPageMostRecentlyUsed(curPage);
+    }
+
+    llvmir_delimcc_unpack_raw_slice_onto(oopsOop, metaOop, nframes, voCallerCtx, retVal);
+}
+
+/* Sound SistaV1 bytecode analyzer for 1-arg call/cc block `cb`:
+ *   Bit 2 (4)  = kUnused      (temp 0 never read/written and no pushThisContext)
+ *   Bit 3 (8)  = kEscapeOnly  (temp 0 used strictly as receiver of #value:/#value/#cull:)
+ *   Bit 5 (32) = hasClosure   (cb contains pushFullClosure 249)
+ *   Bit 6 (64) = hasArrayCap  (cb packs temp 0 into brace array 231) */
+static uint32_t
+llvmir_delimcc_classify_callcc_block(Oop blockOop)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    blockOop = llvmir_delimcc_follow_fwd(blockOop);
+    if (blockOop == 0 || !OOP_IS_PTR(blockOop)) return 0U;
+    uint32_t bh = *(const uint32_t *)(uintptr_t)blockOop;
+    uint32_t bci = bh & SPUR_CLASS_INDEX_MASK;
+    int ckind = (bci == ClassFullBlockClosureCompactIndex) ? 0 : llvmir_delimcc_closure_kind(bci);
+    if (bci != ClassFullBlockClosureCompactIndex && ckind == 0) {
+        return 0U;
+    }
+    if (numSlotsOf((sqInt)blockOop) < 4) return 0U;
+    Oop naOop = *(const Oop *)((const char *)(uintptr_t)blockOop + 8U + (size_t)FullClosureNumArgsIndex * 8U);
+    if (!OOP_IS_SMI(naOop) || SMI_VAL(naOop) != 1) return 0U;
+    if (ckind == 2) {
+        /* ConstantBlockClosure1Arg (e.g. [ :k | 42 ]): k is guaranteed unused! */
+        return 4U;
+    }
+    Oop cb = llvmir_delimcc_follow_fwd(*(const Oop *)((const char *)(uintptr_t)blockOop + 8U + (size_t)FullClosureCompiledBlockIndex * 8U));
+
+    const uint8_t *base = NULL;
+    size_t bcStart = 0U, endBytes = 0U;
+    uint32_t nlits = 0U;
+    if (!llvmir_delimcc_code_bounds(cb, &base, &bcStart, &endBytes, &nlits)) {
+        return 0U;
+    }
+    Oop mhOop = *(const Oop *)((const char *)(uintptr_t)cb + SPUR_BASE_HEADER_SIZE);
+    if ((SMI_VAL(mhOop) & 0x10000LL) != 0LL) {
+        return 0U;
+    }
+
+    int refs_k = 0;
+    int has_this_ctx = 0;
+    int has_closure = 0;
+    for (size_t pos = bcStart; pos < endBytes; ) {
+        uint8_t op = base[pos];
+        size_t step = (op < 224U) ? 1U : ((op < 248U) ? 2U : 3U);
+        if (pos + step > endBytes) return 0U;
+        if (op == 64U || op == 208U) {
+            refs_k = 1;
+        } else if ((op == 229U || op == 242U || op == 245U) && base[pos + 1U] == 0U) {
+            refs_k = 1;
+        } else if (op == 82U) {
+            has_this_ctx = 1;
+        } else if (op == 249U) {
+            has_closure = 1;
+        }
+        pos += step;
+    }
+
+    uint32_t extraFlags = has_closure ? 32U : 0U;
+    if (!refs_k && !has_this_ctx && !has_closure) {
+        return 4U; /* Bit 2: kUnused */
+    }
+    if (has_this_ctx) {
+        return extraFlags;
+    }
+
+    /* Abstract stack tagger for kEscapeOnly (and array-capture detection) */
+    size_t codeSpan = endBytes;
+    if (codeSpan > 512U) {
+        return extraFlags;
+    }
+    int8_t depth_at[512];
+    for (size_t i = 0U; i < codeSpan; i++) depth_at[i] = -1;
+    depth_at[bcStart] = 0;
+
+    uint8_t stk[64];
+    int d = 0;
+    uint32_t extA = 0U;
+    int32_t extB = 0;
+    int escapeOk = has_closure ? 0 : 1;
+    int sawArrayCap = 0;
+
+    Oop sselArr = (Oop)(*(const usqInt *)((const char *)(uintptr_t)GIV(specialObjectsOop) + 8U + (size_t)SpecialSelectors * 8U));
+
+    for (size_t pos = bcStart; pos < endBytes; ) {
+        if (d < 0) {
+            d = (int)depth_at[pos];
+            if (d < 0) {
+                escapeOk = 0;
+                break;
+            }
+            for (int i = 0; i < d; i++) stk[i] = 0U;
+        } else if (depth_at[pos] >= 0) {
+            if ((int)depth_at[pos] != d) {
+                escapeOk = 0;
+                break;
+            }
+            for (int i = 0; i < d; i++) {
+                if (stk[i] != 0U) { escapeOk = 0; break; }
+            }
+        } else {
+            depth_at[pos] = (int8_t)d;
+        }
+
+        uint8_t op = base[pos];
+        size_t step = (op < 224U) ? 1U : ((op < 248U) ? 2U : 3U);
+        uint8_t b1 = (step >= 2U) ? base[pos + 1U] : 0U;
+
+        if (op == 224U) {
+            extA = (extA << 8) | (uint32_t)b1;
+            pos += 2U;
+            continue;
+        }
+        if (op == 225U) {
+            extB = (extB == 0 && b1 >= 128U) ? ((int32_t)b1 - 256) : ((extB << 8) | (int32_t)b1);
+            pos += 2U;
+            continue;
+        }
+
+        uint32_t curExtA = extA;
+        int32_t  curExtB = extB;
+        extA = 0U;
+        extB = 0;
+
+        if (op <= 63U || (op >= 65U && op <= 81U) || (op >= 226U && op <= 228U)
+            || op == 232U || op == 233U || op == 251U) {
+            if (d >= 62) { escapeOk = 0; break; }
+            stk[d++] = 0U;
+        } else if (op == 64U) {
+            if (d >= 62) { escapeOk = 0; break; }
+            stk[d++] = 1U;
+        } else if (op == 229U) {
+            if (d >= 62) { escapeOk = 0; break; }
+            stk[d++] = (b1 == 0U && curExtA == 0U) ? 1U : 0U;
+        } else if (op == 83U) { /* dup */
+            if (d < 1 || d >= 62 || stk[d - 1] != 0U) { escapeOk = 0; break; }
+            stk[d++] = 0U;
+        } else if (op == 95U) { /* nop */
+        } else if ((op >= 88U && op <= 91U) || op == 93U) {
+            for (int i = 0; i < d; i++) if (stk[i] != 0U) escapeOk = 0;
+            d = -1;
+        } else if (op == 92U || op == 94U) {
+            if (d < 1 || stk[d - 1] != 0U) { escapeOk = 0; }
+            for (int i = 0; i < d - 1; i++) if (stk[i] != 0U) escapeOk = 0;
+            d = -1;
+        } else if ((op >= 96U && op <= 175U) || op == 234U || op == 235U) {
+            int na = 0;
+            Oop sel = 0;
+            if (op >= 96U && op <= 127U) {
+                uint32_t sidx = (uint32_t)(op - 96U);
+                sel = *(const Oop *)((const char *)(uintptr_t)sselArr + 8U + (size_t)(sidx * 2U) * 8U);
+                Oop naSmi = *(const Oop *)((const char *)(uintptr_t)sselArr + 8U + (size_t)(sidx * 2U + 1U) * 8U);
+                na = OOP_IS_SMI(naSmi) ? (int)SMI_VAL(naSmi) : 0;
+            } else if (op <= 143U) {
+                na = 0;
+                uint32_t lidx = (uint32_t)(op & 15U);
+                if (lidx < nlits) sel = *(const Oop *)((const char *)(uintptr_t)cb + 16U + (size_t)lidx * 8U);
+            } else if (op <= 159U) {
+                na = 1;
+                uint32_t lidx = (uint32_t)(op & 15U);
+                if (lidx < nlits) sel = *(const Oop *)((const char *)(uintptr_t)cb + 16U + (size_t)lidx * 8U);
+            } else if (op <= 175U) {
+                na = 2;
+                uint32_t lidx = (uint32_t)(op & 15U);
+                if (lidx < nlits) sel = *(const Oop *)((const char *)(uintptr_t)cb + 16U + (size_t)lidx * 8U);
+            } else {
+                na = (int)(b1 & 7U) + (curExtB << 3);
+                uint32_t lidx = (uint32_t)(b1 >> 3) + (curExtA << 5);
+                if (lidx < nlits) sel = *(const Oop *)((const char *)(uintptr_t)cb + 16U + (size_t)lidx * 8U);
+            }
+            if (na < 0 || d < na + 1) { escapeOk = 0; break; }
+            for (int i = d - na; i < d; i++) {
+                if (stk[i] != 0U) escapeOk = 0;
+            }
+            if (stk[d - na - 1] != 0U) {
+                if (op == 235U) {
+                    escapeOk = 0;
+                } else {
+                    sel = llvmir_delimcc_follow_fwd(sel);
+                    int okSend = (na == 1 && (op == 122U || llvmir_aot_sym_eq(sel, "value:", 6U) || llvmir_aot_sym_eq(sel, "cull:", 5U)))
+                              || (na == 0 && (op == 121U || llvmir_aot_sym_eq(sel, "value", 5U)));
+                    if (!okSend) escapeOk = 0;
+                }
+            }
+            d = d - na;
+            stk[d - 1] = 0U;
+        } else if ((op >= 176U && op <= 183U) || op == 237U) {
+            int32_t dist = (op == 237U) ? ((int32_t)b1 + (curExtB << 8)) : ((int32_t)(op & 7U) + 1);
+            for (int i = 0; i < d; i++) if (stk[i] != 0U) escapeOk = 0;
+            ptrdiff_t tgt = (ptrdiff_t)(pos + step) + (ptrdiff_t)dist;
+            if (tgt < (ptrdiff_t)bcStart || tgt >= (ptrdiff_t)endBytes) { escapeOk = 0; break; }
+            if (depth_at[tgt] >= 0 && (int)depth_at[tgt] != d) { escapeOk = 0; break; }
+            depth_at[tgt] = (int8_t)d;
+            d = -1;
+        } else if ((op >= 184U && op <= 199U) || op == 238U || op == 239U) {
+            if (d < 1 || stk[d - 1] != 0U) { escapeOk = 0; break; }
+            d--;
+            for (int i = 0; i < d; i++) if (stk[i] != 0U) escapeOk = 0;
+            int32_t dist = (op >= 238U) ? ((int32_t)b1 + (curExtB << 8)) : ((int32_t)(op & 7U) + 1);
+            ptrdiff_t tgt = (ptrdiff_t)(pos + step) + (ptrdiff_t)dist;
+            if (tgt < (ptrdiff_t)bcStart || tgt >= (ptrdiff_t)endBytes) { escapeOk = 0; break; }
+            if (depth_at[tgt] >= 0 && (int)depth_at[tgt] != d) { escapeOk = 0; break; }
+            depth_at[tgt] = (int8_t)d;
+        } else if ((op >= 200U && op <= 215U) || (op >= 240U && op <= 242U) || op == 253U) {
+            if (d < 1) { escapeOk = 0; break; }
+            if (stk[d - 1] != 0U || op == 208U || (op == 242U && b1 == 0U && curExtA == 0U)) {
+                escapeOk = 0;
+            }
+            d--;
+        } else if (op == 216U) { /* pop */
+            if (d < 1) { escapeOk = 0; break; }
+            d--;
+        } else if ((op >= 243U && op <= 245U) || op == 252U) {
+            if (d < 1) { escapeOk = 0; break; }
+            if (stk[d - 1] != 0U || (op == 245U && b1 == 0U && curExtA == 0U)) {
+                escapeOk = 0;
+            }
+        } else if (op == 231U) {
+            int popVals = (b1 & 0x80U) != 0U;
+            int cnt = (int)(b1 & 0x7FU);
+            if (popVals) {
+                if (d < cnt) { escapeOk = 0; break; }
+                for (int i = d - cnt; i < d; i++) {
+                    if (stk[i] != 0U) {
+                        sawArrayCap = 1;
+                        escapeOk = 0;
+                    }
+                }
+                d -= cnt;
+            }
+            if (d >= 62) { escapeOk = 0; break; }
+            stk[d++] = 0U;
+        } else {
+            escapeOk = 0;
+            break;
+        }
+        pos += step;
+    }
+
+    if (sawArrayCap) extraFlags |= 64U;
+    if (escapeOk && extraFlags == 0U) {
+        return 8U; /* Bit 3: kEscapeOnly */
+    }
+    return extraFlags;
+}
+
+static void
+llvmir_delimcc_prim_callcc_classify(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 3) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage || !llvmir_delimcc_is_direct_prim_call()) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    char *topFP = GIV(framePointer);
+    char *sp    = GIV(stackPointer);
+    curPage->headFP = topFP;
+    curPage->headSP = sp;
+
+    Oop delimitMethOop = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop promptOop      = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
+    Oop blockOop       = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+
+    uint32_t blkMask = llvmir_delimcc_classify_callcc_block(blockOop);
+    int needRawCheck = ((blkMask & 12U) == 0U);
+
+    uint32_t hasDelimiter = 0U;
+    uint32_t runsHandlerOrUnwind = 0U;
+    int rawEligible = needRawCheck ? 1 : 0;
+    uint32_t rawFramesCount = 0U;
+
+    LLVMIRDelimccSliceBounds bounds;
+    memset(&bounds, 0, sizeof(bounds));
+    bounds.numPages = 0;
+
+    StackPage *visitedPages[LLVMIR_DELIMCC_MAX_PAGES];
+    int numVisited = 0;
+    visitedPages[numVisited++] = curPage;
+
+    StackPage *walkPage = curPage;
+    char *cur = *(char **)(topFP + FoxSavedFP);
+    char *curHotSP = NULL;
+    char *curResumeIP = NULL;
+    if (cur != NULL) {
+        uint32_t topNumArgs = (uint32_t)byteAt((sqInt)(topFP + FoxIFrameFlags) + 1);
+        int64_t topRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)topNumArgs * 8);
+        curResumeIP = *(char **)(topFP + FoxCallerSavedIP);
+        curHotSP    = topFP + topRcvrOff + 8;
+        if (rawEligible) {
+            bounds.pages[0]  = curPage;
+            bounds.lowFP[0]  = cur;
+            bounds.highFP[0] = curPage->baseFP;
+            bounds.numPages  = 1;
+        }
+    }
+
+    Oop divCtx = 0;
+    int depth = 0;
+    while (depth < 8192) {
+        if (cur == NULL) {
+            Oop baseCaller = *(Oop *)(walkPage->baseAddress);
+            if (baseCaller == (Oop)GIV(nilObj)) {
+                break;
+            }
+            if (llvmir_delimcc_is_married_ctx(baseCaller)) {
+                char *nextFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)baseCaller + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+                StackPage *nextPage = stackPageFor(nextFP);
+                if (!nextPage || nextPage->baseFP == NULL || nextPage->headFP != nextFP
+                    || numVisited >= LLVMIR_DELIMCC_MAX_PAGES) {
+                    rawEligible = 0;
+                    break;
+                }
+                int cyc = 0;
+                for (int i = 0; i < numVisited; i++) {
+                    if (visitedPages[i] == nextPage) { cyc = 1; break; }
+                }
+                if (cyc) { rawEligible = 0; break; }
+                visitedPages[numVisited++] = nextPage;
+                walkPage    = nextPage;
+                cur         = nextFP;
+                curResumeIP = *(char **)(nextPage->headSP);
+                curHotSP    = nextPage->headSP + 8;
+                if (rawEligible) {
+                    int bp = bounds.numPages++;
+                    bounds.pages[bp]  = nextPage;
+                    bounds.lowFP[bp]  = nextFP;
+                    bounds.highFP[bp] = nextPage->baseFP;
+                }
+            } else {
+                rawEligible = 0;
+                divCtx = baseCaller;
+                break;
+            }
+        }
+
+        Oop mOop = *(Oop *)(cur + FoxMethod);
+        int isDelim = llvmir_delimcc_is_delimiter_frame(*(Oop *)(cur + FoxIFReceiver), mOop, promptOop, delimitMethOop);
+        if (!isDelim && llvmir_delimcc_method_is_unwind_or_handler(mOop)) {
+            runsHandlerOrUnwind = 1U;
+            rawEligible = 0;
+        }
+        if (rawEligible) {
+            if (rawFramesCount >= LLVMIR_DELIMCC_MAX_RAW_FRAMES) {
+                rawEligible = 0;
+            } else {
+                char *nextFP = *(char **)(cur + FoxSavedFP);
+                int allowMarried = (cur == walkPage->headFP) || (nextFP == NULL) || isDelim;
+                g_delimcc_raw_desc[rawFramesCount].fp           = cur;
+                g_delimcc_raw_desc[rawFramesCount].hotSP        = curHotSP;
+                g_delimcc_raw_desc[rawFramesCount].resumeIP     = curResumeIP;
+                g_delimcc_raw_desc[rawFramesCount].allowMarried = (uint8_t)allowMarried;
+                rawFramesCount++;
+            }
+        }
+        if (isDelim) {
+            hasDelimiter = 1U;
+            if (rawEligible && bounds.numPages > 0) {
+                bounds.highFP[bounds.numPages - 1] = cur;
+            }
+            break;
+        }
+
+        char *nextFP = *(char **)(cur + FoxSavedFP);
+        if (nextFP != NULL) {
+            uint32_t cNumArgs = (uint32_t)byteAt((sqInt)(cur + FoxIFrameFlags) + 1);
+            int64_t cRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)cNumArgs * 8);
+            curResumeIP = *(char **)(cur + FoxCallerSavedIP);
+            curHotSP    = cur + cRcvrOff + 8;
+        }
+        cur = nextFP;
+        depth++;
+    }
+
+    /* Continue scanning divorced Context tail if bottom pages were LRU-evicted */
+    while (!hasDelimiter && divCtx != 0 && OOP_IS_PTR(divCtx) && divCtx != (Oop)GIV(nilObj) && depth++ < 8192) {
+        divCtx = llvmir_delimcc_follow_fwd(divCtx);
+        if (!llvmir_delimcc_is_ctx_oop(divCtx)) break;
+        Oop rcvr = *(Oop *)((char *)(uintptr_t)divCtx + 8U + (size_t)ReceiverIndex * 8U);
+        Oop meth = *(Oop *)((char *)(uintptr_t)divCtx + 8U + (size_t)MethodIndex * 8U);
+        if (llvmir_delimcc_is_delimiter_frame(rcvr, meth, promptOop, delimitMethOop)) {
+            hasDelimiter = 1U;
+            break;
+        }
+        if (llvmir_delimcc_method_is_unwind_or_handler(meth)) {
+            runsHandlerOrUnwind = 1U;
+        }
+        if (llvmir_delimcc_is_married_ctx(divCtx)) break;
+        divCtx = *(Oop *)((char *)(uintptr_t)divCtx + 8U + (size_t)SenderIndex * 8U);
+    }
+
+    if (hasDelimiter && !runsHandlerOrUnwind && rawEligible && rawFramesCount >= 1U) {
+        for (uint32_t k = 0U; k < rawFramesCount; k++) {
+            if (!llvmir_delimcc_check_and_describe_raw_frame(g_delimcc_raw_desc[k].fp,
+                                                             g_delimcc_raw_desc[k].hotSP,
+                                                             g_delimcc_raw_desc[k].resumeIP,
+                                                             (int)g_delimcc_raw_desc[k].allowMarried,
+                                                             1, &bounds, NULL)) {
+                rawEligible = 0;
+                break;
+            }
+        }
+    }
+
+    uint32_t mask = blkMask;
+    if (hasDelimiter) mask |= 1U;
+    if (runsHandlerOrUnwind) mask |= 2U;
+    if (hasDelimiter && !runsHandlerOrUnwind && rawEligible && rawFramesCount >= 1U) {
+        mask |= 16U;
+    }
+
+    char *nsp = sp + (3 * 8);
+    *(Oop *)nsp = SMI_FROM((int64_t)mask);
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_delimcc_prim_capture_callcc_raw(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 3) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage || !llvmir_delimcc_is_direct_prim_call()) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    char *callccFP = GIV(framePointer);
+    char *sp       = GIV(stackPointer);
+    curPage->headFP = callccFP;
+    curPage->headSP = sp;
+
+    Oop outPairOop     = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop delimitMethOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
+    Oop promptOop      = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+    if (outPairOop == 0 || !OOP_IS_PTR(outPairOop) || !isArray((sqInt)outPairOop)
+        || numSlotsOf((sqInt)outPairOop) != 2 || isObjImmutable((sqInt)outPairOop)
+        || delimitMethOop == 0 || !OOP_IS_PTR(delimitMethOop)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+
+    LLVMIRDelimccSliceBounds bounds;
+    memset(&bounds, 0, sizeof(bounds));
+    bounds.numPages = 0;
+
+    StackPage *visitedPages[LLVMIR_DELIMCC_MAX_PAGES];
+    int numVisited = 0;
+    visitedPages[numVisited++] = curPage;
+
+    StackPage *walkPage = curPage;
+    char *cur = *(char **)(callccFP + FoxSavedFP);
+    char *curHotSP = NULL;
+    char *curResumeIP = NULL;
+    if (cur != NULL) {
+        uint32_t callccNumArgs = (uint32_t)byteAt((sqInt)(callccFP + FoxIFrameFlags) + 1);
+        int64_t callccRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)callccNumArgs * 8);
+        curResumeIP = *(char **)(callccFP + FoxCallerSavedIP);
+        curHotSP    = callccFP + callccRcvrOff + 8;
+        bounds.pages[0]  = curPage;
+        bounds.lowFP[0]  = cur;
+        bounds.highFP[0] = curPage->baseFP;
+        bounds.numPages  = 1;
+    }
+
+    uint32_t nframes = 0U;
+    int foundDelim = 0;
+
+    while (1) {
+        if (cur == NULL) {
+            Oop baseCaller = *(Oop *)(walkPage->baseAddress);
+            if (baseCaller == (Oop)GIV(nilObj)) {
+                GIV(primFailCode) = PrimErrNotFound;
+                return;
+            }
+            if (!llvmir_delimcc_is_married_ctx(baseCaller) || numVisited >= LLVMIR_DELIMCC_MAX_PAGES) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            char *nextFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)baseCaller + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+            StackPage *nextPage = stackPageFor(nextFP);
+            if (!nextPage || nextPage->baseFP == NULL || nextPage->headFP != nextFP) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            for (int i = 0; i < numVisited; i++) {
+                if (visitedPages[i] == nextPage) {
+                    GIV(primFailCode) = PrimErrGenericFailure;
+                    return;
+                }
+            }
+            visitedPages[numVisited++] = nextPage;
+            walkPage    = nextPage;
+            cur         = nextFP;
+            curResumeIP = *(char **)(nextPage->headSP);
+            curHotSP    = nextPage->headSP + 8;
+            int bp = bounds.numPages++;
+            bounds.pages[bp]  = nextPage;
+            bounds.lowFP[bp]  = nextFP;
+            bounds.highFP[bp] = nextPage->baseFP;
+        }
+
+        Oop mOop = *(Oop *)(cur + FoxMethod);
+        int isDelim = llvmir_delimcc_is_delimiter_frame(*(Oop *)(cur + FoxIFReceiver), mOop, promptOop, delimitMethOop);
+        if (nframes >= LLVMIR_DELIMCC_MAX_RAW_FRAMES) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+        char *nextFP = *(char **)(cur + FoxSavedFP);
+        int allowMarried = (cur == walkPage->headFP) || (nextFP == NULL) || isDelim;
+        g_delimcc_raw_desc[nframes].fp           = cur;
+        g_delimcc_raw_desc[nframes].hotSP        = curHotSP;
+        g_delimcc_raw_desc[nframes].resumeIP     = curResumeIP;
+        g_delimcc_raw_desc[nframes].allowMarried = (uint8_t)allowMarried;
+        nframes++;
+
+        if (isDelim) {
+            foundDelim = 1;
+            if (bounds.numPages > 0) {
+                bounds.highFP[bounds.numPages - 1] = cur;
+            }
+            break;
+        }
+
+        if (nextFP != NULL) {
+            uint32_t cNumArgs = (uint32_t)byteAt((sqInt)(cur + FoxIFrameFlags) + 1);
+            int64_t cRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)cNumArgs * 8);
+            curResumeIP = *(char **)(cur + FoxCallerSavedIP);
+            curHotSP    = cur + cRcvrOff + 8;
+        }
+        cur = nextFP;
+    }
+
+    if (!foundDelim || nframes == 0U) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    uint32_t totalOops = 0U;
+    for (uint32_t k = 0U; k < nframes; k++) {
+        if (!llvmir_delimcc_check_and_describe_raw_frame(g_delimcc_raw_desc[k].fp,
+                                                         g_delimcc_raw_desc[k].hotSP,
+                                                         g_delimcc_raw_desc[k].resumeIP,
+                                                         (int)g_delimcc_raw_desc[k].allowMarried,
+                                                         1, &bounds,
+                                                         &g_delimcc_raw_desc[k])) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+        totalOops += 3U + g_delimcc_raw_desc[k].numArgs + g_delimcc_raw_desc[k].numBelow;
+    }
+
+    Oop oopsOop = (Oop)instantiateClassindexableSize(splObj(ClassArray), (sqInt)totalOops);
+    if (!oopsOop) {
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    outPairOop = llvmir_delimcc_follow_fwd(*(Oop *)GIV(stackPointer));
+    storePointerofObjectwithValue(0, (sqInt)outPairOop, (sqInt)oopsOop);
+
+    Oop metaOop = (Oop)instantiateClassindexableSize(splObj(ClassByteArray), (sqInt)(nframes * 16U));
+    if (!metaOop) {
+        outPairOop = llvmir_delimcc_follow_fwd(*(Oop *)GIV(stackPointer));
+        storePointerofObjectwithValue(0, (sqInt)outPairOop, GIV(nilObj));
+        GIV(primFailCode) = PrimErrNoMemory;
+        return;
+    }
+    sp         = GIV(stackPointer);
+    outPairOop = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    oopsOop    = llvmir_delimcc_follow_fwd((Oop)fetchPointerofObject(0, (sqInt)outPairOop));
+    storePointerofObjectwithValue(1, (sqInt)outPairOop, (sqInt)metaOop);
+
+    llvmir_delimcc_pack_raw_frames(nframes, oopsOop, metaOop);
+
+    char *nsp = sp + (3 * 8);
+    *(Oop *)nsp = outPairOop;
+    GIV(stackPointer) = nsp;
+}
+
+static void
+llvmir_delimcc_prim_reenter_callcc_raw(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (GIV(argumentCount) != 5) {
+        GIV(primFailCode) = PrimErrBadNumArgs;
+        return;
+    }
+    StackPage *curPage = GIV(stackPage);
+    if (!curPage
+        || !llvmir_delimcc_is_direct_prim_call()
+        || !llvmir_delimcc_eden_has_headroom(64U * 512U)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+    char *startFP = GIV(framePointer);
+    char *sp      = GIV(stackPointer);
+    curPage->headFP = startFP;
+    curPage->headSP = sp;
+
+    Oop retVal         = llvmir_delimcc_follow_fwd(*(Oop *)sp);
+    Oop delimitMethOop = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 8));
+    Oop promptOop      = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 16));
+    Oop metaOop        = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 24));
+    Oop oopsOop        = llvmir_delimcc_follow_fwd(*(Oop *)(sp + 32));
+    if (delimitMethOop == 0 || !OOP_IS_PTR(delimitMethOop)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+
+    uint32_t nframes = 0U;
+    if (!llvmir_delimcc_validate_raw_template(oopsOop, metaOop, &nframes)) {
+        GIV(primFailCode) = PrimErrBadArgument;
+        return;
+    }
+    if ((int)(nframes / 36U) + 4 > (int)GIV(numStackPages)) {
+        GIV(primFailCode) = PrimErrGenericFailure;
+        return;
+    }
+
+    StackPage *abandonedPages[LLVMIR_DELIMCC_MAX_PAGES];
+    int numAbandoned = 0;
+    abandonedPages[numAbandoned++] = curPage;
+
+    StackPage *walkPage  = curPage;
+    char *cur            = startFP;
+    char *delimFP        = NULL;
+    StackPage *delimPage = NULL;
+    int depth            = 0;
+
+    while (1) {
+        if (cur == NULL) {
+            Oop baseCaller = *(Oop *)(walkPage->baseAddress);
+            if (baseCaller == (Oop)GIV(nilObj)) {
+                GIV(primFailCode) = PrimErrNotFound;
+                return;
+            }
+            if (!llvmir_delimcc_is_married_ctx(baseCaller) || numAbandoned >= LLVMIR_DELIMCC_MAX_PAGES) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            char *nextFP = (char *)(uintptr_t)((*(Oop *)((char *)(uintptr_t)baseCaller + SPUR_BASE_HEADER_SIZE)) & ~1ULL);
+            StackPage *nextPage = stackPageFor(nextFP);
+            if (!nextPage || nextPage->baseFP == NULL || nextPage->headFP != nextFP) {
+                GIV(primFailCode) = PrimErrGenericFailure;
+                return;
+            }
+            for (int i = 0; i < numAbandoned; i++) {
+                if (abandonedPages[i] == nextPage) {
+                    GIV(primFailCode) = PrimErrGenericFailure;
+                    return;
+                }
+            }
+            abandonedPages[numAbandoned++] = nextPage;
+            walkPage = nextPage;
+            cur      = nextFP;
+        }
+        if (llvmir_delimcc_is_delimiter_frame(*(Oop *)(cur + FoxIFReceiver),
+                                              *(Oop *)(cur + FoxMethod),
+                                              promptOop, delimitMethOop)) {
+            delimFP   = cur;
+            delimPage = walkPage;
+            break;
+        }
+        if (llvmir_delimcc_method_is_unwind_or_handler(*(Oop *)(cur + FoxMethod))) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+        cur = *(char **)(cur + FoxSavedFP);
+        depth++;
+        if (depth > LLVMIR_DELIMCC_MAX_SLICE_FRMS) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+    }
+
+    char *delimCallerFP = *(char **)(delimFP + FoxSavedFP);
+    Oop delimCallerCtx = 0;
+    if (delimCallerFP == NULL) {
+        Oop baseCtx = *(Oop *)(delimPage->baseAddress);
+        if (baseCtx == (Oop)GIV(nilObj) || !llvmir_delimcc_is_ctx_oop(baseCtx)) {
+            GIV(primFailCode) = PrimErrGenericFailure;
+            return;
+        }
+        delimCallerCtx = baseCtx;
+    }
+
+    markStackPageMostRecentlyUsed(delimPage);
+
+    /* Retire any fully abandoned pages strictly above delimPage */
+    for (int i = 0; i < numAbandoned - 1; i++) {
+        llvmir_delimcc_retire_abandoned_page(abandonedPages[i]);
+    }
+
+    /* Pop [delimFP .. delimPage->headFP] off delimPage down to delimCallerCtx */
+    if (delimCallerFP == NULL) {
+        llvmir_delimcc_retire_abandoned_page(delimPage);
+    } else {
+        uint32_t delimNumArgs = (uint32_t)byteAt((sqInt)(delimFP + FoxIFrameFlags) + 1);
+        int64_t delimRcvrOff = (FoxCallerSavedIP + 8) + ((int64_t)delimNumArgs * 8);
+        char *delimRetIP = *(char **)(delimFP + FoxCallerSavedIP);
+
+        int hasMarriedAbove = 0;
+        for (char *f = delimPage->headFP; f != NULL && f != delimCallerFP; f = *(char **)(f + FoxSavedFP)) {
+            if (byteAt((sqInt)(f + FoxIFrameFlags) + 2) != 0) {
+                hasMarriedAbove = 1;
+                break;
+            }
+        }
+        delimCallerCtx = (byteAt((sqInt)(delimCallerFP + FoxIFrameFlags) + 2) != 0)
+            ? *(Oop *)(delimCallerFP + FoxThisContext)
+            : (Oop)marryFrameSP(delimCallerFP, delimFP + delimRcvrOff + 8);
+        if (hasMarriedAbove) {
+            StackPage *tmpPage = newStackPage();
+            moveFramesInthroughtoPage(delimPage, delimFP, tmpPage);
+            llvmir_delimcc_retire_abandoned_page(tmpPage);
+        } else {
+            delimPage->headFP = delimCallerFP;
+            delimPage->headSP = delimFP + delimRcvrOff;
+            *(char **)(delimPage->headSP) = delimRetIP;
+        }
+        markStackPageMostRecentlyUsed(delimPage);
+    }
+
+    llvmir_delimcc_unpack_raw_slice_onto(oopsOop, metaOop, nframes, delimCallerCtx, retVal);
 }
 
 /* =========================================================================
@@ -8137,18 +10053,15 @@ static void (*llvmir_simd_resolve_named_prim(const char *mod_p, int64_t mod_len,
     }
 #endif
     if (mod_len == 9 && memcmp(mod_p, "DelimccVM", 9) == 0) {
-        if (fn_len == 26 && memcmp(fn_p, "primitiveCaptureStackSlice", 26) == 0) {
-            return llvmir_delimcc_prim_capture_slice;
-        }
-        if (fn_len == 27 && memcmp(fn_p, "primitiveResumeOneShotSlice", 27) == 0) {
-            return llvmir_delimcc_prim_resume_one_shot;
-        }
-        if (fn_len == 26 && memcmp(fn_p, "primitiveDivorceStackSlice", 26) == 0) {
-            return llvmir_delimcc_prim_divorce_slice;
-        }
-        if (fn_len == 28 && memcmp(fn_p, "primitiveIsStackSliceMarried", 28) == 0) {
-            return llvmir_delimcc_prim_is_slice_married;
-        }
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveCaptureStackSlice"))          return llvmir_delimcc_prim_capture_slice;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveResumeOneShotSlice"))         return llvmir_delimcc_prim_resume_one_shot;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveDivorceStackSlice"))          return llvmir_delimcc_prim_divorce_slice;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveIsStackSliceMarried"))        return llvmir_delimcc_prim_is_slice_married;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveSnapshotAndResumeSlice"))     return llvmir_delimcc_prim_snapshot_and_resume_slice;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveResumeRawSlice"))             return llvmir_delimcc_prim_resume_raw_slice;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveCallCCClassifyAndFindPrompt")) return llvmir_delimcc_prim_callcc_classify;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveCaptureCallCCRawSlice"))      return llvmir_delimcc_prim_capture_callcc_raw;
+        if (LLVMIR_MATRIX_STR_EQ(fn_p, fn_len, "primitiveReenterCallCCRawSlice"))      return llvmir_delimcc_prim_reenter_callcc_raw;
         return orig;
     }
     if (mod_len <= 0 || fn_len <= 0) {
