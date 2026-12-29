@@ -985,9 +985,9 @@ floodStart(Session *s, int columns, int rows, const char *const *argv)
  * little more than one slice is left; then Ctrl-C (which a program in raw mode
  * would have to read), or a close.  What was typed before, if anything, fills
  * the kernel's buffer: alone, or with the replies after it.  Answers the
- * longest pump of all. */
+ * longest pump of all, and in *after how long after that the program ended. */
 static double
-floodOnce(const char *name, int columns, int rows, const char *const *argv, double ms, int limited, int interrupt, const char *typed)
+floodOnce(const char *name, int columns, int rows, const char *const *argv, double ms, int interrupt, const char *typed, double *after)
 {
 	Session s;
 	double slowest, shortest, wall = 0, begun, end, stopped, ended, drained, longest;
@@ -1045,7 +1045,7 @@ floodOnce(const char *name, int columns, int rows, const char *const *argv, doub
 		name, (double)bytes / 1e3 / ms, slowest, wall, shortest, interrupt ? "Ctrl-C" : "closed", end - stopped, ended,
 		s.code == GV_PUMP_END || !interrupt ? "" : "more than ", (unsigned long long)rest, drained);
 	CHECKF(gvPtyStatus(s.pty) == 256 + (interrupt ? SIGINT : SIGHUP), "%s: the status is %d, %lld bytes waited", name, gvPtyStatus(s.pty), queued);
-	CHECKF(!limited || ended < 500, "%s: the end came %.0f ms after Ctrl-C or the close", name, ended);
+	*after = ended;
 	/* (the replies that still waited are echoed, an ESC as two characters: seen
 	 * 22 KB, and nothing else in it) */
 	CHECKF(rest <= 3 * 4096 + (strstr(name, "queries") != NULL ? 2 * GV_MAX_REPLY : 0), "%s: %llu bytes were fed after the program had ended", name, (unsigned long long)rest);
@@ -1055,16 +1055,25 @@ floodOnce(const char *name, int columns, int rows, const char *const *argv, doub
 	return longest;
 }
 
+/* macOS keeps a program that was killed until its last output is read, which
+ * takes 360 to 600 ms where a line feed is slowest (640 x 180); Linux does not */
+#ifdef __APPLE__
+# define END_LIMIT 1000
+#else
+# define END_LIMIT 500
+#endif
+
 static void
 flood(const char *name, int columns, int rows, const char *const *argv, double ms, int limited, int interrupt, const char *typed)
 {
-	double longest;
-	int misses = 0;
+	double longest, after;
+	int misses = 0, late = 0;
 
 	do {
-		longest = floodOnce(name, columns, rows, argv, ms, limited, interrupt, typed);
-	} while (limited && againAfter(longest, 25, name, &misses));
+		longest = floodOnce(name, columns, rows, argv, ms, interrupt, typed, &after);
+	} while (limited && (againAfter(longest, 25, name, &misses) | againAfter(after, END_LIMIT, name, &late)));
 	CHECKF(misses < LIMIT_RUNS, "%s: a pump over 25 ms in each of %d runs", name, LIMIT_RUNS);
+	CHECKF(late < LIMIT_RUNS, "%s: the end came over %d ms after Ctrl-C or the close in each of %d runs", name, END_LIMIT, LIMIT_RUNS);
 }
 
 /* Several at a time, in turn.  Answers the longest pump. */
