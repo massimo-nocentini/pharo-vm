@@ -115,6 +115,8 @@ mkdir -p "$build"
 build=$(cd "$build" && pwd)
 
 strict="-std=gnu99 -Wall -Wextra -Werror"
+# (macOS calls sprintf deprecated)
+if test $(uname) = Darwin; then strict="$strict -Wno-deprecated-declarations"; fi
 sanitize="-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
 failing_memory="-Dmalloc=gvTestMalloc -Dcalloc=gvTestCalloc -Drealloc=gvTestRealloc"
 engine_sources=$(ls "$plugin"/src/engine/*.c)

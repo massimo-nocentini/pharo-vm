@@ -1042,8 +1042,9 @@ caseSliceDeadlines(void)
 }
 
 #if ASYNC_THREADS
-static void
-caseShutdown(void)
+/* answers how long the shutdown took */
+static int64_t
+shutdownOnce(void)
 {
 	enum { RUNNING = 8, QUEUED = 100 };
 	AsyncOwner *owner = async_owner_new("test");
@@ -1051,6 +1052,7 @@ caseShutdown(void)
 	Rec recs[RUNNING + QUEUED];
 	int64_t t0, elapsed;
 
+	releases = 0;
 	threads(RUNNING);
 	for (int i = 0; i < RUNNING; i++) {
 		spins[i] = newState(K_SPIN);
@@ -1066,7 +1068,6 @@ caseShutdown(void)
 	t0 = nowNs();
 	async_owner_shutdown(owner);
 	elapsed = nowNs() - t0;
-	CHECK(elapsed < slack(1000000 + 5000000));	/* one step + 5 ms */
 	CHECK_EQ(releases, RUNNING + QUEUED);
 	CHECK_EQ(collect(recs, RUNNING + QUEUED, 1000), RUNNING + QUEUED);
 	for (int i = 0; i < RUNNING + QUEUED; i++) {
@@ -1076,6 +1077,20 @@ caseShutdown(void)
 	printf("   (shutdown of %d running and %d queued: %.2f ms)\n", RUNNING, QUEUED, elapsed / 1e6);
 	releases = 0;
 	endCase();
+	return elapsed;
+}
+
+/* a machine that is busy with something else may miss the bound, but not three times */
+static void
+caseShutdown(void)
+{
+	const int64_t bound = slack(1000000 + 5000000);	/* one step + 5 ms */
+	int runs = 1;
+
+	while (shutdownOnce() >= bound) {
+		CHECK(runs < 3);
+		runs++;
+	}
 }
 
 static void

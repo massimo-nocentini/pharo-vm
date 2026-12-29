@@ -587,6 +587,13 @@ testInheritsNothing(void)
 	NOTHING_LEFT();
 }
 
+/* of gvPtySpawn; on macOS also the list of our descriptors, for the fork */
+#ifdef __APPLE__
+# define ALLOCATIONS 9
+#else
+# define ALLOCATIONS 8
+#endif
+
 static int64_t
 tryToStart(const char *directory, const char *path, size_t size)
 {
@@ -650,7 +657,7 @@ testFailures(void)
 		}
 		CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
 	}
-	CHECKF(h > 0 && k == 8, "%ld allocations, then %lld", k, (long long)h);
+	CHECKF(h > 0 && k == ALLOCATIONS, "%ld allocations, then %lld", k, (long long)h);
 	CHECK(gvRelease(h) == 0);
 	NOTHING_LEFT();
 	CHECKF(openDescriptors() == before, "%d descriptors, and %d before", openDescriptors(), before);

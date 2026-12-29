@@ -2677,9 +2677,11 @@ jobs:
           ASYNC_LANES: ${{ matrix.arch == 'x86_64' && 'unit,asan,tsan,fork,forksig' || 'unit,asan,tsan,stress,fork,forksig' }}
         run: |
           set -euo pipefail
-          ASAN_OPTIONS=detect_leaks=0 sh tests/async/run-c-tests.sh --only "$ASYNC_LANES"
-          sh tests/aio/run.sh
-          sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build --only R,core,coro
+          failed=
+          ASAN_OPTIONS=detect_leaks=0 sh tests/async/run-c-tests.sh --only "$ASYNC_LANES" || failed="$failed async"
+          sh tests/aio/run.sh || failed="$failed aio"
+          sh plugins/CallbackKit/tests/run-c-tests.sh --vm-build build --only R,core,coro || failed="$failed callback-kit"
+          test -z "$failed" || { echo "failed:$failed"; exit 1; }
 
       # As on Linux: the AsyncJobsPlugin's probe jobs on the pool (kevent
       # wakes it here), a zstd round trip through the jobs, and the callback

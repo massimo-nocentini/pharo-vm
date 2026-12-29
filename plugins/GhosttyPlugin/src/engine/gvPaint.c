@@ -172,7 +172,7 @@ nextRecord(const uint8_t *r, const uint8_t *end)
 static int
 checkClusters(const gvPicture *picture, uint32_t *starts)
 {
-	const uint8_t *r = picture->clusters, *end = r + picture->clusterBytes;
+	const uint8_t *r = picture->clusters, *end = r != NULL ? r + picture->clusterBytes : NULL;
 	const int64_t cells = (int64_t)picture->columns * picture->rows;
 	int64_t last = -1;
 
@@ -495,11 +495,12 @@ isBlank(const uint32_t *cell)
 static int
 textOf(Canvas *v, int x, const uint8_t **records, uint32_t *text)
 {
-	const uint8_t *end = v->picture->clusters + v->picture->clusterBytes, *r = *records, *s;
+	const uint8_t *end, *r = *records, *s;
 	const uint32_t *cell = v->cells + (size_t)x * GV_CELL_WORDS;
 	int n = 0;
 
 	if ((cell[3] & GV_ATTR_CLUSTER) != 0 && r != NULL) {
+		end = v->picture->clusters + v->picture->clusterBytes;
 		while (r < end && word(r) < v->firstCell + (uint32_t)x) {
 			r = nextRecord(r, end);
 		}
