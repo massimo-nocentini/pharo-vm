@@ -1492,6 +1492,9 @@ jobs:
                 res failures do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'FAIL: '; print: t; lf ] ].
                 res errors do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'ERR: '; print: t; lf ] ].
                 res skipped do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'SKIP: '; print: t; lf ] ].
+                (res failures asArray , res errors asArray) do: [ :t |
+                  [ t runCase ] on: TestFailure , Error do: [ :e |
+                    Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'AGAIN: '; print: t; space; nextPutAll: e class name; space; nextPutAll: e messageText asString; lf ] ] ].
                 Smalltalk exitFailure ].
               Stdio stdout nextPutAll: 'LLVM-Orc-Tests ok: ' , res runCount asString , ' passed, 0 failed, 0 errors, 0 skipped'; lf; flush.
               nil
@@ -2228,7 +2231,8 @@ jobs:
               nil
             " | tee "$RUNNER_TEMP/orc-optout.txt"
             grep -qxF 'ORC opt-out ok' "$RUNNER_TEMP/orc-optout.txt"
-            "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
+            # (with opt and llc, for the tests that check their IR with them)
+            PATH="$BREW_LLVM_BIN:$PATH" "$orc_vm" --headless "$orc_img" --no-default-preferences eval "
               | pkg suite res |
               pkg := PackageOrganizer default packageNamed: 'LLVM-Orc-Tests'.
               suite := TestSuite named: 'LLVM-Orc-Tests'.
@@ -2240,6 +2244,9 @@ jobs:
                 res failures do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'FAIL: '; print: t; lf ] ].
                 res errors do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'ERR: '; print: t; lf ] ].
                 res skipped do: [ :t | Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'SKIP: '; print: t; lf ] ].
+                (res failures asArray , res errors asArray) do: [ :t |
+                  [ t runCase ] on: TestFailure , Error do: [ :e |
+                    Smalltalk logStdErrorDuring: [ :s | s nextPutAll: 'AGAIN: '; print: t; space; nextPutAll: e class name; space; nextPutAll: e messageText asString; lf ] ] ].
                 Smalltalk exitFailure ].
               Stdio stdout nextPutAll: 'LLVM-Orc-Tests ok: ' , res runCount asString , ' passed, 0 failed, 0 errors, 0 skipped'; lf; flush.
               nil
