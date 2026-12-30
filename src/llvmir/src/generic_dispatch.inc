@@ -1481,6 +1481,10 @@ llvmir_mm_cache_insert(Oop stub_m, uint64_t desc_epoch,
                        uint32_t rtag, uint32_t a0, uint32_t a1, uint32_t a2,
                        Oop target_m, uint32_t rule_idx)
 {
+#ifdef LLVM_IR_AOT
+    llvmir_aot_observe_eden_if_in_eden(stub_m);
+    llvmir_aot_observe_eden_if_in_eden(target_m);
+#endif
     llvmir_mm_sync_cache_gc();
     if (!g_mm_cache_has_young
         && (llvmir_mm_oop_is_young(stub_m) || llvmir_mm_oop_is_young(target_m))) {
@@ -2645,6 +2649,7 @@ llvmir_orc_register_generic_dispatcher(uint32_t dispatcher_id, uint64_t desc_epo
             e->unit_id    = unit_id;
             e->sig_hash   = 0U;
             e->arity      = 0U;
+            llvmir_aot_observe_eden();
             return 1;
         }
         if (e->state == LLVMIR_MM_ORC_STATE_TOMBSTONE) {
@@ -2665,6 +2670,7 @@ llvmir_orc_register_generic_dispatcher(uint32_t dispatcher_id, uint64_t desc_epo
             dst->arity         = 0U;
             dst->state         = LLVMIR_MM_ORC_STATE_ACTIVE;
             g_mm_orc_active_cnt++;
+            llvmir_aot_observe_eden();
             return 1;
         }
     }

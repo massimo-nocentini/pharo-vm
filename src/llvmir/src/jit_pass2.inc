@@ -753,6 +753,7 @@ llvmir_cmp_hot_record(const void *a, const void *b)
 static uint32_t
 llvmir_p2_get_hot_methods(LLVMIRHotMethodRecord *out, uint32_t max_count, uint32_t min_score)
 {
+    llvmir_aot_observe_eden();
     if (!out || max_count == 0U) return 0U;
     llvmir_p2_telemetry_snapshot_all();
 
@@ -807,6 +808,7 @@ static uint32_t
 llvmir_p2_get_pic_profile_v4(uintptr_t method_oop, LLVMIRPicSiteProfileV4 *out,
                              uint32_t max_sites, uint64_t *out_epoch)
 {
+    llvmir_aot_observe_eden();
     if (out_epoch) *out_epoch = g_aot_epoch;
     if (!out || max_sites == 0U || method_oop == 0U) return 0U;
 
@@ -863,6 +865,7 @@ static uint32_t
 llvmir_p2_get_pic_profile(uintptr_t method_oop, LLVMIRPicSiteProfile *out,
                           uint32_t max_sites, uint64_t *out_epoch)
 {
+    llvmir_aot_observe_eden();
     if (out_epoch) *out_epoch = g_aot_epoch;
     if (!out || max_sites == 0U || method_oop == 0U) return 0U;
 
@@ -947,6 +950,12 @@ llvmir_jit_pic_meta_record_ex(LLVMIRJitMethod *caller_jm, LLVMIRJitPicMeta *pm,
                               Oop callee_m, sqIntptr_t pf, uint8_t evicted, uint32_t extra_flags)
 {
     if (!caller_jm || !pm || rtag == 0U || rtag == SPUR_FWD_PUN) return;
+    if (callee_m != 0) {
+        llvmir_aot_observe_eden_if_in_eden(callee_m);
+    }
+    if (caller_jm->method != 0) {
+        llvmir_aot_observe_eden_if_in_eden(caller_jm->method);
+    }
     if (caller_jm->pic_epoch != g_aot_epoch) {
         for (uint16_t i = 0U; i < caller_jm->num_pics; i++) {
             llvmir_jit_pic_meta_reset_site(&caller_jm->pic_meta[i]);
@@ -1697,7 +1706,7 @@ llvmir_jit_wptr(uint8_t *rx_ptr)
     return rx_ptr + g_jit_rw_delta;
 }
 
-static void llvmir_jit_flush_all_impl(int bump_aot_epoch);
+static void llvmir_jit_flush_all_impl(int bump_aot_epoch, int clear_ns_seen);
 
 #if defined(__linux__)
 static void
@@ -1743,7 +1752,7 @@ llvmir_jit_atfork_child(void)
             /* Privatization failed (e.g., ENOMEM or strict W^X mprotect denial):
              * flush all JIT tables & bump g_jit_stat_flushes so in-flight RSB callers
              * bail cleanly to Pass 1 instead of returning into shared or non-RX pages. */
-            llvmir_jit_flush_all_impl(0);
+            llvmir_jit_flush_all_impl(0, 0);
             g_jit_arena_disabled = 1;
         }
     }
@@ -1757,7 +1766,7 @@ llvmir_jit_atfork_child(void)
      * in-flight RSB leaf return bails cleanly to Pass 1), unmap g_jit_data_base,
      * and clear arena pointers so the child lazily allocates a fresh MAP_JIT slab. */
     if (g_jit_code_base != NULL) {
-        llvmir_jit_flush_all_impl(0);
+        llvmir_jit_flush_all_impl(0, 0);
         g_jit_code_base = NULL;
     }
     if (g_jit_data_base != NULL) {
@@ -2221,20 +2230,27 @@ llvmir_jit_assert_no_arena_refs(void)
 #endif
 
 static void
-llvmir_jit_flush_all_impl(int bump_aot_epoch)
+llvmir_jit_flush_all_impl(int bump_aot_epoch, int clear_ns_seen)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     llvmir_jit_invalidate_fast_classes();
     llvmir_clean_closure_invalidate(0);
     llvmir_mm_flush_cache();
     memset(g_jit_mega_cache, 0, sizeof(g_jit_mega_cache));
-#ifdef LLVM_IR_AOT
     if (!g_jit_code_base) {
+        if (clear_ns_seen) {
+            llvmir_jit_ns_seen_clear();
+        }
+#ifdef LLVM_IR_AOT
         if (bump_aot_epoch) {
             llvmir_aot_invalidate_all();
         }
+#else
+        (void)bump_aot_epoch;
+#endif
         return;
     }
+#ifdef LLVM_IR_AOT
     /* Snapshot all live Pass 2 hotness & PIC metadata into persistent GC-safe
      * telemetry BEFORE bumping g_aot_epoch or wiping g_jit_methods (zero Oop derefs!).
      * - When bump_aot_epoch == 0 (GC / arena flush): pic_epoch stays == g_aot_epoch!
@@ -2244,13 +2260,11 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     if (bump_aot_epoch) {
         g_aot_epoch++;
         llvmir_aot_check_spec_epoch_bump();
-        g_aot_newspace_matched = 0U;
         llvmir_aot_clear_fast_flags();
         g_aot_stat_invals++;
     }
 #else
     (void)bump_aot_epoch;
-    if (!g_jit_code_base) return;
 #endif
     g_jit_stat_flushes++;
     g_jit_code_used = 0;
@@ -2265,7 +2279,15 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
     memset(g_jit_blk_cnts, 0, sizeof(g_jit_blk_cnts));
     memset(g_jit_declined_blk, 0, sizeof(g_jit_declined_blk));
     memset(g_jit_seen_bloom, 0, sizeof(g_jit_seen_bloom));
-    llvmir_jit_ns_seen_clear();
+    if (clear_ns_seen) {
+        llvmir_jit_ns_seen_clear();
+    } else if (g_jit_ns_seen_cnt != 0U) {
+        for (uint32_t k = 0U; k < LLVMIR_JIT_NS_SEEN_SIZE; k++) {
+            if (g_jit_ns_seen[k] != 0) {
+                llvmir_jit_mark_seen(g_jit_ns_seen[k]);
+            }
+        }
+    }
     for (uint32_t i = 0; i < LLVMIR_JIT_MHASH_SIZE; i++) g_jit_mhash[i] = -1;
     /* Clear JIT entries in methodCache (in case caller wasn't flushMethodCache).
      * When !bump_aot_epoch (arena exhaustion / GC flush), keep the entries of
@@ -2291,19 +2313,20 @@ llvmir_jit_flush_all_impl(int bump_aot_epoch)
 static void
 llvmir_jit_flush_all(void)
 {
-    llvmir_jit_flush_all_impl(1);
+    llvmir_jit_flush_all_impl(1, 1);
 }
 
 static void
 llvmir_jit_flush_all_gc(void)
 {
-    llvmir_jit_flush_all_impl(0);
+    llvmir_jit_flush_all_impl(0, 1);
 }
 
 static void
 llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    int found = 0;
     if (always_inval_fc) {
         llvmir_jit_invalidate_fast_classes();
         llvmir_clean_closure_invalidate(0);
@@ -2313,12 +2336,6 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
     llvmir_aot_check_spec_epoch_bump();
     llvmir_aot_clear_fast_flags();
     g_aot_stat_invals++;
-    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
-        if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
-            GIV(methodCache)[i + 7] = 0;
-            ((uint32_t *)&GIV(methodCache)[i])[13] = llvmir_jit_initial_threshold((Oop)methodOop);
-        }
-    }
     /* Also clear g_jit_mtbl in case a Pass-2-declined AOT method was cached there
      * by llvmir_rt_jit_pic_miss (it won't be in g_jit_methods!). */
     {
@@ -2330,9 +2347,25 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
         }
     }
 #endif
-    if (!g_jit_num_methods) return;
+    /* Evict any methodCache entry targeting methodOop so neither MethodCachePrimFunction
+     * (e.g. quick ivar prim 264..519 or numbered prims encoded in callPrimitive: bytecodes)
+     * nor precomputed w[10..13] / e[7] activation words can survive an in-place mutation. */
+    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
+        if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
+            GIV(methodCache)[i + MethodCacheSelector] = 0;
+            GIV(methodCache)[i + 7] = 0;
+            ((uint32_t *)&GIV(methodCache)[i])[13] = 0U;
+            found = 1;
+        }
+    }
+    if (!g_jit_num_methods) {
+        if (found && !always_inval_fc) {
+            llvmir_jit_invalidate_fast_classes();
+            llvmir_clean_closure_invalidate(0);
+        }
+        return;
+    }
     Oop m = (Oop)methodOop;
-    int found = 0;
 
     /* Clear any PIC slot across all compiled methods that targets `m` */
     for (uint32_t i = 0; i < g_jit_num_methods; i++) {
@@ -2366,15 +2399,6 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
             g_jit_mega_cache[k].class_tag = 0;
             g_jit_mega_cache[k].callee_method = 0;
             g_jit_mega_cache[k].target_entry = NULL;
-            found = 1;
-        }
-    }
-
-    /* Clear methodCache JIT entry for `m` */
-    for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
-        if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
-            GIV(methodCache)[i + 7] = 0;
-            ((uint32_t *)&GIV(methodCache)[i])[13] = llvmir_jit_initial_threshold(m);
             found = 1;
         }
     }
@@ -2425,7 +2449,6 @@ llvmir_jit_flush_method_impl(sqInt methodOop, int always_inval_fc)
 static void
 llvmir_jit_flush_method(sqInt methodOop)
 {
-    DECL_MAYBE_SQ_GLOBAL_STRUCT;
     int seen = llvmir_jit_maybe_seen((Oop)methodOop);
     if (!seen) {
         int in_ns = llvmir_oop_in_newspace((Oop)methodOop);
@@ -2436,22 +2459,7 @@ llvmir_jit_flush_method(sqInt methodOop)
         }
 #ifdef LLVM_IR_AOT
         if (in_ns) {
-            if (g_aot_newspace_matched && GIV(statFullGCs) != g_aot_newspace_fgc) {
-                g_aot_newspace_matched = 0U;
-            }
-            if (!g_aot_newspace_matched) {
-                return;
-            }
-            /* NewSpace method cannot be cached in OldSpace-only g_aot_fast_flags:
-             * advance fast-flags epoch alongside g_aot_epoch so valid flags aren't rescanned. */
-            if (g_aot_fast_flags_epoch == g_aot_epoch) {
-                g_aot_epoch++;
-                g_aot_fast_flags_epoch = g_aot_epoch;
-            } else {
-                g_aot_epoch++;
-            }
-            llvmir_aot_check_spec_epoch_bump();
-            g_aot_stat_invals++;
+            llvmir_aot_bump_epoch_newspace();
             return;
         }
         g_aot_epoch++;
@@ -2467,34 +2475,18 @@ llvmir_jit_flush_method(sqInt methodOop)
 static void
 llvmir_jit_flush_method_on_write(sqInt methodOop)
 {
-    DECL_MAYBE_SQ_GLOBAL_STRUCT;
     int seen = llvmir_jit_maybe_seen((Oop)methodOop);
     int in_ns = llvmir_oop_in_newspace((Oop)methodOop);
     if (!seen && !in_ns) {
         llvmir_clean_closure_invalidate(0);
     }
 #ifdef LLVM_IR_AOT
-    /* Brand-new NewSpace CompiledMethod/CompiledBlock being constructed by OpalCompiler:
-     * if unseen by JIT/methodCache AND no NewSpace method has matched AOT since the last
-     * FullGC/invalidation, skip bumping g_aot_epoch & wiping g_aot_fast_flags in 2 ns!
-     * (AOT RO lookup rejects NewSpace methods, and any OldSpace literalAt:put: writing a
-     * NewSpace block into an OldSpace AOT method triggers this hook on the OldSpace method.) */
     if (in_ns) {
-        if (g_aot_newspace_matched && GIV(statFullGCs) != g_aot_newspace_fgc) {
-            g_aot_newspace_matched = 0U;
-        }
-        if (!seen && !g_aot_newspace_matched) {
+        if (!seen && llvmir_aot_is_unobserved_eden((Oop)methodOop)) {
             return;
         }
         if (!seen) {
-            if (g_aot_fast_flags_epoch == g_aot_epoch) {
-                g_aot_epoch++;
-                g_aot_fast_flags_epoch = g_aot_epoch;
-            } else {
-                g_aot_epoch++;
-            }
-            llvmir_aot_check_spec_epoch_bump();
-            g_aot_stat_invals++;
+            llvmir_aot_bump_epoch_newspace();
             return;
         }
     } else {
@@ -4185,6 +4177,9 @@ llvmir_jit_compile_method(Oop m)
     uint32_t hdr = *(uint32_t *)(uintptr_t)m;
     uint32_t fmt = (hdr >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK;
     if (fmt < SPUR_FMT_FIRST_METHOD) return NULL;
+#ifdef LLVM_IR_AOT
+    llvmir_aot_observe_eden_if_in_eden(m);
+#endif
 
     uint32_t jhints = llvmir_jit_method_hints(m);
     if ((jhints & LLVMIR_JIT_HINT_NEVER) != 0U) {
@@ -4591,7 +4586,7 @@ llvmir_jit_compile_method(Oop m)
     if (g_jit_num_methods >= LLVMIR_JIT_MAX_METHODS
         || g_jit_code_used + code_aligned > g_jit_code_limit
         || g_jit_data_used + est_data > LLVMIR_JIT_DATA_BYTES) {
-        llvmir_jit_flush_all_impl(0);
+        llvmir_jit_flush_all_impl(0, 0);
     }
 
     /* Allocate RW data pool structures (u32_pool LAST so unused slack is reclaimed cleanly!) */
@@ -4722,7 +4717,7 @@ llvmir_jit_compile_method(Oop m)
     if (!patch_ok) {
         if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
             g_jit_arena_disabled = 1;
-            llvmir_jit_flush_all_impl(0);
+            llvmir_jit_flush_all_impl(0, 0);
         } else {
             g_jit_data_used = saved_data_used;
         }
@@ -4738,7 +4733,7 @@ llvmir_jit_compile_method(Oop m)
     /* Re-seal code page(s) RX immediately & flush I-cache on AArch64 (strict W^X!) */
     if (!llvmir_jit_end_code_write((void *)p_start, p_len, alloc_base, total_alloc_code)) {
         g_jit_arena_disabled = 1;
-        llvmir_jit_flush_all_impl(0);
+        llvmir_jit_flush_all_impl(0, 0);
         g_jit_stat_declined++;
         return NULL;
     }

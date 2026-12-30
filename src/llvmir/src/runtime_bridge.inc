@@ -435,8 +435,46 @@ static uint32_t g_aot_mc_slot_ispt = 0xFFFFFFFFU;
 static uint64_t g_aot_seen_bloom[1024] __attribute__((aligned(64)));
 static sqInt    g_aot_bloom_scav = -1;
 static sqInt    g_aot_bloom_fgc  = -1;
-static uint8_t  g_aot_newspace_matched = 0U;
-static sqInt    g_aot_newspace_fgc = -1;
+static usqInt   g_aot_eden_watermark      = 0U;
+static sqInt    g_aot_eden_watermark_scav = -1;
+static sqInt    g_aot_eden_watermark_fgc  = -1;
+
+static inline void
+llvmir_aot_observe_eden(void)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    g_aot_eden_watermark      = (usqInt)GIV(freeStart);
+    g_aot_eden_watermark_scav = GIV(statScavenges);
+    g_aot_eden_watermark_fgc  = GIV(statFullGCs);
+}
+
+static inline void
+llvmir_aot_observe_eden_if_in_eden(Oop m)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!OOP_IS_PTR(m)) return;
+    usqInt mu = (usqInt)m;
+    if (mu >= (usqInt)GIV(eden).start && mu < (usqInt)GIV(freeStart)) {
+        g_aot_eden_watermark      = (usqInt)GIV(freeStart);
+        g_aot_eden_watermark_scav = GIV(statScavenges);
+        g_aot_eden_watermark_fgc  = GIV(statFullGCs);
+    }
+}
+
+static inline int
+llvmir_aot_is_unobserved_eden(Oop m)
+{
+    DECL_MAYBE_SQ_GLOBAL_STRUCT;
+    if (!OOP_IS_PTR(m)) return 0;
+    usqInt mu = (usqInt)m;
+    if (mu < (usqInt)GIV(eden).start || mu >= (usqInt)GIV(freeStart)) {
+        return 0;
+    }
+    return g_aot_eden_watermark == 0U
+        || GIV(statScavenges) != g_aot_eden_watermark_scav
+        || GIV(statFullGCs) != g_aot_eden_watermark_fgc
+        || mu >= g_aot_eden_watermark;
+}
 
 static inline void
 llvmir_aot_mark_seen(Oop m)
@@ -1122,6 +1160,7 @@ llvmir_aot_compute_key_impl(uintptr_t method_oop, LLVMIRAotMethodKey *out)
     if (!llvmir_aot_extract_method_meta(method_oop, &hd, &bc_len, &bc)) {
         return 0;
     }
+    llvmir_aot_observe_eden_if_in_eden((Oop)method_oop);
     out->header_oop = hd;
     out->bc_len     = bc_len;
     out->bc_bytes   = bc;
@@ -1276,14 +1315,9 @@ llvmir_aot_lookup_index(Oop m)
 {
     int32_t idx = llvmir_aot_lookup_index_ro(m);
     if (idx >= 0) {
-        DECL_MAYBE_SQ_GLOBAL_STRUCT;
         g_aot_stat_matches++;
         llvmir_aot_mark_seen(m);
-        if ((usqInt)m >= GIV(memoryMap)->newSpaceStart
-            && (usqInt)m < GIV(memoryMap)->newSpaceEnd) {
-            g_aot_newspace_matched = 1U;
-            g_aot_newspace_fgc = GIV(statFullGCs);
-        }
+        llvmir_aot_observe_eden_if_in_eden(m);
 #ifdef LLVM_IR_JIT
         llvmir_jit_mark_seen(m);
 #endif
@@ -1359,13 +1393,27 @@ llvmir_aot_check_spec_epoch_bump(void)
     }
 }
 
+static inline void
+llvmir_aot_bump_epoch_newspace(void)
+{
+    /* NewSpace method cannot be cached in OldSpace-only g_aot_fast_flags:
+     * advance fast-flags epoch alongside g_aot_epoch so valid OldSpace flags aren't rescanned. */
+    if (g_aot_fast_flags_epoch == g_aot_epoch) {
+        g_aot_epoch++;
+        g_aot_fast_flags_epoch = g_aot_epoch;
+    } else {
+        g_aot_epoch++;
+    }
+    llvmir_aot_check_spec_epoch_bump();
+    g_aot_stat_invals++;
+}
+
 static void
 llvmir_aot_invalidate_all(void)
 {
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     g_aot_epoch++;
     llvmir_aot_check_spec_epoch_bump();
-    g_aot_newspace_matched = 0U;
     llvmir_aot_clear_fast_flags();
     llvmir_clean_closure_invalidate(0);
     llvmir_mm_flush_cache();
@@ -1391,7 +1439,12 @@ llvmir_aot_is_seen_or_old(Oop m)
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     usqInt mu = (usqInt)m;
     if (mu >= GIV(memoryMap)->newSpaceStart && mu < GIV(memoryMap)->newSpaceEnd) {
-        if (GIV(statScavenges) == g_aot_bloom_scav && !llvmir_aot_maybe_seen(m)) {
+        if (llvmir_aot_is_unobserved_eden(m)) {
+            return 0;
+        }
+        if (GIV(statScavenges) == g_aot_bloom_scav
+            && GIV(statFullGCs) == g_aot_bloom_fgc
+            && !llvmir_aot_maybe_seen(m)) {
             return 0;
         }
     }
@@ -1405,46 +1458,17 @@ llvmir_aot_flush_method(sqInt methodOop)
     usqInt mu = (usqInt)methodOop;
     int in_newspace = (mu >= GIV(memoryMap)->newSpaceStart && mu < GIV(memoryMap)->newSpaceEnd);
     if (in_newspace) {
-        /* Spur FullGC compacts and empties NewSpace, so any pre-FullGC NewSpace AOT match
-         * has either been tenured into OldSpace (handled by the non-NewSpace path) or freed. */
-        if (g_aot_newspace_matched && GIV(statFullGCs) != g_aot_newspace_fgc) {
-            g_aot_newspace_matched = 0U;
+        if (llvmir_aot_is_unobserved_eden((Oop)methodOop)) {
+            return;
         }
         if (GIV(statScavenges) != g_aot_bloom_scav || GIV(statFullGCs) != g_aot_bloom_fgc) {
             llvmir_aot_sync_bloom_gc();
         }
         int seen = llvmir_aot_maybe_seen((Oop)methodOop);
+        llvmir_aot_bump_epoch_newspace();
         if (!seen) {
-            /* Fast path for brand-new OpalCompiler NewSpace CompiledMethods:
-             * - Neither g_aot_fast_flags nor g_clean_closure_ci ever caches NewSpace methods
-             *   (enforced in llvmir_aot_lookup_method_ro, record_fast_class, clean_closure_on_mc_fill).
-             * - If no NewSpace method has matched AOT since the last invalidate/FullGC,
-             *   no active AOT frame can be executing a NewSpace method either! */
-            if (!g_aot_newspace_matched) {
-                return;
-            }
-            /* Conservative bail for active NewSpace AOT frame whose Bloom bit was cleared on scavenge.
-             * Advance fast-flags epoch alongside g_aot_epoch since g_aot_fast_flags is OldSpace-only. */
-            if (g_aot_fast_flags_epoch == g_aot_epoch) {
-                g_aot_epoch++;
-                g_aot_fast_flags_epoch = g_aot_epoch;
-            } else {
-                g_aot_epoch++;
-            }
-            llvmir_aot_check_spec_epoch_bump();
-            g_aot_stat_invals++;
             return;
         }
-        /* Seen NewSpace method: bump epoch & clear its methodCache entries, but preserve
-         * OldSpace-only g_aot_fast_flags (advancing its epoch if already current) & g_clean_closure_ci! */
-        if (g_aot_fast_flags_epoch == g_aot_epoch) {
-            g_aot_epoch++;
-            g_aot_fast_flags_epoch = g_aot_epoch;
-        } else {
-            g_aot_epoch++;
-        }
-        llvmir_aot_check_spec_epoch_bump();
-        g_aot_stat_invals++;
     } else {
         g_aot_epoch++;
         llvmir_aot_check_spec_epoch_bump();
@@ -1454,12 +1478,9 @@ llvmir_aot_flush_method(sqInt methodOop)
     }
     for (sqInt i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheMethod] == methodOop) {
+            GIV(methodCache)[i + MethodCacheSelector] = 0;
             GIV(methodCache)[i + 7] = 0;
-#ifdef LLVM_IR_JIT
-            ((uint32_t *)&GIV(methodCache)[i])[13] = llvmir_jit_initial_threshold((Oop)methodOop);
-#else
             ((uint32_t *)&GIV(methodCache)[i])[13] = 0U;
-#endif
         }
     }
 }
@@ -1480,11 +1501,12 @@ llvmir_aot_check_first_call(LLVMIRHotState *st, char *caller_fp)
     DECL_MAYBE_SQ_GLOBAL_STRUCT;
     char *nfp = GIV(framePointer);
     if (nfp == caller_fp) return;
+    Oop nm = (Oop)GIV(method);
+    if (!OOP_IS_PTR(nm)) return;
+    llvmir_aot_observe_eden_if_in_eden(nm);
     /* Only intercept fresh unmarried non-block CompiledMethod frames with a non-NULL caller on same StackPage */
     if (*(void **)nfp == NULL) return;
     if (*(uint8_t *)(nfp - 22) != 0U || *(uint8_t *)(nfp - 21) != 0U) return;
-    Oop nm = (Oop)GIV(method);
-    if (!OOP_IS_PTR(nm)) return;
     uint64_t hd = *(uint64_t *)((char *)(uintptr_t)nm + 8);
     uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
     if (GIV(instructionPointer) != (char *)(uintptr_t)nm + bc_start) return;
@@ -1520,6 +1542,7 @@ llvmir_aot_check_osr(LLVMIRHotState *st)
     if (*(uint8_t *)(nfp - 21) != 0U) return; /* must not be a block frame */
     Oop nm = st->out_method;
     if (!OOP_IS_PTR(nm)) return;
+    llvmir_aot_observe_eden_if_in_eden(nm);
     uint64_t hd = *(uint64_t *)((char *)(uintptr_t)nm + 8);
     uint32_t bc_start = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
     uintptr_t ip_u = (uintptr_t)st->out_ip;
@@ -2845,6 +2868,9 @@ llvmirFillMethodCacheEntry(sqIntptr_t *e, sqInt m)
     uint32_t *w = (uint32_t *)e;
     uint32_t nn = 255, na = 0, nt;
     usqInt hd = 0;
+#ifdef LLVM_IR_AOT
+    llvmir_aot_observe_eden_if_in_eden((Oop)m);
+#endif
     if (((m & 7) == 0) && ((((usqInt)longAt(m)) >> 24) & 31) >= 24) {
         hd = (usqInt)longAt(m + 8);
         na = (uint32_t)((hd >> 27) & 15);
@@ -2976,7 +3002,26 @@ llvmirRefillMethodCache(void)
     sqInt i;
     for (i = 0; i < MethodCacheSize; i += MethodCacheEntrySize) {
         if (GIV(methodCache)[i + MethodCacheSelector] && GIV(methodCache)[i + MethodCacheMethod]) {
-            llvmirFillMethodCacheEntry(&GIV(methodCache)[i], GIV(methodCache)[i + MethodCacheMethod]);
+            sqInt m = GIV(methodCache)[i + MethodCacheMethod];
+            void (*pf)(void) = primitiveInvokeObjectAsMethod;
+            if (((m & 7) == 0) && ((((usqInt)longAt(m)) >> 24) & 31) >= 24) {
+                usqInt hd = (usqInt)longAt(m + 8);
+                sqInt pidx = 0;
+                if (hd & AlternateHeaderHasPrimFlag) {
+                    uint32_t mfmt = (uint32_t)((((usqInt)longAt(m)) >> SPUR_FORMAT_SHIFT) & SPUR_FORMAT_MASK);
+                    uint64_t mns = (uint64_t)*(uint8_t *)((char *)(uintptr_t)m + 7);
+                    if (mns == 255ULL) mns = (*(uint64_t *)((char *)(uintptr_t)m - 8)) & 0x00FFFFFFFFFFFFFFULL;
+                    uint64_t mbytes = 8ULL + mns * 8ULL - (uint64_t)(mfmt & 7U);
+                    uint32_t bcs0 = (uint32_t)(hd & 0x3FFF8ULL) + 16U;
+                    if (mbytes >= (uint64_t)bcs0 + 3ULL) {
+                        const uint8_t *bc0 = (const uint8_t *)(uintptr_t)m + bcs0;
+                        pidx = (sqInt)((uint32_t)bc0[1] | ((uint32_t)bc0[2] << 8));
+                    }
+                }
+                pf = (pidx > MaxPrimitiveIndex) ? 0 : primitiveTable[pidx];
+            }
+            GIV(methodCache)[i + MethodCachePrimFunction] = (sqIntptr_t)pf;
+            llvmirFillMethodCacheEntry(&GIV(methodCache)[i], m);
         }
     }
 }
@@ -3926,6 +3971,9 @@ llvmir_rt_aot_prim(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *arg_fp,
             return 1;
         }
         if (GIV(framePointer) != savedFP) {
+            if (OOP_IS_PTR((Oop)GIV(method))) {
+                llvmir_aot_observe_eden_if_in_eden((Oop)GIV(method));
+            }
 #ifndef __EMSCRIPTEN__
             /* If primitiveMultiDispatch activated a fresh unmarried non-block AOT target_m,
              * run target_m's AOT native code directly so the AOT caller never bails to Pass 1!
@@ -4060,6 +4108,9 @@ llvmir_rt_aot_send_miss(LLVMIRHotState *st, char *arg_ip, char *arg_sp, char *ar
     /* If send_miss activated a fresh unmarried non-block AOT callee on the same StackPage,
      * run it directly so the AOT caller (e.g. Integer>>benchmark calling atAllPut:) stays in AOT! */
     char *nfp = GIV(framePointer);
+    if (nfp != arg_fp && OOP_IS_PTR((Oop)GIV(method))) {
+        llvmir_aot_observe_eden_if_in_eden((Oop)GIV(method));
+    }
     if (nfp != arg_fp && *(void **)nfp == (void *)arg_fp && arg_depth < 64U
         && *(uint8_t *)(nfp - 22) == 0U && *(uint8_t *)(nfp - 21) == 0U
         && g_aot_epoch == ep0) {
@@ -4333,7 +4384,7 @@ llvmir_aot_flush_vm_caches(int bump_epoch)
         synced->aotOutEpoch = 0ULL;
     }
 #ifdef LLVM_IR_JIT
-    llvmir_jit_flush_all_impl(bump_epoch);
+    llvmir_jit_flush_all_impl(bump_epoch, bump_epoch);
 #else
     llvmir_mm_flush_cache();
     if (bump_epoch) {
@@ -4604,6 +4655,7 @@ llvmir_orc_register_entry(uintptr_t method_oop, uint32_t flags, void *aot_fn,
     }
 
     llvmir_aot_flush_vm_caches(0);
+    llvmir_aot_observe_eden();
     return new_slot_idx;
 }
 
@@ -4721,6 +4773,7 @@ llvmir_orc_slot_stats(int32_t slot_idx, LLVMIRAotSlotStats *out)
 static void
 llvmir_orc_registry_stats(LLVMIRAotRegistryStats *out)
 {
+    llvmir_aot_observe_eden();
     if (!g_aot_htab_ready) {
         llvmir_aot_init_htab();
     }
@@ -4748,6 +4801,7 @@ llvmir_orc_set_option(uint32_t key, int64_t val)
 static uint64_t
 llvmir_orc_get_aot_epoch(void)
 {
+    llvmir_aot_observe_eden();
     return g_aot_epoch;
 }
 
