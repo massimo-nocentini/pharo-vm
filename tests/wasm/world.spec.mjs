@@ -116,7 +116,7 @@ function wrongFonts(p, fonts) {
     const cls = p.fonts[which];
     if (freetype ? cls !== 'FreeTypeFont' : !cls || cls === 'FreeTypeFont') wrong.push(which + ' ' + cls);
   }
-  // (an image with a fonts.st family set — ModernBluecurveFonts ('Luxi Sans' + 'Noto Sans Mono') in the batteries image, or NotoSansFonts / GoogleSans / GoogleSansFonts — keeps it; the others have the stock fonts)
+  // (an image with a fonts.st family set — NotoSansFonts ('Noto Sans' + 'Noto Sans Mono') in the batteries image, or ModernBluecurveFonts / GoogleSans / GoogleSansFonts — keeps it; the others have the stock fonts)
   const sets = p.fonts.sets || [];
   const activeSet = ('inUse' in p.fonts) ? p.fonts.inUse
     : (sets.includes('NotoSansFonts') ? 'NotoSansFonts'

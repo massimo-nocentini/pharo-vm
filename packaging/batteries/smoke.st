@@ -3,8 +3,8 @@
 	[BATTERIES_SMOKE=native] pharo --headless Pharo15-batteries.image --no-default-preferences st --no-source packaging/batteries/smoke.st
 
 The image starts again (so the save of load.st left nothing running), has the classes of every project and the RTree
-of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are those of Bluecurve in full colour, its facades answer in Smalltalk, its standard fonts are
-Luxi Sans and Noto Sans Mono (drawn by FreeType, with glyphs for λ/→ in code, when FreeType is on), its UI theme is ModernBluecurveTheme (Red Hat Bluecurve, with 1-call ModernAdwaitaLightTheme / ModernMaterial3LightTheme / ModernLightTheme / ModernDarkTheme switching), and the
+of the fork, the page of the first opening still to show (PharoBatteriesWelcome), the icons of its UI are the Material Symbols in monochrome gray, its facades answer in Smalltalk, its standard fonts are
+Noto Sans and Noto Sans Mono (drawn by FreeType with glyphs for λ/… in UI and λ/→ in code, when FreeType is on), its UI theme is ModernLightTheme (neutral Gray UI palette, with 1-call ModernDarkTheme / ModernAdwaitaLightTheme / ModernMaterial3LightTheme / Nord / Catppuccin / ModernBluecurveTheme switching), and the
 tests of a few packages pass:
 
 	basic (any VM, the default): RTree-Tests, TimSort-Smalltalk-Tests, VM-Plugins-Primitives-Tests (the
@@ -23,8 +23,8 @@ tests of a few packages pass:
 	        Delimcc-Continuation-Tests and ContinuationTest (Pharo's, with the fixes of Delimcc-Continuation),
 	        MaterialSymbols-Tests and Bluecurve-Tests (which put the icons back after each test) and
 	        MaterialSymbols-Protocols-Tests (the protocol symbols, in headless Calypso browsers), FontsST-Noto-Tests (Noto
-	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), FontsST-Luxi-Tests, ModernMorphic-Tests, ModernMorphic-GTK-Tests, ModernMorphic-Material3-Tests
-	        and ModernMorphic-Bluecurve-Tests (ModernBluecurveTheme, ModernAdwaitaLightTheme, ModernMaterial3LightTheme, ModernLightTheme and ModernDarkTheme, Athens-Cairo FFI vector stamps and SHA-256 guarded HiDPI overrides,
+	        Sans, Noto Serif, Noto Sans Mono, Noto Sans Display and Noto Sans Symbols, which put the standard fonts back after each test), FontsST-Luxi-Tests, ModernMorphic-Tests, ModernMorphic-GTK-Tests, ModernMorphic-Material3-Tests,
+	        ModernMorphic-Nord-Tests, ModernMorphic-Catppuccin-Tests and ModernMorphic-Bluecurve-Tests (ModernLightTheme, ModernDarkTheme, ModernAdwaitaLightTheme, ModernMaterial3LightTheme, Nord, Catppuccin and ModernBluecurveTheme, Athens-Cairo FFI vector stamps and SHA-256 guarded HiDPI overrides,
 	        which put the theme and standard fonts back after each test), Fzf-Tests (pure Smalltalk fuzzy matching engine
 	        ported from junegunn/fzf and FzfSpotter index/dive-in/UI/registration tests), AI-Core-Tests,
 	        AI-Gemini-Decisions-Tests and AI-Gemini-Decisions-UI-Tests (offline Gemini Decisions API wire-schema,
@@ -123,37 +123,38 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 			 (each class lookupSelector: #startUp:) methodClass == externalObject class ]) ifTrue: [
 				problems add: each name , ' inherits startUp: of ExternalObject' ] ] ].
 
-"the icons of the UI, as load.st left them: Bluecurve in full colour (neither tinted nor monochrome: some of the pixels
- of these keys, which the pack draws itself, are not gray)"
-((ThemeIcons classVarNamed: #Current) ifNil: [ nil ] ifNotNil: [ :pack | pack class name ]) = #BluecurveThemeIcons
-	ifFalse: [ problems add: 'the icons of the UI are not BluecurveThemeIcons' ]
+"the icons of the UI, as load.st left them: the Material Symbols in gray, monochrome (five keys that take the colour of
+ the pack, and five status keys, which have fixed colours unless the pack is monochrome)"
+((ThemeIcons classVarNamed: #Current) ifNil: [ nil ] ifNotNil: [ :pack | pack class name ]) = #MaterialSymbolsThemeIcons
+	ifFalse: [ problems add: 'the icons of the UI are not MaterialSymbolsThemeIcons' ]
 	ifTrue: [
-		| pack drawn |
+		| pack gray keys |
 		pack := ThemeIcons current.
-		pack color ifNotNil: [ :color | problems add: 'the Bluecurve icons are tinted: ' , color printString ].
-		pack monochrome ifTrue: [ problems add: 'the Bluecurve icons are monochrome' ].
-		drawn := ((Smalltalk globals at: #BluecurveThemeIconsArt) entries collect: [ :each | each first ]) asSet.
-		#( #folder #smallSave #smallOpen #warning #error ) do: [ :key |
+		pack color = Color gray ifFalse: [ problems add: 'the Material Symbols are not gray: ' , pack color printString ].
+		pack monochrome ifFalse: [ problems add: 'the Material Symbols are not monochrome' ].
+		gray := (Color gray pixelValueForDepth: 32) bitAnd: 16rFFFFFF.
+		keys := #( true false ) flatCollect: [ :plain |
+			(((Smalltalk globals at: #MaterialSymbolsThemeIconsArt) entries select: [ :each | each fifth isNil = plain ])
+				collect: [ :each | each first ]) first: 5 ].
+		keys do: [ :key |
 			| form |
-			(drawn includes: key) ifFalse: [ problems add: 'Bluecurve has no icon ' , key ].
 			form := pack iconNamed: key.
 			form unhibernate.
-			(form bits anySatisfy: [ :pixel |
-				(pixel bitShift: -24) > 0 and: [
-					((pixel bitShift: -16) bitAnd: 16rFF) ~= (pixel bitAnd: 16rFF) ] ])
-				ifFalse: [ problems add: 'the icon ' , key , ' has no colour' ] ] ].
+			((form bits anySatisfy: [ :pixel | (pixel bitShift: -24) > 0 ]) and: [
+				(form bits reject: [ :pixel | (pixel bitShift: -24) = 0 ]) allSatisfy: [ :pixel |
+					(pixel bitAnd: 16rFFFFFF) = gray ] ]) ifFalse: [ problems add: 'the icon ' , key , ' is not gray' ] ] ].
 
-"the standard fonts, as load.st left them: Luxi Sans (for the UI) and Noto Sans Mono (for code); drawn by FreeType (on any VM
- that has it: the fonts are in the image), with glyphs for é/…/€ in UI and λ/→/≤ in code (Luxi has none for these)"
-(Smalltalk globals at: #ModernBluecurveFonts ifAbsent: [ nil ])
-	ifNil: [ problems add: 'no ModernBluecurveFonts' ]
+"the standard fonts, as load.st left them: Noto Sans (for the UI) and Noto Sans Mono (for code); drawn by FreeType (on any VM
+ that has it: the fonts are in the image), with glyphs for λ/… in UI and λ/→ in code"
+(Smalltalk globals at: #NotoSansFonts ifAbsent: [ nil ])
+	ifNil: [ problems add: 'no NotoSansFonts' ]
 	ifNotNil: [ :fonts |
-	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Luxi Sans and Noto Sans Mono' ].
+	fonts isDefault ifFalse: [ problems add: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
 	fonts isFreeTypeAvailable ifTrue: [
 		{
-			{ StandardFonts defaultFont. 'Luxi Sans'. #( 16rE9 16r2026 16r20AC ) }.
-			{ StandardFonts codeFont. 'Noto Sans Mono'. #( 16r3BB 16r2192 16r2264 ) }.
-			{ StandardFonts menuFont. 'Luxi Sans'. #( 16rE9 16r2026 16r20AC ) }
+			{ StandardFonts defaultFont. 'Noto Sans'. #( 16r3BB 16r2026 ) }.
+			{ StandardFonts codeFont. 'Noto Sans Mono'. #( 16r3BB 16r2192 ) }.
+			{ StandardFonts menuFont. 'Noto Sans'. #( 16r3BB 16r2026 ) }
 		}
 			do: [ :each |
 				| font |
@@ -164,9 +165,9 @@ IceCredentialsProvider providerType = IceNonInteractiveCredentialsProvider ifTru
 						(each third allSatisfy: [ :code | (font face ffiGetCharIndex: code) ~= 0 ]) ifFalse: [
 							problems add: each second , ' is missing expected glyphs' ] ] ] ] ].
 
-"the UI theme, as load.st left it: ModernBluecurveTheme (Red Hat Bluecurve), with ModernDarkTheme, ModernMaterial3LightTheme, ModernLightTheme and ModernAdwaitaLightTheme switchable in one call, and restored cleanly with its icons and its fonts"
-UITheme current class name = #ModernBluecurveTheme
-	ifFalse: [ problems add: 'the UI theme is not ModernBluecurveTheme: ' , UITheme current class name ]
+"the UI theme, as load.st left it: ModernLightTheme (neutral Gray UI + monochrome Color gray Material Symbols + Noto Sans / Noto Sans Mono), with ModernDarkTheme, ModernMaterial3LightTheme, ModernAdwaitaLightTheme, Nord, Catppuccin and ModernBluecurveTheme switchable in one call, and restored cleanly with its icons and its fonts"
+UITheme current class name = #ModernLightTheme
+	ifFalse: [ problems add: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ]
 	ifTrue: [
 		(Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ]) ifNotNil: [ :mm |
 			[
@@ -177,25 +178,36 @@ UITheme current class name = #ModernBluecurveTheme
 			mm installMaterial3Light.
 			UITheme current class name = #ModernMaterial3LightTheme
 				ifFalse: [ problems add: 'ModernMorphic installMaterial3Light did not activate ModernMaterial3LightTheme' ].
-			mm installLight.
-			UITheme current class name = #ModernLightTheme
-				ifFalse: [ problems add: 'ModernMorphic installLight did not activate ModernLightTheme' ].
 			mm installAdwaitaLight.
 			UITheme current class name = #ModernAdwaitaLightTheme
 				ifFalse: [ problems add: 'ModernMorphic installAdwaitaLight did not activate ModernAdwaitaLightTheme' ].
-			((ThemeIcons classVarNamed: #Current) class name = #MaterialSymbolsThemeIcons and: [
-				(Smalltalk globals at: #NotoSansFonts) isFreeTypeAvailable not or: [ (Smalltalk globals at: #NotoSansFonts) isDefault ] ])
-				ifFalse: [ problems add: 'ModernAdwaitaLightTheme has not the Material Symbols and Noto Sans' ].
-			mm installBluecurve.
-			UITheme current class name = #ModernBluecurveTheme
-				ifFalse: [ problems add: 'ModernMorphic installBluecurve did not restore ModernBluecurveTheme' ].
+			(Smalltalk globals includesKey: #ModernBluecurveTheme) ifTrue: [
+				mm installBluecurve.
+				UITheme current class name = #ModernBluecurveTheme
+					ifFalse: [ problems add: 'ModernMorphic installBluecurve did not activate ModernBluecurveTheme' ].
+				((ThemeIcons classVarNamed: #Current) class name = #BluecurveThemeIcons and: [
+					(Smalltalk globals at: #ModernBluecurveFonts) isFreeTypeAvailable not or: [ (Smalltalk globals at: #ModernBluecurveFonts) isDefault ] ])
+					ifFalse: [ problems add: 'ModernBluecurveTheme has not BluecurveThemeIcons and ModernBluecurveFonts' ] ].
+			(mm respondsTo: #installNordDark) ifTrue: [
+				mm installNordDark.
+				UITheme current class name = #ModernNordDarkTheme
+					ifFalse: [ problems add: 'ModernMorphic installNordDark did not activate ModernNordDarkTheme' ] ].
+			(mm respondsTo: #installCatppuccinLatte) ifTrue: [
+				mm installCatppuccinLatte.
+				UITheme current class name = #ModernCatppuccinLatteTheme
+					ifFalse: [ problems add: 'ModernMorphic installCatppuccinLatte did not activate ModernCatppuccinLatteTheme' ] ].
+			mm installLight.
+			UITheme current class name = #ModernLightTheme
+				ifFalse: [ problems add: 'ModernMorphic installLight did not restore ModernLightTheme' ].
 			mm verify do: [ :each | problems add: 'ModernMorphic verify after round-trip: ' , each ] ]
 				on: Error
 				do: [ :err | problems add: 'ModernMorphic theme round-trip error: ' , err description ].
-			((ThemeIcons classVarNamed: #Current) ifNil: [ nil ] ifNotNil: [ :pack | pack class name ]) = #BluecurveThemeIcons
-				ifFalse: [ problems add: 'the icons of the UI changed after ModernMorphic round-trip' ].
-			((Smalltalk globals at: #ModernBluecurveFonts ifAbsent: [ nil ]) ifNil: [ true ] ifNotNil: [ :fonts | fonts isDefault ])
-				ifFalse: [ problems add: 'ModernBluecurveFonts is no longer default after ModernMorphic round-trip' ].
+			((ThemeIcons classVarNamed: #Current)
+				ifNil: [ false ]
+				ifNotNil: [ :pack | pack class name = #MaterialSymbolsThemeIcons and: [ pack color = Color gray and: [ pack monochrome ] ] ])
+				ifFalse: [ problems add: 'the monochrome Color gray MaterialSymbolsThemeIcons changed after ModernMorphic round-trip' ].
+			((Smalltalk globals at: #NotoSansFonts ifAbsent: [ nil ]) ifNil: [ true ] ifNotNil: [ :fonts | fonts isDefault ])
+				ifFalse: [ problems add: 'NotoSansFonts is no longer default after ModernMorphic round-trip' ].
 			((Smalltalk globals at: #ModernMorphicOverrides ifAbsent: [ nil ])
 				ifNil: [ #(  ) ]
 				ifNotNil: [ :ov | ov touchedPackageNames ]) do: [ :pkgName |
@@ -342,7 +354,7 @@ suites := #( 'RTree-Tests' 'TimSort-Smalltalk-Tests' 'VM-Plugins-Primitives-Test
 	'WebFetch-Tests' 'WebFetch-Zinc-Tests' 'Zstd-Tests' 'Lazy-Tests' 'Lazy-SQLite-Tests' 'Lazy-SimdCSV-Tests' 'Lazy-PCRE2-Tests'
 	'Lazy-WebFetch-Tests' 'CMark-Tests' 'CMark-Roassal-Tests' 'CMark-Calypso-Tests' 'Delimcc-Tests' 'Delimcc-Continuation-Tests' 'ContinuationTest'
 	'MaterialSymbols-Tests' 'MaterialSymbols-Protocols-Tests' 'Bluecurve-Tests' 'FontsST-Noto-Tests' 'FontsST-Luxi-Tests'
-	'ModernMorphic-Tests' 'ModernMorphic-GTK-Tests' 'ModernMorphic-Material3-Tests' 'ModernMorphic-Bluecurve-Tests' 'Fzf-Tests'
+	'ModernMorphic-Tests' 'ModernMorphic-GTK-Tests' 'ModernMorphic-Material3-Tests' 'ModernMorphic-Nord-Tests' 'ModernMorphic-Catppuccin-Tests' 'ModernMorphic-Bluecurve-Tests' 'Fzf-Tests'
 	'AI-Core-Tests' 'AI-Gemini-Decisions-Tests' 'AI-Gemini-Decisions-UI-Tests'
 	'LLVM-Compiler-Tests' 'LLVM-Orc-Tests' 'LLVM-VMBackend-Tests' 'LLVM-Spec-Tests' ).
 mode = 'native' ifTrue: [
@@ -359,6 +371,8 @@ optional := Dictionary new.
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Tests' 'ModernMorphic-Tests' )
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'GTKTests' 'ModernMorphic-GTK-Tests' )
 	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'Material3Tests' 'ModernMorphic-Material3-Tests' )
+	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'NordTests' 'ModernMorphic-Nord-Tests' )
+	#( 'BATTERIES_MODERNMORPHIC_GROUPS' 'CatppuccinTests' 'ModernMorphic-Catppuccin-Tests' )
 	#( 'BATTERIES_FZF_GROUPS' 'Tests' 'Fzf-Tests' )
 	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Core-Tests' )
 	#( 'BATTERIES_AI_GROUPS' 'Tests' 'AI-Gemini-Decisions-Tests' )

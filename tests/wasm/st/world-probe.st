@@ -26,7 +26,7 @@
 	               for the standard fonts default, code, menu and windowTitle, and for
 	               the first item of the menubar (menubar, or null), the family of
 	               the default font (family) and of the code font (codeFamily), the active
-	               set of fonts.st (inUse: 'ModernBluecurveFonts' in the batteries image, or null),
+	               set of fonts.st (inUse: 'NotoSansFonts' in the batteries image, or null),
 	               and the sets of families of fonts.st that the image has (sets: the names
 	               of the classes, FontsFamilySet allSets; [] without fonts.st)
 	glyphs         whether the font that draws the default font has glyphs for a lambda
@@ -36,8 +36,8 @@
 	codeGlyphs     whether the font that draws the code font has glyphs for a lambda
 	               and a right arrow (U+03BB and U+2192)
 	latinGlyphs    whether the fonts that draw the default font and the code font have glyphs
-	               for e with an acute and a horizontal ellipsis (U+00E9 and U+2026): the
-	               Luxi Sans of the batteries image has, but no lambda
+	               for e with an acute and a horizontal ellipsis (U+00E9 and U+2026): Luxi Sans
+	               (when Bluecurve is active) has them, though no lambda
 	scene          what the last scene asked for opened, or null: {name, request, done, error,
 	               absent, windows}, with request the number of the request, done whether
 	               it ran, error what it raised, absent whether the class it opens is not

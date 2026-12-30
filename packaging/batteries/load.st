@@ -27,13 +27,13 @@
 	Delimcc              github://massimo-nocentini/delimcc.st:master            default (FileTree, at the root of the repository)
 	MaterialIcons        github://massimo-nocentini/material-icons.st:master/src SymbolsThemePack SymbolsTests
 	                     SymbolsProtocols SymbolsProtocolsTests (default: UI theme pack + 150 protocol symbols, without full 3944 catalog)
-	                     BluecurveThemePack BluecurveTests (the full-colour icons of the default theme),
+	                     BluecurveThemePack BluecurveTests (the full-colour icons of the Bluecurve theme),
 	                     then MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.
 	FontsST              github://massimo-nocentini/fonts.st:master/src          Noto NotoTests (Noto Sans, Noto Serif, Noto Sans Mono, Noto Sans Display, Noto Sans Symbols and Tests)
-	                     Luxi LuxiTests (Luxi Sans, the UI font of the default theme, Luxi Serif and Luxi Mono),
+	                     Luxi LuxiTests (Luxi Sans, the UI font of the Bluecurve theme, Luxi Serif and Luxi Mono),
 	                     then NotoSansFonts useAsDefault.
-	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides, GTK, Material3 and Tests)
-	                     Bluecurve BluecurveTests, then ModernMorphic installBluecurve.
+	ModernMorphic        github://massimo-nocentini/modern-morphic.st:master/src default (Core, Overrides, GTK, Material3, Nord, Catppuccin and Tests)
+	                     Bluecurve BluecurveTests, then ModernMorphic installLight.
 	Fzf                  github://massimo-nocentini/fzf.st:master/src            default (Core, Spotter and Tests)
 	AI                   github://massimo-nocentini/ai.st:master/src             default (Core, Gemini-Decisions, Gemini-Decisions-UI and Tests)
 
@@ -56,18 +56,19 @@ BaselineOfRoassalMN: nothing loads BaselineOfRoassal).  MaterialIcons comes next
 (MaterialProtocolSymbols + MaterialProtocolSymbolsArt) and their tests — without the full 3944-symbol catalog
 (SymbolsRoundedSmall), their 192-pixel masters, Material Icons Rounded, or the filled symbols — and the expression
 after it makes the pack the icons of the UI, every key in gray,
-the status keys of tests, errors and warnings too (monochrome), until ModernMorphic, below, replaces them with the
-Bluecurve icons.  FontsST
+the status keys of tests, errors and warnings too (monochrome): the image is saved with it (and BluecurveThemeIcons loaded for
+ModernBluecurveTheme).  FontsST
 comes next, with Google Noto (`Noto Sans` for the UI, `Noto Sans Mono` for code, plus `Noto Serif`,
 `Noto Sans Display` and `Noto Sans Symbols`, SIL Open Font License 1.1 with no Reserved Font Name),
-embedded in the image, and its tests (`FontsST-Noto-Tests`); the expression after it makes them the standard fonts:
-the UI in Noto Sans, code in Noto Sans Mono, at the point sizes of the stock image, until ModernMorphic makes the UI ones Luxi Sans.
-The themes but Bluecurve go back to Noto and to the Material Symbols when they are chosen.  ModernMorphic comes last (after FontsST, whose lock its
-baseline honours), with ModernAdwaitaLightTheme (GTK4 / Libadwaita Light), ModernMaterial3LightTheme (Google Material 3 Light),
-ModernLightTheme, ModernDarkTheme and ModernBluecurveTheme (Red Hat Bluecurve, GPL-3.0-or-later as its icons), Athens-Cairo FFI
-vector stamps and SHA-256 guarded HiDPI overrides; the expression after it makes Bluecurve the active theme of the UI, with
-the full-colour BluecurveThemeIcons, Luxi Sans for the UI and Noto Sans Mono for code (ModernBluecurveFonts): Luxi Mono has no
-Greek letters, arrows or mathematical signs.
+embedded in the image, its tests (`FontsST-Noto-Tests`), and `Luxi` (`Luxi Sans`, `Luxi Serif`, `Luxi Mono` and `FontsST-Luxi-Tests`);
+the expression after it makes Noto the standard fonts:
+the UI in Noto Sans, code in Noto Sans Mono, at the point sizes of the stock image.  ModernMorphic comes last (after FontsST, whose lock its
+baseline honours), with ModernLightTheme (neutral Gray UI palette + monochrome Color gray Material Symbols), ModernDarkTheme,
+ModernAdwaitaLightTheme (GTK4 / Libadwaita Light), ModernMaterial3LightTheme (Google Material 3 Light),
+ModernNordDarkTheme / ModernNordLightTheme, ModernCatppuccinLatteTheme..MochaTheme, and ModernBluecurveTheme (Red Hat Bluecurve,
+GPL-3.0-or-later as its icons, using BluecurveThemeIcons and Luxi Sans + Noto Sans Mono), Athens-Cairo FFI
+vector stamps and SHA-256 guarded HiDPI overrides; the expression after it makes ModernLightTheme the active theme of the UI, with
+monochrome Color gray MaterialSymbolsThemeIcons and Noto Sans / Noto Sans Mono (NotoSansFonts).
 
 After the projects, the package PharoBatteries-Welcome of welcome/ is installed, with the text welcome/welcome.md: the
 page that the image shows the first time that it is opened with a display (PharoBatteriesWelcome).
@@ -90,8 +91,8 @@ Pharo ships BaselineOfRoassal and the Roassal and RTree packages, which Monticel
 asks whether to load the new versions over them (MCMergeOrLoadWarning), and the answer is Load (a plain resume
 would keep the methods of the image).  Any other warning is printed and resumed.  Any error stops the script with
 exit status 1, before the image is saved.  After the load: the fork's RTree must be there (RTNaryTreeCollection,
-and no RTree package left modified), the icons of the UI must be BluecurveThemeIcons, the standard fonts
-Luxi Sans and Noto Sans Mono (ModernBluecurveFonts isDefault), the UI theme ModernBluecurveTheme (with no core Pharo package left
+and no RTree package left modified), the icons of the UI must be MaterialSymbolsThemeIcons in monochrome Color gray, the standard fonts
+Noto Sans and Noto Sans Mono (NotoSansFonts isDefault), the UI theme ModernLightTheme (with no core Pharo package left
 modified), LGitLibrary>>#initializeStructures must be the
 override of VM-Plugins-Primitives-Overrides-LibGit (VMPluginsPrimitives' group Overrides: the layouts of the LGit
 structures computed again when the image starts under another libgit2 than the one it was built on, docs/CairoStack.md),
@@ -139,7 +140,7 @@ projects := {
 	{ 'MATERIALICONS'. 'MaterialIcons'. 'github://massimo-nocentini/material-icons.st:master/src'.
 		#( 'SymbolsThemePack' 'SymbolsTests' 'SymbolsProtocols' 'SymbolsProtocolsTests' 'BluecurveThemePack' 'BluecurveTests' ). 'MaterialSymbolsThemeIcons installColor: Color gray monochrome: true.' }.
 	{ 'FONTS'. 'FontsST'. 'github://massimo-nocentini/fonts.st:master/src'. #( 'Noto' 'NotoTests' 'Luxi' 'LuxiTests' ). 'Smalltalk globals at: #NotoSansFonts ifPresent: [ :fonts | fonts useAsDefault ].' }.
-	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' 'Bluecurve' 'BluecurveTests' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installBluecurve. ModernCairoStamps flushCache ].' }.
+	{ 'MODERNMORPHIC'. 'ModernMorphic'. 'github://massimo-nocentini/modern-morphic.st:master/src'. #( 'default' 'Bluecurve' 'BluecurveTests' ). 'Smalltalk globals at: #ModernMorphic ifPresent: [ :mm | mm installLight. ModernCairoStamps flushCache ].' }.
 	{ 'FZF'. 'Fzf'. 'github://massimo-nocentini/fzf.st:master/src'. #( 'default' ) }.
 	{ 'AI'. 'AI'. 'github://massimo-nocentini/ai.st:master/src'. #( 'default' ) } }.
 "{ key. baseline. repository. groups. the expression evaluated after the load, or nil. whether BATTERIES_<KEY> gave the repository }"
@@ -253,17 +254,19 @@ line value: 'Batteries: LGitLibrary>>#initializeStructures of VM-Plugins-Primiti
 	, ((Smalltalk at: #VMPrimitiveLibGitOverrides) structuresVersion ifNil: [ 'none (no libgit2)' ] ifNotNil: [ :version | '.' join: (version collect: [ :each | each printString ]) ]).
 "END libgit2 layouts"
 
-"The icons of the UI: Bluecurve, in full colour (ThemeIcons current would load the default pack when none is)"
-((ThemeIcons classVarNamed: #Current) ifNil: [ '' ] ifNotNil: [ :pack | pack class name ]) = #BluecurveThemeIcons
-	ifFalse: [ fail value: 'the icons of the UI are not BluecurveThemeIcons' ].
+"The icons of the UI: Material Symbols, in monochrome Color gray (ThemeIcons current would load the default pack when none is)"
+((ThemeIcons classVarNamed: #Current)
+	ifNil: [ false ]
+	ifNotNil: [ :pack | pack class name = #MaterialSymbolsThemeIcons and: [ pack color = Color gray and: [ pack monochrome ] ] ])
+	ifFalse: [ fail value: 'the icons of the UI are not monochrome Color gray MaterialSymbolsThemeIcons' ].
 
-"The standard fonts: Luxi Sans (for the UI) and Noto Sans Mono (for code), embedded (so they need no file at the next start)"
-((Smalltalk globals at: #ModernBluecurveFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
-	ifFalse: [ fail value: 'the standard fonts are not Luxi Sans and Noto Sans Mono' ].
+"The standard fonts: Noto Sans (for the UI) and Noto Sans Mono (for code), embedded (so they need no file at the next start)"
+((Smalltalk globals at: #NotoSansFonts ifAbsent: [ nil ]) ifNil: [ false ] ifNotNil: [ :fonts | fonts isDefault ])
+	ifFalse: [ fail value: 'the standard fonts are not Noto Sans and Noto Sans Mono' ].
 
-"The UI theme: ModernBluecurveTheme (Red Hat Bluecurve) of modern-morphic.st, with its guarded overrides consistent, stamp cache flushed before snapshot, and zero touched core Pharo packages marked modified"
-UITheme current class name = #ModernBluecurveTheme
-	ifFalse: [ fail value: 'the UI theme is not ModernBluecurveTheme: ' , UITheme current class name ].
+"The UI theme: ModernLightTheme (neutral Gray UI palette + monochrome gray Material Symbols) of modern-morphic.st, with its guarded overrides consistent, stamp cache flushed before snapshot, and zero touched core Pharo packages marked modified"
+UITheme current class name = #ModernLightTheme
+	ifFalse: [ fail value: 'the UI theme is not ModernLightTheme: ' , UITheme current class name ].
 ((Smalltalk globals at: #ModernMorphic ifAbsent: [ nil ]) ifNil: [ #( 'no ModernMorphic' ) ] ifNotNil: [ :mm | mm verify ])
 	ifNotEmpty: [ :problems | fail value: 'ModernMorphic verify: ' , ('; ' join: problems) ].
 (Smalltalk globals at: #ModernCairoStamps ifAbsent: [ nil ]) ifNotNil: [ :stamps |

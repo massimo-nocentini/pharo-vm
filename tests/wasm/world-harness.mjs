@@ -23,8 +23,8 @@
 // of a US layout, as world.js does, and hands them and the resizes and
 // pastes to PharoDisplay.onMessage, between slices, as vm-worker.js does.
 // It runs the world through its fonts (those of manifest.fonts: FreeType,
-// with glyphs for λ/… in UI and λ/→ in code, or for é/… in the
-// Luxi Sans of the batteries image, which has no λ, or bitmap fonts), its menus, a
+// with glyphs for λ/… in UI and λ/→ in code in Noto Sans and Noto Sans Mono
+// for the batteries image, or for é/… in Luxi Sans when Bluecurve is active, or bitmap fonts), its menus, a
 // Playground, print it, the clipboard, a resize, a burst of events, Stop
 // during a busy UI process and a save request, prints every case and a
 // table of timings (first frame, click, keystroke, resize, Stop and save,
@@ -410,7 +410,7 @@ const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.f
       const cls = p.fonts[which];
       assert(freetype ? cls === 'FreeTypeFont' : cls && cls !== 'FreeTypeFont', `the ${which} font is drawn by ${cls}`);
     }
-    // (an image with a fonts.st family set — ModernBluecurveFonts ('Luxi Sans' + 'Noto Sans Mono') in the batteries image, or NotoSansFonts / GoogleSans / GoogleSansFonts — keeps it:
+    // (an image with a fonts.st family set — NotoSansFonts ('Noto Sans' + 'Noto Sans Mono') in the batteries image, or ModernBluecurveFonts / GoogleSans / GoogleSansFonts — keeps it:
     // its UI font and its code font, which have the glyphs too; the others have the stock fonts, Source Sans Pro)
     const sets = p.fonts.sets || [];
     const activeSet = ('inUse' in p.fonts) ? p.fonts.inUse
@@ -437,7 +437,7 @@ const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.f
     assert(p.glyphs === greek(expectedUi), `glyphs for \u03bb\u2026: ${p.glyphs}`);
     if (expected) assert(p.codeGlyphs === greek(expected[1]), `glyphs for \u03bb\u2192 in the code font: ${p.codeGlyphs}`);
     if (p.modernMorphic) {
-      assert(p.theme === 'ModernBluecurveTheme', 'ModernMorphic default theme: ' + p.theme);
+      assert(p.theme === 'ModernLightTheme', 'ModernMorphic default theme: ' + p.theme);
       assert((p.modernMorphic.problems || []).length === 0, 'ModernMorphic verify: ' + JSON.stringify(p.modernMorphic.problems));
     }
   });
