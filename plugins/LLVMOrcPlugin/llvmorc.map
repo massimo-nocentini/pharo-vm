@@ -68,6 +68,14 @@
     primitiveUninstallGenericDispatcherAccessorDepth;
     primitiveGenericDispatchStats;
     primitiveGenericDispatchStatsAccessorDepth;
+    primitiveInvokePrimitiveUnit;
+    primitiveInvokePrimitiveUnitAccessorDepth;
+    primitiveRegisterExternalSymbol;
+    primitiveRegisterExternalSymbolAccessorDepth;
+    primitiveLoadLibrary;
+    primitiveLoadLibraryAccessorDepth;
+    primitiveCompileObject;
+    primitiveCompileObjectAccessorDepth;
     __jit_debug_register_code;
     __jit_debug_descriptor;
   local:
